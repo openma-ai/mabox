@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/ci.sh <command>
+
+Core commands
+  fmt             Check rustfmt output
+  check           Compile all workspace targets with the lockfile
+  lint            Run Clippy with warnings denied
+  docs            Validate local Markdown links and build Rust docs
+  test            Run all workspace tests and doctests
+  smoke           Compile and exercise native executable help paths
+  scripts         Syntax-check shell and Python helper scripts
+  helm            Lint, render, and preflight Helm profiles
+  bench           Compile benchmark targets without running them
+  all             Run every core command
+
+Extended commands
+  audit           Run cargo-deny advisory, license, source, and ban checks
+  coverage        Generate an LCOV report with cargo-llvm-cov
+  integration     Run Linux/KVM Firecracker test and write evidence
+  gke-e2e         Run the opt-in GKE cloud-profile E2E
+  full            Run core checks, audit, coverage, and benchmark compilation
+EOF
+}
+
+require_command() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "missing required command: $1" >&2
+        exit 1
+    fi
+}
+
+fmt() {
+    cargo fmt --all -- --check
+}
+
+check() {
+    cargo check --workspace --all-targets --all-features --locked
+}
+
+lint() {
+    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+}
+
+docs() {
+    python3 scripts/check_docs.py
+    cargo doc --workspace --all-features --no-deps --locked
+}
+
+test() {
+    cargo test --workspace --all-targets --all-features --locked
+}
+
+smoke() {
+    cargo run -p mabox-daemon --all-features --locked -- --help >/dev/null
+    cargo run -p mabox-node --bin mabox-node-agent --all-features --locked -- --help >/dev/null
+}
+
+scripts() {
+    bash -n scripts/*.sh
+    python3 -m py_compile scripts/*.py
+}
+
+helm_chart() {
+    require_command helm
+    mkdir -p target/helm
+    helm lint deploy/helm/mabox -f deploy/helm/mabox/values.single-node.yaml
+    helm lint deploy/helm/mabox \
+        -f deploy/helm/mabox/values.cloud.yaml \
+        --set storage.objectStore.endpoint=https://object.example.invalid \
+        --set-string postgresql.password=ci-render-only-password \
+        --set-string storage.nodeRegistrationToken=ci-node-registration-token \
+        --set-string storage.controlApiToken=ci-control-api-token
+    helm lint deploy/helm/mabox -f deploy/helm/mabox/values.control-only.yaml
+    helm template mabox-single deploy/helm/mabox \
+        -f deploy/helm/mabox/values.single-node.yaml \
+        > target/helm/single-node.yaml
+    helm template mabox-cloud deploy/helm/mabox \
+        -f deploy/helm/mabox/values.cloud.yaml \
+        --set storage.objectStore.endpoint=https://object.example.invalid \
+        --set-string postgresql.password=ci-render-only-password \
+        --set-string storage.nodeRegistrationToken=ci-node-registration-token \
+        --set-string storage.controlApiToken=ci-control-api-token \
+        > target/helm/cloud.yaml
+    helm template mabox-control deploy/helm/mabox \
+        -f deploy/helm/mabox/values.control-only.yaml \
+        > target/helm/control-only.yaml
+    helm template mabox-object deploy/helm/mabox \
+        -f deploy/helm/mabox/values.cloud.yaml \
+        --set storage.backend=object \
+        --set storage.objectStore.provider=s3 \
+        --set storage.objectStore.endpoint=https://object.example.invalid \
+        --set-string postgresql.password=ci-render-only-password \
+        --set-string storage.nodeRegistrationToken=ci-node-registration-token \
+        --set-string storage.controlApiToken=ci-control-api-token \
+        > target/helm/object.yaml
+    if helm template mabox-invalid-object deploy/helm/mabox \
+        -f deploy/helm/mabox/values.cloud.yaml \
+        --set storage.backend=object \
+        --set-string storage.objectStore.endpoint= \
+        --set-string postgresql.password=ci-render-only-password \
+        --set-string storage.nodeRegistrationToken=ci-node-registration-token \
+        --set-string storage.controlApiToken=ci-control-api-token \
+        >/dev/null 2>&1; then
+        echo "object backend without endpoint unexpectedly rendered" >&2
+        exit 1
+    fi
+    scripts/helm-preflight.sh target/helm/cloud.yaml
+    grep -Fq 'value: "object"' target/helm/object.yaml
+    grep -Fq 'value: "https://object.example.invalid"' target/helm/object.yaml
+    if command -v kubeconform >/dev/null 2>&1; then
+        kubeconform -strict -summary -kubernetes-version 1.37.1 \
+            target/helm/single-node.yaml target/helm/cloud.yaml target/helm/control-only.yaml \
+            target/helm/object.yaml
+    else
+        echo "kubeconform not installed; skipping Kubernetes schema validation"
+    fi
+}
+
+bench() {
+    cargo bench --workspace --all-features --locked --no-run
+}
+
+audit() {
+    require_command cargo-deny
+    cargo deny check advisories bans licenses sources
+}
+
+coverage() {
+    require_command cargo-llvm-cov
+    mkdir -p target/coverage
+    cargo llvm-cov --workspace --all-features --all-targets --locked \
+        --fail-under-lines 60 \
+        --lcov --output-path target/coverage/lcov.info
+}
+
+integration() {
+    mkdir -p target/evidence
+    scripts/kvm-preflight.sh 2>&1 | tee target/evidence/kvm-preflight.log
+    local log_path="target/evidence/firecracker-e2e.log"
+    cargo test -p mabox-node --test firecracker_vertical_slice --locked -- \
+        --ignored --nocapture 2>&1 | tee "$log_path"
+    python3 - "$log_path" "target/evidence/firecracker-e2e.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+log_path = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+prefix = "mabox_firecracker_vertical_slice "
+for line in log_path.read_text(encoding="utf-8").splitlines():
+    if prefix in line:
+        payload = line.split(prefix, 1)[1].strip()
+        evidence = json.loads(payload)
+        evidence["status"] = "passed"
+        out_path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        break
+else:
+    raise SystemExit("Firecracker test passed without emitting its JSON evidence record")
+PY
+}
+
+gke_e2e() {
+    scripts/gke-e2e.sh
+}
+
+core() {
+    fmt
+    check
+    lint
+    docs
+    test
+    smoke
+    scripts
+}
+
+command_name="${1:-all}"
+case "$command_name" in
+    fmt) fmt ;;
+    check) check ;;
+    lint) lint ;;
+    docs) docs ;;
+    test) test ;;
+    smoke) smoke ;;
+    scripts) scripts ;;
+    helm) helm_chart ;;
+    bench) bench ;;
+    audit) audit ;;
+    coverage) coverage ;;
+    integration) integration ;;
+    gke-e2e) gke_e2e ;;
+    all) core ;;
+    full)
+        core
+        audit
+        coverage
+        bench
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

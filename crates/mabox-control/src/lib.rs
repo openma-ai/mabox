@@ -1,0 +1,3357 @@
+//! Native durable control-plane primitives.
+//!
+//! The control plane owns intent, fencing, idempotency, and durable metadata.
+//! Node agents execute [`NodeCommand`] values and report [`NodeEvent`] values.
+//! This crate deliberately has no dependency on Firecracker, Kubernetes, or a
+//! particular transport so the same state machine can run in a cloud service
+//! or in the single-node mode.
+
+use std::env;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mabox_core::{SandboxId, SandboxSpec, SandboxState};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+const STATE_VERSION: u32 = 1;
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Tenant-scoped sandbox identity.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct SandboxKey {
+    pub tenant: String,
+    pub sandbox: SandboxId,
+}
+
+impl SandboxKey {
+    /// Creates a tenant-scoped key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tenant is empty.
+    pub fn new(tenant: impl Into<String>, sandbox: SandboxId) -> Result<Self, ControlError> {
+        let tenant = tenant.into();
+        if tenant.trim().is_empty() {
+            return Err(ControlError::InvalidIdentity(
+                "tenant must not be empty".into(),
+            ));
+        }
+        Ok(Self { tenant, sandbox })
+    }
+}
+
+/// Opaque node identity.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct NodeId(String);
+
+impl NodeId {
+    /// Creates a node identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the node id is empty.
+    pub fn new(value: impl Into<String>) -> Result<Self, ControlError> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(ControlError::InvalidIdentity(
+                "node id must not be empty".into(),
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Client-generated key used to make mutations safe to retry.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct IdempotencyKey(String);
+
+impl IdempotencyKey {
+    /// Creates an idempotency key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the key is empty.
+    pub fn new(value: impl Into<String>) -> Result<Self, ControlError> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(ControlError::InvalidIdentity(
+                "idempotency key must not be empty".into(),
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+
+/// Durable reference to a checkpoint manifest.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointRef {
+    pub source_sandbox: String,
+    pub checkpoint_id: String,
+}
+
+/// State desired by a caller. Observed state is reported by a node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DesiredState {
+    Running,
+    Paused,
+    Stopped,
+}
+
+/// Durable operation phase.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OperationPhase {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+/// Native operation kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OperationKind {
+    Create,
+    Start,
+    Pause,
+    Resume,
+    Snapshot,
+    Restore,
+    Fork,
+    Destroy,
+    RenewLease,
+    Exec,
+}
+
+/// Control-to-node command kind.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum NodeCommandKind {
+    Start,
+    Pause,
+    Resume,
+    Snapshot { checkpoint_id: String },
+    Restore { checkpoint: CheckpointRef },
+    Destroy,
+}
+
+/// A command carries both runtime generation and assignment fencing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeCommand {
+    pub operation_id: String,
+    pub sandbox: String,
+    pub generation: u64,
+    pub fence_token: u64,
+    pub kind: NodeCommandKind,
+}
+
+/// A guest command requested through the native control API.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExecRequest {
+    pub request_id: u64,
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+}
+
+/// A fenced guest command delivered to a node agent.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeExecRequest {
+    pub operation_id: String,
+    pub sandbox: String,
+    pub generation: u64,
+    pub fence_token: u64,
+    pub request: ExecRequest,
+}
+
+/// Result returned by a node after executing a guest command.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeExecResult {
+    pub operation_id: String,
+    pub sandbox: String,
+    pub generation: u64,
+    pub fence_token: u64,
+    pub request_id: u64,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: i32,
+    pub error: Option<String>,
+}
+
+/// Durable result view returned by the control API.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExecRecord {
+    pub operation_id: String,
+    pub request_id: u64,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+}
+
+/// Runtime specification carried with a node command.
+///
+/// Durations are represented in milliseconds so this wire type remains
+/// stable across JSONL, framed streams, and future RPC adapters.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeSpec {
+    pub image_ref: String,
+    pub vcpu_count: u8,
+    pub memory_mib: u32,
+    pub hard_ttl_ms: Option<u64>,
+    pub lease_ttl_ms: Option<u64>,
+    pub renewal_window_ms: u64,
+    #[serde(default)]
+    pub policy: SandboxPolicy,
+}
+
+impl NodeSpec {
+    /// Converts a public sandbox specification to the node wire form.
+    #[must_use]
+    pub fn from_spec(spec: &SandboxSpec) -> Self {
+        Self::from_spec_and_policy(spec, SandboxPolicy::default())
+    }
+
+    /// Converts a public sandbox specification and policy to node wire form.
+    #[must_use]
+    pub fn from_spec_and_policy(spec: &SandboxSpec, policy: SandboxPolicy) -> Self {
+        Self {
+            image_ref: spec.image_ref.clone(),
+            vcpu_count: spec.vcpu_count,
+            memory_mib: spec.memory_mib,
+            hard_ttl_ms: spec.hard_ttl.map(duration_ms),
+            lease_ttl_ms: spec.lease_ttl.map(duration_ms),
+            renewal_window_ms: duration_ms(spec.renewal_window),
+            policy,
+        }
+    }
+
+    /// Converts and validates a node wire specification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when the specification is invalid.
+    pub fn to_spec(&self) -> Result<SandboxSpec, ControlError> {
+        let spec = SandboxSpec {
+            image_ref: self.image_ref.clone(),
+            vcpu_count: self.vcpu_count,
+            memory_mib: self.memory_mib,
+            hard_ttl: self.hard_ttl_ms.map(std::time::Duration::from_millis),
+            lease_ttl: self.lease_ttl_ms.map(std::time::Duration::from_millis),
+            renewal_window: std::time::Duration::from_millis(self.renewal_window_ms),
+        };
+        spec.validate()
+            .map_err(|error| ControlError::InvalidSpec(error.to_string()))?;
+        Ok(spec)
+    }
+}
+
+/// Controller-owned semantic policy attached to a sandbox.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SandboxPolicy {
+    #[serde(default)]
+    pub autopause: AutopausePolicy,
+    #[serde(default)]
+    pub network: NetworkPolicy,
+    #[serde(default)]
+    pub vaults: Vec<VaultRef>,
+    #[serde(default)]
+    pub mounts: Vec<MountSpec>,
+}
+
+impl SandboxPolicy {
+    /// Validates controller-owned policy fields before persistence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a policy field is invalid.
+    pub fn validate(&self) -> Result<(), ControlError> {
+        if self.autopause.enabled && self.autopause.idle_ttl_ms == 0 {
+            return Err(ControlError::InvalidSpec(
+                "autopause idle_ttl_ms must be greater than zero".into(),
+            ));
+        }
+        for rule in &self.network.rules {
+            if rule.cidr.trim().is_empty() {
+                return Err(ControlError::InvalidSpec(
+                    "network rule cidr must not be empty".into(),
+                ));
+            }
+            if rule.port_start > rule.port_end {
+                return Err(ControlError::InvalidSpec(
+                    "network rule port_start must not exceed port_end".into(),
+                ));
+            }
+        }
+        for mount in &self.mounts {
+            if mount.name.trim().is_empty() || !mount.mount_path.starts_with('/') {
+                return Err(ControlError::InvalidSpec(
+                    "mount name must be set and mount_path must be absolute".into(),
+                ));
+            }
+            if mount.source.trim().is_empty() {
+                return Err(ControlError::InvalidSpec(
+                    "mount source must not be empty".into(),
+                ));
+            }
+        }
+        for vault in &self.vaults {
+            if vault.name.trim().is_empty() || !vault.mount_path.starts_with('/') {
+                return Err(ControlError::InvalidSpec(
+                    "vault name must be set and mount_path must be absolute".into(),
+                ));
+            }
+            if vault.secret_ref.trim().is_empty() {
+                return Err(ControlError::InvalidSpec(
+                    "vault secret_ref must not be empty".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AutopausePolicy {
+    pub enabled: bool,
+    pub idle_ttl_ms: u64,
+    pub grace_period_ms: u64,
+}
+
+impl Default for AutopausePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_ttl_ms: 0,
+            grace_period_ms: 30_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NetworkPolicy {
+    pub default_ingress: NetworkAction,
+    pub default_egress: NetworkAction,
+    #[serde(default)]
+    pub rules: Vec<NetworkRule>,
+}
+
+impl Default for NetworkPolicy {
+    fn default() -> Self {
+        Self {
+            default_ingress: NetworkAction::Deny,
+            default_egress: NetworkAction::Allow,
+            rules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum NetworkAction {
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NetworkRule {
+    pub direction: NetworkDirection,
+    pub action: NetworkAction,
+    pub cidr: String,
+    pub port_start: u16,
+    pub port_end: u16,
+    pub protocol: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum NetworkDirection {
+    Ingress,
+    Egress,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VaultRef {
+    pub name: String,
+    pub secret_ref: String,
+    pub mount_path: String,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MountSpec {
+    pub name: String,
+    pub source: String,
+    pub mount_path: String,
+    pub read_only: bool,
+}
+
+/// One command request sent from a control plane to a node agent.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeApplyRequest {
+    pub command: NodeCommand,
+    pub spec: NodeSpec,
+}
+
+/// Transport-neutral node wire message.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum NodeWireMessage {
+    Apply(NodeApplyRequest),
+    Event(NodeEvent),
+    Error { message: String },
+}
+
+/// Maximum encoded node message accepted by the framed transport.
+pub const MAX_NODE_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Version of the native node wire envelope.
+pub const NODE_WIRE_VERSION: u16 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct NodeWireEnvelope {
+    version: u16,
+    message: NodeWireMessage,
+}
+
+/// Errors raised by the length-delimited node wire framing.
+#[derive(Debug)]
+pub enum NodeWireError {
+    Io(io::Error),
+    Serialization(serde_json::Error),
+    FrameTooLarge(usize),
+    TruncatedFrame,
+    UnsupportedVersion(u16),
+}
+
+impl fmt::Display for NodeWireError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "node wire I/O failed: {error}"),
+            Self::Serialization(error) => {
+                write!(formatter, "node wire serialization failed: {error}")
+            }
+            Self::FrameTooLarge(size) => write!(formatter, "node wire frame is too large: {size}"),
+            Self::TruncatedFrame => formatter.write_str("node wire frame is truncated"),
+            Self::UnsupportedVersion(version) => {
+                write!(formatter, "unsupported node wire version: {version}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NodeWireError {}
+
+/// Writes one big-endian length-delimited node message.
+///
+/// # Errors
+///
+/// Returns [`NodeWireError`] when encoding or writing the frame fails.
+pub fn write_node_frame<W: Write>(
+    writer: &mut W,
+    message: &NodeWireMessage,
+) -> Result<(), NodeWireError> {
+    let payload = serde_json::to_vec(&NodeWireEnvelope {
+        version: NODE_WIRE_VERSION,
+        message: message.clone(),
+    })
+    .map_err(NodeWireError::Serialization)?;
+    if payload.len() > MAX_NODE_FRAME_BYTES {
+        return Err(NodeWireError::FrameTooLarge(payload.len()));
+    }
+    let length =
+        u32::try_from(payload.len()).map_err(|_| NodeWireError::FrameTooLarge(payload.len()))?;
+    writer
+        .write_all(&length.to_be_bytes())
+        .map_err(NodeWireError::Io)?;
+    writer.write_all(&payload).map_err(NodeWireError::Io)
+}
+
+/// Reads one big-endian length-delimited node message.
+///
+/// `Ok(None)` means clean EOF before another frame begins.
+///
+/// # Errors
+///
+/// Returns [`NodeWireError`] when the frame is malformed or cannot be read.
+pub fn read_node_frame<R: Read>(reader: &mut R) -> Result<Option<NodeWireMessage>, NodeWireError> {
+    let mut length_bytes = [0_u8; 4];
+    match reader
+        .read(&mut length_bytes[..1])
+        .map_err(NodeWireError::Io)?
+    {
+        0 => return Ok(None),
+        1 => {}
+        _ => unreachable!(),
+    }
+    reader.read_exact(&mut length_bytes[1..]).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            NodeWireError::TruncatedFrame
+        } else {
+            NodeWireError::Io(error)
+        }
+    })?;
+    let length = u32::from_be_bytes(length_bytes) as usize;
+    if length > MAX_NODE_FRAME_BYTES {
+        return Err(NodeWireError::FrameTooLarge(length));
+    }
+    let mut payload = vec![0_u8; length];
+    reader.read_exact(&mut payload).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            NodeWireError::TruncatedFrame
+        } else {
+            NodeWireError::Io(error)
+        }
+    })?;
+    let envelope: NodeWireEnvelope =
+        serde_json::from_slice(&payload).map_err(NodeWireError::Serialization)?;
+    if envelope.version != NODE_WIRE_VERSION {
+        return Err(NodeWireError::UnsupportedVersion(envelope.version));
+    }
+    Ok(Some(envelope.message))
+}
+
+/// Node result or observation sent back to the control plane.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeEvent {
+    pub operation_id: String,
+    pub sandbox: String,
+    pub generation: u64,
+    pub fence_token: u64,
+    pub observed: SandboxStateWire,
+    pub checkpoint: Option<CheckpointRef>,
+    pub error: Option<String>,
+}
+
+/// Serializable representation of the core lifecycle state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SandboxStateWire {
+    Creating,
+    Running,
+    Paused,
+    Stopping,
+    Stopped,
+    Failed,
+}
+
+impl From<SandboxState> for SandboxStateWire {
+    fn from(value: SandboxState) -> Self {
+        match value {
+            SandboxState::Creating => Self::Creating,
+            SandboxState::Running => Self::Running,
+            SandboxState::Paused => Self::Paused,
+            SandboxState::Stopping => Self::Stopping,
+            SandboxState::Stopped => Self::Stopped,
+            SandboxState::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<SandboxStateWire> for SandboxState {
+    fn from(value: SandboxStateWire) -> Self {
+        match value {
+            SandboxStateWire::Creating => Self::Creating,
+            SandboxStateWire::Running => Self::Running,
+            SandboxStateWire::Paused => Self::Paused,
+            SandboxStateWire::Stopping => Self::Stopping,
+            SandboxStateWire::Stopped => Self::Stopped,
+            SandboxStateWire::Failed => Self::Failed,
+        }
+    }
+}
+
+/// Lease information persisted by the control plane.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LeaseRecord {
+    pub expires_at_unix_ms: Option<u64>,
+    pub hard_deadline_unix_ms: Option<u64>,
+    pub renewal_window_ms: u64,
+}
+
+impl LeaseRecord {
+    fn from_spec(spec: &SandboxSpec, now: u64) -> Self {
+        let hard_deadline = spec
+            .hard_ttl
+            .map(|ttl| now.saturating_add(duration_ms(ttl)));
+        let expires = spec
+            .lease_ttl
+            .or(spec.hard_ttl)
+            .map(|ttl| now.saturating_add(duration_ms(ttl)));
+        Self {
+            expires_at_unix_ms: expires,
+            hard_deadline_unix_ms: hard_deadline,
+            renewal_window_ms: duration_ms(spec.renewal_window),
+        }
+    }
+
+    fn renew(&mut self, extension_ms: u64, now: u64) -> Result<(), ControlError> {
+        if self
+            .hard_deadline_unix_ms
+            .is_some_and(|deadline| now >= deadline)
+        {
+            return Err(ControlError::LeaseHardExpired);
+        }
+        let current = self.expires_at_unix_ms.unwrap_or(now);
+        let requested = current.max(now).saturating_add(extension_ms);
+        self.expires_at_unix_ms = Some(match self.hard_deadline_unix_ms {
+            Some(deadline) => requested.min(deadline),
+            None => requested,
+        });
+        Ok(())
+    }
+
+    /// Returns whether the soft lease is expired at `now`.
+    #[must_use]
+    pub fn is_expired_at(&self, now: u64) -> bool {
+        self.expires_at_unix_ms
+            .is_some_and(|deadline| now >= deadline)
+    }
+
+    /// Returns whether the hard lease is expired at `now`.
+    #[must_use]
+    pub fn is_hard_expired_at(&self, now: u64) -> bool {
+        self.hard_deadline_unix_ms
+            .is_some_and(|deadline| now >= deadline)
+    }
+}
+
+/// Durable public view of a sandbox.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxRecord {
+    pub key: SandboxKey,
+    pub spec: SandboxSpec,
+    pub desired: DesiredState,
+    pub observed: SandboxState,
+    pub runtime_generation: u64,
+    pub fence_token: u64,
+    pub assigned_node: Option<NodeId>,
+    pub checkpoint: Option<CheckpointRef>,
+    pub lease: LeaseRecord,
+    pub revision: u64,
+    pub policy: SandboxPolicy,
+    /// Last controller-observed activity timestamp used by autopause.
+    pub last_activity_unix_ms: u64,
+}
+
+/// Durable operation view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Operation {
+    pub id: String,
+    pub kind: OperationKind,
+    pub sandbox: SandboxKey,
+    pub phase: OperationPhase,
+    pub generation: u64,
+    pub fence_token: u64,
+    pub error: Option<String>,
+}
+
+/// Result returned by create and other asynchronous mutations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationRef {
+    pub operation_id: String,
+    pub sandbox: SandboxRecord,
+    pub operation: Operation,
+    pub command: Option<NodeCommand>,
+    pub replayed: bool,
+}
+
+/// A command waiting for delivery to one registered node.
+///
+/// The control plane keeps the command in the durable operation log until a
+/// matching [`NodeEvent`] is applied. A polling transport can therefore retry
+/// delivery without creating a second operation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeDispatch {
+    pub tenant: String,
+    pub request: NodeApplyRequest,
+}
+
+/// A guest command waiting for delivery to a registered node.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeExecDispatch {
+    pub tenant: String,
+    pub request: NodeExecRequest,
+}
+
+/// Result of requesting a guest command.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecOperationRef {
+    pub operation_id: String,
+    pub sandbox: SandboxRecord,
+    pub operation: Operation,
+    pub request: NodeExecRequest,
+    pub replayed: bool,
+}
+
+/// Input for creating a sandbox.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreateRequest {
+    pub key: SandboxKey,
+    pub spec: SandboxSpec,
+    pub idempotency_key: IdempotencyKey,
+    pub now_unix_ms: u64,
+}
+
+/// Durable metadata store boundary.
+pub trait ControlStore {
+    /// Loads the latest committed state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when the state cannot be read or decoded.
+    fn load(&self) -> Result<ControlState, StoreError>;
+
+    /// Atomically commits a complete new state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when the state cannot be encoded or committed.
+    fn save(&mut self, state: &ControlState) -> Result<(), StoreError>;
+}
+
+/// PostgreSQL-backed control state for cloud deployments.
+///
+/// The state machine remains backend-neutral, while `PostgreSQL` provides a
+/// single-row JSON document with an optimistic revision. A deployment can
+/// later split this document into relational tables without changing the
+/// public operation protocol.
+#[derive(Clone)]
+pub struct PostgresStore {
+    dsn: String,
+}
+
+impl fmt::Debug for PostgresStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PostgresStore")
+            .field("dsn", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl PostgresStore {
+    /// Creates a store from a `PostgreSQL` connection string.
+    #[must_use]
+    pub fn new(dsn: impl Into<String>) -> Self {
+        Self { dsn: dsn.into() }
+    }
+
+    /// Returns the configured connection string.
+    #[must_use]
+    pub fn dsn(&self) -> &str {
+        &self.dsn
+    }
+
+    fn connect(&self) -> Result<postgres::Client, StoreError> {
+        // Always provide a TLS connector. PostgreSQL's `sslmode` query
+        // parameter remains authoritative: `disable` stays plaintext for an
+        // explicitly trusted in-cluster endpoint, while `require`,
+        // `verify-ca`, and `verify-full` negotiate TLS instead of being
+        // accidentally passed to `NoTls` and failing at runtime.
+        let mut builder = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls())
+            .map_err(|error| {
+                StoreError::Backend(format!("PostgreSQL TLS setup failed: {error}"))
+            })?;
+        if let Some(ca_file) = env::var_os("MABOX_DATABASE_CA_FILE") {
+            builder.set_ca_file(&ca_file).map_err(|error| {
+                StoreError::Backend(format!(
+                    "PostgreSQL CA file {} could not be loaded: {error}",
+                    Path::new(&ca_file).display()
+                ))
+            })?;
+        }
+        let connector = postgres_openssl::MakeTlsConnector::new(builder.build());
+        postgres::Client::connect(&self.dsn, connector)
+            .map_err(|error| StoreError::Backend(error.to_string()))
+    }
+
+    fn ensure_schema(client: &mut postgres::Client) -> Result<(), StoreError> {
+        client
+            .batch_execute(
+                "CREATE TABLE IF NOT EXISTS mabox_control_state (\
+                    id SMALLINT PRIMARY KEY CHECK (id = 1),\
+                    revision BIGINT NOT NULL,\
+                    state JSONB NOT NULL,\
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\
+                )",
+            )
+            .map_err(|error| StoreError::Backend(error.to_string()))
+    }
+}
+
+impl ControlStore for PostgresStore {
+    fn load(&self) -> Result<ControlState, StoreError> {
+        let mut client = self.connect()?;
+        Self::ensure_schema(&mut client)?;
+        let row = client
+            .query_opt(
+                "SELECT revision, state FROM mabox_control_state WHERE id = 1",
+                &[],
+            )
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        let Some(row) = row else {
+            return Ok(ControlState::default());
+        };
+        let revision: i64 = row
+            .try_get(0)
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        let payload: postgres::types::Json<ControlState> = row
+            .try_get(1)
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        let mut state = payload.0;
+        state.store_revision = u64::try_from(revision)
+            .map_err(|_| StoreError::Backend("negative control state revision".into()))?;
+        Ok(state)
+    }
+
+    fn save(&mut self, state: &ControlState) -> Result<(), StoreError> {
+        let mut client = self.connect()?;
+        Self::ensure_schema(&mut client)?;
+        let mut transaction = client
+            .transaction()
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        let expected = state.store_revision.saturating_sub(1);
+        let revision = i64::try_from(state.store_revision).map_err(|_| {
+            StoreError::Backend("control state revision exceeds PostgreSQL BIGINT".into())
+        })?;
+        let expected_revision = i64::try_from(expected).unwrap_or(i64::MAX);
+        let payload = serde_json::to_value(state).map_err(StoreError::Serialization)?;
+        let updated = transaction
+            .execute(
+                "UPDATE mabox_control_state \
+                 SET revision = $1, state = $2, updated_at = NOW() \
+                 WHERE id = 1 AND revision = $3",
+                &[&revision, &payload, &expected_revision],
+            )
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        if updated == 0 {
+            let inserted = transaction
+                .execute(
+                    "INSERT INTO mabox_control_state (id, revision, state) \
+                     VALUES (1, $1, $2) \
+                     ON CONFLICT (id) DO NOTHING",
+                    &[&revision, &payload],
+                )
+                .map_err(|error| StoreError::Backend(error.to_string()))?;
+            if inserted == 0 {
+                return Err(StoreError::Conflict);
+            }
+        }
+        transaction
+            .commit()
+            .map_err(|error| StoreError::Backend(error.to_string()))
+    }
+}
+
+/// In-memory store for tests and embedded single-process mode.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryStore {
+    state: ControlState,
+}
+
+impl ControlStore for MemoryStore {
+    fn load(&self) -> Result<ControlState, StoreError> {
+        Ok(self.state.clone())
+    }
+
+    fn save(&mut self, state: &ControlState) -> Result<(), StoreError> {
+        self.state = state.clone();
+        Ok(())
+    }
+}
+
+/// File-backed store for the single-node deployment and local recovery tests.
+#[derive(Clone, Debug)]
+pub struct FileStore {
+    path: PathBuf,
+}
+
+impl FileStore {
+    /// Creates a store rooted at one JSON state file.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Returns the configured state path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl ControlStore for FileStore {
+    fn load(&self) -> Result<ControlState, StoreError> {
+        if !self.path.exists() {
+            return Ok(ControlState::default());
+        }
+        let mut file = File::open(&self.path).map_err(StoreError::Io)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(StoreError::Io)?;
+        serde_json::from_slice(&bytes).map_err(StoreError::Serialization)
+    }
+
+    fn save(&mut self, state: &ControlState) -> Result<(), StoreError> {
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(StoreError::Io)?;
+        }
+        let temporary = self.path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(state).map_err(StoreError::Serialization)?;
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        let mut file = options.open(&temporary).map_err(StoreError::Io)?;
+        file.write_all(&bytes).map_err(StoreError::Io)?;
+        file.sync_all().map_err(StoreError::Io)?;
+        fs::rename(&temporary, &self.path).map_err(StoreError::Io)?;
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(StoreError::Io)?;
+        }
+        Ok(())
+    }
+}
+
+/// Serializable control-plane state. The representation is intentionally
+/// backend-neutral so it can later be mapped to a transactional database.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ControlState {
+    version: u32,
+    #[serde(default)]
+    store_revision: u64,
+    pub sandboxes: Vec<PersistedSandbox>,
+    pub operations: Vec<PersistedOperation>,
+    pub idempotency: Vec<PersistedIdempotency>,
+    pub nodes: Vec<PersistedNode>,
+    #[serde(default)]
+    pub exec_requests: Vec<PersistedExecRequest>,
+    #[serde(default)]
+    pub exec_results: Vec<PersistedExecResult>,
+    #[serde(default)]
+    pub audit_events: Vec<AuditEvent>,
+    next_sequence: u64,
+}
+
+/// Durable audit record for controller and worker actions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub event_id: String,
+    pub at_unix_ms: u64,
+    pub tenant: String,
+    pub sandbox: String,
+    pub action: String,
+    pub actor: String,
+    pub operation_id: Option<String>,
+    pub details: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedSandbox {
+    pub tenant: String,
+    pub sandbox: String,
+    pub spec: PersistedSpec,
+    pub desired: DesiredState,
+    pub observed: SandboxStateWire,
+    pub runtime_generation: u64,
+    pub fence_token: u64,
+    pub assigned_node: Option<String>,
+    pub checkpoint: Option<CheckpointRef>,
+    pub lease: LeaseRecord,
+    pub revision: u64,
+    #[serde(default)]
+    pub policy: SandboxPolicy,
+    #[serde(default)]
+    pub last_activity_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PersistedSpec {
+    pub image_ref: String,
+    pub vcpu_count: u8,
+    pub memory_mib: u32,
+    pub hard_ttl_ms: Option<u64>,
+    pub lease_ttl_ms: Option<u64>,
+    pub renewal_window_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedOperation {
+    pub id: String,
+    pub kind: OperationKind,
+    pub tenant: String,
+    pub sandbox: String,
+    pub phase: OperationPhase,
+    pub generation: u64,
+    pub fence_token: u64,
+    pub command: Option<NodeCommandKind>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedIdempotency {
+    pub tenant: String,
+    pub key: String,
+    pub operation_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedNode {
+    pub id: String,
+    pub last_heartbeat_unix_ms: u64,
+    pub capacity_cpu: u32,
+    pub capacity_memory_mib: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedExecRequest {
+    pub operation_id: String,
+    pub tenant: String,
+    pub sandbox: String,
+    pub request: ExecRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedExecResult {
+    pub operation_id: String,
+    pub request_id: u64,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+}
+
+impl ControlState {
+    fn normalized(mut self) -> Self {
+        if self.version == 0 {
+            self.version = STATE_VERSION;
+        }
+        self
+    }
+}
+
+/// Errors returned by durable metadata backends.
+#[derive(Debug)]
+pub enum StoreError {
+    Io(io::Error),
+    Serialization(serde_json::Error),
+    Backend(String),
+    Conflict,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "control store I/O failed: {error}"),
+            Self::Serialization(error) => {
+                write!(formatter, "control store serialization failed: {error}")
+            }
+            Self::Backend(message) => write!(formatter, "control store backend failed: {message}"),
+            Self::Conflict => formatter.write_str("control store optimistic revision conflict"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+/// Control-plane errors, including stale-fence rejection.
+#[derive(Debug)]
+pub enum ControlError {
+    Store(StoreError),
+    InvalidIdentity(String),
+    InvalidSpec(String),
+    AlreadyExists(SandboxKey),
+    NotFound(SandboxKey),
+    NodeNotFound(NodeId),
+    IdempotencyConflict,
+    RevisionConflict {
+        expected: u64,
+        actual: u64,
+    },
+    StaleFence {
+        expected_generation: u64,
+        expected_fence: u64,
+    },
+    LeaseExpired,
+    LeaseHardExpired,
+    MissingCheckpoint(SandboxKey),
+    InvalidNodeState(String),
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(error) => error.fmt(formatter),
+            Self::InvalidIdentity(message) | Self::InvalidSpec(message) => {
+                formatter.write_str(message)
+            }
+            Self::AlreadyExists(key) => write!(formatter, "sandbox {} already exists", key.sandbox),
+            Self::NotFound(key) => write!(formatter, "sandbox {} was not found", key.sandbox),
+            Self::NodeNotFound(node) => write!(formatter, "node {node} was not found"),
+            Self::IdempotencyConflict => {
+                formatter.write_str("idempotency key was reused with different input")
+            }
+            Self::RevisionConflict { expected, actual } => write!(
+                formatter,
+                "revision conflict: expected {expected}, actual {actual}"
+            ),
+            Self::StaleFence {
+                expected_generation,
+                expected_fence,
+            } => write!(
+                formatter,
+                "stale node fence, expected generation {expected_generation} and fence {expected_fence}"
+            ),
+            Self::LeaseExpired => formatter.write_str("sandbox lease has expired"),
+            Self::LeaseHardExpired => formatter.write_str("sandbox hard lease has expired"),
+            Self::MissingCheckpoint(key) => {
+                write!(formatter, "sandbox {} has no checkpoint", key.sandbox)
+            }
+            Self::InvalidNodeState(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+impl From<StoreError> for ControlError {
+    fn from(value: StoreError) -> Self {
+        Self::Store(value)
+    }
+}
+
+/// Native control-plane state machine.
+#[derive(Debug)]
+pub struct ControlPlane<S> {
+    store: S,
+}
+
+impl<S: ControlStore> ControlPlane<S> {
+    /// Creates a control plane over a durable metadata store.
+    #[must_use]
+    pub fn new(store: S) -> Self {
+        Self { store }
+    }
+
+    /// Returns a copy of the underlying state for inspection or recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when metadata cannot be loaded.
+    pub fn state(&self) -> Result<ControlState, ControlError> {
+        Ok(self.store.load()?.normalized())
+    }
+
+    /// Returns durable audit records in append order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when metadata cannot be loaded.
+    pub fn audit_events(&self) -> Result<Vec<AuditEvent>, ControlError> {
+        Ok(self.store.load()?.normalized().audit_events)
+    }
+
+    /// Appends an audit record owned by the authenticated gateway or service.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the event cannot be committed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit(
+        &mut self,
+        tenant: impl Into<String>,
+        sandbox: impl Into<String>,
+        action: impl Into<String>,
+        actor: impl Into<String>,
+        at_unix_ms: u64,
+        operation_id: Option<String>,
+        details: serde_json::Value,
+    ) -> Result<AuditEvent, ControlError> {
+        self.mutate(|state| {
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            let event = AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms,
+                tenant: tenant.into(),
+                sandbox: sandbox.into(),
+                action: action.into(),
+                actor: actor.into(),
+                operation_id,
+                details,
+            };
+            state.audit_events.push(event.clone());
+            Ok(event)
+        })
+    }
+
+    /// Creates a sandbox intent and a durable asynchronous operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid specifications, duplicate identities,
+    /// idempotency conflicts, or store failures.
+    pub fn create(&mut self, request: CreateRequest) -> Result<OperationRef, ControlError> {
+        self.create_with_policy(request, SandboxPolicy::default())
+    }
+
+    /// Creates a sandbox with controller-owned cloud policies.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid specifications, policies, duplicate
+    /// identities, idempotency conflicts, or store failures.
+    pub fn create_with_policy(
+        &mut self,
+        request: CreateRequest,
+        policy: SandboxPolicy,
+    ) -> Result<OperationRef, ControlError> {
+        request
+            .spec
+            .validate()
+            .map_err(|error| ControlError::InvalidSpec(error.to_string()))?;
+        policy.validate()?;
+        self.mutate(|state| {
+            if let Some(existing) = state.idempotency.iter().find(|entry| {
+                entry.tenant == request.key.tenant && entry.key == request.idempotency_key.0
+            }) {
+                let operation = state
+                    .operations
+                    .iter()
+                    .find(|operation| operation.id == existing.operation_id)
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState("idempotency record has no operation".into())
+                    })?;
+                let sandbox = state
+                    .sandboxes
+                    .iter()
+                    .find(|sandbox| {
+                        sandbox.tenant == request.key.tenant
+                            && sandbox.sandbox == request.key.sandbox.as_str()
+                    })
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState("idempotency record has no sandbox".into())
+                    })?;
+                if sandbox.spec != PersistedSpec::from_spec(&request.spec)
+                    || sandbox.policy != policy
+                {
+                    return Err(ControlError::IdempotencyConflict);
+                }
+                return Ok(OperationRef {
+                    operation_id: operation.id.clone(),
+                    sandbox: sandbox.to_public()?,
+                    operation: operation.to_public()?,
+                    command: operation.command.as_ref().map(|kind| NodeCommand {
+                        operation_id: operation.id.clone(),
+                        sandbox: sandbox.sandbox.clone(),
+                        generation: operation.generation,
+                        fence_token: operation.fence_token,
+                        kind: kind.clone(),
+                    }),
+                    replayed: true,
+                });
+            }
+            if state.sandboxes.iter().any(|sandbox| {
+                sandbox.tenant == request.key.tenant
+                    && sandbox.sandbox == request.key.sandbox.as_str()
+            }) {
+                return Err(ControlError::AlreadyExists(request.key.clone()));
+            }
+            // Node agents and artifact stores currently key runtime state by
+            // the sandbox identifier. Keep that namespace collision-free
+            // across tenants until the tenant is carried through the node
+            // protocol and storage manifest keys.
+            if state
+                .sandboxes
+                .iter()
+                .any(|sandbox| sandbox.sandbox == request.key.sandbox.as_str())
+            {
+                return Err(ControlError::AlreadyExists(request.key.clone()));
+            }
+            let operation_id = state.next_operation_id();
+            let sandbox =
+                PersistedSandbox::new(&request.key, &request.spec, request.now_unix_ms, policy);
+            let operation = PersistedOperation {
+                id: operation_id.clone(),
+                kind: OperationKind::Create,
+                tenant: request.key.tenant.clone(),
+                sandbox: request.key.sandbox.as_str().to_owned(),
+                phase: OperationPhase::Pending,
+                generation: sandbox.runtime_generation,
+                fence_token: sandbox.fence_token,
+                command: None,
+                error: None,
+            };
+            state.sandboxes.push(sandbox.clone());
+            state.operations.push(operation.clone());
+            state.idempotency.push(PersistedIdempotency {
+                tenant: request.key.tenant,
+                key: request.idempotency_key.0,
+                operation_id: operation_id.clone(),
+            });
+            Ok(OperationRef {
+                operation_id,
+                sandbox: sandbox.to_public()?,
+                operation: operation.to_public()?,
+                command: None,
+                replayed: false,
+            })
+        })
+    }
+
+    /// Registers or refreshes a node heartbeat.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the heartbeat cannot be persisted.
+    pub fn heartbeat(
+        &mut self,
+        node: NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> Result<(), ControlError> {
+        self.mutate(|state| {
+            if let Some(existing) = state.nodes.iter_mut().find(|entry| entry.id == node.0) {
+                existing.last_heartbeat_unix_ms = now_unix_ms;
+                existing.capacity_cpu = capacity_cpu;
+                existing.capacity_memory_mib = capacity_memory_mib;
+            } else {
+                state.nodes.push(PersistedNode {
+                    id: node.0,
+                    last_heartbeat_unix_ms: now_unix_ms,
+                    capacity_cpu,
+                    capacity_memory_mib,
+                });
+            }
+            Ok(())
+        })
+    }
+
+    /// Returns commands whose durable operation is still waiting for the
+    /// supplied node to report an event.
+    ///
+    /// The result is intentionally derived from the durable state on every
+    /// poll. A node may retry a response after a network failure and the
+    /// operation id makes the node-side application idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store or persisted-spec error when metadata cannot be read.
+    pub fn pending_node_commands(&self, node: &NodeId) -> Result<Vec<NodeDispatch>, ControlError> {
+        let state = self.state()?;
+        state
+            .operations
+            .iter()
+            .filter(|operation| {
+                operation.phase == OperationPhase::Running && operation.command.is_some()
+            })
+            .filter_map(|operation| {
+                let sandbox = state.sandboxes.iter().find(|sandbox| {
+                    sandbox.tenant == operation.tenant
+                        && sandbox.sandbox == operation.sandbox
+                        && sandbox.assigned_node.as_deref() == Some(node.0.as_str())
+                })?;
+                let kind = operation.command.clone()?;
+                Some((operation, sandbox, kind))
+            })
+            .map(|(operation, sandbox, kind)| {
+                Ok(NodeDispatch {
+                    tenant: sandbox.tenant.clone(),
+                    request: NodeApplyRequest {
+                        command: NodeCommand {
+                            operation_id: operation.id.clone(),
+                            sandbox: sandbox.sandbox.clone(),
+                            generation: operation.generation,
+                            fence_token: operation.fence_token,
+                            kind,
+                        },
+                        spec: NodeSpec::from_spec_and_policy(
+                            &sandbox.spec.to_spec()?,
+                            sandbox.policy.clone(),
+                        ),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Returns guest commands waiting for a node to execute them.
+    ///
+    /// Results are committed through [`Self::apply_node_exec_result`]. The
+    /// operation id and fencing values make polling and result retries safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store or persisted-spec error when metadata cannot be read.
+    pub fn pending_node_execs(&self, node: &NodeId) -> Result<Vec<NodeExecDispatch>, ControlError> {
+        let state = self.state()?;
+        let commands = state
+            .operations
+            .iter()
+            .filter(|operation| {
+                operation.kind == OperationKind::Exec && operation.phase == OperationPhase::Running
+            })
+            .filter_map(|operation| {
+                let sandbox = state.sandboxes.iter().find(|sandbox| {
+                    sandbox.tenant == operation.tenant
+                        && sandbox.sandbox == operation.sandbox
+                        && sandbox.assigned_node.as_deref() == Some(node.0.as_str())
+                })?;
+                let request = state
+                    .exec_requests
+                    .iter()
+                    .find(|request| request.operation_id == operation.id)?;
+                Some(NodeExecDispatch {
+                    tenant: sandbox.tenant.clone(),
+                    request: NodeExecRequest {
+                        operation_id: operation.id.clone(),
+                        sandbox: sandbox.sandbox.clone(),
+                        generation: operation.generation,
+                        fence_token: operation.fence_token,
+                        request: request.request.clone(),
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(commands)
+    }
+
+    /// Requests execution of one guest command on the assigned node.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is not running or assigned, the
+    /// revision is stale, the idempotency key conflicts, or storage fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn exec(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+        request: ExecRequest,
+    ) -> Result<ExecOperationRef, ControlError> {
+        if request.program.trim().is_empty() {
+            return Err(ControlError::InvalidSpec(
+                "exec program must not be empty".into(),
+            ));
+        }
+        self.mutate(|state| {
+            if let Some(existing) = state
+                .idempotency
+                .iter()
+                .find(|entry| entry.tenant == key.tenant && entry.key == idempotency_key.0)
+            {
+                let operation = state
+                    .operations
+                    .iter()
+                    .find(|operation| operation.id == existing.operation_id)
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState(
+                            "exec idempotency record has no operation".into(),
+                        )
+                    })?;
+                if operation.kind != OperationKind::Exec {
+                    return Err(ControlError::IdempotencyConflict);
+                }
+                let sandbox = find_sandbox(state, key)?;
+                let persisted = state
+                    .exec_requests
+                    .iter()
+                    .find(|request| request.operation_id == operation.id)
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState(
+                            "exec operation has no persisted request".into(),
+                        )
+                    })?;
+                return Ok(ExecOperationRef {
+                    operation_id: operation.id.clone(),
+                    sandbox: sandbox.to_public()?,
+                    operation: operation.to_public()?,
+                    request: NodeExecRequest {
+                        operation_id: operation.id.clone(),
+                        sandbox: sandbox.sandbox.clone(),
+                        generation: operation.generation,
+                        fence_token: operation.fence_token,
+                        request: persisted.request.clone(),
+                    },
+                    replayed: true,
+                });
+            }
+            let sandbox_index = state
+                .sandboxes
+                .iter()
+                .position(|sandbox| {
+                    sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str()
+                })
+                .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            let sandbox = &state.sandboxes[sandbox_index];
+            if sandbox.revision != expected_revision {
+                return Err(ControlError::RevisionConflict {
+                    expected: expected_revision,
+                    actual: sandbox.revision,
+                });
+            }
+            if sandbox.observed != SandboxStateWire::Running {
+                return Err(ControlError::InvalidNodeState(
+                    "exec requires a running sandbox".into(),
+                ));
+            }
+            if sandbox.assigned_node.is_none() {
+                return Err(ControlError::InvalidNodeState(
+                    "sandbox has not been assigned to a node".into(),
+                ));
+            }
+            let generation = sandbox.runtime_generation;
+            let fence_token = sandbox.fence_token;
+            state.sandboxes[sandbox_index].last_activity_unix_ms = unix_now_ms();
+            let operation_id = state.next_operation_id();
+            let operation = PersistedOperation {
+                id: operation_id.clone(),
+                kind: OperationKind::Exec,
+                tenant: key.tenant.clone(),
+                sandbox: key.sandbox.as_str().to_owned(),
+                phase: OperationPhase::Running,
+                generation,
+                fence_token,
+                command: None,
+                error: None,
+            };
+            state.sandboxes[sandbox_index].revision =
+                state.sandboxes[sandbox_index].revision.saturating_add(1);
+            state.operations.push(operation.clone());
+            state.exec_requests.push(PersistedExecRequest {
+                operation_id: operation_id.clone(),
+                tenant: key.tenant.clone(),
+                sandbox: key.sandbox.as_str().to_owned(),
+                request: request.clone(),
+            });
+            state.idempotency.push(PersistedIdempotency {
+                tenant: key.tenant.clone(),
+                key: idempotency_key.0,
+                operation_id: operation_id.clone(),
+            });
+            let sandbox = &state.sandboxes[sandbox_index];
+            Ok(ExecOperationRef {
+                operation_id: operation_id.clone(),
+                sandbox: sandbox.to_public()?,
+                operation: operation.to_public()?,
+                request: NodeExecRequest {
+                    operation_id,
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation,
+                    fence_token,
+                    request,
+                },
+                replayed: false,
+            })
+        })
+    }
+
+    /// Applies one node execution result and durably completes its operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the operation or fence is unknown, the event does
+    /// not belong to the sandbox, or storage fails.
+    pub fn apply_node_exec_result(
+        &mut self,
+        key: &SandboxKey,
+        result: NodeExecResult,
+    ) -> Result<ExecRecord, ControlError> {
+        self.mutate(|state| {
+            if result.sandbox != key.sandbox.as_str() {
+                return Err(ControlError::InvalidNodeState(
+                    "exec result sandbox does not match the target".into(),
+                ));
+            }
+            let operation_index = state
+                .operations
+                .iter()
+                .position(|operation| operation.id == result.operation_id)
+                .ok_or_else(|| {
+                    ControlError::InvalidNodeState(
+                        "exec result references an unknown operation".into(),
+                    )
+                })?;
+            let operation = &state.operations[operation_index];
+            if operation.kind != OperationKind::Exec
+                || operation.tenant != key.tenant
+                || operation.sandbox != key.sandbox.as_str()
+            {
+                return Err(ControlError::InvalidNodeState(
+                    "exec result operation does not belong to the target".into(),
+                ));
+            }
+            if operation.generation != result.generation
+                || operation.fence_token != result.fence_token
+            {
+                return Err(ControlError::StaleFence {
+                    expected_generation: operation.generation,
+                    expected_fence: operation.fence_token,
+                });
+            }
+            if let Some(existing) = state
+                .exec_results
+                .iter()
+                .find(|existing| existing.operation_id == result.operation_id)
+            {
+                return Ok(ExecRecord {
+                    operation_id: existing.operation_id.clone(),
+                    request_id: existing.request_id,
+                    stdout: existing.stdout.clone(),
+                    stderr: existing.stderr.clone(),
+                    exit_code: existing.exit_code,
+                    error: existing.error.clone(),
+                });
+            }
+            let record = PersistedExecResult {
+                operation_id: result.operation_id.clone(),
+                request_id: result.request_id,
+                stdout: result.stdout,
+                stderr: result.stderr,
+                exit_code: if result.error.is_some() {
+                    None
+                } else {
+                    Some(result.exit_code)
+                },
+                error: result.error,
+            };
+            let public = ExecRecord {
+                operation_id: record.operation_id.clone(),
+                request_id: record.request_id,
+                stdout: record.stdout.clone(),
+                stderr: record.stderr.clone(),
+                exit_code: record.exit_code,
+                error: record.error.clone(),
+            };
+            state.exec_results.push(record);
+            let operation = &mut state.operations[operation_index];
+            operation.phase = if public.error.is_some() {
+                OperationPhase::Failed
+            } else {
+                OperationPhase::Succeeded
+            };
+            operation.error.clone_from(&public.error);
+            Ok(public)
+        })
+    }
+
+    /// Fails closed for runtimes that were owned by a node process which has
+    /// restarted without a reattach protocol.
+    ///
+    /// The node assignment is released only after the observed state is marked
+    /// failed. A scheduler can then place a fresh restore or launch operation
+    /// without treating an in-memory runtime map as durable truth.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the reconciliation cannot be committed.
+    pub fn reconcile_node_restart(&mut self, node: &NodeId) -> Result<u64, ControlError> {
+        self.mutate(|state| {
+            let mut affected = 0_u64;
+            for index in 0..state.sandboxes.len() {
+                let identity = {
+                    let sandbox = &mut state.sandboxes[index];
+                    if sandbox.assigned_node.as_deref() != Some(node.0.as_str())
+                        || matches!(
+                            sandbox.observed,
+                            SandboxStateWire::Stopped | SandboxStateWire::Failed
+                        )
+                    {
+                        None
+                    } else {
+                        let identity = (sandbox.tenant.clone(), sandbox.sandbox.clone());
+                        sandbox.observed = SandboxStateWire::Failed;
+                        sandbox.desired = DesiredState::Stopped;
+                        sandbox.assigned_node = None;
+                        sandbox.runtime_generation = sandbox.runtime_generation.saturating_add(1);
+                        sandbox.fence_token = sandbox.fence_token.saturating_add(1);
+                        sandbox.revision = sandbox.revision.saturating_add(1);
+                        Some(identity)
+                    }
+                };
+                let Some((tenant, sandbox_id)) = identity else {
+                    continue;
+                };
+                for operation in &mut state.operations {
+                    if operation.tenant == tenant
+                        && operation.sandbox == sandbox_id
+                        && matches!(
+                            operation.phase,
+                            OperationPhase::Pending | OperationPhase::Running
+                        )
+                    {
+                        operation.phase = OperationPhase::Failed;
+                        operation.error =
+                            Some("node agent restarted before runtime reattach".into());
+                    }
+                }
+                affected = affected.saturating_add(1);
+            }
+            Ok(affected)
+        })
+    }
+
+    /// Assigns a sandbox to a registered node and advances its fencing token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the node is unknown, the revision is stale, or
+    /// metadata cannot be committed.
+    pub fn assign_node(
+        &mut self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<NodeCommand, ControlError> {
+        self.mutate(|state| {
+            if let Some(existing) = state
+                .idempotency
+                .iter()
+                .find(|entry| entry.tenant == key.tenant && entry.key == idempotency_key.0)
+            {
+                let operation = state
+                    .operations
+                    .iter()
+                    .find(|operation| operation.id == existing.operation_id)
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState("idempotency record has no operation".into())
+                    })?;
+                if !matches!(
+                    operation.kind,
+                    OperationKind::Start | OperationKind::Restore
+                ) {
+                    return Err(ControlError::IdempotencyConflict);
+                }
+                let command_kind = operation.command.clone().ok_or_else(|| {
+                    ControlError::InvalidNodeState("assignment operation has no command".into())
+                })?;
+                return Ok(NodeCommand {
+                    operation_id: operation.id.clone(),
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation: operation.generation,
+                    fence_token: operation.fence_token,
+                    kind: command_kind,
+                });
+            }
+            if !state.nodes.iter().any(|entry| entry.id == node.0) {
+                return Err(ControlError::NodeNotFound(node.clone()));
+            }
+            let sandbox_index = state
+                .sandboxes
+                .iter()
+                .position(|sandbox| {
+                    sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str()
+                })
+                .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            if state.sandboxes[sandbox_index].revision != expected_revision {
+                return Err(ControlError::RevisionConflict {
+                    expected: expected_revision,
+                    actual: state.sandboxes[sandbox_index].revision,
+                });
+            }
+            let (generation, fence_token, operation_kind, command_kind) = {
+                let sandbox = &mut state.sandboxes[sandbox_index];
+                sandbox.assigned_node = Some(node.0.clone());
+                // Re-assignment is also the recovery transition after a
+                // failed node or restore. Keep the public state honest while
+                // the replacement node materializes the runtime.
+                sandbox.observed = SandboxStateWire::Creating;
+                sandbox.fence_token = sandbox.fence_token.saturating_add(1);
+                sandbox.revision = sandbox.revision.saturating_add(1);
+                let (operation_kind, command_kind) = sandbox.checkpoint.as_ref().map_or(
+                    (OperationKind::Start, NodeCommandKind::Start),
+                    |checkpoint| {
+                        (
+                            OperationKind::Restore,
+                            NodeCommandKind::Restore {
+                                checkpoint: checkpoint.clone(),
+                            },
+                        )
+                    },
+                );
+                (
+                    sandbox.runtime_generation,
+                    sandbox.fence_token,
+                    operation_kind,
+                    command_kind,
+                )
+            };
+            let operation_id = state.next_operation_id();
+            let operation = PersistedOperation {
+                id: operation_id.clone(),
+                kind: operation_kind,
+                tenant: key.tenant.clone(),
+                sandbox: key.sandbox.as_str().to_owned(),
+                phase: OperationPhase::Running,
+                generation,
+                fence_token,
+                command: Some(command_kind.clone()),
+                error: None,
+            };
+            state.operations.push(operation);
+            state.idempotency.push(PersistedIdempotency {
+                tenant: key.tenant.clone(),
+                key: idempotency_key.0,
+                operation_id: operation_id.clone(),
+            });
+            Ok(NodeCommand {
+                operation_id,
+                sandbox: key.sandbox.as_str().to_owned(),
+                generation,
+                fence_token,
+                kind: command_kind,
+            })
+        })
+    }
+
+    /// Assigns a sandbox with an existing checkpoint for an explicit restore.
+    ///
+    /// This keeps the public restore operation distinct from a first launch
+    /// while reusing the same node fencing and idempotency path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox has no checkpoint or assignment
+    /// cannot be committed.
+    pub fn restore(
+        &mut self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<NodeCommand, ControlError> {
+        if self.get(key)?.checkpoint.is_none() {
+            return Err(ControlError::MissingCheckpoint(key.clone()));
+        }
+        self.assign_node(key, node, expected_revision, idempotency_key)
+    }
+
+    /// Requests a pause plus memory-and-disk checkpoint on the assigned node.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is not assigned, the revision is
+    /// stale, or the idempotency key conflicts.
+    pub fn pause(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+        checkpoint_id: impl Into<String>,
+    ) -> Result<OperationRef, ControlError> {
+        self.request_node_command(
+            key,
+            expected_revision,
+            idempotency_key,
+            OperationKind::Snapshot,
+            DesiredState::Paused,
+            NodeCommandKind::Snapshot {
+                checkpoint_id: checkpoint_id.into(),
+            },
+        )
+    }
+
+    /// Requests resumption of a paused runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is not assigned, the revision is
+    /// stale, or the idempotency key conflicts.
+    pub fn resume(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<OperationRef, ControlError> {
+        self.request_node_command(
+            key,
+            expected_revision,
+            idempotency_key,
+            OperationKind::Resume,
+            DesiredState::Running,
+            NodeCommandKind::Resume,
+        )
+    }
+
+    /// Requests destruction of a runtime and release of its node resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is not assigned, the revision is
+    /// stale, or the idempotency key conflicts.
+    pub fn destroy(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<OperationRef, ControlError> {
+        self.request_node_command(
+            key,
+            expected_revision,
+            idempotency_key,
+            OperationKind::Destroy,
+            DesiredState::Stopped,
+            NodeCommandKind::Destroy,
+        )
+    }
+
+    /// Applies a node observation, rejecting old assignments before touching state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is unknown, the fence is stale, or
+    /// metadata cannot be committed.
+    pub fn apply_node_event(
+        &mut self,
+        key: &SandboxKey,
+        event: NodeEvent,
+    ) -> Result<SandboxRecord, ControlError> {
+        self.mutate(|state| {
+            let NodeEvent {
+                operation_id,
+                sandbox: event_sandbox,
+                generation,
+                fence_token,
+                observed,
+                checkpoint,
+                error,
+                ..
+            } = event;
+            if event_sandbox != key.sandbox.as_str() {
+                return Err(ControlError::InvalidNodeState(
+                    "node event sandbox does not match the target".into(),
+                ));
+            }
+            let operation_index = state
+                .operations
+                .iter()
+                .position(|operation| operation.id == operation_id)
+                .ok_or_else(|| {
+                    ControlError::InvalidNodeState(
+                        "node event references an unknown operation".into(),
+                    )
+                })?;
+            let operation = &state.operations[operation_index];
+            if operation.tenant != key.tenant || operation.sandbox != key.sandbox.as_str() {
+                return Err(ControlError::InvalidNodeState(
+                    "node event operation does not belong to the target".into(),
+                ));
+            }
+            let sandbox_index = state
+                .sandboxes
+                .iter()
+                .position(|sandbox| {
+                    sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str()
+                })
+                .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            let public = {
+                let sandbox = &mut state.sandboxes[sandbox_index];
+                if sandbox.runtime_generation != generation || sandbox.fence_token != fence_token {
+                    return Err(ControlError::StaleFence {
+                        expected_generation: sandbox.runtime_generation,
+                        expected_fence: sandbox.fence_token,
+                    });
+                }
+                if operation.phase == OperationPhase::Succeeded
+                    || operation.phase == OperationPhase::Failed
+                {
+                    return sandbox.to_public();
+                }
+                sandbox.observed = observed;
+                if checkpoint.is_some() {
+                    sandbox.checkpoint.clone_from(&checkpoint);
+                }
+                if observed == SandboxStateWire::Stopped && operation.kind == OperationKind::Destroy
+                {
+                    sandbox.assigned_node = None;
+                }
+                sandbox.revision = sandbox.revision.saturating_add(1);
+                sandbox.to_public()?
+            };
+            let operation = &mut state.operations[operation_index];
+            operation.phase = if error.is_some() {
+                OperationPhase::Failed
+            } else {
+                OperationPhase::Succeeded
+            };
+            operation.error = error;
+            Ok(public)
+        })
+    }
+
+    fn request_node_command(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: NodeCommandKind,
+    ) -> Result<OperationRef, ControlError> {
+        self.mutate(|state| {
+            if let Some(existing) = state
+                .idempotency
+                .iter()
+                .find(|entry| entry.tenant == key.tenant && entry.key == idempotency_key.0)
+            {
+                let operation = state
+                    .operations
+                    .iter()
+                    .find(|operation| operation.id == existing.operation_id)
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState("idempotency record has no operation".into())
+                    })?;
+                if operation.kind != kind {
+                    return Err(ControlError::IdempotencyConflict);
+                }
+                let sandbox = find_sandbox(state, key)?;
+                return Ok(OperationRef {
+                    operation_id: operation.id.clone(),
+                    sandbox: sandbox.to_public()?,
+                    operation: operation.to_public()?,
+                    command: operation.command.as_ref().map(|kind| NodeCommand {
+                        operation_id: operation.id.clone(),
+                        sandbox: sandbox.sandbox.clone(),
+                        generation: operation.generation,
+                        fence_token: operation.fence_token,
+                        kind: kind.clone(),
+                    }),
+                    replayed: true,
+                });
+            }
+            let sandbox_index = state
+                .sandboxes
+                .iter()
+                .position(|sandbox| {
+                    sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str()
+                })
+                .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            if state.sandboxes[sandbox_index].revision != expected_revision {
+                return Err(ControlError::RevisionConflict {
+                    expected: expected_revision,
+                    actual: state.sandboxes[sandbox_index].revision,
+                });
+            }
+            if !command_is_valid_for_state(&command_kind, state.sandboxes[sandbox_index].observed) {
+                return Err(ControlError::InvalidNodeState(
+                    "requested node operation is incompatible with observed sandbox state".into(),
+                ));
+            }
+            let sandbox_name = state.sandboxes[sandbox_index].sandbox.clone();
+            let (generation, fence_token) = {
+                let sandbox = &mut state.sandboxes[sandbox_index];
+                if sandbox.assigned_node.is_none() {
+                    return Err(ControlError::InvalidNodeState(
+                        "sandbox has not been assigned to a node".into(),
+                    ));
+                }
+                sandbox.desired = desired;
+                sandbox.revision = sandbox.revision.saturating_add(1);
+                (sandbox.runtime_generation, sandbox.fence_token)
+            };
+            let operation_id = state.next_operation_id();
+            let operation = PersistedOperation {
+                id: operation_id.clone(),
+                kind,
+                tenant: key.tenant.clone(),
+                sandbox: sandbox_name,
+                phase: OperationPhase::Running,
+                generation,
+                fence_token,
+                command: Some(command_kind.clone()),
+                error: None,
+            };
+            state.operations.push(operation.clone());
+            state.idempotency.push(PersistedIdempotency {
+                tenant: key.tenant.clone(),
+                key: idempotency_key.0,
+                operation_id: operation_id.clone(),
+            });
+            let sandbox = &state.sandboxes[sandbox_index];
+            Ok(OperationRef {
+                operation_id: operation_id.clone(),
+                sandbox: sandbox.to_public()?,
+                operation: operation.to_public()?,
+                command: Some(NodeCommand {
+                    operation_id,
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation,
+                    fence_token,
+                    kind: command_kind,
+                }),
+                replayed: false,
+            })
+        })
+    }
+
+    /// Renews a lease explicitly. Expired soft leases may be renewed before the
+    /// hard deadline, while a hard-expired sandbox remains terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the revision is stale, the extension is invalid,
+    /// the hard deadline has passed, or metadata cannot be committed.
+    pub fn renew_lease(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        if extension_ms == 0 {
+            return Err(ControlError::InvalidSpec(
+                "lease extension must be greater than zero".into(),
+            ));
+        }
+        self.mutate(|state| {
+            let sandbox = find_sandbox_mut(state, key)?;
+            if sandbox.revision != expected_revision {
+                return Err(ControlError::RevisionConflict {
+                    expected: expected_revision,
+                    actual: sandbox.revision,
+                });
+            }
+            sandbox.lease.renew(extension_ms, now_unix_ms)?;
+            sandbox.last_activity_unix_ms = now_unix_ms;
+            sandbox.revision = sandbox.revision.saturating_add(1);
+            sandbox.to_public()
+        })
+    }
+
+    /// Creates a metadata-only child from a checkpoint. The artifact reference
+    /// is shared and the child gets an independent runtime generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source has no checkpoint, the child exists, or
+    /// metadata cannot be committed.
+    pub fn fork(
+        &mut self,
+        source: &SandboxKey,
+        child: SandboxKey,
+        idempotency_key: IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> Result<OperationRef, ControlError> {
+        self.mutate(|state| {
+            if let Some(existing) = state
+                .idempotency
+                .iter()
+                .find(|entry| entry.tenant == child.tenant && entry.key == idempotency_key.0)
+            {
+                let operation = state
+                    .operations
+                    .iter()
+                    .find(|operation| operation.id == existing.operation_id)
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState(
+                            "fork idempotency record has no operation".into(),
+                        )
+                    })?;
+                let sandbox = state
+                    .sandboxes
+                    .iter()
+                    .find(|sandbox| {
+                        sandbox.tenant == child.tenant && sandbox.sandbox == child.sandbox.as_str()
+                    })
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState(
+                            "fork idempotency record has no sandbox".into(),
+                        )
+                    })?;
+                return Ok(OperationRef {
+                    operation_id: operation.id.clone(),
+                    sandbox: sandbox.to_public()?,
+                    operation: operation.to_public()?,
+                    command: operation.command.as_ref().map(|kind| NodeCommand {
+                        operation_id: operation.id.clone(),
+                        sandbox: sandbox.sandbox.clone(),
+                        generation: operation.generation,
+                        fence_token: operation.fence_token,
+                        kind: kind.clone(),
+                    }),
+                    replayed: true,
+                });
+            }
+            if state.sandboxes.iter().any(|entry| {
+                entry.tenant == child.tenant && entry.sandbox == child.sandbox.as_str()
+            }) {
+                return Err(ControlError::AlreadyExists(child.clone()));
+            }
+            // Forked runtimes use the child sandbox identifier for local
+            // writable layers, pins, and remote checkpoint namespaces. Do
+            // not allow a cross-tenant child to alias an existing namespace.
+            if state
+                .sandboxes
+                .iter()
+                .any(|entry| entry.sandbox == child.sandbox.as_str())
+            {
+                return Err(ControlError::AlreadyExists(child.clone()));
+            }
+            let source_record = find_sandbox(state, source)?.clone();
+            let checkpoint = source_record
+                .checkpoint
+                .clone()
+                .ok_or_else(|| ControlError::MissingCheckpoint(source.clone()))?;
+            let operation_id = state.next_operation_id();
+            let mut child_record = source_record;
+            child.tenant.clone_into(&mut child_record.tenant);
+            child.sandbox.as_str().clone_into(&mut child_record.sandbox);
+            child_record.observed = SandboxStateWire::Creating;
+            child_record.desired = DesiredState::Running;
+            child_record.runtime_generation = child_record.runtime_generation.saturating_add(1);
+            child_record.fence_token = 0;
+            child_record.assigned_node = None;
+            child_record.revision = 1;
+            child_record.checkpoint = Some(checkpoint);
+            child_record.lease = LeaseRecord::from_spec(&child_record.spec.to_spec()?, now_unix_ms);
+            child_record.last_activity_unix_ms = now_unix_ms;
+            let operation = PersistedOperation {
+                id: operation_id.clone(),
+                kind: OperationKind::Fork,
+                tenant: child.tenant.clone(),
+                sandbox: child.sandbox.as_str().to_owned(),
+                // Fork is a metadata operation. The child runtime restore is
+                // a separate assignment operation, so the fork itself is
+                // complete once the durable child reference is committed.
+                phase: OperationPhase::Succeeded,
+                generation: child_record.runtime_generation,
+                fence_token: 0,
+                command: None,
+                error: None,
+            };
+            state.sandboxes.push(child_record.clone());
+            state.operations.push(operation.clone());
+            state.idempotency.push(PersistedIdempotency {
+                tenant: child.tenant,
+                key: idempotency_key.0,
+                operation_id: operation_id.clone(),
+            });
+            Ok(OperationRef {
+                operation_id,
+                sandbox: child_record.to_public()?,
+                operation: operation.to_public()?,
+                command: None,
+                replayed: false,
+            })
+        })
+    }
+
+    /// Returns a public sandbox record after a restart or a remote read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is unknown or metadata cannot be read.
+    pub fn get(&self, key: &SandboxKey) -> Result<SandboxRecord, ControlError> {
+        find_sandbox(&self.store.load()?.normalized(), key)?.to_public()
+    }
+
+    /// Returns running sandboxes whose idle policy has reached its pause
+    /// deadline. A controller turns these records into normal pause operations
+    /// so the lifecycle remains fenced and auditable.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store or serialization error when metadata cannot be read.
+    pub fn autopause_due(&self, now_unix_ms: u64) -> Result<Vec<SandboxRecord>, ControlError> {
+        self.store
+            .load()?
+            .normalized()
+            .sandboxes
+            .iter()
+            .filter(|sandbox| {
+                sandbox.policy.autopause.enabled
+                    && sandbox.observed == SandboxStateWire::Running
+                    && now_unix_ms
+                        >= sandbox
+                            .last_activity_unix_ms
+                            .saturating_add(sandbox.policy.autopause.idle_ttl_ms)
+                    && !sandbox.lease.is_hard_expired_at(now_unix_ms)
+            })
+            .map(PersistedSandbox::to_public)
+            .collect()
+    }
+
+    /// Converts autopause candidates whose grace period has elapsed into
+    /// ordinary, idempotent pause operations.
+    ///
+    /// The idle deadline and the grace deadline are deliberately separate.
+    /// [`Self::autopause_due`] exposes candidates at the idle deadline for
+    /// observability and renewal, while this method is the controller action
+    /// that creates a checkpoint only after the grace window closes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or persistence error when a candidate cannot be
+    /// converted into a fenced pause operation.
+    pub fn reconcile_autopause(
+        &mut self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<OperationRef>, ControlError> {
+        let candidates = self.autopause_due(now_unix_ms)?;
+        let mut operations = Vec::new();
+        for sandbox in candidates {
+            if sandbox.assigned_node.is_none() {
+                continue;
+            }
+            let grace_deadline = sandbox
+                .last_activity_unix_ms
+                .saturating_add(sandbox.policy.autopause.idle_ttl_ms)
+                .saturating_add(sandbox.policy.autopause.grace_period_ms);
+            if now_unix_ms < grace_deadline {
+                continue;
+            }
+            let checkpoint_id = format!(
+                "autopause-{}-{}",
+                sandbox.key.sandbox, sandbox.last_activity_unix_ms
+            );
+            let idempotency_key = IdempotencyKey::new(format!(
+                "autopause-{}-{}",
+                sandbox.key.sandbox, sandbox.last_activity_unix_ms
+            ))?;
+            operations.push(self.pause(
+                &sandbox.key,
+                sandbox.revision,
+                idempotency_key,
+                checkpoint_id,
+            )?);
+        }
+        Ok(operations)
+    }
+
+    fn mutate<T>(
+        &mut self,
+        mutation: impl FnOnce(&mut ControlState) -> Result<T, ControlError>,
+    ) -> Result<T, ControlError> {
+        let before = self.store.load()?.normalized();
+        let mut state = before.clone();
+        let result = mutation(&mut state)?;
+        append_operation_audits(&before, &mut state);
+        state.version = STATE_VERSION;
+        state.store_revision = state.store_revision.saturating_add(1);
+        self.store.save(&state)?;
+        Ok(result)
+    }
+}
+
+fn append_operation_audits(before: &ControlState, state: &mut ControlState) {
+    let now = unix_now_ms();
+    let mut changes = Vec::new();
+    for operation in &state.operations {
+        let previous = before
+            .operations
+            .iter()
+            .find(|candidate| candidate.id == operation.id);
+        if previous.is_none() {
+            changes.push((
+                operation.tenant.clone(),
+                operation.sandbox.clone(),
+                format!("operation.{:?}.requested", operation.kind).to_ascii_lowercase(),
+                operation.id.clone(),
+                json!({"phase": operation.phase}),
+            ));
+        } else if previous.is_some_and(|candidate| {
+            candidate.phase != operation.phase || candidate.error != operation.error
+        }) {
+            changes.push((
+                operation.tenant.clone(),
+                operation.sandbox.clone(),
+                format!("operation.{:?}.transitioned", operation.kind).to_ascii_lowercase(),
+                operation.id.clone(),
+                json!({"phase": operation.phase, "error": operation.error}),
+            ));
+        }
+    }
+    for (tenant, sandbox, action, operation_id, details) in changes {
+        state.next_sequence = state.next_sequence.saturating_add(1);
+        state.audit_events.push(AuditEvent {
+            event_id: format!("audit-{}", state.next_sequence),
+            at_unix_ms: now,
+            tenant,
+            sandbox,
+            action,
+            actor: "control-plane".into(),
+            operation_id: Some(operation_id),
+            details,
+        });
+    }
+}
+
+impl ControlState {
+    fn next_operation_id(&mut self) -> String {
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        format!("op-{}", self.next_sequence)
+    }
+}
+
+impl PersistedSandbox {
+    fn new(key: &SandboxKey, spec: &SandboxSpec, now: u64, policy: SandboxPolicy) -> Self {
+        Self {
+            tenant: key.tenant.clone(),
+            sandbox: key.sandbox.as_str().to_owned(),
+            spec: PersistedSpec::from_spec(spec),
+            desired: DesiredState::Running,
+            observed: SandboxStateWire::Creating,
+            runtime_generation: 1,
+            fence_token: 0,
+            assigned_node: None,
+            checkpoint: None,
+            lease: LeaseRecord::from_spec(spec, now),
+            revision: 1,
+            policy,
+            last_activity_unix_ms: now,
+        }
+    }
+
+    fn to_public(&self) -> Result<SandboxRecord, ControlError> {
+        let sandbox = SandboxId::new(self.sandbox.clone())
+            .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?;
+        let assigned_node = self.assigned_node.clone().map(NodeId::new).transpose()?;
+        Ok(SandboxRecord {
+            key: SandboxKey::new(self.tenant.clone(), sandbox)?,
+            spec: self.spec.to_spec()?,
+            desired: self.desired,
+            observed: self.observed.into(),
+            runtime_generation: self.runtime_generation,
+            fence_token: self.fence_token,
+            assigned_node,
+            checkpoint: self.checkpoint.clone(),
+            lease: self.lease.clone(),
+            revision: self.revision,
+            policy: self.policy.clone(),
+            last_activity_unix_ms: self.last_activity_unix_ms,
+        })
+    }
+}
+
+impl PersistedSpec {
+    fn from_spec(spec: &SandboxSpec) -> Self {
+        Self {
+            image_ref: spec.image_ref.clone(),
+            vcpu_count: spec.vcpu_count,
+            memory_mib: spec.memory_mib,
+            hard_ttl_ms: spec.hard_ttl.map(duration_ms),
+            lease_ttl_ms: spec.lease_ttl.map(duration_ms),
+            renewal_window_ms: duration_ms(spec.renewal_window),
+        }
+    }
+
+    fn to_spec(&self) -> Result<SandboxSpec, ControlError> {
+        let spec = SandboxSpec {
+            image_ref: self.image_ref.clone(),
+            vcpu_count: self.vcpu_count,
+            memory_mib: self.memory_mib,
+            hard_ttl: self.hard_ttl_ms.map(std::time::Duration::from_millis),
+            lease_ttl: self.lease_ttl_ms.map(std::time::Duration::from_millis),
+            renewal_window: std::time::Duration::from_millis(self.renewal_window_ms),
+        };
+        spec.validate()
+            .map_err(|error| ControlError::InvalidSpec(error.to_string()))?;
+        Ok(spec)
+    }
+}
+
+fn duration_ms(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl PersistedOperation {
+    fn to_public(&self) -> Result<Operation, ControlError> {
+        Ok(Operation {
+            id: self.id.clone(),
+            kind: self.kind,
+            sandbox: SandboxKey::new(
+                self.tenant.clone(),
+                SandboxId::new(self.sandbox.clone())
+                    .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
+            )?,
+            phase: self.phase,
+            generation: self.generation,
+            fence_token: self.fence_token,
+            error: self.error.clone(),
+        })
+    }
+}
+
+fn find_sandbox<'a>(
+    state: &'a ControlState,
+    key: &SandboxKey,
+) -> Result<&'a PersistedSandbox, ControlError> {
+    state
+        .sandboxes
+        .iter()
+        .find(|sandbox| sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str())
+        .ok_or_else(|| ControlError::NotFound(key.clone()))
+}
+
+fn find_sandbox_mut<'a>(
+    state: &'a mut ControlState,
+    key: &SandboxKey,
+) -> Result<&'a mut PersistedSandbox, ControlError> {
+    state
+        .sandboxes
+        .iter_mut()
+        .find(|sandbox| sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str())
+        .ok_or_else(|| ControlError::NotFound(key.clone()))
+}
+
+fn command_is_valid_for_state(command: &NodeCommandKind, observed: SandboxStateWire) -> bool {
+    match command {
+        NodeCommandKind::Pause | NodeCommandKind::Snapshot { .. } => {
+            observed == SandboxStateWire::Running
+        }
+        NodeCommandKind::Resume => observed == SandboxStateWire::Paused,
+        NodeCommandKind::Destroy => {
+            matches!(
+                observed,
+                SandboxStateWire::Running | SandboxStateWire::Paused
+            )
+        }
+        NodeCommandKind::Start | NodeCommandKind::Restore { .. } => {
+            observed == SandboxStateWire::Creating
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn key(tenant: &str, sandbox: &str) -> SandboxKey {
+        SandboxKey::new(tenant, SandboxId::new(sandbox).expect("valid id")).expect("valid key")
+    }
+
+    fn spec() -> SandboxSpec {
+        SandboxSpec {
+            image_ref: "oci://example/base".into(),
+            vcpu_count: 2,
+            memory_mib: 512,
+            hard_ttl: Some(Duration::from_secs(60)),
+            lease_ttl: Some(Duration::from_secs(20)),
+            renewal_window: Duration::from_secs(5),
+        }
+    }
+
+    fn create<S: ControlStore>(plane: &mut ControlPlane<S>) -> OperationRef {
+        plane
+            .create(CreateRequest {
+                key: key("t1", "s1"),
+                spec: spec(),
+                idempotency_key: IdempotencyKey::new("create-1").expect("valid key"),
+                now_unix_ms: 100,
+            })
+            .expect("create")
+    }
+
+    #[test]
+    fn create_is_idempotent_and_persists() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let first = create(&mut plane);
+        let second = plane
+            .create(CreateRequest {
+                key: key("t1", "s1"),
+                spec: spec(),
+                idempotency_key: IdempotencyKey::new("create-1").expect("valid key"),
+                now_unix_ms: 200,
+            })
+            .expect("replay");
+        assert!(!first.replayed);
+        assert!(second.replayed);
+        assert_eq!(first.operation_id, second.operation_id);
+        assert_eq!(plane.state().expect("state").sandboxes.len(), 1);
+    }
+
+    #[test]
+    fn sandbox_id_namespace_is_global_across_tenants() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        create(&mut plane);
+        let error = plane
+            .create(CreateRequest {
+                key: key("t2", "s1"),
+                spec: spec(),
+                idempotency_key: IdempotencyKey::new("create-t2-s1").expect("valid key"),
+                now_unix_ms: 100,
+            })
+            .expect_err("a node-visible sandbox id must not alias another tenant");
+        assert!(matches!(error, ControlError::AlreadyExists(key) if key.tenant == "t2"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn policy_is_durable_and_autopause_is_detectable() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let policy = SandboxPolicy {
+            autopause: AutopausePolicy {
+                enabled: true,
+                idle_ttl_ms: 50,
+                grace_period_ms: 10,
+            },
+            network: NetworkPolicy {
+                default_ingress: NetworkAction::Deny,
+                default_egress: NetworkAction::Allow,
+                rules: vec![NetworkRule {
+                    direction: NetworkDirection::Egress,
+                    action: NetworkAction::Allow,
+                    cidr: "10.0.0.0/8".into(),
+                    port_start: 443,
+                    port_end: 443,
+                    protocol: "tcp".into(),
+                }],
+            },
+            vaults: vec![VaultRef {
+                name: "runtime".into(),
+                secret_ref: "secret/data/runtime".into(),
+                mount_path: "/run/secrets/runtime".into(),
+                read_only: true,
+            }],
+            mounts: vec![MountSpec {
+                name: "workspace".into(),
+                source: "oss://bucket/workspace".into(),
+                mount_path: "/workspace".into(),
+                read_only: false,
+            }],
+        };
+        let created = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: key("t1", "s1"),
+                    spec: spec(),
+                    idempotency_key: IdempotencyKey::new("create-policy").expect("key"),
+                    now_unix_ms: 100,
+                },
+                policy.clone(),
+            )
+            .expect("create");
+        assert_eq!(created.sandbox.policy, policy);
+        let node = NodeId::new("node-a").expect("node");
+        plane
+            .heartbeat(node.clone(), 4, 4096, 100)
+            .expect("heartbeat");
+        let assignment = plane
+            .assign_node(
+                &key("t1", "s1"),
+                &node,
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-policy").expect("key"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event(
+                &key("t1", "s1"),
+                NodeEvent {
+                    operation_id: assignment.operation_id,
+                    sandbox: "s1".into(),
+                    generation: assignment.generation,
+                    fence_token: assignment.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+            )
+            .expect("running");
+        assert_eq!(plane.autopause_due(149).expect("due").len(), 0);
+        assert_eq!(plane.autopause_due(150).expect("due").len(), 1);
+        assert_eq!(
+            plane
+                .reconcile_autopause(150)
+                .expect("grace window remains open")
+                .len(),
+            0
+        );
+        let autopause = plane.reconcile_autopause(160).expect("autopause operation");
+        assert_eq!(autopause.len(), 1);
+        assert_eq!(autopause[0].operation.kind, OperationKind::Snapshot);
+        assert!(
+            plane
+                .reconcile_autopause(161)
+                .expect("autopause is idempotent while pending")
+                .iter()
+                .all(|operation| operation.replayed)
+        );
+        let audit = plane
+            .record_audit(
+                "t1",
+                "s1",
+                "autopause_due",
+                "controller",
+                150,
+                None,
+                serde_json::json!({"grace_period_ms": 10}),
+            )
+            .expect("audit");
+        assert_eq!(
+            plane.audit_events().expect("audit list").last(),
+            Some(&audit)
+        );
+    }
+
+    #[test]
+    fn policy_validation_rejects_unsafe_mount_and_autopause_values() {
+        let mut invalid = SandboxPolicy::default();
+        invalid.autopause.enabled = true;
+        assert!(invalid.validate().is_err());
+        invalid.autopause.idle_ttl_ms = 1;
+        invalid.mounts.push(MountSpec {
+            name: "workspace".into(),
+            source: "oss://bucket".into(),
+            mount_path: "relative/path".into(),
+            read_only: true,
+        });
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn exec_is_durable_fenced_and_idempotent() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let created = create(&mut plane);
+        let node = NodeId::new("node-a").expect("node");
+        plane
+            .heartbeat(node.clone(), 4, 4096, 100)
+            .expect("heartbeat");
+        let assignment = plane
+            .assign_node(
+                &key("t1", "s1"),
+                &node,
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-1").expect("key"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event(
+                &key("t1", "s1"),
+                NodeEvent {
+                    operation_id: assignment.operation_id,
+                    sandbox: "s1".into(),
+                    generation: assignment.generation,
+                    fence_token: assignment.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+            )
+            .expect("running event");
+        let request = ExecRequest {
+            request_id: 7,
+            program: "/bin/echo".into(),
+            args: vec!["hello".into()],
+            cwd: None,
+        };
+        let operation = plane
+            .exec(
+                &key("t1", "s1"),
+                3,
+                IdempotencyKey::new("exec-1").expect("key"),
+                request.clone(),
+            )
+            .expect("exec");
+        assert!(!operation.replayed);
+        assert_eq!(plane.pending_node_execs(&node).expect("pending").len(), 1);
+        let replay = plane
+            .exec(
+                &key("t1", "s1"),
+                3,
+                IdempotencyKey::new("exec-1").expect("key"),
+                request,
+            )
+            .expect("replay");
+        assert!(replay.replayed);
+        let result = plane
+            .apply_node_exec_result(
+                &key("t1", "s1"),
+                NodeExecResult {
+                    operation_id: operation.operation_id.clone(),
+                    sandbox: "s1".into(),
+                    generation: operation.request.generation,
+                    fence_token: operation.request.fence_token,
+                    request_id: 7,
+                    stdout: b"hello\n".to_vec(),
+                    stderr: Vec::new(),
+                    exit_code: 0,
+                    error: None,
+                },
+            )
+            .expect("result");
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(plane.pending_node_execs(&node).expect("empty").len(), 0);
+        assert_eq!(plane.state().expect("state").operations.len(), 3);
+    }
+
+    #[test]
+    fn stale_node_event_is_rejected_without_mutating_state() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let created = create(&mut plane);
+        plane
+            .heartbeat(NodeId::new("node-a").expect("node"), 8, 16_384, 100)
+            .expect("heartbeat");
+        let command = plane
+            .assign_node(
+                &key("t1", "s1"),
+                &NodeId::new("node-a").expect("node"),
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-1").expect("key"),
+            )
+            .expect("assign");
+        let stale = NodeEvent {
+            operation_id: command.operation_id.clone(),
+            sandbox: "s1".into(),
+            generation: command.generation,
+            fence_token: command.fence_token.saturating_sub(1),
+            observed: SandboxStateWire::Running,
+            checkpoint: None,
+            error: None,
+        };
+        assert!(matches!(
+            plane.apply_node_event(&key("t1", "s1"), stale),
+            Err(ControlError::StaleFence { .. })
+        ));
+        assert_eq!(
+            plane.get(&key("t1", "s1")).expect("get").observed,
+            SandboxState::Creating
+        );
+    }
+
+    #[test]
+    fn assignment_and_pause_requests_are_idempotent() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let created = create(&mut plane);
+        plane
+            .heartbeat(NodeId::new("node-a").expect("node"), 8, 16_384, 100)
+            .expect("heartbeat");
+        let node = NodeId::new("node-a").expect("node");
+        let assignment = plane
+            .assign_node(
+                &key("t1", "s1"),
+                &node,
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-1").expect("key"),
+            )
+            .expect("assign");
+        let replayed_assignment = plane
+            .assign_node(
+                &key("t1", "s1"),
+                &node,
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-1").expect("key"),
+            )
+            .expect("replay assignment");
+        assert_eq!(assignment, replayed_assignment);
+        let pending = plane
+            .pending_node_commands(&node)
+            .expect("pending commands");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].tenant, "t1");
+        assert_eq!(pending[0].request.command, assignment);
+        plane
+            .apply_node_event(
+                &key("t1", "s1"),
+                NodeEvent {
+                    operation_id: assignment.operation_id.clone(),
+                    sandbox: "s1".into(),
+                    generation: assignment.generation,
+                    fence_token: assignment.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+            )
+            .expect("start event");
+        assert_eq!(
+            plane
+                .pending_node_commands(&node)
+                .expect("no pending commands")
+                .len(),
+            0
+        );
+        let running = plane.get(&key("t1", "s1")).expect("running");
+        let paused = plane
+            .pause(
+                &key("t1", "s1"),
+                running.revision,
+                IdempotencyKey::new("pause-1").expect("key"),
+                "checkpoint-1",
+            )
+            .expect("pause request");
+        let replayed_pause = plane
+            .pause(
+                &key("t1", "s1"),
+                1,
+                IdempotencyKey::new("pause-1").expect("key"),
+                "different-checkpoint",
+            )
+            .expect("replay pause");
+        assert_eq!(paused.operation_id, replayed_pause.operation_id);
+        assert_eq!(paused.command, replayed_pause.command);
+        assert!(replayed_pause.replayed);
+        assert_eq!(paused.sandbox.desired, DesiredState::Paused);
+        assert_eq!(
+            paused.command,
+            Some(NodeCommand {
+                operation_id: paused.operation_id.clone(),
+                sandbox: "s1".into(),
+                generation: 1,
+                fence_token: 1,
+                kind: NodeCommandKind::Snapshot {
+                    checkpoint_id: "checkpoint-1".into(),
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn renewal_stops_at_hard_deadline() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let created = create(&mut plane);
+        let renewed = plane
+            .renew_lease(&key("t1", "s1"), created.sandbox.revision, 100_000, 5_000)
+            .expect("renew before hard deadline");
+        assert_eq!(renewed.lease.expires_at_unix_ms, Some(60_100));
+        assert!(matches!(
+            plane.renew_lease(&key("t1", "s1"), renewed.revision, 1, 60_100),
+            Err(ControlError::LeaseHardExpired)
+        ));
+    }
+
+    #[test]
+    fn fork_shares_checkpoint_reference_and_gets_new_generation() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let created = create(&mut plane);
+        plane
+            .heartbeat(NodeId::new("node-a").expect("node"), 8, 16_384, 100)
+            .expect("heartbeat");
+        let command = plane
+            .assign_node(
+                &key("t1", "s1"),
+                &NodeId::new("node-a").expect("node"),
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-1").expect("key"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event(
+                &key("t1", "s1"),
+                NodeEvent {
+                    operation_id: command.operation_id,
+                    sandbox: "s1".into(),
+                    generation: command.generation,
+                    fence_token: command.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "s1".into(),
+                        checkpoint_id: "cp-1".into(),
+                    }),
+                    error: None,
+                },
+            )
+            .expect("event");
+        let forked = plane
+            .fork(
+                &key("t1", "s1"),
+                key("t1", "s2"),
+                IdempotencyKey::new("fork-1").expect("key"),
+                200,
+            )
+            .expect("fork");
+        assert_eq!(
+            forked.sandbox.checkpoint,
+            Some(CheckpointRef {
+                source_sandbox: "s1".into(),
+                checkpoint_id: "cp-1".into()
+            })
+        );
+        assert_eq!(forked.sandbox.runtime_generation, 2);
+        assert_eq!(forked.sandbox.fence_token, 0);
+        assert_eq!(forked.operation.kind, OperationKind::Fork);
+        assert_eq!(forked.operation.phase, OperationPhase::Succeeded);
+        assert!(forked.command.is_none());
+        let child_command = plane
+            .assign_node(
+                &key("t1", "s2"),
+                &NodeId::new("node-a").expect("node"),
+                forked.sandbox.revision,
+                IdempotencyKey::new("assign-child").expect("key"),
+            )
+            .expect("child assignment");
+        assert!(matches!(
+            child_command.kind,
+            NodeCommandKind::Restore {
+                checkpoint: CheckpointRef {
+                    source_sandbox,
+                    checkpoint_id
+                }
+            } if source_sandbox == "s1" && checkpoint_id == "cp-1"
+        ));
+    }
+
+    #[test]
+    fn cross_tenant_fork_cannot_alias_an_existing_sandbox_namespace() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let created = create(&mut plane);
+        let node = NodeId::new("node-a").expect("node");
+        plane
+            .heartbeat(node.clone(), 8, 16_384, 100)
+            .expect("heartbeat");
+        let command = plane
+            .assign_node(
+                &key("t1", "s1"),
+                &node,
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-source").expect("key"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event(
+                &key("t1", "s1"),
+                NodeEvent {
+                    operation_id: command.operation_id,
+                    sandbox: "s1".into(),
+                    generation: command.generation,
+                    fence_token: command.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "s1".into(),
+                        checkpoint_id: "cp-1".into(),
+                    }),
+                    error: None,
+                },
+            )
+            .expect("checkpoint event");
+        let error = plane
+            .fork(
+                &key("t1", "s1"),
+                key("t2", "s1"),
+                IdempotencyKey::new("fork-t2-s1").expect("key"),
+                200,
+            )
+            .expect_err("a cross-tenant child must not alias the source id");
+        assert!(matches!(error, ControlError::AlreadyExists(key) if key.tenant == "t2"));
+    }
+
+    #[test]
+    fn failed_restore_can_retry_on_another_node_with_a_fresh_fence() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let created = create(&mut plane);
+        let source_node = NodeId::new("node-a").expect("node");
+        let target_node = NodeId::new("node-b").expect("node");
+        plane
+            .heartbeat(source_node.clone(), 8, 16_384, 100)
+            .expect("heartbeat");
+        plane
+            .heartbeat(target_node.clone(), 8, 16_384, 100)
+            .expect("heartbeat");
+        let start = plane
+            .assign_node(
+                &key("t1", "s1"),
+                &source_node,
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-source").expect("key"),
+            )
+            .expect("assign source");
+        plane
+            .apply_node_event(
+                &key("t1", "s1"),
+                NodeEvent {
+                    operation_id: start.operation_id,
+                    sandbox: "s1".into(),
+                    generation: start.generation,
+                    fence_token: start.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "s1".into(),
+                        checkpoint_id: "cp-1".into(),
+                    }),
+                    error: None,
+                },
+            )
+            .expect("checkpoint event");
+        let fork = plane
+            .fork(
+                &key("t1", "s1"),
+                key("t1", "s2"),
+                IdempotencyKey::new("fork-1").expect("key"),
+                200,
+            )
+            .expect("fork");
+        let first_restore = plane
+            .assign_node(
+                &key("t1", "s2"),
+                &target_node,
+                fork.sandbox.revision,
+                IdempotencyKey::new("assign-child-1").expect("key"),
+            )
+            .expect("assign child");
+        plane
+            .apply_node_event(
+                &key("t1", "s2"),
+                NodeEvent {
+                    operation_id: first_restore.operation_id,
+                    sandbox: "s2".into(),
+                    generation: first_restore.generation,
+                    fence_token: first_restore.fence_token,
+                    observed: SandboxStateWire::Failed,
+                    checkpoint: None,
+                    error: Some("target node lost the artifact".into()),
+                },
+            )
+            .expect("failed restore event");
+        let failed = plane.get(&key("t1", "s2")).expect("failed child");
+        assert_eq!(failed.observed, SandboxState::Failed);
+        let retry = plane
+            .assign_node(
+                &key("t1", "s2"),
+                &source_node,
+                failed.revision,
+                IdempotencyKey::new("assign-child-2").expect("key"),
+            )
+            .expect("retry restore");
+        assert!(retry.fence_token > first_restore.fence_token);
+        assert!(matches!(retry.kind, NodeCommandKind::Restore { .. }));
+        assert_eq!(
+            plane.get(&key("t1", "s2")).expect("retrying").observed,
+            SandboxState::Creating
+        );
+    }
+
+    #[test]
+    fn rejects_pause_when_sandbox_is_not_running() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let created = create(&mut plane);
+        plane
+            .heartbeat(NodeId::new("node-a").expect("node"), 8, 16_384, 100)
+            .expect("heartbeat");
+        let node = NodeId::new("node-a").expect("node");
+        let assignment = plane
+            .assign_node(
+                &key("t1", "s1"),
+                &node,
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-1").expect("key"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event(
+                &key("t1", "s1"),
+                NodeEvent {
+                    operation_id: assignment.operation_id,
+                    sandbox: "s1".into(),
+                    generation: assignment.generation,
+                    fence_token: assignment.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+            )
+            .expect("running event");
+        let record = plane.get(&key("t1", "s1")).expect("record");
+        let pause = plane.pause(
+            &key("t1", "s1"),
+            record.revision,
+            IdempotencyKey::new("pause-1").expect("key"),
+            "cp-1",
+        );
+        assert!(pause.is_ok());
+        let pause = pause.expect("pause request");
+        plane
+            .apply_node_event(
+                &key("t1", "s1"),
+                NodeEvent {
+                    operation_id: pause.operation_id,
+                    sandbox: "s1".into(),
+                    generation: pause.operation.generation,
+                    fence_token: pause.operation.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "s1".into(),
+                        checkpoint_id: "cp-1".into(),
+                    }),
+                    error: None,
+                },
+            )
+            .expect("paused event");
+        let record = plane.get(&key("t1", "s1")).expect("record");
+        let duplicate = plane.pause(
+            &key("t1", "s1"),
+            record.revision,
+            IdempotencyKey::new("pause-2").expect("key"),
+            "cp-2",
+        );
+        assert!(duplicate.is_err());
+    }
+
+    #[test]
+    fn destroy_releases_node_assignment_after_stopped_event() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let created = create(&mut plane);
+        let node = NodeId::new("node-a").expect("node");
+        plane
+            .heartbeat(node.clone(), 8, 16_384, 100)
+            .expect("heartbeat");
+        let assignment = plane
+            .assign_node(
+                &key("t1", "s1"),
+                &node,
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-1").expect("key"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event(
+                &key("t1", "s1"),
+                NodeEvent {
+                    operation_id: assignment.operation_id,
+                    sandbox: "s1".into(),
+                    generation: assignment.generation,
+                    fence_token: assignment.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+            )
+            .expect("running event");
+        let running = plane.get(&key("t1", "s1")).expect("running");
+        let destroy = plane
+            .destroy(
+                &key("t1", "s1"),
+                running.revision,
+                IdempotencyKey::new("destroy-1").expect("key"),
+            )
+            .expect("destroy request");
+        plane
+            .apply_node_event(
+                &key("t1", "s1"),
+                NodeEvent {
+                    operation_id: destroy.operation_id,
+                    sandbox: "s1".into(),
+                    generation: destroy.operation.generation,
+                    fence_token: destroy.operation.fence_token,
+                    observed: SandboxStateWire::Stopped,
+                    checkpoint: None,
+                    error: None,
+                },
+            )
+            .expect("stopped event");
+        assert!(
+            plane
+                .get(&key("t1", "s1"))
+                .expect("record")
+                .assigned_node
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn node_restart_fails_closed_and_releases_running_sandboxes() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let created = create(&mut plane);
+        let node = NodeId::new("node-a").expect("node");
+        plane
+            .heartbeat(node.clone(), 8, 16_384, 100)
+            .expect("heartbeat");
+        let assignment = plane
+            .assign_node(
+                &key("t1", "s1"),
+                &node,
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-1").expect("key"),
+            )
+            .expect("assign");
+        let assignment_operation_id = assignment.operation_id.clone();
+        plane
+            .apply_node_event(
+                &key("t1", "s1"),
+                NodeEvent {
+                    operation_id: assignment.operation_id,
+                    sandbox: "s1".into(),
+                    generation: assignment.generation,
+                    fence_token: assignment.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+            )
+            .expect("running event");
+        assert_eq!(plane.reconcile_node_restart(&node).expect("reconcile"), 1);
+        let record = plane.get(&key("t1", "s1")).expect("record");
+        assert_eq!(record.observed, SandboxState::Failed);
+        assert_eq!(record.desired, DesiredState::Stopped);
+        assert!(record.assigned_node.is_none());
+        assert!(matches!(
+            plane.apply_node_event(
+                &key("t1", "s1"),
+                NodeEvent {
+                    operation_id: assignment_operation_id,
+                    sandbox: "s1".into(),
+                    generation: 1,
+                    fence_token: 1,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+            ),
+            Err(ControlError::StaleFence { .. })
+        ));
+    }
+
+    #[test]
+    fn file_store_recovers_state_after_reopen() {
+        let path = std::env::temp_dir().join(format!("mabox-control-{}.json", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let mut plane = ControlPlane::new(FileStore::new(&path));
+        create(&mut plane);
+        let reopened = ControlPlane::new(FileStore::new(&path));
+        assert_eq!(
+            reopened.get(&key("t1", "s1")).expect("recovered").revision,
+            1
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn node_frame_round_trips_apply_request() {
+        let request = NodeApplyRequest {
+            command: NodeCommand {
+                operation_id: "op-1".into(),
+                sandbox: "sandbox-1".into(),
+                generation: 2,
+                fence_token: 3,
+                kind: NodeCommandKind::Start,
+            },
+            spec: NodeSpec::from_spec(&spec()),
+        };
+        let message = NodeWireMessage::Apply(request);
+        let mut bytes = Vec::new();
+        write_node_frame(&mut bytes, &message).expect("frame should encode");
+        let decoded = read_node_frame(&mut bytes.as_slice())
+            .expect("frame should decode")
+            .expect("frame should be present");
+        assert_eq!(decoded, message);
+    }
+
+    #[test]
+    fn node_frame_rejects_oversized_payloads() {
+        let message = NodeWireMessage::Error {
+            message: "x".repeat(MAX_NODE_FRAME_BYTES),
+        };
+        let error = write_node_frame(&mut Vec::new(), &message).expect_err("frame is too large");
+        assert!(matches!(error, NodeWireError::FrameTooLarge(_)));
+    }
+}

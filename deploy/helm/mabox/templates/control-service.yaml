@@ -1,0 +1,22 @@
+{{- if and .Values.control.enabled .Values.control.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "mabox.controlName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+  {{- with .Values.control.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.control.service.type }}
+  selector:
+    {{- include "mabox.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: control
+  ports:
+    - name: control
+      port: {{ .Values.control.port }}
+      targetPort: control
+      protocol: TCP
+{{- end }}

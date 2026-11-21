@@ -1,0 +1,213 @@
+//! Stable domain types shared by the mabox control plane and node agent.
+
+use std::fmt;
+use std::time::Duration;
+
+/// Stable identifier for one sandbox instance.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct SandboxId(String);
+
+impl SandboxId {
+    /// Creates an identifier after rejecting empty or whitespace-only values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidSandboxId`] when the value is empty or contains only
+    /// whitespace.
+    pub fn new(value: impl Into<String>) -> Result<Self, InvalidSandboxId> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(InvalidSandboxId);
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the identifier as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SandboxId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Returned when a sandbox identifier has no usable value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidSandboxId;
+
+impl fmt::Display for InvalidSandboxId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("sandbox id must not be empty")
+    }
+}
+
+impl std::error::Error for InvalidSandboxId {}
+
+/// Lifecycle states exposed by the first public runtime contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SandboxState {
+    Creating,
+    Running,
+    Paused,
+    Stopping,
+    Stopped,
+    Failed,
+}
+
+impl SandboxState {
+    /// Returns whether a lifecycle transition is valid for this state machine.
+    #[must_use]
+    pub fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Creating, Self::Running | Self::Failed)
+                | (Self::Running, Self::Paused | Self::Stopping | Self::Failed)
+                | (Self::Paused, Self::Running | Self::Stopping | Self::Failed)
+                | (Self::Stopping, Self::Stopped | Self::Failed)
+        )
+    }
+}
+
+/// Requested resource and lifecycle parameters for one sandbox.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxSpec {
+    pub image_ref: String,
+    pub vcpu_count: u8,
+    pub memory_mib: u32,
+    pub hard_ttl: Option<Duration>,
+    pub lease_ttl: Option<Duration>,
+    pub renewal_window: Duration,
+}
+
+impl SandboxSpec {
+    /// Validates the parameters that are independent of a runtime backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidSandboxSpec`] when the image reference, CPU count,
+    /// memory size, or hard TTL is invalid.
+    pub fn validate(&self) -> Result<(), InvalidSandboxSpec> {
+        if self.image_ref.trim().is_empty() {
+            return Err(InvalidSandboxSpec::MissingImageRef);
+        }
+        if self.vcpu_count == 0 {
+            return Err(InvalidSandboxSpec::ZeroVcpus);
+        }
+        if self.memory_mib == 0 {
+            return Err(InvalidSandboxSpec::ZeroMemory);
+        }
+        if self.hard_ttl.is_some_and(|ttl| ttl.is_zero()) {
+            return Err(InvalidSandboxSpec::ZeroHardTtl);
+        }
+        if self.lease_ttl.is_some_and(|ttl| ttl.is_zero()) {
+            return Err(InvalidSandboxSpec::ZeroLeaseTtl);
+        }
+        if self.renewal_window.is_zero() {
+            return Err(InvalidSandboxSpec::ZeroRenewalWindow);
+        }
+        if self
+            .lease_ttl
+            .zip(self.hard_ttl)
+            .is_some_and(|(lease_ttl, hard_ttl)| lease_ttl > hard_ttl)
+        {
+            return Err(InvalidSandboxSpec::LeaseExceedsHardTtl);
+        }
+        if self
+            .lease_ttl
+            .is_some_and(|lease_ttl| self.renewal_window > lease_ttl)
+        {
+            return Err(InvalidSandboxSpec::RenewalWindowExceedsLease);
+        }
+        if self
+            .lease_ttl
+            .or(self.hard_ttl)
+            .is_some_and(|ttl| self.renewal_window > ttl)
+        {
+            return Err(InvalidSandboxSpec::RenewalWindowExceedsLease);
+        }
+        Ok(())
+    }
+}
+
+/// Returned when a sandbox specification cannot be accepted by the control plane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidSandboxSpec {
+    MissingImageRef,
+    ZeroVcpus,
+    ZeroMemory,
+    ZeroHardTtl,
+    ZeroLeaseTtl,
+    ZeroRenewalWindow,
+    LeaseExceedsHardTtl,
+    RenewalWindowExceedsLease,
+}
+
+impl fmt::Display for InvalidSandboxSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::MissingImageRef => "image reference must not be empty",
+            Self::ZeroVcpus => "vcpu count must be greater than zero",
+            Self::ZeroMemory => "memory must be greater than zero",
+            Self::ZeroHardTtl => "hard ttl must be greater than zero",
+            Self::ZeroLeaseTtl => "lease ttl must be greater than zero",
+            Self::ZeroRenewalWindow => "renewal window must be greater than zero",
+            Self::LeaseExceedsHardTtl => "lease ttl cannot exceed hard ttl",
+            Self::RenewalWindowExceedsLease => "renewal window cannot exceed lease ttl",
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for InvalidSandboxSpec {}
+
+#[cfg(test)]
+mod tests {
+    use super::{SandboxId, SandboxSpec, SandboxState};
+    use std::time::Duration;
+
+    #[test]
+    fn rejects_empty_ids() {
+        assert!(SandboxId::new("  ").is_err());
+    }
+
+    #[test]
+    fn validates_runtime_independent_spec_fields() {
+        let spec = SandboxSpec {
+            image_ref: "oci://example/base".to_owned(),
+            vcpu_count: 2,
+            memory_mib: 512,
+            hard_ttl: Some(Duration::from_secs(60)),
+            lease_ttl: Some(Duration::from_secs(30)),
+            renewal_window: Duration::from_secs(10),
+        };
+
+        assert!(spec.validate().is_ok());
+    }
+
+    #[test]
+    fn lifecycle_does_not_resume_a_stopped_sandbox() {
+        assert!(!SandboxState::Stopped.can_transition_to(SandboxState::Running));
+        assert!(SandboxState::Paused.can_transition_to(SandboxState::Running));
+    }
+
+    #[test]
+    fn rejects_lease_longer_than_hard_ttl() {
+        let spec = SandboxSpec {
+            image_ref: "oci://example/base".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: Some(Duration::from_secs(10)),
+            lease_ttl: Some(Duration::from_secs(20)),
+            renewal_window: Duration::from_secs(5),
+        };
+
+        assert_eq!(
+            spec.validate(),
+            Err(super::InvalidSandboxSpec::LeaseExceedsHardTtl)
+        );
+    }
+}

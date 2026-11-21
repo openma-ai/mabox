@@ -1,0 +1,17 @@
+{{- if and .Values.control.enabled .Values.control.persistence.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "mabox.controlName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .Values.control.persistence.className }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.control.persistence.size }}
+{{- end }}
+

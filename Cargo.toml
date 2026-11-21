@@ -1,0 +1,24 @@
+[workspace]
+members = [
+    "crates/mabox-core",
+    "crates/mabox-control",
+    "crates/mabox-daemon",
+    "crates/mabox-firecracker",
+    "crates/mabox-guest-agent",
+    "crates/mabox-node",
+    "crates/mabox-protocol",
+    "crates/mabox-storage",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"

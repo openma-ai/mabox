@@ -1,0 +1,15 @@
+[package]
+name = "mabox-guest-agent"
+version = "0.1.0"
+description = "Guest-side command agent for the mabox sandbox runtime"
+readme = "../../README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mabox-protocol = { path = "../mabox-protocol", version = "0.1.0" }
+vsock = "0.5.5"
+
+[lints]
+workspace = true

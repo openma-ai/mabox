@@ -1,0 +1,47 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- if .Values.control.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "mabox.controlName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "mabox.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: control
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    {{- if .Values.networkPolicy.controlIngress }}
+    {{- toYaml .Values.networkPolicy.controlIngress | nindent 4 }}
+    {{- else }}
+    - {}
+    {{- end }}
+  egress:
+    - {}
+---
+{{- end }}
+{{- if .Values.node.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "mabox.nodeName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "mabox.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: node
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    {{- if .Values.networkPolicy.nodeIngress }}
+    {{- toYaml .Values.networkPolicy.nodeIngress | nindent 4 }}
+    {{- else }}
+    - {}
+    {{- end }}
+  egress:
+    - {}
+{{- end }}
+{{- end }}

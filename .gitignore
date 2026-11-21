@@ -1,0 +1,7 @@
+/target/
+.DS_Store
+*.swp
+*.swo
+
+# Local Firecracker state and checkpoints
+.mabox/

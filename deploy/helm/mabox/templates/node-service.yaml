@@ -1,0 +1,23 @@
+{{- if and .Values.node.enabled .Values.node.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "mabox.nodeName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+  {{- with .Values.node.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "mabox.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+  ports:
+    - name: node
+      port: {{ .Values.node.port }}
+      targetPort: node
+      protocol: TCP
+{{- end }}

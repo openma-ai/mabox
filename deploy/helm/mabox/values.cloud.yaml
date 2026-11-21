@@ -1,0 +1,92 @@
+profile: cloud
+
+control:
+  enabled: true
+  replicas: 1
+  image:
+    repository: ghcr.io/mabox-project/mabox-control-server
+  command: ["mabox-control-server"]
+  args: []
+  address: "0.0.0.0:8080"
+  persistence:
+    enabled: true
+    size: 8Gi
+  podSecurityContext:
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+
+node:
+  enabled: true
+  cloudOnly: true
+  image:
+    repository: ghcr.io/mabox-project/mabox-node-agent
+  command: ["mabox-node-agent"]
+  args: ["serve-control"]
+  address: "0.0.0.0:9090"
+  # Cloud runtime artifacts include the static mabox guest agent at this path.
+  # Workload images must carry the same agent contract or override bootArgs.
+  bootArgs: "console=ttyS0 reboot=k panic=1 pci=off init=/usr/local/bin/mabox-guest-agent"
+  service:
+    enabled: false
+  firecrackerBin: /opt/mabox/artifacts/firecracker
+  kernelImage: /opt/mabox/artifacts/vmlinux
+  preflight:
+    enabled: true
+    requireKvm: true
+    requireVsock: true
+    requireTun: false
+  nodeSelector:
+    mabox.io/kvm: "true"
+  controlEndpoint: ""
+
+postgresql:
+  enabled: true
+  # This PVC-backed instance keeps the cloud validation profile one-command
+  # deployable when an explicit password is supplied. Production should set
+  # storage.databaseDsn or storage.existingSecret and disable this instance.
+  # The sentinel deliberately fails Helm validation until CI or a validation
+  # operator supplies a temporary value.
+  password: REPLACE_ME
+
+storage:
+  backend: object
+  objectStore:
+    # Native GCS uses ADC or GKE Workload Identity. S3 and OSS remain optional
+    # compatibility providers.
+    provider: gcs
+    endpoint: https://storage.googleapis.com
+
+objectStore:
+  enabled: false
+
+localStorage:
+  enabled: false
+
+networkPolicy:
+  enabled: true
+  # These same-namespace rules keep the default cloud profile closed to
+  # arbitrary pod ingress. Production gateways should add their own explicit
+  # selector or ipBlock rules.
+  controlIngress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: node
+  nodeIngress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: control
+
+artifacts:
+  enabled: true
+  targets:
+    control: false
+    node: true
+  mode: image
+  image:
+    # Publish an artifact image with firecracker, vmlinux, and rootfs.ext4
+    # under /artifacts. Pin image.digest for production rollouts.
+    repository: ghcr.io/mabox-project/mabox-artifacts
+    tag: 0.1.0

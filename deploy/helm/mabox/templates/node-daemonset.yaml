@@ -1,0 +1,293 @@
+{{- include "mabox.validateStorage" . }}
+{{- include "mabox.validateCloud" . }}
+{{- include "mabox.validateControlTransport" . }}
+{{- if .Values.node.enabled }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "mabox.nodeName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+spec:
+  selector:
+    matchLabels:
+      {{- include "mabox.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: node
+  template:
+    metadata:
+      labels:
+        {{- include "mabox.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: node
+      {{- with .Values.node.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "mabox.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or (and .Values.artifacts.enabled .Values.artifacts.targets.node (eq .Values.artifacts.mode "image")) .Values.node.preflight.enabled }}
+      initContainers:
+        {{- if and .Values.artifacts.enabled .Values.artifacts.targets.node (eq .Values.artifacts.mode "image") }}
+        - name: artifact-loader
+          image: {{ include "mabox.image" (dict "image" .Values.artifacts.image) | quote }}
+          imagePullPolicy: {{ .Values.artifacts.image.pullPolicy }}
+          {{- with .Values.artifacts.loader.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args:
+            {{- if .Values.artifacts.loader.args }}
+            {{- toYaml .Values.artifacts.loader.args | nindent 12 }}
+            {{- else }}
+            - |
+              set -eu
+              source={{ .Values.artifacts.loader.sourcePath | quote }}
+              destination={{ .Values.artifacts.mountPath | quote }}
+              mkdir -p "$destination"
+              test -s "$source/{{ .Values.artifacts.files.firecracker }}"
+              test -s "$source/{{ .Values.artifacts.files.kernel }}"
+              test -s "$source/{{ .Values.artifacts.files.rootfs }}"
+              cp "$source/{{ .Values.artifacts.files.firecracker }}" "$destination/{{ .Values.artifacts.files.firecracker }}"
+              chmod 0755 "$destination/{{ .Values.artifacts.files.firecracker }}"
+              cp "$source/{{ .Values.artifacts.files.kernel }}" "$destination/{{ .Values.artifacts.files.kernel }}"
+              cp "$source/{{ .Values.artifacts.files.rootfs }}" "$destination/{{ .Values.artifacts.files.rootfs }}"
+            {{- end }}
+          {{- with .Values.artifacts.loader.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.artifacts.loader.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: mabox-artifacts
+              mountPath: {{ .Values.artifacts.mountPath }}
+        {{- end }}
+        {{- if .Values.node.preflight.enabled }}
+        - name: kvm-preflight
+          image: {{ include "mabox.image" (dict "image" .Values.node.preflight.image) | quote }}
+          imagePullPolicy: {{ .Values.node.preflight.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              {{- if .Values.node.preflight.requireKvm }}
+              test -r /dev/kvm && test -w /dev/kvm || { echo "mabox requires readable and writable /dev/kvm" >&2; exit 1; }
+              {{- end }}
+              {{- if .Values.node.preflight.requireVsock }}
+              test -r /dev/vhost-vsock && test -w /dev/vhost-vsock || { echo "mabox requires /dev/vhost-vsock" >&2; exit 1; }
+              {{- end }}
+              {{- if .Values.node.preflight.requireTun }}
+              test -r /dev/net/tun && test -w /dev/net/tun || { echo "mabox requires /dev/net/tun" >&2; exit 1; }
+              {{- end }}
+          securityContext:
+            privileged: true
+            allowPrivilegeEscalation: true
+          volumeMounts:
+            - name: dev-kvm
+              mountPath: /dev/kvm
+            {{- if .Values.node.preflight.requireVsock }}
+            - name: dev-vhost-vsock
+              mountPath: /dev/vhost-vsock
+            {{- end }}
+            {{- if .Values.node.preflight.requireTun }}
+            - name: dev-net-tun
+              mountPath: /dev/net/tun
+            {{- end }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: node
+          image: {{ include "mabox.image" (dict "image" .Values.node.image) | quote }}
+          imagePullPolicy: {{ .Values.node.image.pullPolicy }}
+          {{- with .Values.node.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.node.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: MABOX_STATE_DIR
+              value: {{ .Values.node.stateDir | quote }}
+            - name: MABOX_CLOUD_ONLY
+              value: {{ .Values.node.cloudOnly | quote }}
+            - name: MABOX_FIRECRACKER_BIN
+              value: {{ .Values.node.firecrackerBin | quote }}
+            - name: MABOX_KERNEL_IMAGE
+              value: {{ .Values.node.kernelImage | quote }}
+            - name: MABOX_ARTIFACT_ROOTFS
+              value: {{ .Values.artifacts.rootfsMountPath | quote }}
+            - name: MABOX_CONTROL_ENDPOINT
+              # Use the namespace-qualified Service name so the worker does
+              # not depend on a pod's DNS search list. The explicit endpoint
+              # override remains available for gateways or external control
+              # planes.
+              value: {{ default (printf "http://%s.%s.svc:%v" (include "mabox.controlName" .) .Release.Namespace .Values.control.port) .Values.node.controlEndpoint | quote }}
+            - name: MABOX_NODE_ADDR
+              value: {{ .Values.node.address | quote }}
+            - name: MABOX_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: MABOX_NODE_REGISTRATION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mabox.controlSecretName" . }}
+                  key: node-registration-token
+            {{- if .Values.node.bootArgs }}
+            - name: MABOX_BOOT_ARGS
+              value: {{ .Values.node.bootArgs | quote }}
+            {{- end }}
+            - name: MABOX_CONTROL_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mabox.controlSecretName" . }}
+                  key: control-api-token
+            - name: MABOX_STORAGE_BACKEND
+              value: {{ .Values.storage.backend | quote }}
+            - name: MABOX_OBJECT_STORE_ENDPOINT
+              value: {{ .Values.storage.objectStore.endpoint | quote }}
+            - name: MABOX_OBJECT_STORE_PROVIDER
+              value: {{ .Values.storage.objectStore.provider | quote }}
+            - name: MABOX_OBJECT_STORE_BUCKET
+              value: {{ .Values.storage.objectStore.bucket | quote }}
+            - name: MABOX_OBJECT_STORE_REGION
+              value: {{ .Values.storage.objectStore.region | quote }}
+            {{- if .Values.node.lazyMemory.enabled }}
+            - name: MABOX_LAZY_MEMORY_SOCKET
+              value: {{ .Values.node.lazyMemory.socketPath | quote }}
+            - name: MABOX_LAZY_MEMORY_TIMEOUT_MS
+              value: {{ .Values.node.lazyMemory.timeoutMs | quote }}
+            {{- end }}
+            {{- if and .Values.storage.objectStore.credentialsSecret (ne .Values.storage.objectStore.provider "gcs") }}
+            - name: MABOX_OBJECT_STORE_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mabox.objectStoreSecretName" . }}
+                  key: {{ .Values.storage.objectStore.accessKeyIdKey | quote }}
+            - name: MABOX_OBJECT_STORE_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mabox.objectStoreSecretName" . }}
+                  key: {{ .Values.storage.objectStore.secretAccessKeyKey | quote }}
+            {{- if .Values.storage.objectStore.sessionTokenKey }}
+            - name: MABOX_OBJECT_STORE_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mabox.objectStoreSecretName" . }}
+                  key: {{ .Values.storage.objectStore.sessionTokenKey | quote }}
+                  optional: true
+            {{- end }}
+            {{- end }}
+            {{- with .Values.node.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          securityContext:
+            privileged: {{ .Values.node.privileged }}
+            allowPrivilegeEscalation: {{ .Values.node.allowPrivilegeEscalation }}
+            {{- with .Values.node.securityContext }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: node
+              containerPort: {{ .Values.node.port }}
+              protocol: TCP
+          {{- with .Values.node.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: dev-kvm
+              mountPath: /dev/kvm
+            {{- if .Values.node.preflight.requireVsock }}
+            - name: dev-vhost-vsock
+              mountPath: /dev/vhost-vsock
+            {{- end }}
+            {{- if .Values.node.preflight.requireTun }}
+            - name: dev-net-tun
+              mountPath: /dev/net/tun
+            {{- end }}
+            {{- if .Values.node.lazyMemory.enabled }}
+            - name: dev-ublk-control
+              mountPath: /dev/ublk-control
+            - name: lazy-memory-socket
+              mountPath: {{ .Values.node.lazyMemory.mountPath }}
+            {{- end }}
+            - name: mabox-state
+              mountPath: {{ .Values.node.stateDir }}
+            {{- if and .Values.artifacts.enabled .Values.artifacts.targets.node }}
+            - name: mabox-artifacts
+              mountPath: {{ .Values.artifacts.mountPath }}
+              readOnly: true
+            - name: mabox-artifacts
+              mountPath: {{ .Values.artifacts.rootfsMountPath }}
+              subPath: {{ .Values.artifacts.files.rootfs }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: dev-kvm
+          hostPath:
+            path: /dev/kvm
+            type: CharDevice
+        {{- if .Values.node.preflight.requireVsock }}
+        - name: dev-vhost-vsock
+          hostPath:
+            path: /dev/vhost-vsock
+            type: CharDevice
+        {{- end }}
+        {{- if .Values.node.preflight.requireTun }}
+        - name: dev-net-tun
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice
+        {{- end }}
+        {{- if .Values.node.lazyMemory.enabled }}
+        - name: dev-ublk-control
+          hostPath:
+            path: /dev/ublk-control
+            type: CharDevice
+        - name: lazy-memory-socket
+          hostPath:
+            path: {{ .Values.node.lazyMemory.hostPath }}
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if and .Values.artifacts.enabled .Values.artifacts.targets.node }}
+        - name: mabox-artifacts
+          {{- if eq .Values.artifacts.mode "image" }}
+          emptyDir: {}
+          {{- else }}
+          hostPath:
+            path: {{ .Values.artifacts.hostPath.path }}
+            type: {{ .Values.artifacts.hostPath.type }}
+          {{- end }}
+        {{- end }}
+        - name: mabox-state
+          {{- if .Values.node.localStorage.enabled }}
+          hostPath:
+            path: {{ .Values.node.localStorage.hostPath }}
+            type: {{ .Values.node.localStorage.type }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      nodeSelector:
+        {{- toYaml .Values.node.nodeSelector | nindent 8 }}
+      {{- with .Values.node.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

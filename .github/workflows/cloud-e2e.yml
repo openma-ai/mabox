@@ -1,0 +1,107 @@
+name: Cloud semantic E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: GCP project id
+        required: true
+        type: string
+      zone:
+        description: GKE zone
+        required: true
+        default: us-central1-a
+        type: string
+      control_image_repository:
+        description: Published control-server image repository
+        required: true
+        type: string
+      node_image_repository:
+        description: Published node-agent image repository
+        required: true
+        type: string
+      artifact_image_repository:
+        description: Published Firecracker artifact image repository
+        required: true
+        type: string
+      object_store_endpoint:
+        description: S3-compatible endpoint reachable from GKE
+        required: true
+        type: string
+      object_store_provider:
+        description: Object store provider
+        required: true
+        default: s3
+        type: string
+      object_store_bucket:
+        description: Artifact bucket
+        required: true
+        default: mabox
+        type: string
+      object_store_region:
+        description: Object store region
+        required: true
+        default: us-central1
+        type: string
+      gcs_service_account:
+        description: Optional GCP service account email for native GCS Workload Identity
+        required: false
+        default: ""
+        type: string
+      object_store_credentials_secret:
+        description: Optional existing Kubernetes Secret name for object-store credentials
+        required: false
+        default: ""
+        type: string
+      keep_resources:
+        description: Keep the cluster and namespace for debugging
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  gke:
+    name: GKE Firecracker cloud lifecycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MABOX_GCP_PROJECT: ${{ inputs.project }}
+      MABOX_GKE_ZONE: ${{ inputs.zone }}
+      MABOX_CONTROL_IMAGE_REPOSITORY: ${{ inputs.control_image_repository }}
+      MABOX_NODE_IMAGE_REPOSITORY: ${{ inputs.node_image_repository }}
+      MABOX_ARTIFACT_IMAGE_REPOSITORY: ${{ inputs.artifact_image_repository }}
+      MABOX_OBJECT_STORE_ENDPOINT: ${{ inputs.object_store_endpoint }}
+      MABOX_OBJECT_STORE_PROVIDER: ${{ inputs.object_store_provider }}
+      MABOX_OBJECT_STORE_BUCKET: ${{ inputs.object_store_bucket }}
+      MABOX_OBJECT_STORE_REGION: ${{ inputs.object_store_region }}
+      MABOX_GCS_SERVICE_ACCOUNT: ${{ inputs.gcs_service_account }}
+      MABOX_OBJECT_STORE_CREDENTIALS_SECRET: ${{ inputs.object_store_credentials_secret }}
+      MABOX_OBJECT_STORE_ACCESS_KEY_ID: ${{ secrets.MABOX_OBJECT_STORE_ACCESS_KEY_ID }}
+      MABOX_OBJECT_STORE_SECRET_ACCESS_KEY: ${{ secrets.MABOX_OBJECT_STORE_SECRET_ACCESS_KEY }}
+      MABOX_OBJECT_STORE_SESSION_TOKEN: ${{ secrets.MABOX_OBJECT_STORE_SESSION_TOKEN }}
+      MABOX_GKE_KEEP_RESOURCES: ${{ inputs.keep_resources }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+        with:
+          install_components: kubectl
+      - uses: azure/setup-helm@v4
+        with:
+          version: v4.3.2
+      - name: Run cloud lifecycle
+        run: scripts/ci.sh gke-e2e
+      - name: Upload cloud evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mabox-gke-evidence
+          path: target/evidence/gke/
+          if-no-files-found: warn

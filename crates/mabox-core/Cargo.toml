@@ -1,0 +1,11 @@
+[package]
+name = "mabox-core"
+version = "0.1.0"
+description = "Core lifecycle types for the mabox sandbox runtime"
+readme = "../../README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

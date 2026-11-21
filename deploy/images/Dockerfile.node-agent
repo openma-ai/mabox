@@ -1,0 +1,21 @@
+FROM rust:1.100-bookworm AS build
+ARG AWS_LC_SYS_NO_ASM=0
+ENV AWS_LC_SYS_NO_ASM=${AWS_LC_SYS_NO_ASM}
+WORKDIR /src
+COPY . .
+RUN if [ "${AWS_LC_SYS_NO_ASM}" = "1" ]; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends cmake \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+RUN cargo build --release --locked -p mabox-node --bin mabox-node-agent
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/mabox-node-agent /usr/local/bin/mabox-node-agent
+USER 0:0
+EXPOSE 9090
+ENTRYPOINT ["/usr/local/bin/mabox-node-agent"]
+

@@ -1,0 +1,219 @@
+profile: singleNode
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+control:
+  enabled: true
+  replicas: 1
+  image:
+    repository: ghcr.io/mabox-project/mabox-daemon
+    tag: 0.1.0
+    digest: ""
+    pullPolicy: IfNotPresent
+  # The current native daemon exposes stdio and Unix-socket modes. Cloud
+  # control-server images can replace this command without changing the chart.
+  command: ["mabox-daemon"]
+  args: ["stdio"]
+  port: 8080
+  address: "0.0.0.0:8080"
+  stateDir: /var/lib/mabox
+  firecrackerBin: /usr/local/bin/firecracker
+  kernelImage: /var/lib/mabox/vmlinux
+  hostStatePath: /var/lib/mabox
+  persistence:
+    enabled: false
+    size: 8Gi
+    className: ""
+  service:
+    enabled: true
+    type: ClusterIP
+    annotations: {}
+  env: []
+  resources: {}
+  podAnnotations: {}
+  podSecurityContext: {}
+  securityContext: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+node:
+  enabled: true
+  # Cloud profiles set this to true. A cloud worker refuses the local storage
+  # backend so a missing remote artifact configuration cannot silently degrade
+  # durability.
+  cloudOnly: false
+  image:
+    repository: ghcr.io/mabox-project/mabox-node-agent
+    tag: 0.1.0
+    digest: ""
+    pullPolicy: IfNotPresent
+  command: ["mabox-node-agent"]
+  args: ["serve-framed-stdio"]
+  controlEndpoint: ""
+  address: "0.0.0.0:9090"
+  port: 9090
+  bootArgs: ""
+  service:
+    enabled: true
+    annotations: {}
+  # Optional worker-side policy hook environment. Set MABOX_NETWORK_HOOK,
+  # MABOX_VAULT_HOOK, or MABOX_MOUNT_HOOK when the corresponding adapter is
+  # installed in the node image or mounted into the worker.
+  env: []
+  firecrackerBin: /usr/local/bin/firecracker
+  kernelImage: /var/lib/mabox/vmlinux
+  nodeIdFromName: true
+  stateDir: /var/lib/mabox
+  hostStatePath: /var/lib/mabox
+  localStorage:
+    enabled: true
+    hostPath: /var/lib/mabox
+    type: DirectoryOrCreate
+  preflight:
+    enabled: true
+    image:
+      repository: busybox
+      tag: "1.36"
+      pullPolicy: IfNotPresent
+    requireKvm: true
+    requireVsock: false
+    requireTun: false
+  # Optional node-local ublk provider. The chart only wires the socket and
+  # control device. A separate privileged provider daemon must own the
+  # device lifecycle and implement the mabox lazy-memory protocol.
+  lazyMemory:
+    enabled: false
+    socketPath: /run/mabox/lazy-memory.sock
+    mountPath: /run/mabox
+    hostPath: /run/mabox
+    timeoutMs: 1000
+  privileged: true
+  allowPrivilegeEscalation: true
+  nodeSelector:
+    mabox.io/kvm: "true"
+  tolerations: []
+  affinity: {}
+  resources: {}
+  podAnnotations: {}
+  podSecurityContext: {}
+  securityContext: {}
+
+# Firecracker artifacts are deliberately separate from the node state volume.
+# Set enabled=true with mode=image to copy an immutable artifact image into a
+# pod-local volume, or mode=hostPath to consume files already staged on each
+# worker. The artifact image contract is documented in deploy/images/README.md.
+artifacts:
+  enabled: false
+  targets:
+    control: false
+    node: true
+  mode: hostPath
+  mountPath: /opt/mabox/artifacts
+  rootfsMountPath: /rootfs.ext4
+  files:
+    firecracker: firecracker
+    kernel: vmlinux
+    rootfs: rootfs.ext4
+  hostPath:
+    path: /opt/mabox/artifacts
+    type: Directory
+  image:
+    repository: ghcr.io/mabox-project/mabox-artifacts
+    tag: 0.1.0
+    digest: ""
+    pullPolicy: IfNotPresent
+  loader:
+    sourcePath: /artifacts
+    command: ["/bin/sh", "-ec"]
+    args: []
+    resources: {}
+    env: []
+
+storage:
+  # local uses the node-local LayerStore. object uses the remote object-store
+  # contract implemented by the selected control/node image.
+  backend: local
+  objectStore:
+    # gcs is the native Google Cloud Storage client path. s3 and oss use the
+    # S3-compatible adapter for providers outside GCP.
+    provider: gcs
+    endpoint: ""
+    bucket: mabox
+    region: us-east-1
+    # Optional. Leave empty only when the node environment exposes an
+    # AWS-compatible credential chain. GCP Workload Identity alone is not an
+    # S3 credential source.
+    credentialsSecret: ""
+    accessKeyIdKey: access-key-id
+    secretAccessKeyKey: secret-access-key
+    sessionTokenKey: session-token
+  existingSecret: ""
+  databaseDsn: ""
+  objectStoreEndpoint: ""
+  nodeRegistrationToken: ""
+  controlApiToken: ""
+
+postgresql:
+  # The native MVP uses FileStore. Enable this only when the database adapter
+  # is configured in the control server image.
+  enabled: false
+  image:
+    repository: postgres
+    tag: "17"
+    pullPolicy: IfNotPresent
+  database: mabox
+  username: mabox
+  password: change-me
+  # In-cluster PostgreSQL is explicitly plaintext inside the private pod
+  # network. External/cloud DSNs must set sslmode=require (or verify-ca/
+  # verify-full) in storage.databaseDsn.
+  sslmode: disable
+  storage:
+    size: 8Gi
+    className: ""
+  resources: {}
+
+objectStore:
+  # Optional in-cluster MinIO is retained as a development fixture. It does
+  # not configure the durable artifact backend. Use storage.backend=object
+  # with an external S3-compatible endpoint for that contract.
+  enabled: false
+  image:
+    repository: minio/minio
+    tag: RELEASE.2025-02-28T09-55-16Z
+    pullPolicy: IfNotPresent
+  command: []
+  args: ["server", "/data", "--console-address", ":9001"]
+  env: []
+  apiPort: 9000
+  consolePort: 9001
+  rootUser: mabox
+  rootPassword: change-me-change-me
+  bucket: mabox
+  storage:
+    size: 20Gi
+    className: ""
+  resources: {}
+
+networkPolicy:
+  enabled: false
+  controlIngress: []
+  nodeIngress: []
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+localStorage:
+  enabled: true
+  hostPath: /var/lib/mabox
+  type: DirectoryOrCreate

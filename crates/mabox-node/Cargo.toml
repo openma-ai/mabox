@@ -1,0 +1,20 @@
+[package]
+name = "mabox-node"
+version = "0.1.0"
+description = "Single-node sandbox lifecycle state machine for mabox"
+readme = "../../README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mabox-control = { path = "../mabox-control", version = "0.1.0" }
+mabox-core = { path = "../mabox-core", version = "0.1.0" }
+mabox-firecracker = { path = "../mabox-firecracker", version = "0.1.0" }
+mabox-protocol = { path = "../mabox-protocol", version = "0.1.0" }
+mabox-storage = { path = "../mabox-storage", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

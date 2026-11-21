@@ -1,0 +1,745 @@
+#!/usr/bin/env bash
+
+# Runs the cloud Helm profile against an ephemeral GKE Standard cluster. This
+# is intentionally opt-in because cluster creation incurs cloud charges.
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+project="${MABOX_GCP_PROJECT:?set MABOX_GCP_PROJECT}"
+cluster="${MABOX_GKE_CLUSTER:-mabox-e2e}"
+zone="${MABOX_GKE_ZONE:-us-central1-a}"
+machine_type="${MABOX_GKE_MACHINE_TYPE:-n4-standard-8}"
+disk_type="${MABOX_GKE_DISK_TYPE:-pd-balanced}"
+node_count="${MABOX_GKE_NUM_NODES:-1}"
+namespace="${MABOX_GKE_NAMESPACE:-mabox-e2e-$(date +%s)}"
+release="${MABOX_GKE_RELEASE:-mabox-e2e}"
+keep_resources="${MABOX_GKE_KEEP_RESOURCES:-false}"
+reuse_cluster="${MABOX_GKE_REUSE_CLUSTER:-false}"
+max_lifetime_minutes="${MABOX_GKE_MAX_LIFETIME_MINUTES:-180}"
+created_cluster=false
+deployed=false
+namespace_created=false
+port_forward_pid=""
+evidence_dir="${MABOX_GKE_EVIDENCE_DIR:-target/evidence/gke}"
+mkdir -p "$evidence_dir"
+
+control_repository="${MABOX_CONTROL_IMAGE_REPOSITORY:?set MABOX_CONTROL_IMAGE_REPOSITORY}"
+control_tag="${MABOX_CONTROL_IMAGE_TAG:-e2e}"
+node_repository="${MABOX_NODE_IMAGE_REPOSITORY:?set MABOX_NODE_IMAGE_REPOSITORY}"
+node_tag="${MABOX_NODE_IMAGE_TAG:-e2e}"
+artifact_repository="${MABOX_ARTIFACT_IMAGE_REPOSITORY:?set MABOX_ARTIFACT_IMAGE_REPOSITORY}"
+artifact_tag="${MABOX_ARTIFACT_IMAGE_TAG:-e2e}"
+artifact_digest="${MABOX_ARTIFACT_IMAGE_DIGEST:-}"
+node_boot_args="${MABOX_NODE_BOOT_ARGS:-}"
+use_in_cluster_object_store="${MABOX_USE_IN_CLUSTER_OBJECT_STORE:-true}"
+object_store_provider="${MABOX_OBJECT_STORE_PROVIDER:-s3}"
+object_store_bucket="${MABOX_OBJECT_STORE_BUCKET:-mabox}"
+object_store_region="${MABOX_OBJECT_STORE_REGION:-us-central1}"
+gcs_service_account="${MABOX_GCS_SERVICE_ACCOUNT:-}"
+object_store_credentials_secret="${MABOX_OBJECT_STORE_CREDENTIALS_SECRET:-}"
+object_store_access_key_id="${MABOX_OBJECT_STORE_ACCESS_KEY_ID:-}"
+object_store_secret_access_key="${MABOX_OBJECT_STORE_SECRET_ACCESS_KEY:-}"
+object_store_session_token="${MABOX_OBJECT_STORE_SESSION_TOKEN:-}"
+e2e_lease_ttl_ms="${MABOX_E2E_LEASE_TTL_MS:-120000}"
+checkpoint_repeats="${MABOX_E2E_CHECKPOINT_REPEATS:-0}"
+precompress_import="${MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT:-false}"
+
+if [[ ! "$checkpoint_repeats" =~ ^[0-9]+$ ]]; then
+    echo "MABOX_E2E_CHECKPOINT_REPEATS must be a non-negative integer" >&2
+    exit 1
+fi
+
+if [[ ! "$max_lifetime_minutes" =~ ^[1-9][0-9]*$ ]]; then
+    echo "MABOX_GKE_MAX_LIFETIME_MINUTES must be a positive integer" >&2
+    exit 1
+fi
+
+# Repeated durable checkpoints are a performance workload, not a lease
+# expiry test. Keep the default two-minute lease for smoke runs, but give a
+# repeat run enough time to complete its pause/resume samples and the final
+# autopause check. Callers can still set an explicit lease for policy tests.
+if [[ -z "${MABOX_E2E_LEASE_TTL_MS+x}" && "$checkpoint_repeats" -gt 0 ]]; then
+    e2e_lease_ttl_ms=600000
+fi
+
+if [[ ! "$object_store_bucket" =~ ^[a-z0-9][a-z0-9.-]{0,61}[a-z0-9]$ ]]; then
+    echo "MABOX_OBJECT_STORE_BUCKET must be a DNS-compatible bucket name" >&2
+    exit 1
+fi
+
+object_store_root_user="${MABOX_OBJECT_STORE_ROOT_USER:-mabox}"
+object_store_root_password="${MABOX_OBJECT_STORE_ROOT_PASSWORD:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')}"
+object_store_image_repository="${MABOX_OBJECT_STORE_IMAGE_REPOSITORY:-adobe/s3mock}"
+object_store_image_tag="${MABOX_OBJECT_STORE_IMAGE_TAG:-latest}"
+object_store_api_port="${MABOX_OBJECT_STORE_API_PORT:-9090}"
+object_store_console_port="${MABOX_OBJECT_STORE_CONSOLE_PORT:-9001}"
+if [[ "$use_in_cluster_object_store" == true ]]; then
+    object_store_endpoint="${MABOX_OBJECT_STORE_ENDPOINT:-http://${release}-object-store:${object_store_api_port}}"
+    object_store_credentials_secret="${object_store_credentials_secret:-${release}-object-store}"
+else
+    object_store_endpoint="${MABOX_OBJECT_STORE_ENDPOINT:?set MABOX_OBJECT_STORE_ENDPOINT when MABOX_USE_IN_CLUSTER_OBJECT_STORE=false}"
+fi
+
+if [[ "$object_store_provider" == gcs && "$use_in_cluster_object_store" != true && -z "$gcs_service_account" ]]; then
+    echo "MABOX_GCS_SERVICE_ACCOUNT is required for native GCS E2E" >&2
+    exit 1
+fi
+
+if [[ -n "$object_store_access_key_id" || -n "$object_store_secret_access_key" || -n "$object_store_session_token" ]]; then
+    [[ -n "$object_store_access_key_id" && -n "$object_store_secret_access_key" ]] || {
+        echo "object-store access and secret keys must be provided together" >&2
+        exit 1
+    }
+    if [[ -z "$object_store_credentials_secret" ]]; then
+        object_store_credentials_secret="${release}-object-store"
+    fi
+fi
+
+cleanup() {
+    local status=$?
+    if [[ -n "$port_forward_pid" ]]; then
+        kill "$port_forward_pid" 2>/dev/null || true
+        wait "$port_forward_pid" 2>/dev/null || true
+    fi
+    if [[ "$status" != 0 && "$deployed" == true ]]; then
+        kubectl get pods --namespace "$namespace" \
+            -l "app.kubernetes.io/instance=$release" -o wide \
+            >"$evidence_dir/pods-on-failure.txt" 2>&1 || true
+        kubectl get events --namespace "$namespace" --sort-by=.lastTimestamp \
+            >"$evidence_dir/events-on-failure.txt" 2>&1 || true
+        kubectl describe pods --namespace "$namespace" \
+            -l "app.kubernetes.io/instance=$release" \
+            >"$evidence_dir/pods-describe-on-failure.txt" 2>&1 || true
+        kubectl logs --namespace "$namespace" \
+            -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=node" \
+            --all-containers --prefix --tail=-1 \
+            >"$evidence_dir/node-logs-on-failure.txt" 2>&1 || true
+        if rg "mabox_checkpoint_timing" "$evidence_dir/node-logs-on-failure.txt" \
+            >"$evidence_dir/checkpoint-timing-on-failure.log"; then
+            python3 scripts/summarize-checkpoint-timings.py \
+                "$evidence_dir/checkpoint-timing-on-failure.log" \
+                >"$evidence_dir/checkpoint-timing-summary-on-failure.json" || true
+        fi
+        kubectl logs --namespace "$namespace" \
+            -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=control" \
+            --all-containers --prefix --tail=-1 \
+            >"$evidence_dir/control-logs-on-failure.txt" 2>&1 || true
+        kubectl get service,endpoints,endpointslice \
+            --namespace "$namespace" \
+            -l "app.kubernetes.io/instance=$release" \
+            -o wide >"$evidence_dir/control-endpoints-on-failure.txt" 2>&1 || true
+    fi
+    if [[ "$keep_resources" != true && "$deployed" == true ]]; then
+        helm uninstall "$release" --namespace "$namespace" >/dev/null 2>&1 || true
+        if [[ "$namespace_created" == true ]]; then
+            kubectl delete namespace "$namespace" --wait=true >/dev/null 2>&1 || true
+        fi
+    fi
+    if [[ "$keep_resources" != true && "$created_cluster" == true ]]; then
+        gcloud container clusters delete "$cluster" \
+            --project "$project" --zone "$zone" --quiet >/dev/null 2>&1 || true
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+
+require_command() {
+    command -v "$1" >/dev/null 2>&1 || {
+        echo "missing required command: $1" >&2
+        exit 1
+    }
+}
+
+require_command gcloud
+require_command kubectl
+require_command helm
+require_command curl
+require_command python3
+
+# Cloud Helm validation rejects sentinel credentials. Generate ephemeral
+# values for this disposable validation cluster unless the caller supplies
+# explicit test credentials.
+postgres_password="${MABOX_POSTGRES_PASSWORD:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')}"
+node_registration_token="${MABOX_NODE_REGISTRATION_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')}"
+control_api_token="${MABOX_CONTROL_API_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')}"
+api_headers=(-H "Authorization: Bearer $control_api_token")
+
+if gcloud container clusters describe "$cluster" --project "$project" --zone "$zone" \
+    >/dev/null 2>&1; then
+    if [[ "$reuse_cluster" != true ]]; then
+        echo "cluster already exists: $cluster (set MABOX_GKE_REUSE_CLUSTER=true to reuse it)" >&2
+        exit 1
+    fi
+else
+    ttl_unix=$(( $(date +%s) + max_lifetime_minutes * 60 ))
+    gcloud container clusters create "$cluster" \
+        --project "$project" \
+        --zone "$zone" \
+        --machine-type "$machine_type" \
+        --num-nodes "$node_count" \
+        --disk-type "$disk_type" \
+        --enable-nested-virtualization \
+        --workload-pool "${project}.svc.id.goog" \
+        --enable-ip-alias \
+        --labels "mabox-managed=true,mabox-ttl-unix=${ttl_unix}" \
+        --quiet
+    created_cluster=true
+fi
+
+gcloud container clusters get-credentials "$cluster" --project "$project" --zone "$zone"
+while read -r node; do
+    kubectl label "$node" mabox.io/kvm=true nested-virtualization=enabled --overwrite
+done < <(kubectl get nodes -o name)
+node_ids=()
+while IFS= read -r node; do
+    node_ids+=("$node")
+done < <(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+if [[ "${#node_ids[@]}" -eq 0 ]]; then
+    echo "cluster has no schedulable nodes" >&2
+    exit 1
+fi
+source_node="${MABOX_GKE_SOURCE_NODE:-${node_ids[0]}}"
+target_node="${MABOX_GKE_TARGET_NODE:-${node_ids[1]:-${node_ids[0]}}}"
+node_id="$source_node"
+if [[ "$target_node" != "$source_node" ]]; then
+    printf '%s\n' "$source_node" >"$evidence_dir/source-node.txt"
+    printf '%s\n' "$target_node" >"$evidence_dir/target-node.txt"
+fi
+
+if kubectl get namespace "$namespace" >/dev/null 2>&1; then
+    echo "using existing namespace: $namespace" >&2
+else
+    kubectl create namespace "$namespace" >/dev/null
+    namespace_created=true
+fi
+deployed=true
+
+if [[ "$object_store_provider" == gcs && -n "$gcs_service_account" ]]; then
+    gcloud iam service-accounts add-iam-policy-binding "$gcs_service_account" \
+        --project "$project" \
+        --role roles/iam.workloadIdentityUser \
+        --member "serviceAccount:${project}.svc.id.goog[${namespace}/${release}]" \
+        --quiet >/dev/null
+fi
+
+if [[ "$use_in_cluster_object_store" != true && ( -n "$object_store_access_key_id" || -n "$object_store_secret_access_key" ) ]]; then
+    if [[ -z "$object_store_access_key_id" || -z "$object_store_secret_access_key" ]]; then
+        echo "MABOX_OBJECT_STORE_ACCESS_KEY_ID and MABOX_OBJECT_STORE_SECRET_ACCESS_KEY must be set together" >&2
+        exit 1
+    fi
+    if [[ -z "$object_store_credentials_secret" ]]; then
+        object_store_credentials_secret="${release}-object-store"
+    fi
+    secret_args=(
+        --from-literal="access-key-id=$object_store_access_key_id"
+        --from-literal="secret-access-key=$object_store_secret_access_key"
+    )
+    if [[ -n "$object_store_session_token" ]]; then
+        secret_args+=(--from-literal="session-token=$object_store_session_token")
+    fi
+    kubectl create secret generic "$object_store_credentials_secret" \
+        --namespace "$namespace" "${secret_args[@]}" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+fi
+
+helm_args=(
+    upgrade --install "$release" deploy/helm/mabox
+    --namespace "$namespace" --create-namespace
+    -f deploy/helm/mabox/values.cloud.yaml
+    --set-string "fullnameOverride=$release"
+    --set-string "control.image.repository=$control_repository"
+    --set-string "control.image.tag=$control_tag"
+    --set-string "node.image.repository=$node_repository"
+    --set-string "node.image.tag=$node_tag"
+    --set-string "artifacts.image.repository=$artifact_repository"
+    --set-string "artifacts.image.tag=$artifact_tag"
+    --set-string storage.backend=object
+    --set-string "storage.objectStore.provider=$object_store_provider"
+    --set-string "storage.objectStore.endpoint=$object_store_endpoint"
+    --set-string "storage.objectStore.bucket=$object_store_bucket"
+    --set-string "storage.objectStore.region=$object_store_region"
+    --set-string "postgresql.password=$postgres_password"
+    --set-string "storage.nodeRegistrationToken=$node_registration_token"
+    --set-string "storage.controlApiToken=$control_api_token"
+)
+if [[ "$use_in_cluster_object_store" == true ]]; then
+    helm_args+=(
+        --set objectStore.enabled=true
+        --set-string "objectStore.image.repository=$object_store_image_repository"
+        --set-string "objectStore.image.tag=$object_store_image_tag"
+        --set "objectStore.apiPort=$object_store_api_port"
+        --set "objectStore.consolePort=$object_store_console_port"
+        --set-string "storage.objectStore.endpoint=$object_store_endpoint"
+        --set-string "objectStore.rootUser=$object_store_root_user"
+        --set-string "objectStore.rootPassword=$object_store_root_password"
+        --set-string "storage.objectStore.credentialsSecret=$object_store_credentials_secret"
+    )
+    if [[ "$object_store_image_repository" == "adobe/s3mock" ]]; then
+        helm_args+=(
+            --set-json 'objectStore.args=[]'
+            --set-string 'objectStore.env[0].name=COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS'
+            --set-string "objectStore.env[0].value=$object_store_bucket"
+        )
+    fi
+fi
+if [[ -n "$object_store_credentials_secret" ]]; then
+    helm_args+=(--set-string "storage.objectStore.credentialsSecret=$object_store_credentials_secret")
+fi
+if [[ -n "$artifact_digest" ]]; then
+    helm_args+=(--set-string "artifacts.image.digest=$artifact_digest")
+fi
+if [[ -n "$node_boot_args" ]]; then
+    helm_args+=(--set-string "node.bootArgs=$node_boot_args")
+fi
+# Emit checkpoint phase timings from the worker. This stays opt-in for normal
+# deployments and makes the performance lane independently auditable.
+helm_args+=(--set-string 'node.env[0].name=MABOX_CHECKPOINT_TIMING')
+helm_args+=(--set-string 'node.env[0].value=1')
+node_env_index=1
+if [[ "${MABOX_INCREMENTAL_SNAPSHOTS:-false}" == true ]]; then
+    helm_args+=(--set-string "node.env[$node_env_index].name=MABOX_INCREMENTAL_SNAPSHOTS")
+    helm_args+=(--set-string "node.env[$node_env_index].value=true")
+    node_env_index=$((node_env_index + 1))
+fi
+if [[ "$precompress_import" == true ]]; then
+    helm_args+=(--set-string "node.env[$node_env_index].name=MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT")
+    helm_args+=(--set-string "node.env[$node_env_index].value=true")
+fi
+if [[ "$object_store_provider" == gcs && -n "$gcs_service_account" ]]; then
+    helm_args+=(--set-string "serviceAccount.annotations.iam\\.gke\\.io/gcp-service-account=$gcs_service_account")
+fi
+helm "${helm_args[@]}" \
+    --wait --timeout 10m
+
+python3 - "$evidence_dir/benchmark-config.json" <<PY
+import json
+from pathlib import Path
+
+Path("$evidence_dir/benchmark-config.json").write_text(
+    json.dumps(
+        {
+            "machine_type": "$machine_type",
+            "disk_type": "$disk_type",
+            "incremental_snapshots": "${MABOX_INCREMENTAL_SNAPSHOTS:-false}" == "true",
+            "precompress_import": "$precompress_import" == "true",
+            "checkpoint_repeats": int("$checkpoint_repeats"),
+            "memory_mib": 256,
+            "object_store_provider": "$object_store_provider",
+            "in_cluster_object_store": "$use_in_cluster_object_store" == "true",
+        },
+        indent=2,
+        sort_keys=True,
+    )
+    + "\n",
+    encoding="utf-8",
+)
+PY
+
+if [[ "$use_in_cluster_object_store" == true && "$object_store_image_repository" != "adobe/s3mock" ]]; then
+    # The chart provisions MinIO as a fixture, while this short-lived Job
+    # creates the bucket so the E2E uses the same S3 contract as production.
+    kubectl delete job "${release}-object-store-init" --namespace "$namespace" \
+        --ignore-not-found >/dev/null 2>&1 || true
+    kubectl apply --namespace "$namespace" -f - <<EOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${release}-object-store-init
+  labels:
+    app.kubernetes.io/instance: ${release}
+spec:
+  backoffLimit: 20
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: ${release}
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: mc
+          image: minio/mc:latest
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              until mc alias set local http://${release}-object-store:9000 "\$MINIO_ROOT_USER" "\$MINIO_ROOT_PASSWORD"; do sleep 2; done
+              mc mb --ignore-existing "local/${object_store_bucket}"
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: ${object_store_credentials_secret}
+                  key: rootUser
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ${object_store_credentials_secret}
+                  key: rootPassword
+EOF
+    kubectl wait --for=condition=complete job/"${release}-object-store-init" \
+        --namespace "$namespace" --timeout=5m
+fi
+
+kubectl rollout status deployment/"$release-control" --namespace "$namespace" --timeout=5m
+kubectl rollout status daemonset/"$release-node" --namespace "$namespace" --timeout=5m
+kubectl wait --for=condition=Ready pod \
+    -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=control" \
+    --namespace "$namespace" --timeout=5m
+kubectl wait --for=condition=Ready pod \
+    -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=node" \
+    --namespace "$namespace" --timeout=5m
+kubectl get pods --namespace "$namespace" -o wide >"$evidence_dir/pods.txt"
+
+kubectl port-forward --namespace "$namespace" service/"$release-control" 18080:8080 \
+    >"$evidence_dir/port-forward.log" 2>&1 &
+port_forward_pid=$!
+for _ in {1..30}; do
+    if curl --connect-timeout 5 --max-time 15 -fsS http://127.0.0.1:18080/healthz >"$evidence_dir/healthz.json"; then
+        break
+    fi
+    sleep 2
+done
+curl --connect-timeout 5 --max-time 15 -fsS http://127.0.0.1:18080/healthz >"$evidence_dir/healthz.json"
+
+post_json() {
+    curl --connect-timeout 5 --max-time 30 -sS --fail-with-body "${api_headers[@]}" -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:18080$1"
+}
+
+state_record() {
+    local sandbox=$1
+    curl --connect-timeout 5 --max-time 30 -fsS "${api_headers[@]}" http://127.0.0.1:18080/v1/state | python3 -c \
+        'import json,sys; s=sys.argv[1]; state=json.load(sys.stdin); print(json.dumps(next(x for x in state["sandboxes"] if x["sandbox"] == s)))' "$sandbox"
+}
+
+wait_observed() {
+    local sandbox=$1
+    local expected=$2
+    for _ in {1..60}; do
+        if record="$(state_record "$sandbox")"; then
+            observed="$(printf '%s' "$record" | python3 -c 'import json,sys; print(json.load(sys.stdin)["observed"])')"
+            if [[ "$observed" == "$expected" ]]; then
+                printf '%s\n' "$record"
+                return 0
+            fi
+            if [[ "$observed" == "Failed" && "$expected" != "Failed" ]]; then
+                echo "sandbox $sandbox entered Failed while waiting for $expected" >&2
+                printf '%s\n' "$record" >&2
+                return 1
+            fi
+        fi
+        sleep 2
+    done
+    echo "timed out waiting for $sandbox to become $expected" >&2
+    state_record "$sandbox" >&2 || true
+    return 1
+}
+
+wait_node_registered() {
+    local node=$1
+    for _ in {1..120}; do
+        if state_json="$(curl --connect-timeout 5 --max-time 15 -fsS "${api_headers[@]}" \
+            http://127.0.0.1:18080/v1/state 2>/dev/null)" && \
+            python3 -c 'import json,sys; state=json.load(sys.stdin); node=sys.argv[1]; raise SystemExit(0 if any(item.get("id") == node for item in state.get("nodes", [])) else 1)' "$node" <<<"$state_json"
+        then
+            return 0
+        fi
+        sleep 2
+    done
+    echo "timed out waiting for node $node to register with the control plane" >&2
+    curl --connect-timeout 5 --max-time 15 -fsS "${api_headers[@]}" \
+        http://127.0.0.1:18080/v1/state >&2 || true
+    return 1
+}
+
+# Kubernetes Ready only proves that the worker pod and init containers are
+# healthy. Wait for each worker heartbeat before assigning lifecycle work so
+# startup races with the control Service or Firecracker initialization are
+# explicit and diagnosable.
+wait_node_registered "$source_node"
+if [[ "$target_node" != "$source_node" ]]; then
+    wait_node_registered "$target_node"
+fi
+
+tenant="e2e"
+sandbox="smoke-$(date +%s)"
+now_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+create_body="$(python3 - "$tenant" "$sandbox" "$now_ms" "$e2e_lease_ttl_ms" <<'PY'
+import json, sys
+tenant, sandbox, now = sys.argv[1], sys.argv[2], int(sys.argv[3])
+print(json.dumps({"op":"create", "tenant":tenant, "sandbox":sandbox,
+    "spec":{"image_ref":"/rootfs.ext4", "vcpu_count":1, "memory_mib":256,
+            "hard_ttl_ms":3600000, "lease_ttl_ms":int(sys.argv[4]), "renewal_window_ms":30000},
+    "policy":{"autopause":{"enabled":True, "idle_ttl_ms":600000, "grace_period_ms":30000},
+              "network":{"default_ingress":"Deny", "default_egress":"Allow", "rules":[]},
+              "vaults":[], "mounts":[]},
+    "idempotency_key":"create-" + sandbox, "now_unix_ms":now}))
+PY
+)"
+created="$(post_json /v1/command "$create_body")"
+printf '%s\n' "$created" >"$evidence_dir/create.json"
+revision="$(printf '%s' "$created" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sandbox"]["revision"])')"
+
+assign_body="$(python3 - "$tenant" "$sandbox" "$revision" "$node_id" <<'PY'
+import json, sys
+tenant, sandbox, revision, node_id = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+print(json.dumps({"op":"assign", "tenant":tenant, "sandbox":sandbox,
+    "node_id":node_id, "expected_revision":revision,
+    "idempotency_key":"assign-" + sandbox}))
+PY
+)"
+post_json /v1/command "$assign_body" >"$evidence_dir/assign.json"
+wait_observed "$sandbox" Running >"$evidence_dir/running.json"
+
+revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+exec_body="$(python3 - "$tenant" "$sandbox" "$revision" <<'PY'
+import json, sys
+tenant, sandbox, revision = sys.argv[1], sys.argv[2], int(sys.argv[3])
+print(json.dumps({"tenant":tenant, "sandbox":sandbox, "expected_revision":revision,
+    "idempotency_key":"exec-" + sandbox, "request_id":1,
+    "program":"/bin/sh", "args":["-c", "printf mabox-e2e > /tmp/mabox-e2e-marker"]}))
+PY
+)"
+exec_operation="$(post_json /v1/exec "$exec_body")"
+printf '%s\n' "$exec_operation" >"$evidence_dir/exec.json"
+operation_id="$(printf '%s' "$exec_operation" | python3 -c 'import json,sys; print(json.load(sys.stdin)["operation_id"])')"
+exec_completed=false
+for _ in {1..60}; do
+    status="$(curl --connect-timeout 5 --max-time 30 -fsS "${api_headers[@]}" "http://127.0.0.1:18080/v1/exec/$operation_id")"
+    phase="$(printf '%s' "$status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])')"
+    if [[ "$phase" == Succeeded || "$phase" == Failed ]]; then
+        printf '%s\n' "$status" >"$evidence_dir/exec-result.json"
+        [[ "$phase" == Succeeded ]] || { echo "guest exec failed: $status" >&2; exit 1; }
+        exec_completed=true
+        break
+    fi
+    sleep 1
+done
+if [[ "$exec_completed" != true ]]; then
+    echo "timed out waiting for guest exec operation $operation_id" >&2
+    exit 1
+fi
+
+revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+renew_now_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+renew_body="$(python3 - "$tenant" "$sandbox" "$revision" "$renew_now_ms" <<'PY'
+import json, sys
+tenant, sandbox, revision, now = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+print(json.dumps({"op":"renew_lease", "tenant":tenant, "sandbox":sandbox,
+    "expected_revision":revision, "extension_ms":30000, "now_unix_ms":now}))
+PY
+)"
+post_json /v1/command "$renew_body" >"$evidence_dir/renew.json"
+
+revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+checkpoint="checkpoint-$sandbox"
+pause_body="$(python3 - "$tenant" "$sandbox" "$revision" "$checkpoint" <<'PY'
+import json, sys
+tenant, sandbox, revision, checkpoint = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+print(json.dumps({"op":"pause", "tenant":tenant, "sandbox":sandbox,
+    "expected_revision":revision, "idempotency_key":"pause-" + sandbox,
+    "checkpoint_id":checkpoint}))
+PY
+)"
+post_json /v1/command "$pause_body" >"$evidence_dir/pause.json"
+wait_observed "$sandbox" Paused >"$evidence_dir/paused.json"
+
+if [[ "$target_node" != "$source_node" ]]; then
+    source_pod="$(kubectl get pods --namespace "$namespace" \
+        -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=node" \
+        --field-selector "spec.nodeName=$source_node" \
+        -o jsonpath='{.items[0].metadata.name}')"
+    [[ -n "$source_pod" ]] || { echo "source node pod was not found" >&2; exit 1; }
+    kubectl delete pod "$source_pod" --namespace "$namespace" --wait=false >/dev/null
+    wait_observed "$sandbox" Failed >"$evidence_dir/cross-node-failed.json"
+    revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+    cross_assign_body="$(python3 - "$tenant" "$sandbox" "$revision" "$target_node" <<'PY'
+import json, sys
+tenant, sandbox, revision, node_id = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+print(json.dumps({"op":"assign", "tenant":tenant, "sandbox":sandbox,
+    "node_id":node_id, "expected_revision":revision,
+    "idempotency_key":"cross-node-assign-" + sandbox}))
+PY
+)"
+    post_json /v1/command "$cross_assign_body" >"$evidence_dir/cross-node-assign.json"
+    wait_observed "$sandbox" Running >"$evidence_dir/cross-node-running.json"
+    revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+    marker_exec_body="$(python3 - "$tenant" "$sandbox" "$revision" <<'PY'
+import json, sys
+tenant, sandbox, revision = sys.argv[1], sys.argv[2], int(sys.argv[3])
+print(json.dumps({"tenant":tenant, "sandbox":sandbox, "expected_revision":revision,
+    "idempotency_key":"cross-node-exec-" + sandbox, "request_id":2,
+    "program":"/bin/cat", "args":["/tmp/mabox-e2e-marker"]}))
+PY
+)"
+    marker_operation="$(post_json /v1/exec "$marker_exec_body")"
+    printf '%s\n' "$marker_operation" >"$evidence_dir/cross-node-exec.json"
+    marker_operation_id="$(printf '%s' "$marker_operation" | python3 -c 'import json,sys; print(json.load(sys.stdin)["operation_id"])')"
+    marker_completed=false
+    for _ in {1..60}; do
+        marker_status="$(curl --connect-timeout 5 --max-time 30 -fsS "${api_headers[@]}" "http://127.0.0.1:18080/v1/exec/$marker_operation_id")"
+        marker_phase="$(printf '%s' "$marker_status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])')"
+        if [[ "$marker_phase" == Succeeded || "$marker_phase" == Failed ]]; then
+            printf '%s\n' "$marker_status" >"$evidence_dir/cross-node-exec-result.json"
+            [[ "$marker_phase" == Succeeded ]] || { echo "cross-node guest exec failed: $marker_status" >&2; exit 1; }
+            printf '%s' "$marker_status" | python3 -c 'import json,sys; s=json.load(sys.stdin); assert bytes(s["result"]["stdout"]) == b"mabox-e2e", s'
+            marker_completed=true
+            break
+        fi
+        sleep 1
+    done
+    [[ "$marker_completed" == true ]] || { echo "timed out waiting for cross-node guest exec" >&2; exit 1; }
+else
+    revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+    resume_body="$(python3 - "$tenant" "$sandbox" "$revision" <<'PY'
+import json, sys
+tenant, sandbox, revision = sys.argv[1], sys.argv[2], int(sys.argv[3])
+print(json.dumps({"op":"resume", "tenant":tenant, "sandbox":sandbox,
+    "expected_revision":revision, "idempotency_key":"resume-" + sandbox}))
+PY
+)"
+    post_json /v1/command "$resume_body" >"$evidence_dir/resume.json"
+    wait_observed "$sandbox" Running >"$evidence_dir/resumed.json"
+fi
+
+# Optional performance sampling. Each iteration creates a fresh durable
+# checkpoint and resumes the same guest before the next iteration. With
+# incremental snapshots enabled, the first checkpoint is the full base and
+# these checkpoints form the ordered diff chain used by the production path.
+for repeat in $(seq 1 "$checkpoint_repeats"); do
+    revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+    checkpoint="repeat-$sandbox-$repeat"
+    repeat_pause_body="$(python3 - "$tenant" "$sandbox" "$revision" "$checkpoint" "$repeat" <<'PY'
+import json, sys
+tenant, sandbox, revision, checkpoint, repeat = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
+print(json.dumps({"op":"pause", "tenant":tenant, "sandbox":sandbox,
+    "expected_revision":revision, "idempotency_key":"pause-repeat-" + sandbox + "-" + repeat,
+    "checkpoint_id":checkpoint}))
+PY
+)"
+    post_json /v1/command "$repeat_pause_body" >"$evidence_dir/repeat-$repeat-pause.json"
+    wait_observed "$sandbox" Paused >"$evidence_dir/repeat-$repeat-paused.json"
+
+    revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+    repeat_resume_body="$(python3 - "$tenant" "$sandbox" "$revision" "$repeat" <<'PY'
+import json, sys
+tenant, sandbox, revision, repeat = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+print(json.dumps({"op":"resume", "tenant":tenant, "sandbox":sandbox,
+    "expected_revision":revision, "idempotency_key":"resume-repeat-" + sandbox + "-" + repeat}))
+PY
+)"
+    post_json /v1/command "$repeat_resume_body" >"$evidence_dir/repeat-$repeat-resume.json"
+    wait_observed "$sandbox" Running >"$evidence_dir/repeat-$repeat-running.json"
+done
+
+# Exercise the controller-owned autopause path after the explicit renewal
+# window. The operation is idempotent and still produces a normal checkpoint.
+future_ms="$(python3 -c 'import time; print(int(time.time() * 1000) + 700000)')"
+post_json /v1/autopause/due "$(python3 - "$future_ms" <<'PY'
+import json, sys
+print(json.dumps({"now_unix_ms":int(sys.argv[1])}))
+PY
+)" >"$evidence_dir/autopause-due.json"
+post_json /v1/autopause/reconcile "$(python3 - "$future_ms" <<'PY'
+import json, sys
+print(json.dumps({"now_unix_ms":int(sys.argv[1])}))
+PY
+)" >"$evidence_dir/autopause-reconcile.json"
+wait_observed "$sandbox" Paused >"$evidence_dir/autopause-paused.json"
+
+revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+resume_body="$(python3 - "$tenant" "$sandbox" "$revision" <<'PY'
+import json, sys
+tenant, sandbox, revision = sys.argv[1], sys.argv[2], int(sys.argv[3])
+print(json.dumps({"op":"resume", "tenant":tenant, "sandbox":sandbox,
+    "expected_revision":revision, "idempotency_key":"resume-autopause-" + sandbox}))
+PY
+)"
+post_json /v1/command "$resume_body" >"$evidence_dir/autopause-resume.json"
+wait_observed "$sandbox" Running >"$evidence_dir/autopause-resumed.json"
+
+curl -fsS "${api_headers[@]}" http://127.0.0.1:18080/v1/audit >"$evidence_dir/audit.json"
+
+# Preserve worker timing records alongside the control-plane audit. The
+# command is intentionally best-effort because log retention differs between
+# Kubernetes runtimes.
+kubectl logs --namespace "$namespace" \
+    -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=node" \
+    --all-containers --prefix --tail=-1 \
+    >"$evidence_dir/node-logs.txt" 2>&1 || true
+rg "mabox_checkpoint_timing" "$evidence_dir/node-logs.txt" \
+    >"$evidence_dir/checkpoint-timing.log" || true
+if [[ -s "$evidence_dir/checkpoint-timing.log" ]]; then
+    python3 scripts/summarize-checkpoint-timings.py \
+        "$evidence_dir/checkpoint-timing.log" \
+        >"$evidence_dir/checkpoint-timing-summary.json"
+fi
+
+forked="fork-$sandbox"
+fork_now_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+fork_body="$(python3 - "$tenant" "$sandbox" "$forked" "$fork_now_ms" <<'PY'
+import json, sys
+tenant, source, child, now = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+print(json.dumps({"op":"fork", "source_tenant":tenant, "source_sandbox":source,
+    "child_tenant":tenant, "child_sandbox":child,
+    "idempotency_key":"fork-" + child, "now_unix_ms":now}))
+PY
+)"
+forked_response="$(post_json /v1/command "$fork_body")"
+printf '%s\n' "$forked_response" >"$evidence_dir/fork.json"
+child_revision="$(printf '%s' "$forked_response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sandbox"]["revision"])')"
+child_assign="$(python3 - "$tenant" "$forked" "$child_revision" "$target_node" <<'PY'
+import json, sys
+tenant, sandbox, revision, node_id = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+print(json.dumps({"op":"assign", "tenant":tenant, "sandbox":sandbox,
+    "node_id":node_id, "expected_revision":revision,
+    "idempotency_key":"assign-" + sandbox}))
+PY
+)"
+post_json /v1/command "$child_assign" >"$evidence_dir/fork-assign.json"
+wait_observed "$forked" Running >"$evidence_dir/fork-running.json"
+
+# Verify that a fork restored the guest memory layer, not only the Firecracker
+# process. The marker was written before the incremental checkpoint.
+child_revision="$(state_record "$forked" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+child_marker_body="$(python3 - "$tenant" "$forked" "$child_revision" <<'PY'
+import json, sys
+tenant, sandbox, revision = sys.argv[1], sys.argv[2], int(sys.argv[3])
+print(json.dumps({"tenant":tenant, "sandbox":sandbox, "expected_revision":revision,
+    "idempotency_key":"fork-marker-" + sandbox, "request_id":3,
+    "program":"/bin/cat", "args":["/tmp/mabox-e2e-marker"]}))
+PY
+)"
+child_marker_operation="$(post_json /v1/exec "$child_marker_body")"
+printf '%s\n' "$child_marker_operation" >"$evidence_dir/fork-marker-exec.json"
+child_marker_operation_id="$(printf '%s' "$child_marker_operation" | python3 -c 'import json,sys; print(json.load(sys.stdin)["operation_id"])')"
+child_marker_completed=false
+for _ in {1..60}; do
+    child_marker_status="$(curl --connect-timeout 5 --max-time 30 -fsS "${api_headers[@]}" "http://127.0.0.1:18080/v1/exec/$child_marker_operation_id")"
+    child_marker_phase="$(printf '%s' "$child_marker_status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])')"
+    if [[ "$child_marker_phase" == Succeeded || "$child_marker_phase" == Failed ]]; then
+        printf '%s\n' "$child_marker_status" >"$evidence_dir/fork-marker-exec-result.json"
+        [[ "$child_marker_phase" == Succeeded ]] || { echo "fork child guest exec failed: $child_marker_status" >&2; exit 1; }
+        printf '%s' "$child_marker_status" | python3 -c 'import json,sys; s=json.load(sys.stdin); assert bytes(s["result"]["stdout"]) == b"mabox-e2e", s'
+        child_marker_completed=true
+        break
+    fi
+    sleep 1
+done
+[[ "$child_marker_completed" == true ]] || { echo "timed out waiting for fork child guest exec" >&2; exit 1; }
+
+for child in "$forked" "$sandbox"; do
+    revision="$(state_record "$child" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+    destroy_body="$(python3 - "$tenant" "$child" "$revision" <<'PY'
+import json, sys
+tenant, sandbox, revision = sys.argv[1], sys.argv[2], int(sys.argv[3])
+print(json.dumps({"op":"destroy", "tenant":tenant, "sandbox":sandbox,
+    "expected_revision":revision, "idempotency_key":"destroy-" + sandbox}))
+PY
+)"
+    post_json /v1/command "$destroy_body" >"$evidence_dir/destroy-$child.json"
+    wait_observed "$child" Stopped >"$evidence_dir/stopped-$child.json"
+done
+
+echo "GKE E2E passed. Evidence: $evidence_dir"

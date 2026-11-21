@@ -1,0 +1,112 @@
+{{- if .Values.objectStore.enabled }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "mabox.objectStoreName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  rootUser: {{ .Values.objectStore.rootUser | quote }}
+  rootPassword: {{ .Values.objectStore.rootPassword | quote }}
+  # The artifact adapter consumes the conventional S3 key names. Keep these
+  # aliases in the fixture secret so the in-cluster MinIO path exercises the
+  # same credentials contract as an external object store.
+  access-key-id: {{ .Values.objectStore.rootUser | quote }}
+  secret-access-key: {{ .Values.objectStore.rootPassword | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "mabox.objectStoreName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "mabox.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: object-store
+  ports:
+    - name: api
+      port: {{ .Values.objectStore.apiPort }}
+      targetPort: api
+    - name: console
+      port: {{ .Values.objectStore.consolePort }}
+      targetPort: console
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "mabox.objectStoreName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .Values.objectStore.storage.className }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.objectStore.storage.size }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mabox.objectStoreName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: object-store
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "mabox.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: object-store
+  template:
+    metadata:
+      labels:
+        {{- include "mabox.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: object-store
+    spec:
+      containers:
+        - name: minio
+          image: "{{ .Values.objectStore.image.repository }}:{{ .Values.objectStore.image.tag }}"
+          imagePullPolicy: {{ .Values.objectStore.image.pullPolicy }}
+          {{- with .Values.objectStore.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.objectStore.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mabox.objectStoreName" . }}
+                  key: rootUser
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mabox.objectStoreName" . }}
+                  key: rootPassword
+          {{- with .Values.objectStore.env }}
+          {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: api
+              containerPort: {{ .Values.objectStore.apiPort }}
+            - name: console
+              containerPort: {{ .Values.objectStore.consolePort }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          {{- with .Values.objectStore.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "mabox.objectStoreName" . }}
+{{- end }}

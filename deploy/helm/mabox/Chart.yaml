@@ -1,0 +1,14 @@
+apiVersion: v2
+name: mabox
+description: Native Firecracker sandbox control and worker deployment
+type: application
+version: 0.1.0
+appVersion: 0.1.0
+home: https://github.com/mabox-project/mabox
+sources:
+  - https://github.com/mabox-project/mabox
+keywords:
+  - sandbox
+  - firecracker
+  - microvm
+  - agent

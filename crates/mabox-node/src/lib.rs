@@ -1,0 +1,3164 @@
+//! Node-side lifecycle coordination for the first mabox vertical slice.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use mabox_control::{
+    CheckpointRef as ControlCheckpointRef, NodeCommand, NodeCommandKind, NodeEvent,
+    NodeExecRequest, NodeExecResult, SandboxPolicy, SandboxStateWire,
+};
+use mabox_core::{SandboxId, SandboxSpec, SandboxState};
+use mabox_firecracker::{
+    BootSource, Drive, FirecrackerClient, FirecrackerError, MachineConfig, MemoryBackend,
+    MemoryBackendType, SnapshotCreate, SnapshotLoad, SnapshotType, Vsock, VsockOverride,
+};
+use mabox_protocol::{Frame, Payload, read_frame, write_frame};
+use mabox_storage::{ArtifactBackend, CheckpointManifest, Digest, LayerStore, StorageError};
+
+mod gvisor;
+mod local;
+
+pub use gvisor::{GVisorRuntime, GVisorRuntimeConfig, GVisorRuntimeError};
+pub use local::{
+    ChaosAction, ChaosReport, InMemoryRuntime, InMemoryRuntimeConfig, InMemoryRuntimeError,
+    LocalScaleHarness, LocalScaleReport,
+};
+
+const LAZY_MEMORY_PROVIDER_PROTOCOL_VERSION: u64 = 1;
+const LAZY_MEMORY_PROVIDER_MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const LAZY_MEMORY_PROVIDER_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Default guest-agent vsock port used by the first runtime milestone.
+pub const GUEST_AGENT_PORT: u32 = 1024;
+
+/// Host capabilities relevant to the Firecracker node runtime.
+///
+/// The probe is deliberately independent of Kubernetes. A deployment
+/// adapter can use it for readiness and registration, while a single-node
+/// process can run the same check before accepting workloads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostCapabilities {
+    pub kvm: bool,
+    pub vsock: bool,
+    pub tun: bool,
+}
+
+/// Host capabilities used by the shared lazy-memory prototype.
+///
+/// The probe is observational. It does not create a ublk device, clear dirty
+/// bits, or modify a process page table. A worker can advertise this snapshot
+/// alongside the mandatory Firecracker capabilities and select the portable
+/// materialized restore path when any required feature is absent.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LazyMemoryCapabilities {
+    /// The kernel exposes the ublk control device.
+    pub ublk: bool,
+    /// The kernel permits `io_uring` according to its global policy.
+    pub io_uring: bool,
+    /// The current process can inspect pagemap state used by soft-dirty
+    /// implementations.
+    pub soft_dirty: bool,
+    /// The host target provides the Linux `process_vm_readv` syscall family.
+    pub process_vm_readv: bool,
+    /// At least one block device reports an `NVMe` transport.
+    pub nvme: bool,
+}
+
+impl LazyMemoryCapabilities {
+    /// Returns whether the shared ublk memory backend can be attempted.
+    #[must_use]
+    pub fn lazy_restore_ready(&self) -> bool {
+        self.ublk && self.io_uring
+    }
+}
+
+/// A lease on a read-only memory backend created by an external ublk service.
+///
+/// The node never creates the device itself. The provider owns the device
+/// lifecycle and returns a path that Firecracker can open as a file-backed
+/// memory backend. The lease must be explicitly released after the VM exits.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LazyMemoryLease {
+    pub lease_id: String,
+    pub backend_path: PathBuf,
+}
+
+/// Errors returned by the optional external lazy-memory provider.
+#[derive(Debug)]
+pub enum LazyMemoryProviderError {
+    Unsupported,
+    Io(io::Error),
+    InvalidResponse(String),
+    Rejected(String),
+}
+
+impl fmt::Display for LazyMemoryProviderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported => {
+                formatter.write_str("lazy memory provider is unsupported on this host")
+            }
+            Self::Io(error) => write!(formatter, "lazy memory provider I/O failed: {error}"),
+            Self::InvalidResponse(message) => {
+                write!(
+                    formatter,
+                    "lazy memory provider returned an invalid response: {message}"
+                )
+            }
+            Self::Rejected(message) => {
+                write!(
+                    formatter,
+                    "lazy memory provider rejected the request: {message}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for LazyMemoryProviderError {}
+
+impl From<io::Error> for LazyMemoryProviderError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Client for a node-local service that owns shared ublk memory devices.
+///
+/// The protocol is newline-delimited JSON over a Unix socket. Requests are
+/// intentionally small metadata messages. The provider resolves the
+/// checkpoint graph, creates or reuses a read-only device, and returns a
+/// lease. A missing socket or malformed response is an ordinary fast-path
+/// miss, so callers can continue with materialized restore.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnixLazyMemoryProvider {
+    socket_path: PathBuf,
+    timeout: Duration,
+}
+
+impl UnixLazyMemoryProvider {
+    /// Creates a provider client with bounded request I/O.
+    #[must_use]
+    pub fn new(socket_path: impl Into<PathBuf>, timeout: Duration) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            timeout,
+        }
+    }
+
+    /// Returns the provider socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Acquires a shared read-only memory backend for one checkpoint graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns a provider error when the socket is unavailable, the response
+    /// is malformed, or the provider rejects the graph.
+    #[cfg(unix)]
+    pub fn acquire(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        manifest: &CheckpointManifest,
+    ) -> Result<LazyMemoryLease, LazyMemoryProviderError> {
+        let mut stream = connect_provider(&self.socket_path, self.timeout)?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
+        let request = serde_json::json!({
+            "version": LAZY_MEMORY_PROVIDER_PROTOCOL_VERSION,
+            "operation": "acquire",
+            "sandbox_id": sandbox_id,
+            "checkpoint_id": checkpoint_id,
+            "manifest": manifest,
+        });
+        write_provider_request(&mut stream, &request)?;
+        let response = read_provider_response(&mut stream)?;
+        parse_acquire_response(&response)
+    }
+
+    /// Releases a previously acquired provider lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns a provider error when the service cannot acknowledge release.
+    #[cfg(unix)]
+    pub fn release(&self, lease: &LazyMemoryLease) -> Result<(), LazyMemoryProviderError> {
+        let mut stream = connect_provider(&self.socket_path, self.timeout)?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
+        let request = serde_json::json!({
+            "version": LAZY_MEMORY_PROVIDER_PROTOCOL_VERSION,
+            "operation": "release",
+            "lease_id": lease.lease_id,
+        });
+        write_provider_request(&mut stream, &request)?;
+        let response = read_provider_response(&mut stream)?;
+        parse_ack_response(&response)
+    }
+
+    /// Returns an explicit unsupported error on non-Unix hosts.
+    #[cfg(not(unix))]
+    pub fn acquire(
+        &self,
+        _sandbox_id: &str,
+        _checkpoint_id: &str,
+        _manifest: &CheckpointManifest,
+    ) -> Result<LazyMemoryLease, LazyMemoryProviderError> {
+        Err(LazyMemoryProviderError::Unsupported)
+    }
+
+    /// Returns an explicit unsupported error on non-Unix hosts.
+    #[cfg(not(unix))]
+    pub fn release(&self, _lease: &LazyMemoryLease) -> Result<(), LazyMemoryProviderError> {
+        Err(LazyMemoryProviderError::Unsupported)
+    }
+}
+
+#[cfg(unix)]
+fn connect_provider(
+    socket_path: &Path,
+    timeout: Duration,
+) -> Result<std::os::unix::net::UnixStream, LazyMemoryProviderError> {
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let path = socket_path.to_owned();
+    thread::spawn(move || {
+        let _ = sender.send(UnixStream::connect(path));
+    });
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result.map_err(LazyMemoryProviderError::Io),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(LazyMemoryProviderError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "lazy memory provider connect timed out",
+        ))),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(LazyMemoryProviderError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "lazy memory provider connect worker exited",
+            )))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_provider_request(
+    stream: &mut impl Write,
+    request: &serde_json::Value,
+) -> Result<(), LazyMemoryProviderError> {
+    let encoded = serde_json::to_vec(request)
+        .map_err(|error| LazyMemoryProviderError::InvalidResponse(error.to_string()))?;
+    if encoded.len() > LAZY_MEMORY_PROVIDER_MAX_REQUEST_BYTES {
+        return Err(LazyMemoryProviderError::InvalidResponse(
+            "request exceeds 16 MiB".to_owned(),
+        ));
+    }
+    stream.write_all(&encoded)?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_provider_response(
+    stream: &mut impl Read,
+) -> Result<serde_json::Value, LazyMemoryProviderError> {
+    let mut bytes = Vec::new();
+    let mut byte = [0_u8; 1];
+    loop {
+        let read = stream.read(&mut byte)?;
+        if read == 0 {
+            return Err(LazyMemoryProviderError::InvalidResponse(
+                "response ended before newline".to_owned(),
+            ));
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        bytes.push(byte[0]);
+        if bytes.len() > LAZY_MEMORY_PROVIDER_MAX_RESPONSE_BYTES {
+            return Err(LazyMemoryProviderError::InvalidResponse(
+                "response exceeds 64 KiB".to_owned(),
+            ));
+        }
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|error| LazyMemoryProviderError::InvalidResponse(error.to_string()))
+}
+
+fn parse_acquire_response(
+    response: &serde_json::Value,
+) -> Result<LazyMemoryLease, LazyMemoryProviderError> {
+    validate_provider_version(response)?;
+    if !response
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(provider_rejection(response));
+    }
+    let lease_id = response
+        .get("lease_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control)
+        })
+        .ok_or_else(|| LazyMemoryProviderError::InvalidResponse("missing lease_id".to_owned()))?
+        .to_owned();
+    let backend_path = response
+        .get("backend_path")
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from)
+        .filter(|path| {
+            path.is_absolute()
+                && path
+                    .to_str()
+                    .is_some_and(|value| !value.chars().any(char::is_control))
+        })
+        .ok_or_else(|| {
+            LazyMemoryProviderError::InvalidResponse(
+                "backend_path must be an absolute path".to_owned(),
+            )
+        })?;
+    Ok(LazyMemoryLease {
+        lease_id,
+        backend_path,
+    })
+}
+
+fn parse_ack_response(response: &serde_json::Value) -> Result<(), LazyMemoryProviderError> {
+    validate_provider_version(response)?;
+    if response
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        Err(provider_rejection(response))
+    }
+}
+
+fn validate_provider_version(response: &serde_json::Value) -> Result<(), LazyMemoryProviderError> {
+    if response.get("version").and_then(serde_json::Value::as_u64)
+        != Some(LAZY_MEMORY_PROVIDER_PROTOCOL_VERSION)
+    {
+        return Err(LazyMemoryProviderError::InvalidResponse(
+            "unsupported protocol version".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn provider_rejection(response: &serde_json::Value) -> LazyMemoryProviderError {
+    let message = response
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("provider rejected request")
+        .to_owned();
+    LazyMemoryProviderError::Rejected(message)
+}
+
+impl HostCapabilities {
+    /// Returns whether the host can start a Firecracker microVM.
+    ///
+    /// Firecracker requires a read/write KVM device. The other devices are
+    /// optional for the first runtime path and are reported separately so
+    /// network backends can choose their own requirements.
+    #[must_use]
+    pub fn firecracker_ready(&self) -> bool {
+        self.kvm
+    }
+}
+
+/// Errors returned by the mandatory Firecracker host preflight.
+#[derive(Debug)]
+pub enum HostPreflightError {
+    /// The host does not expose a usable KVM device.
+    MissingKvm,
+}
+
+impl fmt::Display for HostPreflightError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingKvm => {
+                formatter.write_str("Firecracker requires a readable and writable /dev/kvm device")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HostPreflightError {}
+
+/// Probes host devices without changing host state.
+#[must_use]
+pub fn probe_host_capabilities() -> HostCapabilities {
+    HostCapabilities {
+        kvm: device_is_read_write("/dev/kvm"),
+        vsock: device_is_read_write("/dev/vhost-vsock"),
+        tun: device_is_read_write("/dev/net/tun"),
+    }
+}
+
+/// Probes optional capabilities for the shared lazy-memory restore path.
+#[must_use]
+pub fn probe_lazy_memory_capabilities() -> LazyMemoryCapabilities {
+    LazyMemoryCapabilities {
+        ublk: device_is_read_write("/dev/ublk-control"),
+        io_uring: io_uring_enabled(),
+        soft_dirty: Path::new("/proc/self/pagemap").is_file(),
+        process_vm_readv: cfg!(target_os = "linux"),
+        nvme: nvme_device_present(),
+    }
+}
+
+fn io_uring_enabled() -> bool {
+    fs::read_to_string("/proc/sys/kernel/io_uring_disabled").is_ok_and(|value| value.trim() != "2")
+}
+
+fn nvme_device_present() -> bool {
+    fs::read_dir("/sys/block")
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().starts_with("nvme"))
+}
+
+/// Runs the mandatory preflight for a Firecracker worker.
+///
+/// # Errors
+///
+/// Returns [`HostPreflightError::MissingKvm`] when `/dev/kvm` cannot be
+/// opened for both reading and writing.
+pub fn require_firecracker_host() -> Result<HostCapabilities, HostPreflightError> {
+    let capabilities = probe_host_capabilities();
+    if capabilities.firecracker_ready() {
+        Ok(capabilities)
+    } else {
+        Err(HostPreflightError::MissingKvm)
+    }
+}
+
+fn device_is_read_write(path: &str) -> bool {
+    OpenOptions::new().read(true).write(true).open(path).is_ok()
+}
+
+/// Opaque reference to the disk and memory files belonging to one checkpoint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointRef {
+    /// Sandbox that originally published this checkpoint. `None` means the
+    /// checkpoint belongs to the sandbox currently being restored.
+    pub source_sandbox: Option<String>,
+    pub id: String,
+}
+
+impl CheckpointRef {
+    /// Creates an opaque checkpoint reference.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            source_sandbox: None,
+            id: id.into(),
+        }
+    }
+
+    /// Creates a reference to a checkpoint published by another sandbox.
+    #[must_use]
+    pub fn from_source(source_sandbox: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            source_sandbox: Some(source_sandbox.into()),
+            id: id.into(),
+        }
+    }
+}
+
+/// Runtime operations required by the node-side lifecycle state machine.
+pub trait RuntimeControl {
+    type Error;
+
+    /// Boots and configures an isolated runtime for one sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime-specific error when boot or configuration fails.
+    fn launch(&mut self, id: &SandboxId, spec: &SandboxSpec) -> Result<(), Self::Error>;
+
+    /// Boots a runtime with the durable controller policy attached.
+    ///
+    /// Backends that have no policy integration retain the original launch
+    /// behavior. The Firecracker backend overrides this method and invokes
+    /// configured host policy hooks before the VM is started.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend-specific launch error.
+    fn launch_with_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        _policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.launch(id, spec)
+    }
+
+    /// Executes one command inside the running guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime-specific error when the guest channel or command
+    /// execution fails.
+    fn exec(
+        &mut self,
+        id: &SandboxId,
+        request: &ExecRequest,
+    ) -> Result<GuestExecResult, Self::Error>;
+
+    /// Pauses the runtime before a checkpoint is created.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime-specific error when the pause request fails.
+    fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error>;
+
+    /// Persists memory and writable disk state for a paused runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime-specific error when checkpoint creation fails.
+    fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error>;
+
+    /// Restores a checkpoint into a fresh isolated runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime-specific error when the checkpoint cannot be loaded
+    /// or the fresh runtime cannot be started.
+    fn restore(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error>;
+
+    /// Restores a checkpoint with the durable sandbox policy attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend-specific restore error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend-specific restore error.
+    fn restore_with_policy(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        _policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.restore(id, checkpoint)
+    }
+
+    /// Restores a checkpoint published by another sandbox into `id`.
+    ///
+    /// The default implementation preserves the original runtime contract for
+    /// backends whose checkpoint namespace is already global. Backends with a
+    /// sandbox-scoped manifest store should override it so metadata-only fork
+    /// can share the source checkpoint without copying it first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend-specific error when the checkpoint cannot be loaded
+    /// or the fresh runtime cannot be started.
+    fn restore_from(
+        &mut self,
+        id: &SandboxId,
+        _source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+    ) -> Result<(), Self::Error> {
+        self.restore(id, checkpoint)
+    }
+
+    /// Restores a cross-sandbox checkpoint with the durable policy attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend-specific restore error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend-specific restore error.
+    fn restore_from_with_policy(
+        &mut self,
+        id: &SandboxId,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        _policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.restore_from(id, source_sandbox, checkpoint)
+    }
+
+    /// Resumes a paused runtime in the current process.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime-specific error when resume fails.
+    fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error>;
+
+    /// Tears down the runtime and its host-side process resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime-specific error when destruction fails.
+    fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error>;
+}
+
+/// Public status returned by the node agent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxStatus {
+    pub id: SandboxId,
+    pub state: SandboxState,
+    pub generation: u64,
+    pub checkpoint: Option<CheckpointRef>,
+    pub lease: LeaseStatus,
+}
+
+/// Current phase of a sandbox lease.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeasePhase {
+    Active,
+    RenewalWindow,
+    Expired,
+    HardExpired,
+}
+
+/// Lease information exposed to the control plane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LeaseStatus {
+    pub expires_at_unix_ms: Option<u64>,
+    pub hard_deadline_unix_ms: Option<u64>,
+    pub renewal_window_start_unix_ms: Option<u64>,
+    pub phase: LeasePhase,
+}
+
+/// Command request sent to the guest agent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecRequest {
+    pub request_id: u64,
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct SandboxRecord {
+    state: SandboxState,
+    generation: u64,
+    checkpoint: Option<CheckpointRef>,
+    lease: LeaseRecord,
+}
+
+#[derive(Clone, Debug)]
+struct LeaseRecord {
+    expires_at: Option<u64>,
+    hard_deadline: Option<u64>,
+    renewal_window: u64,
+}
+
+impl LeaseRecord {
+    fn from_spec(spec: &SandboxSpec, now_unix_ms: u64) -> Self {
+        let hard_deadline = spec.hard_ttl.map(|ttl| add_duration_ms(now_unix_ms, ttl));
+        let expires_at = spec
+            .lease_ttl
+            .or(spec.hard_ttl)
+            .map(|ttl| add_duration_ms(now_unix_ms, ttl));
+        Self {
+            expires_at,
+            hard_deadline,
+            renewal_window: duration_ms(spec.renewal_window),
+        }
+    }
+
+    fn status_at(&self, now_unix_ms: u64) -> LeaseStatus {
+        let phase = if self
+            .hard_deadline
+            .is_some_and(|deadline| now_unix_ms >= deadline)
+        {
+            LeasePhase::HardExpired
+        } else if self
+            .expires_at
+            .is_some_and(|deadline| now_unix_ms >= deadline)
+        {
+            LeasePhase::Expired
+        } else if self
+            .expires_at
+            .is_some_and(|deadline| deadline.saturating_sub(now_unix_ms) <= self.renewal_window)
+        {
+            LeasePhase::RenewalWindow
+        } else {
+            LeasePhase::Active
+        };
+        LeaseStatus {
+            expires_at_unix_ms: self.expires_at,
+            hard_deadline_unix_ms: self.hard_deadline,
+            renewal_window_start_unix_ms: self
+                .expires_at
+                .map(|deadline| deadline.saturating_sub(self.renewal_window)),
+            phase,
+        }
+    }
+}
+
+/// Errors returned by node-side lifecycle operations.
+#[derive(Debug)]
+pub enum NodeError<E> {
+    AlreadyExists(SandboxId),
+    NotFound(SandboxId),
+    InvalidSpec(String),
+    LeaseExpired(SandboxId),
+    InvalidTransition {
+        id: SandboxId,
+        state: SandboxState,
+        operation: &'static str,
+    },
+    Runtime(E),
+    CheckpointRecovery {
+        checkpoint_error: E,
+        resume_error: E,
+    },
+}
+
+impl<E: fmt::Display> fmt::Display for NodeError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyExists(id) => write!(formatter, "sandbox {id} already exists"),
+            Self::NotFound(id) => write!(formatter, "sandbox {id} was not found"),
+            Self::InvalidSpec(message) => {
+                write!(formatter, "invalid sandbox specification: {message}")
+            }
+            Self::LeaseExpired(id) => write!(formatter, "sandbox {id} lease has expired"),
+            Self::InvalidTransition {
+                id,
+                state,
+                operation,
+            } => write!(
+                formatter,
+                "cannot {operation} sandbox {id} while it is in state {state:?}"
+            ),
+            Self::Runtime(error) => write!(formatter, "runtime operation failed: {error}"),
+            Self::CheckpointRecovery {
+                checkpoint_error,
+                resume_error,
+            } => write!(
+                formatter,
+                "checkpoint failed ({checkpoint_error}) and recovery resume failed ({resume_error})"
+            ),
+        }
+    }
+}
+
+/// Coordinates runtime calls and lifecycle state transitions on one node.
+#[derive(Debug)]
+pub struct NodeAgent<R> {
+    runtime: R,
+    sandboxes: HashMap<SandboxId, SandboxRecord>,
+}
+
+/// Errors raised while applying a native control-plane command in single-node
+/// mode.
+#[derive(Debug)]
+pub enum LoopbackError<E> {
+    /// The command belongs to an older runtime generation or node assignment.
+    StaleFence {
+        expected_generation: u64,
+        expected_fence: u64,
+    },
+    /// The node-side lifecycle state machine rejected the command.
+    Runtime(NodeError<E>),
+    /// The command contained an invalid sandbox identifier.
+    InvalidSandboxId(String),
+}
+
+impl<E: fmt::Display> fmt::Display for LoopbackError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleFence {
+                expected_generation,
+                expected_fence,
+            } => write!(
+                formatter,
+                "stale node command fence, expected generation {expected_generation} and fence {expected_fence}"
+            ),
+            Self::Runtime(error) => error.fmt(formatter),
+            Self::InvalidSandboxId(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl<E: fmt::Display + fmt::Debug> std::error::Error for LoopbackError<E> {}
+
+/// Loopback implementation of the native control-to-node protocol.
+///
+/// The adapter keeps operation results and fencing state at the protocol
+/// boundary. In cloud mode the same [`NodeCommand`] and [`NodeEvent`] values
+/// can be transported to a remote node agent.
+#[derive(Debug)]
+pub struct LoopbackNode<R>
+where
+    R: RuntimeControl,
+{
+    agent: NodeAgent<R>,
+    fences: HashMap<SandboxId, (u64, u64)>,
+    completed: HashMap<String, NodeEvent>,
+    completed_execs: HashMap<String, NodeExecResult>,
+}
+
+/// Host configuration for the Firecracker runtime backend.
+#[derive(Clone, Debug)]
+pub struct FirecrackerRuntimeConfig {
+    pub firecracker_bin: PathBuf,
+    pub kernel_image: PathBuf,
+    pub state_dir: PathBuf,
+    pub boot_args: String,
+    pub startup_timeout: Duration,
+    /// Enables Firecracker diff snapshots after the first full checkpoint.
+    /// The storage layer keeps a full fallback for hosts/filesystems where
+    /// sparse ranges cannot be represented safely.
+    pub incremental_snapshots: bool,
+    /// Optional node-local service that exposes shared read-only memory
+    /// backends through ublk. The runtime falls back to materialized memory
+    /// when this socket is unset or the provider cannot acquire a lease.
+    pub lazy_memory_socket: Option<PathBuf>,
+    /// Bounded request timeout for the optional lazy-memory provider.
+    pub lazy_memory_timeout: Duration,
+}
+
+impl FirecrackerRuntimeConfig {
+    /// Creates a configuration with conservative defaults for a Linux host.
+    #[must_use]
+    pub fn new(
+        firecracker_bin: impl Into<PathBuf>,
+        kernel_image: impl Into<PathBuf>,
+        state_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            firecracker_bin: firecracker_bin.into(),
+            kernel_image: kernel_image.into(),
+            state_dir: state_dir.into(),
+            boot_args: "console=ttyS0 reboot=k panic=1 pci=off".to_owned(),
+            startup_timeout: Duration::from_secs(5),
+            incremental_snapshots: false,
+            lazy_memory_socket: None,
+            lazy_memory_timeout: Duration::from_secs(1),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FirecrackerRecord {
+    child: Child,
+    client: FirecrackerClient,
+    guest_agent: GuestAgentClient,
+    socket_path: PathBuf,
+    base_layer: Digest,
+    writable_rootfs: PathBuf,
+    memory_file: Option<PathBuf>,
+    lazy_memory_provider: Option<UnixLazyMemoryProvider>,
+    lazy_memory_lease: Option<LazyMemoryLease>,
+    pid_path: PathBuf,
+    last_checkpoint: Option<CheckpointRef>,
+}
+
+/// `RuntimeControl` implementation that launches one Firecracker process per sandbox.
+#[derive(Debug)]
+pub struct FirecrackerRuntime {
+    config: FirecrackerRuntimeConfig,
+    storage: LayerStore,
+    sandboxes: HashMap<SandboxId, FirecrackerRecord>,
+}
+
+impl FirecrackerRuntime {
+    /// Creates an empty Firecracker runtime backend.
+    #[must_use]
+    pub fn new(config: FirecrackerRuntimeConfig) -> Self {
+        Self {
+            storage: LayerStore::new(config.state_dir.join("storage")),
+            config,
+            sandboxes: HashMap::new(),
+        }
+    }
+
+    /// Creates a runtime whose node-local cache mirrors a durable artifact
+    /// backend. The backend is injected so the runtime does not depend on a
+    /// cloud SDK or Kubernetes resource model.
+    #[must_use]
+    pub fn new_with_backend(
+        config: FirecrackerRuntimeConfig,
+        backend: Arc<dyn ArtifactBackend>,
+    ) -> Self {
+        let storage_root = config.state_dir.join("storage");
+        Self {
+            storage: LayerStore::with_backend(
+                storage_root,
+                mabox_storage::LayerStoreConfig::default(),
+                backend,
+            ),
+            config,
+            sandboxes: HashMap::new(),
+        }
+    }
+
+    /// Terminates Firecracker processes left by a previous node-agent process.
+    ///
+    /// The runtime records each child PID only after validating the process
+    /// command name. A stale or reused PID is therefore removed from the
+    /// bookkeeping without sending a signal to an unrelated process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the sandbox directory or process inspection
+    /// cannot be read.
+    pub fn cleanup_orphaned_processes(&self) -> Result<u32, FirecrackerRuntimeError> {
+        let root = self.config.state_dir.join("sandboxes");
+        if !root.is_dir() {
+            return Ok(0);
+        }
+        let mut cleaned = 0_u32;
+        for entry in fs::read_dir(root).map_err(FirecrackerRuntimeError::Io)? {
+            let entry = entry.map_err(FirecrackerRuntimeError::Io)?;
+            let pid_path = entry.path().join("firecracker.pid");
+            if !pid_path.is_file() {
+                continue;
+            }
+            let pid = fs::read_to_string(&pid_path)
+                .ok()
+                .and_then(|value| value.trim().parse::<u32>().ok());
+            if let Some(pid) = pid.filter(|pid| process_is_firecracker(*pid)) {
+                terminate_process(pid);
+                cleaned = cleaned.saturating_add(1);
+            }
+            fs::remove_file(pid_path).map_err(FirecrackerRuntimeError::Io)?;
+        }
+        Ok(cleaned)
+    }
+
+    fn sandbox_dir(&self, id: &SandboxId) -> PathBuf {
+        self.config.state_dir.join("sandboxes").join(id.as_str())
+    }
+
+    fn wait_for_socket(&self, socket_path: &Path) -> Result<(), FirecrackerRuntimeError> {
+        let deadline = Instant::now() + self.config.startup_timeout;
+        loop {
+            match std::os::unix::net::UnixStream::connect(socket_path) {
+                Ok(_) => return Ok(()),
+                Err(error) if Instant::now() < deadline => {
+                    if error.kind() != io::ErrorKind::NotFound
+                        && error.kind() != io::ErrorKind::ConnectionRefused
+                    {
+                        return Err(FirecrackerRuntimeError::Io(error));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(FirecrackerRuntimeError::Io(error)),
+            }
+        }
+    }
+
+    fn cleanup_failed_child(child: &mut Child, socket_path: &Path) {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(socket_path);
+    }
+
+    fn apply_policy_hooks(
+        id: &SandboxId,
+        sandbox_dir: &Path,
+        rootfs: &Path,
+        policy: &SandboxPolicy,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        let manifest_path = sandbox_dir.join("policy.json");
+        let manifest = serde_json::json!({
+            "sandbox": id.as_str(),
+            "rootfs": rootfs,
+            "policy": policy,
+        });
+        let bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|error| FirecrackerRuntimeError::Policy(error.to_string()))?;
+        fs::write(&manifest_path, bytes).map_err(FirecrackerRuntimeError::Io)?;
+
+        let hooks = [
+            (
+                "network",
+                policy.network != mabox_control::NetworkPolicy::default(),
+                "MABOX_NETWORK_HOOK",
+            ),
+            ("vault", !policy.vaults.is_empty(), "MABOX_VAULT_HOOK"),
+            ("mount", !policy.mounts.is_empty(), "MABOX_MOUNT_HOOK"),
+        ];
+        for (kind, required, variable) in hooks {
+            if !required {
+                continue;
+            }
+            let hook = std::env::var_os(variable).ok_or_else(|| {
+                FirecrackerRuntimeError::Policy(format!(
+                    "sandbox policy requires {variable} for {kind} enforcement"
+                ))
+            })?;
+            let mut child = Command::new(&hook)
+                .env("MABOX_SANDBOX_ID", id.as_str())
+                .env("MABOX_SANDBOX_DIR", sandbox_dir)
+                .env("MABOX_POLICY_MANIFEST", &manifest_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(FirecrackerRuntimeError::Io)?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(
+                        &serde_json::to_vec(&serde_json::json!({
+                            "kind": kind,
+                            "sandbox": id.as_str(),
+                            "sandbox_dir": sandbox_dir,
+                            "rootfs": rootfs,
+                            "policy": policy,
+                        }))
+                        .map_err(|error| FirecrackerRuntimeError::Policy(error.to_string()))?,
+                    )
+                    .map_err(FirecrackerRuntimeError::Io)?;
+            }
+            let output = child
+                .wait_with_output()
+                .map_err(FirecrackerRuntimeError::Io)?;
+            if !output.status.success() {
+                return Err(FirecrackerRuntimeError::Policy(format!(
+                    "{variable} exited with {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn configure_new_vm(
+        &self,
+        client: &FirecrackerClient,
+        socket_path: &Path,
+        writable_rootfs: &Path,
+        vsock_path: &Path,
+        spec: &SandboxSpec,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        self.wait_for_socket(socket_path)?;
+        client
+            .put_boot_source(&BootSource {
+                kernel_image_path: self.config.kernel_image.display().to_string(),
+                boot_args: self.config.boot_args.clone(),
+                initrd_path: None,
+            })
+            .map_err(FirecrackerRuntimeError::Api)?;
+        client
+            .put_drive(&Drive {
+                drive_id: "rootfs".to_owned(),
+                path_on_host: writable_rootfs.display().to_string(),
+                is_root_device: true,
+                is_read_only: false,
+            })
+            .map_err(FirecrackerRuntimeError::Api)?;
+        client
+            .put_machine_config(&MachineConfig {
+                vcpu_count: spec.vcpu_count,
+                mem_size_mib: spec.memory_mib,
+                smt: Some(false),
+                track_dirty_pages: Some(true),
+            })
+            .map_err(FirecrackerRuntimeError::Api)?;
+        client
+            .put_vsock(&Vsock {
+                vsock_id: "vsock0".to_owned(),
+                guest_cid: 3,
+                uds_path: vsock_path.display().to_string(),
+            })
+            .map_err(FirecrackerRuntimeError::Api)?;
+        client.start().map_err(FirecrackerRuntimeError::Api)
+    }
+}
+
+impl RuntimeControl for FirecrackerRuntime {
+    type Error = FirecrackerRuntimeError;
+
+    fn launch(&mut self, id: &SandboxId, spec: &SandboxSpec) -> Result<(), Self::Error> {
+        self.launch_with_policy(id, spec, &SandboxPolicy::default())
+    }
+
+    fn launch_with_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        validate_path_component(id.as_str())?;
+        if self.sandboxes.contains_key(id) {
+            return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
+        }
+        let rootfs = Path::new(&spec.image_ref);
+        if !rootfs.is_absolute() {
+            return Err(FirecrackerRuntimeError::RootfsMustBeAbsolute(
+                spec.image_ref.clone(),
+            ));
+        }
+        if !rootfs.is_file() {
+            return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
+        }
+        let base_blob = self
+            .storage
+            .put_file(rootfs)
+            .map_err(FirecrackerRuntimeError::Storage)?;
+        let writable = self
+            .storage
+            .create_writable_layer(id.as_str(), &base_blob.digest)
+            .map_err(FirecrackerRuntimeError::Storage)?;
+
+        let sandbox_dir = self.sandbox_dir(id);
+        if let Err(error) = fs::create_dir_all(&sandbox_dir) {
+            let _ = self.storage.unpin_owner(id.as_str());
+            return Err(FirecrackerRuntimeError::Io(error));
+        }
+        let writable_rootfs = writable.path;
+        if let Err(error) = Self::apply_policy_hooks(id, &sandbox_dir, &writable_rootfs, policy) {
+            let _ = self.storage.unpin_owner(id.as_str());
+            let _ = fs::remove_file(sandbox_dir.join("policy.json"));
+            return Err(error);
+        }
+        let socket_path = sandbox_dir.join("firecracker.sock");
+        let vsock_path = sandbox_dir.join("guest.vsock");
+        let pid_path = sandbox_dir.join("firecracker.pid");
+        let _ = fs::remove_file(&socket_path);
+        let _ = fs::remove_file(&vsock_path);
+
+        let mut child = match Command::new(&self.config.firecracker_bin)
+            .arg("--api-sock")
+            .arg(&socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = self.storage.unpin_owner(id.as_str());
+                return Err(FirecrackerRuntimeError::Io(error));
+            }
+        };
+        if let Err(error) = fs::write(&pid_path, child.id().to_string()) {
+            Self::cleanup_failed_child(&mut child, &socket_path);
+            let _ = self.storage.unpin_owner(id.as_str());
+            return Err(FirecrackerRuntimeError::Io(error));
+        }
+
+        let client = FirecrackerClient::new(&socket_path);
+        let configure_result =
+            self.configure_new_vm(&client, &socket_path, &writable_rootfs, &vsock_path, spec);
+
+        if let Err(error) = configure_result {
+            Self::cleanup_failed_child(&mut child, &socket_path);
+            let _ = self.storage.unpin_owner(id.as_str());
+            let _ = fs::remove_file(&pid_path);
+            return Err(error);
+        }
+
+        self.sandboxes.insert(
+            id.clone(),
+            FirecrackerRecord {
+                child,
+                client,
+                guest_agent: GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT),
+                socket_path,
+                base_layer: base_blob.digest,
+                writable_rootfs,
+                memory_file: None,
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                pid_path,
+                last_checkpoint: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn exec(
+        &mut self,
+        id: &SandboxId,
+        request: &ExecRequest,
+    ) -> Result<GuestExecResult, Self::Error> {
+        let started_at = Instant::now();
+        let result = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
+            .guest_agent
+            .exec(
+                request.request_id,
+                request.program.clone(),
+                request.args.clone(),
+                request.cwd.clone(),
+            )
+            .map_err(FirecrackerRuntimeError::Guest);
+        emit_checkpoint_timing(
+            id.as_str(),
+            &format!("exec-{}", request.request_id),
+            "guest_exec",
+            started_at.elapsed(),
+        );
+        result
+    }
+
+    fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        self.sandboxes
+            .get(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
+            .client
+            .pause()
+            .map_err(FirecrackerRuntimeError::Api)
+    }
+
+    fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
+        validate_path_component(checkpoint.id.as_str())?;
+        let staging_dir = self.sandbox_dir(id).join("staging");
+        fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
+        let snapshot_path = staging_dir.join(format!("{}.snapshot.tmp", checkpoint.id));
+        let mem_file_path = staging_dir.join(format!("{}.mem.tmp", checkpoint.id));
+        let (client, base_layer, writable_rootfs, parent_checkpoint) = {
+            let record = self
+                .sandboxes
+                .get(id)
+                .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+            (
+                record.client.clone(),
+                record.base_layer.clone(),
+                record.writable_rootfs.clone(),
+                record.last_checkpoint.clone(),
+            )
+        };
+        let incremental = self.config.incremental_snapshots && parent_checkpoint.is_some();
+        let snapshot_started_at = Instant::now();
+        let snapshot_result = client
+            .create_snapshot(&SnapshotCreate {
+                snapshot_type: if incremental {
+                    SnapshotType::Diff
+                } else {
+                    SnapshotType::Full
+                },
+                snapshot_path: snapshot_path.display().to_string(),
+                mem_file_path: mem_file_path.display().to_string(),
+                // The storage import below hashes and fsyncs each snapshot file
+                // before publishing the checkpoint manifest. Avoid paying for
+                // Firecracker's redundant fsync while the sandbox is paused.
+                // The checkpoint only becomes visible after the durable CAS
+                // import and manifest commit complete.
+                sync_snapshot_files: Some(false),
+            })
+            .map_err(FirecrackerRuntimeError::Api);
+        if let Err(error) = snapshot_result {
+            let _ = fs::remove_file(&snapshot_path);
+            let _ = fs::remove_file(&mem_file_path);
+            return Err(error);
+        }
+        emit_checkpoint_timing(
+            id.as_str(),
+            checkpoint.id.as_str(),
+            "firecracker_snapshot",
+            snapshot_started_at.elapsed(),
+        );
+        let commit_started_at = Instant::now();
+        let commit_result = if incremental {
+            let Some(parent) = parent_checkpoint else {
+                return Err(FirecrackerRuntimeError::Storage(StorageError::Backend(
+                    "incremental snapshot has no parent checkpoint".into(),
+                )));
+            };
+            let parent_sandbox = parent.source_sandbox.as_deref().unwrap_or(id.as_str());
+            self.storage.commit_incremental_checkpoint(
+                id.as_str(),
+                checkpoint.id.as_str(),
+                parent_sandbox,
+                parent.id.as_str(),
+                &base_layer,
+                &writable_rootfs,
+                &snapshot_path,
+                &mem_file_path,
+            )
+        } else {
+            self.storage.commit_checkpoint(
+                id.as_str(),
+                checkpoint.id.as_str(),
+                &base_layer,
+                &writable_rootfs,
+                &snapshot_path,
+                &mem_file_path,
+            )
+        };
+        let snapshot_result = commit_result
+            .map(|_| {
+                emit_checkpoint_timing(
+                    id.as_str(),
+                    checkpoint.id.as_str(),
+                    "checkpoint_commit",
+                    commit_started_at.elapsed(),
+                );
+                if let Some(record) = self.sandboxes.get_mut(id) {
+                    record.last_checkpoint = Some(checkpoint.clone());
+                }
+            })
+            .map_err(FirecrackerRuntimeError::Storage);
+        let _ = fs::remove_file(&snapshot_path);
+        let _ = fs::remove_file(&mem_file_path);
+        snapshot_result
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn restore(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
+        self.restore_with_policy(id, checkpoint, &SandboxPolicy::default())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn restore_with_policy(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        validate_path_component(id.as_str())?;
+        if self.sandboxes.contains_key(id) {
+            return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
+        }
+        let source_sandbox = checkpoint
+            .source_sandbox
+            .as_deref()
+            .unwrap_or_else(|| id.as_str());
+        let restore_storage_started_at = Instant::now();
+        let prepared = match self.storage.prepare_checkpoint_as(
+            id.as_str(),
+            source_sandbox,
+            checkpoint.id.as_str(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                eprintln!(
+                    "mabox restore storage failed sandbox_id={} checkpoint_id={} error={error}",
+                    id.as_str(),
+                    checkpoint.id.as_str()
+                );
+                return Err(FirecrackerRuntimeError::Storage(error));
+            }
+        };
+        emit_checkpoint_timing(
+            id.as_str(),
+            checkpoint.id.as_str(),
+            "restore_storage",
+            restore_storage_started_at.elapsed(),
+        );
+        let snapshot_path = prepared.snapshot_path.clone();
+        let writable_rootfs = prepared.writable_rootfs.clone();
+        let base_layer = prepared.manifest.base_layer.digest.clone();
+
+        let sandbox_dir = self.sandbox_dir(id);
+        if let Err(error) = fs::create_dir_all(&sandbox_dir) {
+            let _ = self.storage.abort_prepared_checkpoint(&prepared);
+            return Err(FirecrackerRuntimeError::Io(error));
+        }
+        if let Err(error) = Self::apply_policy_hooks(id, &sandbox_dir, &writable_rootfs, policy) {
+            let _ = self.storage.abort_prepared_checkpoint(&prepared);
+            let _ = fs::remove_file(sandbox_dir.join("policy.json"));
+            return Err(error);
+        }
+        let mut lazy_memory_provider = None;
+        let mut lazy_memory_lease = None;
+        let memory_materialization_started_at = Instant::now();
+        let finish_materialized = |prepared| {
+            let path = sandbox_dir.join("restore.mem");
+            self.storage
+                .finish_prepared_checkpoint_to(prepared, &path)
+                .map(|_| path)
+                .map_err(FirecrackerRuntimeError::Storage)
+        };
+        let lazy_memory_ready = probe_lazy_memory_capabilities().lazy_restore_ready();
+        let mem_file_path = if let Some(socket_path) = self
+            .config
+            .lazy_memory_socket
+            .clone()
+            .filter(|_| lazy_memory_ready)
+        {
+            let provider =
+                UnixLazyMemoryProvider::new(socket_path, self.config.lazy_memory_timeout);
+            match provider.acquire(id.as_str(), checkpoint.id.as_str(), &prepared.manifest) {
+                Ok(lease) => {
+                    eprintln!(
+                        "mabox lazy memory acquired sandbox_id={} checkpoint_id={} lease_id={} backend={}",
+                        id.as_str(),
+                        checkpoint.id.as_str(),
+                        lease.lease_id,
+                        lease.backend_path.display()
+                    );
+                    lazy_memory_provider = Some(provider);
+                    lazy_memory_lease = Some(lease);
+                    None
+                }
+                Err(error) => {
+                    eprintln!(
+                        "mabox lazy memory unavailable sandbox_id={} checkpoint_id={} fallback=materialized error={error}",
+                        id.as_str(),
+                        checkpoint.id.as_str()
+                    );
+                    Some(finish_materialized(prepared)?)
+                }
+            }
+        } else {
+            if self.config.lazy_memory_socket.is_some() && !lazy_memory_ready {
+                eprintln!(
+                    "mabox lazy memory unavailable sandbox_id={} checkpoint_id={} fallback=materialized reason=host-capability-miss",
+                    id.as_str(),
+                    checkpoint.id.as_str()
+                );
+            }
+            Some(finish_materialized(prepared)?)
+        };
+        emit_checkpoint_timing(
+            id.as_str(),
+            checkpoint.id.as_str(),
+            "restore_memory",
+            memory_materialization_started_at.elapsed(),
+        );
+        let memory_backend_path = lazy_memory_lease
+            .as_ref()
+            .map(|lease| lease.backend_path.clone())
+            .or_else(|| mem_file_path.clone())
+            .ok_or_else(|| {
+                FirecrackerRuntimeError::LazyMemory(LazyMemoryProviderError::InvalidResponse(
+                    "lazy provider did not return a memory backend".to_owned(),
+                ))
+            })?;
+        let socket_path = sandbox_dir.join("firecracker.sock");
+        let vsock_path = sandbox_dir.join("guest.vsock");
+        let pid_path = sandbox_dir.join("firecracker.pid");
+        let _ = fs::remove_file(&socket_path);
+        let _ = fs::remove_file(&vsock_path);
+
+        let mut child = match Command::new(&self.config.firecracker_bin)
+            .arg("--api-sock")
+            .arg(&socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                if let (Some(provider), Some(lease)) =
+                    (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
+                {
+                    let _ = provider.release(lease);
+                }
+                let _ = self.storage.unpin_owner(id.as_str());
+                if let Some(memory_file) = &mem_file_path {
+                    let _ = fs::remove_file(memory_file);
+                }
+                return Err(FirecrackerRuntimeError::Io(error));
+            }
+        };
+        if let Err(error) = fs::write(&pid_path, child.id().to_string()) {
+            Self::cleanup_failed_child(&mut child, &socket_path);
+            if let (Some(provider), Some(lease)) =
+                (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
+            {
+                let _ = provider.release(lease);
+            }
+            let _ = self.storage.unpin_owner(id.as_str());
+            if let Some(memory_file) = &mem_file_path {
+                let _ = fs::remove_file(memory_file);
+            }
+            return Err(FirecrackerRuntimeError::Io(error));
+        }
+        let client = FirecrackerClient::new(&socket_path);
+        let restore_started_at = Instant::now();
+        let restore_result = self
+            .wait_for_socket(&socket_path)
+            .and_then(|()| {
+                client
+                    .load_snapshot(&SnapshotLoad {
+                        snapshot_path: snapshot_path.display().to_string(),
+                        mem_backend: MemoryBackend {
+                            backend_path: memory_backend_path.display().to_string(),
+                            backend_type: MemoryBackendType::File,
+                        },
+                        track_dirty_pages: Some(true),
+                        resume_vm: Some(false),
+                        vsock_override: Some(VsockOverride {
+                            uds_path: vsock_path.display().to_string(),
+                        }),
+                    })
+                    .map_err(FirecrackerRuntimeError::Api)
+            })
+            .and_then(|()| client.resume().map_err(FirecrackerRuntimeError::Api));
+        emit_checkpoint_timing(
+            id.as_str(),
+            checkpoint.id.as_str(),
+            "firecracker_restore",
+            restore_started_at.elapsed(),
+        );
+
+        if let Err(error) = restore_result {
+            eprintln!(
+                "mabox restore firecracker failed sandbox_id={} checkpoint_id={} error={error}",
+                id.as_str(),
+                checkpoint.id.as_str()
+            );
+            Self::cleanup_failed_child(&mut child, &socket_path);
+            if let (Some(provider), Some(lease)) =
+                (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
+            {
+                let _ = provider.release(lease);
+            }
+            let _ = self.storage.unpin_owner(id.as_str());
+            if let Some(memory_file) = &mem_file_path {
+                let _ = fs::remove_file(memory_file);
+            }
+            let _ = fs::remove_file(&pid_path);
+            return Err(error);
+        }
+
+        self.sandboxes.insert(
+            id.clone(),
+            FirecrackerRecord {
+                child,
+                client,
+                guest_agent: GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT),
+                socket_path,
+                base_layer,
+                writable_rootfs,
+                memory_file: mem_file_path,
+                lazy_memory_provider,
+                lazy_memory_lease,
+                pid_path,
+                last_checkpoint: Some(checkpoint.clone()),
+            },
+        );
+        Ok(())
+    }
+
+    fn restore_from(
+        &mut self,
+        id: &SandboxId,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+    ) -> Result<(), Self::Error> {
+        self.restore_from_with_policy(
+            id,
+            source_sandbox,
+            &CheckpointRef::from_source(source_sandbox.to_owned(), checkpoint.id.clone()),
+            &SandboxPolicy::default(),
+        )
+    }
+
+    fn restore_from_with_policy(
+        &mut self,
+        id: &SandboxId,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.restore_with_policy(
+            id,
+            &CheckpointRef::from_source(source_sandbox.to_owned(), checkpoint.id.clone()),
+            policy,
+        )
+    }
+
+    fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        self.sandboxes
+            .get(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
+            .client
+            .resume()
+            .map_err(FirecrackerRuntimeError::Api)
+    }
+
+    fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        {
+            let record = self
+                .sandboxes
+                .get_mut(id)
+                .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+            if record
+                .child
+                .try_wait()
+                .map_err(FirecrackerRuntimeError::Io)?
+                .is_none()
+            {
+                record.child.kill().map_err(FirecrackerRuntimeError::Io)?;
+                record.child.wait().map_err(FirecrackerRuntimeError::Io)?;
+            }
+        }
+        if let Some(record) = self.sandboxes.get(id)
+            && let (Some(provider), Some(lease)) = (
+                record.lazy_memory_provider.as_ref(),
+                record.lazy_memory_lease.as_ref(),
+            )
+        {
+            provider
+                .release(lease)
+                .map_err(FirecrackerRuntimeError::LazyMemory)?;
+        }
+        self.storage
+            .unpin_owner(id.as_str())
+            .map_err(FirecrackerRuntimeError::Storage)?;
+        let record = self
+            .sandboxes
+            .remove(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        fs::remove_file(record.socket_path)
+            .or_else(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(FirecrackerRuntimeError::Io)?;
+        let _ = fs::remove_file(self.sandbox_dir(id).join("guest.vsock"));
+        if let Some(memory_file) = record.memory_file {
+            let _ = fs::remove_file(memory_file);
+        }
+        let _ = fs::remove_file(record.pid_path);
+        Ok(())
+    }
+}
+
+fn emit_checkpoint_timing(sandbox_id: &str, checkpoint_id: &str, phase: &str, elapsed: Duration) {
+    if std::env::var_os("MABOX_CHECKPOINT_TIMING").is_some() {
+        eprintln!(
+            "mabox_checkpoint_timing sandbox_id={sandbox_id} checkpoint_id={checkpoint_id} phase={phase} elapsed_ms={}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+}
+
+/// Errors raised while managing a Firecracker process.
+#[derive(Debug)]
+pub enum FirecrackerRuntimeError {
+    AlreadyRunning(SandboxId),
+    NotFound(SandboxId),
+    RootfsMustBeAbsolute(String),
+    MissingRootfs(PathBuf),
+    MissingWritableRootfs(PathBuf),
+    MissingCheckpoint(String),
+    InvalidCheckpointPath,
+    InvalidPathComponent(String),
+    Mount(String),
+    Policy(String),
+    Io(io::Error),
+    Storage(StorageError),
+    LazyMemory(LazyMemoryProviderError),
+    Api(FirecrackerError),
+    Guest(GuestAgentError),
+}
+
+impl fmt::Display for FirecrackerRuntimeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyRunning(id) => write!(formatter, "sandbox {id} is already running"),
+            Self::NotFound(id) => write!(formatter, "sandbox {id} has no runtime"),
+            Self::RootfsMustBeAbsolute(path) => {
+                write!(formatter, "rootfs path must be absolute: {path}")
+            }
+            Self::MissingRootfs(path) => {
+                write!(formatter, "rootfs does not exist: {}", path.display())
+            }
+            Self::MissingWritableRootfs(path) => {
+                write!(
+                    formatter,
+                    "writable rootfs does not exist: {}",
+                    path.display()
+                )
+            }
+            Self::MissingCheckpoint(id) => write!(formatter, "checkpoint does not exist: {id}"),
+            Self::InvalidCheckpointPath => formatter.write_str("checkpoint path has no parent"),
+            Self::InvalidPathComponent(component) => {
+                write!(formatter, "invalid path component: {component}")
+            }
+            Self::Mount(message) => write!(formatter, "runtime mount operation failed: {message}"),
+            Self::Policy(message) => {
+                write!(formatter, "runtime policy enforcement failed: {message}")
+            }
+            Self::Io(error) => write!(formatter, "runtime I/O failed: {error}"),
+            Self::Storage(error) => write!(formatter, "storage operation failed: {error}"),
+            Self::LazyMemory(error) => write!(formatter, "lazy memory provider failed: {error}"),
+            Self::Api(error) => write!(formatter, "Firecracker API failed: {error}"),
+            Self::Guest(error) => write!(formatter, "guest-agent operation failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for FirecrackerRuntimeError {}
+
+fn validate_path_component(component: &str) -> Result<(), FirecrackerRuntimeError> {
+    if component.is_empty()
+        || component == "."
+        || component == ".."
+        || component.contains('/')
+        || component.contains('\\')
+    {
+        return Err(FirecrackerRuntimeError::InvalidPathComponent(
+            component.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn process_is_firecracker(pid: u32) -> bool {
+    let output = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output();
+    output.is_ok_and(|output| {
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.trim().ends_with("firecracker"))
+    })
+}
+
+fn terminate_process(pid: u32) {
+    let pid = pid.to_string();
+    let _ = Command::new("kill").args(["-TERM", &pid]).status();
+    for _ in 0..20 {
+        if !process_is_firecracker(pid.parse().unwrap_or_default()) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = Command::new("kill").args(["-KILL", &pid]).status();
+}
+
+fn unix_now_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis().min(u128::from(u64::MAX))).unwrap_or(u64::MAX)
+}
+
+fn add_duration_ms(now_unix_ms: u64, duration: Duration) -> u64 {
+    now_unix_ms.saturating_add(duration_ms(duration))
+}
+
+/// Host-side client for the guest agent's Firecracker vsock endpoint.
+#[derive(Clone, Debug)]
+pub struct GuestAgentClient {
+    socket_path: PathBuf,
+    guest_port: u32,
+    timeout: Duration,
+}
+
+impl GuestAgentClient {
+    /// Creates a client for the guest agent port exposed by one microVM.
+    #[must_use]
+    pub fn new(socket_path: impl Into<PathBuf>, guest_port: u32) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            guest_port,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// Overrides the host-side connect and read/write timeout.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Executes one command through the guest-agent protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vsock bridge cannot be connected, the wire
+    /// stream is invalid, or the guest agent rejects the command.
+    pub fn exec(
+        &self,
+        request_id: u64,
+        program: impl Into<String>,
+        args: Vec<String>,
+        cwd: Option<String>,
+    ) -> Result<GuestExecResult, GuestAgentError> {
+        let mut connection = self.connect()?;
+        let frame = Frame::new(
+            request_id,
+            Payload::Exec {
+                program: program.into(),
+                args,
+                cwd,
+            },
+        );
+        write_frame(connection.reader.get_mut(), &frame).map_err(GuestAgentError::Io)?;
+
+        let mut result = GuestExecResult::default();
+        loop {
+            let frame = read_frame(&mut connection.reader).map_err(GuestAgentError::Io)?;
+            if frame.request_id != request_id {
+                return Err(GuestAgentError::Protocol(
+                    "guest-agent response request id does not match".to_owned(),
+                ));
+            }
+            match frame.payload {
+                Payload::Accepted => {}
+                Payload::ExecOutput { stream, data } => match stream {
+                    mabox_protocol::OutputStream::Stdout => result.stdout.extend(data),
+                    mabox_protocol::OutputStream::Stderr => result.stderr.extend(data),
+                },
+                Payload::ExecFinished { exit_code } => {
+                    result.exit_code = exit_code;
+                    return Ok(result);
+                }
+                Payload::Error { code, message } => {
+                    return Err(GuestAgentError::Remote { code, message });
+                }
+                _ => {
+                    return Err(GuestAgentError::Protocol(
+                        "unexpected guest-agent response".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn connect(&self) -> Result<GuestAgentConnection, GuestAgentError> {
+        let mut stream = std::os::unix::net::UnixStream::connect(&self.socket_path)
+            .map_err(GuestAgentError::Io)?;
+        stream
+            .set_read_timeout(Some(self.timeout))
+            .map_err(GuestAgentError::Io)?;
+        stream
+            .set_write_timeout(Some(self.timeout))
+            .map_err(GuestAgentError::Io)?;
+        writeln!(stream, "CONNECT {}", self.guest_port).map_err(GuestAgentError::Io)?;
+        let mut reader = BufReader::new(stream);
+        let mut acknowledgement = String::new();
+        reader
+            .read_line(&mut acknowledgement)
+            .map_err(GuestAgentError::Io)?;
+        if !acknowledgement.starts_with("OK ") {
+            return Err(GuestAgentError::Handshake(acknowledgement));
+        }
+        Ok(GuestAgentConnection { reader })
+    }
+}
+
+struct GuestAgentConnection {
+    reader: BufReader<std::os::unix::net::UnixStream>,
+}
+
+/// Combined stdout, stderr, and exit status from a guest command.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GuestExecResult {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: i32,
+}
+
+/// Errors raised by the host-to-guest agent channel.
+#[derive(Debug)]
+pub enum GuestAgentError {
+    Io(io::Error),
+    Handshake(String),
+    Protocol(String),
+    Remote { code: String, message: String },
+}
+
+impl fmt::Display for GuestAgentError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "guest-agent I/O failed: {error}"),
+            Self::Handshake(response) => {
+                write!(formatter, "guest-agent vsock handshake failed: {response}")
+            }
+            Self::Protocol(message) => write!(formatter, "guest-agent protocol failed: {message}"),
+            Self::Remote { code, message } => {
+                write!(
+                    formatter,
+                    "guest-agent rejected command with {code}: {message}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for GuestAgentError {}
+
+impl<R> NodeAgent<R>
+where
+    R: RuntimeControl,
+    R::Error: fmt::Display,
+{
+    /// Creates an empty node agent around a runtime implementation.
+    #[must_use]
+    pub fn new(runtime: R) -> Self {
+        Self {
+            runtime,
+            sandboxes: HashMap::new(),
+        }
+    }
+
+    /// Launches a sandbox and records it as running after the runtime is ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the identifier already exists, the specification
+    /// is invalid, or the runtime cannot launch the microVM.
+    pub fn create(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+    ) -> Result<SandboxStatus, NodeError<R::Error>> {
+        let now_unix_ms = unix_now_ms();
+        self.create_at_with_policy(id, spec, &SandboxPolicy::default(), now_unix_ms)
+    }
+
+    /// Launches a sandbox using an explicit wall-clock value for lease setup.
+    ///
+    /// This deterministic entry point is used by the control plane and tests
+    /// that need to make lease decisions without depending on host time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the identifier already exists, the specification
+    /// is invalid, or the runtime cannot launch the microVM.
+    pub fn create_at(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        now_unix_ms: u64,
+    ) -> Result<SandboxStatus, NodeError<R::Error>> {
+        self.create_at_with_policy(id, spec, &SandboxPolicy::default(), now_unix_ms)
+    }
+
+    /// Launches a sandbox with the controller-owned policy attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the identifier or specification is invalid, or
+    /// when policy enforcement or runtime launch fails.
+    pub fn create_at_with_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+        now_unix_ms: u64,
+    ) -> Result<SandboxStatus, NodeError<R::Error>> {
+        if self.sandboxes.contains_key(id) {
+            return Err(NodeError::AlreadyExists(id.clone()));
+        }
+        spec.validate()
+            .map_err(|error| NodeError::InvalidSpec(error.to_string()))?;
+
+        self.runtime
+            .launch_with_policy(id, spec, policy)
+            .map_err(NodeError::Runtime)?;
+        self.sandboxes.insert(
+            id.clone(),
+            SandboxRecord {
+                state: SandboxState::Running,
+                generation: 0,
+                checkpoint: None,
+                lease: LeaseRecord::from_spec(spec, now_unix_ms),
+            },
+        );
+        self.status_at(id, now_unix_ms)
+            .ok_or_else(|| NodeError::NotFound(id.clone()))
+    }
+
+    /// Restores a checkpoint into a fresh runtime and marks it as running.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the identifier already exists, the specification
+    /// is invalid, or the runtime cannot restore the checkpoint.
+    pub fn restore(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        checkpoint: CheckpointRef,
+    ) -> Result<SandboxStatus, NodeError<R::Error>> {
+        self.restore_at(id, spec, checkpoint, unix_now_ms())
+    }
+
+    /// Deterministic checkpoint restore entry point with an explicit wall-clock value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the identifier already exists, the specification
+    /// is invalid, or the runtime cannot restore the checkpoint.
+    pub fn restore_at(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        checkpoint: CheckpointRef,
+        now_unix_ms: u64,
+    ) -> Result<SandboxStatus, NodeError<R::Error>> {
+        self.restore_at_from_with_policy(
+            id,
+            spec,
+            id.as_str(),
+            checkpoint,
+            &SandboxPolicy::default(),
+            now_unix_ms,
+        )
+    }
+
+    /// Restores a checkpoint from another sandbox's namespace.
+    ///
+    /// This is the node-side operation used by metadata-only fork. The child
+    /// receives a private writable layer while immutable checkpoint blobs and
+    /// the source manifest remain shared by the storage backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the identifier already exists, the specification
+    /// is invalid, or the runtime cannot restore the checkpoint.
+    pub fn restore_from(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        source_sandbox: &str,
+        checkpoint: CheckpointRef,
+    ) -> Result<SandboxStatus, NodeError<R::Error>> {
+        self.restore_at_from_with_policy(
+            id,
+            spec,
+            source_sandbox,
+            checkpoint,
+            &SandboxPolicy::default(),
+            unix_now_ms(),
+        )
+    }
+
+    fn restore_at_from_with_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        source_sandbox: &str,
+        checkpoint: CheckpointRef,
+        policy: &SandboxPolicy,
+        now_unix_ms: u64,
+    ) -> Result<SandboxStatus, NodeError<R::Error>> {
+        if self.sandboxes.contains_key(id) {
+            return Err(NodeError::AlreadyExists(id.clone()));
+        }
+        spec.validate()
+            .map_err(|error| NodeError::InvalidSpec(error.to_string()))?;
+        self.runtime
+            .restore_from_with_policy(id, source_sandbox, &checkpoint, policy)
+            .map_err(NodeError::Runtime)?;
+        self.sandboxes.insert(
+            id.clone(),
+            SandboxRecord {
+                state: SandboxState::Running,
+                generation: 0,
+                checkpoint: Some(checkpoint),
+                lease: LeaseRecord::from_spec(spec, now_unix_ms),
+            },
+        );
+        self.status_at(id, now_unix_ms)
+            .ok_or_else(|| NodeError::NotFound(id.clone()))
+    }
+
+    /// Renews a lease without exceeding its hard deadline.
+    ///
+    /// A request received after the soft or hard deadline is rejected. A
+    /// request beyond the hard deadline is clamped to that deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is absent, is not active, or its
+    /// lease has expired.
+    pub fn renew(
+        &mut self,
+        id: &SandboxId,
+        requested_until_unix_ms: u64,
+    ) -> Result<LeaseStatus, NodeError<R::Error>> {
+        self.renew_at(id, requested_until_unix_ms, unix_now_ms())
+    }
+
+    /// Deterministic lease renewal entry point with an explicit wall-clock value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is absent, is not active, or its
+    /// lease has expired.
+    pub fn renew_at(
+        &mut self,
+        id: &SandboxId,
+        requested_until_unix_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<LeaseStatus, NodeError<R::Error>> {
+        let record = self.record(id)?;
+        if !matches!(record.state, SandboxState::Running | SandboxState::Paused) {
+            return Err(NodeError::InvalidTransition {
+                id: id.clone(),
+                state: record.state,
+                operation: "renew",
+            });
+        }
+        let current_status = record.lease.status_at(now_unix_ms);
+        if matches!(
+            current_status.phase,
+            LeasePhase::Expired | LeasePhase::HardExpired
+        ) {
+            return Err(NodeError::LeaseExpired(id.clone()));
+        }
+
+        let requested_until_unix_ms = record
+            .lease
+            .hard_deadline
+            .map_or(requested_until_unix_ms, |hard_deadline| {
+                requested_until_unix_ms.min(hard_deadline)
+            });
+        if requested_until_unix_ms <= now_unix_ms
+            && record
+                .lease
+                .expires_at
+                .is_none_or(|expires| expires <= now_unix_ms)
+        {
+            return Err(NodeError::LeaseExpired(id.clone()));
+        }
+
+        let record = self.record_mut(id)?;
+        record.lease.expires_at = Some(
+            record
+                .lease
+                .expires_at
+                .map_or(requested_until_unix_ms, |current| {
+                    current.max(requested_until_unix_ms)
+                }),
+        );
+        Ok(record.lease.status_at(now_unix_ms))
+    }
+
+    /// Executes a command in a running sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is absent, is not running, or the
+    /// runtime cannot communicate with the guest agent.
+    pub fn exec(
+        &mut self,
+        id: &SandboxId,
+        request: &ExecRequest,
+    ) -> Result<GuestExecResult, NodeError<R::Error>> {
+        let record = self.record(id)?;
+        ensure_lease_allows_work(id, record)?;
+        if record.state != SandboxState::Running {
+            return Err(NodeError::InvalidTransition {
+                id: id.clone(),
+                state: record.state,
+                operation: "exec",
+            });
+        }
+        self.runtime.exec(id, request).map_err(NodeError::Runtime)
+    }
+
+    /// Pauses a running sandbox and persists a checkpoint including memory.
+    ///
+    /// If snapshot creation fails, the agent attempts to resume the runtime and
+    /// keeps the sandbox running when that recovery succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is absent, not running, or a runtime
+    /// operation fails.
+    pub fn pause(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: CheckpointRef,
+    ) -> Result<SandboxStatus, NodeError<R::Error>> {
+        let record = self.record(id)?;
+        ensure_lease_allows_work(id, record)?;
+        if record.state != SandboxState::Running {
+            return Err(NodeError::InvalidTransition {
+                id: id.clone(),
+                state: record.state,
+                operation: "pause",
+            });
+        }
+
+        self.runtime.pause(id).map_err(NodeError::Runtime)?;
+        if let Err(checkpoint_error) = self.runtime.snapshot(id, &checkpoint) {
+            return match self.runtime.resume(id) {
+                Ok(()) => Err(NodeError::Runtime(checkpoint_error)),
+                Err(resume_error) => {
+                    let record = self.record_mut(id)?;
+                    record.state = SandboxState::Failed;
+                    record.generation = record.generation.saturating_add(1);
+                    Err(NodeError::CheckpointRecovery {
+                        checkpoint_error,
+                        resume_error,
+                    })
+                }
+            };
+        }
+
+        let record = self.record_mut(id)?;
+        record.state = SandboxState::Paused;
+        record.generation = record.generation.saturating_add(1);
+        record.checkpoint = Some(checkpoint);
+        self.status_or_not_found(id)
+    }
+
+    /// Resumes a sandbox that was paused in the current runtime process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is absent, not paused, or the runtime
+    /// rejects the resume operation.
+    pub fn resume(&mut self, id: &SandboxId) -> Result<SandboxStatus, NodeError<R::Error>> {
+        let record = self.record(id)?;
+        ensure_lease_allows_work(id, record)?;
+        if record.state != SandboxState::Paused {
+            return Err(NodeError::InvalidTransition {
+                id: id.clone(),
+                state: record.state,
+                operation: "resume",
+            });
+        }
+
+        self.runtime.resume(id).map_err(NodeError::Runtime)?;
+        let record = self.record_mut(id)?;
+        record.state = SandboxState::Running;
+        record.generation = record.generation.saturating_add(1);
+        self.status_or_not_found(id)
+    }
+
+    /// Stops a sandbox and releases runtime resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is absent, already stopped, or the
+    /// runtime rejects the destroy operation.
+    pub fn destroy(&mut self, id: &SandboxId) -> Result<SandboxStatus, NodeError<R::Error>> {
+        let record = self.record(id)?;
+        if !matches!(record.state, SandboxState::Running | SandboxState::Paused) {
+            return Err(NodeError::InvalidTransition {
+                id: id.clone(),
+                state: record.state,
+                operation: "destroy",
+            });
+        }
+
+        self.runtime.destroy(id).map_err(NodeError::Runtime)?;
+        let record = self.record_mut(id)?;
+        record.state = SandboxState::Stopped;
+        record.generation = record.generation.saturating_add(1);
+        self.status_or_not_found(id)
+    }
+
+    /// Returns a point-in-time status for a known sandbox.
+    #[must_use]
+    pub fn status(&self, id: &SandboxId) -> Option<SandboxStatus> {
+        self.status_at(id, unix_now_ms())
+    }
+
+    /// Returns status evaluated at an explicit wall-clock value.
+    #[must_use]
+    pub fn status_at(&self, id: &SandboxId, now_unix_ms: u64) -> Option<SandboxStatus> {
+        self.sandboxes.get(id).map(|record| SandboxStatus {
+            id: id.clone(),
+            state: record.state,
+            generation: record.generation,
+            checkpoint: record.checkpoint.clone(),
+            lease: record.lease.status_at(now_unix_ms),
+        })
+    }
+
+    fn status_or_not_found(&self, id: &SandboxId) -> Result<SandboxStatus, NodeError<R::Error>> {
+        self.status(id)
+            .ok_or_else(|| NodeError::NotFound(id.clone()))
+    }
+
+    fn record(&self, id: &SandboxId) -> Result<&SandboxRecord, NodeError<R::Error>> {
+        self.sandboxes
+            .get(id)
+            .ok_or_else(|| NodeError::NotFound(id.clone()))
+    }
+
+    fn record_mut(&mut self, id: &SandboxId) -> Result<&mut SandboxRecord, NodeError<R::Error>> {
+        self.sandboxes
+            .get_mut(id)
+            .ok_or_else(|| NodeError::NotFound(id.clone()))
+    }
+}
+
+impl<R> LoopbackNode<R>
+where
+    R: RuntimeControl,
+    R::Error: fmt::Display,
+{
+    /// Creates a loopback adapter around a node agent.
+    #[must_use]
+    pub fn new(agent: NodeAgent<R>) -> Self {
+        Self {
+            agent,
+            fences: HashMap::new(),
+            completed: HashMap::new(),
+            completed_execs: HashMap::new(),
+        }
+    }
+
+    /// Applies one fenced command and returns a durable-looking node event.
+    /// Replaying a completed operation returns the original event without
+    /// invoking the runtime a second time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the command fence is stale, its sandbox id is
+    /// invalid, or the node lifecycle operation fails.
+    pub fn apply(
+        &mut self,
+        command: &NodeCommand,
+        spec: &SandboxSpec,
+    ) -> Result<NodeEvent, LoopbackError<R::Error>> {
+        self.apply_with_policy(command, spec, &SandboxPolicy::default())
+    }
+
+    /// Applies one fenced command with the durable sandbox policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when fencing, validation, policy enforcement, or the
+    /// runtime lifecycle operation fails.
+    pub fn apply_with_policy(
+        &mut self,
+        command: &NodeCommand,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Result<NodeEvent, LoopbackError<R::Error>> {
+        if let Some(event) = self.completed.get(&command.operation_id) {
+            return Ok(event.clone());
+        }
+        let id = SandboxId::new(command.sandbox.clone())
+            .map_err(|error| LoopbackError::InvalidSandboxId(error.to_string()))?;
+        if let Some((generation, fence)) = self.fences.get(&id).copied()
+            && (command.generation < generation || command.fence_token < fence)
+        {
+            return Err(LoopbackError::StaleFence {
+                expected_generation: generation,
+                expected_fence: fence,
+            });
+        }
+        self.fences
+            .insert(id.clone(), (command.generation, command.fence_token));
+
+        let status = match &command.kind {
+            NodeCommandKind::Start => {
+                self.agent
+                    .create_at_with_policy(&id, spec, policy, unix_now_ms())
+            }
+            NodeCommandKind::Pause => self.agent.pause(
+                &id,
+                CheckpointRef::new(format!("pause-{}", command.operation_id)),
+            ),
+            NodeCommandKind::Resume => self.agent.resume(&id),
+            NodeCommandKind::Snapshot { checkpoint_id } => self
+                .agent
+                .pause(&id, CheckpointRef::new(checkpoint_id.clone())),
+            NodeCommandKind::Restore { checkpoint } => {
+                let source_sandbox = checkpoint.source_sandbox.as_str();
+                self.agent.restore_at_from_with_policy(
+                    &id,
+                    spec,
+                    source_sandbox,
+                    CheckpointRef::from_source(
+                        source_sandbox.to_owned(),
+                        checkpoint.checkpoint_id.clone(),
+                    ),
+                    policy,
+                    unix_now_ms(),
+                )
+            }
+            NodeCommandKind::Destroy => self.agent.destroy(&id),
+        }
+        .map_err(LoopbackError::Runtime)?;
+        let checkpoint = status.checkpoint.map(|checkpoint| ControlCheckpointRef {
+            source_sandbox: checkpoint
+                .source_sandbox
+                .unwrap_or_else(|| command.sandbox.clone()),
+            checkpoint_id: checkpoint.id,
+        });
+        let event = NodeEvent {
+            operation_id: command.operation_id.clone(),
+            sandbox: command.sandbox.clone(),
+            generation: command.generation,
+            fence_token: command.fence_token,
+            observed: SandboxStateWire::from(status.state),
+            checkpoint,
+            error: None,
+        };
+        self.completed
+            .insert(command.operation_id.clone(), event.clone());
+        Ok(event)
+    }
+
+    /// Executes one fenced guest command and returns a durable result.
+    /// Replaying an operation returns the cached result without running the
+    /// guest command twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the command fence is stale, its sandbox id is
+    /// invalid, or the guest runtime cannot execute the command.
+    pub fn exec(
+        &mut self,
+        request: &NodeExecRequest,
+    ) -> Result<NodeExecResult, LoopbackError<R::Error>> {
+        if let Some(result) = self.completed_execs.get(&request.operation_id) {
+            return Ok(result.clone());
+        }
+        let id = SandboxId::new(request.sandbox.clone())
+            .map_err(|error| LoopbackError::InvalidSandboxId(error.to_string()))?;
+        if let Some((generation, fence)) = self.fences.get(&id).copied()
+            && (request.generation < generation || request.fence_token < fence)
+        {
+            return Err(LoopbackError::StaleFence {
+                expected_generation: generation,
+                expected_fence: fence,
+            });
+        }
+        self.fences
+            .insert(id.clone(), (request.generation, request.fence_token));
+        let guest_request = ExecRequest {
+            request_id: request.request.request_id,
+            program: request.request.program.clone(),
+            args: request.request.args.clone(),
+            cwd: request.request.cwd.clone(),
+        };
+        let output = self
+            .agent
+            .exec(&id, &guest_request)
+            .map_err(LoopbackError::Runtime)?;
+        let result = NodeExecResult {
+            operation_id: request.operation_id.clone(),
+            sandbox: request.sandbox.clone(),
+            generation: request.generation,
+            fence_token: request.fence_token,
+            request_id: request.request.request_id,
+            stdout: output.stdout,
+            stderr: output.stderr,
+            exit_code: output.exit_code,
+            error: None,
+        };
+        self.completed_execs
+            .insert(request.operation_id.clone(), result.clone());
+        Ok(result)
+    }
+
+    /// Returns the embedded node agent for local orchestration and inspection.
+    #[must_use]
+    pub fn agent(&self) -> &NodeAgent<R> {
+        &self.agent
+    }
+
+    /// Returns mutable access to the embedded node agent.
+    pub fn agent_mut(&mut self) -> &mut NodeAgent<R> {
+        &mut self.agent
+    }
+}
+
+fn ensure_lease_allows_work<E>(id: &SandboxId, record: &SandboxRecord) -> Result<(), NodeError<E>> {
+    if matches!(
+        record.lease.status_at(unix_now_ms()).phase,
+        LeasePhase::Expired | LeasePhase::HardExpired
+    ) {
+        return Err(NodeError::LeaseExpired(id.clone()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::{
+        CheckpointRef, ExecRequest, FirecrackerRuntime, FirecrackerRuntimeError, GuestAgentClient,
+        GuestExecResult, HostCapabilities, LazyMemoryCapabilities, LoopbackNode, NodeAgent,
+        NodeError, RuntimeControl, UnixLazyMemoryProvider,
+    };
+    use mabox_control::{
+        CheckpointRef as ControlCheckpointRef, ControlPlane, CreateRequest, IdempotencyKey,
+        MemoryStore, NetworkAction, NetworkPolicy, NodeCommand, NodeCommandKind, NodeExecRequest,
+        NodeId, SandboxKey, SandboxPolicy,
+    };
+    use mabox_core::{SandboxId, SandboxSpec, SandboxState};
+    use mabox_storage::{BlobRef, CheckpointManifest, Digest};
+
+    #[test]
+    fn host_capability_readiness_only_requires_kvm() {
+        let capabilities = HostCapabilities {
+            kvm: true,
+            vsock: false,
+            tun: false,
+        };
+        assert!(capabilities.firecracker_ready());
+    }
+
+    #[test]
+    fn lazy_memory_capability_probe_is_observational() {
+        let capabilities = super::probe_lazy_memory_capabilities();
+        assert_eq!(
+            capabilities.lazy_restore_ready(),
+            capabilities.ublk && capabilities.io_uring
+        );
+        let _ = LazyMemoryCapabilities {
+            ublk: false,
+            io_uring: false,
+            soft_dirty: false,
+            process_vm_readv: false,
+            nvme: false,
+        };
+    }
+
+    #[test]
+    fn unix_lazy_memory_provider_acquires_and_releases_a_lease() {
+        let socket_path =
+            std::env::temp_dir().join(format!("mabox-lazy-provider-{}-a.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("provider socket should bind");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("acquire connection should arrive");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone acquire stream"));
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .expect("acquire request should be readable");
+            let request: serde_json::Value =
+                serde_json::from_str(&line).expect("acquire request should be JSON");
+            assert_eq!(request["operation"], "acquire");
+            assert_eq!(request["sandbox_id"], "sandbox-a");
+            let mut stream = stream;
+            writeln!(
+                stream,
+                "{{\"version\":1,\"ok\":true,\"lease_id\":\"lease-1\",\"backend_path\":\"/dev/ublkb0\"}}"
+            )
+            .expect("acquire response should be writable");
+
+            let (stream, _) = listener.accept().expect("release connection should arrive");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone release stream"));
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .expect("release request should be readable");
+            let request: serde_json::Value =
+                serde_json::from_str(&line).expect("release request should be JSON");
+            assert_eq!(request["operation"], "release");
+            assert_eq!(request["lease_id"], "lease-1");
+            let mut stream = stream;
+            writeln!(stream, "{{\"version\":1,\"ok\":true}}")
+                .expect("release response should be writable");
+        });
+
+        let provider = UnixLazyMemoryProvider::new(&socket_path, Duration::from_secs(1));
+        let blob = BlobRef {
+            digest: Digest::from_bytes(b"memory"),
+            bytes: 6,
+        };
+        let manifest = CheckpointManifest {
+            schema_version: 1,
+            sandbox_id: "sandbox-a".to_owned(),
+            checkpoint_id: "checkpoint-1".to_owned(),
+            base_layer: blob.clone(),
+            writable_layer: blob.clone(),
+            vm_state: blob.clone(),
+            memory: blob,
+            memory_layers: Vec::new(),
+            created_at_unix_ms: 1,
+        };
+        let lease = provider
+            .acquire("sandbox-a", "checkpoint-1", &manifest)
+            .expect("provider should return a lease");
+        assert_eq!(lease.lease_id, "lease-1");
+        assert_eq!(lease.backend_path, PathBuf::from("/dev/ublkb0"));
+        provider
+            .release(&lease)
+            .expect("provider should release lease");
+        server.join().expect("provider server should finish");
+        std::fs::remove_file(socket_path).expect("provider socket should be removed");
+    }
+
+    #[test]
+    fn unix_lazy_memory_provider_rejects_relative_backend_paths() {
+        let socket_path =
+            std::env::temp_dir().join(format!("mabox-lazy-provider-{}-b.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("provider socket should bind");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("acquire connection should arrive");
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().expect("clone stream"))
+                .read_line(&mut request)
+                .expect("request should be readable");
+            writeln!(
+                stream,
+                "{{\"version\":1,\"ok\":true,\"lease_id\":\"lease-1\",\"backend_path\":\"relative-device\"}}"
+            )
+            .expect("response should be writable");
+        });
+
+        let provider = UnixLazyMemoryProvider::new(&socket_path, Duration::from_secs(1));
+        let blob = BlobRef {
+            digest: Digest::from_bytes(b"memory"),
+            bytes: 6,
+        };
+        let manifest = CheckpointManifest {
+            schema_version: 1,
+            sandbox_id: "sandbox-a".to_owned(),
+            checkpoint_id: "checkpoint-1".to_owned(),
+            base_layer: blob.clone(),
+            writable_layer: blob.clone(),
+            vm_state: blob.clone(),
+            memory: blob,
+            memory_layers: Vec::new(),
+            created_at_unix_ms: 1,
+        };
+        let result = provider.acquire("sandbox-a", "checkpoint-1", &manifest);
+        assert!(matches!(
+            result,
+            Err(super::LazyMemoryProviderError::InvalidResponse(message))
+                if message.contains("absolute path")
+        ));
+        server.join().expect("provider server should finish");
+        std::fs::remove_file(socket_path).expect("provider socket should be removed");
+    }
+
+    #[test]
+    fn default_policy_writes_audit_manifest_without_external_hooks() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-policy-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock should be after the epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("sandbox directory should be created");
+        let id = SandboxId::new("policy-test").expect("valid id");
+        FirecrackerRuntime::apply_policy_hooks(
+            &id,
+            &root,
+            &root.join("rootfs.ext4"),
+            &SandboxPolicy::default(),
+        )
+        .expect("default policy should not require hooks");
+
+        let manifest_path = root.join("policy.json");
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&manifest_path).expect("policy manifest should exist"),
+        )
+        .expect("policy manifest should be valid JSON");
+        assert_eq!(manifest["sandbox"], "policy-test");
+        assert_eq!(
+            manifest["rootfs"],
+            root.join("rootfs.ext4").display().to_string()
+        );
+        assert_eq!(manifest["policy"]["network"]["default_egress"], "Allow");
+        std::fs::remove_dir_all(root).expect("test directory should be removed");
+    }
+
+    #[test]
+    fn non_default_network_policy_fails_closed_without_hook() {
+        if std::env::var_os("MABOX_NETWORK_HOOK").is_some() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "mabox-policy-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock should be after the epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("sandbox directory should be created");
+        let id = SandboxId::new("policy-test").expect("valid id");
+        let policy = SandboxPolicy {
+            network: NetworkPolicy {
+                default_ingress: NetworkAction::Deny,
+                default_egress: NetworkAction::Deny,
+                rules: Vec::new(),
+            },
+            ..SandboxPolicy::default()
+        };
+        let result =
+            FirecrackerRuntime::apply_policy_hooks(&id, &root, &root.join("rootfs.ext4"), &policy);
+        assert!(
+            matches!(result, Err(FirecrackerRuntimeError::Policy(message)) if message.contains("MABOX_NETWORK_HOOK"))
+        );
+        std::fs::remove_dir_all(root).expect("test directory should be removed");
+    }
+    use mabox_protocol::{Frame, OutputStream, Payload, read_frame, write_frame};
+
+    #[derive(Debug, Default)]
+    struct FakeRuntime {
+        events: Vec<String>,
+        fail_snapshot: bool,
+        fail_recovery_resume: bool,
+    }
+
+    impl RuntimeControl for FakeRuntime {
+        type Error = &'static str;
+
+        fn launch(&mut self, id: &SandboxId, _spec: &SandboxSpec) -> Result<(), Self::Error> {
+            self.events.push(format!("launch:{id}"));
+            Ok(())
+        }
+
+        fn exec(
+            &mut self,
+            id: &SandboxId,
+            _request: &ExecRequest,
+        ) -> Result<GuestExecResult, Self::Error> {
+            self.events.push(format!("exec:{id}"));
+            Ok(GuestExecResult {
+                stdout: b"ok\n".to_vec(),
+                stderr: Vec::new(),
+                exit_code: 0,
+            })
+        }
+
+        fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+            self.events.push(format!("pause:{id}"));
+            Ok(())
+        }
+
+        fn snapshot(
+            &mut self,
+            id: &SandboxId,
+            checkpoint: &CheckpointRef,
+        ) -> Result<(), Self::Error> {
+            self.events.push(format!("snapshot:{id}:{}", checkpoint.id));
+            if self.fail_snapshot {
+                Err("snapshot failed")
+            } else {
+                Ok(())
+            }
+        }
+
+        fn restore(
+            &mut self,
+            id: &SandboxId,
+            checkpoint: &CheckpointRef,
+        ) -> Result<(), Self::Error> {
+            self.events.push(format!("restore:{id}:{}", checkpoint.id));
+            Ok(())
+        }
+
+        fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+            self.events.push(format!("resume:{id}"));
+            if self.fail_recovery_resume {
+                Err("resume failed")
+            } else {
+                Ok(())
+            }
+        }
+
+        fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+            self.events.push(format!("destroy:{id}"));
+            Ok(())
+        }
+    }
+
+    fn spec() -> SandboxSpec {
+        SandboxSpec {
+            image_ref: "oci://example/base".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        }
+    }
+
+    fn leased_spec() -> SandboxSpec {
+        SandboxSpec {
+            image_ref: "oci://example/base".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: Some(Duration::from_millis(2_000)),
+            lease_ttl: Some(Duration::from_millis(1_000)),
+            renewal_window: Duration::from_millis(250),
+        }
+    }
+
+    #[test]
+    fn pause_and_resume_preserve_checkpoint_reference() {
+        let runtime = FakeRuntime::default();
+        let mut agent = NodeAgent::new(runtime);
+        let id = SandboxId::new("sandbox-1").expect("valid id");
+        let sandbox_spec = spec();
+        agent.create(&id, &sandbox_spec).expect("create succeeds");
+
+        let paused = agent
+            .pause(&id, CheckpointRef::new("checkpoint-1"))
+            .expect("pause succeeds");
+        assert_eq!(paused.state, SandboxState::Paused);
+        assert_eq!(paused.generation, 1);
+        assert_eq!(paused.checkpoint, Some(CheckpointRef::new("checkpoint-1")));
+
+        let resumed = agent.resume(&id).expect("resume succeeds");
+        assert_eq!(resumed.state, SandboxState::Running);
+        assert_eq!(resumed.generation, 2);
+        assert_eq!(resumed.checkpoint, Some(CheckpointRef::new("checkpoint-1")));
+    }
+
+    #[test]
+    fn exec_is_allowed_only_while_running() {
+        let runtime = FakeRuntime::default();
+        let mut agent = NodeAgent::new(runtime);
+        let id = SandboxId::new("sandbox-1").expect("valid id");
+        let sandbox_spec = spec();
+        agent.create(&id, &sandbox_spec).expect("create succeeds");
+        let request = ExecRequest {
+            request_id: 1,
+            program: "/bin/echo".to_owned(),
+            args: vec!["ok".to_owned()],
+            cwd: None,
+        };
+
+        let result = agent.exec(&id, &request).expect("exec succeeds");
+        assert_eq!(result.stdout, b"ok\n");
+
+        agent
+            .pause(&id, CheckpointRef::new("checkpoint-1"))
+            .expect("pause succeeds");
+        assert!(matches!(
+            agent.exec(&id, &request),
+            Err(NodeError::InvalidTransition {
+                operation: "exec",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn lease_enters_renewal_window_and_clamps_to_hard_deadline() {
+        let runtime = FakeRuntime::default();
+        let mut agent = NodeAgent::new(runtime);
+        let id = SandboxId::new("sandbox-lease").expect("valid id");
+        let sandbox_spec = leased_spec();
+        agent
+            .create_at(&id, &sandbox_spec, 1_000)
+            .expect("create succeeds");
+
+        assert_eq!(
+            agent
+                .status_at(&id, 1_700)
+                .expect("status exists")
+                .lease
+                .phase,
+            super::LeasePhase::Active
+        );
+        assert_eq!(
+            agent
+                .status_at(&id, 1_800)
+                .expect("status exists")
+                .lease
+                .phase,
+            super::LeasePhase::RenewalWindow
+        );
+
+        let renewed = agent
+            .renew_at(&id, 9_000, 1_800)
+            .expect("renewal should be accepted");
+        assert_eq!(renewed.expires_at_unix_ms, Some(3_000));
+        assert_eq!(renewed.hard_deadline_unix_ms, Some(3_000));
+        assert_eq!(
+            agent
+                .status_at(&id, 3_000)
+                .expect("status exists")
+                .lease
+                .phase,
+            super::LeasePhase::HardExpired
+        );
+        assert!(matches!(
+            agent.renew_at(&id, 4_000, 3_000),
+            Err(NodeError::LeaseExpired(_))
+        ));
+    }
+
+    #[test]
+    fn restore_starts_with_checkpoint_reference_and_running_state() {
+        let runtime = FakeRuntime::default();
+        let mut agent = NodeAgent::new(runtime);
+        let id = SandboxId::new("sandbox-restored").expect("valid id");
+        let sandbox_spec = spec();
+        let status = agent
+            .restore_at(
+                &id,
+                &sandbox_spec,
+                CheckpointRef::new("checkpoint-restore"),
+                1_000,
+            )
+            .expect("restore succeeds");
+        assert_eq!(status.state, SandboxState::Running);
+        assert_eq!(status.generation, 0);
+        assert_eq!(
+            status.checkpoint,
+            Some(CheckpointRef::new("checkpoint-restore"))
+        );
+    }
+
+    #[test]
+    fn failed_snapshot_attempts_recovery_and_keeps_running() {
+        let runtime = FakeRuntime {
+            fail_snapshot: true,
+            ..FakeRuntime::default()
+        };
+        let mut agent = NodeAgent::new(runtime);
+        let id = SandboxId::new("sandbox-1").expect("valid id");
+        let sandbox_spec = spec();
+        agent.create(&id, &sandbox_spec).expect("create succeeds");
+
+        let error = agent
+            .pause(&id, CheckpointRef::new("checkpoint-1"))
+            .expect_err("snapshot fails");
+        assert!(matches!(error, NodeError::Runtime("snapshot failed")));
+        assert_eq!(
+            agent.status(&id).expect("status exists").state,
+            SandboxState::Running
+        );
+    }
+
+    #[test]
+    fn failed_snapshot_recovery_marks_operation_as_unrecoverable() {
+        let runtime = FakeRuntime {
+            fail_snapshot: true,
+            fail_recovery_resume: true,
+            ..FakeRuntime::default()
+        };
+        let mut agent = NodeAgent::new(runtime);
+        let id = SandboxId::new("sandbox-1").expect("valid id");
+        let sandbox_spec = spec();
+        agent.create(&id, &sandbox_spec).expect("create succeeds");
+
+        let error = agent
+            .pause(&id, CheckpointRef::new("checkpoint-1"))
+            .expect_err("snapshot fails");
+        assert!(matches!(error, NodeError::CheckpointRecovery { .. }));
+        assert_eq!(
+            agent.status(&id).expect("status exists").state,
+            SandboxState::Failed
+        );
+    }
+
+    #[test]
+    fn expired_lease_rejects_work_but_allows_destroy() {
+        let runtime = FakeRuntime::default();
+        let mut agent = NodeAgent::new(runtime);
+        let id = SandboxId::new("sandbox-expired").expect("valid id");
+        let sandbox_spec = SandboxSpec {
+            image_ref: "oci://example/base".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: Some(Duration::from_millis(1)),
+            lease_ttl: Some(Duration::from_millis(1)),
+            renewal_window: Duration::from_millis(1),
+        };
+        agent
+            .create_at(&id, &sandbox_spec, 0)
+            .expect("create succeeds");
+        let request = ExecRequest {
+            request_id: 1,
+            program: "/bin/echo".to_owned(),
+            args: vec!["must-not-run".to_owned()],
+            cwd: None,
+        };
+        assert!(matches!(
+            agent.exec(&id, &request),
+            Err(NodeError::LeaseExpired(_))
+        ));
+        agent
+            .destroy(&id)
+            .expect("destroy remains available for cleanup");
+    }
+
+    #[test]
+    fn guest_agent_exec_uses_vsock_handshake_and_frames() {
+        let socket_path = std::env::temp_dir().join(format!(
+            "mabox-vsock-test-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock should be after the epoch")
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket_path).expect("test socket should bind");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("client should connect");
+            let mut reader = BufReader::new(stream);
+            let mut handshake = String::new();
+            reader
+                .read_line(&mut handshake)
+                .expect("handshake should be readable");
+            assert_eq!(handshake, "CONNECT 1024\n");
+            reader
+                .get_mut()
+                .write_all(b"OK 1073741824\n")
+                .expect("ack should be writable");
+
+            let frame = read_frame(&mut reader).expect("request should decode");
+            assert!(matches!(frame.payload, Payload::Exec { .. }));
+            write_frame(
+                reader.get_mut(),
+                &Frame::new(frame.request_id, Payload::Accepted),
+            )
+            .expect("accepted response should write");
+            write_frame(
+                reader.get_mut(),
+                &Frame::new(
+                    frame.request_id,
+                    Payload::ExecOutput {
+                        stream: OutputStream::Stdout,
+                        data: b"hello\n".to_vec(),
+                    },
+                ),
+            )
+            .expect("stdout response should write");
+            write_frame(
+                reader.get_mut(),
+                &Frame::new(frame.request_id, Payload::ExecFinished { exit_code: 0 }),
+            )
+            .expect("exit response should write");
+        });
+
+        let result = GuestAgentClient::new(&socket_path, 1024)
+            .exec(42, "/bin/echo", vec!["hello".to_owned()], None)
+            .expect("guest command should succeed");
+        assert_eq!(result.stdout, b"hello\n");
+        assert_eq!(result.stderr, Vec::<u8>::new());
+        assert_eq!(result.exit_code, 0);
+        server.join().expect("guest server should finish");
+        std::fs::remove_file(socket_path).expect("test socket should be removed");
+    }
+
+    #[test]
+    fn loopback_node_replays_completed_command_without_second_launch() {
+        let sandbox_id = SandboxId::new("loopback-sandbox").expect("valid id");
+        let sandbox_key = SandboxKey::new("tenant-a", sandbox_id).expect("valid key");
+        let spec = spec();
+        let mut control = ControlPlane::new(MemoryStore::default());
+        let created = control
+            .create(CreateRequest {
+                key: sandbox_key.clone(),
+                spec: spec.clone(),
+                idempotency_key: IdempotencyKey::new("create-loopback").expect("valid key"),
+                now_unix_ms: 100,
+            })
+            .expect("create should succeed");
+        control
+            .heartbeat(NodeId::new("node-a").expect("valid node"), 4, 4096, 100)
+            .expect("heartbeat should succeed");
+        let command = control
+            .assign_node(
+                &sandbox_key,
+                &NodeId::new("node-a").expect("valid node"),
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-loopback").expect("valid key"),
+            )
+            .expect("assignment should succeed");
+
+        let mut loopback = LoopbackNode::new(NodeAgent::new(FakeRuntime::default()));
+        let first = loopback
+            .apply(&command, &spec)
+            .expect("command should launch");
+        let replay = loopback
+            .apply(&command, &spec)
+            .expect("replay should return cached event");
+        assert_eq!(first, replay);
+        let status = control
+            .apply_node_event(&sandbox_key, first)
+            .expect("event should commit");
+        assert_eq!(status.observed, SandboxState::Running);
+    }
+
+    #[test]
+    fn loopback_exec_replays_without_second_guest_command() {
+        let sandbox = SandboxId::new("exec-sandbox").expect("valid id");
+        let mut loopback = LoopbackNode::new(NodeAgent::new(FakeRuntime::default()));
+        loopback
+            .agent_mut()
+            .create(&sandbox, &spec())
+            .expect("create should succeed");
+        let request = NodeExecRequest {
+            operation_id: "op-exec".into(),
+            sandbox: sandbox.to_string(),
+            generation: 1,
+            fence_token: 0,
+            request: mabox_control::ExecRequest {
+                request_id: 11,
+                program: "/bin/echo".into(),
+                args: vec!["hello".into()],
+                cwd: None,
+            },
+        };
+        let first = loopback.exec(&request).expect("exec should succeed");
+        let replay = loopback.exec(&request).expect("replay should succeed");
+        assert_eq!(first, replay);
+        assert_eq!(
+            loopback.agent().runtime.events,
+            vec!["launch:exec-sandbox", "exec:exec-sandbox"]
+        );
+    }
+
+    #[test]
+    fn loopback_restore_preserves_source_checkpoint_namespace() {
+        let sandbox_id = SandboxId::new("child").expect("valid id");
+        let command = NodeCommand {
+            operation_id: "op-restore".to_owned(),
+            sandbox: sandbox_id.to_string(),
+            generation: 2,
+            fence_token: 1,
+            kind: NodeCommandKind::Restore {
+                checkpoint: ControlCheckpointRef {
+                    source_sandbox: "parent".to_owned(),
+                    checkpoint_id: "checkpoint-1".to_owned(),
+                },
+            },
+        };
+        let mut loopback = LoopbackNode::new(NodeAgent::new(FakeRuntime::default()));
+        let event = loopback
+            .apply(&command, &spec())
+            .expect("restore should succeed");
+        assert_eq!(
+            event.checkpoint,
+            Some(ControlCheckpointRef {
+                source_sandbox: "parent".to_owned(),
+                checkpoint_id: "checkpoint-1".to_owned(),
+            })
+        );
+    }
+}

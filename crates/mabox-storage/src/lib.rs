@@ -1,0 +1,4573 @@
+//! Content-addressed storage for sandbox layers and checkpoints.
+//!
+//! [`LayerStore`] provides the node-local hot and warm cache. An optional
+//! [`ArtifactBackend`] mirrors immutable blobs and manifests to an object
+//! service, so a fresh node can restore a checkpoint without sharing a local
+//! filesystem with the previous node.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::future::Future;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use google_cloud_gax::paginator::ItemPaginator;
+use google_cloud_storage::client::{Storage, StorageControl};
+use google_cloud_storage::streaming_source::StreamingSource;
+use nix::errno::Errno;
+use nix::unistd::{Whence, lseek};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as ShaDigest, Sha256};
+use tokio::runtime::Runtime;
+
+const DIGEST_HEX_BYTES: usize = 64;
+const MANIFEST_SCHEMA_VERSION: u32 = 1;
+const COPY_BUFFER_BYTES: usize = 128 * 1024;
+const DEFAULT_MEMORY_DELTA_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct ChannelWriter {
+    sender: SyncSender<io::Result<Vec<u8>>>,
+    bytes: u64,
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let bytes = buffer.to_vec();
+        let length = bytes.len();
+        self.sender
+            .send(Ok(bytes))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream consumer closed"))?;
+        self.bytes = self.bytes.saturating_add(length as u64);
+        Ok(length)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ChannelReader {
+    receiver: Receiver<io::Result<Vec<u8>>>,
+    pending: Option<Vec<u8>>,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if let Some(pending) = self.pending.as_mut() {
+                let count = pending.len().min(buffer.len());
+                buffer[..count].copy_from_slice(&pending[..count]);
+                if count == pending.len() {
+                    self.pending = None;
+                } else {
+                    pending.drain(..count);
+                }
+                return Ok(count);
+            }
+            match self.receiver.recv() {
+                Ok(Ok(bytes)) if !bytes.is_empty() => {
+                    self.pending = Some(bytes);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(0),
+            }
+        }
+    }
+}
+
+/// A lowercase SHA-256 content identifier.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct Digest(String);
+
+impl Digest {
+    /// Computes the digest of bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        Self(hex_encode(&hasher.finalize()))
+    }
+
+    /// Parses a SHA-256 hexadecimal digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the value is not 64 hexadecimal characters.
+    pub fn parse(value: impl Into<String>) -> Result<Self, StorageError> {
+        let value = value.into();
+        if value.len() != DIGEST_HEX_BYTES || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(StorageError::InvalidDigest(value));
+        }
+        Ok(Self(value.to_ascii_lowercase()))
+    }
+
+    /// Returns the digest string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Digest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// A content-addressed blob and byte length.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BlobRef {
+    pub digest: Digest,
+    pub bytes: u64,
+}
+
+/// A committed VM checkpoint manifest.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CheckpointManifest {
+    pub schema_version: u32,
+    pub sandbox_id: String,
+    pub checkpoint_id: String,
+    pub base_layer: BlobRef,
+    pub writable_layer: BlobRef,
+    pub vm_state: BlobRef,
+    pub memory: BlobRef,
+    /// Ordered sparse memory deltas layered on top of `memory`.
+    ///
+    /// Empty means `memory` is a complete Firecracker memory image. When
+    /// present, the first image remains the full base and each layer contains
+    /// only dirty ranges. This is deliberately optional so manifests written
+    /// before incremental snapshots remain readable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_layers: Vec<MemoryLayerRef>,
+    pub created_at_unix_ms: u64,
+}
+
+/// One immutable dirty-memory layer.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MemoryLayerRef {
+    /// Logical guest-memory length represented by this layer.
+    pub logical_bytes: u64,
+    /// Non-hole ranges in ascending guest-memory order.
+    pub chunks: Vec<MemoryChunkRef>,
+}
+
+/// One content-addressed range in a dirty-memory layer.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MemoryChunkRef {
+    pub offset_bytes: u64,
+    pub blob: BlobRef,
+}
+
+/// A sandbox-private writable rootfs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WritableLayer {
+    pub base_layer: Digest,
+    pub path: PathBuf,
+}
+
+/// Files needed to restore a committed checkpoint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RestoredCheckpoint {
+    pub manifest: CheckpointManifest,
+    pub snapshot_path: PathBuf,
+    pub memory_path: PathBuf,
+    pub writable_rootfs: PathBuf,
+}
+
+/// A checkpoint whose immutable objects have been verified and pinned, while
+/// memory has not yet been materialized. This is the hand-off point for a
+/// shared lazy-memory backend. Callers must either finish the portable
+/// materialization or explicitly abort the preparation so the pin can be
+/// released.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedCheckpoint {
+    pub manifest: CheckpointManifest,
+    pub snapshot_path: PathBuf,
+    pub writable_rootfs: PathBuf,
+    target_owner: String,
+}
+
+/// One immutable blob that is part of a checkpoint publication.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlobUpload {
+    pub digest: Digest,
+    pub source: PathBuf,
+    /// Length of the already-verified local CAS object.
+    ///
+    /// Checkpoint publication runs while the storage mutation lock is held,
+    /// so the source is an immutable CAS path. Backends can use this value to
+    /// avoid hashing a large memory image a second time before upload.
+    pub bytes: u64,
+    /// Optional transport-encoded bytes prepared while the source was read.
+    ///
+    /// The path is owned by the checkpoint publication and is removed after
+    /// the manifest attempt. `precompression_attempted` distinguishes a
+    /// prepared raw fallback from an adapter that did not request encoding.
+    pub precompressed_source: Option<PathBuf>,
+    pub precompression_attempted: bool,
+}
+
+/// Minimal object-store contract used by a remote CAS adapter.
+///
+/// Implementations may be backed by S3, OSS, GCS, or an internal blob service.
+/// `put` and `get` must make the destination durable and atomic from the
+/// caller's perspective. Keys are opaque slash-separated object names and are
+/// validated by the filesystem adapter before being joined to its root.
+#[allow(clippy::missing_errors_doc)]
+pub trait ObjectStore: Send + Sync + fmt::Debug {
+    /// Publishes one local file under an object key and returns its byte size.
+    fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError>;
+
+    /// Reports whether an immutable object already exists under `key`.
+    ///
+    /// The default is deliberately conservative so existing adapters keep
+    /// uploading objects until they opt into the optimization. CAS callers
+    /// only invoke this after verifying the local digest, and object keys are
+    /// immutable content-addressed names.
+    fn contains(&self, key: &str) -> Result<bool, StorageError> {
+        let _ = key;
+        Ok(false)
+    }
+
+    /// Publishes an immutable object only when the key is absent.
+    ///
+    /// Cloud adapters should override this with their native conditional
+    /// write primitive. The default keeps compatibility with simple stores
+    /// and is deliberately conservative.
+    fn put_if_absent(&self, key: &str, source: &Path) -> Result<bool, StorageError> {
+        if self.contains(key)? {
+            return Ok(false);
+        }
+        self.put(key, source).map(|_| true)
+    }
+
+    /// Returns the minimum raw object size for which this adapter can consume
+    /// a prepared zstd transport file without reading the raw source again.
+    fn precompressed_minimum_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    /// Reports whether this adapter can consume a streaming upload without
+    /// first staging the encoded bytes in a local file.
+    fn supports_streaming_put(&self) -> bool {
+        false
+    }
+
+    /// Publishes bytes read from `reader` and returns the number of bytes
+    /// consumed. The default keeps compatibility with simple adapters by
+    /// using the regular file-backed path.
+    fn put_reader(&self, key: &str, mut reader: Box<dyn Read + Send>) -> Result<u64, StorageError> {
+        let temporary = std::env::temp_dir().join(format!(
+            "mabox-stream-{}",
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| {
+            let mut output = File::create(&temporary).map_err(StorageError::Io)?;
+            let bytes = io::copy(&mut reader, &mut output).map_err(StorageError::Io)?;
+            output.sync_all().map_err(StorageError::Io)?;
+            self.put(key, &temporary)?;
+            Ok(bytes)
+        })();
+        let _ = fs::remove_file(&temporary);
+        result
+    }
+
+    /// Publishes a source whose optional transport encoding was prepared while
+    /// the raw bytes were hashed. Adapters that do not support the capability
+    /// fall back to their regular `put` path.
+    fn put_precompressed(
+        &self,
+        key: &str,
+        raw_source: &Path,
+        prepared_source: Option<&Path>,
+        precompression_attempted: bool,
+        raw_bytes: u64,
+    ) -> Result<u64, StorageError> {
+        let _ = (prepared_source, precompression_attempted, raw_bytes);
+        self.put(key, raw_source)
+    }
+
+    /// Publishes an optionally precompressed immutable object only when the
+    /// logical key is absent. The default preserves the older two-step path.
+    fn put_precompressed_if_absent(
+        &self,
+        key: &str,
+        raw_source: &Path,
+        prepared_source: Option<&Path>,
+        precompression_attempted: bool,
+        raw_bytes: u64,
+    ) -> Result<bool, StorageError> {
+        if !precompression_attempted && prepared_source.is_none() {
+            return self.put_if_absent(key, raw_source);
+        }
+        if self.contains(key)? {
+            return Ok(false);
+        }
+        self.put_precompressed(
+            key,
+            raw_source,
+            prepared_source,
+            precompression_attempted,
+            raw_bytes,
+        )
+        .map(|_| true)
+    }
+
+    /// Downloads one object into a local destination and returns its byte size.
+    fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError>;
+
+    /// Deletes one object. Missing objects are treated as already deleted.
+    fn delete(&self, key: &str) -> Result<(), StorageError>;
+
+    /// Lists object keys below a prefix.
+    fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError>;
+}
+
+/// Transparent zstd transport for an [`ObjectStore`].
+///
+/// Large immutable blobs are compressed before they cross the object-store
+/// boundary, while the logical key, digest, and byte count exposed to the CAS
+/// remain unchanged. Objects written by older workers are read from the raw
+/// key as a compatibility fallback. This keeps compression out of the
+/// checkpoint manifest schema and preserves Firecracker's raw restore file.
+#[derive(Clone, Debug)]
+pub struct CompressedObjectStore<S> {
+    inner: S,
+    minimum_bytes: u64,
+    level: i32,
+    prepare_on_import: bool,
+}
+
+impl<S> CompressedObjectStore<S> {
+    const KEY_PREFIX: &'static str = "__mabox_zstd_v1/";
+
+    /// Wraps an object store and compresses files at or above `minimum_bytes`.
+    #[must_use]
+    pub fn new(inner: S, minimum_bytes: u64) -> Self {
+        Self {
+            inner,
+            minimum_bytes,
+            level: 1,
+            prepare_on_import: false,
+        }
+    }
+
+    /// Enables preparing transport bytes during the CAS import read.
+    ///
+    /// This trades a second raw read during publication for compression work
+    /// on the checkpoint critical path. It is opt-in because dirty-page
+    /// snapshots are the preferred way to remove the full memory read.
+    #[must_use]
+    pub fn with_prepared_transport(mut self) -> Self {
+        self.prepare_on_import = true;
+        self
+    }
+
+    /// Returns the wrapped object store.
+    #[must_use]
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    fn compressed_key(key: &str) -> String {
+        format!("{}{key}", Self::KEY_PREFIX)
+    }
+
+    fn compressed_prefix(prefix: &str) -> String {
+        format!("{}{prefix}", Self::KEY_PREFIX)
+    }
+
+    fn temporary_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "mabox-{label}-{}",
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn compress_file(&self, source: &Path) -> Result<(PathBuf, u64), StorageError> {
+        let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+        }
+        let temporary = Self::temporary_path("compressed");
+        let input = File::open(source).map_err(StorageError::Io)?;
+        let output = File::create(&temporary).map_err(StorageError::Io)?;
+        let mut encoder = zstd::stream::write::Encoder::new(output, self.level)
+            .map_err(|error| StorageError::Backend(error.to_string()))?;
+        let mut input = input;
+        io::copy(&mut input, &mut encoder).map_err(StorageError::Io)?;
+        let output = encoder
+            .finish()
+            .map_err(|error| StorageError::Backend(error.to_string()))?;
+        output.sync_all().map_err(StorageError::Io)?;
+        let compressed_bytes = output.metadata().map_err(StorageError::Io)?.len();
+        Ok((temporary, compressed_bytes.min(metadata.len())))
+    }
+
+    fn put_compressed_stream(&self, key: &str, source: &Path) -> Result<u64, StorageError>
+    where
+        S: ObjectStore,
+    {
+        let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(8);
+        let source = source.to_owned();
+        let level = self.level;
+        let compression_thread = thread::spawn(move || -> io::Result<u64> {
+            let mut input = File::open(source)?;
+            let writer = ChannelWriter { sender, bytes: 0 };
+            let mut encoder =
+                zstd::stream::write::Encoder::new(writer, level).map_err(io::Error::other)?;
+            io::copy(&mut input, &mut encoder)?;
+            let writer = encoder.finish().map_err(io::Error::other)?;
+            Ok(writer.bytes)
+        });
+        let reader = ChannelReader {
+            receiver,
+            pending: None,
+        };
+        let upload = self.inner.put_reader(key, Box::new(reader));
+        let compressed_bytes = compression_thread
+            .join()
+            .map_err(|_| StorageError::Backend("streaming compression thread panicked".into()))?;
+        let compressed_bytes = compressed_bytes.map_err(StorageError::Io)?;
+        upload.map(|_| compressed_bytes)
+    }
+}
+
+impl<S: ObjectStore> ObjectStore for CompressedObjectStore<S> {
+    fn contains(&self, key: &str) -> Result<bool, StorageError> {
+        validate_object_key(key)?;
+        self.inner
+            .contains(&Self::compressed_key(key))
+            .and_then(|compressed| {
+                if compressed {
+                    Ok(true)
+                } else {
+                    self.inner.contains(key)
+                }
+            })
+    }
+
+    fn precompressed_minimum_bytes(&self) -> Option<u64> {
+        self.prepare_on_import.then_some(self.minimum_bytes)
+    }
+
+    fn supports_streaming_put(&self) -> bool {
+        self.prepare_on_import && self.inner.supports_streaming_put()
+    }
+
+    fn put_precompressed(
+        &self,
+        key: &str,
+        raw_source: &Path,
+        prepared_source: Option<&Path>,
+        precompression_attempted: bool,
+        raw_bytes: u64,
+    ) -> Result<u64, StorageError> {
+        validate_object_key(key)?;
+        let metadata = fs::symlink_metadata(raw_source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() || metadata.len() != raw_bytes {
+            return Err(StorageError::SourceNotRegularFile(raw_source.to_owned()));
+        }
+        if !precompression_attempted {
+            return self.put(key, raw_source);
+        }
+        if let Some(prepared_source) = prepared_source {
+            let prepared = fs::symlink_metadata(prepared_source).map_err(StorageError::Io)?;
+            if !prepared.file_type().is_file() {
+                return Err(StorageError::SourceNotRegularFile(
+                    prepared_source.to_owned(),
+                ));
+            }
+            if prepared.len() >= raw_bytes {
+                return Err(StorageError::Backend(
+                    "prepared compressed object is not smaller than its raw source".into(),
+                ));
+            }
+            self.inner
+                .put(&Self::compressed_key(key), prepared_source)?;
+            return Ok(raw_bytes);
+        }
+        if precompression_attempted && self.inner.supports_streaming_put() {
+            let compressed_key = Self::compressed_key(key);
+            let compressed_bytes = self.put_compressed_stream(&compressed_key, raw_source)?;
+            if compressed_bytes < raw_bytes {
+                return Ok(raw_bytes);
+            }
+            self.inner.delete(&compressed_key)?;
+        }
+        self.inner.put(key, raw_source).map(|_| raw_bytes)
+    }
+
+    fn put_precompressed_if_absent(
+        &self,
+        key: &str,
+        raw_source: &Path,
+        prepared_source: Option<&Path>,
+        precompression_attempted: bool,
+        raw_bytes: u64,
+    ) -> Result<bool, StorageError> {
+        validate_object_key(key)?;
+        if !precompression_attempted {
+            let raw_metadata = fs::symlink_metadata(raw_source).map_err(StorageError::Io)?;
+            if raw_metadata.len() < self.minimum_bytes {
+                return self.inner.put_if_absent(key, raw_source);
+            }
+            // The regular `put` path may choose a compressed representation.
+            // Without prepared transport bytes it still has to read and encode
+            // the source before selecting the representation.
+            return self
+                .put_precompressed(key, raw_source, None, false, raw_bytes)
+                .map(|_| true);
+        }
+        if let Some(prepared_source) = prepared_source {
+            let prepared = fs::symlink_metadata(prepared_source).map_err(StorageError::Io)?;
+            if !prepared.file_type().is_file() {
+                return Err(StorageError::SourceNotRegularFile(
+                    prepared_source.to_owned(),
+                ));
+            }
+            if prepared.len() >= raw_bytes {
+                return Err(StorageError::Backend(
+                    "prepared compressed object is not smaller than its raw source".into(),
+                ));
+            }
+            // The compressed representation is itself an immutable CAS
+            // object. Let the backend's conditional write decide the race so
+            // GCS/S3-compatible stores avoid a separate HEAD request. A
+            // legacy raw representation, when present, remains readable and
+            // may be replaced by the compressed representation here.
+            return self
+                .inner
+                .put_if_absent(&Self::compressed_key(key), prepared_source);
+        }
+        // A streaming compressor cannot currently express a conditional
+        // request through every backend. Keep the conservative compatibility
+        // path when no prepared source is available.
+        self.put_precompressed(key, raw_source, None, true, raw_bytes)
+            .map(|_| true)
+    }
+
+    fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+        validate_object_key(key)?;
+        let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+        }
+        if metadata.len() < self.minimum_bytes {
+            return self.inner.put(key, source);
+        }
+        let (temporary, compressed_bytes) = self.compress_file(source)?;
+        let result = if compressed_bytes < metadata.len() {
+            self.inner.put(&Self::compressed_key(key), &temporary)
+        } else {
+            self.inner.put(key, source)
+        };
+        let _ = fs::remove_file(&temporary);
+        result.map(|_| metadata.len())
+    }
+
+    fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+        validate_object_key(key)?;
+        let compressed = Self::temporary_path("compressed-fetch");
+        match self.inner.get(&Self::compressed_key(key), &compressed) {
+            Ok(_) => {
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent).map_err(StorageError::Io)?;
+                }
+                // Keep the decompressed staging file beside its destination.
+                // The node state directory can be a separate PVC from /tmp,
+                // and renaming a file across those filesystems returns EXDEV.
+                let temporary = temp_sibling(destination);
+                let result = (|| {
+                    let input = File::open(&compressed).map_err(StorageError::Io)?;
+                    let mut decoder = zstd::stream::read::Decoder::new(input)
+                        .map_err(|error| StorageError::Backend(error.to_string()))?;
+                    let mut output = File::create(&temporary).map_err(StorageError::Io)?;
+                    io::copy(&mut decoder, &mut output).map_err(StorageError::Io)?;
+                    output.sync_all().map_err(StorageError::Io)?;
+                    let bytes = output.metadata().map_err(StorageError::Io)?.len();
+                    fs::rename(&temporary, destination).map_err(StorageError::Io)?;
+                    Ok(bytes)
+                })();
+                let _ = fs::remove_file(&temporary);
+                let _ = fs::remove_file(&compressed);
+                result
+            }
+            Err(StorageError::ObjectNotFound(_)) => {
+                let _ = fs::remove_file(&compressed);
+                self.inner.get(key, destination)
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&compressed);
+                Err(error)
+            }
+        }
+    }
+
+    fn delete(&self, key: &str) -> Result<(), StorageError> {
+        validate_object_key(key)?;
+        let compressed_result = self.inner.delete(&Self::compressed_key(key));
+        match compressed_result {
+            Ok(()) | Err(StorageError::ObjectNotFound(_)) => self.inner.delete(key),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+        validate_object_key_prefix(prefix)?;
+        let compressed = self
+            .inner
+            .list(&Self::compressed_prefix(prefix))?
+            .into_iter()
+            .filter_map(|key| key.strip_prefix(Self::KEY_PREFIX).map(str::to_owned));
+        let mut keys = compressed
+            .chain(self.inner.list(prefix)?)
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
+    }
+}
+
+/// Filesystem implementation of [`ObjectStore`] for local development and
+/// single-node migration. The same object keys can be used by an OSS adapter.
+#[derive(Clone, Debug)]
+pub struct FilesystemObjectStore {
+    root: PathBuf,
+}
+
+impl FilesystemObjectStore {
+    /// Creates an object store rooted at `root`.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// Returns the object root.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn object_path(&self, key: &str) -> Result<PathBuf, StorageError> {
+        validate_object_key(key)?;
+        Ok(self.root.join(key))
+    }
+}
+
+impl ObjectStore for FilesystemObjectStore {
+    fn contains(&self, key: &str) -> Result<bool, StorageError> {
+        Ok(self.object_path(key)?.is_file())
+    }
+
+    fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+        let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+        }
+        let destination = self.object_path(key)?;
+        if destination.is_file() {
+            return Ok(fs::metadata(destination).map_err(StorageError::Io)?.len());
+        }
+        copy_atomic(source, &destination)?;
+        Ok(metadata.len())
+    }
+
+    fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+        let source = self.object_path(key)?;
+        let metadata = fs::metadata(&source).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                StorageError::ObjectNotFound(key.to_owned())
+            } else {
+                StorageError::Io(error)
+            }
+        })?;
+        copy_atomic(&source, destination)?;
+        Ok(metadata.len())
+    }
+
+    fn delete(&self, key: &str) -> Result<(), StorageError> {
+        let path = self.object_path(key)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+        validate_object_key_prefix(prefix)?;
+        let root = self.root.join(prefix);
+        let mut keys = Vec::new();
+        list_files(&self.root, &root, &mut keys)?;
+        keys.sort();
+        Ok(keys)
+    }
+}
+
+/// S3-compatible remote object store used by cloud workers.
+///
+/// The adapter uses the synchronous rust-s3 client so the node lifecycle
+/// remains synchronous and can be used by Firecracker runtimes without an
+/// embedded async executor. OSS, `MinIO`, and other S3-compatible services are
+/// supported through the custom endpoint and path-style requests. Large blobs
+/// use bounded concurrent multipart uploads while small objects retain the
+/// regular streaming PUT path.
+#[derive(Clone, Debug)]
+pub struct S3ObjectStore {
+    bucket: Box<s3::Bucket>,
+}
+
+impl S3ObjectStore {
+    const MULTIPART_CONCURRENCY: usize = 4;
+
+    /// Creates an S3-compatible store from endpoint, bucket, and credentials.
+    ///
+    /// When credentials are omitted, rust-s3 resolves its AWS-compatible
+    /// environment, web-identity, shared-profile, and (with the
+    /// `http-credentials` feature) container metadata credential chain. A
+    /// cloud provider's native workload identity is supported only when it
+    /// exposes one of those AWS-compatible sources. GCP Workload Identity
+    /// does not by itself produce S3 credentials for this adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint, bucket, credentials, or region is
+    /// invalid.
+    pub fn new(
+        endpoint: &str,
+        bucket: &str,
+        region: &str,
+        access_key: Option<&str>,
+        secret_key: Option<&str>,
+        session_token: Option<&str>,
+    ) -> Result<Self, StorageError> {
+        if endpoint.trim().is_empty() || bucket.trim().is_empty() {
+            return Err(StorageError::Backend(
+                "remote object store endpoint and bucket must not be empty".into(),
+            ));
+        }
+        let endpoint = endpoint.trim_end_matches('/').to_owned();
+        let region = s3::Region::Custom {
+            region: region.to_owned(),
+            endpoint,
+        };
+        let credentials = match (access_key, secret_key) {
+            (Some(access_key), Some(secret_key)) => s3::creds::Credentials::new(
+                Some(access_key),
+                Some(secret_key),
+                None,
+                session_token,
+                None,
+            ),
+            (None, None) => s3::creds::Credentials::default(),
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(StorageError::Backend(
+                    "object-store access and secret keys must be provided together".into(),
+                ));
+            }
+        }
+        .map_err(|error| StorageError::Backend(error.to_string()))?;
+        let bucket = s3::Bucket::new(bucket, region, credentials)
+            .map_err(|error| StorageError::Backend(error.to_string()))?
+            .with_path_style();
+        Ok(Self { bucket })
+    }
+
+    fn check_status(status: u16, operation: &str) -> Result<(), StorageError> {
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(StorageError::Backend(format!(
+                "S3 {operation} returned HTTP status {status}"
+            )))
+        }
+    }
+
+    fn put_multipart(&self, key: &str, source: &Path) -> Result<(), StorageError> {
+        let message = self
+            .bucket
+            .initiate_multipart_upload(key, "application/octet-stream")
+            .map_err(|error| StorageError::Backend(error.to_string()))?;
+        let upload_path = message.key;
+        let upload_id = message.upload_id;
+        let result = (|| {
+            let mut file = File::open(source).map_err(StorageError::Io)?;
+            let mut next_part = 1_u32;
+            let mut uploaded_parts = Vec::new();
+            loop {
+                let mut batch = Vec::with_capacity(Self::MULTIPART_CONCURRENCY);
+                for _ in 0..Self::MULTIPART_CONCURRENCY {
+                    let mut chunk = vec![0_u8; s3::bucket::CHUNK_SIZE];
+                    let read = file.read(&mut chunk).map_err(StorageError::Io)?;
+                    if read == 0 {
+                        break;
+                    }
+                    chunk.truncate(read);
+                    batch.push((next_part, chunk));
+                    next_part = next_part.saturating_add(1);
+                }
+                if batch.is_empty() {
+                    break;
+                }
+
+                let parts = std::thread::scope(|scope| {
+                    let handles = batch.into_iter().map(|(part_number, chunk)| {
+                        let bucket = self.bucket.as_ref().clone();
+                        let path = upload_path.clone();
+                        let upload_id = upload_id.clone();
+                        scope.spawn(move || {
+                            bucket
+                                .put_multipart_chunk(
+                                    &chunk,
+                                    &path,
+                                    part_number,
+                                    &upload_id,
+                                    "application/octet-stream",
+                                )
+                                .map_err(|error| StorageError::Backend(error.to_string()))
+                        })
+                    });
+                    handles
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(StorageError::Backend(
+                                    "S3 multipart upload thread panicked".into(),
+                                ))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })?;
+                let mut parts = parts;
+                parts.sort_by_key(|part| part.part_number);
+                uploaded_parts.extend(parts);
+            }
+            let response = self
+                .bucket
+                .complete_multipart_upload(&upload_path, &upload_id, uploaded_parts)
+                .map_err(|error| StorageError::Backend(error.to_string()))?;
+            Self::check_status(response.status_code(), "complete multipart upload")
+        })();
+        if result.is_err() {
+            let _ = self.bucket.abort_upload(&upload_path, &upload_id);
+        }
+        result
+    }
+}
+
+impl ObjectStore for S3ObjectStore {
+    fn contains(&self, key: &str) -> Result<bool, StorageError> {
+        validate_object_key(key)?;
+        let (_, status) = self
+            .bucket
+            .head_object(key)
+            .map_err(|error| StorageError::Backend(error.to_string()))?;
+        match status {
+            200..=299 => Ok(true),
+            404 => Ok(false),
+            status => Err(StorageError::Backend(format!(
+                "S3 head returned HTTP status {status}"
+            ))),
+        }
+    }
+
+    fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+        validate_object_key(key)?;
+        let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+        }
+        if metadata.len() >= s3::bucket::CHUNK_SIZE as u64 {
+            self.put_multipart(key, source)?;
+        } else {
+            let mut file = File::open(source).map_err(StorageError::Io)?;
+            let status = self
+                .bucket
+                .put_object_stream(&mut file, key)
+                .map_err(|error| StorageError::Backend(error.to_string()))?;
+            Self::check_status(status, "put")?;
+        }
+        Ok(metadata.len())
+    }
+
+    fn supports_streaming_put(&self) -> bool {
+        true
+    }
+
+    fn put_reader(&self, key: &str, mut reader: Box<dyn Read + Send>) -> Result<u64, StorageError> {
+        validate_object_key(key)?;
+        let status = self
+            .bucket
+            .put_object_stream(&mut reader, key)
+            .map_err(|error| StorageError::Backend(error.to_string()))?;
+        Self::check_status(status, "streaming put")?;
+        Ok(0)
+    }
+
+    fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+        validate_object_key(key)?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(StorageError::Io)?;
+        }
+        let temporary = destination.with_extension(format!(
+            "s3-{}",
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = File::create(&temporary).map_err(StorageError::Io)?;
+        let status = self
+            .bucket
+            .get_object_to_writer(key, &mut file)
+            .map_err(|error| StorageError::Backend(error.to_string()))?;
+        file.sync_all().map_err(StorageError::Io)?;
+        if let Err(error) = Self::check_status(status, "get") {
+            let _ = fs::remove_file(&temporary);
+            if status == 404 {
+                return Err(StorageError::ObjectNotFound(key.to_owned()));
+            }
+            return Err(error);
+        }
+        let size = fs::metadata(&temporary).map_err(StorageError::Io)?.len();
+        fs::rename(&temporary, destination).map_err(StorageError::Io)?;
+        Ok(size)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), StorageError> {
+        validate_object_key(key)?;
+        let response = self
+            .bucket
+            .delete_object(key)
+            .map_err(|error| StorageError::Backend(error.to_string()))?;
+        Self::check_status(response.status_code(), "delete")
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+        validate_object_key_prefix(prefix)?;
+        let pages = self
+            .bucket
+            .list(prefix.to_owned(), None)
+            .map_err(|error| StorageError::Backend(error.to_string()))?;
+        Ok(pages
+            .into_iter()
+            .flat_map(|page| page.contents.into_iter().map(|object| object.key))
+            .collect())
+    }
+}
+
+/// Native Google Cloud Storage object store.
+///
+/// This adapter uses the official Google Cloud Rust client and Application
+/// Default Credentials. In GKE, the recommended credential source is
+/// Workload Identity. Unlike the S3-compatible adapter, it does not require
+/// HMAC keys or an S3 credential bridge. The synchronous [`ObjectStore`]
+/// contract is kept for the Firecracker lifecycle by reusing one Tokio
+/// runtime and one pooled GCS client for the lifetime of this store.
+#[derive(Debug)]
+pub struct GcsObjectStore {
+    bucket: String,
+    runtime: Runtime,
+    storage: Storage,
+    control: StorageControl,
+}
+
+struct GcsChannelSource {
+    receiver: std::sync::Mutex<Receiver<io::Result<Vec<u8>>>>,
+    pending: Option<Vec<u8>>,
+}
+
+impl StreamingSource for GcsChannelSource {
+    type Error = io::Error;
+
+    fn next(&mut self) -> impl Future<Output = Option<Result<bytes::Bytes, Self::Error>>> + Send {
+        let result = loop {
+            if let Some(bytes) = self.pending.take()
+                && !bytes.is_empty()
+            {
+                break Some(Ok(bytes::Bytes::from(bytes)));
+            }
+            match self
+                .receiver
+                .lock()
+                .map_err(|_| io::Error::other("GCS streaming source receiver lock poisoned"))
+            {
+                Ok(receiver) => match receiver.recv() {
+                    Ok(Ok(bytes)) if !bytes.is_empty() => {
+                        break Some(Ok(bytes::Bytes::from(bytes)));
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => break Some(Err(error)),
+                    Err(_) => break None,
+                },
+                Err(error) => break Some(Err(error)),
+            }
+        };
+        std::future::ready(result)
+    }
+}
+
+impl GcsObjectStore {
+    /// Creates a native GCS store using ADC and the given endpoint.
+    ///
+    /// The endpoint normally is `https://storage.googleapis.com`. The bucket
+    /// is addressed as `projects/_/buckets/{bucket}`, so no project id is
+    /// needed by the worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint, bucket, Tokio runtime, or ADC
+    /// client cannot be initialized.
+    pub fn new(endpoint: &str, bucket: &str) -> Result<Self, StorageError> {
+        if endpoint.trim().is_empty() || bucket.trim().is_empty() {
+            return Err(StorageError::Backend(
+                "GCS endpoint and bucket must not be empty".into(),
+            ));
+        }
+        validate_component(bucket)?;
+        let endpoint = endpoint.trim_end_matches('/').to_owned();
+        let runtime = Runtime::new().map_err(|error| StorageError::Backend(error.to_string()))?;
+        let (storage, control) = runtime.block_on(async {
+            let storage = Storage::builder()
+                .with_endpoint(endpoint.clone())
+                .build()
+                .await
+                .map_err(|error| StorageError::Backend(error.to_string()))?;
+            let control = StorageControl::builder()
+                .with_endpoint(endpoint)
+                .build()
+                .await
+                .map_err(|error| StorageError::Backend(error.to_string()))?;
+            Ok::<_, StorageError>((storage, control))
+        })?;
+        Ok(Self {
+            bucket: format!("projects/_/buckets/{bucket}"),
+            runtime,
+            storage,
+            control,
+        })
+    }
+
+    fn object_name(key: &str) -> Result<&str, StorageError> {
+        validate_object_key(key)?;
+        Ok(key)
+    }
+
+    fn is_not_found(error: &google_cloud_storage::Error) -> bool {
+        let message = error.to_string().to_ascii_lowercase();
+        message.contains("not found") || message.contains("code=5") || message.contains("404")
+    }
+
+    fn is_precondition_failed(error: &google_cloud_storage::Error) -> bool {
+        let message = error.to_string().to_ascii_lowercase();
+        message.contains("412")
+            || message.contains("precondition")
+            || message.contains("conditionnotmet")
+    }
+}
+
+impl ObjectStore for GcsObjectStore {
+    fn contains(&self, key: &str) -> Result<bool, StorageError> {
+        let key = Self::object_name(key)?.to_owned();
+        let client = self.control.clone();
+        let bucket = self.bucket.clone();
+        self.runtime.block_on(async move {
+            match client
+                .get_object()
+                .set_bucket(bucket)
+                .set_object(key)
+                .send()
+                .await
+            {
+                Ok(_) => Ok(true),
+                Err(error) if Self::is_not_found(&error) => Ok(false),
+                Err(error) => Err(StorageError::Backend(error.to_string())),
+            }
+        })
+    }
+
+    fn put_if_absent(&self, key: &str, source: &Path) -> Result<bool, StorageError> {
+        let key = Self::object_name(key)?.to_owned();
+        let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+        }
+        let source = source.to_owned();
+        let client = self.storage.clone();
+        let bucket = self.bucket.clone();
+        let result = self.runtime.block_on(async move {
+            let file = tokio::fs::File::open(source)
+                .await
+                .map_err(StorageError::Io)?;
+            Box::pin(
+                client
+                    .write_object(bucket, key, file)
+                    .set_if_generation_match(0)
+                    .send_unbuffered(),
+            )
+            .await
+            .map(|_| true)
+            .map_err(|error| {
+                if Self::is_precondition_failed(&error) {
+                    StorageError::ObjectAlreadyExists
+                } else {
+                    StorageError::Backend(error.to_string())
+                }
+            })
+        });
+        match result {
+            Ok(inserted) => Ok(inserted),
+            Err(StorageError::ObjectAlreadyExists) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+        let key = Self::object_name(key)?;
+        let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+        }
+        let source = source.to_owned();
+        let payload_len = metadata.len();
+        let client = self.storage.clone();
+        let bucket = self.bucket.clone();
+        self.runtime.block_on(async move {
+            let file = tokio::fs::File::open(source)
+                .await
+                .map_err(StorageError::Io)?;
+            Box::pin(client.write_object(bucket, key, file).send_unbuffered())
+                .await
+                .map_err(|error| StorageError::Backend(error.to_string()))
+        })?;
+        Ok(payload_len)
+    }
+
+    fn supports_streaming_put(&self) -> bool {
+        true
+    }
+
+    fn put_reader(&self, key: &str, reader: Box<dyn Read + Send>) -> Result<u64, StorageError> {
+        let key = Self::object_name(key)?.to_owned();
+        let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(8);
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(move || -> io::Result<u64> {
+                let mut reader = reader;
+                let mut bytes = 0_u64;
+                let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+                loop {
+                    let read = reader.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    sender.send(Ok(buffer[..read].to_vec())).map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "GCS upload closed")
+                    })?;
+                    bytes = bytes.saturating_add(read as u64);
+                }
+                Ok(bytes)
+            });
+            let client = self.storage.clone();
+            let bucket = self.bucket.clone();
+            let result = self.runtime.block_on(async move {
+                let source = GcsChannelSource {
+                    receiver: std::sync::Mutex::new(receiver),
+                    pending: None,
+                };
+                Box::pin(client.write_object(bucket, key, source).send_buffered())
+                    .await
+                    .map_err(|error| StorageError::Backend(error.to_string()))
+            });
+            let producer_result = producer
+                .join()
+                .map_err(|_| StorageError::Backend("GCS streaming producer panicked".into()))?
+                .map_err(StorageError::Io)?;
+            result.map(|_| producer_result)
+        })
+    }
+
+    fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+        let key = Self::object_name(key)?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(StorageError::Io)?;
+        }
+        let temporary = destination.with_extension(format!(
+            "gcs-{}",
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let client = self.storage.clone();
+        let bucket = self.bucket.clone();
+        let temporary_for_async = temporary.clone();
+        let result = self.runtime.block_on(async move {
+            let mut response = client
+                .read_object(bucket, key)
+                .send()
+                .await
+                .map_err(|error| {
+                    if Self::is_not_found(&error) {
+                        StorageError::ObjectNotFound(key.to_owned())
+                    } else {
+                        StorageError::Backend(error.to_string())
+                    }
+                })?;
+            let mut file = File::create(&temporary_for_async).map_err(StorageError::Io)?;
+            let mut bytes = 0_u64;
+            while let Some(chunk) = response.next().await {
+                let chunk = chunk.map_err(|error| StorageError::Backend(error.to_string()))?;
+                file.write_all(&chunk).map_err(StorageError::Io)?;
+                bytes += chunk.len() as u64;
+            }
+            file.sync_all().map_err(StorageError::Io)?;
+            Ok::<_, StorageError>(bytes)
+        });
+        match result {
+            Ok(bytes) => {
+                fs::rename(&temporary, destination).map_err(StorageError::Io)?;
+                Ok(bytes)
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                Err(error)
+            }
+        }
+    }
+
+    fn delete(&self, key: &str) -> Result<(), StorageError> {
+        let key = Self::object_name(key)?;
+        let client = self.control.clone();
+        let bucket = self.bucket.clone();
+        self.runtime.block_on(async move {
+            let result = client
+                .delete_object()
+                .set_bucket(bucket)
+                .set_object(key)
+                .send()
+                .await;
+            match result {
+                Ok(()) => Ok(()),
+                Err(error) if Self::is_not_found(&error) => Ok(()),
+                Err(error) => Err(StorageError::Backend(error.to_string())),
+            }
+        })
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+        validate_object_key_prefix(prefix)?;
+        let client = self.control.clone();
+        let bucket = self.bucket.clone();
+        let prefix = prefix.to_owned();
+        let mut keys = self.runtime.block_on(async move {
+            let mut items = client
+                .list_objects()
+                .set_parent(bucket)
+                .set_prefix(prefix)
+                .by_item();
+            let mut keys = Vec::new();
+            while let Some(item) = items.next().await {
+                let object = item.map_err(|error| StorageError::Backend(error.to_string()))?;
+                keys.push(object.name);
+            }
+            Ok::<_, StorageError>(keys)
+        })?;
+        keys.sort();
+        Ok(keys)
+    }
+}
+
+/// Durable CAS and checkpoint-manifest operations over an [`ObjectStore`].
+///
+/// The adapter keeps the remote contract independent from HTTP and cloud SDKs.
+/// A production OSS implementation only needs to implement [`ObjectStore`],
+/// while the local `LayerStore` remains available for single-node operation.
+#[derive(Clone, Debug)]
+pub struct ObjectArtifactBackend<S> {
+    store: S,
+}
+
+impl<S> ObjectArtifactBackend<S> {
+    /// Wraps an object-store implementation.
+    #[must_use]
+    pub fn new(store: S) -> Self {
+        Self { store }
+    }
+
+    /// Returns the wrapped object store.
+    #[must_use]
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+}
+
+/// Artifact operations required by a node-local cache and checkpoint runtime.
+#[allow(clippy::missing_errors_doc)]
+pub trait ArtifactBackend: Send + Sync + fmt::Debug {
+    /// Publishes a content-addressed blob.
+    fn publish_blob(&self, digest: &Digest, source: &Path) -> Result<BlobRef, StorageError>;
+
+    /// Fetches a blob into a local cache path.
+    fn fetch_blob(&self, digest: &Digest, destination: &Path) -> Result<BlobRef, StorageError>;
+
+    /// Publishes an immutable checkpoint manifest.
+    fn publish_manifest(&self, manifest: &CheckpointManifest) -> Result<(), StorageError>;
+
+    /// Returns the transport preparation threshold exposed by the underlying
+    /// object store, when one is available.
+    fn precompressed_minimum_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns whether prepared transport bytes can be produced directly into
+    /// the remote upload stream without a staging file.
+    fn precompressed_streaming(&self) -> bool {
+        false
+    }
+
+    /// Publishes all blobs and then commits the manifest as one checkpoint
+    /// publication. Backends with a staging/lease primitive should override
+    /// this method so remote GC cannot collect a blob between its upload and
+    /// manifest commit.
+    fn publish_checkpoint(
+        &self,
+        manifest: &CheckpointManifest,
+        blobs: &[BlobUpload],
+    ) -> Result<(), StorageError> {
+        for blob in blobs {
+            self.publish_blob(&blob.digest, &blob.source)?;
+        }
+        self.publish_manifest(manifest)
+    }
+
+    /// Fetches an immutable checkpoint manifest.
+    fn fetch_manifest(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<CheckpointManifest, StorageError>;
+
+    /// Removes one checkpoint manifest.
+    fn remove_manifest(&self, sandbox_id: &str, checkpoint_id: &str) -> Result<(), StorageError>;
+
+    /// Removes one content-addressed blob. Missing blobs are treated as
+    /// already deleted.
+    fn remove_blob(&self, digest: &Digest) -> Result<(), StorageError>;
+
+    /// Lists remote content-addressed blobs for mark-and-sweep GC.
+    fn list_blobs(&self) -> Result<Vec<BlobRef>, StorageError>;
+
+    /// Lists manifests being published but not committed yet. These entries
+    /// are retained by remote GC to close the upload/manifest race window.
+    fn list_pending_manifests(&self) -> Result<Vec<CheckpointManifest>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Lists all checkpoint manifests for reconciliation and GC.
+    fn list_manifests(&self) -> Result<Vec<CheckpointManifest>, StorageError>;
+}
+
+impl<S: ObjectStore> ObjectArtifactBackend<S> {
+    /// Publishes a CAS object whose digest was verified during checkpoint
+    /// import. The mutation lock protects the immutable object path, so a
+    /// second full hash pass is unnecessary here. The length check still
+    /// catches truncation or replacement before the remote write starts.
+    fn publish_verified_cas_blob(&self, blob: &BlobUpload) -> Result<BlobRef, StorageError> {
+        let digest = &blob.digest;
+        let source = &blob.source;
+        let expected_bytes = blob.bytes;
+        let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+        }
+        if metadata.len() != expected_bytes {
+            return Err(StorageError::Backend(format!(
+                "CAS object length changed before remote publication: expected {expected_bytes}, got {}",
+                metadata.len()
+            )));
+        }
+        let key = blob_key(digest);
+        let _inserted = self.store.put_precompressed_if_absent(
+            &key,
+            source,
+            blob.precompressed_source.as_deref(),
+            blob.precompression_attempted,
+            expected_bytes,
+        )?;
+        Ok(BlobRef {
+            digest: digest.clone(),
+            bytes: expected_bytes,
+        })
+    }
+}
+
+impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
+    fn precompressed_minimum_bytes(&self) -> Option<u64> {
+        self.store.precompressed_minimum_bytes()
+    }
+
+    fn precompressed_streaming(&self) -> bool {
+        self.store.supports_streaming_put()
+    }
+
+    fn publish_blob(&self, digest: &Digest, source: &Path) -> Result<BlobRef, StorageError> {
+        let actual = file_blob_ref(source)?;
+        if actual.digest != *digest {
+            return Err(StorageError::CorruptBlob {
+                expected: digest.clone(),
+                actual: actual.digest,
+            });
+        }
+        let key = blob_key(digest);
+        let _inserted = self.store.put_if_absent(&key, source)?;
+        Ok(BlobRef {
+            digest: digest.clone(),
+            bytes: actual.bytes,
+        })
+    }
+
+    fn fetch_blob(&self, digest: &Digest, destination: &Path) -> Result<BlobRef, StorageError> {
+        let _stored_bytes = self.store.get(&blob_key(digest), destination)?;
+        let actual = file_blob_ref(destination)?;
+        if actual.digest != *digest {
+            return Err(StorageError::CorruptBlob {
+                expected: digest.clone(),
+                actual: actual.digest,
+            });
+        }
+        Ok(BlobRef {
+            digest: digest.clone(),
+            bytes: actual.bytes,
+        })
+    }
+
+    fn publish_manifest(&self, manifest: &CheckpointManifest) -> Result<(), StorageError> {
+        validate_component(&manifest.sandbox_id)?;
+        validate_component(&manifest.checkpoint_id)?;
+        if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
+            return Err(StorageError::InvalidManifest(PathBuf::from(manifest_key(
+                manifest,
+            ))));
+        }
+        let temporary = temporary_file("manifest")?;
+        let encoded = serde_json::to_vec_pretty(manifest).map_err(StorageError::Json)?;
+        fs::write(&temporary, encoded).map_err(StorageError::Io)?;
+        let result = self
+            .store
+            .put(&manifest_key(manifest), &temporary)
+            .map(|_| ());
+        let _ = fs::remove_file(temporary);
+        result
+    }
+
+    fn publish_checkpoint(
+        &self,
+        manifest: &CheckpointManifest,
+        blobs: &[BlobUpload],
+    ) -> Result<(), StorageError> {
+        validate_component(&manifest.sandbox_id)?;
+        validate_component(&manifest.checkpoint_id)?;
+        let lease_key = checkpoint_lease_key(manifest);
+        let temporary = temporary_file("checkpoint-lease")?;
+        let encoded = serde_json::to_vec_pretty(manifest).map_err(StorageError::Json)?;
+        fs::write(&temporary, encoded).map_err(StorageError::Io)?;
+        self.store.put(&lease_key, &temporary)?;
+        let result = (|| {
+            // Blob uploads are independent while the lease protects the
+            // checkpoint from remote GC. ObjectStore is Send + Sync so cloud
+            // adapters can use their pooled clients concurrently.
+            // A manifest can reference one immutable object from several
+            // roles, especially when a small VM state and memory image are
+            // identical. Publish each digest once while retaining a prepared
+            // transport source when one duplicate has it.
+            let mut unique_blobs = BTreeMap::new();
+            for blob in blobs {
+                unique_blobs
+                    .entry(blob.digest.clone())
+                    .and_modify(|existing: &mut &BlobUpload| {
+                        if existing.precompressed_source.is_none()
+                            && blob.precompressed_source.is_some()
+                        {
+                            *existing = blob;
+                        }
+                    })
+                    .or_insert(blob);
+            }
+            let uploads = std::thread::scope(|scope| {
+                let handles = unique_blobs
+                    .values()
+                    .map(|blob| scope.spawn(|| self.publish_verified_cas_blob(blob)))
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(StorageError::Backend(
+                                "checkpoint blob upload thread panicked".into(),
+                            ))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for upload in uploads {
+                upload?;
+            }
+            self.publish_manifest(manifest)
+        })();
+        let _ = fs::remove_file(temporary);
+        if result.is_ok() {
+            self.store.delete(&lease_key)?;
+        }
+        result
+    }
+
+    fn fetch_manifest(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<CheckpointManifest, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let temporary = temporary_file("manifest-fetch")?;
+        let key = format!("manifests/{sandbox_id}/{checkpoint_id}.json");
+        let result = self.store.get(&key, &temporary).and_then(|_| {
+            let bytes = fs::read(&temporary).map_err(StorageError::Io)?;
+            let manifest: CheckpointManifest =
+                serde_json::from_slice(&bytes).map_err(StorageError::Json)?;
+            validate_manifest(&manifest, sandbox_id, checkpoint_id, &temporary)?;
+            Ok(manifest)
+        });
+        let _ = fs::remove_file(temporary);
+        result
+    }
+
+    fn remove_manifest(&self, sandbox_id: &str, checkpoint_id: &str) -> Result<(), StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        self.store
+            .delete(&format!("manifests/{sandbox_id}/{checkpoint_id}.json"))?;
+        self.store.delete(&format!(
+            "staging/checkpoints/{sandbox_id}/{checkpoint_id}.json"
+        ))
+    }
+
+    fn remove_blob(&self, digest: &Digest) -> Result<(), StorageError> {
+        self.store.delete(&blob_key(digest))
+    }
+
+    fn list_blobs(&self) -> Result<Vec<BlobRef>, StorageError> {
+        let mut blobs = Vec::new();
+        for key in self.store.list("blobs/sha256/")? {
+            let digest = digest_from_blob_key(&key)?;
+            let temporary = temporary_file("blob-list")?;
+            let result = self.store.get(&key, &temporary).and_then(|bytes| {
+                let actual = file_blob_ref(&temporary)?;
+                if actual.digest != digest {
+                    return Err(StorageError::CorruptBlob {
+                        expected: digest.clone(),
+                        actual: actual.digest,
+                    });
+                }
+                Ok(BlobRef { digest, bytes })
+            });
+            let _ = fs::remove_file(temporary);
+            blobs.push(result?);
+        }
+        Ok(blobs)
+    }
+
+    fn list_pending_manifests(&self) -> Result<Vec<CheckpointManifest>, StorageError> {
+        let mut manifests = Vec::new();
+        for key in self.store.list("staging/checkpoints/")? {
+            let temporary = temporary_file("lease-list")?;
+            let result = self.store.get(&key, &temporary).and_then(|_| {
+                let bytes = fs::read(&temporary).map_err(StorageError::Io)?;
+                serde_json::from_slice(&bytes).map_err(StorageError::Json)
+            });
+            let _ = fs::remove_file(temporary);
+            manifests.push(result?);
+        }
+        Ok(manifests)
+    }
+
+    fn list_manifests(&self) -> Result<Vec<CheckpointManifest>, StorageError> {
+        let mut manifests = Vec::new();
+        for key in self.store.list("manifests/")? {
+            let temporary = temporary_file("manifest-list")?;
+            let result = self.store.get(&key, &temporary).and_then(|_| {
+                let bytes = fs::read(&temporary).map_err(StorageError::Io)?;
+                serde_json::from_slice(&bytes).map_err(StorageError::Json)
+            });
+            let _ = fs::remove_file(temporary);
+            manifests.push(result?);
+        }
+        Ok(manifests)
+    }
+}
+
+fn blob_key(digest: &Digest) -> String {
+    format!("blobs/sha256/{}/{}", &digest.0[..2], &digest.0[2..])
+}
+
+fn manifest_key(manifest: &CheckpointManifest) -> String {
+    format!(
+        "manifests/{}/{}.json",
+        manifest.sandbox_id, manifest.checkpoint_id
+    )
+}
+
+fn checkpoint_lease_key(manifest: &CheckpointManifest) -> String {
+    format!(
+        "staging/checkpoints/{}/{}.json",
+        manifest.sandbox_id, manifest.checkpoint_id
+    )
+}
+
+fn digest_from_blob_key(key: &str) -> Result<Digest, StorageError> {
+    let mut components = key.split('/');
+    if components.next() != Some("blobs") || components.next() != Some("sha256") {
+        return Err(StorageError::InvalidObjectKey(key.to_owned()));
+    }
+    let prefix = components.next().unwrap_or_default();
+    let suffix = components.next().unwrap_or_default();
+    if components.next().is_some() || prefix.len() != 2 || suffix.len() != 62 {
+        return Err(StorageError::InvalidObjectKey(key.to_owned()));
+    }
+    Digest::parse(format!("{prefix}{suffix}"))
+}
+
+/// Local cache and GC policy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LayerStoreConfig {
+    pub hot_cache_capacity_bytes: u64,
+    pub warm_cache_capacity_bytes: u64,
+    pub gc_grace: Duration,
+}
+
+impl Default for LayerStoreConfig {
+    fn default() -> Self {
+        Self {
+            hot_cache_capacity_bytes: 512 * 1024 * 1024,
+            warm_cache_capacity_bytes: 8 * 1024 * 1024 * 1024,
+            gc_grace: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Result of one GC pass.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GcReport {
+    pub scanned_blobs: u64,
+    pub deleted_blobs: u64,
+    pub retained_blobs: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct RefIndex {
+    blobs: BTreeMap<Digest, u64>,
+}
+
+/// Content-addressed immutable blobs with hot and warm local cache tiers.
+#[derive(Clone, Debug)]
+pub struct LayerStore {
+    root: PathBuf,
+    config: LayerStoreConfig,
+    memory_delta_chunk_bytes: u64,
+    remote: Option<Arc<dyn ArtifactBackend>>,
+}
+
+#[derive(Debug)]
+struct ImportedBlob {
+    blob: BlobRef,
+    precompressed_source: Option<PathBuf>,
+    precompression_attempted: bool,
+}
+
+impl LayerStore {
+    /// Creates a store handle. Directories are created lazily.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::with_config(root, LayerStoreConfig::default())
+    }
+
+    /// Creates a store handle with explicit policy.
+    #[must_use]
+    pub fn with_config(root: impl Into<PathBuf>, config: LayerStoreConfig) -> Self {
+        Self {
+            root: root.into(),
+            config,
+            memory_delta_chunk_bytes: DEFAULT_MEMORY_DELTA_CHUNK_BYTES,
+            remote: None,
+        }
+    }
+
+    /// Creates a local cache backed by a durable artifact backend.
+    ///
+    /// Local files remain the hot and warm cache. Missing blobs and manifests
+    /// are fetched from `remote`, while newly committed content is published
+    /// before the operation returns. This keeps the Firecracker runtime API
+    /// independent from S3, OSS, GCS, or an internal object service.
+    #[must_use]
+    pub fn with_backend(
+        root: impl Into<PathBuf>,
+        config: LayerStoreConfig,
+        remote: Arc<dyn ArtifactBackend>,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            config,
+            memory_delta_chunk_bytes: DEFAULT_MEMORY_DELTA_CHUNK_BYTES,
+            remote: Some(remote),
+        }
+    }
+
+    /// Returns a store configured with a specific sparse memory delta chunk
+    /// size. The setting is useful for local A/B experiments and applies only
+    /// to newly imported incremental checkpoints.
+    #[must_use]
+    pub fn with_memory_delta_chunk_bytes(mut self, bytes: u64) -> Self {
+        if bytes > 0 {
+            self.memory_delta_chunk_bytes = bytes;
+        }
+        self
+    }
+
+    /// Returns the store root.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn mutation_lock(&self) -> Result<StoreLock, StorageError> {
+        self.ensure_layout()?;
+        StoreLock::acquire(&self.root, self.config.gc_grace)
+    }
+
+    /// Imports bytes into the CAS.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the blob cannot be committed.
+    pub fn put_bytes(&self, bytes: &[u8]) -> Result<BlobRef, StorageError> {
+        let _lock = self.mutation_lock()?;
+        self.put_bytes_unlocked(bytes)
+    }
+
+    fn put_bytes_unlocked(&self, bytes: &[u8]) -> Result<BlobRef, StorageError> {
+        self.put_bytes_unlocked_with_remote(bytes, true)
+    }
+
+    fn put_bytes_unlocked_with_remote(
+        &self,
+        bytes: &[u8],
+        publish_remote: bool,
+    ) -> Result<BlobRef, StorageError> {
+        self.put_bytes_unlocked_with_options(bytes, publish_remote, true)
+    }
+
+    fn put_bytes_unlocked_with_options(
+        &self,
+        bytes: &[u8],
+        publish_remote: bool,
+        sync_local: bool,
+    ) -> Result<BlobRef, StorageError> {
+        self.ensure_layout()?;
+        let digest = Digest::from_bytes(bytes);
+        let object = self.object_path(&digest);
+        if !object.is_file() {
+            let temp = self.temp_path("blob")?;
+            let mut file = File::create(&temp).map_err(StorageError::Io)?;
+            file.write_all(bytes).map_err(StorageError::Io)?;
+            if sync_local {
+                file.sync_all().map_err(StorageError::Io)?;
+            }
+            Self::commit_object(&temp, &object)?;
+        }
+        self.promote_hot(&digest)?;
+        if publish_remote && let Some(remote) = &self.remote {
+            remote.publish_blob(&digest, &object)?;
+        }
+        Ok(BlobRef {
+            digest,
+            bytes: bytes.len() as u64,
+        })
+    }
+
+    /// Imports a regular, non-symlink file into the CAS.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source is not a regular file or import fails.
+    pub fn put_file(&self, source: &Path) -> Result<BlobRef, StorageError> {
+        let _lock = self.mutation_lock()?;
+        self.put_file_unlocked(source)
+    }
+
+    fn put_file_unlocked(&self, source: &Path) -> Result<BlobRef, StorageError> {
+        self.put_file_unlocked_with_remote(source, true)
+    }
+
+    fn put_file_unlocked_with_remote(
+        &self,
+        source: &Path,
+        publish_remote: bool,
+    ) -> Result<BlobRef, StorageError> {
+        let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+        }
+        self.ensure_layout()?;
+        let temp = self.temp_path("blob")?;
+        let mut input = File::open(source).map_err(StorageError::Io)?;
+        let mut output = File::create(&temp).map_err(StorageError::Io)?;
+        let mut hasher = Sha256::new();
+        let mut bytes = 0_u64;
+        let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+        loop {
+            let read = input.read(&mut buffer).map_err(StorageError::Io)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            output
+                .write_all(&buffer[..read])
+                .map_err(StorageError::Io)?;
+            bytes = bytes.saturating_add(read as u64);
+        }
+        output.sync_all().map_err(StorageError::Io)?;
+        let digest = Digest(hex_encode(&hasher.finalize()));
+        Self::commit_object(&temp, &self.object_path(&digest))?;
+        self.promote_hot(&digest)?;
+        if publish_remote && let Some(remote) = &self.remote {
+            remote.publish_blob(&digest, &self.object_path(&digest))?;
+        }
+        Ok(BlobRef { digest, bytes })
+    }
+
+    /// Imports a snapshot or memory file while preserving the source path.
+    ///
+    /// Firecracker writes these files into the node staging directory. When
+    /// that directory shares a filesystem with the CAS, linking the immutable
+    /// file avoids copying hundreds of MiB through the host. The source is
+    /// hashed before publication. Local-only stores sync the source here,
+    /// while remote-backed stores use remote CAS publication as the
+    /// durability barrier. Cross-filesystem links fall back to the durable
+    /// atomic copy path.
+    fn put_immutable_file_unlocked_with_remote(
+        &self,
+        source: &Path,
+        publish_remote: bool,
+    ) -> Result<ImportedBlob, StorageError> {
+        let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+        }
+        self.ensure_layout()?;
+        let precompression_attempted = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.precompressed_minimum_bytes())
+            .is_some_and(|minimum| metadata.len() >= minimum);
+        let stream_precompression = precompression_attempted
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.precompressed_streaming());
+        let compressed_path = if precompression_attempted {
+            if stream_precompression {
+                None
+            } else {
+                Some(self.temp_path("compressed")?)
+            }
+        } else {
+            None
+        };
+        let mut encoder = if let Some(path) = &compressed_path {
+            let output = File::create(path).map_err(StorageError::Io)?;
+            Some(
+                zstd::stream::write::Encoder::new(output, 1)
+                    .map_err(|error| StorageError::Backend(error.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let mut input = File::open(source).map_err(StorageError::Io)?;
+        let mut hasher = Sha256::new();
+        let mut bytes = 0_u64;
+        let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+        loop {
+            let read = input.read(&mut buffer).map_err(StorageError::Io)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            if let Some(encoder) = encoder.as_mut() {
+                encoder
+                    .write_all(&buffer[..read])
+                    .map_err(StorageError::Io)?;
+            }
+            bytes = bytes.saturating_add(read as u64);
+        }
+        // With a remote artifact backend the remote CAS publication is the
+        // durability barrier for this checkpoint. Calling fsync on a freshly
+        // written Firecracker memory image here forces the entire guest RAM
+        // to stable local storage before the upload can start. That turns a
+        // 256 MiB checkpoint into a multi-second pause on network-attached
+        // disks. The immutable object is still held open and uploaded before
+        // its manifest is committed. Restore verifies the local copy and
+        // refetches it from the remote CAS when a node reboot left it short.
+        if self.remote.is_none() {
+            input.sync_all().map_err(StorageError::Io)?;
+        }
+        let precompressed_source = if let Some(encoder) = encoder {
+            let output = encoder
+                .finish()
+                .map_err(|error| StorageError::Backend(error.to_string()))?;
+            let compressed_bytes = output.metadata().map_err(StorageError::Io)?.len();
+            if compressed_bytes < bytes {
+                compressed_path
+            } else {
+                if let Some(path) = compressed_path {
+                    let _ = fs::remove_file(path);
+                }
+                None
+            }
+        } else {
+            None
+        };
+        let digest = Digest(hex_encode(&hasher.finalize()));
+        let object = self.object_path(&digest);
+        if !object.is_file() {
+            let parent = object
+                .parent()
+                .ok_or_else(|| StorageError::InvalidPath(object.clone()))?;
+            fs::create_dir_all(parent).map_err(StorageError::Io)?;
+            match fs::hard_link(source, &object) {
+                Ok(()) => sync_parent(&object)?,
+                Err(_) => copy_atomic(source, &object)?,
+            }
+        }
+        self.promote_hot(&digest)?;
+        if publish_remote && let Some(remote) = &self.remote {
+            remote.publish_blob(&digest, &object)?;
+        }
+        Ok(ImportedBlob {
+            blob: BlobRef { digest, bytes },
+            precompressed_source,
+            precompression_attempted,
+        })
+    }
+
+    fn import_memory_delta_unlocked(&self, source: &Path) -> Result<MemoryLayerRef, StorageError> {
+        let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+        }
+        let logical_bytes = metadata.len();
+        let mut input = File::open(source).map_err(StorageError::Io)?;
+        let mut chunks = Vec::new();
+        for (offset, length) in sparse_ranges(&input, logical_bytes)? {
+            input
+                .seek(SeekFrom::Start(offset))
+                .map_err(StorageError::Io)?;
+            let mut remaining = length;
+            let mut chunk_offset = offset;
+            while remaining > 0 {
+                let chunk_bytes = remaining.min(self.memory_delta_chunk_bytes);
+                let chunk_len = usize::try_from(chunk_bytes).map_err(|_| {
+                    StorageError::Backend("memory delta chunk exceeds addressable memory".into())
+                })?;
+                let mut bytes = vec![0_u8; chunk_len];
+                input.read_exact(&mut bytes).map_err(StorageError::Io)?;
+                // Remote-backed checkpoint publication is the durability
+                // barrier. Avoid fsyncing each dirty chunk before the remote
+                // upload while retaining fsync for local-only checkpoints.
+                let blob =
+                    self.put_bytes_unlocked_with_options(&bytes, false, self.remote.is_none())?;
+                chunks.push(MemoryChunkRef {
+                    offset_bytes: chunk_offset,
+                    blob,
+                });
+                chunk_offset = chunk_offset.saturating_add(chunk_bytes);
+                remaining -= chunk_bytes;
+            }
+        }
+        Ok(MemoryLayerRef {
+            logical_bytes,
+            chunks,
+        })
+    }
+
+    /// Resolves a digest through hot cache, warm cache, then the durable CAS.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the blob does not exist.
+    pub fn resolve(&self, digest: &Digest) -> Result<PathBuf, StorageError> {
+        let _lock = self.mutation_lock()?;
+        self.resolve_unlocked(digest)
+    }
+
+    fn resolve_unlocked(&self, digest: &Digest) -> Result<PathBuf, StorageError> {
+        self.ensure_layout()?;
+        let hot = self.cache_path(CacheTier::Hot, digest);
+        if hot.is_file() {
+            return Ok(hot);
+        }
+        let warm = self.cache_path(CacheTier::Warm, digest);
+        if warm.is_file() {
+            self.promote_hot(digest)?;
+            let hot = self.cache_path(CacheTier::Hot, digest);
+            return if hot.is_file() { Ok(hot) } else { Ok(warm) };
+        }
+        if self.object_path(digest).is_file() {
+            self.promote_hot(digest)?;
+            let hot = self.cache_path(CacheTier::Hot, digest);
+            return if hot.is_file() {
+                Ok(hot)
+            } else if warm.is_file() {
+                Ok(warm)
+            } else {
+                Ok(self.object_path(digest))
+            };
+        } else if let Some(remote) = &self.remote {
+            let object = self.object_path(digest);
+            remote.fetch_blob(digest, &object)?;
+            self.verify_unlocked(digest)?;
+            self.promote_hot(digest)?;
+            let hot = self.cache_path(CacheTier::Hot, digest);
+            if hot.is_file() {
+                return Ok(hot);
+            }
+            return Ok(object);
+        }
+        Err(StorageError::BlobNotFound(digest.clone()))
+    }
+
+    /// Verifies that a blob still matches its content address.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the blob is missing or corrupted.
+    pub fn verify(&self, digest: &Digest) -> Result<BlobRef, StorageError> {
+        let _lock = self.mutation_lock()?;
+        self.verify_unlocked(digest)
+    }
+
+    fn verify_unlocked(&self, digest: &Digest) -> Result<BlobRef, StorageError> {
+        let path = self.resolve_unlocked(digest)?;
+        let mut file = File::open(path).map_err(StorageError::Io)?;
+        let mut hasher = Sha256::new();
+        let mut bytes = 0_u64;
+        let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+        loop {
+            let read = file.read(&mut buffer).map_err(StorageError::Io)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            bytes = bytes.saturating_add(read as u64);
+        }
+        let actual = Digest(hex_encode(&hasher.finalize()));
+        if actual != *digest {
+            return Err(StorageError::CorruptBlob {
+                expected: digest.clone(),
+                actual,
+            });
+        }
+        Ok(BlobRef {
+            digest: digest.clone(),
+            bytes,
+        })
+    }
+
+    /// Materializes a blob to a private destination atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the blob or destination is unavailable.
+    pub fn materialize(&self, digest: &Digest, destination: &Path) -> Result<(), StorageError> {
+        let _lock = self.mutation_lock()?;
+        self.materialize_unlocked(digest, destination)
+    }
+
+    fn materialize_unlocked(
+        &self,
+        digest: &Digest,
+        destination: &Path,
+    ) -> Result<(), StorageError> {
+        self.verify_unlocked(digest)?;
+        self.materialize_verified_unlocked(digest, destination)
+    }
+
+    /// Materializes a blob after the caller has verified its digest and
+    /// ensured that a remote-backed cache contains it.
+    fn materialize_verified_unlocked(
+        &self,
+        digest: &Digest,
+        destination: &Path,
+    ) -> Result<(), StorageError> {
+        let source = self.resolve_unlocked(digest)?;
+        copy_atomic(&source, destination)
+    }
+
+    /// Creates a private writable layer from an immutable base.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the owner or base is invalid.
+    pub fn create_writable_layer(
+        &self,
+        owner: &str,
+        base_layer: &Digest,
+    ) -> Result<WritableLayer, StorageError> {
+        let _lock = self.mutation_lock()?;
+        validate_component(owner)?;
+        self.materialize_unlocked(base_layer, &self.writable_path(owner))?;
+        self.pin_unlocked(owner, std::slice::from_ref(base_layer))?;
+        Ok(WritableLayer {
+            base_layer: base_layer.clone(),
+            path: self.writable_path(owner),
+        })
+    }
+
+    /// Imports checkpoint files and atomically publishes one manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when any input cannot be imported or the manifest fails.
+    pub fn commit_checkpoint(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_path: &Path,
+    ) -> Result<CheckpointManifest, StorageError> {
+        let _lock = self.mutation_lock()?;
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let base = self.verify_unlocked(base_layer)?;
+        // Import into the local CAS first. Remote publication is deliberately
+        // deferred until the complete manifest and its blob set are known, so
+        // the backend can stage a lease and commit the manifest atomically.
+        let import_started_at = Instant::now();
+        let writable_layer = self.put_file_unlocked_with_remote(writable_rootfs, false)?;
+        emit_checkpoint_timing(
+            sandbox_id,
+            checkpoint_id,
+            "writable_import",
+            import_started_at.elapsed(),
+        );
+        let vm_state_started_at = Instant::now();
+        let vm_state = self.put_immutable_file_unlocked_with_remote(snapshot_path, false)?;
+        emit_checkpoint_timing(
+            sandbox_id,
+            checkpoint_id,
+            "vm_state_import",
+            vm_state_started_at.elapsed(),
+        );
+        let memory_started_at = Instant::now();
+        let memory = self.put_immutable_file_unlocked_with_remote(memory_path, false)?;
+        emit_checkpoint_timing(
+            sandbox_id,
+            checkpoint_id,
+            "memory_import",
+            memory_started_at.elapsed(),
+        );
+        let manifest = CheckpointManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            sandbox_id: sandbox_id.to_owned(),
+            checkpoint_id: checkpoint_id.to_owned(),
+            base_layer: base,
+            writable_layer,
+            vm_state: vm_state.blob.clone(),
+            memory: memory.blob.clone(),
+            memory_layers: Vec::new(),
+            created_at_unix_ms: unix_now_ms(),
+        };
+        if let Some(remote) = &self.remote {
+            let blobs = [
+                BlobUpload {
+                    digest: manifest.base_layer.digest.clone(),
+                    source: self.object_path(&manifest.base_layer.digest),
+                    bytes: manifest.base_layer.bytes,
+                    precompressed_source: None,
+                    precompression_attempted: false,
+                },
+                BlobUpload {
+                    digest: manifest.writable_layer.digest.clone(),
+                    source: self.object_path(&manifest.writable_layer.digest),
+                    bytes: manifest.writable_layer.bytes,
+                    precompressed_source: None,
+                    precompression_attempted: false,
+                },
+                BlobUpload {
+                    digest: manifest.vm_state.digest.clone(),
+                    source: self.object_path(&manifest.vm_state.digest),
+                    bytes: manifest.vm_state.bytes,
+                    precompressed_source: vm_state.precompressed_source.clone(),
+                    precompression_attempted: vm_state.precompression_attempted,
+                },
+                BlobUpload {
+                    digest: manifest.memory.digest.clone(),
+                    source: self.object_path(&manifest.memory.digest),
+                    bytes: manifest.memory.bytes,
+                    precompressed_source: memory.precompressed_source.clone(),
+                    precompression_attempted: memory.precompression_attempted,
+                },
+            ];
+            let remote_started_at = Instant::now();
+            let publish_result = remote.publish_checkpoint(&manifest, &blobs);
+            for blob in &blobs {
+                if let Some(path) = &blob.precompressed_source {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            publish_result?;
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "remote_publish",
+                remote_started_at.elapsed(),
+            );
+        }
+        let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+        let manifest_started_at = Instant::now();
+        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+        emit_checkpoint_timing(
+            sandbox_id,
+            checkpoint_id,
+            "manifest_commit",
+            manifest_started_at.elapsed(),
+        );
+        // refs.json is a derived GC index. Rebuilding it scans every manifest
+        // and fsyncs another file, so keep it out of the checkpoint latency
+        // path. GC and the explicit rebuild API refresh it before use. A crash
+        // after this durable manifest write therefore leaves a recoverable
+        // stale index instead of an incomplete checkpoint.
+        Ok(manifest)
+    }
+
+    /// Imports a Firecracker sparse diff and publishes it on top of a prior
+    /// checkpoint. The base memory image remains content addressed and each
+    /// non-hole range is stored as a small immutable CAS object.
+    ///
+    /// The method intentionally keeps the old full-snapshot API unchanged.
+    /// Callers opt into this path only after Firecracker has created a `Diff`
+    /// snapshot against `parent_checkpoint_id`.
+    #[allow(
+        clippy::missing_errors_doc,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
+    pub fn commit_incremental_checkpoint(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        parent_sandbox_id: &str,
+        parent_checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_diff_path: &Path,
+    ) -> Result<CheckpointManifest, StorageError> {
+        let _lock = self.mutation_lock()?;
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let base = self.verify_unlocked(base_layer)?;
+        let parent = self.load_checkpoint(parent_sandbox_id, parent_checkpoint_id)?;
+        if parent.base_layer.digest != base.digest {
+            return Err(StorageError::Backend(
+                "incremental checkpoint base layer differs from parent".into(),
+            ));
+        }
+        self.verify_or_fetch_unlocked(&parent.memory.digest)?;
+        for layer in &parent.memory_layers {
+            for chunk in &layer.chunks {
+                self.verify_or_fetch_unlocked(&chunk.blob.digest)?;
+            }
+        }
+
+        let import_started_at = Instant::now();
+        let writable_layer = self.put_file_unlocked_with_remote(writable_rootfs, false)?;
+        emit_checkpoint_timing(
+            sandbox_id,
+            checkpoint_id,
+            "writable_import",
+            import_started_at.elapsed(),
+        );
+        let vm_state_started_at = Instant::now();
+        let vm_state = self.put_immutable_file_unlocked_with_remote(snapshot_path, false)?;
+        emit_checkpoint_timing(
+            sandbox_id,
+            checkpoint_id,
+            "vm_state_import",
+            vm_state_started_at.elapsed(),
+        );
+        let memory_started_at = Instant::now();
+        let memory_layer = self.import_memory_delta_unlocked(memory_diff_path)?;
+        emit_checkpoint_timing(
+            sandbox_id,
+            checkpoint_id,
+            "memory_import",
+            memory_started_at.elapsed(),
+        );
+
+        let mut memory_layers = parent.memory_layers;
+        memory_layers.push(memory_layer);
+        let manifest = CheckpointManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            sandbox_id: sandbox_id.to_owned(),
+            checkpoint_id: checkpoint_id.to_owned(),
+            base_layer: base,
+            writable_layer,
+            vm_state: vm_state.blob.clone(),
+            memory: parent.memory,
+            memory_layers,
+            created_at_unix_ms: unix_now_ms(),
+        };
+
+        if let Some(remote) = &self.remote {
+            let mut blobs = Vec::new();
+            for blob in [
+                &manifest.base_layer,
+                &manifest.writable_layer,
+                &manifest.memory,
+            ] {
+                blobs.push(BlobUpload {
+                    digest: blob.digest.clone(),
+                    source: self.object_path(&blob.digest),
+                    bytes: blob.bytes,
+                    precompressed_source: None,
+                    precompression_attempted: false,
+                });
+            }
+            blobs.push(BlobUpload {
+                digest: manifest.vm_state.digest.clone(),
+                source: self.object_path(&manifest.vm_state.digest),
+                bytes: manifest.vm_state.bytes,
+                precompressed_source: vm_state.precompressed_source.clone(),
+                precompression_attempted: vm_state.precompression_attempted,
+            });
+            for layer in &manifest.memory_layers {
+                for chunk in &layer.chunks {
+                    blobs.push(BlobUpload {
+                        digest: chunk.blob.digest.clone(),
+                        source: self.object_path(&chunk.blob.digest),
+                        bytes: chunk.blob.bytes,
+                        precompressed_source: None,
+                        precompression_attempted: false,
+                    });
+                }
+            }
+            let remote_started_at = Instant::now();
+            let result = remote.publish_checkpoint(&manifest, &blobs);
+            if let Some(path) = &vm_state.precompressed_source {
+                let _ = fs::remove_file(path);
+            }
+            result?;
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "remote_publish",
+                remote_started_at.elapsed(),
+            );
+        }
+        let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+        let manifest_started_at = Instant::now();
+        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+        emit_checkpoint_timing(
+            sandbox_id,
+            checkpoint_id,
+            "manifest_commit",
+            manifest_started_at.elapsed(),
+        );
+        Ok(manifest)
+    }
+
+    /// Loads a committed checkpoint manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the manifest is missing or malformed.
+    pub fn load_checkpoint(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<CheckpointManifest, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let path = self.manifest_path(sandbox_id, checkpoint_id);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(remote) = &self.remote else {
+                    return Err(StorageError::ManifestNotFound {
+                        sandbox_id: sandbox_id.to_owned(),
+                        checkpoint_id: checkpoint_id.to_owned(),
+                    });
+                };
+                let manifest = remote.fetch_manifest(sandbox_id, checkpoint_id)?;
+                validate_manifest(&manifest, sandbox_id, checkpoint_id, &path)?;
+                let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+                write_atomic(&path, &encoded)?;
+                encoded
+            }
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+        let manifest: CheckpointManifest =
+            serde_json::from_slice(&bytes).map_err(StorageError::Json)?;
+        if manifest.schema_version != MANIFEST_SCHEMA_VERSION
+            || manifest.sandbox_id != sandbox_id
+            || manifest.checkpoint_id != checkpoint_id
+        {
+            return Err(StorageError::InvalidManifest(path));
+        }
+        Ok(manifest)
+    }
+
+    /// Resolves a checkpoint and materializes its writable rootfs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a referenced blob is missing or corrupted.
+    pub fn restore_checkpoint(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<RestoredCheckpoint, StorageError> {
+        self.restore_checkpoint_as(sandbox_id, sandbox_id, checkpoint_id)
+    }
+
+    /// Prepares a checkpoint without materializing guest memory.
+    ///
+    /// The returned value owns a durable pin for `target_owner`. A caller
+    /// integrating a lazy memory backend can acquire its shared backend from
+    /// the manifest and then keep the preparation alive for the sandbox
+    /// lifetime. If acquisition fails, call [`Self::abort_prepared_checkpoint`]
+    /// to release the pin. Otherwise call
+    /// [`Self::finish_prepared_checkpoint`] for the portable file-backed path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the manifest or one of its immutable objects is
+    /// missing or corrupted, or when the writable layer cannot be created.
+    pub fn prepare_checkpoint_as(
+        &self,
+        target_owner: &str,
+        source_sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<PreparedCheckpoint, StorageError> {
+        let _lock = self.mutation_lock()?;
+        self.prepare_checkpoint_as_unlocked(target_owner, source_sandbox_id, checkpoint_id)
+    }
+
+    /// Completes a prepared checkpoint using a local file-backed memory image.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when memory cannot be materialized. The preparation's
+    /// pin is released before returning that error.
+    pub fn finish_prepared_checkpoint(
+        &self,
+        prepared: PreparedCheckpoint,
+    ) -> Result<RestoredCheckpoint, StorageError> {
+        let _lock = self.mutation_lock()?;
+        self.finish_prepared_checkpoint_unlocked(prepared)
+    }
+
+    /// Completes a prepared checkpoint into a caller-owned memory path.
+    ///
+    /// This is used by runtimes that need Firecracker to map a private memory
+    /// file while preserving the single-verification guarantee established by
+    /// [`Self::prepare_checkpoint_as`]. The destination is written atomically
+    /// and the preparation pin is released if materialization fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when memory cannot be materialized or the pin index
+    /// cannot be updated after a failure.
+    pub fn finish_prepared_checkpoint_to(
+        &self,
+        prepared: PreparedCheckpoint,
+        destination: &Path,
+    ) -> Result<RestoredCheckpoint, StorageError> {
+        let _lock = self.mutation_lock()?;
+        self.finish_prepared_checkpoint_to_unlocked(prepared, destination)
+    }
+
+    /// Aborts a prepared checkpoint and releases its durable pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pin index cannot be updated.
+    pub fn abort_prepared_checkpoint(
+        &self,
+        prepared: &PreparedCheckpoint,
+    ) -> Result<(), StorageError> {
+        let _lock = self.mutation_lock()?;
+        self.unpin_owner_unlocked(&prepared.target_owner)
+    }
+
+    /// Restores a checkpoint under a new sandbox owner, which is the storage
+    /// primitive used by a future fork operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source manifest or one of its blobs is
+    /// missing or corrupted.
+    pub fn restore_checkpoint_as(
+        &self,
+        target_owner: &str,
+        source_sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<RestoredCheckpoint, StorageError> {
+        let _lock = self.mutation_lock()?;
+        let prepared =
+            self.prepare_checkpoint_as_unlocked(target_owner, source_sandbox_id, checkpoint_id)?;
+        self.finish_prepared_checkpoint_unlocked(prepared)
+    }
+
+    fn prepare_checkpoint_as_unlocked(
+        &self,
+        target_owner: &str,
+        source_sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<PreparedCheckpoint, StorageError> {
+        validate_component(target_owner)?;
+        let manifest = self.load_checkpoint(source_sandbox_id, checkpoint_id)?;
+        self.verify_or_fetch_unlocked(&manifest.base_layer.digest)?;
+        self.verify_or_fetch_unlocked(&manifest.writable_layer.digest)?;
+        self.verify_or_fetch_unlocked(&manifest.vm_state.digest)?;
+        self.verify_or_fetch_unlocked(&manifest.memory.digest)?;
+        for layer in &manifest.memory_layers {
+            for chunk in &layer.chunks {
+                self.verify_or_fetch_unlocked(&chunk.blob.digest)?;
+            }
+        }
+        let writable_rootfs = self.writable_path(target_owner);
+        self.materialize_verified_unlocked(&manifest.writable_layer.digest, &writable_rootfs)?;
+        let mut pinned = vec![
+            manifest.base_layer.digest.clone(),
+            manifest.writable_layer.digest.clone(),
+            manifest.vm_state.digest.clone(),
+            manifest.memory.digest.clone(),
+        ];
+        pinned.extend(
+            manifest
+                .memory_layers
+                .iter()
+                .flat_map(|layer| layer.chunks.iter().map(|chunk| chunk.blob.digest.clone())),
+        );
+        self.pin_verified_unlocked(target_owner, &pinned)?;
+        Ok(PreparedCheckpoint {
+            snapshot_path: self.resolve_unlocked(&manifest.vm_state.digest)?,
+            writable_rootfs,
+            manifest,
+            target_owner: target_owner.to_owned(),
+        })
+    }
+
+    fn finish_prepared_checkpoint_unlocked(
+        &self,
+        prepared: PreparedCheckpoint,
+    ) -> Result<RestoredCheckpoint, StorageError> {
+        let memory_path = (|| {
+            if prepared.manifest.memory_layers.is_empty() {
+                self.resolve_unlocked(&prepared.manifest.memory.digest)
+            } else {
+                let path = self.temp_path("restored-memory")?;
+                self.materialize_memory_verified_unlocked(&prepared.manifest, &path)?;
+                Ok(path)
+            }
+        })();
+        let memory_path = match memory_path {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = self.unpin_owner_unlocked(&prepared.target_owner);
+                return Err(error);
+            }
+        };
+        Ok(RestoredCheckpoint {
+            snapshot_path: prepared.snapshot_path,
+            memory_path,
+            writable_rootfs: prepared.writable_rootfs,
+            manifest: prepared.manifest,
+        })
+    }
+
+    fn finish_prepared_checkpoint_to_unlocked(
+        &self,
+        prepared: PreparedCheckpoint,
+        destination: &Path,
+    ) -> Result<RestoredCheckpoint, StorageError> {
+        let memory_result = if prepared.manifest.memory_layers.is_empty() {
+            self.materialize_verified_unlocked(&prepared.manifest.memory.digest, destination)
+        } else {
+            self.materialize_memory_verified_unlocked(&prepared.manifest, destination)
+        };
+        if let Err(error) = memory_result {
+            let _ = self.unpin_owner_unlocked(&prepared.target_owner);
+            return Err(error);
+        }
+        Ok(RestoredCheckpoint {
+            snapshot_path: prepared.snapshot_path,
+            memory_path: destination.to_owned(),
+            writable_rootfs: prepared.writable_rootfs,
+            manifest: prepared.manifest,
+        })
+    }
+
+    fn materialize_memory_verified_unlocked(
+        &self,
+        manifest: &CheckpointManifest,
+        destination: &Path,
+    ) -> Result<(), StorageError> {
+        self.materialize_verified_unlocked(&manifest.memory.digest, destination)?;
+        let mut output = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(destination)
+            .map_err(StorageError::Io)?;
+        for layer in &manifest.memory_layers {
+            if layer.logical_bytes != manifest.memory.bytes {
+                return Err(StorageError::Backend(format!(
+                    "memory layer length {} does not match base memory length {}",
+                    layer.logical_bytes, manifest.memory.bytes
+                )));
+            }
+            for chunk in &layer.chunks {
+                let end = chunk
+                    .offset_bytes
+                    .checked_add(chunk.blob.bytes)
+                    .ok_or_else(|| StorageError::Backend("memory chunk offset overflow".into()))?;
+                if end > layer.logical_bytes {
+                    return Err(StorageError::Backend(
+                        "memory chunk extends past logical memory".into(),
+                    ));
+                }
+                let source = self.resolve_unlocked(&chunk.blob.digest)?;
+                let mut input = File::open(source).map_err(StorageError::Io)?;
+                output
+                    .seek(SeekFrom::Start(chunk.offset_bytes))
+                    .map_err(StorageError::Io)?;
+                io::copy(&mut input, &mut output).map_err(StorageError::Io)?;
+            }
+        }
+        output.sync_all().map_err(StorageError::Io)?;
+        Ok(())
+    }
+
+    fn verify_or_fetch_unlocked(&self, digest: &Digest) -> Result<BlobRef, StorageError> {
+        match self.verify_unlocked(digest) {
+            Ok(blob) => Ok(blob),
+            Err(local_error) => {
+                let Some(remote) = &self.remote else {
+                    return Err(local_error);
+                };
+                let object = self.object_path(digest);
+                let _ = fs::remove_file(&object);
+                let _ = fs::remove_file(self.cache_path(CacheTier::Hot, digest));
+                let _ = fs::remove_file(self.cache_path(CacheTier::Warm, digest));
+                remote.fetch_blob(digest, &object)?;
+                self.verify_unlocked(digest)
+            }
+        }
+    }
+
+    /// Removes a manifest while retaining blobs referenced elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the manifest or reference index cannot be updated.
+    pub fn remove_checkpoint(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), StorageError> {
+        let _lock = self.mutation_lock()?;
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        // Remove the remote commit first. If the object service is
+        // unavailable, retaining the local manifest is safer than deleting
+        // only one side of the durable checkpoint.
+        if let Some(remote) = &self.remote {
+            remote.remove_manifest(sandbox_id, checkpoint_id)?;
+        }
+        match fs::remove_file(self.manifest_path(sandbox_id, checkpoint_id)) {
+            Ok(()) => self.rebuild_refs_unlocked(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    /// Pins a blob for an active sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pin cannot be persisted.
+    pub fn pin(&self, owner: &str, digest: &Digest) -> Result<(), StorageError> {
+        let _lock = self.mutation_lock()?;
+        self.pin_unlocked(owner, std::slice::from_ref(digest))
+    }
+
+    fn pin_unlocked(&self, owner: &str, digests: &[Digest]) -> Result<(), StorageError> {
+        validate_component(owner)?;
+        for digest in digests {
+            self.verify_unlocked(digest)?;
+        }
+        self.pin_verified_unlocked(owner, digests)
+    }
+
+    fn pin_verified_unlocked(&self, owner: &str, digests: &[Digest]) -> Result<(), StorageError> {
+        validate_component(owner)?;
+        let path = self.pin_path(owner);
+        let mut pins = if path.is_file() {
+            serde_json::from_slice::<BTreeSet<Digest>>(&fs::read(&path).map_err(StorageError::Io)?)
+                .map_err(StorageError::Json)?
+        } else {
+            BTreeSet::new()
+        };
+        pins.extend(digests.iter().cloned());
+        let encoded = serde_json::to_vec(&pins).map_err(StorageError::Json)?;
+        write_atomic(&path, &encoded)?;
+        self.rebuild_refs_unlocked()
+    }
+
+    /// Removes all pins for one sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pin index cannot be updated.
+    pub fn unpin_owner(&self, owner: &str) -> Result<(), StorageError> {
+        let _lock = self.mutation_lock()?;
+        self.unpin_owner_unlocked(owner)
+    }
+
+    fn unpin_owner_unlocked(&self, owner: &str) -> Result<(), StorageError> {
+        validate_component(owner)?;
+        match fs::remove_file(self.pin_path(owner)) {
+            Ok(()) => self.rebuild_refs_unlocked(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    /// Rebuilds reference counts from manifests and active pins.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a root or the reference index is malformed.
+    pub fn rebuild_refs(&self) -> Result<(), StorageError> {
+        let _lock = self.mutation_lock()?;
+        self.rebuild_refs_unlocked()
+    }
+
+    fn rebuild_refs_unlocked(&self) -> Result<(), StorageError> {
+        self.ensure_layout()?;
+        let mut refs = RefIndex::default();
+        for path in self.manifest_paths()? {
+            let manifest: CheckpointManifest =
+                serde_json::from_slice(&fs::read(path).map_err(StorageError::Io)?)
+                    .map_err(StorageError::Json)?;
+            for blob in [
+                &manifest.base_layer,
+                &manifest.writable_layer,
+                &manifest.vm_state,
+                &manifest.memory,
+            ] {
+                *refs.blobs.entry(blob.digest.clone()).or_default() += 1;
+            }
+            for layer in &manifest.memory_layers {
+                for chunk in &layer.chunks {
+                    *refs.blobs.entry(chunk.blob.digest.clone()).or_default() += 1;
+                }
+            }
+        }
+        for path in self.pin_paths()? {
+            let pins: BTreeSet<Digest> =
+                serde_json::from_slice(&fs::read(path).map_err(StorageError::Io)?)
+                    .map_err(StorageError::Json)?;
+            for digest in pins {
+                *refs.blobs.entry(digest).or_default() += 1;
+            }
+        }
+        write_atomic(
+            &self.refs_path(),
+            &serde_json::to_vec_pretty(&refs).map_err(StorageError::Json)?,
+        )
+    }
+
+    /// Runs a mark-and-sweep GC pass with a stale-lock recovery path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when another non-stale GC is active or filesystem
+    /// operations fail.
+    pub fn gc(&self, now: SystemTime) -> Result<GcReport, StorageError> {
+        self.ensure_layout()?;
+        let _lock = self.mutation_lock()?;
+        self.rebuild_refs_unlocked()?;
+        let refs: RefIndex =
+            serde_json::from_slice(&fs::read(self.refs_path()).map_err(StorageError::Io)?)
+                .map_err(StorageError::Json)?;
+        let cutoff = now.checked_sub(self.config.gc_grace).unwrap_or(UNIX_EPOCH);
+        let mut report = GcReport {
+            scanned_blobs: 0,
+            deleted_blobs: 0,
+            retained_blobs: 0,
+        };
+        for object in self.object_paths()? {
+            report.scanned_blobs += 1;
+            let digest = digest_from_object_path(&object)?;
+            let modified = fs::metadata(&object)
+                .and_then(|metadata| metadata.modified())
+                .map_err(StorageError::Io)?;
+            if refs.blobs.contains_key(&digest) || modified > cutoff {
+                report.retained_blobs += 1;
+            } else {
+                fs::remove_file(object).map_err(StorageError::Io)?;
+                report.deleted_blobs += 1;
+            }
+        }
+        self.clean_cache()?;
+        self.gc_remote_unlocked(&mut report)?;
+        Ok(report)
+    }
+
+    /// Runs mark-and-sweep GC against the remote artifact backend.
+    ///
+    /// Remote manifests and in-flight checkpoint leases are always roots.
+    /// Local manifests and active pins are included as a conservative fence
+    /// while another node may still be publishing the same checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the remote listing or deletion, or local
+    /// reference inspection, fails.
+    pub fn gc_remote(&self) -> Result<GcReport, StorageError> {
+        self.ensure_layout()?;
+        let _lock = self.mutation_lock()?;
+        let mut report = GcReport {
+            scanned_blobs: 0,
+            deleted_blobs: 0,
+            retained_blobs: 0,
+        };
+        self.gc_remote_unlocked(&mut report)?;
+        Ok(report)
+    }
+
+    fn gc_remote_unlocked(&self, report: &mut GcReport) -> Result<(), StorageError> {
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        let mut live = BTreeSet::new();
+        for manifest in remote
+            .list_manifests()?
+            .into_iter()
+            .chain(remote.list_pending_manifests()?)
+        {
+            for blob in [
+                manifest.base_layer,
+                manifest.writable_layer,
+                manifest.vm_state,
+                manifest.memory,
+            ] {
+                live.insert(blob.digest);
+            }
+            for layer in manifest.memory_layers {
+                for chunk in layer.chunks {
+                    live.insert(chunk.blob.digest);
+                }
+            }
+        }
+        // Keep local references until the remote commit has been observed.
+        for path in self.manifest_paths()?.into_iter().chain(self.pin_paths()?) {
+            if path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("pins")) {
+                let pins: BTreeSet<Digest> =
+                    serde_json::from_slice(&fs::read(&path).map_err(StorageError::Io)?)
+                        .map_err(StorageError::Json)?;
+                live.extend(pins);
+            } else {
+                let manifest: CheckpointManifest =
+                    serde_json::from_slice(&fs::read(&path).map_err(StorageError::Io)?)
+                        .map_err(StorageError::Json)?;
+                for blob in [
+                    manifest.base_layer,
+                    manifest.writable_layer,
+                    manifest.vm_state,
+                    manifest.memory,
+                ] {
+                    live.insert(blob.digest);
+                }
+                for layer in manifest.memory_layers {
+                    for chunk in layer.chunks {
+                        live.insert(chunk.blob.digest);
+                    }
+                }
+            }
+        }
+        for blob in remote.list_blobs()? {
+            report.scanned_blobs += 1;
+            if live.contains(&blob.digest) {
+                report.retained_blobs += 1;
+            } else {
+                remote.remove_blob(&blob.digest)?;
+                report.deleted_blobs += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_layout(&self) -> Result<(), StorageError> {
+        for directory in [
+            self.root.join("objects/sha256"),
+            self.root.join("cache/hot"),
+            self.root.join("cache/warm"),
+            self.root.join("manifests"),
+            self.root.join("pins"),
+            self.root.join("staging"),
+            self.root.join("writable"),
+        ] {
+            fs::create_dir_all(directory).map_err(StorageError::Io)?;
+        }
+        Ok(())
+    }
+
+    fn temp_path(&self, prefix: &str) -> Result<PathBuf, StorageError> {
+        self.ensure_layout()?;
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        Ok(self
+            .root
+            .join("staging")
+            .join(format!(".{prefix}-{}-{counter}.tmp", std::process::id())))
+    }
+
+    fn object_path(&self, digest: &Digest) -> PathBuf {
+        self.root
+            .join("objects/sha256")
+            .join(&digest.0[..2])
+            .join(&digest.0[2..])
+    }
+
+    fn cache_path(&self, tier: CacheTier, digest: &Digest) -> PathBuf {
+        self.root
+            .join("cache")
+            .join(tier.directory())
+            .join(digest.as_str())
+    }
+
+    fn writable_path(&self, owner: &str) -> PathBuf {
+        self.root.join("writable").join(owner).join("rootfs.ext4")
+    }
+
+    /// Returns the writable rootfs path for a sandbox owner.
+    #[must_use]
+    pub fn writable_rootfs_path(&self, owner: &str) -> PathBuf {
+        self.writable_path(owner)
+    }
+
+    fn manifest_path(&self, sandbox_id: &str, checkpoint_id: &str) -> PathBuf {
+        self.root
+            .join("manifests")
+            .join(sandbox_id)
+            .join(format!("{checkpoint_id}.json"))
+    }
+
+    fn pin_path(&self, owner: &str) -> PathBuf {
+        self.root.join("pins").join(format!("{owner}.json"))
+    }
+
+    fn refs_path(&self) -> PathBuf {
+        self.root.join("refs.json")
+    }
+
+    fn commit_object(temp: &Path, object: &Path) -> Result<(), StorageError> {
+        if object.is_file() {
+            fs::remove_file(temp).map_err(StorageError::Io)?;
+            return Ok(());
+        }
+        let parent = object
+            .parent()
+            .ok_or_else(|| StorageError::InvalidPath(object.to_owned()))?;
+        fs::create_dir_all(parent).map_err(StorageError::Io)?;
+        fs::rename(temp, object).map_err(StorageError::Io)?;
+        sync_parent(object)
+    }
+
+    fn promote_hot(&self, digest: &Digest) -> Result<(), StorageError> {
+        if self.cache_path(CacheTier::Hot, digest).is_file() {
+            return Ok(());
+        }
+        let source = if self.cache_path(CacheTier::Warm, digest).is_file() {
+            self.cache_path(CacheTier::Warm, digest)
+        } else {
+            self.object_path(digest)
+        };
+        copy_or_link_atomic(&source, &self.cache_path(CacheTier::Hot, digest))?;
+        self.enforce_cache_capacity(CacheTier::Hot, self.config.hot_cache_capacity_bytes, true)
+    }
+
+    fn enforce_cache_capacity(
+        &self,
+        tier: CacheTier,
+        capacity: u64,
+        demote_to_warm: bool,
+    ) -> Result<(), StorageError> {
+        let directory = self.root.join("cache").join(tier.directory());
+        let mut entries = cache_entries(&directory)?;
+        let mut total = entries.iter().map(|entry| entry.bytes).sum::<u64>();
+        entries.sort_by_key(|entry| entry.modified);
+        while total > capacity {
+            let Some(entry) = entries.first().cloned() else {
+                break;
+            };
+            if demote_to_warm {
+                copy_or_link_atomic(
+                    &entry.path,
+                    &self.cache_path(CacheTier::Warm, &entry.digest),
+                )?;
+            }
+            fs::remove_file(entry.path).map_err(StorageError::Io)?;
+            total = total.saturating_sub(entry.bytes);
+            entries.remove(0);
+        }
+        if demote_to_warm {
+            self.enforce_cache_capacity(
+                CacheTier::Warm,
+                self.config.warm_cache_capacity_bytes,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn clean_cache(&self) -> Result<(), StorageError> {
+        for tier in [CacheTier::Hot, CacheTier::Warm] {
+            for entry in cache_entries(&self.root.join("cache").join(tier.directory()))? {
+                if !self.object_path(&entry.digest).is_file() {
+                    fs::remove_file(entry.path).map_err(StorageError::Io)?;
+                }
+            }
+        }
+        self.enforce_cache_capacity(CacheTier::Hot, self.config.hot_cache_capacity_bytes, true)
+    }
+
+    fn manifest_paths(&self) -> Result<Vec<PathBuf>, StorageError> {
+        let root = self.root.join("manifests");
+        let mut paths = Vec::new();
+        if !root.is_dir() {
+            return Ok(paths);
+        }
+        for owner in fs::read_dir(root).map_err(StorageError::Io)? {
+            let owner = owner.map_err(StorageError::Io)?.path();
+            if !owner.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(owner).map_err(StorageError::Io)? {
+                let path = entry.map_err(StorageError::Io)?.path();
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+                {
+                    paths.push(path);
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    fn pin_paths(&self) -> Result<Vec<PathBuf>, StorageError> {
+        let root = self.root.join("pins");
+        if !root.is_dir() {
+            return Ok(Vec::new());
+        }
+        Ok(fs::read_dir(root)
+            .map_err(StorageError::Io)?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .collect())
+    }
+
+    fn object_paths(&self) -> Result<Vec<PathBuf>, StorageError> {
+        let root = self.root.join("objects/sha256");
+        let mut paths = Vec::new();
+        if !root.is_dir() {
+            return Ok(paths);
+        }
+        for prefix in fs::read_dir(root).map_err(StorageError::Io)? {
+            let prefix = prefix.map_err(StorageError::Io)?.path();
+            if !prefix.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(prefix).map_err(StorageError::Io)? {
+                let path = entry.map_err(StorageError::Io)?.path();
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        Ok(paths)
+    }
+}
+
+fn emit_checkpoint_timing(sandbox_id: &str, checkpoint_id: &str, phase: &str, elapsed: Duration) {
+    if std::env::var_os("MABOX_CHECKPOINT_TIMING").is_some() {
+        eprintln!(
+            "mabox_checkpoint_timing sandbox_id={sandbox_id} checkpoint_id={checkpoint_id} phase={phase} elapsed_ms={}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+}
+
+impl ArtifactBackend for LayerStore {
+    fn publish_blob(&self, digest: &Digest, source: &Path) -> Result<BlobRef, StorageError> {
+        let blob = self.put_file(source)?;
+        if blob.digest != *digest {
+            return Err(StorageError::CorruptBlob {
+                expected: digest.clone(),
+                actual: blob.digest,
+            });
+        }
+        Ok(blob)
+    }
+
+    fn fetch_blob(&self, digest: &Digest, destination: &Path) -> Result<BlobRef, StorageError> {
+        self.materialize(digest, destination)?;
+        self.verify(digest)
+    }
+
+    fn publish_manifest(&self, manifest: &CheckpointManifest) -> Result<(), StorageError> {
+        validate_component(&manifest.sandbox_id)?;
+        validate_component(&manifest.checkpoint_id)?;
+        let path = self.manifest_path(&manifest.sandbox_id, &manifest.checkpoint_id);
+        write_atomic(
+            &path,
+            &serde_json::to_vec_pretty(manifest).map_err(StorageError::Json)?,
+        )
+    }
+
+    fn remove_blob(&self, digest: &Digest) -> Result<(), StorageError> {
+        let _lock = self.mutation_lock()?;
+        match fs::remove_file(self.object_path(digest)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    fn list_blobs(&self) -> Result<Vec<BlobRef>, StorageError> {
+        self.object_paths()?
+            .into_iter()
+            .map(|path| {
+                let digest = digest_from_object_path(&path)?;
+                let bytes = fs::metadata(path).map_err(StorageError::Io)?.len();
+                Ok(BlobRef { digest, bytes })
+            })
+            .collect()
+    }
+
+    fn fetch_manifest(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<CheckpointManifest, StorageError> {
+        self.load_checkpoint(sandbox_id, checkpoint_id)
+    }
+
+    fn remove_manifest(&self, sandbox_id: &str, checkpoint_id: &str) -> Result<(), StorageError> {
+        self.remove_checkpoint(sandbox_id, checkpoint_id)
+    }
+
+    fn list_manifests(&self) -> Result<Vec<CheckpointManifest>, StorageError> {
+        self.manifest_paths()?
+            .into_iter()
+            .map(|path| {
+                serde_json::from_slice(&fs::read(path).map_err(StorageError::Io)?)
+                    .map_err(StorageError::Json)
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CacheTier {
+    Hot,
+    Warm,
+}
+
+impl CacheTier {
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Hot => "hot",
+            Self::Warm => "warm",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CacheEntry {
+    digest: Digest,
+    path: PathBuf,
+    bytes: u64,
+    modified: SystemTime,
+}
+
+fn cache_entries(directory: &Path) -> Result<Vec<CacheEntry>, StorageError> {
+    if !directory.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(directory).map_err(StorageError::Io)? {
+        let path = entry.map_err(StorageError::Io)?.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| StorageError::InvalidPath(path.clone()))?;
+        let Ok(digest) = Digest::parse(name) else {
+            continue;
+        };
+        let metadata = fs::metadata(&path).map_err(StorageError::Io)?;
+        entries.push(CacheEntry {
+            digest,
+            path,
+            bytes: metadata.len(),
+            modified: metadata.modified().map_err(StorageError::Io)?,
+        });
+    }
+    Ok(entries)
+}
+
+fn digest_from_object_path(path: &Path) -> Result<Digest, StorageError> {
+    let prefix = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| StorageError::InvalidPath(path.to_owned()))?;
+    let rest = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| StorageError::InvalidPath(path.to_owned()))?;
+    Digest::parse(format!("{prefix}{rest}"))
+}
+
+fn validate_component(component: &str) -> Result<(), StorageError> {
+    if component.is_empty()
+        || component == "."
+        || component == ".."
+        || component.contains('/')
+        || component.contains('\\')
+    {
+        return Err(StorageError::InvalidPathComponent(component.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_object_key(key: &str) -> Result<(), StorageError> {
+    if key.is_empty() || key.starts_with('/') || key.contains('\0') {
+        return Err(StorageError::InvalidObjectKey(key.to_owned()));
+    }
+    for component in key.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(StorageError::InvalidObjectKey(key.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_object_key_prefix(prefix: &str) -> Result<(), StorageError> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    validate_object_key(prefix.trim_end_matches('/'))
+}
+
+fn list_files(root: &Path, directory: &Path, keys: &mut Vec<String>) -> Result<(), StorageError> {
+    if !directory.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(directory).map_err(StorageError::Io)? {
+        let path = entry.map_err(StorageError::Io)?.path();
+        if path.is_dir() {
+            list_files(root, &path, keys)?;
+        } else if path.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| StorageError::InvalidPath(path.clone()))?
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            keys.push(relative);
+        }
+    }
+    Ok(())
+}
+
+fn file_blob_ref(source: &Path) -> Result<BlobRef, StorageError> {
+    let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+    if !metadata.file_type().is_file() {
+        return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+    }
+    let mut file = File::open(source).map_err(StorageError::Io)?;
+    let mut hasher = Sha256::new();
+    let mut bytes = 0_u64;
+    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+    loop {
+        let read = file.read(&mut buffer).map_err(StorageError::Io)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        bytes = bytes.saturating_add(read as u64);
+    }
+    Ok(BlobRef {
+        digest: Digest(hex_encode(&hasher.finalize())),
+        bytes,
+    })
+}
+
+/// Returns allocated data ranges for a sparse file.
+///
+/// Linux and macOS expose `SEEK_DATA`/`SEEK_HOLE` through `lseek`. Filesystems
+/// that do not implement the pair reject the incremental path, preserving the
+/// full snapshot fallback instead of mistaking zero-filled holes for dirty
+/// guest pages.
+fn sparse_ranges(file: &File, logical_bytes: u64) -> Result<Vec<(u64, u64)>, StorageError> {
+    if logical_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let mut offset = 0_u64;
+    let mut ranges = Vec::new();
+    loop {
+        let seek_offset = i64::try_from(offset)
+            .map_err(|_| StorageError::Backend("sparse file offset exceeds i64".into()))?;
+        let data = match lseek(file, seek_offset, Whence::SeekData) {
+            Ok(value) => u64::try_from(value).map_err(|_| {
+                StorageError::Backend("filesystem returned a negative data offset".into())
+            })?,
+            Err(Errno::ENXIO) => break,
+            Err(error) => {
+                return Err(StorageError::Backend(format!(
+                    "filesystem does not expose sparse memory ranges: {error}"
+                )));
+            }
+        };
+        if data >= logical_bytes {
+            break;
+        }
+        let hole_offset = i64::try_from(data)
+            .map_err(|_| StorageError::Backend("sparse file offset exceeds i64".into()))?;
+        let hole = match lseek(file, hole_offset, Whence::SeekHole) {
+            Ok(value) => u64::try_from(value)
+                .map_err(|_| {
+                    StorageError::Backend("filesystem returned a negative hole offset".into())
+                })?
+                .min(logical_bytes),
+            Err(error) => {
+                return Err(StorageError::Backend(format!(
+                    "filesystem does not expose sparse memory holes: {error}"
+                )));
+            }
+        };
+        if hole > data {
+            ranges.push((data, hole - data));
+        }
+        if hole >= logical_bytes {
+            break;
+        }
+        offset = hole;
+    }
+    Ok(ranges)
+}
+
+fn temporary_file(prefix: &str) -> Result<PathBuf, StorageError> {
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        ".mabox-{prefix}-{}-{counter}.tmp",
+        std::process::id()
+    ));
+    File::create(&path).map_err(StorageError::Io)?;
+    Ok(path)
+}
+
+fn validate_manifest(
+    manifest: &CheckpointManifest,
+    sandbox_id: &str,
+    checkpoint_id: &str,
+    path: &Path,
+) -> Result<(), StorageError> {
+    if manifest.schema_version != MANIFEST_SCHEMA_VERSION
+        || manifest.sandbox_id != sandbox_id
+        || manifest.checkpoint_id != checkpoint_id
+    {
+        return Err(StorageError::InvalidManifest(path.to_owned()));
+    }
+    Ok(())
+}
+
+fn copy_atomic(source: &Path, destination: &Path) -> Result<(), StorageError> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| StorageError::InvalidPath(destination.to_owned()))?;
+    fs::create_dir_all(parent).map_err(StorageError::Io)?;
+    let temp = temp_sibling(destination);
+    fs::copy(source, &temp).map_err(StorageError::Io)?;
+    File::open(&temp)
+        .map_err(StorageError::Io)?
+        .sync_all()
+        .map_err(StorageError::Io)?;
+    fs::rename(temp, destination).map_err(StorageError::Io)?;
+    sync_parent(destination)
+}
+
+fn copy_or_link_atomic(source: &Path, destination: &Path) -> Result<(), StorageError> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| StorageError::InvalidPath(destination.to_owned()))?;
+    fs::create_dir_all(parent).map_err(StorageError::Io)?;
+    if destination.is_file() {
+        return Ok(());
+    }
+    match fs::hard_link(source, destination) {
+        Ok(()) => sync_parent(destination),
+        Err(_) => copy_atomic(source, destination),
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| StorageError::InvalidPath(path.to_owned()))?;
+    fs::create_dir_all(parent).map_err(StorageError::Io)?;
+    let temp = temp_sibling(path);
+    let mut file = File::create(&temp).map_err(StorageError::Io)?;
+    file.write_all(bytes).map_err(StorageError::Io)?;
+    file.sync_all().map_err(StorageError::Io)?;
+    fs::rename(temp, path).map_err(StorageError::Io)?;
+    sync_parent(path)
+}
+
+fn sync_parent(path: &Path) -> Result<(), StorageError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| StorageError::InvalidPath(path.to_owned()))?;
+    File::open(parent)
+        .map_err(StorageError::Io)?
+        .sync_all()
+        .map_err(StorageError::Io)
+}
+
+fn temp_sibling(path: &Path) -> PathBuf {
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("temp");
+    path.with_file_name(format!(".{name}.{counter}.tmp"))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn unix_now_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+struct StoreLock {
+    path: PathBuf,
+}
+
+impl StoreLock {
+    fn acquire(root: &Path, grace: Duration) -> Result<Self, StorageError> {
+        let path = root.join("gc.lock");
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Self { path }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                        .is_some_and(|age| age > grace);
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                    } else {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                Err(error) => return Err(StorageError::Io(error)),
+            }
+        }
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Errors from the storage layer.
+#[derive(Debug)]
+pub enum StorageError {
+    Io(io::Error),
+    Json(serde_json::Error),
+    Backend(String),
+    InvalidDigest(String),
+    InvalidPathComponent(String),
+    InvalidPath(PathBuf),
+    InvalidObjectKey(String),
+    SourceNotRegularFile(PathBuf),
+    BlobNotFound(Digest),
+    ObjectNotFound(String),
+    ObjectAlreadyExists,
+    CorruptBlob {
+        expected: Digest,
+        actual: Digest,
+    },
+    ManifestNotFound {
+        sandbox_id: String,
+        checkpoint_id: String,
+    },
+    InvalidManifest(PathBuf),
+    GcInProgress,
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "storage I/O failed: {error}"),
+            Self::Json(error) => write!(formatter, "storage JSON failed: {error}"),
+            Self::Backend(error) => write!(formatter, "storage backend failed: {error}"),
+            Self::InvalidDigest(value) => write!(formatter, "invalid digest: {value}"),
+            Self::InvalidPathComponent(value) => {
+                write!(formatter, "invalid path component: {value}")
+            }
+            Self::InvalidPath(path) => write!(formatter, "invalid path: {}", path.display()),
+            Self::InvalidObjectKey(key) => write!(formatter, "invalid object key: {key}"),
+            Self::SourceNotRegularFile(path) => write!(
+                formatter,
+                "source is not a regular file: {}",
+                path.display()
+            ),
+            Self::BlobNotFound(digest) => write!(formatter, "blob not found: {digest}"),
+            Self::ObjectNotFound(key) => write!(formatter, "object not found: {key}"),
+            Self::ObjectAlreadyExists => formatter.write_str("object already exists"),
+            Self::CorruptBlob { expected, actual } => write!(
+                formatter,
+                "blob digest mismatch, expected {expected}, got {actual}"
+            ),
+            Self::ManifestNotFound {
+                sandbox_id,
+                checkpoint_id,
+            } => write!(
+                formatter,
+                "checkpoint manifest {sandbox_id}/{checkpoint_id} not found"
+            ),
+            Self::InvalidManifest(path) => {
+                write!(formatter, "invalid manifest: {}", path.display())
+            }
+            Self::GcInProgress => formatter.write_str("storage GC is already in progress"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::thread;
+
+    struct TestDirectory {
+        path: PathBuf,
+    }
+
+    impl TestDirectory {
+        fn new(name: &str) -> Self {
+            let suffix = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("mabox-storage-{name}-{suffix}"));
+            fs::create_dir_all(&path).expect("create test directory");
+            Self { path }
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct CountingObjectStore {
+        inner: FilesystemObjectStore,
+        puts: Arc<AtomicUsize>,
+        conditional_puts: Arc<AtomicUsize>,
+    }
+
+    impl ObjectStore for CountingObjectStore {
+        fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+            self.puts.fetch_add(1, AtomicOrdering::Relaxed);
+            self.inner.put(key, source)
+        }
+
+        fn contains(&self, key: &str) -> Result<bool, StorageError> {
+            self.inner.contains(key)
+        }
+
+        fn put_if_absent(&self, key: &str, source: &Path) -> Result<bool, StorageError> {
+            self.conditional_puts.fetch_add(1, AtomicOrdering::Relaxed);
+            if self.inner.contains(key)? {
+                return Ok(false);
+            }
+            self.put(key, source).map(|_| true)
+        }
+
+        fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+            self.inner.get(key, destination)
+        }
+
+        fn delete(&self, key: &str) -> Result<(), StorageError> {
+            self.inner.delete(key)
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+            self.inner.list(prefix)
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct StreamingObjectStore {
+        objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        stream_puts: Arc<AtomicUsize>,
+        conditional_puts: Arc<AtomicUsize>,
+        contains_calls: Arc<AtomicUsize>,
+    }
+
+    impl ObjectStore for StreamingObjectStore {
+        fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+            let bytes = fs::read(source).map_err(StorageError::Io)?;
+            let length = bytes.len() as u64;
+            self.objects
+                .lock()
+                .expect("object lock")
+                .insert(key.to_owned(), bytes);
+            Ok(length)
+        }
+
+        fn contains(&self, key: &str) -> Result<bool, StorageError> {
+            self.contains_calls.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(self.objects.lock().expect("object lock").contains_key(key))
+        }
+
+        fn put_if_absent(&self, key: &str, source: &Path) -> Result<bool, StorageError> {
+            self.conditional_puts.fetch_add(1, AtomicOrdering::Relaxed);
+            let bytes = fs::read(source).map_err(StorageError::Io)?;
+            let mut objects = self.objects.lock().expect("object lock");
+            if objects.contains_key(key) {
+                return Ok(false);
+            }
+            objects.insert(key.to_owned(), bytes);
+            Ok(true)
+        }
+
+        fn supports_streaming_put(&self) -> bool {
+            true
+        }
+
+        fn put_reader(
+            &self,
+            key: &str,
+            mut reader: Box<dyn Read + Send>,
+        ) -> Result<u64, StorageError> {
+            self.stream_puts.fetch_add(1, AtomicOrdering::Relaxed);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).map_err(StorageError::Io)?;
+            let length = bytes.len() as u64;
+            self.objects
+                .lock()
+                .expect("object lock")
+                .insert(key.to_owned(), bytes);
+            Ok(length)
+        }
+
+        fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+            let bytes = self
+                .objects
+                .lock()
+                .expect("object lock")
+                .get(key)
+                .cloned()
+                .ok_or_else(|| StorageError::ObjectNotFound(key.to_owned()))?;
+            fs::write(destination, &bytes).map_err(StorageError::Io)?;
+            Ok(bytes.len() as u64)
+        }
+
+        fn delete(&self, key: &str) -> Result<(), StorageError> {
+            self.objects.lock().expect("object lock").remove(key);
+            Ok(())
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+            Ok(self
+                .objects
+                .lock()
+                .expect("object lock")
+                .keys()
+                .filter(|key| key.starts_with(prefix))
+                .cloned()
+                .collect())
+        }
+    }
+
+    #[test]
+    fn content_addressing_deduplicates_and_verifies() {
+        let directory = TestDirectory::new("dedupe");
+        let store = LayerStore::new(&directory.path);
+        let first = store.put_bytes(b"immutable layer").expect("put bytes");
+        let second = store.put_bytes(b"immutable layer").expect("put duplicate");
+
+        assert_eq!(first, second);
+        assert_eq!(
+            store.verify(&first.digest).expect("verify").bytes,
+            first.bytes
+        );
+        assert_eq!(
+            fs::read(store.resolve(&first.digest).expect("resolve")).expect("read blob"),
+            b"immutable layer"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn object_store_contains_skips_existing_cas_object() {
+        let directory = TestDirectory::new("remote-cas-dedupe");
+        let remote = CountingObjectStore {
+            inner: FilesystemObjectStore::new(directory.path.join("remote")),
+            puts: Arc::new(AtomicUsize::new(0)),
+            conditional_puts: Arc::new(AtomicUsize::new(0)),
+        };
+        let source = directory.path.join("source");
+        fs::write(&source, b"immutable remote payload").expect("write source");
+        let digest = Digest::from_bytes(b"immutable remote payload");
+        let backend = ObjectArtifactBackend::new(remote.clone());
+        let first = backend
+            .publish_blob(&digest, &source)
+            .expect("publish first object");
+        assert!(
+            remote
+                .contains(&blob_key(&digest))
+                .expect("check existing object")
+        );
+        assert_eq!(
+            remote.puts.load(AtomicOrdering::Relaxed),
+            1,
+            "the initial blob publication performs one put"
+        );
+        assert_eq!(
+            remote.conditional_puts.load(AtomicOrdering::Relaxed),
+            1,
+            "the initial blob publication uses one conditional CAS write"
+        );
+
+        let upload = BlobUpload {
+            digest: digest.clone(),
+            source: source.clone(),
+            bytes: first.bytes,
+            precompressed_source: None,
+            precompression_attempted: false,
+        };
+        let manifest = CheckpointManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            sandbox_id: "sandbox-a".into(),
+            checkpoint_id: "checkpoint-1".into(),
+            base_layer: first.clone(),
+            writable_layer: first.clone(),
+            vm_state: first.clone(),
+            memory: first,
+            memory_layers: Vec::new(),
+            created_at_unix_ms: 1,
+        };
+        remote.puts.store(0, AtomicOrdering::Relaxed);
+        remote.conditional_puts.store(0, AtomicOrdering::Relaxed);
+        backend
+            .publish_checkpoint(&manifest, &[upload])
+            .expect("existing CAS object should be reused");
+        assert_eq!(
+            remote.puts.load(AtomicOrdering::Relaxed),
+            2,
+            "checkpoint lease and manifest are written, the existing blob is not"
+        );
+        assert_eq!(
+            remote.conditional_puts.load(AtomicOrdering::Relaxed),
+            1,
+            "existing immutable objects are checked through the conditional CAS path"
+        );
+
+        let second_source = directory.path.join("second-source");
+        fs::write(&second_source, b"second immutable remote payload").expect("write second source");
+        let second_digest = Digest::from_bytes(b"second immutable remote payload");
+        let second_blob = BlobRef {
+            digest: second_digest.clone(),
+            bytes: b"second immutable remote payload".len() as u64,
+        };
+        let duplicate_upload = BlobUpload {
+            digest: second_digest,
+            source: second_source,
+            bytes: second_blob.bytes,
+            precompressed_source: None,
+            precompression_attempted: false,
+        };
+        let duplicate_manifest = CheckpointManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            sandbox_id: "sandbox-a".into(),
+            checkpoint_id: "checkpoint-duplicates".into(),
+            base_layer: second_blob.clone(),
+            writable_layer: second_blob.clone(),
+            vm_state: second_blob.clone(),
+            memory: second_blob,
+            memory_layers: Vec::new(),
+            created_at_unix_ms: 2,
+        };
+        remote.puts.store(0, AtomicOrdering::Relaxed);
+        remote.conditional_puts.store(0, AtomicOrdering::Relaxed);
+        backend
+            .publish_checkpoint(
+                &duplicate_manifest,
+                &[
+                    duplicate_upload.clone(),
+                    duplicate_upload.clone(),
+                    duplicate_upload.clone(),
+                    duplicate_upload,
+                ],
+            )
+            .expect("duplicate checkpoint references should publish once");
+        assert_eq!(
+            remote.puts.load(AtomicOrdering::Relaxed),
+            3,
+            "duplicate immutable references should perform one blob put plus lease and manifest"
+        );
+        assert_eq!(
+            remote.conditional_puts.load(AtomicOrdering::Relaxed),
+            1,
+            "duplicate immutable references should issue one conditional CAS write"
+        );
+    }
+
+    #[test]
+    fn compressed_transport_can_upload_without_staging_file() {
+        let directory = TestDirectory::new("streaming-compression");
+        let source = directory.path.join("source");
+        fs::write(&source, vec![0_u8; 2 * 1024 * 1024]).expect("write source");
+        let inner = StreamingObjectStore::default();
+        let stream_puts = Arc::clone(&inner.stream_puts);
+        let store = CompressedObjectStore::new(inner.clone(), 1).with_prepared_transport();
+        let bytes = store
+            .put_precompressed("blobs/streamed", &source, None, true, 2 * 1024 * 1024)
+            .expect("stream compressed object");
+        assert_eq!(bytes, 2 * 1024 * 1024);
+        assert_eq!(stream_puts.load(AtomicOrdering::Relaxed), 1);
+        assert!(
+            inner
+                .contains(
+                    &CompressedObjectStore::<StreamingObjectStore>::compressed_key(
+                        "blobs/streamed"
+                    )
+                )
+                .expect("check compressed object")
+        );
+    }
+
+    #[test]
+    fn prepared_compressed_cas_uses_conditional_write_without_head() {
+        let directory = TestDirectory::new("prepared-conditional-cas");
+        let source = directory.path.join("source");
+        fs::write(&source, vec![0_u8; 2 * 1024 * 1024]).expect("write source");
+        let prepared = directory.path.join("prepared.zst");
+        let output = File::create(&prepared).expect("create prepared");
+        let mut encoder = zstd::stream::write::Encoder::new(output, 1).expect("encoder");
+        let mut input = File::open(&source).expect("open source");
+        io::copy(&mut input, &mut encoder).expect("encode source");
+        encoder.finish().expect("finish encoder");
+
+        let inner = StreamingObjectStore::default();
+        let store = CompressedObjectStore::new(inner.clone(), 1).with_prepared_transport();
+        assert!(
+            store
+                .put_precompressed_if_absent(
+                    "blobs/conditional",
+                    &source,
+                    Some(&prepared),
+                    true,
+                    2 * 1024 * 1024,
+                )
+                .expect("publish prepared object")
+        );
+        assert!(
+            !store
+                .put_precompressed_if_absent(
+                    "blobs/conditional",
+                    &source,
+                    Some(&prepared),
+                    true,
+                    2 * 1024 * 1024,
+                )
+                .expect("reuse prepared object")
+        );
+        assert_eq!(
+            inner.conditional_puts.load(AtomicOrdering::Relaxed),
+            2,
+            "each publication uses the backend conditional write"
+        );
+        assert_eq!(
+            inner.contains_calls.load(AtomicOrdering::Relaxed),
+            0,
+            "prepared CAS publication does not issue a separate existence probe"
+        );
+    }
+
+    #[test]
+    fn concurrent_puts_publish_one_blob() {
+        let directory = TestDirectory::new("concurrent");
+        let store = Arc::new(LayerStore::new(&directory.path));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = Arc::clone(&store);
+            handles.push(thread::spawn(move || {
+                store
+                    .put_bytes(b"same concurrent payload")
+                    .expect("put bytes")
+            }));
+        }
+        let blobs = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join put"))
+            .collect::<Vec<_>>();
+        assert!(blobs.iter().all(|blob| blob.digest == blobs[0].digest));
+        assert_eq!(store.object_paths().expect("list objects").len(), 1);
+    }
+
+    #[test]
+    fn hot_capacity_demotes_to_warm_and_resolves() {
+        let directory = TestDirectory::new("cache");
+        let store = LayerStore::with_config(
+            &directory.path,
+            LayerStoreConfig {
+                hot_cache_capacity_bytes: 4,
+                warm_cache_capacity_bytes: 128,
+                gc_grace: Duration::from_secs(1),
+            },
+        );
+        let blob = store
+            .put_bytes(b"payload larger than hot tier")
+            .expect("put bytes");
+        assert!(!store.cache_path(CacheTier::Hot, &blob.digest).is_file());
+        assert!(store.cache_path(CacheTier::Warm, &blob.digest).is_file());
+        assert_eq!(
+            store.verify(&blob.digest).expect("verify").bytes,
+            blob.bytes
+        );
+        assert!(store.cache_path(CacheTier::Warm, &blob.digest).is_file());
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn writable_layer_and_checkpoint_restore_are_isolated() {
+        let directory = TestDirectory::new("checkpoint");
+        let store = LayerStore::new(&directory.path);
+        let base = store.put_bytes(b"base rootfs").expect("put base");
+        let writable = store
+            .create_writable_layer("sandbox-a", &base.digest)
+            .expect("create writable");
+        fs::write(&writable.path, b"guest mutation").expect("mutate writable");
+
+        let staging = directory.path.join("input");
+        fs::create_dir_all(&staging).expect("create staging");
+        let snapshot = staging.join("snapshot");
+        let memory = staging.join("memory");
+        fs::write(&snapshot, b"vm state").expect("write snapshot");
+        fs::write(&memory, b"memory state").expect("write memory");
+        let manifest = store
+            .commit_checkpoint(
+                "sandbox-a",
+                "checkpoint-1",
+                &base.digest,
+                &writable.path,
+                &snapshot,
+                &memory,
+            )
+            .expect("commit checkpoint");
+
+        assert_eq!(
+            fs::read(&snapshot).expect("source snapshot remains"),
+            b"vm state"
+        );
+        assert_eq!(
+            fs::read(&memory).expect("source memory remains"),
+            b"memory state"
+        );
+
+        fs::write(&writable.path, b"different live state").expect("change live state");
+        let restored = store
+            .restore_checkpoint("sandbox-a", "checkpoint-1")
+            .expect("restore checkpoint");
+        assert_eq!(restored.manifest, manifest);
+        assert_eq!(
+            fs::read(restored.writable_rootfs).expect("read restored"),
+            b"guest mutation"
+        );
+        assert_eq!(
+            fs::read(restored.snapshot_path).expect("read snapshot"),
+            b"vm state"
+        );
+        assert_eq!(
+            fs::read(restored.memory_path).expect("read memory"),
+            b"memory state"
+        );
+        let forked = store
+            .restore_checkpoint_as("sandbox-b", "sandbox-a", "checkpoint-1")
+            .expect("restore checkpoint as fork");
+        assert_eq!(
+            fs::read(forked.writable_rootfs).expect("read forked rootfs"),
+            b"guest mutation"
+        );
+        store.unpin_owner("sandbox-b").expect("unpin fork");
+
+        let prepared = store
+            .prepare_checkpoint_as("sandbox-c", "sandbox-a", "checkpoint-1")
+            .expect("prepare checkpoint without memory materialization");
+        assert_eq!(
+            fs::read(&prepared.writable_rootfs).expect("read prepared rootfs"),
+            b"guest mutation"
+        );
+        assert!(
+            !directory
+                .path
+                .join("staging")
+                .read_dir()
+                .expect("read staging")
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".restored-memory"))
+        );
+        let finished = store
+            .finish_prepared_checkpoint(prepared)
+            .expect("finish prepared checkpoint");
+        assert_eq!(
+            fs::read(finished.memory_path).expect("read prepared memory"),
+            b"memory state"
+        );
+        store.unpin_owner("sandbox-c").expect("unpin prepared");
+
+        let aborted = store
+            .prepare_checkpoint_as("sandbox-d", "sandbox-a", "checkpoint-1")
+            .expect("prepare checkpoint for abort");
+        store
+            .abort_prepared_checkpoint(&aborted)
+            .expect("abort prepared checkpoint");
+        assert!(!store.pin_path("sandbox-d").is_file());
+
+        store
+            .remove_checkpoint("sandbox-a", "checkpoint-1")
+            .expect("remove checkpoint");
+        store.unpin_owner("sandbox-a").expect("unpin sandbox");
+        let report = store
+            .gc(SystemTime::now() + Duration::from_secs(301))
+            .expect("gc");
+        assert!(report.deleted_blobs >= 4);
+    }
+
+    #[test]
+    fn prepared_checkpoint_can_materialize_private_memory_without_rehashing() {
+        let directory = TestDirectory::new("prepared-private-memory");
+        let store = LayerStore::new(&directory.path);
+        let base = store.put_bytes(b"base rootfs").expect("put base");
+        let writable = store
+            .create_writable_layer("sandbox-a", &base.digest)
+            .expect("create writable");
+        let input = directory.path.join("input");
+        fs::create_dir_all(&input).expect("create input");
+        let snapshot = input.join("snapshot");
+        let memory = input.join("memory");
+        fs::write(&snapshot, b"vm state").expect("write snapshot");
+        fs::write(&memory, b"memory state").expect("write memory");
+        store
+            .commit_checkpoint(
+                "sandbox-a",
+                "checkpoint-1",
+                &base.digest,
+                &writable.path,
+                &snapshot,
+                &memory,
+            )
+            .expect("commit checkpoint");
+
+        let prepared = store
+            .prepare_checkpoint_as("sandbox-child", "sandbox-a", "checkpoint-1")
+            .expect("prepare checkpoint");
+        let destination = directory.path.join("sandbox-child").join("restore.mem");
+        let restored = store
+            .finish_prepared_checkpoint_to(prepared, &destination)
+            .expect("materialize private memory");
+        assert_eq!(restored.memory_path, destination);
+        assert_eq!(
+            fs::read(&restored.memory_path).expect("read private memory"),
+            b"memory state"
+        );
+        store
+            .unpin_owner("sandbox-child")
+            .expect("unpin child checkpoint");
+    }
+
+    #[test]
+    fn incremental_checkpoint_rebases_sparse_memory_layers() {
+        let directory = TestDirectory::new("incremental-checkpoint");
+        let store = LayerStore::new(&directory.path);
+        let base = store.put_bytes(b"base rootfs").expect("put base");
+        let writable = store
+            .create_writable_layer("sandbox-a", &base.digest)
+            .expect("create writable");
+        fs::write(&writable.path, b"guest mutation").expect("mutate writable");
+
+        let staging = directory.path.join("input");
+        fs::create_dir_all(&staging).expect("create staging");
+        let snapshot = staging.join("snapshot");
+        let memory = staging.join("memory");
+        fs::write(&snapshot, b"vm state").expect("write snapshot");
+        fs::write(&memory, b"base-memory").expect("write memory");
+        store
+            .commit_checkpoint(
+                "sandbox-a",
+                "checkpoint-1",
+                &base.digest,
+                &writable.path,
+                &snapshot,
+                &memory,
+            )
+            .expect("commit base checkpoint");
+
+        let next_snapshot = staging.join("snapshot-next");
+        let next_memory = staging.join("memory-next");
+        fs::write(&next_snapshot, b"vm state next").expect("write next snapshot");
+        let mut diff = File::create(&next_memory).expect("create sparse diff");
+        diff.write_all(b"base-memory").expect("write fallback diff");
+        diff.seek(SeekFrom::Start(5)).expect("seek diff");
+        diff.write_all(b"MEM").expect("write dirty range");
+        diff.sync_all().expect("sync diff");
+
+        let manifest = store
+            .commit_incremental_checkpoint(
+                "sandbox-a",
+                "checkpoint-2",
+                "sandbox-a",
+                "checkpoint-1",
+                &base.digest,
+                &writable.path,
+                &next_snapshot,
+                &next_memory,
+            )
+            .expect("commit incremental checkpoint");
+        assert_eq!(manifest.memory_layers.len(), 1);
+        let restored = store
+            .restore_checkpoint("sandbox-a", "checkpoint-2")
+            .expect("restore incremental checkpoint");
+        assert_eq!(
+            fs::read(restored.memory_path).expect("read rebased memory"),
+            b"base-MEMory"
+        );
+    }
+
+    #[test]
+    fn corrupt_blob_is_rejected() {
+        let directory = TestDirectory::new("corrupt");
+        let store = LayerStore::new(&directory.path);
+        let blob = store.put_bytes(b"original").expect("put bytes");
+        fs::write(store.resolve(&blob.digest).expect("resolve"), b"tampered").expect("tamper");
+        assert!(matches!(
+            store.verify(&blob.digest),
+            Err(StorageError::CorruptBlob { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_is_not_imported_as_a_rootfs() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TestDirectory::new("symlink");
+        let source = directory.path.join("source");
+        let target = directory.path.join("target");
+        fs::write(&target, b"target").expect("write target");
+        symlink(&target, &source).expect("create symlink");
+        let error = LayerStore::new(&directory.path)
+            .put_file(&source)
+            .expect_err("symlink must be rejected");
+        assert!(matches!(error, StorageError::SourceNotRegularFile(_)));
+    }
+
+    #[test]
+    fn object_backend_publishes_blobs_and_manifests() {
+        let directory = TestDirectory::new("object-backend");
+        let object_store = FilesystemObjectStore::new(directory.path.join("remote"));
+        let backend = ObjectArtifactBackend::new(object_store.clone());
+        let source = directory.path.join("source");
+        fs::write(&source, b"remote payload").expect("write source");
+        let digest = Digest::from_bytes(b"remote payload");
+        let blob = backend
+            .publish_blob(&digest, &source)
+            .expect("publish blob");
+        assert_eq!(blob.bytes, 14);
+
+        let destination = directory.path.join("cache").join("blob");
+        let fetched = backend
+            .fetch_blob(&digest, &destination)
+            .expect("fetch blob");
+        assert_eq!(fetched, blob);
+        assert_eq!(
+            fs::read(&destination).expect("read fetched"),
+            b"remote payload"
+        );
+
+        let manifest = CheckpointManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            sandbox_id: "sandbox-a".into(),
+            checkpoint_id: "checkpoint-1".into(),
+            base_layer: blob.clone(),
+            writable_layer: blob.clone(),
+            vm_state: blob.clone(),
+            memory: blob,
+            memory_layers: Vec::new(),
+            created_at_unix_ms: 1,
+        };
+        backend
+            .publish_manifest(&manifest)
+            .expect("publish manifest");
+        assert_eq!(
+            backend
+                .fetch_manifest("sandbox-a", "checkpoint-1")
+                .expect("fetch manifest"),
+            manifest
+        );
+        assert_eq!(
+            backend.list_manifests().expect("list manifests"),
+            vec![manifest]
+        );
+        backend
+            .remove_manifest("sandbox-a", "checkpoint-1")
+            .expect("remove manifest");
+        assert!(matches!(
+            backend.fetch_manifest("sandbox-a", "checkpoint-1"),
+            Err(StorageError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            object_store.get("../escape", &destination),
+            Err(StorageError::InvalidObjectKey(_))
+        ));
+    }
+
+    #[test]
+    fn compressed_object_store_roundtrips_and_lists_logical_keys() {
+        let directory = TestDirectory::new("compressed-object-store");
+        let inner = FilesystemObjectStore::new(directory.path.join("remote"));
+        let store = CompressedObjectStore::new(inner.clone(), 1);
+        let source = directory.path.join("source");
+        fs::write(&source, vec![0_u8; 2 * 1024 * 1024]).expect("write compressible source");
+
+        assert_eq!(
+            store.put("blobs/zero", &source).expect("put compressed"),
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            store.list("blobs/").expect("list compressed"),
+            vec!["blobs/zero"]
+        );
+        assert!(
+            inner
+                .list("__mabox_zstd_v1/blobs/")
+                .expect("list encoded object")
+                .iter()
+                .any(|key| key.ends_with("blobs/zero"))
+        );
+
+        let destination = directory.path.join("destination");
+        assert_eq!(
+            store
+                .get("blobs/zero", &destination)
+                .expect("get compressed"),
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            fs::read(&destination).expect("read destination"),
+            fs::read(&source).unwrap()
+        );
+        store.delete("blobs/zero").expect("delete compressed");
+        assert_eq!(
+            store.list("blobs/").expect("list after delete"),
+            Vec::<String>::new()
+        );
+
+        inner
+            .put("blobs/raw", &source)
+            .expect("write legacy raw object");
+        let legacy = directory.path.join("legacy");
+        store.get("blobs/raw", &legacy).expect("get legacy raw");
+        assert_eq!(
+            fs::read(legacy).expect("read legacy"),
+            fs::read(source).unwrap()
+        );
+    }
+
+    #[test]
+    fn compressed_object_store_accepts_prepared_transport_bytes() {
+        let directory = TestDirectory::new("prepared-compressed-object-store");
+        let inner = FilesystemObjectStore::new(directory.path.join("remote"));
+        let store = CompressedObjectStore::new(inner.clone(), 1);
+        let source = directory.path.join("source");
+        fs::write(&source, vec![0_u8; 2 * 1024 * 1024]).expect("write source");
+        let prepared = directory.path.join("prepared.zst");
+        let output = File::create(&prepared).expect("create prepared");
+        let mut encoder = zstd::stream::write::Encoder::new(output, 1).expect("encoder");
+        let mut input = File::open(&source).expect("open source");
+        io::copy(&mut input, &mut encoder).expect("encode source");
+        encoder.finish().expect("finish encoder");
+
+        assert_eq!(
+            store
+                .put_precompressed(
+                    "blobs/prepared",
+                    &source,
+                    Some(&prepared),
+                    true,
+                    2 * 1024 * 1024,
+                )
+                .expect("put prepared"),
+            2 * 1024 * 1024
+        );
+        let destination = directory.path.join("destination");
+        store
+            .get("blobs/prepared", &destination)
+            .expect("get prepared");
+        assert_eq!(
+            fs::read(destination).expect("read destination"),
+            fs::read(source).unwrap()
+        );
+        assert!(
+            inner
+                .list("__mabox_zstd_v1/blobs/")
+                .expect("list encoded")
+                .iter()
+                .any(|key| key.ends_with("blobs/prepared"))
+        );
+    }
+
+    #[test]
+    fn s3_object_store_builds_without_network_access() {
+        let store = S3ObjectStore::new(
+            "https://objects.example.test",
+            "mabox",
+            "us-east-1",
+            Some("access-key"),
+            Some("secret-key"),
+            None,
+        )
+        .expect("S3 adapter configuration");
+        assert!(format!("{store:?}").contains("objects.example.test"));
+    }
+
+    #[test]
+    fn layer_store_fetches_missing_checkpoint_data_from_remote_backend() {
+        let directory = TestDirectory::new("remote-layer-store");
+        let remote = FilesystemObjectStore::new(directory.path.join("remote"));
+        let backend = Arc::new(ObjectArtifactBackend::new(remote));
+        let local = LayerStore::with_backend(
+            directory.path.join("writer"),
+            LayerStoreConfig::default(),
+            backend.clone(),
+        );
+        let base = local.put_bytes(b"base rootfs").expect("publish base");
+        let writable = local
+            .create_writable_layer("sandbox-a", &base.digest)
+            .expect("create writable");
+        fs::write(&writable.path, b"mutated rootfs").expect("mutate rootfs");
+        let snapshot = directory.path.join("snapshot");
+        let memory = directory.path.join("memory");
+        fs::write(&snapshot, b"snapshot").expect("write snapshot");
+        fs::write(&memory, b"memory").expect("write memory");
+        local
+            .commit_checkpoint(
+                "sandbox-a",
+                "checkpoint-1",
+                &base.digest,
+                &writable.path,
+                &snapshot,
+                &memory,
+            )
+            .expect("publish checkpoint");
+
+        let restored_store = LayerStore::with_backend(
+            directory.path.join("reader"),
+            LayerStoreConfig::default(),
+            backend,
+        );
+        let restored = restored_store
+            .restore_checkpoint_as("sandbox-b", "sandbox-a", "checkpoint-1")
+            .expect("restore from remote");
+        assert_eq!(
+            fs::read(restored.writable_rootfs).expect("read restored rootfs"),
+            b"mutated rootfs"
+        );
+        assert_eq!(
+            fs::read(restored.snapshot_path).expect("read restored snapshot"),
+            b"snapshot"
+        );
+        assert_eq!(
+            fs::read(restored.memory_path).expect("read restored memory"),
+            b"memory"
+        );
+    }
+
+    #[test]
+    fn restore_refetches_a_local_blob_after_remote_durability_commit() {
+        let directory = TestDirectory::new("remote-refetch");
+        let remote = FilesystemObjectStore::new(directory.path.join("remote"));
+        let backend = Arc::new(ObjectArtifactBackend::new(remote));
+        let store = LayerStore::with_backend(
+            directory.path.join("writer"),
+            LayerStoreConfig::default(),
+            backend,
+        );
+        let base = store.put_bytes(b"base").expect("publish base");
+        let writable = store
+            .create_writable_layer("sandbox-a", &base.digest)
+            .expect("create writable");
+        fs::write(&writable.path, b"writable").expect("write writable");
+        let snapshot = directory.path.join("snapshot");
+        let memory = directory.path.join("memory");
+        fs::write(&snapshot, b"snapshot").expect("write snapshot");
+        fs::write(&memory, b"memory").expect("write memory");
+        let manifest = store
+            .commit_checkpoint(
+                "sandbox-a",
+                "checkpoint-1",
+                &base.digest,
+                &writable.path,
+                &snapshot,
+                &memory,
+            )
+            .expect("publish checkpoint");
+
+        fs::write(store.object_path(&manifest.memory.digest), b"truncated")
+            .expect("corrupt local memory object");
+        fs::write(
+            store.object_path(&manifest.writable_layer.digest),
+            b"truncated",
+        )
+        .expect("corrupt local writable object");
+        let restored = store
+            .restore_checkpoint_as("sandbox-b", "sandbox-a", "checkpoint-1")
+            .expect("refetch corrupted local object");
+        assert_eq!(
+            fs::read(restored.writable_rootfs).expect("read refetched writable object"),
+            b"writable"
+        );
+        assert_eq!(
+            fs::read(restored.memory_path).expect("read restored memory"),
+            b"memory"
+        );
+    }
+
+    #[test]
+    fn two_node_restore_survives_source_cache_eviction() {
+        let directory = TestDirectory::new("two-node-restore");
+        let remote = FilesystemObjectStore::new(directory.path.join("remote"));
+        let backend = Arc::new(ObjectArtifactBackend::new(remote.clone()));
+
+        // The writer and reader have independent node-local roots. Only the
+        // object backend is shared, which models two workers on separate
+        // machines with a durable remote artifact service.
+        let writer_root = directory.path.join("writer-node");
+        let writer =
+            LayerStore::with_backend(&writer_root, LayerStoreConfig::default(), backend.clone());
+        let base = writer.put_bytes(b"base-layer").expect("publish base");
+        let writable = writer
+            .create_writable_layer("sandbox-source", &base.digest)
+            .expect("create source layer");
+        fs::write(&writable.path, b"disk-state-from-source").expect("write disk state");
+        let snapshot = directory.path.join("source.snapshot");
+        let memory = directory.path.join("source.memory");
+        fs::write(&snapshot, b"vm-state-from-source").expect("write vm state");
+        fs::write(&memory, b"memory-state-from-source").expect("write memory state");
+        let manifest = writer
+            .commit_checkpoint(
+                "sandbox-source",
+                "checkpoint-cross-node",
+                &base.digest,
+                &writable.path,
+                &snapshot,
+                &memory,
+            )
+            .expect("publish source checkpoint");
+
+        // Simulate source-node loss or cache eviction. The immutable remote
+        // manifest and blobs remain available for a different worker.
+        fs::remove_dir_all(&writer_root).expect("evict source node cache");
+        assert!(
+            remote
+                .list("manifests/")
+                .expect("list remote manifests")
+                .iter()
+                .any(|key| key.contains("checkpoint-cross-node"))
+        );
+
+        let target_root = directory.path.join("target-node");
+        let target = LayerStore::with_backend(&target_root, LayerStoreConfig::default(), backend);
+        let restored = target
+            .restore_checkpoint_as("sandbox-target", "sandbox-source", "checkpoint-cross-node")
+            .expect("restore on target node");
+        assert_eq!(restored.manifest, manifest);
+        assert_ne!(restored.writable_rootfs, writable.path);
+        assert_eq!(
+            fs::read(restored.writable_rootfs).expect("read target disk state"),
+            b"disk-state-from-source"
+        );
+        assert_eq!(
+            fs::read(restored.snapshot_path).expect("read target vm state"),
+            b"vm-state-from-source"
+        );
+        assert_eq!(
+            fs::read(restored.memory_path).expect("read target memory state"),
+            b"memory-state-from-source"
+        );
+    }
+}

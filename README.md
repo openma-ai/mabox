@@ -1,0 +1,72 @@
+<img src="assets/icon.svg" width="64" height="64" alt="">
+
+# mabox
+
+Cloud-first, strongly isolated sandbox primitives for rollouts and durable agent services.
+
+The current milestone is a cloud semantic MVP with a standard guest filesystem,
+vsock command execution, durable PostgreSQL control metadata, remote CAS-backed
+checkpoint restore, pause/resume that preserves guest memory, metadata-only fork,
+lease renewal windows, and autopause reconciliation. The single-node deployment
+uses the same API boundaries as the cloud deployment.
+
+## Project status
+
+The project is in the cloud semantic MVP phase. Performance tuning and specialized
+filesystem backends follow after the durable lifecycle contract is exercised in a
+real Linux/KVM lane.
+
+- [ADR-001](docs/adr/ADR-001-sandbox-runtime-architecture.md) records the runtime architecture.
+- [ADR-002](docs/adr/ADR-002-durable-layer-store.md) records the durable layer and checkpoint store.
+- [ADR-003](docs/adr/ADR-003-native-control-plane.md) records the native cloud control-plane boundary.
+- [ADR-004](docs/adr/ADR-004-native-executable-boundary.md) records the executable and restart boundary.
+- [RFC-0001](docs/rfcs/0001-strong-isolated-resumable-sandbox.md) defines the first public feature.
+- [ROADMAP](ROADMAP.md) describes the current delivery sequence.
+- [Native daemon](docs/daemon.md) documents the runnable single-node JSONL entry point.
+- [Control server](docs/control-server.md) documents the cloud control-only entry point.
+- [Kubernetes deployment](docs/deployment.md) documents Helm profiles, KVM preflight, and cloud transport boundaries.
+- [Testing](docs/testing.md) documents the Linux/KVM evidence lane and opt-in GKE E2E.
+
+The runtime has no LocalProcess fallback. Untrusted workloads use a microVM boundary.
+
+The current storage slice provides a local SHA-256 layer store, hot and warm
+cache tiers, sandbox-private writable rootfs materialization, checkpoint
+manifests, pins, and recoverable GC. Its `ArtifactBackend` contract mirrors
+immutable blobs and checkpoint manifests to an object service, while
+`LayerStore` keeps the node-local cache. Firecracker launch and restore use this
+store instead of copying rootfs and checkpoint files into runtime directories.
+
+The native control slice is implemented in `mabox-control`. Its PostgreSQL
+backend persists sandbox intent, leases, revisions, operations, policies, audit
+events, and node assignments. Idempotency keys and runtime-generation plus
+node-fence tokens make retries and stale node commands safe. Native guest
+`exec` requests are durable operations with bounded result persistence and the
+same fence checks. `mabox-node` exposes a loopback adapter that applies the same
+command and event protocol to the Firecracker-backed node agent. `mabox-daemon`
+wires that control state machine to a Firecracker loopback node over stdio or a
+Unix socket for the single-node path.
+
+The first executable boundary is `mabox-daemon`. It provides a native JSONL
+stdio or Unix-socket API and requires a Linux host with readable and writable
+`/dev/kvm`. The separate `mabox-node-agent` executable supports both the
+framed worker protocol and cloud control polling. A daemon restart uses a
+fail-closed reconciliation path until runtime reattach is implemented.
+
+## Development
+
+The workspace requires the pinned Rust 1.100 toolchain.
+
+```bash
+scripts/ci.sh all
+```
+
+Run `scripts/ci.sh full` when cargo-deny and cargo-llvm-cov are installed.
+The full command also compiles benchmark targets and enforces the coverage
+baseline. See [docs/ci.md](docs/ci.md) for the CI layout and the trusted KVM
+integration lane.
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).

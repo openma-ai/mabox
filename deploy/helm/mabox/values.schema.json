@@ -1,0 +1,190 @@
+{
+  "$schema": "http://json-schema.org/schema#",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "profile": {
+      "type": "string",
+      "enum": ["singleNode", "cloud", "controlOnly"]
+    },
+    "control": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "replicas": {"type": "integer", "minimum": 1},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "address": {"type": "string", "minLength": 1},
+        "service": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "type": {"type": "string", "minLength": 1}
+          }
+        },
+        "env": {"type": "array"},
+        "persistence": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "size": {"type": "string", "minLength": 1},
+            "className": {"type": "string"}
+          }
+        },
+        "image": {
+          "type": "object",
+          "required": ["repository", "tag"],
+          "properties": {
+            "repository": {"type": "string", "minLength": 1},
+            "tag": {"type": "string", "minLength": 1},
+            "digest": {"type": "string"}
+          }
+        }
+      }
+    },
+    "node": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "cloudOnly": {"type": "boolean"},
+        "privileged": {"type": "boolean"},
+        "stateDir": {"type": "string", "minLength": 1},
+        "hostStatePath": {"type": "string", "minLength": 1},
+        "address": {"type": "string", "minLength": 1},
+        "firecrackerBin": {"type": "string", "minLength": 1},
+        "kernelImage": {"type": "string", "minLength": 1},
+        "env": {"type": "array"},
+        "preflight": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "image": {
+              "type": "object",
+              "required": ["repository", "tag"],
+              "properties": {
+                "repository": {"type": "string", "minLength": 1},
+                "tag": {"type": "string", "minLength": 1},
+                "pullPolicy": {"type": "string", "minLength": 1}
+              }
+            },
+            "requireKvm": {"type": "boolean"},
+            "requireVsock": {"type": "boolean"},
+            "requireTun": {"type": "boolean"}
+          }
+        },
+        "lazyMemory": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "socketPath": {"type": "string", "minLength": 1},
+            "mountPath": {"type": "string", "minLength": 1},
+            "hostPath": {"type": "string", "minLength": 1},
+            "timeoutMs": {"type": "integer", "minimum": 1}
+          }
+        }
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "targets": {
+          "type": "object",
+          "properties": {
+            "control": {"type": "boolean"},
+            "node": {"type": "boolean"}
+          }
+        },
+        "mode": {"type": "string", "enum": ["hostPath", "image"]},
+        "mountPath": {"type": "string", "minLength": 1},
+        "rootfsMountPath": {"type": "string", "minLength": 1},
+        "files": {
+          "type": "object",
+          "properties": {
+            "firecracker": {"type": "string", "pattern": "^[^/]+$"},
+            "kernel": {"type": "string", "pattern": "^[^/]+$"},
+            "rootfs": {"type": "string", "pattern": "^[^/]+$"}
+          }
+        },
+        "hostPath": {
+          "type": "object",
+          "properties": {
+            "path": {"type": "string", "minLength": 1},
+            "type": {"type": "string", "minLength": 1}
+          }
+        },
+        "image": {
+          "type": "object",
+          "required": ["repository", "tag"],
+          "properties": {
+            "repository": {"type": "string", "minLength": 1},
+            "tag": {"type": "string", "minLength": 1},
+            "digest": {"type": "string"},
+            "pullPolicy": {"type": "string", "minLength": 1}
+          }
+        },
+        "loader": {
+          "type": "object",
+          "properties": {
+            "sourcePath": {"type": "string", "minLength": 1},
+            "command": {"type": "array", "items": {"type": "string"}},
+            "args": {"type": "array", "items": {"type": "string"}},
+            "env": {"type": "array"},
+            "resources": {"type": "object"}
+          }
+        }
+      }
+    },
+    "postgresql": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "password": {"type": "string", "minLength": 1},
+        "sslmode": {"type": "string", "enum": ["disable", "require", "verify-ca", "verify-full"]}
+      }
+    },
+    "storage": {
+      "type": "object",
+      "properties": {
+        "backend": {"type": "string", "enum": ["local", "object"]},
+        "existingSecret": {"type": "string"},
+        "databaseDsn": {"type": "string"},
+        "objectStoreEndpoint": {"type": "string"},
+        "nodeRegistrationToken": {"type": "string"},
+        "controlApiToken": {"type": "string"},
+        "objectStore": {
+          "type": "object",
+          "properties": {
+            "provider": {"type": "string", "enum": ["gcs", "s3", "oss"]},
+            "endpoint": {"type": "string"},
+            "bucket": {"type": "string", "minLength": 1},
+            "region": {"type": "string"},
+            "credentialsSecret": {"type": "string"},
+            "accessKeyIdKey": {"type": "string", "minLength": 1},
+            "secretAccessKeyKey": {"type": "string", "minLength": 1},
+            "sessionTokenKey": {"type": "string"}
+          }
+        }
+      }
+    },
+    "objectStore": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "rootPassword": {"type": "string", "minLength": 8},
+        "image": {
+          "type": "object",
+          "properties": {
+            "repository": {"type": "string", "minLength": 1},
+            "tag": {"type": "string", "minLength": 1},
+            "pullPolicy": {"type": "string"}
+          }
+        },
+        "command": {"type": "array", "items": {"type": "string"}},
+        "args": {"type": "array", "items": {"type": "string"}},
+        "env": {"type": "array"},
+        "apiPort": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "consolePort": {"type": "integer", "minimum": 1, "maximum": 65535}
+      }
+    }
+  }
+}

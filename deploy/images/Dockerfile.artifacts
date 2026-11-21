@@ -1,0 +1,18 @@
+FROM debian:bookworm-slim
+
+# Build this image from a directory containing the three immutable runtime
+# artifacts. The Helm chart copies them into a node-local emptyDir before the
+# privileged worker starts.
+ARG ARTIFACT_DIR=.
+COPY ${ARTIFACT_DIR}/firecracker /artifacts/firecracker
+COPY ${ARTIFACT_DIR}/vmlinux /artifacts/vmlinux
+COPY ${ARTIFACT_DIR}/rootfs.ext4 /artifacts/rootfs.ext4
+
+RUN chmod 0755 /artifacts/firecracker \
+    && test -s /artifacts/vmlinux \
+    && test -s /artifacts/rootfs.ext4
+
+LABEL org.opencontainers.image.title="mabox Firecracker runtime artifacts" \
+      org.opencontainers.image.description="Pinned Firecracker, guest kernel, and guest rootfs for mabox workers"
+
+WORKDIR /artifacts

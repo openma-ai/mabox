@@ -1,0 +1,99 @@
+# Native control server
+
+`mabox-control-server` is the control-only executable for cloud deployments.
+It owns durable sandbox intent, idempotency, node assignment, generations, and
+node-event fencing through a backend-neutral `ControlPlane`. It does not start
+Firecracker. Guest commands are persisted as operations and executed by the
+assigned node agent.
+
+```bash
+export MABOX_CONTROL_ADDR=0.0.0.0:8080
+# Cloud mode requires PostgreSQL. Keep the DSN in a Secret in deployments.
+export MABOX_PROFILE=cloud
+export MABOX_DATABASE_DSN='postgresql://mabox:REPLACE_ME@db.example/mabox?sslmode=require'
+export MABOX_NODE_REGISTRATION_TOKEN='replace-with-a-random-bootstrap-token'
+export MABOX_CONTROL_API_TOKEN='replace-with-a-random-control-api-token'
+cargo run -p mabox-control --bin mabox-control-server
+```
+
+The server selects `PostgresStore` whenever `MABOX_DATABASE_DSN` is set. In
+cloud mode (`MABOX_PROFILE=cloud` or `MABOX_REQUIRE_DATABASE=true`) startup
+fails when the DSN, `MABOX_NODE_REGISTRATION_TOKEN`, or
+`MABOX_CONTROL_API_TOKEN` is missing, or when the
+DSN omits an explicit `sslmode`. Use `require`, `verify-ca`, or `verify-full`
+for an external database. The in-cluster chart-generated DSN uses
+`sslmode=disable` only for the explicitly trusted private PostgreSQL service.
+Set `MABOX_DATABASE_CA_FILE` when a private CA is required by `verify-ca` or
+`verify-full`. Except for `/healthz` and `/readyz`, cloud HTTP routes require
+`Authorization: Bearer <MABOX_CONTROL_API_TOKEN>`. `FileStore` is available
+through the explicit single-node/test path and is not safe for multiple
+control replicas.
+
+The initial HTTP surface has the following routes.
+
+- `GET /healthz` for process liveness
+- `GET /readyz` for durable metadata backend readiness
+- `GET /v1/state`
+- `GET /v1/audit` for the durable audit event stream
+- `POST /v1/audit` to append an audit event from a gateway, node, or guest
+- `POST /v1/autopause/due` with `{ "now_unix_ms": ... }` to list running
+  sandboxes whose policy idle deadline has elapsed.
+- `POST /v1/autopause/reconcile` with `{ "now_unix_ms": ... }` to turn
+  candidates whose grace period has elapsed into normal idempotent pause
+  operations.
+- `POST /v1/command` with `create`, `heartbeat`, `assign`, `pause`, `snapshot`,
+  `restore`, `resume`, `destroy`, `renew_lease`, `fork`, `get`, or `exec`
+- `POST /v1/exec` with tenant, sandbox, expected revision, idempotency key,
+  request id, program, arguments, and optional working directory
+- `GET /v1/exec/{operation_id}` for the durable phase and result
+- `GET /v1/operation/{operation_id}` for any durable operation and its optional
+  execution result
+- `POST /v1/event` with a tenant, sandbox, and native `NodeEvent`
+- `POST /v1/exec/event` for a fenced `NodeExecResult`
+- `POST /v1/node/poll` for node heartbeat plus durable command polling
+
+`restore` requires a persisted checkpoint and a target node. `assign` remains
+the scheduler-facing form and automatically emits `start` for a fresh sandbox
+or `restore` when its checkpoint reference is present.
+
+`fork` completes its metadata operation when the child reference is durably
+committed. The child restore is reported by the subsequent `assign` operation,
+so both phases are independently observable through `/v1/operation/{operation_id}`.
+In the cloud profile, `create` accepts only the configured artifact rootfs
+path and rejects arbitrary host absolute paths.
+
+`create` accepts a `policy` object with `autopause`, `network`, `vaults`, and
+`mounts`. The same policy is returned by `get` and by lifecycle operation
+responses. Policy metadata is persisted with the sandbox and is carried in the
+node apply request. A runtime enforcement adapter can therefore enforce the
+network, Vault, and mount floor without consulting an in-memory control-plane
+cache. The current Firecracker adapter persists and transports this policy but
+does not embed those external enforcement integrations. It writes a policy
+manifest and invokes the configured `MABOX_NETWORK_HOOK`, `MABOX_VAULT_HOOK`,
+and `MABOX_MOUNT_HOOK` before launch or restore. Required hooks fail closed
+when missing or unsuccessful. `autopause` is a controller decision. The
+runtime only receives the resulting pause command.
+
+The cloud node path polls `/v1/node/poll`, applies returned lifecycle commands
+and guest commands,
+and posts the resulting event to `/v1/event`. The current HTTP and node TCP
+listeners are plain transport vertical slices. They must stay on a private
+network or behind an mTLS gateway before production exposure. The chart's
+cloud profile keeps node execution and control metadata as separate workloads.
+The first successful poll after a node-agent restart asks the control plane to
+fail closed for runtimes that have no reattach protocol.
+
+When `MABOX_NODE_REGISTRATION_TOKEN` is configured, node poll and event
+requests must include the same token. This is a lightweight bootstrap check
+and does not replace TLS or workload identity.
+
+`PostgresStore` persists the complete control state as one JSONB document with
+an optimistic BIGINT revision. Each mutation loads a state revision and commits
+the next revision in a transaction, rejecting a concurrent writer with a
+conflict. This keeps operation, idempotency, lease, checkpoint, fork, and audit
+records durable without coupling the API to a relational table layout. The
+state document can be split into tables later behind the same `ControlStore`
+contract. The Helm chart's in-cluster PostgreSQL is intended for an inexpensive
+validation cluster. Production deployments should point `MABOX_DATABASE_DSN`
+at a managed PostgreSQL service or an independently operated HA database.
+

@@ -1,0 +1,49 @@
+name: Firecracker privileged integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      firecracker_bin:
+        description: Absolute path to the Firecracker binary on the trusted runner
+        required: true
+        type: string
+      kernel_image:
+        description: Absolute path to the guest kernel image on the trusted runner
+        required: true
+        type: string
+      rootfs:
+        description: Absolute path to the guest rootfs containing mabox-guest-agent
+        required: true
+        type: string
+      state_dir:
+        description: Writable state directory for checkpoint files
+        required: true
+        default: /var/lib/mabox/firecracker-ci
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  firecracker:
+    name: Linux KVM vertical slice
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, kvm]
+    timeout-minutes: 30
+    env:
+      MABOX_FIRECRACKER_BIN: ${{ inputs.firecracker_bin }}
+      MABOX_KERNEL_IMAGE: ${{ inputs.kernel_image }}
+      MABOX_ROOTFS: ${{ inputs.rootfs }}
+      MABOX_TEST_STATE_DIR: ${{ inputs.state_dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/ci.sh integration
+      - name: Upload KVM evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mabox-firecracker-evidence
+          path: target/evidence/
+          if-no-files-found: error

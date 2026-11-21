@@ -1,0 +1,19 @@
+Mabox has been rendered with profile {{ .Values.profile }}.
+
+The native node path requires Linux KVM and a worker labeled
+mabox.io/kvm=true. Verify the node preflight before accepting workloads.
+
+The cloud profile runs mabox-node-agent serve-control. It registers through
+heartbeat polling, applies durable commands, and posts NodeEvent results. The
+HTTP path and the legacy framed-TCP listener are plain transports. Put an
+authenticated mTLS gateway in front of them before production exposure.
+
+{{- if .Values.control.enabled }}
+Control service
+  {{ include "mabox.controlName" . }}.{{ .Release.Namespace }}.svc:{{ .Values.control.port }}
+{{- end }}
+
+{{- if .Values.node.enabled }}
+Node DaemonSet
+  kubectl -n {{ .Release.Namespace }} get daemonset {{ include "mabox.nodeName" . }}
+{{- end }}

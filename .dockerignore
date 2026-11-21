@@ -1,0 +1,7 @@
+target/
+.git/
+.github/
+.idea/
+.DS_Store
+*.swp
+*.swo

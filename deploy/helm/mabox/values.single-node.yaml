@@ -1,0 +1,36 @@
+profile: singleNode
+
+control:
+  enabled: true
+  replicas: 1
+  image:
+    repository: ghcr.io/mabox-project/mabox-daemon
+  args: ["unix", "/run/mabox/mabox.sock"]
+  service:
+    enabled: false
+  firecrackerBin: /opt/mabox/artifacts/firecracker
+  kernelImage: /opt/mabox/artifacts/vmlinux
+  nodeSelector:
+    mabox.io/kvm: "true"
+
+node:
+  enabled: false
+
+postgresql:
+  enabled: false
+
+objectStore:
+  enabled: false
+
+networkPolicy:
+  enabled: false
+
+artifacts:
+  enabled: true
+  targets:
+    control: true
+    node: false
+  mode: hostPath
+  hostPath:
+    path: /opt/mabox/artifacts
+    type: Directory

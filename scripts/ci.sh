@@ -135,6 +135,9 @@ audit() {
 
 coverage() {
     require_command cargo-llvm-cov
+    # cargo-llvm-cov 0.9.2+ is required with rustc 1.100: Cargo's v2 build-dir
+    # layout places test binaries under target/**/build/*/out/, and 0.6.x does
+    # not find those objects, under-reporting line coverage (about 14% vs 62%).
     mkdir -p target/coverage
     cargo llvm-cov --workspace --all-features --all-targets --locked \
         --fail-under-lines 60 \

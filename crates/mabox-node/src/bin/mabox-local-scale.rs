@@ -46,17 +46,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn env_usize(name: &str, default: usize) -> Result<usize, Box<dyn std::error::Error>> {
-    env::var(name)
-        .map_or(Ok(default), |value| Ok(value.parse::<usize>()?))
+    env::var(name).map_or(Ok(default), |value| Ok(value.parse::<usize>()?))
 }
 
 fn env_u32(name: &str, default: u32) -> Result<u32, Box<dyn std::error::Error>> {
-    env::var(name)
-        .map_or(Ok(default), |value| Ok(value.parse::<u32>()?))
+    env::var(name).map_or(Ok(default), |value| Ok(value.parse::<u32>()?))
 }
 
 fn env_u64(name: &str, default: u64) -> Result<u64, Box<dyn std::error::Error>> {
-    env::var(name)
-        .map_or(Ok(default), |value| Ok(value.parse::<u64>()?))
+    env::var(name).map_or(Ok(default), |value| Ok(value.parse::<u64>()?))
 }
-

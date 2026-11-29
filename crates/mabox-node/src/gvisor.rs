@@ -239,7 +239,6 @@ impl GVisorRuntime {
     }
 
     fn run_command(
-        &self,
         operation: &'static str,
         mut command: Command,
     ) -> Result<Output, GVisorRuntimeError> {
@@ -294,7 +293,7 @@ impl RuntimeControl for GVisorRuntime {
             .arg("--bundle")
             .arg(bundle.as_os_str())
             .arg(id.as_str());
-        if let Err(error) = self.run_command("launch", command) {
+        if let Err(error) = Self::run_command("launch", command) {
             self.used_vcpus = self.used_vcpus.saturating_sub(vcpus);
             self.used_memory_mib = self.used_memory_mib.saturating_sub(memory_mib);
             return Err(error);
@@ -321,7 +320,7 @@ impl RuntimeControl for GVisorRuntime {
         }
         let mut command = self.command();
         command.arg("pause").arg(id.as_str());
-        self.run_command("pause", command).map(|_| ())
+        Self::run_command("pause", command).map(|_| ())
     }
 
     fn snapshot(
@@ -342,7 +341,7 @@ impl RuntimeControl for GVisorRuntime {
         }
         let mut command = self.command();
         command.arg("resume").arg(id.as_str());
-        self.run_command("resume", command).map(|_| ())
+        Self::run_command("resume", command).map(|_| ())
     }
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
@@ -353,12 +352,10 @@ impl RuntimeControl for GVisorRuntime {
             .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
         let mut kill = self.command();
         kill.arg("kill").arg(id.as_str()).arg("KILL");
-        self.run_command("destroy", kill)?;
+        Self::run_command("destroy", kill)?;
         let mut delete = self.command();
         delete.arg("delete").arg(id.as_str());
-        if let Err(error) = self.run_command("delete", delete) {
-            return Err(error);
-        }
+        Self::run_command("delete", delete)?;
         self.sandboxes.remove(id);
         self.release(&record);
         Ok(())

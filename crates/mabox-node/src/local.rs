@@ -12,10 +12,10 @@ use std::time::Duration;
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::Serialize;
 
-use super::{CheckpointRef, ExecRequest, GuestExecResult, NodeAgent, NodeError, RuntimeControl};
+use super::{CheckpointRef, ExecRequest, GuestExecResult, NodeAgent, RuntimeControl};
 
 /// Configuration for the in-memory local test runtime.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InMemoryRuntimeConfig {
     /// Aggregate virtual CPU budget. Zero means unlimited.
     pub capacity_vcpus: u32,
@@ -23,16 +23,6 @@ pub struct InMemoryRuntimeConfig {
     pub capacity_memory_mib: u64,
     /// Inject a runtime error on every Nth operation when set.
     pub fail_every: Option<usize>,
-}
-
-impl Default for InMemoryRuntimeConfig {
-    fn default() -> Self {
-        Self {
-            capacity_vcpus: 0,
-            capacity_memory_mib: 0,
-            fail_every: None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -422,6 +412,11 @@ impl LocalScaleHarness {
     }
 
     /// Creates a population and runs deterministic lifecycle chaos.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a generated sandbox identifier is empty, which cannot happen
+    /// for the `local-scale-{index}` names used here.
     pub fn run(
         &mut self,
         sandbox_count: usize,
@@ -435,9 +430,6 @@ impl LocalScaleHarness {
                 .expect("local scale identifiers are non-empty");
             match self.agent.create_at(&id, spec, 0) {
                 Ok(_) => self.ids.push(id),
-                Err(NodeError::Runtime(_)) | Err(NodeError::InvalidSpec(_)) => {
-                    create_rejections += 1;
-                }
                 Err(_) => create_rejections += 1,
             }
         }
@@ -599,7 +591,7 @@ mod tests {
 
     #[test]
     fn local_runtime_enforces_aggregate_capacity() {
-        let mut runtime = InMemoryRuntime::new(InMemoryRuntimeConfig {
+        let runtime = InMemoryRuntime::new(InMemoryRuntimeConfig {
             capacity_vcpus: 2,
             capacity_memory_mib: 2,
             fail_every: None,

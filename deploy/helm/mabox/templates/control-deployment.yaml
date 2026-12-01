@@ -109,6 +109,8 @@ spec:
                 secretKeyRef:
                   name: {{ include "mabox.controlSecretName" . }}
                   key: database-dsn
+            - name: MABOX_DATABASE_SCHEMA
+              value: {{ .Values.storage.databaseSchema | quote }}
             {{- if .Values.storage.databaseCaSecret }}
             - name: MABOX_DATABASE_CA_FILE
               value: /etc/mabox/database-ca/ca.crt

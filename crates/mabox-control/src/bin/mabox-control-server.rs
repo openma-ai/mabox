@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use mabox_control::{
     ControlError, ControlPlane, ControlStore, CreateRequest, ExecRequest, FileStore,
-    IdempotencyKey, NodeEvent, NodeExecResult, NodeId, NodeSpec, PostgresStore, SandboxKey,
-    SandboxPolicy,
+    IdempotencyKey, NodeEvent, NodeExecResult, NodeId, NodeSpec, NormalizedPostgresStore,
+    PostgresStore, SandboxKey, SandboxPolicy,
 };
 use mabox_core::SandboxId;
 use serde::Deserialize;
@@ -172,10 +172,35 @@ struct AuditEventRequest {
     details: Value,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum DatabaseSchema {
+    #[default]
+    Jsonb,
+    Normalized,
+}
+
+impl DatabaseSchema {
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::Jsonb);
+        };
+        if value.eq_ignore_ascii_case("jsonb") {
+            Ok(Self::Jsonb)
+        } else if value.eq_ignore_ascii_case("normalized") {
+            Ok(Self::Normalized)
+        } else {
+            Err(format!(
+                "unsupported MABOX_DATABASE_SCHEMA={value}; use jsonb or normalized"
+            ))
+        }
+    }
+}
+
 #[derive(Debug)]
 enum ServerStore {
     File(FileStore),
     Postgres(PostgresStore),
+    NormalizedPostgres(Box<NormalizedPostgresStore>),
 }
 
 impl ControlStore for ServerStore {
@@ -183,6 +208,7 @@ impl ControlStore for ServerStore {
         match self {
             Self::File(store) => store.load(),
             Self::Postgres(store) => store.load(),
+            Self::NormalizedPostgres(store) => store.load(),
         }
     }
 
@@ -193,6 +219,109 @@ impl ControlStore for ServerStore {
         match self {
             Self::File(store) => store.save(state),
             Self::Postgres(store) => store.save(state),
+            Self::NormalizedPostgres(store) => store.save(state),
+        }
+    }
+
+    fn commit(
+        &mut self,
+        before: &mabox_control::ControlState,
+        after: &mabox_control::ControlState,
+    ) -> Result<(), mabox_control::StoreError> {
+        match self {
+            Self::File(store) => store.commit(before, after),
+            Self::Postgres(store) => store.commit(before, after),
+            Self::NormalizedPostgres(store) => store.commit(before, after),
+        }
+    }
+
+    fn get_sandbox(
+        &self,
+        key: &SandboxKey,
+    ) -> Result<Option<mabox_control::PersistedSandbox>, mabox_control::StoreError> {
+        match self {
+            Self::File(store) => store.get_sandbox(key),
+            Self::Postgres(store) => store.get_sandbox(key),
+            Self::NormalizedPostgres(store) => store.get_sandbox(key),
+        }
+    }
+
+    fn autopause_due(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<mabox_control::PersistedSandbox>, mabox_control::StoreError> {
+        match self {
+            Self::File(store) => store.autopause_due(now_unix_ms),
+            Self::Postgres(store) => store.autopause_due(now_unix_ms),
+            Self::NormalizedPostgres(store) => store.autopause_due(now_unix_ms),
+        }
+    }
+
+    fn audit_events(&self) -> Result<Vec<mabox_control::AuditEvent>, mabox_control::StoreError> {
+        match self {
+            Self::File(store) => store.audit_events(),
+            Self::Postgres(store) => store.audit_events(),
+            Self::NormalizedPostgres(store) => store.audit_events(),
+        }
+    }
+
+    fn pending_node_commands(
+        &self,
+        node: &NodeId,
+    ) -> Result<
+        Vec<(
+            mabox_control::PersistedOperation,
+            mabox_control::PersistedSandbox,
+        )>,
+        mabox_control::StoreError,
+    > {
+        match self {
+            Self::File(store) => store.pending_node_commands(node),
+            Self::Postgres(store) => store.pending_node_commands(node),
+            Self::NormalizedPostgres(store) => store.pending_node_commands(node),
+        }
+    }
+
+    fn pending_node_execs(
+        &self,
+        node: &NodeId,
+    ) -> Result<
+        Vec<(
+            mabox_control::PersistedOperation,
+            mabox_control::PersistedSandbox,
+            mabox_control::PersistedExecRequest,
+        )>,
+        mabox_control::StoreError,
+    > {
+        match self {
+            Self::File(store) => store.pending_node_execs(node),
+            Self::Postgres(store) => store.pending_node_execs(node),
+            Self::NormalizedPostgres(store) => store.pending_node_execs(node),
+        }
+    }
+
+    fn get_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<
+        Option<(
+            mabox_control::PersistedOperation,
+            Option<mabox_control::PersistedExecResult>,
+        )>,
+        mabox_control::StoreError,
+    > {
+        match self {
+            Self::File(store) => store.get_operation(operation_id),
+            Self::Postgres(store) => store.get_operation(operation_id),
+            Self::NormalizedPostgres(store) => store.get_operation(operation_id),
+        }
+    }
+
+    fn check_ready(&self) -> Result<(), mabox_control::StoreError> {
+        match self {
+            Self::File(store) => store.check_ready(),
+            Self::Postgres(store) => store.check_ready(),
+            Self::NormalizedPostgres(store) => store.check_ready(),
         }
     }
 }
@@ -261,6 +390,8 @@ impl ControlServer {
         let database_dsn = env::var("MABOX_DATABASE_DSN")
             .ok()
             .filter(|value| !value.trim().is_empty());
+        let database_schema_raw = env::var("MABOX_DATABASE_SCHEMA").ok();
+        let database_schema = DatabaseSchema::parse(database_schema_raw.as_deref())?;
         let profile = env::var("MABOX_PROFILE").unwrap_or_default();
         let require_database = env::var("MABOX_REQUIRE_DATABASE").is_ok_and(|value| {
             matches!(
@@ -291,9 +422,10 @@ impl ControlServer {
                     "1" | "true" | "yes"
                 )
             });
-        let mut server = Self::from_configuration_with_mode(
+        let mut server = Self::from_configuration_with_schema(
             state_path,
             database_dsn,
+            database_schema,
             require_database,
             cloud_only,
             env::var_os("MABOX_ARTIFACT_ROOTFS").map(PathBuf::from),
@@ -314,6 +446,7 @@ impl ControlServer {
         Self::from_configuration_with_mode(state_path, database_dsn, require_database, false, None)
     }
 
+    #[allow(dead_code)]
     fn from_configuration_with_mode(
         state_path: PathBuf,
         database_dsn: Option<String>,
@@ -321,17 +454,40 @@ impl ControlServer {
         cloud_only: bool,
         artifact_rootfs: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Self::from_configuration_with_schema(
+            state_path,
+            database_dsn,
+            DatabaseSchema::Jsonb,
+            require_database,
+            cloud_only,
+            artifact_rootfs,
+        )
+    }
+
+    fn from_configuration_with_schema(
+        state_path: PathBuf,
+        database_dsn: Option<String>,
+        database_schema: DatabaseSchema,
+        require_database: bool,
+        cloud_only: bool,
+        artifact_rootfs: Option<PathBuf>,
+    ) -> Result<Self, String> {
         match database_dsn {
             Some(dsn) => {
                 validate_database_dsn(&dsn, require_database)?;
-                Ok(Self::with_store_mode(
-                    ServerStore::Postgres(PostgresStore::new(dsn)),
-                    cloud_only,
-                    artifact_rootfs,
-                ))
+                let store = match database_schema {
+                    DatabaseSchema::Jsonb => ServerStore::Postgres(PostgresStore::new(dsn)),
+                    DatabaseSchema::Normalized => {
+                        ServerStore::NormalizedPostgres(Box::new(NormalizedPostgresStore::new(dsn)))
+                    }
+                };
+                Ok(Self::with_store_mode(store, cloud_only, artifact_rootfs))
             }
             None if require_database => {
                 Err("MABOX_DATABASE_DSN is required for the cloud control server".to_owned())
+            }
+            None if database_schema == DatabaseSchema::Normalized => {
+                Err("MABOX_DATABASE_SCHEMA=normalized requires MABOX_DATABASE_DSN".to_owned())
             }
             None => Ok(Self::with_store_mode(
                 ServerStore::File(FileStore::new(state_path)),
@@ -442,8 +598,8 @@ impl ControlServer {
     }
 
     fn ready(&self) -> HttpResponse {
-        match self.plane.state() {
-            Ok(_) => HttpResponse::json(200, json!({"status":"ready"})),
+        match self.plane.check_ready() {
+            Ok(()) => HttpResponse::json(200, json!({"status":"ready"})),
             Err(error) => HttpResponse::error(503, error.to_string()),
         }
     }
@@ -732,29 +888,21 @@ impl ControlServer {
         if operation_id.is_empty() {
             return HttpResponse::error(400, "exec operation id must not be empty");
         }
-        match self.plane.state() {
-            Ok(state) => match state
-                .operations
-                .iter()
-                .find(|operation| operation.id == operation_id)
+        match self.plane.get_operation(operation_id) {
+            Ok(Some((operation, result)))
+                if operation.kind == mabox_control::OperationKind::Exec =>
             {
-                Some(operation) if operation.kind == mabox_control::OperationKind::Exec => {
-                    let result = state
-                        .exec_results
-                        .iter()
-                        .find(|result| result.operation_id == operation_id);
-                    HttpResponse::json(
-                        200,
-                        json!({
-                            "operation_id": operation.id,
-                            "phase": operation.phase,
-                            "error": operation.error,
-                            "result": result,
-                        }),
-                    )
-                }
-                Some(_) | None => HttpResponse::error(404, "exec operation not found"),
-            },
+                HttpResponse::json(
+                    200,
+                    json!({
+                        "operation_id": operation.id,
+                        "phase": operation.phase,
+                        "error": operation.error,
+                        "result": result,
+                    }),
+                )
+            }
+            Ok(Some(_) | None) => HttpResponse::error(404, "exec operation not found"),
             Err(error) => error_response(error),
         }
     }
@@ -763,27 +911,15 @@ impl ControlServer {
         if operation_id.is_empty() {
             return HttpResponse::error(400, "operation id must not be empty");
         }
-        match self.plane.state() {
-            Ok(state) => match state
-                .operations
-                .iter()
-                .find(|operation| operation.id == operation_id)
-            {
-                Some(operation) => {
-                    let result = state
-                        .exec_results
-                        .iter()
-                        .find(|result| result.operation_id == operation_id);
-                    HttpResponse::json(
-                        200,
-                        json!({
-                            "operation": operation,
-                            "result": result,
-                        }),
-                    )
-                }
-                None => HttpResponse::error(404, "operation not found"),
-            },
+        match self.plane.get_operation(operation_id) {
+            Ok(Some((operation, result))) => HttpResponse::json(
+                200,
+                json!({
+                    "operation": operation,
+                    "result": result,
+                }),
+            ),
+            Ok(None) => HttpResponse::error(404, "operation not found"),
             Err(error) => error_response(error),
         }
     }
@@ -1102,7 +1238,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlServer, NodeSpec};
+    use super::{ControlServer, DatabaseSchema, NodeSpec};
     use mabox_control::SandboxPolicy;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1339,5 +1475,54 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&pending.body).expect("poll json");
         assert_eq!(body["commands"].as_array().expect("commands").len(), 1);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn database_schema_parses_default_and_normalized_and_rejects_unknown() {
+        assert_eq!(
+            DatabaseSchema::parse(None).expect("default"),
+            DatabaseSchema::Jsonb
+        );
+        assert_eq!(
+            DatabaseSchema::parse(Some("  ")).expect("blank"),
+            DatabaseSchema::Jsonb
+        );
+        assert_eq!(
+            DatabaseSchema::parse(Some("jsonb")).expect("jsonb"),
+            DatabaseSchema::Jsonb
+        );
+        assert_eq!(
+            DatabaseSchema::parse(Some("NORMALIZED")).expect("normalized"),
+            DatabaseSchema::Normalized
+        );
+        let err = DatabaseSchema::parse(Some("sqlite")).expect_err("invalid schema");
+        assert!(err.contains("MABOX_DATABASE_SCHEMA"));
+    }
+
+    #[test]
+    fn normalized_schema_selects_normalized_store_and_requires_dsn() {
+        let server = ControlServer::from_configuration_with_schema(
+            PathBuf::from("/tmp/mabox-test-state.json"),
+            Some("postgres://mabox:secret@db.internal:5432/mabox?sslmode=verify-ca".into()),
+            DatabaseSchema::Normalized,
+            true,
+            true,
+            None,
+        )
+        .expect("normalized server");
+        let debug = format!("{server:?}");
+        assert!(debug.contains("NormalizedPostgresStore"));
+        assert!(!debug.contains("secret"));
+
+        let err = ControlServer::from_configuration_with_schema(
+            PathBuf::from("/tmp/mabox-test-state.json"),
+            None,
+            DatabaseSchema::Normalized,
+            false,
+            false,
+            None,
+        )
+        .expect_err("normalized without dsn must fail");
+        assert!(err.contains("MABOX_DATABASE_DSN"));
     }
 }

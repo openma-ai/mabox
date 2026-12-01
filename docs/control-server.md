@@ -16,7 +16,13 @@ export MABOX_CONTROL_API_TOKEN='replace-with-a-random-control-api-token'
 cargo run -p mabox-control --bin mabox-control-server
 ```
 
-The server selects `PostgresStore` whenever `MABOX_DATABASE_DSN` is set. In
+The server selects a PostgreSQL backend whenever `MABOX_DATABASE_DSN` is set:
+`PostgresStore` by default (`MABOX_DATABASE_SCHEMA=jsonb`) or
+`NormalizedPostgresStore` when `MABOX_DATABASE_SCHEMA=normalized` is configured
+(in Helm, `storage.databaseSchema: normalized`; see
+[ADR-009](adr/ADR-009-control-plane-schema-experiment.md)). Setting
+`MABOX_DATABASE_SCHEMA=normalized` without `MABOX_DATABASE_DSN`, or supplying
+an unsupported schema name, fails startup explicitly. In
 cloud mode (`MABOX_PROFILE=cloud` or `MABOX_REQUIRE_DATABASE=true`) startup
 fails when the DSN, `MABOX_NODE_REGISTRATION_TOKEN`, or
 `MABOX_CONTROL_API_TOKEN` is missing, or when the
@@ -87,13 +93,17 @@ When `MABOX_NODE_REGISTRATION_TOKEN` is configured, node poll and event
 requests must include the same token. This is a lightweight bootstrap check
 and does not replace TLS or workload identity.
 
-`PostgresStore` persists the complete control state as one JSONB document with
-an optimistic BIGINT revision. Each mutation loads a state revision and commits
-the next revision in a transaction, rejecting a concurrent writer with a
-conflict. This keeps operation, idempotency, lease, checkpoint, fork, and audit
-records durable without coupling the API to a relational table layout. The
-state document can be split into tables later behind the same `ControlStore`
-contract. The Helm chart's in-cluster PostgreSQL is intended for an inexpensive
-validation cluster. Production deployments should point `MABOX_DATABASE_DSN`
-at a managed PostgreSQL service or an independently operated HA database.
+`PostgresStore` (`MABOX_DATABASE_SCHEMA=jsonb`, the default) persists the
+complete control state as one JSONB document with an optimistic BIGINT
+revision. `NormalizedPostgresStore` (`MABOX_DATABASE_SCHEMA=normalized`)
+implements the same `ControlStore` boundary over eight relational tables
+(`mabox_control_meta`, `mabox_sandboxes`, `mabox_operations`,
+`mabox_idempotency_keys`, `mabox_nodes`, `mabox_exec_requests`,
+`mabox_exec_results`, and `mabox_audit_events`), committing only changed rows
+under an optimistic revision check and serving `get`, `autopause_due`,
+`pending_node_commands`, `pending_node_execs`, `get_operation`, `audit_events`,
+and `/readyz` through indexed SQL queries. The Helm chart's in-cluster
+PostgreSQL is intended for an inexpensive validation cluster. Production
+deployments should point `MABOX_DATABASE_DSN` at a managed PostgreSQL service
+or an independently operated HA database.
 

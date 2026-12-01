@@ -148,6 +148,7 @@
         "backend": {"type": "string", "enum": ["local", "object"]},
         "existingSecret": {"type": "string"},
         "databaseDsn": {"type": "string"},
+        "databaseSchema": {"type": "string", "enum": ["jsonb", "normalized"]},
         "databaseCaSecret": {"type": "string"},
         "databaseCaKey": {"type": "string", "minLength": 1},
         "objectStoreEndpoint": {"type": "string"},

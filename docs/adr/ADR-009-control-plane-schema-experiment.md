@@ -2,9 +2,11 @@
 
 ## Status
 
-Proposed. The single-row JSONB PostgreSQL store remains the control-plane
-baseline for compatibility tests. A normalized store will be evaluated behind
-the existing `ControlStore` interface before it becomes the cloud default.
+Accepted as opt-in (`MABOX_DATABASE_SCHEMA=normalized` / Helm
+`storage.databaseSchema=normalized`). `PostgresStore` (`jsonb`) remains the
+default for backwards compatibility until cloud soak runs promote the
+normalized schema to default. Both implementations share the same
+`ControlStore` trait and `ControlPlane` HTTP protocol.
 
 ## Context
 
@@ -133,6 +135,67 @@ into Cloud SQL while the worker published 9 durable artifacts (40.82 MiB) to
 native GCS over GKE Workload Identity and verified the `mabox-e2e` marker after
 fork restore. Evidence is under `target/evidence/gke-gcs-external-pg`.
 
+## Implemented normalized store and PostgreSQL 17 evaluation
+
+`NormalizedPostgresStore` (`crates/mabox-control/src/normalized_postgres.rs`)
+implements `ControlStore` behind backwards-compatible defaulted delta and
+indexed-read hooks (`commit`, `get_sandbox`, `autopause_due`, `audit_events`,
+`pending_node_commands`, `pending_node_execs`, `get_operation`, and
+`check_ready`). State is stored across eight tables (`mabox_control_meta`,
+`mabox_sandboxes`, `mabox_operations`, `mabox_idempotency_keys`, `mabox_nodes`,
+`mabox_exec_requests`, `mabox_exec_results` with `BYTEA` stdout/stderr, and
+`mabox_audit_events`):
+
+- **Cold-start DDL safety**: schema initialization is serialized with
+  `pg_advisory_xact_lock(hashtext('mabox_control_normalized_schema_v1'))` so
+  parallel replica startups never collide on PostgreSQL's
+  `pg_type_typname_nsp_index` catalog constraint.
+- **Optimistic delta commits**: `commit(before, after)` checks and updates
+  `mabox_control_meta` (`WHERE id = 1 AND revision = $before`) and writes only
+  changed/inserted/deleted rows inside one transaction.
+- **Linearizable snapshot reuse**: `load()` validates `(revision, next_sequence,
+  xmin::text)` against `mabox_control_meta` on every call; on any concurrent
+  writer or out-of-band update, `xmin` changes and triggers a full
+  `REPEATABLE READ READ ONLY` reload across all tables.
+- **Indexed hot read paths**: `get`, `autopause_due` (using partial index
+  `idx_mabox_sandboxes_autopause_due` on `autopause_due_at_unix_ms`),
+  `pending_node_commands`, `pending_node_execs` (using partial index
+  `idx_mabox_operations_running`), `get_operation`, `audit_events`, and
+  `/readyz` query PostgreSQL directly without deserializing full state.
+
+Live PostgreSQL 17 integration tests (`crates/mabox-control/tests/normalized_postgres.rs`)
+verified full lifecycle parity against `MemoryStore` (including binary `BYTEA`
+exec output, autopause reconciliation, fork/restore, node restart fail-closed,
+and cold-start reload), 4-thread parallel contention (40 creates committed with
+42 optimistic conflicts cleanly retried), MVCC `xmin` proof that single-sandbox
+lease renewal touches exactly 1 of 50 sandbox rows and 0 rows in other tables,
+`EXPLAIN` verification of `idx_mabox_sandboxes_autopause_due`, and JSONB-to-
+normalized migration via `save()`.
+
+End-to-end `ControlPlane<PostgresStore>` vs.
+`ControlPlane<NormalizedPostgresStore>` benchmarks on local PostgreSQL 17.12
+(`cargo bench -p mabox-control --bench postgres`):
+
+| Scale | Metric | JSONB (`PostgresStore`) | Normalized (`NormalizedPostgresStore`) | Improvement |
+| --- | --- | ---: | ---: | ---: |
+| N = 200 | `create` p50 / p95 (ms) | 17.66 / 21.83 | 2.88 / 3.11 | 6.1x / 7.0x |
+| N = 200 | `renew_lease` p50 / p95 (ms) | 23.10 / 27.19 | 1.87 / 1.97 | 12.4x / 13.8x |
+| N = 200 | `get` p50 / p95 (ms) | 9.91 / 11.51 | 0.38 / 0.42 | 26.1x / 27.5x |
+| N = 200 | `autopause_due` p50 / p95 (ms) | 7.59 / 8.36 | 0.42 / 0.46 | 18.2x / 18.1x |
+| N = 200 | WAL / relation bytes | 2.84 MiB / 1.76 MiB | 486 KiB / 600 KiB | 6.0x / 3.0x |
+| N = 500 | `create` p50 / p95 (ms) | 22.94 / 29.60 | 3.10 / 3.37 | 7.4x / 8.8x |
+| N = 500 | `renew_lease` p50 / p95 (ms) | 25.82 / 28.73 | 2.24 / 2.35 | 11.5x / 12.2x |
+| N = 500 | `get` p50 / p95 (ms) | 11.92 / 13.42 | 0.38 / 0.43 | 31.4x / 31.3x |
+| N = 500 | `autopause_due` p50 / p95 (ms) | 12.56 / 13.43 | 0.42 / 0.45 | 30.0x / 30.1x |
+| N = 500 | WAL / relation bytes | 10.38 MiB / 9.90 MiB | 1.07 MiB / 1.03 MiB | 9.7x / 9.6x |
+
+Note that `NormalizedPostgresStore` still uses `mabox_control_meta.revision`
+as a global commit serialization point to preserve exact `ControlPlane::mutate`
+cross-table invariants (including global `sandbox_id` namespace uniqueness and
+monotonic `next_sequence` IDs). Moving hot single-sandbox operations to
+per-sandbox row-level optimistic locking remains a clean follow-up once cloud
+multi-replica concurrency requires removing the single meta-row lock.
+
 ## Low-cost GCP validation
 
 The cloud lane is intentionally small:
@@ -169,5 +232,7 @@ node-side `remote_publish`, rootfs import, or memory materialization phases.
 ## References
 
 - [ControlStore and current PostgresStore](../../crates/mabox-control/src/lib.rs)
+- [NormalizedPostgresStore implementation](../../crates/mabox-control/src/normalized_postgres.rs)
+- [Live PostgreSQL normalized store tests](../../crates/mabox-control/tests/normalized_postgres.rs)
 - [Incremental checkpoint baseline](ADR-007-incremental-memory-baseline.md)
 - [Shared lazy-memory fast path](ADR-008-shared-template-lazy-memory-fast-path.md)

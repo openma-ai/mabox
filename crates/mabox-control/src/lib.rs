@@ -18,6 +18,9 @@ use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+mod normalized_postgres;
+pub use normalized_postgres::NormalizedPostgresStore;
+
 const STATE_VERSION: u32 = 1;
 
 fn unix_now_ms() -> u64 {
@@ -719,6 +722,171 @@ pub trait ControlStore {
     ///
     /// Returns a backend error when the state cannot be encoded or committed.
     fn save(&mut self, state: &ControlState) -> Result<(), StoreError>;
+
+    /// Atomically commits a state transition from `before` to `after`.
+    ///
+    /// Relational stores override this method to write only changed rows in a
+    /// single optimistic transaction while keeping full compatibility with
+    /// document stores that implement [`Self::save`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error or [`StoreError::Conflict`] when the transition
+    /// cannot be committed.
+    fn commit(&mut self, _before: &ControlState, after: &ControlState) -> Result<(), StoreError> {
+        self.save(after)
+    }
+
+    /// Loads one sandbox record by tenant-scoped key.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when metadata cannot be read.
+    fn get_sandbox(&self, key: &SandboxKey) -> Result<Option<PersistedSandbox>, StoreError> {
+        Ok(self
+            .load()?
+            .normalized()
+            .sandboxes
+            .into_iter()
+            .find(|sandbox| {
+                sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str()
+            }))
+    }
+
+    /// Loads running sandboxes whose autopause idle deadline has elapsed and
+    /// whose hard lease deadline has not passed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when metadata cannot be read.
+    fn autopause_due(&self, now_unix_ms: u64) -> Result<Vec<PersistedSandbox>, StoreError> {
+        Ok(self
+            .load()?
+            .normalized()
+            .sandboxes
+            .into_iter()
+            .filter(|sandbox| {
+                sandbox.policy.autopause.enabled
+                    && sandbox.observed == SandboxStateWire::Running
+                    && now_unix_ms
+                        >= sandbox
+                            .last_activity_unix_ms
+                            .saturating_add(sandbox.policy.autopause.idle_ttl_ms)
+                    && !sandbox.lease.is_hard_expired_at(now_unix_ms)
+            })
+            .collect())
+    }
+
+    /// Loads durable audit events in append order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when metadata cannot be read.
+    fn audit_events(&self) -> Result<Vec<AuditEvent>, StoreError> {
+        Ok(self.load()?.normalized().audit_events)
+    }
+
+    /// Loads running node lifecycle operations joined with their assigned
+    /// sandboxes for one node.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when metadata cannot be read.
+    fn pending_node_commands(
+        &self,
+        node: &NodeId,
+    ) -> Result<Vec<(PersistedOperation, PersistedSandbox)>, StoreError> {
+        let state = self.load()?.normalized();
+        Ok(state
+            .operations
+            .into_iter()
+            .filter(|operation| {
+                operation.phase == OperationPhase::Running && operation.command.is_some()
+            })
+            .filter_map(|operation| {
+                let sandbox = state
+                    .sandboxes
+                    .iter()
+                    .find(|sandbox| {
+                        sandbox.tenant == operation.tenant
+                            && sandbox.sandbox == operation.sandbox
+                            && sandbox.assigned_node.as_deref() == Some(node.0.as_str())
+                    })?
+                    .clone();
+                Some((operation, sandbox))
+            })
+            .collect())
+    }
+
+    /// Loads running guest exec operations joined with their assigned sandboxes
+    /// and exec requests for one node.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when metadata cannot be read.
+    fn pending_node_execs(
+        &self,
+        node: &NodeId,
+    ) -> Result<Vec<(PersistedOperation, PersistedSandbox, PersistedExecRequest)>, StoreError> {
+        let state = self.load()?.normalized();
+        Ok(state
+            .operations
+            .into_iter()
+            .filter(|operation| {
+                operation.kind == OperationKind::Exec && operation.phase == OperationPhase::Running
+            })
+            .filter_map(|operation| {
+                let sandbox = state
+                    .sandboxes
+                    .iter()
+                    .find(|sandbox| {
+                        sandbox.tenant == operation.tenant
+                            && sandbox.sandbox == operation.sandbox
+                            && sandbox.assigned_node.as_deref() == Some(node.0.as_str())
+                    })?
+                    .clone();
+                let request = state
+                    .exec_requests
+                    .iter()
+                    .find(|request| request.operation_id == operation.id)?
+                    .clone();
+                Some((operation, sandbox, request))
+            })
+            .collect())
+    }
+
+    /// Loads one durable operation and its optional exec result by id.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when metadata cannot be read.
+    fn get_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<(PersistedOperation, Option<PersistedExecResult>)>, StoreError> {
+        let state = self.load()?.normalized();
+        let Some(operation) = state
+            .operations
+            .into_iter()
+            .find(|operation| operation.id == operation_id)
+        else {
+            return Ok(None);
+        };
+        let result = state
+            .exec_results
+            .into_iter()
+            .find(|result| result.operation_id == operation_id);
+        Ok(Some((operation, result)))
+    }
+
+    /// Checks whether the backing metadata store is reachable and ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when the store cannot be reached.
+    fn check_ready(&self) -> Result<(), StoreError> {
+        self.load().map(|_| ())
+    }
 }
 
 /// PostgreSQL-backed control state for cloud deployments.
@@ -1103,7 +1271,7 @@ impl ControlStore for FileStore {
 
 /// Serializable control-plane state. The representation is intentionally
 /// backend-neutral so it can later be mapped to a transactional database.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ControlState {
     version: u32,
     #[serde(default)]
@@ -1134,7 +1302,7 @@ pub struct AuditEvent {
     pub details: serde_json::Value,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistedSandbox {
     pub tenant: String,
     pub sandbox: String,
@@ -1163,7 +1331,7 @@ pub struct PersistedSpec {
     pub renewal_window_ms: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistedOperation {
     pub id: String,
     pub kind: OperationKind,
@@ -1176,14 +1344,14 @@ pub struct PersistedOperation {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistedIdempotency {
     pub tenant: String,
     pub key: String,
     pub operation_id: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistedNode {
     pub id: String,
     pub last_heartbeat_unix_ms: u64,
@@ -1191,7 +1359,7 @@ pub struct PersistedNode {
     pub capacity_memory_mib: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistedExecRequest {
     pub operation_id: String,
     pub tenant: String,
@@ -1199,7 +1367,7 @@ pub struct PersistedExecRequest {
     pub request: ExecRequest,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistedExecResult {
     pub operation_id: String,
     pub request_id: u64,
@@ -1330,13 +1498,34 @@ impl<S: ControlStore> ControlPlane<S> {
         Ok(self.store.load()?.normalized())
     }
 
+    /// Verifies that the backing metadata store is reachable and initialized.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when metadata cannot be accessed.
+    pub fn check_ready(&self) -> Result<(), ControlError> {
+        Ok(self.store.check_ready()?)
+    }
+
+    /// Loads one durable operation and its optional exec result by identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when metadata cannot be loaded.
+    pub fn get_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<(PersistedOperation, Option<PersistedExecResult>)>, ControlError> {
+        Ok(self.store.get_operation(operation_id)?)
+    }
+
     /// Returns durable audit records in append order.
     ///
     /// # Errors
     ///
     /// Returns a store error when metadata cannot be loaded.
     pub fn audit_events(&self) -> Result<Vec<AuditEvent>, ControlError> {
-        Ok(self.store.load()?.normalized().audit_events)
+        Ok(self.store.audit_events()?)
     }
 
     /// Appends an audit record owned by the authenticated gateway or service.
@@ -1526,19 +1715,10 @@ impl<S: ControlStore> ControlPlane<S> {
     ///
     /// Returns a store or persisted-spec error when metadata cannot be read.
     pub fn pending_node_commands(&self, node: &NodeId) -> Result<Vec<NodeDispatch>, ControlError> {
-        let state = self.state()?;
-        state
-            .operations
-            .iter()
-            .filter(|operation| {
-                operation.phase == OperationPhase::Running && operation.command.is_some()
-            })
-            .filter_map(|operation| {
-                let sandbox = state.sandboxes.iter().find(|sandbox| {
-                    sandbox.tenant == operation.tenant
-                        && sandbox.sandbox == operation.sandbox
-                        && sandbox.assigned_node.as_deref() == Some(node.0.as_str())
-                })?;
+        self.store
+            .pending_node_commands(node)?
+            .into_iter()
+            .filter_map(|(operation, sandbox)| {
                 let kind = operation.command.clone()?;
                 Some((operation, sandbox, kind))
             })
@@ -1547,15 +1727,15 @@ impl<S: ControlStore> ControlPlane<S> {
                     tenant: sandbox.tenant.clone(),
                     request: NodeApplyRequest {
                         command: NodeCommand {
-                            operation_id: operation.id.clone(),
-                            sandbox: sandbox.sandbox.clone(),
+                            operation_id: operation.id,
+                            sandbox: sandbox.sandbox,
                             generation: operation.generation,
                             fence_token: operation.fence_token,
                             kind,
                         },
                         spec: NodeSpec::from_spec_and_policy(
                             &sandbox.spec.to_spec()?,
-                            sandbox.policy.clone(),
+                            sandbox.policy,
                         ),
                     },
                 })
@@ -1572,36 +1752,21 @@ impl<S: ControlStore> ControlPlane<S> {
     ///
     /// Returns a store or persisted-spec error when metadata cannot be read.
     pub fn pending_node_execs(&self, node: &NodeId) -> Result<Vec<NodeExecDispatch>, ControlError> {
-        let state = self.state()?;
-        let commands = state
-            .operations
-            .iter()
-            .filter(|operation| {
-                operation.kind == OperationKind::Exec && operation.phase == OperationPhase::Running
+        Ok(self
+            .store
+            .pending_node_execs(node)?
+            .into_iter()
+            .map(|(operation, sandbox, request)| NodeExecDispatch {
+                tenant: sandbox.tenant,
+                request: NodeExecRequest {
+                    operation_id: operation.id,
+                    sandbox: sandbox.sandbox,
+                    generation: operation.generation,
+                    fence_token: operation.fence_token,
+                    request: request.request,
+                },
             })
-            .filter_map(|operation| {
-                let sandbox = state.sandboxes.iter().find(|sandbox| {
-                    sandbox.tenant == operation.tenant
-                        && sandbox.sandbox == operation.sandbox
-                        && sandbox.assigned_node.as_deref() == Some(node.0.as_str())
-                })?;
-                let request = state
-                    .exec_requests
-                    .iter()
-                    .find(|request| request.operation_id == operation.id)?;
-                Some(NodeExecDispatch {
-                    tenant: sandbox.tenant.clone(),
-                    request: NodeExecRequest {
-                        operation_id: operation.id.clone(),
-                        sandbox: sandbox.sandbox.clone(),
-                        generation: operation.generation,
-                        fence_token: operation.fence_token,
-                        request: request.request.clone(),
-                    },
-                })
-            })
-            .collect::<Vec<_>>();
-        Ok(commands)
+            .collect())
     }
 
     /// Requests execution of one guest command on the assigned node.
@@ -2432,7 +2597,10 @@ impl<S: ControlStore> ControlPlane<S> {
     ///
     /// Returns an error when the sandbox is unknown or metadata cannot be read.
     pub fn get(&self, key: &SandboxKey) -> Result<SandboxRecord, ControlError> {
-        find_sandbox(&self.store.load()?.normalized(), key)?.to_public()
+        self.store
+            .get_sandbox(key)?
+            .ok_or_else(|| ControlError::NotFound(key.clone()))?
+            .to_public()
     }
 
     /// Returns running sandboxes whose idle policy has reached its pause
@@ -2444,19 +2612,8 @@ impl<S: ControlStore> ControlPlane<S> {
     /// Returns a store or serialization error when metadata cannot be read.
     pub fn autopause_due(&self, now_unix_ms: u64) -> Result<Vec<SandboxRecord>, ControlError> {
         self.store
-            .load()?
-            .normalized()
-            .sandboxes
+            .autopause_due(now_unix_ms)?
             .iter()
-            .filter(|sandbox| {
-                sandbox.policy.autopause.enabled
-                    && sandbox.observed == SandboxStateWire::Running
-                    && now_unix_ms
-                        >= sandbox
-                            .last_activity_unix_ms
-                            .saturating_add(sandbox.policy.autopause.idle_ttl_ms)
-                    && !sandbox.lease.is_hard_expired_at(now_unix_ms)
-            })
             .map(PersistedSandbox::to_public)
             .collect()
     }
@@ -2518,7 +2675,7 @@ impl<S: ControlStore> ControlPlane<S> {
         append_operation_audits(&before, &mut state);
         state.version = STATE_VERSION;
         state.store_revision = state.store_revision.saturating_add(1);
-        self.store.save(&state)?;
+        self.store.commit(&before, &state)?;
         Ok(result)
     }
 }

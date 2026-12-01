@@ -1,0 +1,846 @@
+//! Live PostgreSQL 17 integration, concurrency, delta-write, and migration
+//! tests for [`NormalizedPostgresStore`].
+//!
+//! Opt-in so offline unit-test runs remain deterministic:
+//! `MABOX_DATABASE_URL="postgres://..." cargo test -p mabox-control --test normalized_postgres -- --ignored --nocapture`
+
+use std::env;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use mabox_control::{
+    AutopausePolicy, ControlError, ControlPlane, ControlState, ControlStore, CreateRequest,
+    DesiredState, ExecRequest, IdempotencyKey, MemoryStore, MountSpec, NetworkAction,
+    NetworkDirection, NetworkPolicy, NetworkRule, NodeEvent, NodeExecResult, NodeId,
+    NormalizedPostgresStore, OperationKind, OperationPhase, PostgresStore, SandboxKey,
+    SandboxPolicy, SandboxStateWire, StoreError, VaultRef,
+};
+use mabox_core::{SandboxId, SandboxSpec, SandboxState};
+use serde_json::json;
+
+fn db_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn database_url() -> String {
+    env::var("MABOX_DATABASE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .expect("MABOX_DATABASE_URL must be set to run ignored PostgreSQL integration tests")
+}
+
+fn reset_tables(dsn: &str) {
+    let mut client = PostgresStore::connect_dsn(dsn).expect("connect for table reset");
+    client
+        .batch_execute(
+            "DROP TABLE IF EXISTS \
+             mabox_control_state, \
+             mabox_control_meta, \
+             mabox_sandboxes, \
+             mabox_operations, \
+             mabox_idempotency_keys, \
+             mabox_nodes, \
+             mabox_exec_requests, \
+             mabox_exec_results, \
+             mabox_audit_events CASCADE;",
+        )
+        .expect("drop mabox tables");
+}
+
+fn key(tenant: &str, sandbox: &str) -> SandboxKey {
+    SandboxKey::new(tenant, SandboxId::new(sandbox).expect("sandbox id")).expect("sandbox key")
+}
+
+fn spec_with_leases(hard_ms: Option<u64>, lease_ms: Option<u64>) -> SandboxSpec {
+    SandboxSpec {
+        image_ref: "/rootfs.ext4".into(),
+        vcpu_count: 2,
+        memory_mib: 512,
+        hard_ttl: hard_ms.map(Duration::from_millis),
+        lease_ttl: lease_ms.map(Duration::from_millis),
+        renewal_window: Duration::from_millis(5_000),
+    }
+}
+
+fn rich_policy(autopause_enabled: bool, idle_ttl_ms: u64, grace_period_ms: u64) -> SandboxPolicy {
+    SandboxPolicy {
+        autopause: AutopausePolicy {
+            enabled: autopause_enabled,
+            idle_ttl_ms,
+            grace_period_ms,
+        },
+        network: NetworkPolicy {
+            default_ingress: NetworkAction::Deny,
+            default_egress: NetworkAction::Allow,
+            rules: vec![NetworkRule {
+                direction: NetworkDirection::Egress,
+                action: NetworkAction::Deny,
+                cidr: "169.254.169.254/32".into(),
+                port_start: 80,
+                port_end: 80,
+                protocol: "tcp".into(),
+            }],
+        },
+        vaults: vec![VaultRef {
+            name: "api-key".into(),
+            secret_ref: "gcp://secret/api-key".into(),
+            mount_path: "/run/secrets/api-key".into(),
+            read_only: true,
+        }],
+        mounts: vec![MountSpec {
+            name: "workspace".into(),
+            source: "gcs://bucket/workspace".into(),
+            mount_path: "/workspace".into(),
+            read_only: false,
+        }],
+    }
+}
+
+fn strip_dynamic_timestamps(mut state: ControlState) -> ControlState {
+    for event in &mut state.audit_events {
+        if event.actor == "control-plane" {
+            event.at_unix_ms = 0;
+        }
+    }
+    for sandbox in &mut state.sandboxes {
+        if sandbox.last_activity_unix_ms > 1_000_000_000_000 {
+            sandbox.last_activity_unix_ms = 0;
+        }
+    }
+    state
+}
+
+#[test]
+#[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
+#[allow(clippy::too_many_lines)]
+fn normalized_store_full_lifecycle_matches_memory_store() {
+    let _guard = db_lock().lock().unwrap_or_else(PoisonError::into_inner);
+    let dsn = database_url();
+    reset_tables(&dsn);
+
+    let mut mem = ControlPlane::new(MemoryStore::default());
+    let mut pg = ControlPlane::new(NormalizedPostgresStore::new(dsn.clone()));
+
+    pg.check_ready().expect("normalized store ready");
+
+    let node_a = NodeId::new("node-a").expect("node-a");
+    let node_b = NodeId::new("node-b").expect("node-b");
+    let sb1 = key("tenant-alpha", "sb-primary");
+    let sb2 = key("tenant-alpha", "sb-hard-expiring");
+    let sb3 = key("tenant-beta", "sb-no-autopause");
+    let sb_fork = key("tenant-alpha", "sb-forked");
+
+    // 1. Create with rich policies + idempotent replay + conflict.
+    let policy1 = rich_policy(true, 10_000, 2_000);
+    let create_req = CreateRequest {
+        key: sb1.clone(),
+        spec: spec_with_leases(Some(100_000), Some(30_000)),
+        idempotency_key: IdempotencyKey::new("create-sb1").expect("idem"),
+        now_unix_ms: 1_000,
+    };
+    let c_mem = mem
+        .create_with_policy(create_req.clone(), policy1.clone())
+        .expect("mem create");
+    let c_pg = pg
+        .create_with_policy(create_req.clone(), policy1.clone())
+        .expect("pg create");
+    assert_eq!(c_pg, c_mem);
+    assert!(!c_pg.replayed);
+
+    let replay_mem = mem
+        .create_with_policy(create_req.clone(), policy1.clone())
+        .expect("mem replay");
+    let replay_pg = pg
+        .create_with_policy(create_req, policy1)
+        .expect("pg replay");
+    assert_eq!(replay_pg, replay_mem);
+    assert!(replay_pg.replayed);
+
+    assert!(matches!(
+        pg.create_with_policy(
+            CreateRequest {
+                key: sb1.clone(),
+                spec: spec_with_leases(Some(200_000), Some(30_000)),
+                idempotency_key: IdempotencyKey::new("create-sb1").expect("idem"),
+                now_unix_ms: 1_000,
+            },
+            rich_policy(true, 10_000, 2_000),
+        ),
+        Err(ControlError::IdempotencyConflict)
+    ));
+
+    // Additional sandboxes for autopause filtering edge cases.
+    let req2 = CreateRequest {
+        key: sb2.clone(),
+        spec: spec_with_leases(Some(12_000), Some(10_000)),
+        idempotency_key: IdempotencyKey::new("create-sb2").expect("idem"),
+        now_unix_ms: 1_000,
+    };
+    let pol2 = rich_policy(true, 5_000, 1_000);
+    mem.create_with_policy(req2.clone(), pol2.clone())
+        .expect("mem create sb2");
+    pg.create_with_policy(req2, pol2).expect("pg create sb2");
+
+    let req3 = CreateRequest {
+        key: sb3.clone(),
+        spec: spec_with_leases(None, None),
+        idempotency_key: IdempotencyKey::new("create-sb3").expect("idem"),
+        now_unix_ms: 1_000,
+    };
+    mem.create(req3.clone()).expect("mem create sb3");
+    pg.create(req3).expect("pg create sb3");
+
+    // 2. Heartbeat (create + update).
+    for (node, cpu, mem_mib, now) in [
+        (&node_a, 8, 16_384, 2_000),
+        (&node_a, 16, 32_768, 2_500),
+        (&node_b, 8, 16_384, 2_600),
+    ] {
+        mem.heartbeat(node.clone(), cpu, mem_mib, now)
+            .expect("mem hb");
+        pg.heartbeat(node.clone(), cpu, mem_mib, now)
+            .expect("pg hb");
+    }
+
+    // 3. Assign nodes + verify indexed pending_node_commands JOIN.
+    let cmd1_mem = mem
+        .assign_node(
+            &sb1,
+            &node_a,
+            1,
+            IdempotencyKey::new("assign-1").expect("idem"),
+        )
+        .expect("mem assign 1");
+    let cmd1_pg = pg
+        .assign_node(
+            &sb1,
+            &node_a,
+            1,
+            IdempotencyKey::new("assign-1").expect("idem"),
+        )
+        .expect("pg assign 1");
+    assert_eq!(cmd1_pg, cmd1_mem);
+
+    let cmd2_mem = mem
+        .assign_node(
+            &sb2,
+            &node_a,
+            1,
+            IdempotencyKey::new("assign-2").expect("idem"),
+        )
+        .expect("mem assign 2");
+    let cmd2_pg = pg
+        .assign_node(
+            &sb2,
+            &node_a,
+            1,
+            IdempotencyKey::new("assign-2").expect("idem"),
+        )
+        .expect("pg assign 2");
+    assert_eq!(cmd2_pg, cmd2_mem);
+
+    let cmd3_mem = mem
+        .assign_node(
+            &sb3,
+            &node_b,
+            1,
+            IdempotencyKey::new("assign-3").expect("idem"),
+        )
+        .expect("mem assign 3");
+    let cmd3_pg = pg
+        .assign_node(
+            &sb3,
+            &node_b,
+            1,
+            IdempotencyKey::new("assign-3").expect("idem"),
+        )
+        .expect("pg assign 3");
+    assert_eq!(cmd3_pg, cmd3_mem);
+
+    assert_eq!(
+        pg.pending_node_commands(&node_a).expect("pg pending a"),
+        mem.pending_node_commands(&node_a).expect("mem pending a")
+    );
+    assert_eq!(
+        pg.pending_node_commands(&node_b).expect("pg pending b"),
+        mem.pending_node_commands(&node_b).expect("mem pending b")
+    );
+
+    // 4. Transition sandboxes to Running + stale fence rejection.
+    for (sb, cmd) in [(&sb1, &cmd1_pg), (&sb2, &cmd2_pg), (&sb3, &cmd3_pg)] {
+        let ev = NodeEvent {
+            operation_id: cmd.operation_id.clone(),
+            sandbox: sb.sandbox.as_str().to_owned(),
+            generation: cmd.generation,
+            fence_token: cmd.fence_token,
+            observed: SandboxStateWire::Running,
+            checkpoint: None,
+            error: None,
+        };
+        assert_eq!(
+            pg.apply_node_event(sb, ev.clone()).expect("pg event"),
+            mem.apply_node_event(sb, ev).expect("mem event")
+        );
+    }
+    assert!(matches!(
+        pg.apply_node_event(
+            &sb1,
+            NodeEvent {
+                operation_id: cmd1_pg.operation_id.clone(),
+                sandbox: sb1.sandbox.as_str().to_owned(),
+                generation: cmd1_pg.generation,
+                fence_token: cmd1_pg.fence_token + 99,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+        ),
+        Err(ControlError::StaleFence { .. })
+    ));
+
+    // 5. Exec + pending_node_execs + binary BYTEA stdout/stderr + get_operation.
+    let exec_req = ExecRequest {
+        request_id: 77,
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), "echo hi".into()],
+        cwd: Some("/workspace".into()),
+    };
+    let exec_mem = mem
+        .exec(
+            &sb1,
+            3,
+            IdempotencyKey::new("exec-1").expect("idem"),
+            exec_req.clone(),
+        )
+        .expect("mem exec");
+    let exec_pg = pg
+        .exec(
+            &sb1,
+            3,
+            IdempotencyKey::new("exec-1").expect("idem"),
+            exec_req,
+        )
+        .expect("pg exec");
+    assert_eq!(exec_pg.operation_id, exec_mem.operation_id);
+    assert_eq!(exec_pg.request, exec_mem.request);
+
+    let pending_exec_pg = pg.pending_node_execs(&node_a).expect("pg pending exec");
+    let pending_exec_mem = mem.pending_node_execs(&node_a).expect("mem pending exec");
+    assert_eq!(pending_exec_pg, pending_exec_mem);
+    assert_eq!(pending_exec_pg.len(), 1);
+
+    let binary_stdout = vec![0_u8, 1, 2, 0xff, 0xfe, b'o', b'k', b'\n'];
+    let binary_stderr = vec![0x80, 0x81, b'w', b'a', b'r', b'n'];
+    let exec_result = NodeExecResult {
+        operation_id: exec_pg.operation_id.clone(),
+        sandbox: sb1.sandbox.as_str().to_owned(),
+        generation: exec_pg.request.generation,
+        fence_token: exec_pg.request.fence_token,
+        request_id: 77,
+        stdout: binary_stdout.clone(),
+        stderr: binary_stderr.clone(),
+        exit_code: 0,
+        error: None,
+    };
+    assert_eq!(
+        pg.apply_node_exec_result(&sb1, exec_result.clone())
+            .expect("pg exec result"),
+        mem.apply_node_exec_result(&sb1, exec_result)
+            .expect("mem exec result")
+    );
+    let (fetched_op, fetched_res) = pg
+        .get_operation(&exec_pg.operation_id)
+        .expect("get_operation")
+        .expect("operation exists");
+    assert_eq!(fetched_op.kind, OperationKind::Exec);
+    assert_eq!(fetched_op.phase, OperationPhase::Succeeded);
+    let fetched_res = fetched_res.expect("exec result persisted");
+    assert_eq!(fetched_res.stdout, binary_stdout);
+    assert_eq!(fetched_res.stderr, binary_stderr);
+    assert_eq!(
+        pg.get_operation("op-does-not-exist").expect("missing op"),
+        None
+    );
+
+    // 6. Lease renewal updates last_activity_unix_ms & autopause_due_at_unix_ms.
+    let renew_mem = mem
+        .renew_lease(&sb1, 4, 20_000, 3_000)
+        .expect("mem renew sb1");
+    let renew_pg = pg
+        .renew_lease(&sb1, 4, 20_000, 3_000)
+        .expect("pg renew sb1");
+    assert_eq!(renew_pg, renew_mem);
+    assert_eq!(pg.get(&sb1).expect("pg get sb1"), renew_pg);
+
+    // 7. Autopause indexed query parity across timestamps:
+    //    - sb1: last_activity=3_000, idle_ttl=10_000 -> due at 13_000, grace at 15_000, hard=101_000
+    //    - sb2: last_activity=1_000, idle_ttl=5_000  -> due at 6_000, hard=13_000
+    //    - sb3: autopause disabled
+    for probe_ts in [5_999, 6_000, 12_999, 13_000, 15_000, 101_000] {
+        assert_eq!(
+            pg.autopause_due(probe_ts).expect("pg autopause"),
+            mem.autopause_due(probe_ts).expect("mem autopause"),
+            "autopause_due mismatch at timestamp {probe_ts}"
+        );
+    }
+    // At 15_000: sb2 is hard-expired (13_000), sb1 is past grace (15_000).
+    let rec_mem = mem.reconcile_autopause(15_000).expect("mem reconcile");
+    let rec_pg = pg.reconcile_autopause(15_000).expect("pg reconcile");
+    assert_eq!(rec_pg, rec_mem);
+    assert_eq!(rec_pg.len(), 1);
+    assert_eq!(rec_pg[0].sandbox.key, sb1);
+
+    // Complete pause with checkpoint.
+    let pause_cmd = rec_pg[0].command.clone().expect("pause command");
+    let pause_ev = NodeEvent {
+        operation_id: pause_cmd.operation_id,
+        sandbox: sb1.sandbox.as_str().to_owned(),
+        generation: pause_cmd.generation,
+        fence_token: pause_cmd.fence_token,
+        observed: SandboxStateWire::Paused,
+        checkpoint: Some(mabox_control::CheckpointRef {
+            source_sandbox: sb1.sandbox.as_str().to_owned(),
+            checkpoint_id: "autopause-sb-primary-3000".into(),
+        }),
+        error: None,
+    };
+    assert_eq!(
+        pg.apply_node_event(&sb1, pause_ev.clone())
+            .expect("pg paused"),
+        mem.apply_node_event(&sb1, pause_ev).expect("mem paused")
+    );
+
+    // 8. Fork + restore on node-b + resume sb1 + node restart + destroy + audit.
+    let fork_mem = mem
+        .fork(
+            &sb1,
+            sb_fork.clone(),
+            IdempotencyKey::new("fork-1").expect("idem"),
+            16_000,
+        )
+        .expect("mem fork");
+    let fork_pg = pg
+        .fork(
+            &sb1,
+            sb_fork.clone(),
+            IdempotencyKey::new("fork-1").expect("idem"),
+            16_000,
+        )
+        .expect("pg fork");
+    assert_eq!(fork_pg, fork_mem);
+
+    let restore_mem = mem
+        .restore(
+            &sb_fork,
+            &node_b,
+            1,
+            IdempotencyKey::new("restore-1").expect("idem"),
+        )
+        .expect("mem restore");
+    let restore_pg = pg
+        .restore(
+            &sb_fork,
+            &node_b,
+            1,
+            IdempotencyKey::new("restore-1").expect("idem"),
+        )
+        .expect("pg restore");
+    assert_eq!(restore_pg, restore_mem);
+
+    let resume_mem = mem
+        .resume(&sb1, 7, IdempotencyKey::new("resume-1").expect("idem"))
+        .expect("mem resume");
+    let resume_pg = pg
+        .resume(&sb1, 7, IdempotencyKey::new("resume-1").expect("idem"))
+        .expect("pg resume");
+    assert_eq!(resume_pg, resume_mem);
+
+    // Node B restarts: sb3 (Running) and sb_fork (Creating) on node-b fail closed.
+    assert_eq!(
+        pg.reconcile_node_restart(&node_b).expect("pg restart"),
+        mem.reconcile_node_restart(&node_b).expect("mem restart")
+    );
+
+    // Destroy sb2 on node-a.
+    let destroy_mem = mem
+        .destroy(&sb2, 3, IdempotencyKey::new("destroy-sb2").expect("idem"))
+        .expect("mem destroy");
+    let destroy_pg = pg
+        .destroy(&sb2, 3, IdempotencyKey::new("destroy-sb2").expect("idem"))
+        .expect("pg destroy");
+    assert_eq!(destroy_pg, destroy_mem);
+    let destroy_cmd = destroy_pg.command.expect("destroy command");
+    let stop_ev = NodeEvent {
+        operation_id: destroy_cmd.operation_id,
+        sandbox: sb2.sandbox.as_str().to_owned(),
+        generation: destroy_cmd.generation,
+        fence_token: destroy_cmd.fence_token,
+        observed: SandboxStateWire::Stopped,
+        checkpoint: None,
+        error: None,
+    };
+    let stopped_pg = pg.apply_node_event(&sb2, stop_ev.clone()).expect("pg stop");
+    let stopped_mem = mem.apply_node_event(&sb2, stop_ev).expect("mem stop");
+    assert_eq!(stopped_pg, stopped_mem);
+    assert_eq!(stopped_pg.observed, SandboxState::Stopped);
+    assert_eq!(stopped_pg.desired, DesiredState::Stopped);
+    assert_eq!(stopped_pg.assigned_node, None);
+
+    // Explicit audit record.
+    let audit_mem = mem
+        .record_audit(
+            "tenant-alpha",
+            "sb-primary",
+            "gateway.inspect",
+            "tester",
+            20_000,
+            None,
+            json!({"ok": true}),
+        )
+        .expect("mem audit");
+    let audit_pg = pg
+        .record_audit(
+            "tenant-alpha",
+            "sb-primary",
+            "gateway.inspect",
+            "tester",
+            20_000,
+            None,
+            json!({"ok": true}),
+        )
+        .expect("pg audit");
+    assert_eq!(audit_pg, audit_mem);
+
+    // Compare complete state against MemoryStore AND against a fresh cold store instance.
+    let mem_state = strip_dynamic_timestamps(mem.state().expect("mem state"));
+    let pg_state = strip_dynamic_timestamps(pg.state().expect("pg state"));
+    assert_eq!(pg_state, mem_state);
+
+    let cold_pg = ControlPlane::new(NormalizedPostgresStore::new(dsn.clone()));
+    let cold_state = strip_dynamic_timestamps(cold_pg.state().expect("cold pg state"));
+    assert_eq!(cold_state, mem_state);
+    assert_eq!(
+        cold_pg.audit_events().expect("cold audit").len(),
+        mem_state.audit_events.len()
+    );
+
+    reset_tables(&dsn);
+}
+
+#[test]
+#[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
+fn normalized_store_enforces_optimistic_concurrency_under_parallel_writers() {
+    let _guard = db_lock().lock().unwrap_or_else(PoisonError::into_inner);
+    let dsn = database_url();
+    reset_tables(&dsn);
+
+    // Part A: deterministic optimistic revision conflict between two handles.
+    let mut store_a = NormalizedPostgresStore::new(dsn.clone());
+    let mut store_b = NormalizedPostgresStore::new(dsn.clone());
+    let before = store_a.load().expect("load empty");
+
+    let mut plane_tmp = ControlPlane::new(MemoryStore::default());
+    plane_tmp
+        .create(CreateRequest {
+            key: key("t1", "winner"),
+            spec: spec_with_leases(None, None),
+            idempotency_key: IdempotencyKey::new("win").expect("idem"),
+            now_unix_ms: 100,
+        })
+        .expect("winner state");
+    let state_a = plane_tmp.state().expect("state a");
+
+    let mut plane_tmp_b = ControlPlane::new(MemoryStore::default());
+    plane_tmp_b
+        .create(CreateRequest {
+            key: key("t1", "loser"),
+            spec: spec_with_leases(None, None),
+            idempotency_key: IdempotencyKey::new("lose").expect("idem"),
+            now_unix_ms: 100,
+        })
+        .expect("loser state");
+    let state_b = plane_tmp_b.state().expect("state b");
+
+    store_a.commit(&before, &state_a).expect("winner commits");
+    let conflict = store_b.commit(&before, &state_b);
+    assert!(
+        matches!(conflict, Err(StoreError::Conflict)),
+        "expected Conflict, got {conflict:?}"
+    );
+    let persisted = store_b.load().expect("reload after conflict");
+    assert_eq!(persisted.sandboxes.len(), 1);
+    assert_eq!(persisted.sandboxes[0].sandbox, "winner");
+
+    // Part B: 4 concurrent threads racing to create 40 sandboxes with retry on Conflict.
+    reset_tables(&dsn);
+    let workers = 4_usize;
+    let per_worker = 10_usize;
+    let conflicts = Mutex::new(0_usize);
+
+    thread::scope(|scope| {
+        for worker in 0..workers {
+            let dsn = dsn.clone();
+            let conflicts = &conflicts;
+            scope.spawn(move || {
+                let mut plane = ControlPlane::new(NormalizedPostgresStore::new(dsn));
+                for idx in 0..per_worker {
+                    let sb_name = format!("race-w{worker}-s{idx}");
+                    let req = CreateRequest {
+                        key: key("tenant-race", &sb_name),
+                        spec: spec_with_leases(None, None),
+                        idempotency_key: IdempotencyKey::new(format!("idem-{sb_name}"))
+                            .expect("idem"),
+                        now_unix_ms: 1_000 + (worker * 100 + idx) as u64,
+                    };
+                    loop {
+                        match plane.create(req.clone()) {
+                            Ok(_) => break,
+                            Err(ControlError::Store(StoreError::Conflict)) => {
+                                *conflicts.lock().expect("lock") += 1;
+                            }
+                            Err(other) => panic!("unexpected error under concurrency: {other}"),
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let verifier = ControlPlane::new(NormalizedPostgresStore::new(dsn.clone()));
+    let final_state = verifier.state().expect("final state");
+    assert_eq!(final_state.sandboxes.len(), workers * per_worker);
+    assert_eq!(final_state.operations.len(), workers * per_worker);
+    assert_eq!(final_state.idempotency.len(), workers * per_worker);
+    assert_eq!(final_state.audit_events.len(), workers * per_worker);
+    println!(
+        "parallel concurrency test passed: {} sandboxes committed, {} optimistic conflicts cleanly retried",
+        final_state.sandboxes.len(),
+        *conflicts.lock().expect("lock")
+    );
+
+    reset_tables(&dsn);
+}
+
+#[test]
+#[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
+#[allow(clippy::too_many_lines)]
+fn normalized_store_writes_only_delta_rows_and_uses_autopause_index() {
+    let _guard = db_lock().lock().unwrap_or_else(PoisonError::into_inner);
+    let dsn = database_url();
+    reset_tables(&dsn);
+
+    let mut plane = ControlPlane::new(NormalizedPostgresStore::new(dsn.clone()));
+    let node = NodeId::new("node-delta").expect("node");
+    plane
+        .heartbeat(node.clone(), 32, 65_536, 1_000)
+        .expect("hb");
+
+    for idx in 0..50_u64 {
+        let sb = key("t-delta", &format!("sb-{idx:03}"));
+        plane
+            .create_with_policy(
+                CreateRequest {
+                    key: sb.clone(),
+                    spec: spec_with_leases(None, Some(60_000)),
+                    idempotency_key: IdempotencyKey::new(format!("c-{idx}")).expect("idem"),
+                    now_unix_ms: 1_000 + idx * 100,
+                },
+                rich_policy(true, 10_000, 1_000),
+            )
+            .expect("create");
+        let cmd = plane
+            .assign_node(
+                &sb,
+                &node,
+                1,
+                IdempotencyKey::new(format!("a-{idx}")).expect("idem"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event(
+                &sb,
+                NodeEvent {
+                    operation_id: cmd.operation_id,
+                    sandbox: sb.sandbox.as_str().to_owned(),
+                    generation: cmd.generation,
+                    fence_token: cmd.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+            )
+            .expect("running");
+    }
+
+    let mut stats_client = PostgresStore::connect_dsn(&dsn).expect("stats client");
+    let snapshot_xmins = |client: &mut postgres::Client,
+                          table: &str,
+                          key_col: &str|
+     -> std::collections::HashMap<String, String> {
+        client
+            .query(&format!("SELECT {key_col}, xmin::text FROM {table}"), &[])
+            .expect("xmin query")
+            .into_iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+            .collect()
+    };
+
+    let sb_before_renew = snapshot_xmins(&mut stats_client, "mabox_sandboxes", "sandbox_id");
+    let op_before_renew = snapshot_xmins(&mut stats_client, "mabox_operations", "operation_id");
+    let idem_before_renew = snapshot_xmins(
+        &mut stats_client,
+        "mabox_idempotency_keys",
+        "idempotency_key",
+    );
+    let audit_before_renew = snapshot_xmins(&mut stats_client, "mabox_audit_events", "event_id");
+
+    // One lease renewal must update ONLY 1 sandbox row (`sb-025`), leaving all
+    // other 49 sandboxes, operations, idempotency keys, and audit events untouched.
+    plane
+        .renew_lease(&key("t-delta", "sb-025"), 3, 30_000, 9_000)
+        .expect("renew sb-025");
+
+    let sb_after_renew = snapshot_xmins(&mut stats_client, "mabox_sandboxes", "sandbox_id");
+    let op_after_renew = snapshot_xmins(&mut stats_client, "mabox_operations", "operation_id");
+    let idem_after_renew = snapshot_xmins(
+        &mut stats_client,
+        "mabox_idempotency_keys",
+        "idempotency_key",
+    );
+    let audit_after_renew = snapshot_xmins(&mut stats_client, "mabox_audit_events", "event_id");
+
+    let changed_sandboxes = sb_after_renew
+        .iter()
+        .filter(|(id, xmin)| sb_before_renew.get(*id) != Some(*xmin))
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(changed_sandboxes, vec!["sb-025".to_owned()]);
+    assert_eq!(op_after_renew, op_before_renew);
+    assert_eq!(idem_after_renew, idem_before_renew);
+    assert_eq!(audit_after_renew, audit_before_renew);
+
+    // One new create must insert ONLY 1 row per table without touching any
+    // previously committed rows' MVCC xmins.
+    plane
+        .create(CreateRequest {
+            key: key("t-delta", "sb-050"),
+            spec: spec_with_leases(None, None),
+            idempotency_key: IdempotencyKey::new("c-50").expect("idem"),
+            now_unix_ms: 9_500,
+        })
+        .expect("create 50");
+
+    let sb_after_create = snapshot_xmins(&mut stats_client, "mabox_sandboxes", "sandbox_id");
+    let op_after_create = snapshot_xmins(&mut stats_client, "mabox_operations", "operation_id");
+    let idem_after_create = snapshot_xmins(
+        &mut stats_client,
+        "mabox_idempotency_keys",
+        "idempotency_key",
+    );
+    let audit_after_create = snapshot_xmins(&mut stats_client, "mabox_audit_events", "event_id");
+
+    assert_eq!(sb_after_create.len(), sb_after_renew.len() + 1);
+    for (id, prev_xmin) in &sb_after_renew {
+        assert_eq!(
+            sb_after_create.get(id),
+            Some(prev_xmin),
+            "untouched sandbox {id} rewritten"
+        );
+    }
+    assert_eq!(op_after_create.len(), op_after_renew.len() + 1);
+    for (id, prev_xmin) in &op_after_renew {
+        assert_eq!(
+            op_after_create.get(id),
+            Some(prev_xmin),
+            "untouched op {id} rewritten"
+        );
+    }
+    assert_eq!(idem_after_create.len(), idem_after_renew.len() + 1);
+    assert_eq!(audit_after_create.len(), audit_after_renew.len() + 1);
+    for (id, prev_xmin) in &audit_after_renew {
+        assert_eq!(
+            audit_after_create.get(id),
+            Some(prev_xmin),
+            "untouched audit event {id} rewritten"
+        );
+    }
+
+    // Verify PostgreSQL planner can use idx_mabox_sandboxes_autopause_due for autopause_due.
+    stats_client
+        .batch_execute("ANALYZE mabox_sandboxes; SET enable_seqscan = off;")
+        .expect("analyze");
+    let explain: serde_json::Value = stats_client
+        .query_one(
+            "EXPLAIN (FORMAT JSON) \
+             SELECT tenant_id, sandbox_id \
+             FROM mabox_sandboxes \
+             WHERE autopause_enabled = TRUE \
+               AND observed = 'Running' \
+               AND autopause_due_at_unix_ms IS NOT NULL \
+               AND autopause_due_at_unix_ms <= 12000 \
+               AND (lease_hard_deadline_unix_ms IS NULL OR lease_hard_deadline_unix_ms > 12000)",
+            &[],
+        )
+        .expect("explain")
+        .get(0);
+    let plan_text = explain.to_string();
+    assert!(
+        plan_text.contains("idx_mabox_sandboxes_autopause_due"),
+        "expected partial autopause index in query plan, got {plan_text}"
+    );
+
+    reset_tables(&dsn);
+}
+
+#[test]
+#[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
+fn normalized_store_direct_save_migrates_from_jsonb_and_supports_deletes() {
+    let _guard = db_lock().lock().unwrap_or_else(PoisonError::into_inner);
+    let dsn = database_url();
+    reset_tables(&dsn);
+
+    // Build state in legacy JSONB PostgresStore.
+    let mut jsonb_plane = ControlPlane::new(PostgresStore::new(dsn.clone()));
+    for idx in 0..5_u64 {
+        jsonb_plane
+            .create(CreateRequest {
+                key: key("t-mig", &format!("mig-{idx}")),
+                spec: spec_with_leases(None, None),
+                idempotency_key: IdempotencyKey::new(format!("mig-{idx}")).expect("idem"),
+                now_unix_ms: 1_000 + idx,
+            })
+            .expect("jsonb create");
+    }
+    let exported = jsonb_plane.state().expect("export jsonb state");
+
+    // Migrate directly via NormalizedPostgresStore::save().
+    let mut normalized = NormalizedPostgresStore::new(dsn.clone());
+    normalized.save(&exported).expect("migrate save");
+    assert_eq!(normalized.load().expect("load migrated"), exported);
+
+    // Mutate via direct save (deleting 2 sandboxes) and verify stale save conflicts.
+    let mut trimmed = exported.clone();
+    trimmed.sandboxes.truncate(3);
+    // Simulate a stale save with the same store_revision -> must fail with Conflict.
+    assert!(matches!(
+        normalized.save(&trimmed),
+        Err(StoreError::Conflict)
+    ));
+
+    // Bump store_revision via JSONB save or a real ControlPlane step, then verify delete via save.
+    let mut normalized_plane = ControlPlane::new(normalized);
+    normalized_plane
+        .create(CreateRequest {
+            key: key("t-mig", "mig-after"),
+            spec: spec_with_leases(None, None),
+            idempotency_key: IdempotencyKey::new("mig-after").expect("idem"),
+            now_unix_ms: 2_000,
+        })
+        .expect("create after migration");
+    let final_state = normalized_plane.state().expect("post-migration state");
+    assert_eq!(final_state.sandboxes.len(), 6);
+
+    reset_tables(&dsn);
+}

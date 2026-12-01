@@ -41,9 +41,10 @@ MABOX_LOCAL_CHECKPOINT_ITERATIONS=5 \
 scripts/local-bench.sh
 ```
 
-To run the control-schema comparison against a disposable or development
-PostgreSQL endpoint, provide the same DSN accepted by the control server. The
-benchmark uses temporary tables and does not modify application tables.
+To run the control-schema and `ControlPlane` store comparison against a
+disposable or development PostgreSQL endpoint, provide the same DSN accepted by
+the control server. The benchmark uses temporary tables and an isolated,
+auto-dropped benchmark schema so it does not modify application tables.
 
 ```bash
 MABOX_DATABASE_URL='postgresql://localhost/mabox' \
@@ -51,10 +52,21 @@ MABOX_DB_BENCH_ITERATIONS=500 \
 cargo bench -p mabox-control --bench postgres
 ```
 
-The comparison measures the current single-row JSONB transaction against a
-normalized transaction that writes sandbox, operation, idempotency, and audit
-rows. It reports p50/p95 and serialized-byte totals. It is an experiment for
-schema selection and does not change the production `ControlStore` interface.
+The benchmark emits two JSON records: `postgres-control-schema` (raw single-row
+JSONB vs. normalized SQL transactions) and `control-plane-postgres-store`
+(end-to-end `ControlPlane<PostgresStore>` vs.
+`ControlPlane<NormalizedPostgresStore>`, reporting `create`, `renew_lease`,
+`get`, and `autopause_due` p50/p95 latencies plus PostgreSQL WAL and relation
+bytes).
+
+To verify full lifecycle parity, parallel optimistic-concurrency retries,
+MVCC tuple-level delta writes, partial autopause index usage, and JSONB-to-
+normalized migration against a disposable PostgreSQL instance:
+
+```bash
+MABOX_DATABASE_URL='postgresql://localhost/mabox?sslmode=disable' \
+cargo test -p mabox-control --test normalized_postgres -- --ignored --nocapture --test-threads=1
+```
 
 The real runtime test requires a Linux host with `/dev/kvm`, a Firecracker binary, a guest kernel, and a rootfs that starts the mabox guest agent on vsock port 1024. The preflight also verifies that the state directory is writable and records SHA-256 fingerprints for every runtime artifact.
 

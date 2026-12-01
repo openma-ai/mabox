@@ -95,6 +95,7 @@ helm_chart() {
         --set storage.objectStore.provider=gcs \
         --set postgresql.enabled=false \
         --set-string storage.existingSecret=mabox-control-credentials \
+        --set-string storage.databaseSchema=normalized \
         --set-string storage.databaseCaSecret=mabox-database-ca \
         > target/helm/cloud-external-pg.yaml
     helm template mabox-control deploy/helm/mabox \
@@ -124,7 +125,10 @@ helm_chart() {
     scripts/helm-preflight.sh target/helm/cloud-external-pg.yaml
     grep -Fq 'value: "object"' target/helm/object.yaml
     grep -Fq 'value: "https://object.example.invalid"' target/helm/object.yaml
+    grep -Fq 'name: MABOX_DATABASE_SCHEMA' target/helm/cloud.yaml
+    grep -Fq 'value: "jsonb"' target/helm/cloud.yaml
     grep -Fq 'name: mabox-control-credentials' target/helm/cloud-external-pg.yaml
+    grep -Fq 'value: "normalized"' target/helm/cloud-external-pg.yaml
     grep -Fq 'name: MABOX_DATABASE_CA_FILE' target/helm/cloud-external-pg.yaml
     grep -Fq 'secretName: mabox-database-ca' target/helm/cloud-external-pg.yaml
     if command -v kubeconform >/dev/null 2>&1; then

@@ -9,7 +9,11 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mabox_control::PostgresStore;
+use mabox_control::{
+    AutopausePolicy, ControlPlane, ControlStore, CreateRequest, IdempotencyKey, NodeEvent, NodeId,
+    NormalizedPostgresStore, PostgresStore, SandboxKey, SandboxPolicy, SandboxStateWire,
+};
+use mabox_core::{SandboxId, SandboxSpec};
 use postgres::Client;
 use postgres::types::Json;
 use serde_json::{Value, json};
@@ -299,6 +303,266 @@ fn print_result(
     println!("{result}");
 }
 
+#[derive(Debug)]
+struct StoreBenchSummary {
+    create_p50_ms: f64,
+    create_p95_ms: f64,
+    renew_p50_ms: f64,
+    renew_p95_ms: f64,
+    get_p50_ms: f64,
+    get_p95_ms: f64,
+    autopause_p50_ms: f64,
+    autopause_p95_ms: f64,
+    wal_bytes: Option<i64>,
+    relation_bytes: i64,
+}
+
+struct SchemaGuard {
+    dsn: String,
+    schema: String,
+}
+
+impl SchemaGuard {
+    fn create(dsn: &str, suffix: &str) -> BenchmarkResult<Self> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let schema = format!("mabox_bench_{suffix}_{}_{stamp}", std::process::id());
+        let mut admin = connect(dsn)?;
+        admin.batch_execute(&format!("CREATE SCHEMA {schema}"))?;
+        Ok(Self {
+            dsn: dsn.to_owned(),
+            schema,
+        })
+    }
+
+    fn scoped_dsn(&self) -> String {
+        dsn_with_search_path(&self.dsn, &self.schema)
+    }
+}
+
+impl Drop for SchemaGuard {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = connect(&self.dsn) {
+            let _ = admin.batch_execute(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema));
+        }
+    }
+}
+
+fn dsn_with_search_path(dsn: &str, schema: &str) -> String {
+    if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
+        let (base, fragment) = match dsn.split_once('#') {
+            Some((base, fragment)) => (base, Some(fragment)),
+            None => (dsn, None),
+        };
+        let separator = if base.contains('?') { '&' } else { '?' };
+        let mut out = format!("{base}{separator}options=-c%20search_path%3D{schema}");
+        if let Some(fragment) = fragment {
+            out.push('#');
+            out.push_str(fragment);
+        }
+        out
+    } else {
+        format!("{dsn} options='-c search_path={schema}'")
+    }
+}
+
+fn current_wal_lsn(client: &mut Client) -> Option<String> {
+    client
+        .query_one("SELECT pg_current_wal_lsn()::text", &[])
+        .ok()
+        .and_then(|row| row.try_get::<_, String>(0).ok())
+}
+
+fn wal_diff_bytes(client: &mut Client, start_lsn: Option<&str>) -> Option<i64> {
+    let start = start_lsn?;
+    client
+        .query_one(
+            "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), ($1::text)::pg_lsn)::bigint",
+            &[&start],
+        )
+        .ok()
+        .and_then(|row| row.try_get::<_, i64>(0).ok())
+}
+
+fn schema_relation_bytes(client: &mut Client, schema: &str) -> BenchmarkResult<i64> {
+    let row = client.query_one(
+        "SELECT COALESCE(SUM(pg_total_relation_size(c.oid)), 0)::bigint \
+         FROM pg_class c \
+         INNER JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relkind = 'r'",
+        &[&schema],
+    )?;
+    Ok(row.get(0))
+}
+
+fn activate_sample_sandboxes<S: ControlStore>(
+    plane: &mut ControlPlane<S>,
+    node: &NodeId,
+    keys: &[SandboxKey],
+    active_count: usize,
+) -> BenchmarkResult<()> {
+    for (index, key) in keys.iter().take(active_count).enumerate() {
+        let command = plane.assign_node(
+            key,
+            node,
+            1,
+            IdempotencyKey::new(format!("assign-{index}"))?,
+        )?;
+        plane.apply_node_event(
+            key,
+            NodeEvent {
+                operation_id: command.operation_id,
+                sandbox: key.sandbox.as_str().to_owned(),
+                generation: command.generation,
+                fence_token: command.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn benchmark_control_plane<S: ControlStore>(
+    store: S,
+    admin: &mut Client,
+    schema: &str,
+    iterations: usize,
+) -> BenchmarkResult<StoreBenchSummary> {
+    let mut plane = ControlPlane::new(store);
+    let node = NodeId::new("bench-node")?;
+    plane.heartbeat(node.clone(), 64, 131_072, 1_000)?;
+    let spec = SandboxSpec {
+        image_ref: "/rootfs.ext4".into(),
+        vcpu_count: 1,
+        memory_mib: 256,
+        hard_ttl: Some(Duration::from_millis(600_000)),
+        lease_ttl: Some(Duration::from_millis(60_000)),
+        renewal_window: Duration::from_millis(5_000),
+    };
+    let policy = SandboxPolicy {
+        autopause: AutopausePolicy {
+            enabled: true,
+            idle_ttl_ms: 10_000,
+            grace_period_ms: 5_000,
+        },
+        ..SandboxPolicy::default()
+    };
+
+    let start_lsn = current_wal_lsn(admin);
+    let mut create_timings = Vec::with_capacity(iterations);
+    let mut keys = Vec::with_capacity(iterations);
+    for index in 0..iterations {
+        let key = SandboxKey::new("bench", SandboxId::new(format!("sb-{index:04}"))?)?;
+        let started = Instant::now();
+        plane.create_with_policy(
+            CreateRequest {
+                key: key.clone(),
+                spec: spec.clone(),
+                idempotency_key: IdempotencyKey::new(format!("create-{index}"))?,
+                now_unix_ms: 1_000 + index as u64,
+            },
+            policy.clone(),
+        )?;
+        create_timings.push(started.elapsed());
+        keys.push(key);
+    }
+
+    let active_count = iterations.min(5);
+    activate_sample_sandboxes(&mut plane, &node, &keys, active_count)?;
+
+    let sample_ops = iterations.clamp(1, 100);
+    let mut renew_timings = Vec::with_capacity(sample_ops);
+    let mut revisions = vec![1_u64; iterations];
+    for rev in revisions.iter_mut().take(active_count) {
+        *rev = 3;
+    }
+    for step in 0..sample_ops {
+        let target = step % iterations;
+        let started = Instant::now();
+        let record = plane.renew_lease(
+            &keys[target],
+            revisions[target],
+            30_000,
+            5_000 + step as u64,
+        )?;
+        renew_timings.push(started.elapsed());
+        revisions[target] = record.revision;
+    }
+    let wal_bytes = wal_diff_bytes(admin, start_lsn.as_deref());
+
+    let mut get_timings = Vec::with_capacity(sample_ops);
+    for step in 0..sample_ops {
+        let target = step % iterations;
+        let started = Instant::now();
+        let _ = plane.get(&keys[target])?;
+        get_timings.push(started.elapsed());
+    }
+
+    let mut autopause_timings = Vec::with_capacity(sample_ops);
+    for step in 0..sample_ops {
+        let started = Instant::now();
+        let _ = plane.autopause_due(20_000 + step as u64)?;
+        autopause_timings.push(started.elapsed());
+    }
+
+    let relation_bytes = schema_relation_bytes(admin, schema)?;
+    Ok(StoreBenchSummary {
+        create_p50_ms: percentile_ms(&create_timings, 50),
+        create_p95_ms: percentile_ms(&create_timings, 95),
+        renew_p50_ms: percentile_ms(&renew_timings, 50),
+        renew_p95_ms: percentile_ms(&renew_timings, 95),
+        get_p50_ms: percentile_ms(&get_timings, 50),
+        get_p95_ms: percentile_ms(&get_timings, 95),
+        autopause_p50_ms: percentile_ms(&autopause_timings, 50),
+        autopause_p95_ms: percentile_ms(&autopause_timings, 95),
+        wal_bytes,
+        relation_bytes,
+    })
+}
+
+fn print_store_result(
+    iterations: usize,
+    jsonb: &StoreBenchSummary,
+    normalized: &StoreBenchSummary,
+) {
+    let payload = json!({
+        "workload": "control-plane-postgres-store",
+        "status": "ok",
+        "iterations": iterations,
+        "jsonb": {
+            "create_p50_ms": (jsonb.create_p50_ms * 1000.0).round() / 1000.0,
+            "create_p95_ms": (jsonb.create_p95_ms * 1000.0).round() / 1000.0,
+            "renew_p50_ms": (jsonb.renew_p50_ms * 1000.0).round() / 1000.0,
+            "renew_p95_ms": (jsonb.renew_p95_ms * 1000.0).round() / 1000.0,
+            "get_p50_ms": (jsonb.get_p50_ms * 1000.0).round() / 1000.0,
+            "get_p95_ms": (jsonb.get_p95_ms * 1000.0).round() / 1000.0,
+            "autopause_p50_ms": (jsonb.autopause_p50_ms * 1000.0).round() / 1000.0,
+            "autopause_p95_ms": (jsonb.autopause_p95_ms * 1000.0).round() / 1000.0,
+            "wal_bytes": jsonb.wal_bytes,
+            "relation_bytes": jsonb.relation_bytes,
+        },
+        "normalized": {
+            "create_p50_ms": (normalized.create_p50_ms * 1000.0).round() / 1000.0,
+            "create_p95_ms": (normalized.create_p95_ms * 1000.0).round() / 1000.0,
+            "renew_p50_ms": (normalized.renew_p50_ms * 1000.0).round() / 1000.0,
+            "renew_p95_ms": (normalized.renew_p95_ms * 1000.0).round() / 1000.0,
+            "get_p50_ms": (normalized.get_p50_ms * 1000.0).round() / 1000.0,
+            "get_p95_ms": (normalized.get_p95_ms * 1000.0).round() / 1000.0,
+            "autopause_p50_ms": (normalized.autopause_p50_ms * 1000.0).round() / 1000.0,
+            "autopause_p95_ms": (normalized.autopause_p95_ms * 1000.0).round() / 1000.0,
+            "wal_bytes": normalized.wal_bytes,
+            "relation_bytes": normalized.relation_bytes,
+        },
+        "timestamp_unix_ms": SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis()),
+    });
+    println!("{payload}");
+}
+
 fn run() -> BenchmarkResult<()> {
     let Some(dsn) = env::var("MABOX_DATABASE_URL")
         .ok()
@@ -317,6 +581,26 @@ fn run() -> BenchmarkResult<()> {
     let jsonb = run_jsonb(&mut client, iterations, &audit)?;
     let normalized = normalized_rows(&mut client, iterations, &audit)?;
     print_result(iterations, audit_bytes, &jsonb, &normalized);
+
+    let jsonb_guard = SchemaGuard::create(&dsn, "jsonb")?;
+    let jsonb_store = benchmark_control_plane(
+        PostgresStore::new(jsonb_guard.scoped_dsn()),
+        &mut client,
+        &jsonb_guard.schema,
+        iterations,
+    )?;
+    drop(jsonb_guard);
+
+    let normalized_guard = SchemaGuard::create(&dsn, "norm")?;
+    let normalized_store = benchmark_control_plane(
+        NormalizedPostgresStore::new(normalized_guard.scoped_dsn()),
+        &mut client,
+        &normalized_guard.schema,
+        iterations,
+    )?;
+    drop(normalized_guard);
+
+    print_store_result(iterations, &jsonb_store, &normalized_store);
     Ok(())
 }
 

@@ -158,6 +158,10 @@ storage:
     sessionTokenKey: session-token
   existingSecret: ""
   databaseDsn: ""
+  # PostgreSQL control-plane schema: "jsonb" (single-row optimistic document,
+  # default) or "normalized" (relational tables with delta commits and indexed
+  # autopause/dispatch queries; see ADR-009).
+  databaseSchema: jsonb
   # Optional Secret holding a PEM CA bundle for external PostgreSQL TLS
   # verification (sslmode=verify-ca or verify-full).
   databaseCaSecret: ""

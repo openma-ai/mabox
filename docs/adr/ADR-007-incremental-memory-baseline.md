@@ -270,3 +270,33 @@ destroy. Four checkpoint samples had a 2.070 s median and 2.207 s inclusive
 p95. The phase p95 values were 1.218 s for memory import, 607 ms for remote
 publication, 226 ms for writable import, and 160 ms for the Firecracker
 snapshot. The successful evidence is under `target/evidence/gke-opt-http`.
+
+The follow-up two-node run used the corrected node image and disabled the
+temporary control PVC. It completed source-node failure recovery, cross-node
+restore, cross-node guest marker execution, fork restore, autopause, audit, and
+destroy. The cross-node marker returned `mabox-e2e` after restore. Its two
+checkpoint samples had a 2.323 s median and 2.352 s p95. The same run measured
+1.186 s median memory import, 658 ms median remote publication, 226 ms median
+writable import, and 166 ms median Firecracker snapshot. Restore measured
+1.520 s median memory and 1.650 s median storage on the fork path. Evidence is
+under `target/evidence/gke-opt-2b`.
+
+A subsequent single-worker `n2-standard-4` run replaced both in-cluster
+fixtures with native GCS over GKE Workload Identity and an externally managed
+Cloud SQL PostgreSQL 17 instance (`ENCRYPTED_ONLY`, `GOOGLE_MANAGED_CAS_CA`,
+`sslmode=verify-ca` with mounted server CA). The run exposed and verified fixes
+for two cloud-backend bugs: `GcsObjectStore::is_not_found` previously missed
+structured gRPC `Code::NotFound` (`NOT_FOUND` / `No such object`) errors on
+missing blobs, and `PostgresStore` did not translate `verify-ca` / `verify-full`
+for the `postgres` driver or configure OpenSSL peer/hostname verification per
+`sslmode`. With both fixes deployed, the cluster ran with only the control and
+node Pods (`in_cluster_database=false`, `in_cluster_object_store=false`,
+`database_ca_configured=true`), persisted 9 durable objects (40.82 MiB total,
+including zstd-compressed CAS layers and two manifests) to GCS, and completed
+create, exec, lease renewal, pause/resume, autopause, audit, fork restore with
+guest marker `mabox-e2e`, and destroy. Its two checkpoint samples measured
+2.277 s and 2.474 s `checkpoint_commit` (1.203 s median memory import, 693 ms
+median native GCS `remote_publish`, 232 ms median writable import, 140 ms
+median Firecracker snapshot, 9.05 ms Firecracker restore, 1.576 s memory
+restore, and 1.649 s storage restore). Evidence is under
+`target/evidence/gke-gcs-external-pg`.

@@ -27,11 +27,11 @@ For local coverage runs, install the pinned tools and LLVM support first.
 
 ```bash
 cargo install cargo-deny --version 0.19.9 --locked
-cargo install cargo-llvm-cov --version 0.6.19 --locked
+cargo install cargo-llvm-cov --version 0.9.2 --locked
 rustup component add llvm-tools-preview
 ```
 
-The coverage job uses cargo-llvm-cov 0.6.19 and requires at least 60 percent
+The coverage job uses cargo-llvm-cov 0.9.2 and requires at least 60 percent
 line coverage. The generated LCOV file is uploaded as the `mabox-coverage`
 workflow artifact.
 

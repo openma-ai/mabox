@@ -17,6 +17,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use google_cloud_gax::error::rpc::Code as GcsRpcCode;
 use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_storage::client::{Storage, StorageControl};
 use google_cloud_storage::streaming_source::StreamingSource;
@@ -1062,13 +1063,38 @@ impl GcsObjectStore {
     }
 
     fn is_not_found(error: &google_cloud_storage::Error) -> bool {
+        if error
+            .status()
+            .is_some_and(|status| status.code == GcsRpcCode::NotFound)
+        {
+            return true;
+        }
+        if error.http_status_code() == Some(404) {
+            return true;
+        }
         let message = error.to_string().to_ascii_lowercase();
-        message.contains("not found") || message.contains("code=5") || message.contains("404")
+        message.contains("not_found")
+            || message.contains("not found")
+            || message.contains("no such object")
+            || message.contains("code=5")
+            || message.contains("404")
     }
 
     fn is_precondition_failed(error: &google_cloud_storage::Error) -> bool {
+        if error.status().is_some_and(|status| {
+            matches!(
+                status.code,
+                GcsRpcCode::FailedPrecondition | GcsRpcCode::AlreadyExists
+            )
+        }) {
+            return true;
+        }
+        if error.http_status_code() == Some(412) {
+            return true;
+        }
         let message = error.to_string().to_ascii_lowercase();
         message.contains("412")
+            || message.contains("failed_precondition")
             || message.contains("precondition")
             || message.contains("conditionnotmet")
     }
@@ -4348,6 +4374,74 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn compressed_object_store_fetches_across_filesystems() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = TestDirectory::new("compressed-cross-device");
+        let temp_device = fs::metadata(&directory.path)
+            .expect("stat temp directory")
+            .dev();
+        let configured = std::env::var_os("MABOX_TEST_CROSS_DEVICE_DIR");
+        let target_dir = configured
+            .as_ref()
+            .map_or_else(|| PathBuf::from("/dev/shm"), PathBuf::from);
+        let distinct_device = fs::metadata(&target_dir)
+            .is_ok_and(|metadata| metadata.is_dir() && metadata.dev() != temp_device);
+        if !distinct_device && configured.is_none() {
+            // Linux normally exposes a tmpfs at /dev/shm. Hosts without a
+            // second writable filesystem can exercise this via the override.
+            eprintln!("skipping cross-filesystem restore: set MABOX_TEST_CROSS_DEVICE_DIR");
+            return;
+        }
+        assert!(
+            distinct_device,
+            "target directory must be on another filesystem"
+        );
+
+        let suffix = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let test_path = target_dir.join(format!(
+            "mabox-cross-device-{}-{suffix}",
+            std::process::id()
+        ));
+        match fs::create_dir(&test_path) {
+            Ok(()) => {}
+            Err(error)
+                if configured.is_none() && error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                eprintln!("skipping cross-filesystem restore: {error}");
+                return;
+            }
+            Err(error) => panic!("create cross-filesystem destination: {error}"),
+        }
+        let target = TestDirectory { path: test_path };
+
+        let inner = FilesystemObjectStore::new(directory.path.join("remote"));
+        let store = CompressedObjectStore::new(inner.clone(), 1);
+        let source = directory.path.join("source");
+        let payload = vec![0_u8; 4096];
+        fs::write(&source, &payload).expect("write source object");
+        let key = "blobs/cross-device";
+        let compressed_key = CompressedObjectStore::<FilesystemObjectStore>::compressed_key(key);
+        store.put(key, &source).expect("publish compressed object");
+        assert!(
+            inner
+                .contains(&compressed_key)
+                .expect("check compressed key")
+        );
+
+        let destination = target.path.join("restored");
+        let restored_bytes = store
+            .get(key, &destination)
+            .expect("restore across filesystems");
+        assert_eq!(restored_bytes, 4096);
+        assert_eq!(
+            fs::read(destination).expect("read restored object"),
+            payload
+        );
+    }
+
     #[test]
     fn compressed_object_store_accepts_prepared_transport_bytes() {
         let directory = TestDirectory::new("prepared-compressed-object-store");
@@ -4569,5 +4663,42 @@ mod tests {
             fs::read(restored.memory_path).expect("read target memory state"),
             b"memory-state-from-source"
         );
+    }
+
+    #[test]
+    #[allow(clippy::default_trait_access)]
+    fn gcs_error_classifiers_match_rpc_and_http_statuses() {
+        use google_cloud_gax::error::Error as GaxError;
+        use google_cloud_gax::error::rpc::Status as GaxStatus;
+
+        let rpc_not_found = GaxError::service(
+            GaxStatus::default()
+                .set_code(GcsRpcCode::NotFound)
+                .set_message("No such object: bucket/blobs/sha256/ab/cd"),
+        );
+        assert!(GcsObjectStore::is_not_found(&rpc_not_found));
+        assert!(!GcsObjectStore::is_precondition_failed(&rpc_not_found));
+
+        let http_not_found = GaxError::http(404, Default::default(), bytes::Bytes::new());
+        assert!(GcsObjectStore::is_not_found(&http_not_found));
+
+        let rpc_precondition = GaxError::service(
+            GaxStatus::default()
+                .set_code(GcsRpcCode::FailedPrecondition)
+                .set_message("At least one of the pre-conditions you specified did not hold."),
+        );
+        assert!(GcsObjectStore::is_precondition_failed(&rpc_precondition));
+        assert!(!GcsObjectStore::is_not_found(&rpc_precondition));
+
+        let http_precondition = GaxError::http(412, Default::default(), bytes::Bytes::new());
+        assert!(GcsObjectStore::is_precondition_failed(&http_precondition));
+
+        let permission_denied = GaxError::service(
+            GaxStatus::default()
+                .set_code(GcsRpcCode::PermissionDenied)
+                .set_message("Access denied"),
+        );
+        assert!(!GcsObjectStore::is_not_found(&permission_denied));
+        assert!(!GcsObjectStore::is_precondition_failed(&permission_denied));
     }
 }

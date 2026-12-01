@@ -7,6 +7,7 @@
 //! or in the single-node mode.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -740,6 +741,149 @@ impl fmt::Debug for PostgresStore {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PostgresTlsVerify {
+    None,
+    VerifyCa,
+    VerifyFull,
+}
+
+fn rewrite_uri_sslmode(dsn: &str) -> (String, Option<String>) {
+    let Some((before_query, rest)) = dsn.split_once('?') else {
+        return (dsn.to_owned(), None);
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((query, fragment)) => (query, Some(fragment)),
+        None => (rest, None),
+    };
+    let mut sslmode = None;
+    let mut rewritten_parts = Vec::new();
+    for part in query.split('&') {
+        if let Some((key, value)) = part.split_once('=')
+            && key.eq_ignore_ascii_case("sslmode")
+        {
+            let lowered = value.to_ascii_lowercase();
+            sslmode = Some(lowered.clone());
+            if matches!(lowered.as_str(), "verify-ca" | "verify-full") {
+                rewritten_parts.push("sslmode=require".to_owned());
+                continue;
+            }
+        }
+        rewritten_parts.push(part.to_owned());
+    }
+    let mut rewritten = String::with_capacity(dsn.len());
+    rewritten.push_str(before_query);
+    rewritten.push('?');
+    rewritten.push_str(&rewritten_parts.join("&"));
+    if let Some(fragment) = fragment {
+        rewritten.push('#');
+        rewritten.push_str(fragment);
+    }
+    (rewritten, sslmode)
+}
+
+fn rewrite_kv_sslmode(dsn: &str) -> (String, Option<String>) {
+    let bytes = dsn.as_bytes();
+    let mut out = String::with_capacity(dsn.len());
+    let mut sslmode = None;
+    let mut index = 0;
+
+    while index < bytes.len() {
+        let ws_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        out.push_str(&dsn[ws_start..index]);
+        if index >= bytes.len() {
+            break;
+        }
+
+        let key_start = index;
+        while index < bytes.len() && bytes[index] != b'=' && !bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        let key = &dsn[key_start..index];
+        out.push_str(key);
+
+        if index >= bytes.len() || bytes[index] != b'=' {
+            continue;
+        }
+        out.push('=');
+        index += 1;
+
+        let val_start = index;
+        let quoted = index < bytes.len() && bytes[index] == b'\'';
+        let mut unquoted = String::new();
+        if quoted {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' && index + 1 < bytes.len() {
+                    index += 1;
+                    unquoted.push(char::from(bytes[index]));
+                    index += 1;
+                } else if bytes[index] == b'\'' {
+                    index += 1;
+                    break;
+                } else {
+                    unquoted.push(char::from(bytes[index]));
+                    index += 1;
+                }
+            }
+        } else {
+            while index < bytes.len() && !bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            unquoted.push_str(&dsn[val_start..index]);
+        }
+
+        if key.eq_ignore_ascii_case("sslmode") {
+            let lowered = unquoted.to_ascii_lowercase();
+            sslmode = Some(lowered.clone());
+            if matches!(lowered.as_str(), "verify-ca" | "verify-full") {
+                if quoted {
+                    out.push_str("'require'");
+                } else {
+                    out.push_str("require");
+                }
+                continue;
+            }
+        }
+        out.push_str(&dsn[val_start..index]);
+    }
+
+    (out, sslmode)
+}
+
+fn prepare_postgres_connection(
+    dsn: &str,
+    ca_file: Option<&OsStr>,
+) -> Result<(String, PostgresTlsVerify), StoreError> {
+    let is_uri = dsn.starts_with("postgres://") || dsn.starts_with("postgresql://");
+    let (rewritten, sslmode) = if is_uri {
+        rewrite_uri_sslmode(dsn)
+    } else {
+        rewrite_kv_sslmode(dsn)
+    };
+    let verify = match sslmode.as_deref() {
+        Some("disable") => PostgresTlsVerify::None,
+        None | Some("prefer" | "require") => {
+            if ca_file.is_some() {
+                PostgresTlsVerify::VerifyCa
+            } else {
+                PostgresTlsVerify::None
+            }
+        }
+        Some("verify-ca") => PostgresTlsVerify::VerifyCa,
+        Some("verify-full") => PostgresTlsVerify::VerifyFull,
+        Some(other) => {
+            return Err(StoreError::Backend(format!(
+                "unsupported PostgreSQL sslmode={other}; use disable, prefer, require, verify-ca, or verify-full"
+            )));
+        }
+    };
+    Ok((rewritten, verify))
+}
+
 impl PostgresStore {
     /// Creates a store from a `PostgreSQL` connection string.
     #[must_use]
@@ -753,27 +897,53 @@ impl PostgresStore {
         &self.dsn
     }
 
-    fn connect(&self) -> Result<postgres::Client, StoreError> {
-        // Always provide a TLS connector. PostgreSQL's `sslmode` query
-        // parameter remains authoritative: `disable` stays plaintext for an
-        // explicitly trusted in-cluster endpoint, while `require`,
-        // `verify-ca`, and `verify-full` negotiate TLS instead of being
-        // accidentally passed to `NoTls` and failing at runtime.
+    /// Opens a `PostgreSQL` client honoring `sslmode` (`disable`, `prefer`,
+    /// `require`, `verify-ca`, `verify-full`) and optional
+    /// `MABOX_DATABASE_CA_FILE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the DSN `sslmode` is unsupported, TLS or CA setup
+    /// fails, or the `PostgreSQL` connection cannot be established.
+    pub fn connect_dsn(dsn: &str) -> Result<postgres::Client, StoreError> {
+        // `postgres` / `tokio-postgres` only parses `disable`, `prefer`, and
+        // `require` in connection strings. Translate `verify-ca` and
+        // `verify-full` to `require` for the driver while configuring OpenSSL
+        // peer and hostname/IP verification to match libpq semantics.
+        let ca_file = env::var_os("MABOX_DATABASE_CA_FILE").filter(|value| !value.is_empty());
+        let (driver_dsn, verify) = prepare_postgres_connection(dsn, ca_file.as_deref())?;
         let mut builder = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls())
             .map_err(|error| {
                 StoreError::Backend(format!("PostgreSQL TLS setup failed: {error}"))
             })?;
-        if let Some(ca_file) = env::var_os("MABOX_DATABASE_CA_FILE") {
-            builder.set_ca_file(&ca_file).map_err(|error| {
+        if let Some(ca_file) = ca_file.as_deref() {
+            builder.set_ca_file(ca_file).map_err(|error| {
                 StoreError::Backend(format!(
                     "PostgreSQL CA file {} could not be loaded: {error}",
-                    Path::new(&ca_file).display()
+                    Path::new(ca_file).display()
                 ))
             })?;
         }
-        let connector = postgres_openssl::MakeTlsConnector::new(builder.build());
-        postgres::Client::connect(&self.dsn, connector)
+        match verify {
+            PostgresTlsVerify::None => {
+                builder.set_verify(openssl::ssl::SslVerifyMode::NONE);
+            }
+            PostgresTlsVerify::VerifyCa | PostgresTlsVerify::VerifyFull => {
+                builder.set_verify(openssl::ssl::SslVerifyMode::PEER);
+            }
+        }
+        let mut connector = postgres_openssl::MakeTlsConnector::new(builder.build());
+        let verify_hostname = matches!(verify, PostgresTlsVerify::VerifyFull);
+        connector.set_callback(move |config, _| {
+            config.set_verify_hostname(verify_hostname);
+            Ok(())
+        });
+        postgres::Client::connect(&driver_dsn, connector)
             .map_err(|error| StoreError::Backend(error.to_string()))
+    }
+
+    fn connect(&self) -> Result<postgres::Client, StoreError> {
+        Self::connect_dsn(&self.dsn)
     }
 
     fn ensure_schema(client: &mut postgres::Client) -> Result<(), StoreError> {
@@ -3353,5 +3523,69 @@ mod tests {
         };
         let error = write_node_frame(&mut Vec::new(), &message).expect_err("frame is too large");
         assert!(matches!(error, NodeWireError::FrameTooLarge(_)));
+    }
+
+    #[test]
+    fn postgres_tls_rewrites_verify_modes_for_driver_and_maps_policy() {
+        let ca = OsStr::new("/etc/mabox/ca.crt");
+
+        let (uri_full, verify_full) = prepare_postgres_connection(
+            "postgresql://mabox:s3cret@34.120.1.2:5432/mabox?connect_timeout=5&sslmode=verify-full&application_name=mabox",
+            Some(ca),
+        )
+        .expect("verify-full URI should succeed");
+        assert_eq!(
+            uri_full,
+            "postgresql://mabox:s3cret@34.120.1.2:5432/mabox?connect_timeout=5&sslmode=require&application_name=mabox"
+        );
+        assert_eq!(verify_full, PostgresTlsVerify::VerifyFull);
+        assert!(uri_full.parse::<postgres::Config>().is_ok());
+
+        let (uri_ca, verify_ca) = prepare_postgres_connection(
+            "postgres://mabox@db.example/mabox?SSLMODE=VERIFY-CA",
+            Some(ca),
+        )
+        .expect("verify-ca URI should succeed");
+        assert_eq!(uri_ca, "postgres://mabox@db.example/mabox?sslmode=require");
+        assert_eq!(verify_ca, PostgresTlsVerify::VerifyCa);
+        assert!(uri_ca.parse::<postgres::Config>().is_ok());
+
+        let (kv_full, kv_verify) = prepare_postgres_connection(
+            "host=34.120.1.2 user=mabox dbname=mabox sslmode='verify-full'",
+            Some(ca),
+        )
+        .expect("verify-full key-value DSN should succeed");
+        assert_eq!(
+            kv_full,
+            "host=34.120.1.2 user=mabox dbname=mabox sslmode='require'"
+        );
+        assert_eq!(kv_verify, PostgresTlsVerify::VerifyFull);
+        assert!(kv_full.parse::<postgres::Config>().is_ok());
+
+        let (_, require_no_ca) = prepare_postgres_connection(
+            "postgresql://mabox@db.example/mabox?sslmode=require",
+            None,
+        )
+        .expect("require without CA");
+        assert_eq!(require_no_ca, PostgresTlsVerify::None);
+
+        let (_, require_with_ca) = prepare_postgres_connection(
+            "postgresql://mabox@db.example/mabox?sslmode=require",
+            Some(ca),
+        )
+        .expect("require with CA");
+        assert_eq!(require_with_ca, PostgresTlsVerify::VerifyCa);
+
+        let (_, disable_mode) = prepare_postgres_connection(
+            "postgresql://mabox@127.0.0.1/mabox?sslmode=disable",
+            Some(ca),
+        )
+        .expect("disable mode");
+        assert_eq!(disable_mode, PostgresTlsVerify::None);
+
+        let err =
+            prepare_postgres_connection("postgresql://mabox@db.example/mabox?sslmode=bogus", None)
+                .expect_err("invalid sslmode should fail");
+        assert!(err.to_string().contains("unsupported PostgreSQL sslmode"));
     }
 }

@@ -89,6 +89,14 @@ helm_chart() {
         --set-string storage.nodeRegistrationToken=ci-node-registration-token \
         --set-string storage.controlApiToken=ci-control-api-token \
         > target/helm/cloud.yaml
+    helm template mabox-cloud-external-pg deploy/helm/mabox \
+        -f deploy/helm/mabox/values.cloud.yaml \
+        --set storage.objectStore.endpoint=https://storage.googleapis.com \
+        --set storage.objectStore.provider=gcs \
+        --set postgresql.enabled=false \
+        --set-string storage.existingSecret=mabox-control-credentials \
+        --set-string storage.databaseCaSecret=mabox-database-ca \
+        > target/helm/cloud-external-pg.yaml
     helm template mabox-control deploy/helm/mabox \
         -f deploy/helm/mabox/values.control-only.yaml \
         > target/helm/control-only.yaml
@@ -113,11 +121,16 @@ helm_chart() {
         exit 1
     fi
     scripts/helm-preflight.sh target/helm/cloud.yaml
+    scripts/helm-preflight.sh target/helm/cloud-external-pg.yaml
     grep -Fq 'value: "object"' target/helm/object.yaml
     grep -Fq 'value: "https://object.example.invalid"' target/helm/object.yaml
+    grep -Fq 'name: mabox-control-credentials' target/helm/cloud-external-pg.yaml
+    grep -Fq 'name: MABOX_DATABASE_CA_FILE' target/helm/cloud-external-pg.yaml
+    grep -Fq 'secretName: mabox-database-ca' target/helm/cloud-external-pg.yaml
     if command -v kubeconform >/dev/null 2>&1; then
         kubeconform -strict -summary -kubernetes-version 1.37.1 \
-            target/helm/single-node.yaml target/helm/cloud.yaml target/helm/control-only.yaml \
+            target/helm/single-node.yaml target/helm/cloud.yaml target/helm/cloud-external-pg.yaml \
+            target/helm/control-only.yaml \
             target/helm/object.yaml
     else
         echo "kubeconform not installed; skipping Kubernetes schema validation"

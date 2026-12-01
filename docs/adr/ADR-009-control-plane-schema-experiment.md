@@ -115,6 +115,24 @@ GKE run completed the same lifecycle with no control restart. This is a
 transport and scheduling fix that preserves the existing state-machine and
 durability semantics, so it is accepted before comparing normalized SQL rows.
 
+The two-node follow-up also validates the storage boundary after the
+cross-filesystem fix. The first two-node run failed because compressed restore
+decompressed into `/tmp` and renamed into the node PVC, which returned `EXDEV`.
+The restore path now stages the decompressed file beside its destination. A
+Linux-capable regression test uses `/dev/shm` when available, and the same test
+passed between two real macOS filesystems. The corrected image completed the
+cross-node marker and fork checks in `target/evidence/gke-opt-2b`.
+
+The single-worker native-GCS plus externally managed Cloud SQL PostgreSQL 17
+lane (`db-f1-micro`, `ENCRYPTED_ONLY`, `GOOGLE_MANAGED_CAS_CA`,
+`sslmode=verify-ca` with mounted `MABOX_DATABASE_CA_FILE` via
+`storage.databaseCaSecret`) also completed end to end with zero in-cluster
+database or object-store Pods. The control server persisted 98 store revisions
+(2 sandboxes, 12 operations, 22 audit events, 11,097 serialized JSONB bytes)
+into Cloud SQL while the worker published 9 durable artifacts (40.82 MiB) to
+native GCS over GKE Workload Identity and verified the `mabox-e2e` marker after
+fork restore. Evidence is under `target/evidence/gke-gcs-external-pg`.
+
 ## Low-cost GCP validation
 
 The cloud lane is intentionally small:

@@ -109,6 +109,10 @@ spec:
                 secretKeyRef:
                   name: {{ include "mabox.controlSecretName" . }}
                   key: database-dsn
+            {{- if .Values.storage.databaseCaSecret }}
+            - name: MABOX_DATABASE_CA_FILE
+              value: /etc/mabox/database-ca/ca.crt
+            {{- end }}
             - name: MABOX_NODE_REGISTRATION_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -187,6 +191,11 @@ spec:
               mountPath: {{ .Values.control.stateDir }}
             - name: mabox-runtime
               mountPath: /run/mabox
+            {{- if .Values.storage.databaseCaSecret }}
+            - name: mabox-database-ca
+              mountPath: /etc/mabox/database-ca
+              readOnly: true
+            {{- end }}
             {{- if and .Values.artifacts.enabled .Values.artifacts.targets.control }}
             - name: mabox-artifacts
               mountPath: {{ .Values.artifacts.mountPath }}
@@ -207,6 +216,14 @@ spec:
       volumes:
         - name: mabox-runtime
           emptyDir: {}
+        {{- if .Values.storage.databaseCaSecret }}
+        - name: mabox-database-ca
+          secret:
+            secretName: {{ .Values.storage.databaseCaSecret }}
+            items:
+              - key: {{ .Values.storage.databaseCaKey }}
+                path: ca.crt
+        {{- end }}
         {{- if and .Values.artifacts.enabled .Values.artifacts.targets.control }}
         - name: mabox-artifacts
           {{- if eq .Values.artifacts.mode "image" }}

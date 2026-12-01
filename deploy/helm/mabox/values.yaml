@@ -158,6 +158,10 @@ storage:
     sessionTokenKey: session-token
   existingSecret: ""
   databaseDsn: ""
+  # Optional Secret holding a PEM CA bundle for external PostgreSQL TLS
+  # verification (sslmode=verify-ca or verify-full).
+  databaseCaSecret: ""
+  databaseCaKey: ca.crt
   objectStoreEndpoint: ""
   nodeRegistrationToken: ""
   controlApiToken: ""

@@ -148,6 +148,8 @@
         "backend": {"type": "string", "enum": ["local", "object"]},
         "existingSecret": {"type": "string"},
         "databaseDsn": {"type": "string"},
+        "databaseCaSecret": {"type": "string"},
+        "databaseCaKey": {"type": "string", "minLength": 1},
         "objectStoreEndpoint": {"type": "string"},
         "nodeRegistrationToken": {"type": "string"},
         "controlApiToken": {"type": "string"},

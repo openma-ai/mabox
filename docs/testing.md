@@ -112,6 +112,19 @@ creates a temporary Secret in the test namespace. The GitHub workflow accepts
 the same values through repository secrets. Native GCS uses the pod identity
 and skips this Secret.
 
+To pair native GCS with an externally managed PostgreSQL instance, disable the
+temporary in-cluster StatefulSet with `MABOX_USE_IN_CLUSTER_POSTGRESQL=false`.
+Provide `MABOX_DATABASE_DSN` for the run and the script creates a
+namespace-scoped Secret containing the DSN and the ephemeral control tokens.
+The DSN is not passed through Helm values or written to the evidence files.
+For a pre-created Secret, set `MABOX_DATABASE_CREDENTIALS_SECRET` instead. The
+Secret must contain `database-dsn`,
+`node-registration-token`, and `control-api-token`. The two database inputs
+are mutually exclusive. When the managed PostgreSQL endpoint uses a private CA
+(such as Cloud SQL with `verify-ca` or `verify-full`), also pass
+`MABOX_DATABASE_CA_FILE` (or a pre-created `MABOX_DATABASE_CA_SECRET`) so the
+chart mounts `MABOX_DATABASE_CA_FILE` into the control Pod.
+
 The script creates a nested-virtualization GKE Standard cluster,
 labels the worker for the cloud profile, provisions the artifact image, and
 exercises create, assign, Firecracker boot, native guest `exec`, lease renewal,

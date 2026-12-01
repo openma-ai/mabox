@@ -35,6 +35,7 @@ artifact_tag="${MABOX_ARTIFACT_IMAGE_TAG:-e2e}"
 artifact_digest="${MABOX_ARTIFACT_IMAGE_DIGEST:-}"
 node_boot_args="${MABOX_NODE_BOOT_ARGS:-}"
 use_in_cluster_object_store="${MABOX_USE_IN_CLUSTER_OBJECT_STORE:-true}"
+use_in_cluster_database="${MABOX_USE_IN_CLUSTER_POSTGRESQL:-true}"
 object_store_provider="${MABOX_OBJECT_STORE_PROVIDER:-s3}"
 object_store_bucket="${MABOX_OBJECT_STORE_BUCKET:-mabox}"
 object_store_region="${MABOX_OBJECT_STORE_REGION:-us-central1}"
@@ -43,6 +44,10 @@ object_store_credentials_secret="${MABOX_OBJECT_STORE_CREDENTIALS_SECRET:-}"
 object_store_access_key_id="${MABOX_OBJECT_STORE_ACCESS_KEY_ID:-}"
 object_store_secret_access_key="${MABOX_OBJECT_STORE_SECRET_ACCESS_KEY:-}"
 object_store_session_token="${MABOX_OBJECT_STORE_SESSION_TOKEN:-}"
+database_dsn="${MABOX_DATABASE_DSN:-}"
+database_credentials_secret="${MABOX_DATABASE_CREDENTIALS_SECRET:-}"
+database_ca_file="${MABOX_DATABASE_CA_FILE:-}"
+database_ca_secret="${MABOX_DATABASE_CA_SECRET:-}"
 e2e_lease_ttl_ms="${MABOX_E2E_LEASE_TTL_MS:-120000}"
 checkpoint_repeats="${MABOX_E2E_CHECKPOINT_REPEATS:-0}"
 precompress_import="${MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT:-false}"
@@ -61,7 +66,7 @@ fi
 # expiry test. Keep the default two-minute lease for smoke runs, but give a
 # repeat run enough time to complete its pause/resume samples and the final
 # autopause check. Callers can still set an explicit lease for policy tests.
-if [[ -z "${MABOX_E2E_LEASE_TTL_MS+x}" && "$checkpoint_repeats" -gt 0 ]]; then
+if [[ -z "${MABOX_E2E_LEASE_TTL_MS+x}" ]] && ((10#$checkpoint_repeats > 0)); then
     e2e_lease_ttl_ms=600000
 fi
 
@@ -88,6 +93,34 @@ if [[ "$object_store_provider" == gcs && "$use_in_cluster_object_store" != true 
     exit 1
 fi
 
+if [[ "$use_in_cluster_database" != true && "$use_in_cluster_database" != false ]]; then
+    echo "MABOX_USE_IN_CLUSTER_POSTGRESQL must be true or false" >&2
+    exit 1
+fi
+
+if [[ "$use_in_cluster_database" != true ]]; then
+    if [[ -n "$database_dsn" && -n "$database_credentials_secret" ]]; then
+        echo "set only one of MABOX_DATABASE_DSN and MABOX_DATABASE_CREDENTIALS_SECRET" >&2
+        exit 1
+    fi
+    if [[ -z "$database_dsn" && -z "$database_credentials_secret" ]]; then
+        echo "set MABOX_DATABASE_DSN or MABOX_DATABASE_CREDENTIALS_SECRET when MABOX_USE_IN_CLUSTER_POSTGRESQL=false" >&2
+        exit 1
+    fi
+    if [[ -n "$database_ca_file" && -n "$database_ca_secret" ]]; then
+        echo "set only one of MABOX_DATABASE_CA_FILE and MABOX_DATABASE_CA_SECRET" >&2
+        exit 1
+    fi
+    if [[ -n "$database_ca_file" ]]; then
+        [[ -s "$database_ca_file" ]] || {
+            echo "MABOX_DATABASE_CA_FILE must point to a non-empty PEM file: $database_ca_file" >&2
+            exit 1
+        }
+        database_ca_secret="${release}-database-ca"
+    fi
+    database_credentials_secret="${database_credentials_secret:-${release}-control-credentials}"
+fi
+
 if [[ -n "$object_store_access_key_id" || -n "$object_store_secret_access_key" || -n "$object_store_session_token" ]]; then
     [[ -n "$object_store_access_key_id" && -n "$object_store_secret_access_key" ]] || {
         echo "object-store access and secret keys must be provided together" >&2
@@ -97,6 +130,20 @@ if [[ -n "$object_store_access_key_id" || -n "$object_store_secret_access_key" |
         object_store_credentials_secret="${release}-object-store"
     fi
 fi
+
+summarize_checkpoints() {
+    local node_log=$1
+    local suffix=${2:-}
+    local logs=("$node_log")
+    if [[ -f "$evidence_dir/source-node-before-restart.log" ]]; then
+        logs+=("$evidence_dir/source-node-before-restart.log")
+    fi
+    local timing_log="$evidence_dir/checkpoint-timing${suffix}.log"
+    if grep -h "mabox_checkpoint_timing" "${logs[@]}" >"$timing_log"; then
+        python3 scripts/summarize-checkpoint-timings.py "$timing_log" \
+            >"$evidence_dir/checkpoint-timing-summary${suffix}.json"
+    fi
+}
 
 cleanup() {
     local status=$?
@@ -117,12 +164,7 @@ cleanup() {
             -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=node" \
             --all-containers --prefix --tail=-1 \
             >"$evidence_dir/node-logs-on-failure.txt" 2>&1 || true
-        if rg "mabox_checkpoint_timing" "$evidence_dir/node-logs-on-failure.txt" \
-            >"$evidence_dir/checkpoint-timing-on-failure.log"; then
-            python3 scripts/summarize-checkpoint-timings.py \
-                "$evidence_dir/checkpoint-timing-on-failure.log" \
-                >"$evidence_dir/checkpoint-timing-summary-on-failure.json" || true
-        fi
+        summarize_checkpoints "$evidence_dir/node-logs-on-failure.txt" "-on-failure" || true
         kubectl logs --namespace "$namespace" \
             -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=control" \
             --all-containers --prefix --tail=-1 \
@@ -245,6 +287,25 @@ if [[ "$use_in_cluster_object_store" != true && ( -n "$object_store_access_key_i
         --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 fi
 
+if [[ "$use_in_cluster_database" != true && -n "$database_dsn" ]]; then
+    # Keep the DSN in a namespace-scoped Secret instead of Helm values or
+    # evidence files. kubectl emits no Secret payload, so the DSN never enters
+    # the E2E log or rendered chart output.
+    kubectl create secret generic "$database_credentials_secret" \
+        --namespace "$namespace" \
+        --from-literal="database-dsn=$database_dsn" \
+        --from-literal="node-registration-token=$node_registration_token" \
+        --from-literal="control-api-token=$control_api_token" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+fi
+
+if [[ "$use_in_cluster_database" != true && -n "$database_ca_file" ]]; then
+    kubectl create secret generic "$database_ca_secret" \
+        --namespace "$namespace" \
+        --from-file="ca.crt=$database_ca_file" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+fi
+
 helm_args=(
     upgrade --install "$release" deploy/helm/mabox
     --namespace "$namespace" --create-namespace
@@ -252,6 +313,7 @@ helm_args=(
     --set-string "fullnameOverride=$release"
     --set-string "control.image.repository=$control_repository"
     --set-string "control.image.tag=$control_tag"
+    --set control.persistence.enabled=false
     --set-string "node.image.repository=$node_repository"
     --set-string "node.image.tag=$node_tag"
     --set-string "artifacts.image.repository=$artifact_repository"
@@ -261,10 +323,22 @@ helm_args=(
     --set-string "storage.objectStore.endpoint=$object_store_endpoint"
     --set-string "storage.objectStore.bucket=$object_store_bucket"
     --set-string "storage.objectStore.region=$object_store_region"
-    --set-string "postgresql.password=$postgres_password"
-    --set-string "storage.nodeRegistrationToken=$node_registration_token"
-    --set-string "storage.controlApiToken=$control_api_token"
 )
+if [[ "$use_in_cluster_database" == true ]]; then
+    helm_args+=(
+        --set-string "postgresql.password=$postgres_password"
+        --set-string "storage.nodeRegistrationToken=$node_registration_token"
+        --set-string "storage.controlApiToken=$control_api_token"
+    )
+else
+    helm_args+=(
+        --set postgresql.enabled=false
+        --set-string "storage.existingSecret=$database_credentials_secret"
+    )
+    if [[ -n "$database_ca_secret" ]]; then
+        helm_args+=(--set-string "storage.databaseCaSecret=$database_ca_secret")
+    fi
+fi
 if [[ "$use_in_cluster_object_store" == true ]]; then
     helm_args+=(
         --set objectStore.enabled=true
@@ -329,6 +403,8 @@ Path("$evidence_dir/benchmark-config.json").write_text(
             "memory_mib": 256,
             "object_store_provider": "$object_store_provider",
             "in_cluster_object_store": "$use_in_cluster_object_store" == "true",
+            "in_cluster_database": "$use_in_cluster_database" == "true",
+            "database_ca_configured": bool("$database_ca_secret"),
         },
         indent=2,
         sort_keys=True,
@@ -426,6 +502,8 @@ wait_observed() {
             if [[ "$observed" == "Failed" && "$expected" != "Failed" ]]; then
                 echo "sandbox $sandbox entered Failed while waiting for $expected" >&2
                 printf '%s\n' "$record" >&2
+                curl --connect-timeout 5 --max-time 15 -fsS "${api_headers[@]}" \
+                    http://127.0.0.1:18080/v1/state >"$evidence_dir/state-on-failure.json" 2>/dev/null || true
                 return 1
             fi
         fi
@@ -551,6 +629,9 @@ if [[ "$target_node" != "$source_node" ]]; then
         --field-selector "spec.nodeName=$source_node" \
         -o jsonpath='{.items[0].metadata.name}')"
     [[ -n "$source_pod" ]] || { echo "source node pod was not found" >&2; exit 1; }
+    # This Pod's timing records disappear when it is replaced.
+    kubectl logs "$source_pod" --namespace "$namespace" -c node --prefix --tail=-1 \
+        >"$evidence_dir/source-node-before-restart.log" 2>&1 || true
     kubectl delete pod "$source_pod" --namespace "$namespace" --wait=false >/dev/null
     wait_observed "$sandbox" Failed >"$evidence_dir/cross-node-failed.json"
     revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
@@ -607,7 +688,7 @@ fi
 # checkpoint and resumes the same guest before the next iteration. With
 # incremental snapshots enabled, the first checkpoint is the full base and
 # these checkpoints form the ordered diff chain used by the production path.
-for repeat in $(seq 1 "$checkpoint_repeats"); do
+for ((repeat = 1; repeat <= 10#$checkpoint_repeats; repeat++)); do
     revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
     checkpoint="repeat-$sandbox-$repeat"
     repeat_pause_body="$(python3 - "$tenant" "$sandbox" "$revision" "$checkpoint" "$repeat" <<'PY'
@@ -660,21 +741,6 @@ post_json /v1/command "$resume_body" >"$evidence_dir/autopause-resume.json"
 wait_observed "$sandbox" Running >"$evidence_dir/autopause-resumed.json"
 
 curl -fsS "${api_headers[@]}" http://127.0.0.1:18080/v1/audit >"$evidence_dir/audit.json"
-
-# Preserve worker timing records alongside the control-plane audit. The
-# command is intentionally best-effort because log retention differs between
-# Kubernetes runtimes.
-kubectl logs --namespace "$namespace" \
-    -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=node" \
-    --all-containers --prefix --tail=-1 \
-    >"$evidence_dir/node-logs.txt" 2>&1 || true
-rg "mabox_checkpoint_timing" "$evidence_dir/node-logs.txt" \
-    >"$evidence_dir/checkpoint-timing.log" || true
-if [[ -s "$evidence_dir/checkpoint-timing.log" ]]; then
-    python3 scripts/summarize-checkpoint-timings.py \
-        "$evidence_dir/checkpoint-timing.log" \
-        >"$evidence_dir/checkpoint-timing-summary.json"
-fi
 
 forked="fork-$sandbox"
 fork_now_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
@@ -741,5 +807,15 @@ PY
     post_json /v1/command "$destroy_body" >"$evidence_dir/destroy-$child.json"
     wait_observed "$child" Stopped >"$evidence_dir/stopped-$child.json"
 done
+
+kubectl logs --namespace "$namespace" \
+    -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=control" \
+    --all-containers --prefix --tail=-1 \
+    >"$evidence_dir/control-logs.txt" 2>&1 || true
+kubectl logs --namespace "$namespace" \
+    -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=node" \
+    --all-containers --prefix --tail=-1 \
+    >"$evidence_dir/node-logs.txt" 2>&1 || true
+summarize_checkpoints "$evidence_dir/node-logs.txt"
 
 echo "GKE E2E passed. Evidence: $evidence_dir"

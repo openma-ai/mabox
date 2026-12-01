@@ -9,7 +9,7 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use openssl::ssl::{SslConnector, SslMethod};
+use mabox_control::PostgresStore;
 use postgres::Client;
 use postgres::types::Json;
 use serde_json::{Value, json};
@@ -35,14 +35,9 @@ fn env_usize(name: &str, default: usize) -> usize {
 }
 
 fn connect(dsn: &str) -> BenchmarkResult<Client> {
-    // The benchmark follows the store's TLS configuration so it can be used
-    // with the same externally managed PostgreSQL service as the cloud lane.
-    let mut builder = SslConnector::builder(SslMethod::tls())?;
-    if let Some(ca_file) = env::var_os("MABOX_DATABASE_CA_FILE") {
-        builder.set_ca_file(ca_file)?;
-    }
-    let connector = postgres_openssl::MakeTlsConnector::new(builder.build());
-    Ok(Client::connect(dsn, connector)?)
+    // Reuse the store's TLS configuration so the benchmark exercises the same
+    // sslmode and CA verification behavior as the cloud control server.
+    Ok(PostgresStore::connect_dsn(dsn)?)
 }
 
 fn create_tables(client: &mut Client) -> BenchmarkResult<()> {

@@ -24,7 +24,7 @@ DSN omits an explicit `sslmode`. Use `require`, `verify-ca`, or `verify-full`
 for an external database. The in-cluster chart-generated DSN uses
 `sslmode=disable` only for the explicitly trusted private PostgreSQL service.
 Set `MABOX_DATABASE_CA_FILE` when a private CA is required by `verify-ca` or
-`verify-full`. Except for `/healthz` and `/readyz`, cloud HTTP routes require
+`verify-full` (in Helm, mount a CA Secret via `storage.databaseCaSecret`). Except for `/healthz` and `/readyz`, cloud HTTP routes require
 `Authorization: Bearer <MABOX_CONTROL_API_TOKEN>`. `FileStore` is available
 through the explicit single-node/test path and is not safe for multiple
 control replicas.

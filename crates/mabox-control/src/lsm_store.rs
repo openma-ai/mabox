@@ -1,0 +1,2977 @@
+//! Lock-free embedded LSM-tree control-plane store backed by `fjall` + `papaya`.
+//!
+//! Combines a pure-Rust, RocksDB-class LSM-tree persistence engine (`fjall` v3,
+//! eight isolated keyspaces, shared WAL journal, atomic cross-keyspace
+//! `WriteBatch`, LZ4 compression) with a lock-free concurrent in-memory index
+//! (`papaya::HashMap` + atomics).
+//!
+//! Zero `Mutex`, `RwLock`, or `Condvar` primitives exist in this module:
+//! - Point lookups and indexed queries (`get_sandbox`, `get_operation`,
+//!   `autopause_due`, `pending_node_commands`, `pending_node_execs`,
+//!   `audit_events`) are served lock-free directly from `papaya` memory tables.
+//! - Per-sandbox state transitions use lock-free compare-and-swap via
+//!   `papaya::HashMap::compute` before committing an atomic cross-keyspace LSM
+//!   `WriteBatch`.
+//! - Concurrent duplicate idempotency keys coordinate via a lock-free two-phase
+//!   atomic slot (`AtomicU8`: pending -> committed/aborted).
+
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
+use papaya::{Compute, HashMap as LockFreeMap, Operation};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    AuditEvent, ControlError, ControlState, ControlStore, CreateRequest, DesiredState,
+    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeApplyRequest,
+    NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
+    NodeExecResult, NodeId, NodeSpec, OperationKind, OperationPhase, OperationRef,
+    PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
+    PersistedOperation, PersistedSandbox, PersistedSpec, STATE_VERSION, SandboxKey, SandboxPolicy,
+    SandboxRecord, SandboxStateWire, StoreError, command_is_valid_for_state,
+    requested_audit_action, transitioned_audit_action, unix_now_ms,
+};
+
+const IDEM_PENDING: u8 = 0;
+const IDEM_COMMITTED: u8 = 1;
+const IDEM_ABORTED: u8 = 2;
+
+const META_KEY: &[u8] = b"meta";
+
+/// Durability level applied to every atomic LSM `WriteBatch` commit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LsmDurability {
+    /// Flushes WAL bytes to OS page cache on every commit (survives process crash
+    /// with maximum throughput).
+    #[default]
+    Buffered,
+    /// Calls `fdatasync` on the WAL on every commit.
+    SyncData,
+    /// Calls full `fsync` on the WAL on every commit.
+    SyncAll,
+}
+
+impl LsmDurability {
+    /// Parses `MABOX_LSM_DURABILITY` (`buffered`, `sync-data`, `sync-all`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string when the value is unrecognized.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(Self::Buffered);
+        };
+        if value.eq_ignore_ascii_case("buffered") || value.eq_ignore_ascii_case("buffer") {
+            Ok(Self::Buffered)
+        } else if value.eq_ignore_ascii_case("sync-data") || value.eq_ignore_ascii_case("sync_data")
+        {
+            Ok(Self::SyncData)
+        } else if value.eq_ignore_ascii_case("sync-all") || value.eq_ignore_ascii_case("sync_all") {
+            Ok(Self::SyncAll)
+        } else {
+            Err(format!(
+                "unsupported MABOX_LSM_DURABILITY={value}; use buffered, sync-data, or sync-all"
+            ))
+        }
+    }
+
+    const fn persist_mode(self) -> PersistMode {
+        match self {
+            Self::Buffered => PersistMode::Buffer,
+            Self::SyncData => PersistMode::SyncData,
+            Self::SyncAll => PersistMode::SyncAll,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Ordered<T> {
+    order: u64,
+    item: T,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct LsmMeta {
+    version: u32,
+    store_revision: u64,
+    next_sequence: u64,
+    order_seq: u64,
+}
+
+struct IdemSlot {
+    order: u64,
+    op_id: String,
+    state: AtomicU8,
+}
+
+impl IdemSlot {
+    fn pending(order: u64, op_id: String) -> Self {
+        Self {
+            order,
+            op_id,
+            state: AtomicU8::new(IDEM_PENDING),
+        }
+    }
+
+    fn committed(order: u64, op_id: String) -> Self {
+        Self {
+            order,
+            op_id,
+            state: AtomicU8::new(IDEM_COMMITTED),
+        }
+    }
+
+    fn wait_until_settled(&self) -> u8 {
+        let mut spins = 0_u32;
+        loop {
+            let state = self.state.load(Ordering::Acquire);
+            if state != IDEM_PENDING {
+                return state;
+            }
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+struct LsmBackend {
+    path: PathBuf,
+    durability: LsmDurability,
+    db: Database,
+    ks_meta: Keyspace,
+    ks_sandboxes: Keyspace,
+    ks_operations: Keyspace,
+    ks_idempotency: Keyspace,
+    ks_nodes: Keyspace,
+    ks_exec_requests: Keyspace,
+    ks_exec_results: Keyspace,
+    ks_audit_events: Keyspace,
+    version: AtomicU64,
+    store_revision: AtomicU64,
+    next_sequence: AtomicU64,
+    order_seq: AtomicU64,
+    sandboxes: LockFreeMap<SandboxKey, Arc<Ordered<PersistedSandbox>>>,
+    sandbox_ids: LockFreeMap<String, SandboxKey>,
+    operations: LockFreeMap<String, Arc<Ordered<PersistedOperation>>>,
+    running_ops: LockFreeMap<String, ()>,
+    autopause_candidates: LockFreeMap<SandboxKey, ()>,
+    idempotency: LockFreeMap<(String, String), Arc<IdemSlot>>,
+    nodes: LockFreeMap<String, Arc<Ordered<PersistedNode>>>,
+    exec_requests: LockFreeMap<String, Arc<Ordered<PersistedExecRequest>>>,
+    exec_results: LockFreeMap<String, Arc<Ordered<PersistedExecResult>>>,
+    audit_events: LockFreeMap<u64, Arc<AuditEvent>>,
+}
+
+impl Drop for LsmBackend {
+    fn drop(&mut self) {
+        let _ = self.write_meta_snapshot();
+        let _ = self.db.persist(PersistMode::SyncAll);
+    }
+}
+
+impl LsmBackend {
+    fn write_meta_snapshot(&self) -> Result<(), StoreError> {
+        let meta = self.current_meta();
+        let bytes = serde_json::to_vec(&meta).map_err(StoreError::Serialization)?;
+        self.ks_meta.insert(META_KEY, bytes).map_err(lsm_err)?;
+        Ok(())
+    }
+
+    fn current_meta(&self) -> LsmMeta {
+        let version = u32::try_from(self.version.load(Ordering::Acquire)).unwrap_or(STATE_VERSION);
+        LsmMeta {
+            version: if version == 0 { STATE_VERSION } else { version },
+            store_revision: self.store_revision.load(Ordering::Acquire),
+            next_sequence: self.next_sequence.load(Ordering::Acquire),
+            order_seq: self.order_seq.load(Ordering::Acquire),
+        }
+    }
+
+    fn alloc_seq(&self) -> u64 {
+        self.next_sequence.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn alloc_order(&self) -> u64 {
+        self.order_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn bump_store_revision(&self) -> u64 {
+        self.store_revision.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn sync_autopause_index(&self, key: &SandboxKey, sandbox: &PersistedSandbox) {
+        let guard = self.autopause_candidates.pin();
+        if sandbox.policy.autopause.enabled && sandbox.observed == SandboxStateWire::Running {
+            guard.insert(key.clone(), ());
+        } else {
+            guard.remove(key);
+        }
+    }
+
+    fn sync_running_op_index(&self, op: &PersistedOperation) {
+        let guard = self.running_ops.pin();
+        if op.phase == OperationPhase::Running {
+            guard.insert(op.id.clone(), ());
+        } else {
+            guard.remove(&op.id);
+        }
+    }
+
+    fn commit_batch(&self, mut batch: fjall::OwnedWriteBatch) -> Result<(), StoreError> {
+        let meta = self.current_meta();
+        let meta_bytes = serde_json::to_vec(&meta).map_err(StoreError::Serialization)?;
+        batch.insert(&self.ks_meta, META_KEY, meta_bytes);
+        batch.commit().map_err(lsm_err)
+    }
+
+    fn new_batch(&self) -> fjall::OwnedWriteBatch {
+        self.db
+            .batch()
+            .durability(Some(self.durability.persist_mode()))
+    }
+}
+
+/// Lock-free embedded LSM-tree control-plane store (`fjall` v3 + `papaya`).
+///
+/// Cloning is O(1) via an atomic `Arc` reference count; all operations execute
+/// without any mutex or reader-writer lock.
+#[derive(Clone)]
+pub struct LsmStore {
+    inner: Arc<LsmBackend>,
+}
+
+impl fmt::Debug for LsmStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LsmStore")
+            .field("path", &self.inner.path)
+            .field("durability", &self.inner.durability)
+            .field(
+                "store_revision",
+                &self.inner.store_revision.load(Ordering::Relaxed),
+            )
+            .finish()
+    }
+}
+
+impl LsmStore {
+    /// Opens or creates an embedded LSM-tree store at `dir` with default
+    /// buffered WAL durability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the directory cannot be opened or persisted
+    /// records fail to decode.
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let durability =
+            LsmDurability::parse(std::env::var("MABOX_LSM_DURABILITY").ok().as_deref())
+                .map_err(StoreError::Backend)?;
+        Self::open_with_durability(dir, durability)
+    }
+
+    /// Opens or creates an embedded LSM-tree store with explicit durability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the directory cannot be opened or persisted
+    /// records fail to decode.
+    #[allow(clippy::too_many_lines)]
+    pub fn open_with_durability(
+        dir: impl Into<PathBuf>,
+        durability: LsmDurability,
+    ) -> Result<Self, StoreError> {
+        let path = dir.into();
+        let db = Database::builder(&path).open().map_err(lsm_err)?;
+        let ks_meta = db
+            .keyspace("meta", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
+        let ks_sandboxes = db
+            .keyspace("sandboxes", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
+        let ks_operations = db
+            .keyspace("operations", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
+        let ks_idempotency = db
+            .keyspace("idempotency", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
+        let ks_nodes = db
+            .keyspace("nodes", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
+        let ks_exec_requests = db
+            .keyspace("exec_requests", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
+        let ks_exec_results = db
+            .keyspace("exec_results", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
+        let ks_audit_events = db
+            .keyspace("audit_events", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
+
+        let meta: LsmMeta = match ks_meta.get(META_KEY).map_err(lsm_err)? {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(StoreError::Serialization)?,
+            None => LsmMeta {
+                version: STATE_VERSION,
+                store_revision: 0,
+                next_sequence: 0,
+                order_seq: 0,
+            },
+        };
+
+        let sandboxes = LockFreeMap::new();
+        let sandbox_ids = LockFreeMap::new();
+        let autopause_candidates = LockFreeMap::new();
+        let operations = LockFreeMap::new();
+        let running_ops = LockFreeMap::new();
+        let idempotency = LockFreeMap::new();
+        let nodes = LockFreeMap::new();
+        let exec_requests = LockFreeMap::new();
+        let exec_results = LockFreeMap::new();
+        let audit_events = LockFreeMap::new();
+
+        let mut max_order = meta.order_seq;
+        let mut max_seq = meta.next_sequence;
+
+        {
+            let sb_g = sandboxes.pin();
+            let id_g = sandbox_ids.pin();
+            let ap_g = autopause_candidates.pin();
+            for entry in ks_sandboxes.iter() {
+                let (_, value) = entry.into_inner().map_err(lsm_err)?;
+                let ordered: Ordered<PersistedSandbox> =
+                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                max_order = max_order.max(ordered.order);
+                let sb_key = persisted_sandbox_key(&ordered.item)?;
+                if ordered.item.policy.autopause.enabled
+                    && ordered.item.observed == SandboxStateWire::Running
+                {
+                    ap_g.insert(sb_key.clone(), ());
+                }
+                id_g.insert(ordered.item.sandbox.clone(), sb_key.clone());
+                sb_g.insert(sb_key, Arc::new(ordered));
+            }
+        }
+        {
+            let op_g = operations.pin();
+            let run_g = running_ops.pin();
+            for entry in ks_operations.iter() {
+                let (_, value) = entry.into_inner().map_err(lsm_err)?;
+                let ordered: Ordered<PersistedOperation> =
+                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                max_order = max_order.max(ordered.order);
+                max_seq = max_seq.max(parse_seq_suffix(&ordered.item.id, "op-"));
+                if ordered.item.phase == OperationPhase::Running {
+                    run_g.insert(ordered.item.id.clone(), ());
+                }
+                op_g.insert(ordered.item.id.clone(), Arc::new(ordered));
+            }
+        }
+        {
+            let idem_g = idempotency.pin();
+            for entry in ks_idempotency.iter() {
+                let (_, value) = entry.into_inner().map_err(lsm_err)?;
+                let ordered: Ordered<PersistedIdempotency> =
+                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                max_order = max_order.max(ordered.order);
+                idem_g.insert(
+                    (ordered.item.tenant.clone(), ordered.item.key.clone()),
+                    Arc::new(IdemSlot::committed(
+                        ordered.order,
+                        ordered.item.operation_id,
+                    )),
+                );
+            }
+        }
+        {
+            let node_g = nodes.pin();
+            for entry in ks_nodes.iter() {
+                let (_, value) = entry.into_inner().map_err(lsm_err)?;
+                let ordered: Ordered<PersistedNode> =
+                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                max_order = max_order.max(ordered.order);
+                node_g.insert(ordered.item.id.clone(), Arc::new(ordered));
+            }
+        }
+        {
+            let req_g = exec_requests.pin();
+            for entry in ks_exec_requests.iter() {
+                let (_, value) = entry.into_inner().map_err(lsm_err)?;
+                let ordered: Ordered<PersistedExecRequest> =
+                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                max_order = max_order.max(ordered.order);
+                req_g.insert(ordered.item.operation_id.clone(), Arc::new(ordered));
+            }
+        }
+        {
+            let res_g = exec_results.pin();
+            for entry in ks_exec_results.iter() {
+                let (_, value) = entry.into_inner().map_err(lsm_err)?;
+                let ordered: Ordered<PersistedExecResult> =
+                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                max_order = max_order.max(ordered.order);
+                res_g.insert(ordered.item.operation_id.clone(), Arc::new(ordered));
+            }
+        }
+        {
+            let aud_g = audit_events.pin();
+            for entry in ks_audit_events.iter() {
+                let (key, value) = entry.into_inner().map_err(lsm_err)?;
+                let event: AuditEvent =
+                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                let order = parse_order_key(&key)?;
+                max_order = max_order.max(order);
+                max_seq = max_seq.max(parse_seq_suffix(&event.event_id, "audit-"));
+                aud_g.insert(order, Arc::new(event));
+            }
+        }
+
+        let effective_version = if meta.version == 0 {
+            STATE_VERSION
+        } else {
+            meta.version
+        };
+
+        Ok(Self {
+            inner: Arc::new(LsmBackend {
+                path,
+                durability,
+                db,
+                ks_meta,
+                ks_sandboxes,
+                ks_operations,
+                ks_idempotency,
+                ks_nodes,
+                ks_exec_requests,
+                ks_exec_results,
+                ks_audit_events,
+                version: AtomicU64::new(u64::from(effective_version)),
+                store_revision: AtomicU64::new(meta.store_revision),
+                next_sequence: AtomicU64::new(max_seq),
+                order_seq: AtomicU64::new(max_order),
+                sandboxes,
+                sandbox_ids,
+                operations,
+                running_ops,
+                autopause_candidates,
+                idempotency,
+                nodes,
+                exec_requests,
+                exec_results,
+                audit_events,
+            }),
+        })
+    }
+
+    /// Returns the filesystem directory backing this LSM store.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    /// Returns the configured durability mode.
+    #[must_use]
+    pub fn durability(&self) -> LsmDurability {
+        self.inner.durability
+    }
+
+    /// Flushes metadata and fsyncs the LSM write-ahead journal to disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the journal cannot be synced.
+    pub fn flush(&self) -> Result<(), StoreError> {
+        self.inner.write_meta_snapshot()?;
+        self.inner.db.persist(PersistMode::SyncAll).map_err(lsm_err)
+    }
+
+    /// Loads a snapshot of the complete control-plane state from the lock-free
+    /// in-memory tables sorted in deterministic insertion order.
+    ///
+    /// # Errors
+    ///
+    /// Never fails in-memory, matching [`ControlStore::load`].
+    pub fn load_state(&self) -> Result<ControlState, StoreError> {
+        let mut sandboxes: Vec<(u64, PersistedSandbox)> = self
+            .inner
+            .sandboxes
+            .pin()
+            .values()
+            .map(|entry| (entry.order, entry.item.clone()))
+            .collect();
+        sandboxes.sort_by_key(|(order, _)| *order);
+
+        let mut operations: Vec<(u64, PersistedOperation)> = self
+            .inner
+            .operations
+            .pin()
+            .values()
+            .map(|entry| (entry.order, entry.item.clone()))
+            .collect();
+        operations.sort_by_key(|(order, _)| *order);
+
+        let mut idempotency: Vec<(u64, PersistedIdempotency)> = self
+            .inner
+            .idempotency
+            .pin()
+            .iter()
+            .filter(|(_, slot)| slot.state.load(Ordering::Acquire) == IDEM_COMMITTED)
+            .map(|((tenant, key), slot)| {
+                (
+                    slot.order,
+                    PersistedIdempotency {
+                        tenant: tenant.clone(),
+                        key: key.clone(),
+                        operation_id: slot.op_id.clone(),
+                    },
+                )
+            })
+            .collect();
+        idempotency.sort_by_key(|(order, _)| *order);
+
+        let mut nodes: Vec<(u64, PersistedNode)> = self
+            .inner
+            .nodes
+            .pin()
+            .values()
+            .map(|entry| (entry.order, entry.item.clone()))
+            .collect();
+        nodes.sort_by_key(|(order, _)| *order);
+
+        let mut exec_requests: Vec<(u64, PersistedExecRequest)> = self
+            .inner
+            .exec_requests
+            .pin()
+            .values()
+            .map(|entry| (entry.order, entry.item.clone()))
+            .collect();
+        exec_requests.sort_by_key(|(order, _)| *order);
+
+        let mut exec_results: Vec<(u64, PersistedExecResult)> = self
+            .inner
+            .exec_results
+            .pin()
+            .values()
+            .map(|entry| (entry.order, entry.item.clone()))
+            .collect();
+        exec_results.sort_by_key(|(order, _)| *order);
+
+        let mut audit_events: Vec<(u64, AuditEvent)> = self
+            .inner
+            .audit_events
+            .pin()
+            .iter()
+            .map(|(&order, event)| (order, event.as_ref().clone()))
+            .collect();
+        audit_events.sort_by_key(|(order, _)| *order);
+
+        let version =
+            u32::try_from(self.inner.version.load(Ordering::Acquire)).unwrap_or(STATE_VERSION);
+        Ok(ControlState {
+            version: if version == 0 { STATE_VERSION } else { version },
+            store_revision: self.inner.store_revision.load(Ordering::Acquire),
+            sandboxes: sandboxes.into_iter().map(|(_, item)| item).collect(),
+            operations: operations.into_iter().map(|(_, item)| item).collect(),
+            idempotency: idempotency.into_iter().map(|(_, item)| item).collect(),
+            nodes: nodes.into_iter().map(|(_, item)| item).collect(),
+            exec_requests: exec_requests.into_iter().map(|(_, item)| item).collect(),
+            exec_results: exec_results.into_iter().map(|(_, item)| item).collect(),
+            audit_events: audit_events.into_iter().map(|(_, item)| item).collect(),
+            next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
+        })
+    }
+
+    /// Lock-free point lookup for one sandbox.
+    #[must_use]
+    pub fn get_sandbox_ref(&self, key: &SandboxKey) -> Option<PersistedSandbox> {
+        self.inner
+            .sandboxes
+            .pin()
+            .get(key)
+            .map(|entry| entry.item.clone())
+    }
+
+    /// Lock-free public sandbox lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NotFound`] when missing.
+    pub fn get_public_sandbox(&self, key: &SandboxKey) -> Result<SandboxRecord, ControlError> {
+        self.get_sandbox_ref(key)
+            .ok_or_else(|| ControlError::NotFound(key.clone()))?
+            .to_public()
+    }
+
+    /// Lock-free indexed query for running sandboxes due for autopause.
+    #[must_use]
+    pub fn autopause_due_items(&self, now_unix_ms: u64) -> Vec<PersistedSandbox> {
+        let sb_g = self.inner.sandboxes.pin();
+        let ap_g = self.inner.autopause_candidates.pin();
+        let mut results: Vec<(u64, PersistedSandbox)> = ap_g
+            .keys()
+            .filter_map(|key| sb_g.get(key))
+            .filter(|entry| {
+                let sb = &entry.item;
+                sb.policy.autopause.enabled
+                    && sb.observed == SandboxStateWire::Running
+                    && now_unix_ms
+                        >= sb
+                            .last_activity_unix_ms
+                            .saturating_add(sb.policy.autopause.idle_ttl_ms)
+                    && !sb.lease.is_hard_expired_at(now_unix_ms)
+            })
+            .map(|entry| (entry.order, entry.item.clone()))
+            .collect();
+        results.sort_by_key(|(order, _)| *order);
+        results.into_iter().map(|(_, sb)| sb).collect()
+    }
+
+    /// Lock-free autopause due query returning public [`SandboxRecord`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if a stored record fails to decode.
+    pub fn autopause_due_records(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<SandboxRecord>, ControlError> {
+        self.autopause_due_items(now_unix_ms)
+            .iter()
+            .map(PersistedSandbox::to_public)
+            .collect()
+    }
+
+    /// Lock-free audit log query in append order.
+    #[must_use]
+    pub fn audit_events_list(&self) -> Vec<AuditEvent> {
+        let mut events: Vec<(u64, AuditEvent)> = self
+            .inner
+            .audit_events
+            .pin()
+            .iter()
+            .map(|(&order, event)| (order, event.as_ref().clone()))
+            .collect();
+        events.sort_by_key(|(order, _)| *order);
+        events.into_iter().map(|(_, event)| event).collect()
+    }
+
+    /// Lock-free indexed lookup of pending node commands for `node`.
+    #[must_use]
+    pub fn pending_node_commands_items(
+        &self,
+        node: &NodeId,
+    ) -> Vec<(PersistedOperation, PersistedSandbox)> {
+        let run_g = self.inner.running_ops.pin();
+        let op_g = self.inner.operations.pin();
+        let sb_g = self.inner.sandboxes.pin();
+        let mut rows: Vec<(u64, PersistedOperation, PersistedSandbox)> = run_g
+            .keys()
+            .filter_map(|op_id| op_g.get(op_id))
+            .filter(|op| op.item.phase == OperationPhase::Running && op.item.command.is_some())
+            .filter_map(|op| {
+                let sb_key = persisted_op_sandbox_key(&op.item).ok()?;
+                let sb = sb_g.get(&sb_key)?;
+                (sb.item.assigned_node.as_deref() == Some(node.0.as_str()))
+                    .then(|| (op.order, op.item.clone(), sb.item.clone()))
+            })
+            .collect();
+        rows.sort_by_key(|(order, _, _)| *order);
+        rows.into_iter().map(|(_, op, sb)| (op, sb)).collect()
+    }
+
+    /// Lock-free indexed lookup of pending guest execs for `node`.
+    #[must_use]
+    pub fn pending_node_execs_items(
+        &self,
+        node: &NodeId,
+    ) -> Vec<(PersistedOperation, PersistedSandbox, PersistedExecRequest)> {
+        let run_g = self.inner.running_ops.pin();
+        let op_g = self.inner.operations.pin();
+        let sb_g = self.inner.sandboxes.pin();
+        let req_g = self.inner.exec_requests.pin();
+        let mut rows: Vec<(
+            u64,
+            PersistedOperation,
+            PersistedSandbox,
+            PersistedExecRequest,
+        )> = run_g
+            .keys()
+            .filter_map(|op_id| op_g.get(op_id))
+            .filter(|op| {
+                op.item.kind == OperationKind::Exec && op.item.phase == OperationPhase::Running
+            })
+            .filter_map(|op| {
+                let sb_key = persisted_op_sandbox_key(&op.item).ok()?;
+                let sb = sb_g.get(&sb_key)?;
+                if sb.item.assigned_node.as_deref() != Some(node.0.as_str()) {
+                    return None;
+                }
+                let req = req_g.get(&op.item.id)?;
+                Some((op.order, op.item.clone(), sb.item.clone(), req.item.clone()))
+            })
+            .collect();
+        rows.sort_by_key(|(order, _, _, _)| *order);
+        rows.into_iter()
+            .map(|(_, op, sb, req)| (op, sb, req))
+            .collect()
+    }
+
+    /// Lock-free pending commands and exec dispatches for a node poll.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if a stored sandbox spec fails to decode.
+    pub fn pending_dispatches(
+        &self,
+        node: &NodeId,
+    ) -> Result<(Vec<NodeDispatch>, Vec<NodeExecDispatch>), ControlError> {
+        let commands = self
+            .pending_node_commands_items(node)
+            .into_iter()
+            .filter_map(|(operation, sandbox)| {
+                let kind = operation.command.clone()?;
+                Some((operation, sandbox, kind))
+            })
+            .map(|(operation, sandbox, kind)| {
+                Ok(NodeDispatch {
+                    tenant: sandbox.tenant.clone(),
+                    request: NodeApplyRequest {
+                        command: NodeCommand {
+                            operation_id: operation.id,
+                            sandbox: sandbox.sandbox,
+                            generation: operation.generation,
+                            fence_token: operation.fence_token,
+                            kind,
+                        },
+                        spec: NodeSpec::from_spec_and_policy(
+                            &sandbox.spec.to_spec()?,
+                            sandbox.policy,
+                        ),
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, ControlError>>()?;
+        let execs = self
+            .pending_node_execs_items(node)
+            .into_iter()
+            .map(|(operation, sandbox, request)| NodeExecDispatch {
+                tenant: sandbox.tenant,
+                request: NodeExecRequest {
+                    operation_id: operation.id,
+                    sandbox: sandbox.sandbox,
+                    generation: operation.generation,
+                    fence_token: operation.fence_token,
+                    request: request.request,
+                },
+            })
+            .collect();
+        Ok((commands, execs))
+    }
+
+    /// Lock-free operation lookup with optional exec result.
+    #[must_use]
+    pub fn get_operation_ref(
+        &self,
+        operation_id: &str,
+    ) -> Option<(PersistedOperation, Option<PersistedExecResult>)> {
+        let op = self.inner.operations.pin().get(operation_id)?.item.clone();
+        let res = self
+            .inner
+            .exec_results
+            .pin()
+            .get(operation_id)
+            .map(|entry| entry.item.clone());
+        Some((op, res))
+    }
+
+    /// Lock-free `record_audit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when LSM persistence fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        action: &str,
+        actor: &str,
+        at_unix_ms: u64,
+        operation_id: Option<&str>,
+        details: &Value,
+    ) -> Result<AuditEvent, ControlError> {
+        let seq = self.inner.alloc_seq();
+        let order = self.inner.alloc_order();
+        let _ = self.inner.bump_store_revision();
+        let event = AuditEvent {
+            event_id: format!("audit-{seq}"),
+            at_unix_ms,
+            tenant: tenant.to_owned(),
+            sandbox: sandbox.to_owned(),
+            action: action.to_owned(),
+            actor: actor.to_owned(),
+            operation_id: operation_id.map(str::to_owned),
+            details: details.clone(),
+        };
+        let mut batch = self.inner.new_batch();
+        let bytes = serde_json::to_vec(&event).map_err(StoreError::Serialization)?;
+        batch.insert(&self.inner.ks_audit_events, format_order_key(order), bytes);
+        self.inner.commit_batch(batch)?;
+        self.inner
+            .audit_events
+            .pin()
+            .insert(order, Arc::new(event.clone()));
+        Ok(event)
+    }
+
+    /// Lock-free `heartbeat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when LSM persistence fails.
+    pub fn heartbeat(
+        &self,
+        node: &NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> Result<(), ControlError> {
+        let node_g = self.inner.nodes.pin();
+        let order = node_g
+            .get(&node.0)
+            .map_or_else(|| self.inner.alloc_order(), |existing| existing.order);
+        let persisted = Arc::new(Ordered {
+            order,
+            item: PersistedNode {
+                id: node.0.clone(),
+                last_heartbeat_unix_ms: now_unix_ms,
+                capacity_cpu,
+                capacity_memory_mib,
+            },
+        });
+        let _ = self.inner.bump_store_revision();
+        let mut batch = self.inner.new_batch();
+        let bytes = serde_json::to_vec(persisted.as_ref()).map_err(StoreError::Serialization)?;
+        batch.insert(&self.inner.ks_nodes, node.0.as_bytes(), bytes);
+        self.inner.commit_batch(batch)?;
+        node_g.insert(node.0.clone(), persisted);
+        Ok(())
+    }
+
+    /// Lock-free `create_with_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation failure, duplicate sandbox,
+    /// idempotency conflict, or persistence failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn create_with_policy(
+        &self,
+        request: &CreateRequest,
+        policy: &SandboxPolicy,
+    ) -> Result<OperationRef, ControlError> {
+        request
+            .spec
+            .validate()
+            .map_err(|error| ControlError::InvalidSpec(error.to_string()))?;
+        policy.validate()?;
+
+        let idem_key = (
+            request.key.tenant.clone(),
+            request.idempotency_key.0.clone(),
+        );
+        loop {
+            if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
+                if existing.wait_until_settled() == IDEM_ABORTED {
+                    continue;
+                }
+                let operation = self
+                    .inner
+                    .operations
+                    .pin()
+                    .get(&existing.op_id)
+                    .map(|entry| entry.item.clone())
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState("idempotency record has no operation".into())
+                    })?;
+                let sandbox = self.get_sandbox_ref(&request.key).ok_or_else(|| {
+                    ControlError::InvalidNodeState("idempotency record has no sandbox".into())
+                })?;
+                if sandbox.spec != PersistedSpec::from_spec(&request.spec)
+                    || sandbox.policy != *policy
+                {
+                    return Err(ControlError::IdempotencyConflict);
+                }
+                let _ = self.inner.bump_store_revision();
+                return build_replay_op_ref(&operation, &sandbox);
+            }
+
+            let op_seq = self.inner.alloc_seq();
+            let order = self.inner.alloc_order();
+            let op_id = format!("op-{op_seq}");
+            let slot = Arc::new(IdemSlot::pending(order, op_id.clone()));
+
+            let idem_g = self.inner.idempotency.pin();
+            if let Err(occupied) = idem_g.try_insert(idem_key.clone(), Arc::clone(&slot)) {
+                let existing = Arc::clone(occupied.current);
+                drop(idem_g);
+                if existing.wait_until_settled() == IDEM_ABORTED {
+                    continue;
+                }
+                continue;
+            }
+            drop(idem_g);
+
+            let sandbox_name = request.key.sandbox.as_str().to_owned();
+            if self
+                .inner
+                .sandbox_ids
+                .pin()
+                .try_insert(sandbox_name.clone(), request.key.clone())
+                .is_err()
+            {
+                self.abort_idem(&idem_key, &slot);
+                return Err(ControlError::AlreadyExists(request.key.clone()));
+            }
+
+            let sandbox = PersistedSandbox::new(
+                &request.key,
+                &request.spec,
+                request.now_unix_ms,
+                policy.clone(),
+            );
+            let public_sandbox = match sandbox.to_public() {
+                Ok(public) => public,
+                Err(error) => {
+                    self.inner.sandbox_ids.pin().remove(&sandbox_name);
+                    self.abort_idem(&idem_key, &slot);
+                    return Err(error);
+                }
+            };
+            let operation = PersistedOperation {
+                id: op_id.clone(),
+                kind: OperationKind::Create,
+                tenant: request.key.tenant.clone(),
+                sandbox: sandbox_name.clone(),
+                phase: OperationPhase::Pending,
+                generation: sandbox.runtime_generation,
+                fence_token: sandbox.fence_token,
+                command: None,
+                error: None,
+            };
+            let public_operation = match operation.to_public() {
+                Ok(public) => public,
+                Err(error) => {
+                    self.inner.sandbox_ids.pin().remove(&sandbox_name);
+                    self.abort_idem(&idem_key, &slot);
+                    return Err(error);
+                }
+            };
+            let audit_seq = self.inner.alloc_seq();
+            let audit = make_op_requested_audit(audit_seq, &operation);
+            let ordered_sb = Arc::new(Ordered {
+                order,
+                item: sandbox,
+            });
+            let ordered_op = Arc::new(Ordered {
+                order,
+                item: operation,
+            });
+            let ordered_idem = Ordered {
+                order,
+                item: PersistedIdempotency {
+                    tenant: request.key.tenant.clone(),
+                    key: request.idempotency_key.0.clone(),
+                    operation_id: op_id.clone(),
+                },
+            };
+
+            let _ = self.inner.bump_store_revision();
+            let mut batch = self.inner.new_batch();
+            let persist_result = (|| -> Result<(), StoreError> {
+                batch.insert(
+                    &self.inner.ks_sandboxes,
+                    sandbox_storage_key(&request.key),
+                    serde_json::to_vec(ordered_sb.as_ref()).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_operations,
+                    op_id.as_bytes(),
+                    serde_json::to_vec(ordered_op.as_ref()).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_idempotency,
+                    idem_storage_key(&request.key.tenant, &request.idempotency_key.0),
+                    serde_json::to_vec(&ordered_idem).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_audit_events,
+                    format_order_key(order),
+                    serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+                );
+                self.inner.commit_batch(batch)
+            })();
+            if let Err(error) = persist_result {
+                self.inner.sandbox_ids.pin().remove(&sandbox_name);
+                self.abort_idem(&idem_key, &slot);
+                return Err(ControlError::Store(error));
+            }
+
+            self.inner
+                .sandboxes
+                .pin()
+                .insert(request.key.clone(), Arc::clone(&ordered_sb));
+            self.inner
+                .sync_autopause_index(&request.key, &ordered_sb.item);
+            self.inner
+                .operations
+                .pin()
+                .insert(op_id.clone(), Arc::clone(&ordered_op));
+            self.inner.sync_running_op_index(&ordered_op.item);
+            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            slot.state.store(IDEM_COMMITTED, Ordering::Release);
+
+            return Ok(OperationRef {
+                operation_id: op_id,
+                sandbox: public_sandbox,
+                operation: public_operation,
+                command: None,
+                replayed: false,
+            });
+        }
+    }
+
+    /// Lock-free `renew_lease`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid extension, missing sandbox, hard
+    /// expiry, revision conflict, or persistence failure.
+    pub fn renew_lease(
+        &self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        if extension_ms == 0 {
+            return Err(ControlError::InvalidSpec(
+                "lease extension must be greater than zero".into(),
+            ));
+        }
+        let sb_g = self.inner.sandboxes.pin();
+        let compute = sb_g.compute(key.clone(), |entry| match entry {
+            None => Operation::Abort(ControlError::NotFound(key.clone())),
+            Some((_, current)) => {
+                if current.item.revision != expected_revision {
+                    return Operation::Abort(ControlError::RevisionConflict {
+                        expected: expected_revision,
+                        actual: current.item.revision,
+                    });
+                }
+                let mut updated = current.item.clone();
+                if let Err(error) = updated.lease.renew(extension_ms, now_unix_ms) {
+                    return Operation::Abort(error);
+                }
+                updated.last_activity_unix_ms = now_unix_ms;
+                updated.revision = updated.revision.saturating_add(1);
+                Operation::Insert(Arc::new(Ordered {
+                    order: current.order,
+                    item: updated,
+                }))
+            }
+        });
+
+        let (old_arc, new_arc) = match compute {
+            Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
+            Compute::Aborted(error) => return Err(error),
+            Compute::Inserted(_, _) | Compute::Removed(_, _) => {
+                return Err(ControlError::NotFound(key.clone()));
+            }
+        };
+        drop(sb_g);
+
+        let public = new_arc.item.to_public()?;
+        let _ = self.inner.bump_store_revision();
+        let mut batch = self.inner.new_batch();
+        let bytes = serde_json::to_vec(new_arc.as_ref()).map_err(StoreError::Serialization)?;
+        batch.insert(&self.inner.ks_sandboxes, sandbox_storage_key(key), bytes);
+        if let Err(error) = self.inner.commit_batch(batch) {
+            self.revert_sandbox(key, &new_arc, &old_arc);
+            return Err(ControlError::Store(error));
+        }
+        self.inner.sync_autopause_index(key, &new_arc.item);
+        Ok(public)
+    }
+
+    /// Lock-free `assign_node`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing node/sandbox, revision conflict,
+    /// idempotency conflict, or persistence failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn assign_node(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<NodeCommand, ControlError> {
+        let idem_key = (key.tenant.clone(), idempotency_key.0.clone());
+        loop {
+            if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
+                if existing.wait_until_settled() == IDEM_ABORTED {
+                    continue;
+                }
+                let operation = self
+                    .inner
+                    .operations
+                    .pin()
+                    .get(&existing.op_id)
+                    .map(|entry| entry.item.clone())
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState("idempotency record has no operation".into())
+                    })?;
+                if !matches!(
+                    operation.kind,
+                    OperationKind::Start | OperationKind::Restore
+                ) {
+                    return Err(ControlError::IdempotencyConflict);
+                }
+                let command_kind = operation.command.clone().ok_or_else(|| {
+                    ControlError::InvalidNodeState("assignment operation has no command".into())
+                })?;
+                let _ = self.inner.bump_store_revision();
+                return Ok(NodeCommand {
+                    operation_id: operation.id,
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation: operation.generation,
+                    fence_token: operation.fence_token,
+                    kind: command_kind,
+                });
+            }
+
+            let op_seq = self.inner.alloc_seq();
+            let order = self.inner.alloc_order();
+            let op_id = format!("op-{op_seq}");
+            let slot = Arc::new(IdemSlot::pending(order, op_id.clone()));
+
+            let idem_g = self.inner.idempotency.pin();
+            if let Err(occupied) = idem_g.try_insert(idem_key.clone(), Arc::clone(&slot)) {
+                let existing = Arc::clone(occupied.current);
+                drop(idem_g);
+                let _ = existing.wait_until_settled();
+                continue;
+            }
+            drop(idem_g);
+
+            if !self.inner.nodes.pin().contains_key(&node.0) {
+                self.abort_idem(&idem_key, &slot);
+                return Err(ControlError::NodeNotFound(node.clone()));
+            }
+
+            let sb_g = self.inner.sandboxes.pin();
+            let compute = sb_g.compute(key.clone(), |entry| match entry {
+                None => Operation::Abort(ControlError::NotFound(key.clone())),
+                Some((_, current)) => {
+                    if current.item.revision != expected_revision {
+                        return Operation::Abort(ControlError::RevisionConflict {
+                            expected: expected_revision,
+                            actual: current.item.revision,
+                        });
+                    }
+                    let mut updated = current.item.clone();
+                    updated.assigned_node = Some(node.0.clone());
+                    updated.observed = SandboxStateWire::Creating;
+                    updated.fence_token = updated.fence_token.saturating_add(1);
+                    updated.revision = updated.revision.saturating_add(1);
+                    Operation::Insert(Arc::new(Ordered {
+                        order: current.order,
+                        item: updated,
+                    }))
+                }
+            });
+            let (old_arc, new_arc) = match compute {
+                Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
+                Compute::Aborted(error) => {
+                    drop(sb_g);
+                    self.abort_idem(&idem_key, &slot);
+                    return Err(error);
+                }
+                Compute::Inserted(_, _) | Compute::Removed(_, _) => {
+                    drop(sb_g);
+                    self.abort_idem(&idem_key, &slot);
+                    return Err(ControlError::NotFound(key.clone()));
+                }
+            };
+            drop(sb_g);
+
+            let (operation_kind, command_kind) = new_arc.item.checkpoint.as_ref().map_or(
+                (OperationKind::Start, NodeCommandKind::Start),
+                |checkpoint| {
+                    (
+                        OperationKind::Restore,
+                        NodeCommandKind::Restore {
+                            checkpoint: checkpoint.clone(),
+                        },
+                    )
+                },
+            );
+            let generation = new_arc.item.runtime_generation;
+            let fence_token = new_arc.item.fence_token;
+            let operation = PersistedOperation {
+                id: op_id.clone(),
+                kind: operation_kind,
+                tenant: key.tenant.clone(),
+                sandbox: key.sandbox.as_str().to_owned(),
+                phase: OperationPhase::Running,
+                generation,
+                fence_token,
+                command: Some(command_kind.clone()),
+                error: None,
+            };
+            let audit_seq = self.inner.alloc_seq();
+            let audit = make_op_requested_audit(audit_seq, &operation);
+            let ordered_op = Arc::new(Ordered {
+                order,
+                item: operation,
+            });
+            let ordered_idem = Ordered {
+                order,
+                item: PersistedIdempotency {
+                    tenant: key.tenant.clone(),
+                    key: idempotency_key.0.clone(),
+                    operation_id: op_id.clone(),
+                },
+            };
+
+            let _ = self.inner.bump_store_revision();
+            let mut batch = self.inner.new_batch();
+            let persist_result = (|| -> Result<(), StoreError> {
+                batch.insert(
+                    &self.inner.ks_sandboxes,
+                    sandbox_storage_key(key),
+                    serde_json::to_vec(new_arc.as_ref()).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_operations,
+                    op_id.as_bytes(),
+                    serde_json::to_vec(ordered_op.as_ref()).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_idempotency,
+                    idem_storage_key(&key.tenant, &idempotency_key.0),
+                    serde_json::to_vec(&ordered_idem).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_audit_events,
+                    format_order_key(order),
+                    serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+                );
+                self.inner.commit_batch(batch)
+            })();
+            if let Err(error) = persist_result {
+                self.revert_sandbox(key, &new_arc, &old_arc);
+                self.abort_idem(&idem_key, &slot);
+                return Err(ControlError::Store(error));
+            }
+
+            self.inner.sync_autopause_index(key, &new_arc.item);
+            self.inner
+                .operations
+                .pin()
+                .insert(op_id.clone(), Arc::clone(&ordered_op));
+            self.inner.sync_running_op_index(&ordered_op.item);
+            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            slot.state.store(IDEM_COMMITTED, Ordering::Release);
+
+            return Ok(NodeCommand {
+                operation_id: op_id,
+                sandbox: key.sandbox.as_str().to_owned(),
+                generation,
+                fence_token,
+                kind: command_kind,
+            });
+        }
+    }
+
+    /// Lock-free `restore`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing checkpoint or assignment fails.
+    pub fn restore(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<NodeCommand, ControlError> {
+        let sandbox = self
+            .get_sandbox_ref(key)
+            .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+        if sandbox.checkpoint.is_none() {
+            return Err(ControlError::MissingCheckpoint(key.clone()));
+        }
+        self.assign_node(key, node, expected_revision, idempotency_key)
+    }
+
+    /// Lock-free node lifecycle command (`pause`, `resume`, `destroy`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid state, revision conflict,
+    /// idempotency conflict, or persistence failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn request_node_command(
+        &self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: &NodeCommandKind,
+    ) -> Result<OperationRef, ControlError> {
+        let idem_key = (key.tenant.clone(), idempotency_key.0.clone());
+        loop {
+            if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
+                if existing.wait_until_settled() == IDEM_ABORTED {
+                    continue;
+                }
+                let operation = self
+                    .inner
+                    .operations
+                    .pin()
+                    .get(&existing.op_id)
+                    .map(|entry| entry.item.clone())
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState("idempotency record has no operation".into())
+                    })?;
+                if operation.kind != kind {
+                    return Err(ControlError::IdempotencyConflict);
+                }
+                let sandbox = self
+                    .get_sandbox_ref(key)
+                    .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+                let _ = self.inner.bump_store_revision();
+                return build_replay_op_ref(&operation, &sandbox);
+            }
+
+            let op_seq = self.inner.alloc_seq();
+            let order = self.inner.alloc_order();
+            let op_id = format!("op-{op_seq}");
+            let slot = Arc::new(IdemSlot::pending(order, op_id.clone()));
+
+            let idem_g = self.inner.idempotency.pin();
+            if let Err(occupied) = idem_g.try_insert(idem_key.clone(), Arc::clone(&slot)) {
+                let existing = Arc::clone(occupied.current);
+                drop(idem_g);
+                let _ = existing.wait_until_settled();
+                continue;
+            }
+            drop(idem_g);
+
+            let sb_g = self.inner.sandboxes.pin();
+            let compute = sb_g.compute(key.clone(), |entry| match entry {
+                None => Operation::Abort(ControlError::NotFound(key.clone())),
+                Some((_, current)) => {
+                    if current.item.revision != expected_revision {
+                        return Operation::Abort(ControlError::RevisionConflict {
+                            expected: expected_revision,
+                            actual: current.item.revision,
+                        });
+                    }
+                    if !command_is_valid_for_state(command_kind, current.item.observed) {
+                        return Operation::Abort(ControlError::InvalidNodeState(
+                            "requested node operation is incompatible with observed sandbox state"
+                                .into(),
+                        ));
+                    }
+                    if current.item.assigned_node.is_none() {
+                        return Operation::Abort(ControlError::InvalidNodeState(
+                            "sandbox has not been assigned to a node".into(),
+                        ));
+                    }
+                    let mut updated = current.item.clone();
+                    updated.desired = desired;
+                    updated.revision = updated.revision.saturating_add(1);
+                    Operation::Insert(Arc::new(Ordered {
+                        order: current.order,
+                        item: updated,
+                    }))
+                }
+            });
+            let (old_arc, new_arc) = match compute {
+                Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
+                Compute::Aborted(error) => {
+                    drop(sb_g);
+                    self.abort_idem(&idem_key, &slot);
+                    return Err(error);
+                }
+                Compute::Inserted(_, _) | Compute::Removed(_, _) => {
+                    drop(sb_g);
+                    self.abort_idem(&idem_key, &slot);
+                    return Err(ControlError::NotFound(key.clone()));
+                }
+            };
+            drop(sb_g);
+
+            let public_sandbox = new_arc.item.to_public()?;
+            let generation = new_arc.item.runtime_generation;
+            let fence_token = new_arc.item.fence_token;
+            let operation = PersistedOperation {
+                id: op_id.clone(),
+                kind,
+                tenant: key.tenant.clone(),
+                sandbox: new_arc.item.sandbox.clone(),
+                phase: OperationPhase::Running,
+                generation,
+                fence_token,
+                command: Some(command_kind.clone()),
+                error: None,
+            };
+            let public_operation = operation.to_public()?;
+            let audit_seq = self.inner.alloc_seq();
+            let audit = make_op_requested_audit(audit_seq, &operation);
+            let ordered_op = Arc::new(Ordered {
+                order,
+                item: operation,
+            });
+            let ordered_idem = Ordered {
+                order,
+                item: PersistedIdempotency {
+                    tenant: key.tenant.clone(),
+                    key: idempotency_key.0.clone(),
+                    operation_id: op_id.clone(),
+                },
+            };
+
+            let _ = self.inner.bump_store_revision();
+            let mut batch = self.inner.new_batch();
+            let persist_result = (|| -> Result<(), StoreError> {
+                batch.insert(
+                    &self.inner.ks_sandboxes,
+                    sandbox_storage_key(key),
+                    serde_json::to_vec(new_arc.as_ref()).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_operations,
+                    op_id.as_bytes(),
+                    serde_json::to_vec(ordered_op.as_ref()).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_idempotency,
+                    idem_storage_key(&key.tenant, &idempotency_key.0),
+                    serde_json::to_vec(&ordered_idem).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_audit_events,
+                    format_order_key(order),
+                    serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+                );
+                self.inner.commit_batch(batch)
+            })();
+            if let Err(error) = persist_result {
+                self.revert_sandbox(key, &new_arc, &old_arc);
+                self.abort_idem(&idem_key, &slot);
+                return Err(ControlError::Store(error));
+            }
+
+            self.inner
+                .operations
+                .pin()
+                .insert(op_id.clone(), Arc::clone(&ordered_op));
+            self.inner.sync_running_op_index(&ordered_op.item);
+            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            slot.state.store(IDEM_COMMITTED, Ordering::Release);
+
+            return Ok(OperationRef {
+                operation_id: op_id.clone(),
+                sandbox: public_sandbox,
+                operation: public_operation,
+                command: Some(NodeCommand {
+                    operation_id: op_id,
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation,
+                    fence_token,
+                    kind: command_kind.clone(),
+                }),
+                replayed: false,
+            });
+        }
+    }
+
+    /// Lock-free `apply_node_event`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on mismatched sandbox/operation, stale fence,
+    /// or persistence failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_node_event(
+        &self,
+        key: &SandboxKey,
+        event: &NodeEvent,
+    ) -> Result<SandboxRecord, ControlError> {
+        if event.sandbox != key.sandbox.as_str() {
+            return Err(ControlError::InvalidNodeState(
+                "node event sandbox does not match the target".into(),
+            ));
+        }
+        let existing_op = self
+            .inner
+            .operations
+            .pin()
+            .get(&event.operation_id)
+            .cloned()
+            .ok_or_else(|| {
+                ControlError::InvalidNodeState("node event references an unknown operation".into())
+            })?;
+        if existing_op.item.tenant != key.tenant || existing_op.item.sandbox != key.sandbox.as_str()
+        {
+            return Err(ControlError::InvalidNodeState(
+                "node event operation does not belong to the target".into(),
+            ));
+        }
+
+        // Verify fence before transitioning operation phase.
+        let current_sb = self
+            .get_sandbox_ref(key)
+            .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+        if current_sb.runtime_generation != event.generation
+            || current_sb.fence_token != event.fence_token
+        {
+            return Err(ControlError::StaleFence {
+                expected_generation: current_sb.runtime_generation,
+                expected_fence: current_sb.fence_token,
+            });
+        }
+
+        let target_phase = if event.error.is_some() {
+            OperationPhase::Failed
+        } else {
+            OperationPhase::Succeeded
+        };
+        let op_g = self.inner.operations.pin();
+        let op_compute = op_g.compute(event.operation_id.clone(), |entry| match entry {
+            None => Operation::Abort(false),
+            Some((_, current)) => {
+                if current.item.phase == OperationPhase::Succeeded
+                    || current.item.phase == OperationPhase::Failed
+                {
+                    return Operation::Abort(true);
+                }
+                let mut updated = current.item.clone();
+                updated.phase = target_phase;
+                updated.error.clone_from(&event.error);
+                Operation::Insert(Arc::new(Ordered {
+                    order: current.order,
+                    item: updated,
+                }))
+            }
+        });
+        let (old_op, new_op) = match op_compute {
+            Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
+            Compute::Aborted(true) => {
+                drop(op_g);
+                let _ = self.inner.bump_store_revision();
+                return self.get_public_sandbox(key);
+            }
+            Compute::Aborted(false) | Compute::Inserted(_, _) | Compute::Removed(_, _) => {
+                return Err(ControlError::InvalidNodeState(
+                    "node event references an unknown operation".into(),
+                ));
+            }
+        };
+        drop(op_g);
+
+        let is_destroy = new_op.item.kind == OperationKind::Destroy;
+        let sb_g = self.inner.sandboxes.pin();
+        let sb_compute = sb_g.compute(key.clone(), |entry| match entry {
+            None => Operation::Abort(ControlError::NotFound(key.clone())),
+            Some((_, current)) => {
+                if current.item.runtime_generation != event.generation
+                    || current.item.fence_token != event.fence_token
+                {
+                    return Operation::Abort(ControlError::StaleFence {
+                        expected_generation: current.item.runtime_generation,
+                        expected_fence: current.item.fence_token,
+                    });
+                }
+                let mut updated = current.item.clone();
+                updated.observed = event.observed;
+                if event.checkpoint.is_some() {
+                    updated.checkpoint.clone_from(&event.checkpoint);
+                }
+                if event.observed == SandboxStateWire::Stopped && is_destroy {
+                    updated.assigned_node = None;
+                }
+                updated.revision = updated.revision.saturating_add(1);
+                Operation::Insert(Arc::new(Ordered {
+                    order: current.order,
+                    item: updated,
+                }))
+            }
+        });
+        let (old_sb, new_sb) = match sb_compute {
+            Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
+            Compute::Aborted(error) => {
+                drop(sb_g);
+                self.revert_operation(&event.operation_id, &new_op, &old_op);
+                return Err(error);
+            }
+            Compute::Inserted(_, _) | Compute::Removed(_, _) => {
+                drop(sb_g);
+                self.revert_operation(&event.operation_id, &new_op, &old_op);
+                return Err(ControlError::NotFound(key.clone()));
+            }
+        };
+        drop(sb_g);
+
+        let public = new_sb.item.to_public()?;
+        let audit_seq = self.inner.alloc_seq();
+        let order = self.inner.alloc_order();
+        let audit = make_op_transitioned_audit(audit_seq, &new_op.item);
+        let _ = self.inner.bump_store_revision();
+
+        let mut batch = self.inner.new_batch();
+        let persist_result = (|| -> Result<(), StoreError> {
+            batch.insert(
+                &self.inner.ks_operations,
+                new_op.item.id.as_bytes(),
+                serde_json::to_vec(new_op.as_ref()).map_err(StoreError::Serialization)?,
+            );
+            batch.insert(
+                &self.inner.ks_sandboxes,
+                sandbox_storage_key(key),
+                serde_json::to_vec(new_sb.as_ref()).map_err(StoreError::Serialization)?,
+            );
+            batch.insert(
+                &self.inner.ks_audit_events,
+                format_order_key(order),
+                serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+            );
+            self.inner.commit_batch(batch)
+        })();
+        if let Err(error) = persist_result {
+            self.revert_sandbox(key, &new_sb, &old_sb);
+            self.revert_operation(&event.operation_id, &new_op, &old_op);
+            return Err(ControlError::Store(error));
+        }
+
+        self.inner.sync_autopause_index(key, &new_sb.item);
+        self.inner.sync_running_op_index(&new_op.item);
+        self.inner.audit_events.pin().insert(order, Arc::new(audit));
+        Ok(public)
+    }
+
+    /// Lock-free `exec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, revision conflict, invalid state,
+    /// idempotency conflict, or persistence failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn exec(
+        &self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        request: &ExecRequest,
+    ) -> Result<ExecOperationRef, ControlError> {
+        if request.program.trim().is_empty() {
+            return Err(ControlError::InvalidSpec(
+                "exec program must not be empty".into(),
+            ));
+        }
+        let idem_key = (key.tenant.clone(), idempotency_key.0.clone());
+        loop {
+            if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
+                if existing.wait_until_settled() == IDEM_ABORTED {
+                    continue;
+                }
+                let operation = self
+                    .inner
+                    .operations
+                    .pin()
+                    .get(&existing.op_id)
+                    .map(|entry| entry.item.clone())
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState(
+                            "exec idempotency record has no operation".into(),
+                        )
+                    })?;
+                if operation.kind != OperationKind::Exec {
+                    return Err(ControlError::IdempotencyConflict);
+                }
+                let sandbox = self
+                    .get_sandbox_ref(key)
+                    .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+                let persisted = self
+                    .inner
+                    .exec_requests
+                    .pin()
+                    .get(&operation.id)
+                    .map(|entry| entry.item.clone())
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState(
+                            "exec operation has no persisted request".into(),
+                        )
+                    })?;
+                let _ = self.inner.bump_store_revision();
+                return Ok(ExecOperationRef {
+                    operation_id: operation.id.clone(),
+                    sandbox: sandbox.to_public()?,
+                    operation: operation.to_public()?,
+                    request: NodeExecRequest {
+                        operation_id: operation.id,
+                        sandbox: sandbox.sandbox,
+                        generation: operation.generation,
+                        fence_token: operation.fence_token,
+                        request: persisted.request,
+                    },
+                    replayed: true,
+                });
+            }
+
+            let op_seq = self.inner.alloc_seq();
+            let order = self.inner.alloc_order();
+            let op_id = format!("op-{op_seq}");
+            let slot = Arc::new(IdemSlot::pending(order, op_id.clone()));
+
+            let idem_g = self.inner.idempotency.pin();
+            if let Err(occupied) = idem_g.try_insert(idem_key.clone(), Arc::clone(&slot)) {
+                let existing = Arc::clone(occupied.current);
+                drop(idem_g);
+                let _ = existing.wait_until_settled();
+                continue;
+            }
+            drop(idem_g);
+
+            let sb_g = self.inner.sandboxes.pin();
+            let compute = sb_g.compute(key.clone(), |entry| match entry {
+                None => Operation::Abort(ControlError::NotFound(key.clone())),
+                Some((_, current)) => {
+                    if current.item.revision != expected_revision {
+                        return Operation::Abort(ControlError::RevisionConflict {
+                            expected: expected_revision,
+                            actual: current.item.revision,
+                        });
+                    }
+                    if current.item.observed != SandboxStateWire::Running {
+                        return Operation::Abort(ControlError::InvalidNodeState(
+                            "exec requires a running sandbox".into(),
+                        ));
+                    }
+                    if current.item.assigned_node.is_none() {
+                        return Operation::Abort(ControlError::InvalidNodeState(
+                            "sandbox has not been assigned to a node".into(),
+                        ));
+                    }
+                    let mut updated = current.item.clone();
+                    updated.last_activity_unix_ms = unix_now_ms();
+                    updated.revision = updated.revision.saturating_add(1);
+                    Operation::Insert(Arc::new(Ordered {
+                        order: current.order,
+                        item: updated,
+                    }))
+                }
+            });
+            let (old_arc, new_arc) = match compute {
+                Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
+                Compute::Aborted(error) => {
+                    drop(sb_g);
+                    self.abort_idem(&idem_key, &slot);
+                    return Err(error);
+                }
+                Compute::Inserted(_, _) | Compute::Removed(_, _) => {
+                    drop(sb_g);
+                    self.abort_idem(&idem_key, &slot);
+                    return Err(ControlError::NotFound(key.clone()));
+                }
+            };
+            drop(sb_g);
+
+            let public_sandbox = new_arc.item.to_public()?;
+            let generation = new_arc.item.runtime_generation;
+            let fence_token = new_arc.item.fence_token;
+            let operation = PersistedOperation {
+                id: op_id.clone(),
+                kind: OperationKind::Exec,
+                tenant: key.tenant.clone(),
+                sandbox: key.sandbox.as_str().to_owned(),
+                phase: OperationPhase::Running,
+                generation,
+                fence_token,
+                command: None,
+                error: None,
+            };
+            let public_operation = operation.to_public()?;
+            let exec_req = PersistedExecRequest {
+                operation_id: op_id.clone(),
+                tenant: key.tenant.clone(),
+                sandbox: key.sandbox.as_str().to_owned(),
+                request: request.clone(),
+            };
+            let audit_seq = self.inner.alloc_seq();
+            let audit = make_op_requested_audit(audit_seq, &operation);
+            let ordered_op = Arc::new(Ordered {
+                order,
+                item: operation,
+            });
+            let ordered_req = Arc::new(Ordered {
+                order,
+                item: exec_req,
+            });
+            let ordered_idem = Ordered {
+                order,
+                item: PersistedIdempotency {
+                    tenant: key.tenant.clone(),
+                    key: idempotency_key.0.clone(),
+                    operation_id: op_id.clone(),
+                },
+            };
+
+            let _ = self.inner.bump_store_revision();
+            let mut batch = self.inner.new_batch();
+            let persist_result = (|| -> Result<(), StoreError> {
+                batch.insert(
+                    &self.inner.ks_sandboxes,
+                    sandbox_storage_key(key),
+                    serde_json::to_vec(new_arc.as_ref()).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_operations,
+                    op_id.as_bytes(),
+                    serde_json::to_vec(ordered_op.as_ref()).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_exec_requests,
+                    op_id.as_bytes(),
+                    serde_json::to_vec(ordered_req.as_ref()).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_idempotency,
+                    idem_storage_key(&key.tenant, &idempotency_key.0),
+                    serde_json::to_vec(&ordered_idem).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_audit_events,
+                    format_order_key(order),
+                    serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+                );
+                self.inner.commit_batch(batch)
+            })();
+            if let Err(error) = persist_result {
+                self.revert_sandbox(key, &new_arc, &old_arc);
+                self.abort_idem(&idem_key, &slot);
+                return Err(ControlError::Store(error));
+            }
+
+            self.inner
+                .exec_requests
+                .pin()
+                .insert(op_id.clone(), Arc::clone(&ordered_req));
+            self.inner
+                .operations
+                .pin()
+                .insert(op_id.clone(), Arc::clone(&ordered_op));
+            self.inner.sync_running_op_index(&ordered_op.item);
+            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            slot.state.store(IDEM_COMMITTED, Ordering::Release);
+
+            return Ok(ExecOperationRef {
+                operation_id: op_id.clone(),
+                sandbox: public_sandbox,
+                operation: public_operation,
+                request: NodeExecRequest {
+                    operation_id: op_id,
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation,
+                    fence_token,
+                    request: request.clone(),
+                },
+                replayed: false,
+            });
+        }
+    }
+
+    /// Lock-free `apply_node_exec_result`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid operation, stale fence, or
+    /// persistence failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_node_exec_result(
+        &self,
+        key: &SandboxKey,
+        result: &NodeExecResult,
+    ) -> Result<ExecRecord, ControlError> {
+        if result.sandbox != key.sandbox.as_str() {
+            return Err(ControlError::InvalidNodeState(
+                "exec result sandbox does not match the target".into(),
+            ));
+        }
+        let op_entry = self
+            .inner
+            .operations
+            .pin()
+            .get(&result.operation_id)
+            .cloned()
+            .ok_or_else(|| {
+                ControlError::InvalidNodeState("exec result references an unknown operation".into())
+            })?;
+        if op_entry.item.kind != OperationKind::Exec
+            || op_entry.item.tenant != key.tenant
+            || op_entry.item.sandbox != key.sandbox.as_str()
+        {
+            return Err(ControlError::InvalidNodeState(
+                "exec result operation does not belong to the target".into(),
+            ));
+        }
+        if op_entry.item.generation != result.generation
+            || op_entry.item.fence_token != result.fence_token
+        {
+            return Err(ControlError::StaleFence {
+                expected_generation: op_entry.item.generation,
+                expected_fence: op_entry.item.fence_token,
+            });
+        }
+
+        let exit_code = if result.error.is_some() {
+            None
+        } else {
+            Some(result.exit_code)
+        };
+        let order = self.inner.alloc_order();
+        let persisted_res = Arc::new(Ordered {
+            order,
+            item: PersistedExecResult {
+                operation_id: result.operation_id.clone(),
+                request_id: result.request_id,
+                stdout: result.stdout.clone(),
+                stderr: result.stderr.clone(),
+                exit_code,
+                error: result.error.clone(),
+            },
+        });
+
+        let res_g = self.inner.exec_results.pin();
+        if let Err(occupied) =
+            res_g.try_insert(result.operation_id.clone(), Arc::clone(&persisted_res))
+        {
+            let existing = &occupied.current.item;
+            let record = ExecRecord {
+                operation_id: existing.operation_id.clone(),
+                request_id: existing.request_id,
+                stdout: existing.stdout.clone(),
+                stderr: existing.stderr.clone(),
+                exit_code: existing.exit_code,
+                error: existing.error.clone(),
+            };
+            drop(res_g);
+            let _ = self.inner.bump_store_revision();
+            return Ok(record);
+        }
+        drop(res_g);
+
+        let mut updated_op = op_entry.item.clone();
+        updated_op.phase = if result.error.is_some() {
+            OperationPhase::Failed
+        } else {
+            OperationPhase::Succeeded
+        };
+        updated_op.error.clone_from(&result.error);
+        let new_op = Arc::new(Ordered {
+            order: op_entry.order,
+            item: updated_op,
+        });
+        let audit_seq = self.inner.alloc_seq();
+        let audit = make_op_transitioned_audit(audit_seq, &new_op.item);
+        let _ = self.inner.bump_store_revision();
+
+        let mut batch = self.inner.new_batch();
+        let persist_result = (|| -> Result<(), StoreError> {
+            batch.insert(
+                &self.inner.ks_exec_results,
+                result.operation_id.as_bytes(),
+                serde_json::to_vec(persisted_res.as_ref()).map_err(StoreError::Serialization)?,
+            );
+            batch.insert(
+                &self.inner.ks_operations,
+                new_op.item.id.as_bytes(),
+                serde_json::to_vec(new_op.as_ref()).map_err(StoreError::Serialization)?,
+            );
+            batch.insert(
+                &self.inner.ks_audit_events,
+                format_order_key(order),
+                serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+            );
+            self.inner.commit_batch(batch)
+        })();
+        if let Err(error) = persist_result {
+            self.inner.exec_results.pin().remove(&result.operation_id);
+            return Err(ControlError::Store(error));
+        }
+
+        self.inner
+            .operations
+            .pin()
+            .insert(new_op.item.id.clone(), Arc::clone(&new_op));
+        self.inner.sync_running_op_index(&new_op.item);
+        self.inner.audit_events.pin().insert(order, Arc::new(audit));
+        Ok(ExecRecord {
+            operation_id: result.operation_id.clone(),
+            request_id: result.request_id,
+            stdout: result.stdout.clone(),
+            stderr: result.stderr.clone(),
+            exit_code,
+            error: result.error.clone(),
+        })
+    }
+
+    /// Lock-free `fork`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing source/checkpoint, duplicate child,
+    /// or persistence failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn fork(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> Result<OperationRef, ControlError> {
+        let idem_key = (child.tenant.clone(), idempotency_key.0.clone());
+        loop {
+            if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
+                if existing.wait_until_settled() == IDEM_ABORTED {
+                    continue;
+                }
+                let operation = self
+                    .inner
+                    .operations
+                    .pin()
+                    .get(&existing.op_id)
+                    .map(|entry| entry.item.clone())
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState(
+                            "fork idempotency record has no operation".into(),
+                        )
+                    })?;
+                let sandbox = self.get_sandbox_ref(child).ok_or_else(|| {
+                    ControlError::InvalidNodeState("fork idempotency record has no sandbox".into())
+                })?;
+                let _ = self.inner.bump_store_revision();
+                return build_replay_op_ref(&operation, &sandbox);
+            }
+
+            let op_seq = self.inner.alloc_seq();
+            let order = self.inner.alloc_order();
+            let op_id = format!("op-{op_seq}");
+            let slot = Arc::new(IdemSlot::pending(order, op_id.clone()));
+
+            let idem_g = self.inner.idempotency.pin();
+            if let Err(occupied) = idem_g.try_insert(idem_key.clone(), Arc::clone(&slot)) {
+                let existing = Arc::clone(occupied.current);
+                drop(idem_g);
+                let _ = existing.wait_until_settled();
+                continue;
+            }
+            drop(idem_g);
+
+            let child_name = child.sandbox.as_str().to_owned();
+            if self
+                .inner
+                .sandbox_ids
+                .pin()
+                .try_insert(child_name.clone(), child.clone())
+                .is_err()
+            {
+                self.abort_idem(&idem_key, &slot);
+                return Err(ControlError::AlreadyExists(child.clone()));
+            }
+
+            let Some(source_record) = self.get_sandbox_ref(source) else {
+                self.inner.sandbox_ids.pin().remove(&child_name);
+                self.abort_idem(&idem_key, &slot);
+                return Err(ControlError::NotFound(source.clone()));
+            };
+            let Some(checkpoint) = source_record.checkpoint.clone() else {
+                self.inner.sandbox_ids.pin().remove(&child_name);
+                self.abort_idem(&idem_key, &slot);
+                return Err(ControlError::MissingCheckpoint(source.clone()));
+            };
+
+            let mut child_record = source_record;
+            child.tenant.clone_into(&mut child_record.tenant);
+            child_name.clone_into(&mut child_record.sandbox);
+            child_record.observed = SandboxStateWire::Creating;
+            child_record.desired = DesiredState::Running;
+            child_record.runtime_generation = child_record.runtime_generation.saturating_add(1);
+            child_record.fence_token = 0;
+            child_record.assigned_node = None;
+            child_record.revision = 1;
+            child_record.checkpoint = Some(checkpoint);
+            let spec = match child_record.spec.to_spec() {
+                Ok(spec) => spec,
+                Err(error) => {
+                    self.inner.sandbox_ids.pin().remove(&child_name);
+                    self.abort_idem(&idem_key, &slot);
+                    return Err(error);
+                }
+            };
+            child_record.lease = LeaseRecord::from_spec(&spec, now_unix_ms);
+            child_record.last_activity_unix_ms = now_unix_ms;
+            let public_sandbox = match child_record.to_public() {
+                Ok(public) => public,
+                Err(error) => {
+                    self.inner.sandbox_ids.pin().remove(&child_name);
+                    self.abort_idem(&idem_key, &slot);
+                    return Err(error);
+                }
+            };
+
+            let operation = PersistedOperation {
+                id: op_id.clone(),
+                kind: OperationKind::Fork,
+                tenant: child.tenant.clone(),
+                sandbox: child_name.clone(),
+                phase: OperationPhase::Succeeded,
+                generation: child_record.runtime_generation,
+                fence_token: 0,
+                command: None,
+                error: None,
+            };
+            let public_operation = operation.to_public()?;
+            let audit_seq = self.inner.alloc_seq();
+            let audit = make_op_requested_audit(audit_seq, &operation);
+            let ordered_sb = Arc::new(Ordered {
+                order,
+                item: child_record,
+            });
+            let ordered_op = Arc::new(Ordered {
+                order,
+                item: operation,
+            });
+            let ordered_idem = Ordered {
+                order,
+                item: PersistedIdempotency {
+                    tenant: child.tenant.clone(),
+                    key: idempotency_key.0.clone(),
+                    operation_id: op_id.clone(),
+                },
+            };
+
+            let _ = self.inner.bump_store_revision();
+            let mut batch = self.inner.new_batch();
+            let persist_result = (|| -> Result<(), StoreError> {
+                batch.insert(
+                    &self.inner.ks_sandboxes,
+                    sandbox_storage_key(child),
+                    serde_json::to_vec(ordered_sb.as_ref()).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_operations,
+                    op_id.as_bytes(),
+                    serde_json::to_vec(ordered_op.as_ref()).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_idempotency,
+                    idem_storage_key(&child.tenant, &idempotency_key.0),
+                    serde_json::to_vec(&ordered_idem).map_err(StoreError::Serialization)?,
+                );
+                batch.insert(
+                    &self.inner.ks_audit_events,
+                    format_order_key(order),
+                    serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+                );
+                self.inner.commit_batch(batch)
+            })();
+            if let Err(error) = persist_result {
+                self.inner.sandbox_ids.pin().remove(&child_name);
+                self.abort_idem(&idem_key, &slot);
+                return Err(ControlError::Store(error));
+            }
+
+            self.inner
+                .sandboxes
+                .pin()
+                .insert(child.clone(), Arc::clone(&ordered_sb));
+            self.inner.sync_autopause_index(child, &ordered_sb.item);
+            self.inner
+                .operations
+                .pin()
+                .insert(op_id.clone(), Arc::clone(&ordered_op));
+            self.inner.sync_running_op_index(&ordered_op.item);
+            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            slot.state.store(IDEM_COMMITTED, Ordering::Release);
+
+            return Ok(OperationRef {
+                operation_id: op_id,
+                sandbox: public_sandbox,
+                operation: public_operation,
+                command: None,
+                replayed: false,
+            });
+        }
+    }
+
+    /// Lock-free `reconcile_node_restart`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when LSM persistence fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn reconcile_node_restart(&self, node: &NodeId) -> Result<u64, ControlError> {
+        let candidate_keys: Vec<SandboxKey> = self
+            .inner
+            .sandboxes
+            .pin()
+            .iter()
+            .filter(|(_, entry)| {
+                entry.item.assigned_node.as_deref() == Some(node.0.as_str())
+                    && !matches!(
+                        entry.item.observed,
+                        SandboxStateWire::Stopped | SandboxStateWire::Failed
+                    )
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        let mut affected = HashSet::new();
+        let mut batch = self.inner.new_batch();
+        let sb_g = self.inner.sandboxes.pin();
+        for key in candidate_keys {
+            let compute = sb_g.compute(key.clone(), |entry| match entry {
+                Some((_, current))
+                    if current.item.assigned_node.as_deref() == Some(node.0.as_str())
+                        && !matches!(
+                            current.item.observed,
+                            SandboxStateWire::Stopped | SandboxStateWire::Failed
+                        ) =>
+                {
+                    let mut updated = current.item.clone();
+                    updated.observed = SandboxStateWire::Failed;
+                    updated.desired = DesiredState::Stopped;
+                    updated.assigned_node = None;
+                    updated.runtime_generation = updated.runtime_generation.saturating_add(1);
+                    updated.fence_token = updated.fence_token.saturating_add(1);
+                    updated.revision = updated.revision.saturating_add(1);
+                    Operation::Insert(Arc::new(Ordered {
+                        order: current.order,
+                        item: updated,
+                    }))
+                }
+                _ => Operation::Abort(()),
+            });
+            if let Compute::Updated { new, .. } = compute {
+                self.inner.sync_autopause_index(&key, &new.1.item);
+                let bytes =
+                    serde_json::to_vec(new.1.as_ref()).map_err(StoreError::Serialization)?;
+                batch.insert(&self.inner.ks_sandboxes, sandbox_storage_key(&key), bytes);
+                affected.insert((key.tenant.clone(), key.sandbox.as_str().to_owned()));
+            }
+        }
+        drop(sb_g);
+
+        if !affected.is_empty() {
+            let mut matching_ops: Vec<(u64, String)> = self
+                .inner
+                .operations
+                .pin()
+                .values()
+                .filter(|entry| {
+                    matches!(
+                        entry.item.phase,
+                        OperationPhase::Pending | OperationPhase::Running
+                    ) && affected.contains(&(entry.item.tenant.clone(), entry.item.sandbox.clone()))
+                })
+                .map(|entry| (entry.order, entry.item.id.clone()))
+                .collect();
+            matching_ops.sort_by_key(|(order, _)| *order);
+
+            let op_g = self.inner.operations.pin();
+            let aud_g = self.inner.audit_events.pin();
+            for (_, op_id) in matching_ops {
+                let compute = op_g.compute(op_id.clone(), |entry| match entry {
+                    Some((_, current))
+                        if matches!(
+                            current.item.phase,
+                            OperationPhase::Pending | OperationPhase::Running
+                        ) =>
+                    {
+                        let mut updated = current.item.clone();
+                        updated.phase = OperationPhase::Failed;
+                        updated.error = Some("node agent restarted before runtime reattach".into());
+                        Operation::Insert(Arc::new(Ordered {
+                            order: current.order,
+                            item: updated,
+                        }))
+                    }
+                    _ => Operation::Abort(()),
+                });
+                if let Compute::Updated { new, .. } = compute {
+                    self.inner.sync_running_op_index(&new.1.item);
+                    let op_bytes =
+                        serde_json::to_vec(new.1.as_ref()).map_err(StoreError::Serialization)?;
+                    batch.insert(&self.inner.ks_operations, op_id.as_bytes(), op_bytes);
+                    let audit_seq = self.inner.alloc_seq();
+                    let audit_order = self.inner.alloc_order();
+                    let audit = make_op_transitioned_audit(audit_seq, &new.1.item);
+                    let aud_bytes =
+                        serde_json::to_vec(&audit).map_err(StoreError::Serialization)?;
+                    batch.insert(
+                        &self.inner.ks_audit_events,
+                        format_order_key(audit_order),
+                        aud_bytes,
+                    );
+                    aud_g.insert(audit_order, Arc::new(audit));
+                }
+            }
+        }
+
+        let _ = self.inner.bump_store_revision();
+        self.inner.commit_batch(batch)?;
+        Ok(affected.len() as u64)
+    }
+
+    /// Lock-free `reconcile_autopause`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when pausing a candidate fails.
+    pub fn reconcile_autopause(&self, now_unix_ms: u64) -> Result<Vec<OperationRef>, ControlError> {
+        let candidates = self.autopause_due_records(now_unix_ms)?;
+        let mut operations = Vec::new();
+        for sandbox in candidates {
+            if sandbox.assigned_node.is_none() {
+                continue;
+            }
+            let grace_deadline = sandbox
+                .last_activity_unix_ms
+                .saturating_add(sandbox.policy.autopause.idle_ttl_ms)
+                .saturating_add(sandbox.policy.autopause.grace_period_ms);
+            if now_unix_ms < grace_deadline {
+                continue;
+            }
+            let checkpoint_id = format!(
+                "autopause-{}-{}",
+                sandbox.key.sandbox, sandbox.last_activity_unix_ms
+            );
+            let idempotency_key = IdempotencyKey::new(format!(
+                "autopause-{}-{}",
+                sandbox.key.sandbox, sandbox.last_activity_unix_ms
+            ))?;
+            operations.push(self.request_node_command(
+                &sandbox.key,
+                sandbox.revision,
+                &idempotency_key,
+                OperationKind::Snapshot,
+                DesiredState::Paused,
+                &NodeCommandKind::Snapshot { checkpoint_id },
+            )?);
+        }
+        Ok(operations)
+    }
+
+    fn abort_idem(&self, key: &(String, String), slot: &Arc<IdemSlot>) {
+        let _ = self
+            .inner
+            .idempotency
+            .pin()
+            .remove_if(key, |_, current| Arc::ptr_eq(current, slot));
+        slot.state.store(IDEM_ABORTED, Ordering::Release);
+    }
+
+    fn revert_sandbox(
+        &self,
+        key: &SandboxKey,
+        expected: &Arc<Ordered<PersistedSandbox>>,
+        previous: &Arc<Ordered<PersistedSandbox>>,
+    ) {
+        let _ = self.inner.sandboxes.pin().compute(key.clone(), |entry| {
+            if entry.is_some_and(|(_, cur)| Arc::ptr_eq(cur, expected)) {
+                Operation::Insert(Arc::clone(previous))
+            } else {
+                Operation::Abort(())
+            }
+        });
+    }
+
+    fn revert_operation(
+        &self,
+        op_id: &str,
+        expected: &Arc<Ordered<PersistedOperation>>,
+        previous: &Arc<Ordered<PersistedOperation>>,
+    ) {
+        let _ = self
+            .inner
+            .operations
+            .pin()
+            .compute(op_id.to_owned(), |entry| {
+                if entry.is_some_and(|(_, cur)| Arc::ptr_eq(cur, expected)) {
+                    Operation::Insert(Arc::clone(previous))
+                } else {
+                    Operation::Abort(())
+                }
+            });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn replace_full_state(
+        &self,
+        expected_revision: u64,
+        state: &ControlState,
+        allow_initial_insert: bool,
+    ) -> Result<(), StoreError> {
+        let current_rev = self.inner.store_revision.load(Ordering::Acquire);
+        let initial_empty = allow_initial_insert && current_rev == 0;
+        let cas_expected = if initial_empty { 0 } else { expected_revision };
+        if self
+            .inner
+            .store_revision
+            .compare_exchange(
+                cas_expected,
+                state.store_revision,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(StoreError::Conflict);
+        }
+
+        let effective_version = if state.version == 0 {
+            STATE_VERSION
+        } else {
+            state.version
+        };
+        self.inner
+            .version
+            .store(u64::from(effective_version), Ordering::Release);
+        self.inner
+            .next_sequence
+            .fetch_max(state.next_sequence, Ordering::AcqRel);
+
+        let mut batch = self.inner.new_batch();
+
+        // Clear removed keys from each keyspace and rebuild memory tables atomically.
+        let mut next_sb_keys = HashSet::with_capacity(state.sandboxes.len());
+        let sb_g = self.inner.sandboxes.pin();
+        let id_g = self.inner.sandbox_ids.pin();
+        let ap_g = self.inner.autopause_candidates.pin();
+        for (idx, sb) in state.sandboxes.iter().enumerate() {
+            let order = (idx as u64) + 1;
+            let key = persisted_sandbox_key(sb)?;
+            next_sb_keys.insert(key.clone());
+            let ordered = Arc::new(Ordered {
+                order,
+                item: sb.clone(),
+            });
+            let bytes = serde_json::to_vec(ordered.as_ref()).map_err(StoreError::Serialization)?;
+            batch.insert(&self.inner.ks_sandboxes, sandbox_storage_key(&key), bytes);
+            sb_g.insert(key.clone(), ordered);
+            id_g.insert(sb.sandbox.clone(), key.clone());
+            if sb.policy.autopause.enabled && sb.observed == SandboxStateWire::Running {
+                ap_g.insert(key, ());
+            } else {
+                ap_g.remove(&key);
+            }
+        }
+        let stale_sb_keys: Vec<SandboxKey> = sb_g
+            .keys()
+            .filter(|k| !next_sb_keys.contains(*k))
+            .cloned()
+            .collect();
+        for stale in stale_sb_keys {
+            batch.remove(&self.inner.ks_sandboxes, sandbox_storage_key(&stale));
+            sb_g.remove(&stale);
+            id_g.remove(stale.sandbox.as_str());
+            ap_g.remove(&stale);
+        }
+
+        let mut next_op_ids = HashSet::with_capacity(state.operations.len());
+        let op_g = self.inner.operations.pin();
+        let run_g = self.inner.running_ops.pin();
+        for (idx, op) in state.operations.iter().enumerate() {
+            let order = (idx as u64) + 1;
+            next_op_ids.insert(op.id.clone());
+            let ordered = Arc::new(Ordered {
+                order,
+                item: op.clone(),
+            });
+            let bytes = serde_json::to_vec(ordered.as_ref()).map_err(StoreError::Serialization)?;
+            batch.insert(&self.inner.ks_operations, op.id.as_bytes(), bytes);
+            op_g.insert(op.id.clone(), ordered);
+            if op.phase == OperationPhase::Running {
+                run_g.insert(op.id.clone(), ());
+            } else {
+                run_g.remove(&op.id);
+            }
+        }
+        let stale_ops: Vec<String> = op_g
+            .keys()
+            .filter(|id| !next_op_ids.contains(*id))
+            .cloned()
+            .collect();
+        for stale in stale_ops {
+            batch.remove(&self.inner.ks_operations, stale.as_bytes());
+            op_g.remove(&stale);
+            run_g.remove(&stale);
+        }
+
+        let mut next_idem_keys = HashSet::with_capacity(state.idempotency.len());
+        let idem_g = self.inner.idempotency.pin();
+        for (idx, idem) in state.idempotency.iter().enumerate() {
+            let order = (idx as u64) + 1;
+            let k = (idem.tenant.clone(), idem.key.clone());
+            next_idem_keys.insert(k.clone());
+            let ordered = Ordered {
+                order,
+                item: idem.clone(),
+            };
+            let bytes = serde_json::to_vec(&ordered).map_err(StoreError::Serialization)?;
+            batch.insert(
+                &self.inner.ks_idempotency,
+                idem_storage_key(&idem.tenant, &idem.key),
+                bytes,
+            );
+            idem_g.insert(
+                k,
+                Arc::new(IdemSlot::committed(order, idem.operation_id.clone())),
+            );
+        }
+        let stale_idem: Vec<(String, String)> = idem_g
+            .keys()
+            .filter(|k| !next_idem_keys.contains(*k))
+            .cloned()
+            .collect();
+        for (tenant, key) in stale_idem {
+            batch.remove(&self.inner.ks_idempotency, idem_storage_key(&tenant, &key));
+            idem_g.remove(&(tenant, key));
+        }
+
+        let mut next_node_ids = HashSet::with_capacity(state.nodes.len());
+        let node_g = self.inner.nodes.pin();
+        for (idx, node) in state.nodes.iter().enumerate() {
+            let order = (idx as u64) + 1;
+            next_node_ids.insert(node.id.clone());
+            let ordered = Arc::new(Ordered {
+                order,
+                item: node.clone(),
+            });
+            let bytes = serde_json::to_vec(ordered.as_ref()).map_err(StoreError::Serialization)?;
+            batch.insert(&self.inner.ks_nodes, node.id.as_bytes(), bytes);
+            node_g.insert(node.id.clone(), ordered);
+        }
+        let stale_nodes: Vec<String> = node_g
+            .keys()
+            .filter(|id| !next_node_ids.contains(*id))
+            .cloned()
+            .collect();
+        for stale in stale_nodes {
+            batch.remove(&self.inner.ks_nodes, stale.as_bytes());
+            node_g.remove(&stale);
+        }
+
+        let mut next_req_ids = HashSet::with_capacity(state.exec_requests.len());
+        let req_g = self.inner.exec_requests.pin();
+        for (idx, req) in state.exec_requests.iter().enumerate() {
+            let order = (idx as u64) + 1;
+            next_req_ids.insert(req.operation_id.clone());
+            let ordered = Arc::new(Ordered {
+                order,
+                item: req.clone(),
+            });
+            let bytes = serde_json::to_vec(ordered.as_ref()).map_err(StoreError::Serialization)?;
+            batch.insert(
+                &self.inner.ks_exec_requests,
+                req.operation_id.as_bytes(),
+                bytes,
+            );
+            req_g.insert(req.operation_id.clone(), ordered);
+        }
+        let stale_reqs: Vec<String> = req_g
+            .keys()
+            .filter(|id| !next_req_ids.contains(*id))
+            .cloned()
+            .collect();
+        for stale in stale_reqs {
+            batch.remove(&self.inner.ks_exec_requests, stale.as_bytes());
+            req_g.remove(&stale);
+        }
+
+        let mut next_exec_result_ids = HashSet::with_capacity(state.exec_results.len());
+        let exec_result_guard = self.inner.exec_results.pin();
+        for (idx, res) in state.exec_results.iter().enumerate() {
+            let order = (idx as u64) + 1;
+            next_exec_result_ids.insert(res.operation_id.clone());
+            let ordered = Arc::new(Ordered {
+                order,
+                item: res.clone(),
+            });
+            let bytes = serde_json::to_vec(ordered.as_ref()).map_err(StoreError::Serialization)?;
+            batch.insert(
+                &self.inner.ks_exec_results,
+                res.operation_id.as_bytes(),
+                bytes,
+            );
+            exec_result_guard.insert(res.operation_id.clone(), ordered);
+        }
+        let stale_exec_results: Vec<String> = exec_result_guard
+            .keys()
+            .filter(|id| !next_exec_result_ids.contains(*id))
+            .cloned()
+            .collect();
+        for stale in stale_exec_results {
+            batch.remove(&self.inner.ks_exec_results, stale.as_bytes());
+            exec_result_guard.remove(&stale);
+        }
+
+        let aud_g = self.inner.audit_events.pin();
+        let existing_audit_orders: Vec<u64> = aud_g.keys().copied().collect();
+        let mut next_audit_orders = HashSet::with_capacity(state.audit_events.len());
+        for (idx, event) in state.audit_events.iter().enumerate() {
+            let order = (idx as u64) + 1;
+            next_audit_orders.insert(order);
+            let bytes = serde_json::to_vec(event).map_err(StoreError::Serialization)?;
+            batch.insert(&self.inner.ks_audit_events, format_order_key(order), bytes);
+            aud_g.insert(order, Arc::new(event.clone()));
+        }
+        for stale in existing_audit_orders {
+            if !next_audit_orders.contains(&stale) {
+                batch.remove(&self.inner.ks_audit_events, format_order_key(stale));
+                aud_g.remove(&stale);
+            }
+        }
+
+        let max_len = [
+            state.sandboxes.len(),
+            state.operations.len(),
+            state.idempotency.len(),
+            state.nodes.len(),
+            state.exec_requests.len(),
+            state.exec_results.len(),
+            state.audit_events.len(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0) as u64;
+        self.inner.order_seq.fetch_max(max_len, Ordering::AcqRel);
+        self.inner.commit_batch(batch)
+    }
+}
+
+impl ControlStore for LsmStore {
+    fn load(&self) -> Result<ControlState, StoreError> {
+        self.load_state()
+    }
+
+    fn save(&mut self, state: &ControlState) -> Result<(), StoreError> {
+        self.replace_full_state(state.store_revision.saturating_sub(1), state, true)
+    }
+
+    fn commit(&mut self, before: &ControlState, after: &ControlState) -> Result<(), StoreError> {
+        self.replace_full_state(before.store_revision, after, false)
+    }
+
+    fn get_sandbox(&self, key: &SandboxKey) -> Result<Option<PersistedSandbox>, StoreError> {
+        Ok(self.get_sandbox_ref(key))
+    }
+
+    fn autopause_due(&self, now_unix_ms: u64) -> Result<Vec<PersistedSandbox>, StoreError> {
+        Ok(self.autopause_due_items(now_unix_ms))
+    }
+
+    fn audit_events(&self) -> Result<Vec<AuditEvent>, StoreError> {
+        Ok(self.audit_events_list())
+    }
+
+    fn pending_node_commands(
+        &self,
+        node: &NodeId,
+    ) -> Result<Vec<(PersistedOperation, PersistedSandbox)>, StoreError> {
+        Ok(self.pending_node_commands_items(node))
+    }
+
+    fn pending_node_execs(
+        &self,
+        node: &NodeId,
+    ) -> Result<Vec<(PersistedOperation, PersistedSandbox, PersistedExecRequest)>, StoreError> {
+        Ok(self.pending_node_execs_items(node))
+    }
+
+    fn get_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<(PersistedOperation, Option<PersistedExecResult>)>, StoreError> {
+        Ok(self.get_operation_ref(operation_id))
+    }
+
+    fn check_ready(&self) -> Result<(), StoreError> {
+        let _ = self.inner.ks_meta.get(META_KEY).map_err(lsm_err)?;
+        Ok(())
+    }
+
+    fn try_record_audit(
+        &mut self,
+        tenant: &str,
+        sandbox: &str,
+        action: &str,
+        actor: &str,
+        at_unix_ms: u64,
+        operation_id: Option<&str>,
+        details: &Value,
+    ) -> Result<Option<AuditEvent>, ControlError> {
+        Self::record_audit(
+            self,
+            tenant,
+            sandbox,
+            action,
+            actor,
+            at_unix_ms,
+            operation_id,
+            details,
+        )
+        .map(Some)
+    }
+
+    fn try_create_with_policy(
+        &mut self,
+        request: &CreateRequest,
+        policy: &SandboxPolicy,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        Self::create_with_policy(self, request, policy).map(Some)
+    }
+
+    fn try_heartbeat(
+        &mut self,
+        node: &NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> Result<Option<()>, ControlError> {
+        Self::heartbeat(self, node, capacity_cpu, capacity_memory_mib, now_unix_ms).map(Some)
+    }
+
+    fn try_exec(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        request: &ExecRequest,
+    ) -> Result<Option<ExecOperationRef>, ControlError> {
+        Self::exec(self, key, expected_revision, idempotency_key, request).map(Some)
+    }
+
+    fn try_apply_node_exec_result(
+        &mut self,
+        key: &SandboxKey,
+        result: &NodeExecResult,
+    ) -> Result<Option<ExecRecord>, ControlError> {
+        Self::apply_node_exec_result(self, key, result).map(Some)
+    }
+
+    fn try_reconcile_node_restart(&mut self, node: &NodeId) -> Result<Option<u64>, ControlError> {
+        Self::reconcile_node_restart(self, node).map(Some)
+    }
+
+    fn try_assign_node(
+        &mut self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<Option<NodeCommand>, ControlError> {
+        Self::assign_node(self, key, node, expected_revision, idempotency_key).map(Some)
+    }
+
+    fn try_apply_node_event(
+        &mut self,
+        key: &SandboxKey,
+        event: &NodeEvent,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        Self::apply_node_event(self, key, event).map(Some)
+    }
+
+    fn try_request_node_command(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: &NodeCommandKind,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        Self::request_node_command(
+            self,
+            key,
+            expected_revision,
+            idempotency_key,
+            kind,
+            desired,
+            command_kind,
+        )
+        .map(Some)
+    }
+
+    fn try_renew_lease(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        Self::renew_lease(self, key, expected_revision, extension_ms, now_unix_ms).map(Some)
+    }
+
+    fn try_fork(
+        &mut self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        Self::fork(self, source, child, idempotency_key, now_unix_ms).map(Some)
+    }
+}
+
+fn lsm_err(error: impl fmt::Display) -> StoreError {
+    StoreError::Backend(format!("LSM store error: {error}"))
+}
+
+fn sandbox_storage_key(key: &SandboxKey) -> Vec<u8> {
+    let mut out = Vec::with_capacity(key.tenant.len() + 1 + key.sandbox.as_str().len());
+    out.extend_from_slice(key.tenant.as_bytes());
+    out.push(0);
+    out.extend_from_slice(key.sandbox.as_str().as_bytes());
+    out
+}
+
+fn idem_storage_key(tenant: &str, key: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(tenant.len() + 1 + key.len());
+    out.extend_from_slice(tenant.as_bytes());
+    out.push(0);
+    out.extend_from_slice(key.as_bytes());
+    out
+}
+
+fn format_order_key(order: u64) -> [u8; 8] {
+    order.to_be_bytes()
+}
+
+fn parse_order_key(bytes: &[u8]) -> Result<u64, StoreError> {
+    let array: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| StoreError::Backend("invalid LSM audit order key length".into()))?;
+    Ok(u64::from_be_bytes(array))
+}
+
+fn parse_seq_suffix(id: &str, prefix: &str) -> u64 {
+    id.strip_prefix(prefix)
+        .and_then(|rest| rest.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn persisted_sandbox_key(sb: &PersistedSandbox) -> Result<SandboxKey, StoreError> {
+    let id = mabox_core::SandboxId::new(sb.sandbox.clone())
+        .map_err(|error| StoreError::Backend(format!("invalid stored sandbox id: {error}")))?;
+    SandboxKey::new(sb.tenant.clone(), id)
+        .map_err(|error| StoreError::Backend(format!("invalid stored sandbox key: {error}")))
+}
+
+fn persisted_op_sandbox_key(op: &PersistedOperation) -> Result<SandboxKey, StoreError> {
+    let id = mabox_core::SandboxId::new(op.sandbox.clone())
+        .map_err(|error| StoreError::Backend(format!("invalid stored sandbox id: {error}")))?;
+    SandboxKey::new(op.tenant.clone(), id)
+        .map_err(|error| StoreError::Backend(format!("invalid stored sandbox key: {error}")))
+}
+
+fn make_op_requested_audit(seq: u64, operation: &PersistedOperation) -> AuditEvent {
+    AuditEvent {
+        event_id: format!("audit-{seq}"),
+        at_unix_ms: unix_now_ms(),
+        tenant: operation.tenant.clone(),
+        sandbox: operation.sandbox.clone(),
+        action: requested_audit_action(operation.kind),
+        actor: "control-plane".into(),
+        operation_id: Some(operation.id.clone()),
+        details: json!({"phase": operation.phase}),
+    }
+}
+
+fn make_op_transitioned_audit(seq: u64, operation: &PersistedOperation) -> AuditEvent {
+    AuditEvent {
+        event_id: format!("audit-{seq}"),
+        at_unix_ms: unix_now_ms(),
+        tenant: operation.tenant.clone(),
+        sandbox: operation.sandbox.clone(),
+        action: transitioned_audit_action(operation.kind),
+        actor: "control-plane".into(),
+        operation_id: Some(operation.id.clone()),
+        details: json!({"phase": operation.phase, "error": operation.error}),
+    }
+}
+
+fn build_replay_op_ref(
+    operation: &PersistedOperation,
+    sandbox: &PersistedSandbox,
+) -> Result<OperationRef, ControlError> {
+    Ok(OperationRef {
+        operation_id: operation.id.clone(),
+        sandbox: sandbox.to_public()?,
+        operation: operation.to_public()?,
+        command: operation.command.as_ref().map(|kind| NodeCommand {
+            operation_id: operation.id.clone(),
+            sandbox: sandbox.sandbox.clone(),
+            generation: operation.generation,
+            fence_token: operation.fence_token,
+            kind: kind.clone(),
+        }),
+        replayed: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsm_store_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<LsmStore>();
+    }
+
+    #[test]
+    fn lsm_durability_parses_all_modes_and_rejects_unknown() {
+        assert_eq!(
+            LsmDurability::parse(None).expect("default"),
+            LsmDurability::Buffered
+        );
+        assert_eq!(
+            LsmDurability::parse(Some("buffered")).expect("buffered"),
+            LsmDurability::Buffered
+        );
+        assert_eq!(
+            LsmDurability::parse(Some("sync-data")).expect("sync-data"),
+            LsmDurability::SyncData
+        );
+        assert_eq!(
+            LsmDurability::parse(Some("sync_all")).expect("sync_all"),
+            LsmDurability::SyncAll
+        );
+        assert!(LsmDurability::parse(Some("none")).is_err());
+    }
+}

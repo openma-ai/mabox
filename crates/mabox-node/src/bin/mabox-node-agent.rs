@@ -692,8 +692,10 @@ fn runtime_from_storage_backend(
                 )
             })?;
             let backend = if let Some(root) = endpoint.strip_prefix("file://") {
-                Arc::new(ObjectArtifactBackend::new(FilesystemObjectStore::new(root)))
-                    as Arc<dyn mabox_storage::ArtifactBackend>
+                Arc::new(
+                    ObjectArtifactBackend::new(FilesystemObjectStore::new(root))
+                        .with_positive_existence_cache(),
+                ) as Arc<dyn mabox_storage::ArtifactBackend>
             } else {
                 let provider = env::var("MABOX_OBJECT_STORE_PROVIDER").map_err(|_| {
                     io::Error::new(
@@ -724,10 +726,10 @@ fn runtime_from_storage_backend(
                         } else {
                             store
                         };
-                        Arc::new(ObjectArtifactBackend::new(store))
+                        Arc::new(ObjectArtifactBackend::new(store).with_positive_existence_cache())
                             as Arc<dyn mabox_storage::ArtifactBackend>
                     } else {
-                        Arc::new(ObjectArtifactBackend::new(store))
+                        Arc::new(ObjectArtifactBackend::new(store).with_positive_existence_cache())
                             as Arc<dyn mabox_storage::ArtifactBackend>
                     }
                 } else {
@@ -752,10 +754,10 @@ fn runtime_from_storage_backend(
                         } else {
                             store
                         };
-                        Arc::new(ObjectArtifactBackend::new(store))
+                        Arc::new(ObjectArtifactBackend::new(store).with_positive_existence_cache())
                             as Arc<dyn mabox_storage::ArtifactBackend>
                     } else {
-                        Arc::new(ObjectArtifactBackend::new(store))
+                        Arc::new(ObjectArtifactBackend::new(store).with_positive_existence_cache())
                             as Arc<dyn mabox_storage::ArtifactBackend>
                     }
                 }

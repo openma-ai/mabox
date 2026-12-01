@@ -1,29 +1,50 @@
-//! Native control-only HTTP server.
+//! Lock-free native control-only HTTP server.
 //!
 //! This binary owns durable control metadata and node fencing. It does not
 //! start Firecracker or execute workload commands itself. Guest execution is
 //! durably queued here and carried out by a fenced node agent.
+//!
+//! Concurrency architecture (zero `Mutex`/`RwLock`/`Condvar`):
+//! - Asynchronous HTTP/1.1 keep-alive server built on `tokio` + `hyper` 1.x.
+//! - `NormalizedPostgresStore` (`MABOX_DATABASE_SCHEMA=normalized`) runs
+//!   directly on Tokio tasks via `deadpool-postgres` prepared statements and
+//!   optimistic MVCC SQL CAS.
+//! - `LsmStore` (`MABOX_DATABASE_SCHEMA=lsm|rocksdb`) runs directly on Tokio
+//!   tasks via `papaya` lock-free concurrent maps + `fjall` LSM-tree batches.
+//! - Legacy `FileStore` and JSONB `PostgresStore` run behind a lock-free
+//!   bounded `tokio::sync::mpsc` actor channel without mutexes.
 
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use mabox_control::{
-    ControlError, ControlPlane, ControlStore, CreateRequest, ExecRequest, FileStore,
-    IdempotencyKey, NodeEvent, NodeExecResult, NodeId, NodeSpec, NormalizedPostgresStore,
-    PostgresStore, SandboxKey, SandboxPolicy,
+    ControlError, ControlPlane, ControlStore, CreateRequest, DesiredState, ExecRequest, FileStore,
+    IdempotencyKey, LsmDurability, LsmStore, NodeCommandKind, NodeEvent, NodeExecResult, NodeId,
+    NodeSpec, NormalizedPostgresStore, OperationKind, PostgresStore, SandboxKey, SandboxPolicy,
 };
 use mabox_core::SandboxId;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const LEGACY_CHANNEL_CAPACITY: usize = 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -177,6 +198,7 @@ enum DatabaseSchema {
     #[default]
     Jsonb,
     Normalized,
+    Lsm,
 }
 
 impl DatabaseSchema {
@@ -188,27 +210,27 @@ impl DatabaseSchema {
             Ok(Self::Jsonb)
         } else if value.eq_ignore_ascii_case("normalized") {
             Ok(Self::Normalized)
+        } else if value.eq_ignore_ascii_case("lsm") || value.eq_ignore_ascii_case("rocksdb") {
+            Ok(Self::Lsm)
         } else {
             Err(format!(
-                "unsupported MABOX_DATABASE_SCHEMA={value}; use jsonb or normalized"
+                "unsupported MABOX_DATABASE_SCHEMA={value}; use jsonb, normalized, or lsm"
             ))
         }
     }
 }
 
 #[derive(Debug)]
-enum ServerStore {
+enum LegacyStore {
     File(FileStore),
     Postgres(PostgresStore),
-    NormalizedPostgres(Box<NormalizedPostgresStore>),
 }
 
-impl ControlStore for ServerStore {
+impl ControlStore for LegacyStore {
     fn load(&self) -> Result<mabox_control::ControlState, mabox_control::StoreError> {
         match self {
             Self::File(store) => store.load(),
             Self::Postgres(store) => store.load(),
-            Self::NormalizedPostgres(store) => store.load(),
         }
     }
 
@@ -219,101 +241,6 @@ impl ControlStore for ServerStore {
         match self {
             Self::File(store) => store.save(state),
             Self::Postgres(store) => store.save(state),
-            Self::NormalizedPostgres(store) => store.save(state),
-        }
-    }
-
-    fn commit(
-        &mut self,
-        before: &mabox_control::ControlState,
-        after: &mabox_control::ControlState,
-    ) -> Result<(), mabox_control::StoreError> {
-        match self {
-            Self::File(store) => store.commit(before, after),
-            Self::Postgres(store) => store.commit(before, after),
-            Self::NormalizedPostgres(store) => store.commit(before, after),
-        }
-    }
-
-    fn get_sandbox(
-        &self,
-        key: &SandboxKey,
-    ) -> Result<Option<mabox_control::PersistedSandbox>, mabox_control::StoreError> {
-        match self {
-            Self::File(store) => store.get_sandbox(key),
-            Self::Postgres(store) => store.get_sandbox(key),
-            Self::NormalizedPostgres(store) => store.get_sandbox(key),
-        }
-    }
-
-    fn autopause_due(
-        &self,
-        now_unix_ms: u64,
-    ) -> Result<Vec<mabox_control::PersistedSandbox>, mabox_control::StoreError> {
-        match self {
-            Self::File(store) => store.autopause_due(now_unix_ms),
-            Self::Postgres(store) => store.autopause_due(now_unix_ms),
-            Self::NormalizedPostgres(store) => store.autopause_due(now_unix_ms),
-        }
-    }
-
-    fn audit_events(&self) -> Result<Vec<mabox_control::AuditEvent>, mabox_control::StoreError> {
-        match self {
-            Self::File(store) => store.audit_events(),
-            Self::Postgres(store) => store.audit_events(),
-            Self::NormalizedPostgres(store) => store.audit_events(),
-        }
-    }
-
-    fn pending_node_commands(
-        &self,
-        node: &NodeId,
-    ) -> Result<
-        Vec<(
-            mabox_control::PersistedOperation,
-            mabox_control::PersistedSandbox,
-        )>,
-        mabox_control::StoreError,
-    > {
-        match self {
-            Self::File(store) => store.pending_node_commands(node),
-            Self::Postgres(store) => store.pending_node_commands(node),
-            Self::NormalizedPostgres(store) => store.pending_node_commands(node),
-        }
-    }
-
-    fn pending_node_execs(
-        &self,
-        node: &NodeId,
-    ) -> Result<
-        Vec<(
-            mabox_control::PersistedOperation,
-            mabox_control::PersistedSandbox,
-            mabox_control::PersistedExecRequest,
-        )>,
-        mabox_control::StoreError,
-    > {
-        match self {
-            Self::File(store) => store.pending_node_execs(node),
-            Self::Postgres(store) => store.pending_node_execs(node),
-            Self::NormalizedPostgres(store) => store.pending_node_execs(node),
-        }
-    }
-
-    fn get_operation(
-        &self,
-        operation_id: &str,
-    ) -> Result<
-        Option<(
-            mabox_control::PersistedOperation,
-            Option<mabox_control::PersistedExecResult>,
-        )>,
-        mabox_control::StoreError,
-    > {
-        match self {
-            Self::File(store) => store.get_operation(operation_id),
-            Self::Postgres(store) => store.get_operation(operation_id),
-            Self::NormalizedPostgres(store) => store.get_operation(operation_id),
         }
     }
 
@@ -321,13 +248,91 @@ impl ControlStore for ServerStore {
         match self {
             Self::File(store) => store.check_ready(),
             Self::Postgres(store) => store.check_ready(),
-            Self::NormalizedPostgres(store) => store.check_ready(),
         }
     }
 }
 
-struct ControlServer {
-    plane: ControlPlane<ServerStore>,
+struct LegacyRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+    reply: oneshot::Sender<HttpResponse>,
+}
+
+#[derive(Clone)]
+struct LegacyActor {
+    kind: &'static str,
+    sender: mpsc::Sender<LegacyRequest>,
+}
+
+impl fmt::Debug for LegacyActor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LegacyActor")
+            .field("store", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LegacyActor {
+    fn spawn(store: LegacyStore, config: ServerConfig) -> Result<Self, String> {
+        let kind = match &store {
+            LegacyStore::File(_) => "FileStore",
+            LegacyStore::Postgres(_) => "PostgresStore",
+        };
+        let (sender, mut receiver) = mpsc::channel::<LegacyRequest>(LEGACY_CHANNEL_CAPACITY);
+        std::thread::Builder::new()
+            .name(format!("mabox-legacy-{kind}"))
+            .spawn(move || {
+                let mut worker = LegacyWorker {
+                    plane: ControlPlane::new(store),
+                    config,
+                };
+                while let Some(request) = receiver.blocking_recv() {
+                    let response =
+                        worker.dispatch_authorized(&request.method, &request.path, &request.body);
+                    let _ = request.reply.send(response);
+                }
+            })
+            .map_err(|error| format!("failed to spawn control store actor: {error}"))?;
+        Ok(Self { kind, sender })
+    }
+
+    async fn dispatch_async(&self, method: &str, path: &str, body: Vec<u8>) -> HttpResponse {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let req = LegacyRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            body,
+            reply: reply_tx,
+        };
+        if self.sender.send(req).await.is_err() {
+            return HttpResponse::error(503, "control store worker unavailable");
+        }
+        reply_rx
+            .await
+            .unwrap_or_else(|_| HttpResponse::error(503, "control store worker terminated"))
+    }
+
+    fn dispatch_blocking(&self, method: &str, path: &str, body: Vec<u8>) -> HttpResponse {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let req = LegacyRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            body,
+            reply: reply_tx,
+        };
+        if self.sender.blocking_send(req).is_err() {
+            return HttpResponse::error(503, "control store worker unavailable");
+        }
+        reply_rx
+            .blocking_recv()
+            .unwrap_or_else(|_| HttpResponse::error(503, "control store worker terminated"))
+    }
+}
+
+#[derive(Clone)]
+struct ServerConfig {
     api_token: Option<String>,
     require_api_token: bool,
     node_registration_token: Option<String>,
@@ -336,40 +341,9 @@ struct ControlServer {
     artifact_rootfs: PathBuf,
 }
 
-impl fmt::Debug for ControlServer {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ControlServer")
-            .field("plane", &self.plane)
-            .field("api_token", &self.api_token.as_ref().map(|_| "[REDACTED]"))
-            .field("require_api_token", &self.require_api_token)
-            .field(
-                "node_registration_token",
-                &self.node_registration_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field(
-                "require_node_registration_token",
-                &self.require_node_registration_token,
-            )
-            .field("cloud_only", &self.cloud_only)
-            .field("artifact_rootfs", &self.artifact_rootfs)
-            .finish()
-    }
-}
-
-impl ControlServer {
-    #[allow(dead_code)]
-    fn new(state_path: impl Into<PathBuf>) -> Self {
-        Self::with_store_mode(ServerStore::File(FileStore::new(state_path)), false, None)
-    }
-
-    fn with_store_mode(
-        store: ServerStore,
-        cloud_only: bool,
-        artifact_rootfs: Option<PathBuf>,
-    ) -> Self {
+impl ServerConfig {
+    fn from_mode(cloud_only: bool, artifact_rootfs: Option<PathBuf>) -> Self {
         Self {
-            plane: ControlPlane::new(store),
             api_token: env::var("MABOX_CONTROL_API_TOKEN")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
@@ -382,6 +356,98 @@ impl ControlServer {
             artifact_rootfs: artifact_rootfs
                 .or_else(|| env::var_os("MABOX_ARTIFACT_ROOTFS").map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("/rootfs.ext4")),
+        }
+    }
+
+    fn validate_create_spec(&self, spec: &NodeSpec) -> Result<(), ControlError> {
+        if !self.cloud_only {
+            return Ok(());
+        }
+        let expected = self.artifact_rootfs.to_string_lossy();
+        if spec.image_ref != expected {
+            return Err(ControlError::InvalidSpec(format!(
+                "cloud profile only accepts the controlled artifact rootfs {expected}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn node_token_valid(&self, token: Option<&str>) -> bool {
+        if self.require_node_registration_token {
+            return self
+                .node_registration_token
+                .as_deref()
+                .is_some_and(|expected| token == Some(expected));
+        }
+        match self.node_registration_token.as_deref() {
+            Some(expected) => token == Some(expected),
+            None => true,
+        }
+    }
+
+    fn api_token_valid(&self, authorization: Option<&str>) -> bool {
+        let Some(expected) = self.api_token.as_deref() else {
+            return false;
+        };
+        authorization
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|provided| provided == expected)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ServerBackend {
+    NormalizedPostgres(NormalizedPostgresStore),
+    Lsm(LsmStore),
+    Legacy(LegacyActor),
+}
+
+#[derive(Clone)]
+struct ControlServer {
+    backend: ServerBackend,
+    config: ServerConfig,
+}
+
+impl fmt::Debug for ControlServer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ControlServer")
+            .field("backend", &self.backend)
+            .field(
+                "api_token",
+                &self.config.api_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("require_api_token", &self.config.require_api_token)
+            .field(
+                "node_registration_token",
+                &self
+                    .config
+                    .node_registration_token
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field(
+                "require_node_registration_token",
+                &self.config.require_node_registration_token,
+            )
+            .field("cloud_only", &self.config.cloud_only)
+            .field("artifact_rootfs", &self.config.artifact_rootfs)
+            .finish()
+    }
+}
+
+impl ControlServer {
+    #[allow(dead_code)]
+    fn new(state_path: impl Into<PathBuf>) -> Self {
+        let config = ServerConfig::from_mode(false, None);
+        let actor = LegacyActor::spawn(
+            LegacyStore::File(FileStore::new(state_path)),
+            config.clone(),
+        )
+        .expect("legacy file actor");
+        Self {
+            backend: ServerBackend::Legacy(actor),
+            config,
         }
     }
 
@@ -422,19 +488,24 @@ impl ControlServer {
                     "1" | "true" | "yes"
                 )
             });
-        let mut server = Self::from_configuration_with_schema(
+        let mut config = ServerConfig::from_mode(
+            cloud_only,
+            env::var_os("MABOX_ARTIFACT_ROOTFS").map(PathBuf::from),
+        );
+        config.api_token = api_token;
+        config.require_api_token = require_database;
+        config.node_registration_token = node_registration_token;
+        config.require_node_registration_token = require_database;
+
+        let lsm_dir = env::var_os("MABOX_LSM_DIR").map(PathBuf::from);
+        Self::build_with_config(
             state_path,
+            lsm_dir,
             database_dsn,
             database_schema,
             require_database,
-            cloud_only,
-            env::var_os("MABOX_ARTIFACT_ROOTFS").map(PathBuf::from),
-        )?;
-        server.api_token = api_token;
-        server.require_api_token = require_database;
-        server.node_registration_token = node_registration_token;
-        server.require_node_registration_token = require_database;
-        Ok(server)
+            config,
+        )
     }
 
     #[allow(dead_code)]
@@ -472,42 +543,111 @@ impl ControlServer {
         cloud_only: bool,
         artifact_rootfs: Option<PathBuf>,
     ) -> Result<Self, String> {
-        match database_dsn {
-            Some(dsn) => {
-                validate_database_dsn(&dsn, require_database)?;
-                let store = match database_schema {
-                    DatabaseSchema::Jsonb => ServerStore::Postgres(PostgresStore::new(dsn)),
-                    DatabaseSchema::Normalized => {
-                        ServerStore::NormalizedPostgres(Box::new(NormalizedPostgresStore::new(dsn)))
-                    }
-                };
-                Ok(Self::with_store_mode(store, cloud_only, artifact_rootfs))
+        let config = ServerConfig::from_mode(cloud_only, artifact_rootfs);
+        Self::build_with_config(
+            state_path,
+            None,
+            database_dsn,
+            database_schema,
+            require_database,
+            config,
+        )
+    }
+
+    fn build_with_config(
+        state_path: PathBuf,
+        lsm_dir: Option<PathBuf>,
+        database_dsn: Option<String>,
+        database_schema: DatabaseSchema,
+        require_database: bool,
+        config: ServerConfig,
+    ) -> Result<Self, String> {
+        match (database_schema, database_dsn) {
+            (DatabaseSchema::Lsm, Some(_)) => Err(
+                "MABOX_DATABASE_SCHEMA=lsm is an embedded local database and cannot be combined with MABOX_DATABASE_DSN"
+                    .to_owned(),
+            ),
+            (DatabaseSchema::Lsm, None) => {
+                let dir = lsm_dir.unwrap_or_else(|| derive_lsm_dir(&state_path));
+                fs::create_dir_all(&dir)
+                    .map_err(|error| format!("failed to create LSM directory {}: {error}", dir.display()))?;
+                let store = LsmStore::open(&dir)
+                    .map_err(|error| format!("failed to open LSM store at {}: {error}", dir.display()))?;
+                Ok(Self {
+                    backend: ServerBackend::Lsm(store),
+                    config,
+                })
             }
-            None if require_database => {
+            (DatabaseSchema::Normalized, Some(dsn)) => {
+                validate_database_dsn(&dsn, require_database)?;
+                Ok(Self {
+                    backend: ServerBackend::NormalizedPostgres(NormalizedPostgresStore::new(dsn)),
+                    config,
+                })
+            }
+            (DatabaseSchema::Jsonb, Some(dsn)) => {
+                validate_database_dsn(&dsn, require_database)?;
+                let actor =
+                    LegacyActor::spawn(LegacyStore::Postgres(PostgresStore::new(dsn)), config.clone())?;
+                Ok(Self {
+                    backend: ServerBackend::Legacy(actor),
+                    config,
+                })
+            }
+            (_, None) if require_database => {
                 Err("MABOX_DATABASE_DSN is required for the cloud control server".to_owned())
             }
-            None if database_schema == DatabaseSchema::Normalized => {
+            (DatabaseSchema::Normalized, None) => {
                 Err("MABOX_DATABASE_SCHEMA=normalized requires MABOX_DATABASE_DSN".to_owned())
             }
-            None => Ok(Self::with_store_mode(
-                ServerStore::File(FileStore::new(state_path)),
-                cloud_only,
-                artifact_rootfs,
-            )),
+            (DatabaseSchema::Jsonb, None) => {
+                if let Some(parent) = state_path
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                {
+                    fs::create_dir_all(parent).map_err(|error| {
+                        format!(
+                            "failed to create control state directory {}: {error}",
+                            parent.display()
+                        )
+                    })?;
+                }
+                let actor =
+                    LegacyActor::spawn(LegacyStore::File(FileStore::new(state_path)), config.clone())?;
+                Ok(Self {
+                    backend: ServerBackend::Legacy(actor),
+                    config,
+                })
+            }
         }
     }
 
-    fn validate_create_spec(&self, spec: &NodeSpec) -> Result<(), ControlError> {
-        if !self.cloud_only {
-            return Ok(());
+    async fn dispatch_async(
+        &self,
+        method: &str,
+        path: &str,
+        authorization: Option<&str>,
+        body: &[u8],
+    ) -> HttpResponse {
+        // Liveness must never wait for any durable store operation.
+        if method == "GET" && path == "/healthz" {
+            return HttpResponse::json(200, json!({"status":"ok"}));
         }
-        let expected = self.artifact_rootfs.to_string_lossy();
-        if spec.image_ref != expected {
-            return Err(ControlError::InvalidSpec(format!(
-                "cloud profile only accepts the controlled artifact rootfs {expected}"
-            )));
+        if self.config.require_api_token
+            && path != "/readyz"
+            && !self.config.api_token_valid(authorization)
+        {
+            return HttpResponse::error(401, "invalid control API token");
         }
-        Ok(())
+        match &self.backend {
+            ServerBackend::NormalizedPostgres(store) => {
+                dispatch_normalized_async(store, &self.config, method, path, body).await
+            }
+            ServerBackend::Lsm(store) => {
+                dispatch_lsm_async(store, &self.config, method, path, body).await
+            }
+            ServerBackend::Legacy(actor) => actor.dispatch_async(method, path, body.to_vec()).await,
+        }
     }
 
     #[allow(dead_code)]
@@ -515,6 +655,7 @@ impl ControlServer {
         self.dispatch_with_auth(method, path, None, body)
     }
 
+    #[allow(dead_code)]
     fn dispatch_with_auth(
         &mut self,
         method: &str,
@@ -522,15 +663,790 @@ impl ControlServer {
         authorization: Option<&str>,
         body: &[u8],
     ) -> HttpResponse {
-        if self.require_api_token
-            && !matches!((method, path), ("GET", "/healthz" | "/readyz"))
-            && !self.api_token_valid(authorization)
+        if method == "GET" && path == "/healthz" {
+            return HttpResponse::json(200, json!({"status":"ok"}));
+        }
+        if self.config.require_api_token
+            && path != "/readyz"
+            && !self.config.api_token_valid(authorization)
         {
             return HttpResponse::error(401, "invalid control API token");
         }
+        match &self.backend {
+            ServerBackend::Lsm(store) => dispatch_lsm_sync(store, &self.config, method, path, body),
+            ServerBackend::Legacy(actor) => actor.dispatch_blocking(method, path, body.to_vec()),
+            ServerBackend::NormalizedPostgres(store) => {
+                let store = store.clone();
+                let config = self.config.clone();
+                let method = method.to_owned();
+                let path = path.to_owned();
+                let body = body.to_vec();
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(dispatch_normalized_async(
+                        &store, &config, &method, &path, &body,
+                    )),
+                    Err(error) => {
+                        HttpResponse::error(500, format!("failed to build runtime: {error}"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn derive_lsm_dir(state_path: &Path) -> PathBuf {
+    let mut os = state_path.as_os_str().to_os_string();
+    os.push(".lsm");
+    PathBuf::from(os)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn dispatch_normalized_async(
+    store: &NormalizedPostgresStore,
+    config: &ServerConfig,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> HttpResponse {
+    match (method, path) {
+        ("GET", "/readyz") => match store.check_ready_async().await {
+            Ok(()) => HttpResponse::json(200, json!({"status":"ready"})),
+            Err(error) => HttpResponse::error(503, error.to_string()),
+        },
+        ("GET", "/v1/state") => match store.load_async().await {
+            Ok(state) => HttpResponse::json(200, state),
+            Err(error) => error_response(ControlError::Store(error)),
+        },
+        ("GET", "/v1/audit") => match store.audit_events_async().await {
+            Ok(events) => HttpResponse::json(200, json!({"events": events})),
+            Err(error) => error_response(ControlError::Store(error)),
+        },
+        ("POST", "/v1/audit") => match serde_json::from_slice::<AuditEventRequest>(body) {
+            Ok(req) => match store
+                .record_audit_async(
+                    &req.tenant,
+                    &req.sandbox,
+                    &req.action,
+                    &req.actor,
+                    req.at_unix_ms,
+                    req.operation_id.as_deref(),
+                    &req.details,
+                )
+                .await
+            {
+                Ok(event) => HttpResponse::json(200, event),
+                Err(error) => error_response(error),
+            },
+            Err(error) => HttpResponse::error(400, format!("invalid audit event: {error}")),
+        },
+        ("POST", "/v1/autopause/due") => {
+            match serde_json::from_slice::<AutopauseDueRequest>(body) {
+                Ok(req) => match store.autopause_due_records_async(req.now_unix_ms).await {
+                    Ok(sandboxes) => HttpResponse::json(
+                        200,
+                        json!({"sandboxes": sandboxes.iter().map(record_json).collect::<Vec<_>>()}),
+                    ),
+                    Err(error) => error_response(error),
+                },
+                Err(error) => {
+                    HttpResponse::error(400, format!("invalid autopause request: {error}"))
+                }
+            }
+        }
+        ("POST", "/v1/autopause/reconcile") => {
+            match serde_json::from_slice::<AutopauseDueRequest>(body) {
+                Ok(req) => match store.reconcile_autopause_async(req.now_unix_ms).await {
+                    Ok(operations) => HttpResponse::json(
+                        200,
+                        json!({"operations": operations.iter().map(operation_json).collect::<Vec<_>>()}),
+                    ),
+                    Err(error) => error_response(error),
+                },
+                Err(error) => HttpResponse::error(
+                    400,
+                    format!("invalid autopause reconcile request: {error}"),
+                ),
+            }
+        }
+        ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
+            Ok(command) => match command_normalized_async(store, config, command).await {
+                Ok(value) => HttpResponse::json(200, value),
+                Err(error) => error_response(error),
+            },
+            Err(error) => HttpResponse::error(400, format!("invalid command: {error}")),
+        },
+        ("POST", "/v1/exec") => match serde_json::from_slice::<ExecRequestBody>(body) {
+            Ok(req) => {
+                let command = exec_body_to_command(req);
+                match command_normalized_async(store, config, command).await {
+                    Ok(value) => HttpResponse::json(200, value),
+                    Err(error) => error_response(error),
+                }
+            }
+            Err(error) => HttpResponse::error(400, format!("invalid exec request: {error}")),
+        },
+        ("POST", "/v1/event") => match serde_json::from_slice::<EventRequest>(body) {
+            Ok(req) => {
+                if !config.node_token_valid(req.registration_token.as_deref()) {
+                    return HttpResponse::error(401, "invalid node registration token");
+                }
+                match make_key(&req.tenant, &req.sandbox) {
+                    Ok(key) => match store.apply_node_event_async(&key, &req.event).await {
+                        Ok(record) => HttpResponse::json(200, record_json(&record)),
+                        Err(error) => error_response(error),
+                    },
+                    Err(error) => error_response(error),
+                }
+            }
+            Err(error) => HttpResponse::error(400, format!("invalid event: {error}")),
+        },
+        ("POST", "/v1/exec/event") => match serde_json::from_slice::<ExecEventRequest>(body) {
+            Ok(req) => {
+                if !config.node_token_valid(req.registration_token.as_deref()) {
+                    return HttpResponse::error(401, "invalid node registration token");
+                }
+                match make_key(&req.tenant, &req.sandbox) {
+                    Ok(key) => match store.apply_node_exec_result_async(&key, &req.result).await {
+                        Ok(record) => HttpResponse::json(200, record),
+                        Err(error) => error_response(error),
+                    },
+                    Err(error) => error_response(error),
+                }
+            }
+            Err(error) => HttpResponse::error(400, format!("invalid exec event: {error}")),
+        },
+        ("POST", "/v1/node/poll") => match serde_json::from_slice::<NodePollRequest>(body) {
+            Ok(req) => {
+                if !config.node_token_valid(req.registration_token.as_deref()) {
+                    return HttpResponse::error(401, "invalid node registration token");
+                }
+                match poll_normalized_async(store, req).await {
+                    Ok((commands, execs)) => {
+                        HttpResponse::json(200, json!({"commands": commands, "execs": execs}))
+                    }
+                    Err(error) => error_response(error),
+                }
+            }
+            Err(error) => HttpResponse::error(400, format!("invalid node poll: {error}")),
+        },
+        ("GET", path) if path.strip_prefix("/v1/exec/").is_some() => {
+            let op_id = path.strip_prefix("/v1/exec/").unwrap_or_default();
+            if op_id.is_empty() {
+                return HttpResponse::error(400, "exec operation id must not be empty");
+            }
+            exec_status_response(store.get_operation_async(op_id).await)
+        }
+        ("GET", path) if path.strip_prefix("/v1/operation/").is_some() => {
+            let op_id = path.strip_prefix("/v1/operation/").unwrap_or_default();
+            if op_id.is_empty() {
+                return HttpResponse::error(400, "operation id must not be empty");
+            }
+            operation_status_response(store.get_operation_async(op_id).await)
+        }
+        _ => HttpResponse::error(404, "route not found"),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn command_normalized_async(
+    store: &NormalizedPostgresStore,
+    config: &ServerConfig,
+    command: CommandRequest,
+) -> Result<Value, ControlError> {
+    match command {
+        CommandRequest::Create {
+            tenant,
+            sandbox,
+            spec,
+            policy,
+            idempotency_key,
+            now_unix_ms,
+        } => {
+            config.validate_create_spec(&spec)?;
+            let policy = if policy == SandboxPolicy::default() {
+                spec.policy.clone()
+            } else {
+                policy
+            };
+            let request = CreateRequest {
+                key: make_key(&tenant, &sandbox)?,
+                spec: spec.to_spec()?,
+                idempotency_key: IdempotencyKey::new(idempotency_key)?,
+                now_unix_ms,
+            };
+            store
+                .create_with_policy_async(&request, &policy)
+                .await
+                .map(|op| operation_json(&op))
+        }
+        CommandRequest::Heartbeat {
+            node_id,
+            capacity_cpu,
+            capacity_memory_mib,
+            now_unix_ms,
+        } => store
+            .heartbeat_async(
+                &NodeId::new(node_id)?,
+                capacity_cpu,
+                capacity_memory_mib,
+                now_unix_ms,
+            )
+            .await
+            .map(|()| json!({"accepted":true})),
+        CommandRequest::Assign {
+            tenant,
+            sandbox,
+            node_id,
+            expected_revision,
+            idempotency_key,
+        } => store
+            .assign_node_async(
+                &make_key(&tenant, &sandbox)?,
+                &NodeId::new(node_id)?,
+                expected_revision,
+                &IdempotencyKey::new(idempotency_key)?,
+            )
+            .await
+            .map(|cmd| {
+                serde_json::to_value(cmd).unwrap_or_else(|error| json!({"error":error.to_string()}))
+            }),
+        CommandRequest::Pause {
+            tenant,
+            sandbox,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+        }
+        | CommandRequest::Snapshot {
+            tenant,
+            sandbox,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+        } => store
+            .request_node_command_async(
+                &make_key(&tenant, &sandbox)?,
+                expected_revision,
+                &IdempotencyKey::new(idempotency_key)?,
+                OperationKind::Snapshot,
+                DesiredState::Paused,
+                &NodeCommandKind::Snapshot { checkpoint_id },
+            )
+            .await
+            .map(|op| operation_json(&op)),
+        CommandRequest::Restore {
+            tenant,
+            sandbox,
+            node_id,
+            expected_revision,
+            idempotency_key,
+        } => store
+            .restore_async(
+                &make_key(&tenant, &sandbox)?,
+                &NodeId::new(node_id)?,
+                expected_revision,
+                &IdempotencyKey::new(idempotency_key)?,
+            )
+            .await
+            .map(|cmd| {
+                serde_json::to_value(cmd).unwrap_or_else(|error| json!({"error":error.to_string()}))
+            }),
+        CommandRequest::Resume {
+            tenant,
+            sandbox,
+            expected_revision,
+            idempotency_key,
+        } => store
+            .request_node_command_async(
+                &make_key(&tenant, &sandbox)?,
+                expected_revision,
+                &IdempotencyKey::new(idempotency_key)?,
+                OperationKind::Resume,
+                DesiredState::Running,
+                &NodeCommandKind::Resume,
+            )
+            .await
+            .map(|op| operation_json(&op)),
+        CommandRequest::Destroy {
+            tenant,
+            sandbox,
+            expected_revision,
+            idempotency_key,
+        } => store
+            .request_node_command_async(
+                &make_key(&tenant, &sandbox)?,
+                expected_revision,
+                &IdempotencyKey::new(idempotency_key)?,
+                OperationKind::Destroy,
+                DesiredState::Stopped,
+                &NodeCommandKind::Destroy,
+            )
+            .await
+            .map(|op| operation_json(&op)),
+        CommandRequest::RenewLease {
+            tenant,
+            sandbox,
+            expected_revision,
+            extension_ms,
+            now_unix_ms,
+        } => store
+            .renew_lease_async(
+                &make_key(&tenant, &sandbox)?,
+                expected_revision,
+                extension_ms,
+                now_unix_ms,
+            )
+            .await
+            .map(|record| record_json(&record)),
+        CommandRequest::Fork {
+            source_tenant,
+            source_sandbox,
+            child_tenant,
+            child_sandbox,
+            idempotency_key,
+            now_unix_ms,
+        } => store
+            .fork_async(
+                &make_key(&source_tenant, &source_sandbox)?,
+                &make_key(&child_tenant, &child_sandbox)?,
+                &IdempotencyKey::new(idempotency_key)?,
+                now_unix_ms,
+            )
+            .await
+            .map(|op| operation_json(&op)),
+        CommandRequest::Get { tenant, sandbox } => store
+            .get_public_sandbox_async(&make_key(&tenant, &sandbox)?)
+            .await
+            .map(|record| record_json(&record)),
+        CommandRequest::Exec {
+            tenant,
+            sandbox,
+            expected_revision,
+            idempotency_key,
+            request_id,
+            program,
+            args,
+            cwd,
+        } => store
+            .exec_async(
+                &make_key(&tenant, &sandbox)?,
+                expected_revision,
+                &IdempotencyKey::new(idempotency_key)?,
+                &ExecRequest {
+                    request_id,
+                    program,
+                    args,
+                    cwd,
+                },
+            )
+            .await
+            .map(|op| exec_operation_json(&op)),
+    }
+}
+
+async fn poll_normalized_async(
+    store: &NormalizedPostgresStore,
+    req: NodePollRequest,
+) -> Result<
+    (
+        Vec<mabox_control::NodeDispatch>,
+        Vec<mabox_control::NodeExecDispatch>,
+    ),
+    ControlError,
+> {
+    let node = NodeId::new(req.node_id)?;
+    store
+        .heartbeat_async(
+            &node,
+            req.capacity_cpu,
+            req.capacity_memory_mib,
+            req.now_unix_ms,
+        )
+        .await?;
+    if req.restarted {
+        store.reconcile_node_restart_async(&node).await?;
+    }
+    store.pending_dispatches_async(&node).await
+}
+
+async fn dispatch_lsm_async(
+    store: &LsmStore,
+    config: &ServerConfig,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> HttpResponse {
+    // Pure in-memory wait-free papaya reads and buffered WAL writes execute
+    // directly inline in microseconds; fsync-heavy durability modes offload to
+    // Tokio's blocking pool so reactor worker threads stay responsive.
+    if method == "GET" || store.durability() == LsmDurability::Buffered {
+        return dispatch_lsm_sync(store, config, method, path, body);
+    }
+    let store = store.clone();
+    let config = config.clone();
+    let method = method.to_owned();
+    let path = path.to_owned();
+    let body = body.to_vec();
+    tokio::task::spawn_blocking(move || dispatch_lsm_sync(&store, &config, &method, &path, &body))
+        .await
+        .unwrap_or_else(|error| HttpResponse::error(500, format!("LSM task failed: {error}")))
+}
+
+#[allow(clippy::too_many_lines)]
+fn dispatch_lsm_sync(
+    store: &LsmStore,
+    config: &ServerConfig,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> HttpResponse {
+    match (method, path) {
+        ("GET", "/readyz") => match store.check_ready() {
+            Ok(()) => HttpResponse::json(200, json!({"status":"ready"})),
+            Err(error) => HttpResponse::error(503, error.to_string()),
+        },
+        ("GET", "/v1/state") => match store.load_state() {
+            Ok(state) => HttpResponse::json(200, state),
+            Err(error) => error_response(ControlError::Store(error)),
+        },
+        ("GET", "/v1/audit") => {
+            HttpResponse::json(200, json!({"events": store.audit_events_list()}))
+        }
+        ("POST", "/v1/audit") => match serde_json::from_slice::<AuditEventRequest>(body) {
+            Ok(req) => match store.record_audit(
+                &req.tenant,
+                &req.sandbox,
+                &req.action,
+                &req.actor,
+                req.at_unix_ms,
+                req.operation_id.as_deref(),
+                &req.details,
+            ) {
+                Ok(event) => HttpResponse::json(200, event),
+                Err(error) => error_response(error),
+            },
+            Err(error) => HttpResponse::error(400, format!("invalid audit event: {error}")),
+        },
+        ("POST", "/v1/autopause/due") => {
+            match serde_json::from_slice::<AutopauseDueRequest>(body) {
+                Ok(req) => match store.autopause_due_records(req.now_unix_ms) {
+                    Ok(sandboxes) => HttpResponse::json(
+                        200,
+                        json!({"sandboxes": sandboxes.iter().map(record_json).collect::<Vec<_>>()}),
+                    ),
+                    Err(error) => error_response(error),
+                },
+                Err(error) => {
+                    HttpResponse::error(400, format!("invalid autopause request: {error}"))
+                }
+            }
+        }
+        ("POST", "/v1/autopause/reconcile") => {
+            match serde_json::from_slice::<AutopauseDueRequest>(body) {
+                Ok(req) => match store.reconcile_autopause(req.now_unix_ms) {
+                    Ok(operations) => HttpResponse::json(
+                        200,
+                        json!({"operations": operations.iter().map(operation_json).collect::<Vec<_>>()}),
+                    ),
+                    Err(error) => error_response(error),
+                },
+                Err(error) => HttpResponse::error(
+                    400,
+                    format!("invalid autopause reconcile request: {error}"),
+                ),
+            }
+        }
+        ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
+            Ok(command) => match command_lsm(store, config, command) {
+                Ok(value) => HttpResponse::json(200, value),
+                Err(error) => error_response(error),
+            },
+            Err(error) => HttpResponse::error(400, format!("invalid command: {error}")),
+        },
+        ("POST", "/v1/exec") => match serde_json::from_slice::<ExecRequestBody>(body) {
+            Ok(req) => match command_lsm(store, config, exec_body_to_command(req)) {
+                Ok(value) => HttpResponse::json(200, value),
+                Err(error) => error_response(error),
+            },
+            Err(error) => HttpResponse::error(400, format!("invalid exec request: {error}")),
+        },
+        ("POST", "/v1/event") => match serde_json::from_slice::<EventRequest>(body) {
+            Ok(req) => {
+                if !config.node_token_valid(req.registration_token.as_deref()) {
+                    return HttpResponse::error(401, "invalid node registration token");
+                }
+                match make_key(&req.tenant, &req.sandbox) {
+                    Ok(key) => match store.apply_node_event(&key, &req.event) {
+                        Ok(record) => HttpResponse::json(200, record_json(&record)),
+                        Err(error) => error_response(error),
+                    },
+                    Err(error) => error_response(error),
+                }
+            }
+            Err(error) => HttpResponse::error(400, format!("invalid event: {error}")),
+        },
+        ("POST", "/v1/exec/event") => match serde_json::from_slice::<ExecEventRequest>(body) {
+            Ok(req) => {
+                if !config.node_token_valid(req.registration_token.as_deref()) {
+                    return HttpResponse::error(401, "invalid node registration token");
+                }
+                match make_key(&req.tenant, &req.sandbox) {
+                    Ok(key) => match store.apply_node_exec_result(&key, &req.result) {
+                        Ok(record) => HttpResponse::json(200, record),
+                        Err(error) => error_response(error),
+                    },
+                    Err(error) => error_response(error),
+                }
+            }
+            Err(error) => HttpResponse::error(400, format!("invalid exec event: {error}")),
+        },
+        ("POST", "/v1/node/poll") => match serde_json::from_slice::<NodePollRequest>(body) {
+            Ok(req) => {
+                if !config.node_token_valid(req.registration_token.as_deref()) {
+                    return HttpResponse::error(401, "invalid node registration token");
+                }
+                let result = (|| -> Result<_, ControlError> {
+                    let node = NodeId::new(req.node_id)?;
+                    store.heartbeat(
+                        &node,
+                        req.capacity_cpu,
+                        req.capacity_memory_mib,
+                        req.now_unix_ms,
+                    )?;
+                    if req.restarted {
+                        store.reconcile_node_restart(&node)?;
+                    }
+                    store.pending_dispatches(&node)
+                })();
+                match result {
+                    Ok((commands, execs)) => {
+                        HttpResponse::json(200, json!({"commands": commands, "execs": execs}))
+                    }
+                    Err(error) => error_response(error),
+                }
+            }
+            Err(error) => HttpResponse::error(400, format!("invalid node poll: {error}")),
+        },
+        ("GET", path) if path.strip_prefix("/v1/exec/").is_some() => {
+            let op_id = path.strip_prefix("/v1/exec/").unwrap_or_default();
+            if op_id.is_empty() {
+                return HttpResponse::error(400, "exec operation id must not be empty");
+            }
+            exec_status_response(Ok(store.get_operation_ref(op_id)))
+        }
+        ("GET", path) if path.strip_prefix("/v1/operation/").is_some() => {
+            let op_id = path.strip_prefix("/v1/operation/").unwrap_or_default();
+            if op_id.is_empty() {
+                return HttpResponse::error(400, "operation id must not be empty");
+            }
+            operation_status_response(Ok(store.get_operation_ref(op_id)))
+        }
+        _ => HttpResponse::error(404, "route not found"),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn command_lsm(
+    store: &LsmStore,
+    config: &ServerConfig,
+    command: CommandRequest,
+) -> Result<Value, ControlError> {
+    match command {
+        CommandRequest::Create {
+            tenant,
+            sandbox,
+            spec,
+            policy,
+            idempotency_key,
+            now_unix_ms,
+        } => {
+            config.validate_create_spec(&spec)?;
+            let policy = if policy == SandboxPolicy::default() {
+                spec.policy.clone()
+            } else {
+                policy
+            };
+            let request = CreateRequest {
+                key: make_key(&tenant, &sandbox)?,
+                spec: spec.to_spec()?,
+                idempotency_key: IdempotencyKey::new(idempotency_key)?,
+                now_unix_ms,
+            };
+            store
+                .create_with_policy(&request, &policy)
+                .map(|op| operation_json(&op))
+        }
+        CommandRequest::Heartbeat {
+            node_id,
+            capacity_cpu,
+            capacity_memory_mib,
+            now_unix_ms,
+        } => store
+            .heartbeat(
+                &NodeId::new(node_id)?,
+                capacity_cpu,
+                capacity_memory_mib,
+                now_unix_ms,
+            )
+            .map(|()| json!({"accepted":true})),
+        CommandRequest::Assign {
+            tenant,
+            sandbox,
+            node_id,
+            expected_revision,
+            idempotency_key,
+        } => store
+            .assign_node(
+                &make_key(&tenant, &sandbox)?,
+                &NodeId::new(node_id)?,
+                expected_revision,
+                &IdempotencyKey::new(idempotency_key)?,
+            )
+            .map(|cmd| {
+                serde_json::to_value(cmd).unwrap_or_else(|error| json!({"error":error.to_string()}))
+            }),
+        CommandRequest::Pause {
+            tenant,
+            sandbox,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+        }
+        | CommandRequest::Snapshot {
+            tenant,
+            sandbox,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+        } => store
+            .request_node_command(
+                &make_key(&tenant, &sandbox)?,
+                expected_revision,
+                &IdempotencyKey::new(idempotency_key)?,
+                OperationKind::Snapshot,
+                DesiredState::Paused,
+                &NodeCommandKind::Snapshot { checkpoint_id },
+            )
+            .map(|op| operation_json(&op)),
+        CommandRequest::Restore {
+            tenant,
+            sandbox,
+            node_id,
+            expected_revision,
+            idempotency_key,
+        } => store
+            .restore(
+                &make_key(&tenant, &sandbox)?,
+                &NodeId::new(node_id)?,
+                expected_revision,
+                &IdempotencyKey::new(idempotency_key)?,
+            )
+            .map(|cmd| {
+                serde_json::to_value(cmd).unwrap_or_else(|error| json!({"error":error.to_string()}))
+            }),
+        CommandRequest::Resume {
+            tenant,
+            sandbox,
+            expected_revision,
+            idempotency_key,
+        } => store
+            .request_node_command(
+                &make_key(&tenant, &sandbox)?,
+                expected_revision,
+                &IdempotencyKey::new(idempotency_key)?,
+                OperationKind::Resume,
+                DesiredState::Running,
+                &NodeCommandKind::Resume,
+            )
+            .map(|op| operation_json(&op)),
+        CommandRequest::Destroy {
+            tenant,
+            sandbox,
+            expected_revision,
+            idempotency_key,
+        } => store
+            .request_node_command(
+                &make_key(&tenant, &sandbox)?,
+                expected_revision,
+                &IdempotencyKey::new(idempotency_key)?,
+                OperationKind::Destroy,
+                DesiredState::Stopped,
+                &NodeCommandKind::Destroy,
+            )
+            .map(|op| operation_json(&op)),
+        CommandRequest::RenewLease {
+            tenant,
+            sandbox,
+            expected_revision,
+            extension_ms,
+            now_unix_ms,
+        } => store
+            .renew_lease(
+                &make_key(&tenant, &sandbox)?,
+                expected_revision,
+                extension_ms,
+                now_unix_ms,
+            )
+            .map(|record| record_json(&record)),
+        CommandRequest::Fork {
+            source_tenant,
+            source_sandbox,
+            child_tenant,
+            child_sandbox,
+            idempotency_key,
+            now_unix_ms,
+        } => store
+            .fork(
+                &make_key(&source_tenant, &source_sandbox)?,
+                &make_key(&child_tenant, &child_sandbox)?,
+                &IdempotencyKey::new(idempotency_key)?,
+                now_unix_ms,
+            )
+            .map(|op| operation_json(&op)),
+        CommandRequest::Get { tenant, sandbox } => store
+            .get_public_sandbox(&make_key(&tenant, &sandbox)?)
+            .map(|record| record_json(&record)),
+        CommandRequest::Exec {
+            tenant,
+            sandbox,
+            expected_revision,
+            idempotency_key,
+            request_id,
+            program,
+            args,
+            cwd,
+        } => store
+            .exec(
+                &make_key(&tenant, &sandbox)?,
+                expected_revision,
+                &IdempotencyKey::new(idempotency_key)?,
+                &ExecRequest {
+                    request_id,
+                    program,
+                    args,
+                    cwd,
+                },
+            )
+            .map(|op| exec_operation_json(&op)),
+    }
+}
+
+struct LegacyWorker {
+    plane: ControlPlane<LegacyStore>,
+    config: ServerConfig,
+}
+
+impl LegacyWorker {
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_authorized(&mut self, method: &str, path: &str, body: &[u8]) -> HttpResponse {
         match (method, path) {
-            ("GET", "/healthz") => HttpResponse::json(200, json!({"status":"ok"})),
-            ("GET", "/readyz") => self.ready(),
+            ("GET", "/readyz") => match self.plane.check_ready() {
+                Ok(()) => HttpResponse::json(200, json!({"status":"ready"})),
+                Err(error) => HttpResponse::error(503, error.to_string()),
+            },
             ("GET", "/v1/state") => match self.plane.state() {
                 Ok(state) => HttpResponse::json(200, state),
                 Err(error) => error_response(error),
@@ -540,12 +1456,29 @@ impl ControlServer {
                 Err(error) => error_response(error),
             },
             ("POST", "/v1/audit") => match serde_json::from_slice::<AuditEventRequest>(body) {
-                Ok(request) => self.audit(request),
+                Ok(request) => match self.plane.record_audit(
+                    request.tenant,
+                    request.sandbox,
+                    request.action,
+                    request.actor,
+                    request.at_unix_ms,
+                    request.operation_id,
+                    request.details,
+                ) {
+                    Ok(event) => HttpResponse::json(200, event),
+                    Err(error) => error_response(error),
+                },
                 Err(error) => HttpResponse::error(400, format!("invalid audit event: {error}")),
             },
             ("POST", "/v1/autopause/due") => {
                 match serde_json::from_slice::<AutopauseDueRequest>(body) {
-                    Ok(request) => self.autopause_due(&request),
+                    Ok(request) => match self.plane.autopause_due(request.now_unix_ms) {
+                        Ok(sandboxes) => HttpResponse::json(
+                            200,
+                            json!({"sandboxes": sandboxes.iter().map(record_json).collect::<Vec<_>>()}),
+                        ),
+                        Err(error) => error_response(error),
+                    },
                     Err(error) => {
                         HttpResponse::error(400, format!("invalid autopause request: {error}"))
                     }
@@ -553,7 +1486,13 @@ impl ControlServer {
             }
             ("POST", "/v1/autopause/reconcile") => {
                 match serde_json::from_slice::<AutopauseDueRequest>(body) {
-                    Ok(request) => self.autopause_reconcile(&request),
+                    Ok(request) => match self.plane.reconcile_autopause(request.now_unix_ms) {
+                        Ok(operations) => HttpResponse::json(
+                            200,
+                            json!({"operations": operations.iter().map(operation_json).collect::<Vec<_>>()}),
+                        ),
+                        Err(error) => error_response(error),
+                    },
                     Err(error) => HttpResponse::error(
                         400,
                         format!("invalid autopause reconcile request: {error}"),
@@ -561,46 +1500,105 @@ impl ControlServer {
                 }
             }
             ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
-                Ok(command) => self.command(command),
+                Ok(command) => match self.command_result(command) {
+                    Ok(value) => HttpResponse::json(200, value),
+                    Err(error) => error_response(error),
+                },
                 Err(error) => HttpResponse::error(400, format!("invalid command: {error}")),
             },
             ("POST", "/v1/exec") => match serde_json::from_slice::<ExecRequestBody>(body) {
-                Ok(request) => self.exec(request),
+                Ok(request) => match self.command_result(exec_body_to_command(request)) {
+                    Ok(value) => HttpResponse::json(200, value),
+                    Err(error) => error_response(error),
+                },
                 Err(error) => HttpResponse::error(400, format!("invalid exec request: {error}")),
             },
             ("POST", "/v1/event") => match serde_json::from_slice::<EventRequest>(body) {
-                Ok(request) => self.event(request),
+                Ok(request) => {
+                    if !self
+                        .config
+                        .node_token_valid(request.registration_token.as_deref())
+                    {
+                        return HttpResponse::error(401, "invalid node registration token");
+                    }
+                    match make_key(&request.tenant, &request.sandbox)
+                        .and_then(|key| self.plane.apply_node_event(&key, request.event))
+                    {
+                        Ok(record) => HttpResponse::json(200, record_json(&record)),
+                        Err(error) => error_response(error),
+                    }
+                }
                 Err(error) => HttpResponse::error(400, format!("invalid event: {error}")),
             },
             ("POST", "/v1/exec/event") => match serde_json::from_slice::<ExecEventRequest>(body) {
-                Ok(request) => self.exec_event(request),
+                Ok(request) => {
+                    if !self
+                        .config
+                        .node_token_valid(request.registration_token.as_deref())
+                    {
+                        return HttpResponse::error(401, "invalid node registration token");
+                    }
+                    match make_key(&request.tenant, &request.sandbox)
+                        .and_then(|key| self.plane.apply_node_exec_result(&key, request.result))
+                    {
+                        Ok(record) => HttpResponse::json(200, record),
+                        Err(error) => error_response(error),
+                    }
+                }
                 Err(error) => HttpResponse::error(400, format!("invalid exec event: {error}")),
             },
             ("POST", "/v1/node/poll") => match serde_json::from_slice::<NodePollRequest>(body) {
-                Ok(request) => self.poll(request),
+                Ok(request) => {
+                    if !self
+                        .config
+                        .node_token_valid(request.registration_token.as_deref())
+                    {
+                        return HttpResponse::error(401, "invalid node registration token");
+                    }
+                    match self.poll_result(request) {
+                        Ok((commands, execs)) => {
+                            HttpResponse::json(200, json!({"commands": commands, "execs": execs}))
+                        }
+                        Err(error) => error_response(error),
+                    }
+                }
                 Err(error) => HttpResponse::error(400, format!("invalid node poll: {error}")),
             },
             ("GET", path) if path.strip_prefix("/v1/exec/").is_some() => {
-                self.exec_status(path.strip_prefix("/v1/exec/").unwrap_or_default())
+                let op_id = path.strip_prefix("/v1/exec/").unwrap_or_default();
+                if op_id.is_empty() {
+                    return HttpResponse::error(400, "exec operation id must not be empty");
+                }
+                match self.plane.get_operation(op_id) {
+                    Ok(Some((operation, result))) if operation.kind == OperationKind::Exec => {
+                        HttpResponse::json(
+                            200,
+                            json!({
+                                "operation_id": operation.id,
+                                "phase": operation.phase,
+                                "error": operation.error,
+                                "result": result,
+                            }),
+                        )
+                    }
+                    Ok(Some(_) | None) => HttpResponse::error(404, "exec operation not found"),
+                    Err(error) => error_response(error),
+                }
             }
             ("GET", path) if path.strip_prefix("/v1/operation/").is_some() => {
-                self.operation_status(path.strip_prefix("/v1/operation/").unwrap_or_default())
+                let op_id = path.strip_prefix("/v1/operation/").unwrap_or_default();
+                if op_id.is_empty() {
+                    return HttpResponse::error(400, "operation id must not be empty");
+                }
+                match self.plane.get_operation(op_id) {
+                    Ok(Some((operation, result))) => {
+                        HttpResponse::json(200, json!({"operation": operation, "result": result}))
+                    }
+                    Ok(None) => HttpResponse::error(404, "operation not found"),
+                    Err(error) => error_response(error),
+                }
             }
-            _ => HttpResponse::error(404, "route not found".to_owned()),
-        }
-    }
-
-    fn command(&mut self, command: CommandRequest) -> HttpResponse {
-        match self.command_result(command) {
-            Ok(value) => HttpResponse::json(200, value),
-            Err(error) => error_response(error),
-        }
-    }
-
-    fn ready(&self) -> HttpResponse {
-        match self.plane.check_ready() {
-            Ok(()) => HttpResponse::json(200, json!({"status":"ready"})),
-            Err(error) => HttpResponse::error(503, error.to_string()),
+            _ => HttpResponse::error(404, "route not found"),
         }
     }
 
@@ -615,9 +1613,7 @@ impl ControlServer {
                 idempotency_key,
                 now_unix_ms,
             } => {
-                self.validate_create_spec(&spec)?;
-                // Older clients put policy inside NodeSpec. Prefer the explicit
-                // request field when supplied, while retaining that wire format.
+                self.config.validate_create_spec(&spec)?;
                 let policy = if policy == SandboxPolicy::default() {
                     spec.policy.clone()
                 } else {
@@ -673,16 +1669,8 @@ impl ControlServer {
                 expected_revision,
                 idempotency_key,
                 checkpoint_id,
-            } => self
-                .plane
-                .pause(
-                    &make_key(&tenant, &sandbox)?,
-                    expected_revision,
-                    IdempotencyKey::new(idempotency_key)?,
-                    checkpoint_id,
-                )
-                .map(|operation| operation_json(&operation)),
-            CommandRequest::Snapshot {
+            }
+            | CommandRequest::Snapshot {
                 tenant,
                 sandbox,
                 expected_revision,
@@ -802,140 +1790,6 @@ impl ControlServer {
         }
     }
 
-    fn exec(&mut self, request: ExecRequestBody) -> HttpResponse {
-        self.command(CommandRequest::Exec {
-            tenant: request.tenant,
-            sandbox: request.sandbox,
-            expected_revision: request.expected_revision,
-            idempotency_key: request.idempotency_key,
-            request_id: request.request_id,
-            program: request.program,
-            args: request.args,
-            cwd: request.cwd,
-        })
-    }
-
-    fn audit(&mut self, request: AuditEventRequest) -> HttpResponse {
-        match self.plane.record_audit(
-            request.tenant,
-            request.sandbox,
-            request.action,
-            request.actor,
-            request.at_unix_ms,
-            request.operation_id,
-            request.details,
-        ) {
-            Ok(event) => HttpResponse::json(200, event),
-            Err(error) => error_response(error),
-        }
-    }
-
-    fn autopause_due(&self, request: &AutopauseDueRequest) -> HttpResponse {
-        match self.plane.autopause_due(request.now_unix_ms) {
-            Ok(sandboxes) => HttpResponse::json(
-                200,
-                json!({
-                    "sandboxes": sandboxes.iter().map(record_json).collect::<Vec<_>>()
-                }),
-            ),
-            Err(error) => error_response(error),
-        }
-    }
-
-    fn autopause_reconcile(&mut self, request: &AutopauseDueRequest) -> HttpResponse {
-        match self.plane.reconcile_autopause(request.now_unix_ms) {
-            Ok(operations) => HttpResponse::json(
-                200,
-                json!({
-                    "operations": operations.iter().map(operation_json).collect::<Vec<_>>()
-                }),
-            ),
-            Err(error) => error_response(error),
-        }
-    }
-
-    fn event(&mut self, request: EventRequest) -> HttpResponse {
-        if !self.node_token_valid(request.registration_token.as_deref()) {
-            return HttpResponse::error(401, "invalid node registration token");
-        }
-        match self.event_result(request) {
-            Ok(value) => HttpResponse::json(200, value),
-            Err(error) => error_response(error),
-        }
-    }
-
-    fn event_result(&mut self, request: EventRequest) -> Result<Value, ControlError> {
-        self.plane
-            .apply_node_event(&make_key(&request.tenant, &request.sandbox)?, request.event)
-            .map(|record| record_json(&record))
-    }
-
-    fn exec_event(&mut self, request: ExecEventRequest) -> HttpResponse {
-        if !self.node_token_valid(request.registration_token.as_deref()) {
-            return HttpResponse::error(401, "invalid node registration token");
-        }
-        let key = match make_key(&request.tenant, &request.sandbox) {
-            Ok(key) => key,
-            Err(error) => return error_response(error),
-        };
-        match self.plane.apply_node_exec_result(&key, request.result) {
-            Ok(record) => HttpResponse::json(200, record),
-            Err(error) => error_response(error),
-        }
-    }
-
-    fn exec_status(&self, operation_id: &str) -> HttpResponse {
-        if operation_id.is_empty() {
-            return HttpResponse::error(400, "exec operation id must not be empty");
-        }
-        match self.plane.get_operation(operation_id) {
-            Ok(Some((operation, result)))
-                if operation.kind == mabox_control::OperationKind::Exec =>
-            {
-                HttpResponse::json(
-                    200,
-                    json!({
-                        "operation_id": operation.id,
-                        "phase": operation.phase,
-                        "error": operation.error,
-                        "result": result,
-                    }),
-                )
-            }
-            Ok(Some(_) | None) => HttpResponse::error(404, "exec operation not found"),
-            Err(error) => error_response(error),
-        }
-    }
-
-    fn operation_status(&self, operation_id: &str) -> HttpResponse {
-        if operation_id.is_empty() {
-            return HttpResponse::error(400, "operation id must not be empty");
-        }
-        match self.plane.get_operation(operation_id) {
-            Ok(Some((operation, result))) => HttpResponse::json(
-                200,
-                json!({
-                    "operation": operation,
-                    "result": result,
-                }),
-            ),
-            Ok(None) => HttpResponse::error(404, "operation not found"),
-            Err(error) => error_response(error),
-        }
-    }
-
-    fn poll(&mut self, request: NodePollRequest) -> HttpResponse {
-        if !self.node_token_valid(request.registration_token.as_deref()) {
-            return HttpResponse::error(401, "invalid node registration token");
-        }
-        match self.poll_result(request) {
-            Ok((commands, execs)) => {
-                HttpResponse::json(200, json!({"commands": commands, "execs": execs}))
-            }
-            Err(error) => error_response(error),
-        }
-    }
-
     fn poll_result(
         &mut self,
         request: NodePollRequest,
@@ -961,27 +1815,66 @@ impl ControlServer {
             self.plane.pending_node_execs(&node)?,
         ))
     }
+}
 
-    fn node_token_valid(&self, token: Option<&str>) -> bool {
-        if self.require_node_registration_token {
-            return self
-                .node_registration_token
-                .as_deref()
-                .is_some_and(|expected| token == Some(expected));
-        }
-        match self.node_registration_token.as_deref() {
-            Some(expected) => token == Some(expected),
-            None => true,
-        }
+fn exec_body_to_command(request: ExecRequestBody) -> CommandRequest {
+    CommandRequest::Exec {
+        tenant: request.tenant,
+        sandbox: request.sandbox,
+        expected_revision: request.expected_revision,
+        idempotency_key: request.idempotency_key,
+        request_id: request.request_id,
+        program: request.program,
+        args: request.args,
+        cwd: request.cwd,
     }
+}
 
-    fn api_token_valid(&self, authorization: Option<&str>) -> bool {
-        let Some(expected) = self.api_token.as_deref() else {
-            return false;
-        };
-        authorization
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .is_some_and(|provided| provided == expected)
+fn exec_status_response(
+    result: Result<
+        Option<(
+            mabox_control::PersistedOperation,
+            Option<mabox_control::PersistedExecResult>,
+        )>,
+        mabox_control::StoreError,
+    >,
+) -> HttpResponse {
+    match result {
+        Ok(Some((operation, exec_result))) if operation.kind == OperationKind::Exec => {
+            HttpResponse::json(
+                200,
+                json!({
+                    "operation_id": operation.id,
+                    "phase": operation.phase,
+                    "error": operation.error,
+                    "result": exec_result,
+                }),
+            )
+        }
+        Ok(Some(_) | None) => HttpResponse::error(404, "exec operation not found"),
+        Err(error) => error_response(ControlError::Store(error)),
+    }
+}
+
+fn operation_status_response(
+    result: Result<
+        Option<(
+            mabox_control::PersistedOperation,
+            Option<mabox_control::PersistedExecResult>,
+        )>,
+        mabox_control::StoreError,
+    >,
+) -> HttpResponse {
+    match result {
+        Ok(Some((operation, exec_result))) => HttpResponse::json(
+            200,
+            json!({
+                "operation": operation,
+                "result": exec_result,
+            }),
+        ),
+        Ok(None) => HttpResponse::error(404, "operation not found"),
+        Err(error) => error_response(ControlError::Store(error)),
     }
 }
 
@@ -1035,25 +1928,13 @@ impl HttpResponse {
         Self::json(status, json!({"error":message.into()}))
     }
 
-    fn write_to(self, stream: &mut TcpStream) -> io::Result<()> {
-        let reason = match self.status {
-            200 => "OK",
-            400 => "Bad Request",
-            404 => "Not Found",
-            401 => "Unauthorized",
-            409 => "Conflict",
-            503 => "Service Unavailable",
-            500 => "Internal Server Error",
-            _ => "Error",
-        };
-        write!(
-            stream,
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.status,
-            reason,
-            self.body.len()
-        )?;
-        stream.write_all(&self.body)
+    fn into_hyper(self) -> Response<Full<Bytes>> {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        Response::builder()
+            .status(status)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(self.body)))
+            .expect("valid HTTP response")
     }
 }
 
@@ -1117,131 +1998,100 @@ fn record_json(record: &mabox_control::SandboxRecord) -> Value {
     })
 }
 
-fn serve(server: ControlServer, address: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let listener = TcpListener::bind(address)?;
-    eprintln!("mabox-control-server listening on {address}");
-    let server = Arc::new(Mutex::new(server));
-    for stream in listener.incoming() {
-        let stream = stream?;
+async fn handle_hyper_request(
+    server: Arc<ControlServer>,
+    request: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    let authorization = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+
+    if method == "GET" && path == "/healthz" {
+        return Ok(HttpResponse::json(200, json!({"status":"ok"})).into_hyper());
+    }
+
+    let body = match tokio::time::timeout(
+        Duration::from_secs(10),
+        Limited::new(request.into_body(), MAX_BODY_BYTES).collect(),
+    )
+    .await
+    {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(error)) => {
+            return Ok(
+                HttpResponse::error(400, format!("invalid HTTP request body: {error}"))
+                    .into_hyper(),
+            );
+        }
+        Err(_) => {
+            return Ok(HttpResponse::error(408, "request body read timed out").into_hyper());
+        }
+    };
+
+    let response = server
+        .dispatch_async(&method, &path, authorization.as_deref(), &body)
+        .await;
+    Ok(response.into_hyper())
+}
+
+async fn serve_on_listener(server: Arc<ControlServer>, listener: TcpListener) -> io::Result<()> {
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let io = TokioIo::new(stream);
         let server = Arc::clone(&server);
-        std::thread::Builder::new()
-            .name("mabox-control-http".to_owned())
-            .spawn(move || handle_connection(stream, server))?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::needless_pass_by_value)]
-fn handle_connection(mut stream: TcpStream, server: Arc<Mutex<ControlServer>>) {
-    let response = (|| -> io::Result<HttpResponse> {
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let (method, path, authorization, body) = read_request(&mut stream)?;
-
-        // Liveness must not wait for a durable control mutation. A checkpoint
-        // can legitimately spend seconds in PostgreSQL or object storage, and
-        // that work must not cause Kubernetes to restart the control server.
-        if method == "GET" && path == "/healthz" {
-            return Ok(HttpResponse::json(200, json!({"status":"ok"})));
-        }
-
-        let mut server = server
-            .lock()
-            .map_err(|_| io::Error::other("control server lock poisoned"))?;
-        Ok(server.dispatch_with_auth(&method, &path, authorization.as_deref(), &body))
-    })();
-
-    match response {
-        Ok(response) => {
-            if let Err(error) = response.write_to(&mut stream) {
-                eprintln!("mabox-control-server response write failed: {error}");
+        tokio::spawn(async move {
+            let service = service_fn(move |req| {
+                let server = Arc::clone(&server);
+                handle_hyper_request(server, req)
+            });
+            if let Err(error) = http1::Builder::new()
+                .keep_alive(true)
+                .max_buf_size(MAX_HEADER_BYTES)
+                .serve_connection(io, service)
+                .await
+                && !error.is_incomplete_message()
+            {
+                eprintln!("mabox-control-server HTTP connection error: {error}");
             }
-        }
-        Err(error) => {
-            let _ = HttpResponse::error(400, error.to_string()).write_to(&mut stream);
-        }
+        });
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> io::Result<(String, String, Option<String>, Vec<u8>)> {
-    let mut headers = Vec::new();
-    let mut byte = [0_u8; 1];
-    while !headers.ends_with(b"\r\n\r\n") {
-        if headers.len() >= MAX_HEADER_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTP headers too large",
-            ));
-        }
-        stream.read_exact(&mut byte)?;
-        headers.push(byte[0]);
-    }
-    let header_text = std::str::from_utf8(&headers)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let mut lines = header_text.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing request line"))?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP method"))?;
-    let path = parts
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP path"))?
-        .split('?')
-        .next()
-        .unwrap_or_default();
-    let mut authorization = None;
-    let mut content_length = 0;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case("authorization") {
-            authorization = Some(value.trim().to_owned());
-        } else if name.eq_ignore_ascii_case("content-length") {
-            content_length = value.trim().parse::<usize>().map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid content length: {error}"),
-                )
-            })?;
-        }
-    }
-    if content_length > MAX_BODY_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "HTTP body too large",
-        ));
-    }
-    let mut body = vec![0_u8; content_length];
-    stream.read_exact(&mut body)?;
-    Ok((method.to_owned(), path.to_owned(), authorization, body))
+async fn bind_and_serve(server: ControlServer, address: &str) -> Result<SocketAddr, io::Error> {
+    let listener = TcpListener::bind(address).await?;
+    let local_addr = listener.local_addr()?;
+    eprintln!("mabox-control-server listening on {local_addr}");
+    serve_on_listener(Arc::new(server), listener).await?;
+    Ok(local_addr)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = env::var("MABOX_CONTROL_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_owned());
     let state_path = env::var_os("MABOX_CONTROL_STATE").map_or_else(
         || PathBuf::from("/var/lib/mabox/control-state.json"),
         PathBuf::from,
     );
-    if let Some(parent) = state_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
     let server = ControlServer::from_environment(state_path)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    serve(server, &address)
+    bind_and_serve(server, &address).await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlServer, DatabaseSchema, NodeSpec};
+    use super::{ControlServer, DatabaseSchema, NodeSpec, serve_on_listener};
     use mabox_control::SandboxPolicy;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
     #[test]
     fn cloud_configuration_requires_durable_database() {
@@ -1262,7 +2112,7 @@ mod tests {
             true,
         )
         .expect("configured database should select the durable store");
-        assert_eq!(server.node_registration_token, None);
+        assert_eq!(server.config.node_registration_token, None);
     }
 
     #[test]
@@ -1279,18 +2129,18 @@ mod tests {
     #[test]
     fn required_node_registration_token_rejects_missing_token() {
         let mut server = ControlServer::new("/tmp/mabox-test-state.json");
-        server.require_node_registration_token = true;
-        assert!(!server.node_token_valid(None));
-        assert!(!server.node_token_valid(Some("wrong-token")));
-        server.node_registration_token = Some("correct-token-1234".to_owned());
-        assert!(server.node_token_valid(Some("correct-token-1234")));
+        server.config.require_node_registration_token = true;
+        assert!(!server.config.node_token_valid(None));
+        assert!(!server.config.node_token_valid(Some("wrong-token")));
+        server.config.node_registration_token = Some("correct-token-1234".to_owned());
+        assert!(server.config.node_token_valid(Some("correct-token-1234")));
     }
 
     #[test]
     fn required_api_token_protects_non_health_routes() {
         let mut server = ControlServer::new("/tmp/mabox-test-state.json");
-        server.require_api_token = true;
-        server.api_token = Some("correct-api-token-1234".to_owned());
+        server.config.require_api_token = true;
+        server.config.api_token = Some("correct-api-token-1234".to_owned());
         assert_eq!(server.dispatch("GET", "/healthz", &[]).status, 200);
         assert_eq!(server.dispatch("GET", "/v1/state", &[]).status, 401);
         assert_eq!(
@@ -1478,7 +2328,7 @@ mod tests {
     }
 
     #[test]
-    fn database_schema_parses_default_and_normalized_and_rejects_unknown() {
+    fn database_schema_parses_default_normalized_lsm_and_rejects_unknown() {
         assert_eq!(
             DatabaseSchema::parse(None).expect("default"),
             DatabaseSchema::Jsonb
@@ -1494,6 +2344,14 @@ mod tests {
         assert_eq!(
             DatabaseSchema::parse(Some("NORMALIZED")).expect("normalized"),
             DatabaseSchema::Normalized
+        );
+        assert_eq!(
+            DatabaseSchema::parse(Some("lsm")).expect("lsm"),
+            DatabaseSchema::Lsm
+        );
+        assert_eq!(
+            DatabaseSchema::parse(Some("RocksDB")).expect("rocksdb alias"),
+            DatabaseSchema::Lsm
         );
         let err = DatabaseSchema::parse(Some("sqlite")).expect_err("invalid schema");
         assert!(err.contains("MABOX_DATABASE_SCHEMA"));
@@ -1524,5 +2382,134 @@ mod tests {
         )
         .expect_err("normalized without dsn must fail");
         assert!(err.contains("MABOX_DATABASE_DSN"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hyper_lsm_server_serves_concurrent_keep_alive_clients_lock_free() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let state_path = std::env::temp_dir().join(format!(
+            "mabox-hyper-lsm-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let lsm_dir = super::derive_lsm_dir(&state_path);
+        let server = ControlServer::from_configuration_with_schema(
+            state_path,
+            None,
+            DatabaseSchema::Lsm,
+            false,
+            false,
+            None,
+        )
+        .expect("lsm control server");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(serve_on_listener(Arc::new(server), listener));
+
+        // Launch 8 concurrent keep-alive clients performing 10 creates + 10 gets each = 160 requests.
+        let mut handles = Vec::new();
+        for worker in 0..8_usize {
+            handles.push(tokio::spawn(async move {
+                let mut stream = TcpStream::connect(addr).await.expect("connect");
+                let _ = stream.set_nodelay(true);
+                for idx in 0..10_usize {
+                    let sb = format!("http-w{worker}-s{idx}");
+                    let create_payload = serde_json::to_vec(&serde_json::json!({
+                        "op":"create",
+                        "tenant":"t-http",
+                        "sandbox":sb,
+                        "spec": {
+                            "image_ref":"/rootfs.ext4",
+                            "vcpu_count":1,
+                            "memory_mib":256,
+                            "renewal_window_ms":1000
+                        },
+                        "idempotency_key":format!("http-idem-{worker}-{idx}"),
+                        "now_unix_ms":1000 + (worker * 100 + idx) as u64
+                    }))
+                    .expect("json");
+                    let (status, _) =
+                        send_keep_alive(&mut stream, "POST", "/v1/command", &create_payload).await;
+                    assert_eq!(status, 200);
+
+                    let get_payload = serde_json::to_vec(&serde_json::json!({
+                        "op":"get",
+                        "tenant":"t-http",
+                        "sandbox":format!("http-w{worker}-s{idx}")
+                    }))
+                    .expect("json");
+                    let (status, body) =
+                        send_keep_alive(&mut stream, "POST", "/v1/command", &get_payload).await;
+                    assert_eq!(status, 200);
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).expect("get json");
+                    assert_eq!(parsed["revision"], 1);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("client task");
+        }
+
+        let mut stream = TcpStream::connect(addr).await.expect("connect state");
+        let (status, body) = send_keep_alive(&mut stream, "GET", "/v1/state", &[]).await;
+        assert_eq!(status, 200);
+        let state: serde_json::Value = serde_json::from_slice(&body).expect("state json");
+        assert_eq!(state["sandboxes"].as_array().expect("sandboxes").len(), 80);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&lsm_dir);
+    }
+
+    async fn send_keep_alive(
+        stream: &mut TcpStream,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
+        let header = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(header.as_bytes())
+            .await
+            .expect("write hdr");
+        if !body.is_empty() {
+            stream.write_all(body).await.expect("write body");
+        }
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.expect("read");
+            assert!(n > 0, "unexpected EOF");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_str = std::str::from_utf8(&buf[..header_end]).expect("utf8 hdr");
+        let status = header_str
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .expect("status code");
+        let content_len = header_str
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| val.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut chunk).await.expect("read body");
+            assert!(n > 0, "unexpected EOF in body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        (status, buf[header_end..header_end + content_len].to_vec())
     }
 }

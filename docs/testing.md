@@ -52,20 +52,33 @@ MABOX_DB_BENCH_ITERATIONS=500 \
 cargo bench -p mabox-control --bench postgres
 ```
 
-The benchmark emits two JSON records: `postgres-control-schema` (raw single-row
-JSONB vs. normalized SQL transactions) and `control-plane-postgres-store`
-(end-to-end `ControlPlane<PostgresStore>` vs.
+The benchmark emits three JSON records: `postgres-control-schema` (raw
+single-row JSONB vs. normalized SQL transactions),
+`control-plane-postgres-store` (end-to-end `ControlPlane<PostgresStore>` vs.
 `ControlPlane<NormalizedPostgresStore>`, reporting `create`, `renew_lease`,
 `get`, and `autopause_due` p50/p95 latencies plus PostgreSQL WAL and relation
-bytes).
+bytes), and `control-plane-postgres-parallel-8t` (8-thread concurrent lock-free
+creates reporting throughput, p50/p95 latency, and optimistic conflict count).
 
-To verify full lifecycle parity, parallel optimistic-concurrency retries,
-MVCC tuple-level delta writes, partial autopause index usage, and JSONB-to-
-normalized migration against a disposable PostgreSQL instance:
+To verify full lifecycle parity, 8-thread zero-conflict parallel creates,
+same-sandbox CAS races, concurrent idempotent replay races, MVCC tuple-level
+delta writes, partial autopause index usage, and JSONB-to-normalized migration
+against a disposable PostgreSQL instance (each test creates an isolated schema
+automatically):
 
 ```bash
 MABOX_DATABASE_URL='postgresql://localhost/mabox?sslmode=disable' \
-cargo test -p mabox-control --test normalized_postgres -- --ignored --nocapture --test-threads=1
+cargo test -p mabox-control --test normalized_postgres -- --ignored --nocapture
+```
+
+Offline embedded LSM-tree tests (`crates/mabox-control/tests/lsm_store.rs`) run
+as part of `cargo test` with no external service, covering full lifecycle
+parity, disk reopen crash recovery, 8-thread lock-free concurrency, and
+`LsmDurability::SyncData`. Control-plane local throughput (`MemoryStore`,
+`FileStore`, and `LsmStore` single-thread + 8-thread parallel) is measured with:
+
+```bash
+cargo bench -p mabox-control --bench throughput
 ```
 
 The real runtime test requires a Linux host with `/dev/kvm`, a Firecracker binary, a guest kernel, and a rootfs that starts the mabox guest agent on vsock port 1024. The preflight also verifies that the state directory is writable and records SHA-256 fingerprints for every runtime artifact.

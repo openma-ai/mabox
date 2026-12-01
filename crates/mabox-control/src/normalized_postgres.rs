@@ -1,29 +1,42 @@
-//! Normalized relational `PostgreSQL` metadata store (ADR-009).
+//! Lock-free normalized relational `PostgreSQL` metadata store (ADR-009).
 //!
-//! Splits control-plane state into dedicated relational tables (`mabox_control_meta`,
-//! `mabox_sandboxes`, `mabox_operations`, `mabox_idempotency_keys`, `mabox_nodes`,
-//! `mabox_exec_requests`, `mabox_exec_results`, and `mabox_audit_events`) so
-//! mutations write only changed rows inside one optimistic transaction and hot
-//! read paths (`get`, `autopause_due`, `pending_node_commands`, `pending_node_execs`,
-//! `get_operation`, `audit_events`, `check_ready`) execute targeted indexed SQL.
+//! Splits control-plane state into eight relational tables plus three lock-free
+//! `PostgreSQL` sequences (`mabox_control_seq`, `mabox_order_seq`,
+//! `mabox_revision_seq`). Backed by `deadpool-postgres` + `tokio-postgres`
+//! with per-connection prepared statement caching (`prepare_cached`) and zero
+//! Rust `Mutex`/`RwLock` or SQL `FOR UPDATE`/advisory locks on the hot path.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Mutex;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use postgres::types::Json;
-use postgres::{Client, IsolationLevel, Row, Transaction};
+use deadpool_postgres::{
+    Client, Manager, ManagerConfig, Pool, RecyclingMethod, Runtime, Transaction,
+};
+use serde_json::Value;
+use tokio_postgres::types::Json;
+use tokio_postgres::{Config, IsolationLevel, Row};
 
+use crate::normalized_ops;
 use crate::{
-    AuditEvent, CheckpointRef, ControlState, ControlStore, DesiredState, ExecRequest, LeaseRecord,
-    NodeCommandKind, NodeId, OperationKind, OperationPhase, PersistedExecRequest,
-    PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
-    PersistedSpec, PostgresStore, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxStateWire,
-    StoreError,
+    AuditEvent, CheckpointRef, ControlError, ControlState, ControlStore, CreateRequest,
+    DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord,
+    NodeApplyRequest, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch,
+    NodeExecRequest, NodeExecResult, NodeId, NodeSpec, OperationKind, OperationPhase, OperationRef,
+    PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
+    PersistedOperation, PersistedSandbox, PersistedSpec, STATE_VERSION, SandboxKey, SandboxPolicy,
+    SandboxRecord, SandboxStateWire, StoreError, build_postgres_tls,
 };
 
+const DEFAULT_MAX_POOL_CONNECTIONS: usize = 32;
+
 const SCHEMA_SQL: &str = "\
+CREATE SEQUENCE IF NOT EXISTS mabox_control_seq START WITH 1;\
+CREATE SEQUENCE IF NOT EXISTS mabox_order_seq START WITH 1;\
+CREATE SEQUENCE IF NOT EXISTS mabox_revision_seq START WITH 1;\
 CREATE TABLE IF NOT EXISTS mabox_control_meta (\
     id SMALLINT PRIMARY KEY CHECK (id = 1),\
     version INTEGER NOT NULL,\
@@ -128,52 +141,31 @@ CREATE INDEX IF NOT EXISTS idx_mabox_audit_events_sandbox_time \
 const OPERATION_COL_COUNT: usize = 9;
 const SANDBOX_COL_COUNT: usize = 15;
 
-const SELECT_SANDBOX_COLS: &str = "\
+pub(crate) const SELECT_SANDBOX_COLS: &str = "\
     tenant_id, sandbox_id, spec, desired, observed, runtime_generation, \
     fence_token, assigned_node, checkpoint, lease_expires_at_unix_ms, \
     lease_hard_deadline_unix_ms, lease_renewal_window_ms, revision, \
     policy, last_activity_unix_ms";
 
-const SELECT_OPERATION_COLS: &str = "\
+pub(crate) const SELECT_OPERATION_COLS: &str = "\
     operation_id, kind, tenant_id, sandbox_id, phase, \
     generation, fence_token, command, error";
 
-/// Normalized relational `PostgreSQL` control-plane store.
-///
-/// Implements the exact [`ControlStore`] semantics of [`PostgresStore`] while
-/// persisting sandboxes, operations, idempotency keys, nodes, exec records,
-/// and audit events in indexed relational tables. Mutations write only changed
-/// rows under an optimistic `mabox_control_meta` revision check, and hot read
-/// paths run targeted SQL queries without deserializing full state.
-pub struct NormalizedPostgresStore {
+struct NormalizedBackend {
     dsn: String,
-    state: Mutex<ConnectionState>,
+    max_connections: usize,
+    pool: OnceLock<Pool>,
+    runtime: OnceLock<tokio::runtime::Runtime>,
     schema_ready: AtomicBool,
 }
 
-#[derive(Default)]
-struct ConnectionState {
-    client: Option<Client>,
-    cache: Option<CachedSnapshot>,
-}
-
-struct CachedSnapshot {
-    revision: u64,
-    next_sequence: u64,
-    xmin: String,
-    state: ControlState,
-}
-
-impl CachedSnapshot {
-    fn matches(&self, revision: u64, next_sequence: u64, xmin: &str) -> bool {
-        self.revision == revision && self.next_sequence == next_sequence && self.xmin == xmin
-    }
-}
-
-impl Clone for NormalizedPostgresStore {
-    fn clone(&self) -> Self {
-        Self::new(self.dsn.clone())
-    }
+/// Lock-free normalized relational `PostgreSQL` control-plane store.
+///
+/// Clones share the same underlying `deadpool-postgres` connection pool and
+/// prepared-statement cache via an atomic `Arc` reference count.
+#[derive(Clone)]
+pub struct NormalizedPostgresStore {
+    inner: Arc<NormalizedBackend>,
 }
 
 impl fmt::Debug for NormalizedPostgresStore {
@@ -181,6 +173,7 @@ impl fmt::Debug for NormalizedPostgresStore {
         formatter
             .debug_struct("NormalizedPostgresStore")
             .field("dsn", &"[REDACTED]")
+            .field("max_connections", &self.inner.max_connections)
             .finish()
     }
 }
@@ -189,296 +182,277 @@ impl NormalizedPostgresStore {
     /// Creates a normalized relational store from a `PostgreSQL` connection string.
     #[must_use]
     pub fn new(dsn: impl Into<String>) -> Self {
+        let max_connections = std::env::var("MABOX_DATABASE_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&value| value > 0)
+            .unwrap_or(DEFAULT_MAX_POOL_CONNECTIONS);
+        Self::with_max_connections(dsn, max_connections)
+    }
+
+    /// Creates a normalized relational store with an explicit pool size cap.
+    #[must_use]
+    pub fn with_max_connections(dsn: impl Into<String>, max_connections: usize) -> Self {
         Self {
-            dsn: dsn.into(),
-            state: Mutex::new(ConnectionState::default()),
-            schema_ready: AtomicBool::new(false),
+            inner: Arc::new(NormalizedBackend {
+                dsn: dsn.into(),
+                max_connections: max_connections.max(1),
+                pool: OnceLock::new(),
+                runtime: OnceLock::new(),
+                schema_ready: AtomicBool::new(false),
+            }),
         }
     }
 
     /// Returns the configured connection string.
     #[must_use]
     pub fn dsn(&self) -> &str {
-        &self.dsn
+        &self.inner.dsn
     }
 
-    fn ensure_schema(client: &mut Client) -> Result<(), StoreError> {
-        let mut transaction = client.transaction().map_err(backend_err)?;
-        // Serialize concurrent cold-start DDL across replicas so parallel
-        // `CREATE TABLE IF NOT EXISTS` calls never race on PostgreSQL's
-        // `pg_type_typname_nsp_index` catalog constraint.
-        transaction
-            .execute(
-                "SELECT pg_advisory_xact_lock(hashtext('mabox_control_normalized_schema_v1'))",
-                &[],
-            )
-            .map_err(backend_err)?;
-        transaction.batch_execute(SCHEMA_SQL).map_err(backend_err)?;
-        transaction.commit().map_err(backend_err)
+    /// Returns the configured pool concurrency limit.
+    #[must_use]
+    pub fn max_connections(&self) -> usize {
+        self.inner.max_connections
     }
 
-    fn with_connection<T>(
+    fn build_pool(&self) -> Result<&Pool, StoreError> {
+        if let Some(pool) = self.inner.pool.get() {
+            return Ok(pool);
+        }
+        let (driver_dsn, tls_connector) = build_postgres_tls(&self.inner.dsn)?;
+        let pg_config: Config = driver_dsn.parse().map_err(backend_err)?;
+        let manager = Manager::from_config(
+            pg_config,
+            tls_connector,
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Fast,
+            },
+        );
+        let pool = Pool::builder(manager)
+            .max_size(self.inner.max_connections)
+            .runtime(Runtime::Tokio1)
+            .build()
+            .map_err(|error| {
+                StoreError::Backend(format!("PostgreSQL pool build failed: {error}"))
+            })?;
+        let _ = self.inner.pool.set(pool);
+        Ok(self.inner.pool.get().expect("pool was just initialized"))
+    }
+
+    fn runtime(&self) -> Result<&tokio::runtime::Runtime, StoreError> {
+        if let Some(rt) = self.inner.runtime.get() {
+            return Ok(rt);
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("mabox-pg-pool")
+            .build()
+            .map_err(|error| {
+                StoreError::Backend(format!("failed to start async PostgreSQL runtime: {error}"))
+            })?;
+        let _ = self.inner.runtime.set(rt);
+        Ok(self
+            .inner
+            .runtime
+            .get()
+            .expect("runtime was just initialized"))
+    }
+
+    fn block_on<T>(
         &self,
-        retry_on_closed: bool,
-        operation: impl Fn(&mut Client, &mut Option<CachedSnapshot>) -> Result<T, StoreError>,
+        fut: impl Future<Output = Result<T, StoreError>>,
     ) -> Result<T, StoreError> {
-        let mut guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                guard.client = None;
-                guard.cache = None;
-                self.schema_ready.store(false, Ordering::Release);
-                guard
-            }
-        };
+        self.runtime()?.block_on(fut)
+    }
 
-        let mut attempt = 0_u8;
-        loop {
-            if guard.client.as_ref().is_some_and(Client::is_closed) {
-                guard.client = None;
-                guard.cache = None;
-                self.schema_ready.store(false, Ordering::Release);
+    fn block_on_control<T>(
+        &self,
+        fut: impl Future<Output = Result<T, ControlError>>,
+    ) -> Result<T, ControlError> {
+        self.runtime()?.block_on(fut)
+    }
+
+    async fn ensure_schema_async(&self, client: &Client) -> Result<(), StoreError> {
+        if self.inner.schema_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Lock-free cold-start DDL check: read catalog first, then retry on
+        // concurrent `pg_type_typname_nsp_index` (23505) / duplicate_table (42P07)
+        // without acquiring `pg_advisory_xact_lock`.
+        for attempt in 0_u64..8 {
+            let exists: bool = client
+                .query_one(
+                    "SELECT to_regclass('mabox_audit_events') IS NOT NULL \
+                        AND to_regclass('mabox_revision_seq') IS NOT NULL",
+                    &[],
+                )
+                .await
+                .map_err(backend_err)?
+                .try_get(0)
+                .map_err(backend_err)?;
+            if exists {
+                self.inner.schema_ready.store(true, Ordering::Release);
+                return Ok(());
             }
-            if guard.client.is_none() {
-                let client = PostgresStore::connect_dsn(&self.dsn)?;
-                guard.client = Some(client);
-            }
-            let ConnectionState { client, cache } = &mut *guard;
-            let Some(client_ref) = client.as_mut() else {
-                unreachable!("PostgreSQL client was just initialized");
-            };
-            if !self.schema_ready.load(Ordering::Acquire) {
-                if let Err(error) = Self::ensure_schema(client_ref) {
-                    if client_ref.is_closed() {
-                        *client = None;
-                        *cache = None;
-                    }
-                    return Err(error);
+            match client.batch_execute(SCHEMA_SQL).await {
+                Ok(()) => {
+                    self.inner.schema_ready.store(true, Ordering::Release);
+                    return Ok(());
                 }
-                self.schema_ready.store(true, Ordering::Release);
-            }
-            match operation(client_ref, cache) {
-                Ok(value) => return Ok(value),
-                Err(error) => {
-                    let closed = client_ref.is_closed();
-                    if closed {
-                        *client = None;
-                        *cache = None;
-                        self.schema_ready.store(false, Ordering::Release);
-                        if retry_on_closed && attempt == 0 {
-                            attempt += 1;
-                            continue;
-                        }
-                    }
-                    return Err(error);
+                Err(error) if is_ddl_race_error(&error) && attempt < 7 => {
+                    tokio::time::sleep(Duration::from_millis(5 * (attempt + 1))).await;
                 }
+                Err(error) => return Err(backend_err(error)),
             }
         }
+        Err(StoreError::Backend(
+            "failed to initialize normalized PostgreSQL schema after concurrent DDL retries".into(),
+        ))
     }
 
-    fn with_client<T>(
+    async fn get_client(&self) -> Result<Client, StoreError> {
+        let pool = self.build_pool()?;
+        let client = pool.get().await.map_err(|error| {
+            StoreError::Backend(format!("PostgreSQL pool checkout failed: {error}"))
+        })?;
+        self.ensure_schema_async(&client).await?;
+        Ok(client)
+    }
+
+    /// Loads the complete control-plane state under a snapshot-consistent
+    /// `REPEATABLE READ READ ONLY` transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried or decoded.
+    pub async fn load_async(&self) -> Result<ControlState, StoreError> {
+        let mut client = self.get_client().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(backend_err)?;
+        let state = load_state_in_transaction(&tx).await?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(state)
+    }
+
+    /// Saves a full state snapshot via optimistic CAS without `FOR UPDATE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] on optimistic revision mismatch or a
+    /// backend error on failure.
+    pub async fn save_async(&self, state: &ControlState) -> Result<(), StoreError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let version = u32_to_i32(effective_version(state.version), "version")?;
+        let new_revision = u64_to_i64(state.store_revision, "store_revision")?;
+        let next_sequence = u64_to_i64(state.next_sequence, "next_sequence")?;
+        let expected_revision =
+            u64_to_i64(state.store_revision.saturating_sub(1), "expected_revision")?;
+
+        let before = load_state_in_transaction(&tx).await?;
+        cas_control_meta(
+            &tx,
+            version,
+            expected_revision,
+            new_revision,
+            next_sequence,
+            true,
+        )
+        .await?;
+
+        let delta = compute_state_delta(&before, state);
+        apply_state_delta(&tx, &delta).await?;
+        sync_sequences(&tx, state).await?;
+        tx.commit().await.map_err(backend_err)
+    }
+
+    /// Commits a delta transition from `before` to `after` via optimistic CAS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] on revision mismatch or a backend error.
+    pub async fn commit_async(
         &self,
-        retry_on_closed: bool,
-        operation: impl Fn(&mut Client) -> Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
-        self.with_connection(retry_on_closed, |client, _cache| operation(client))
-    }
-}
-
-impl ControlStore for NormalizedPostgresStore {
-    fn load(&self) -> Result<ControlState, StoreError> {
-        self.with_connection(true, |client, cache| {
-            let meta = client
-                .query_opt(
-                    "SELECT revision, next_sequence, xmin::text \
-                     FROM mabox_control_meta WHERE id = 1",
-                    &[],
-                )
-                .map_err(backend_err)?;
-            let Some(meta) = meta else {
-                *cache = None;
-                return Ok(ControlState::default());
-            };
-            let revision = i64_to_u64(
-                meta.try_get::<_, i64>(0).map_err(backend_err)?,
-                "store_revision",
-            )?;
-            let next_sequence = i64_to_u64(
-                meta.try_get::<_, i64>(1).map_err(backend_err)?,
-                "next_sequence",
-            )?;
-            let xmin: String = meta.try_get(2).map_err(backend_err)?;
-            if let Some(cached) = cache.as_ref()
-                && cached.matches(revision, next_sequence, &xmin)
-            {
-                return Ok(cached.state.clone());
-            }
-
-            let mut transaction = client
-                .build_transaction()
-                .isolation_level(IsolationLevel::RepeatableRead)
-                .read_only(true)
-                .start()
-                .map_err(backend_err)?;
-            let (state, loaded_xmin) = load_state_in_transaction(&mut transaction)?;
-            transaction.commit().map_err(backend_err)?;
-            *cache = loaded_xmin.map(|xmin| CachedSnapshot {
-                revision: state.store_revision,
-                next_sequence: state.next_sequence,
-                xmin,
-                state: state.clone(),
-            });
-            Ok(state)
-        })
-    }
-
-    fn save(&mut self, state: &ControlState) -> Result<(), StoreError> {
-        self.with_connection(false, |client, cache| {
-            let mut transaction = client.transaction().map_err(backend_err)?;
-            let version = u32_to_i32(effective_version(state.version), "version")?;
-            let new_revision = u64_to_i64(state.store_revision, "store_revision")?;
-            let next_sequence = u64_to_i64(state.next_sequence, "next_sequence")?;
-
-            let existing_meta = transaction
-                .query_opt(
-                    "SELECT revision FROM mabox_control_meta WHERE id = 1 FOR UPDATE",
-                    &[],
-                )
-                .map_err(backend_err)?;
-
-            let (before, new_xmin) = if let Some(row) = existing_meta {
-                let current_revision = i64_to_u64(
-                    row.try_get::<_, i64>(0).map_err(backend_err)?,
-                    "store_revision",
-                )?;
-                let expected = state.store_revision.saturating_sub(1);
-                if current_revision != expected {
-                    *cache = None;
-                    return Err(StoreError::Conflict);
-                }
-                let (loaded, _) = load_state_in_transaction(&mut transaction)?;
-                let updated_row = transaction
-                    .query_one(
-                        "UPDATE mabox_control_meta \
-                         SET version = $1, revision = $2, next_sequence = $3, updated_at = NOW() \
-                         WHERE id = 1 \
-                         RETURNING xmin::text",
-                        &[&version, &new_revision, &next_sequence],
-                    )
-                    .map_err(backend_err)?;
-                let xmin: String = updated_row.try_get(0).map_err(backend_err)?;
-                (loaded, xmin)
-            } else {
-                let inserted_row = transaction
-                    .query_opt(
-                        "INSERT INTO mabox_control_meta (id, version, revision, next_sequence) \
-                         VALUES (1, $1, $2, $3) \
-                         ON CONFLICT (id) DO NOTHING \
-                         RETURNING xmin::text",
-                        &[&version, &new_revision, &next_sequence],
-                    )
-                    .map_err(backend_err)?;
-                let Some(inserted_row) = inserted_row else {
-                    *cache = None;
-                    return Err(StoreError::Conflict);
-                };
-                let xmin: String = inserted_row.try_get(0).map_err(backend_err)?;
-                (ControlState::default(), xmin)
-            };
-
-            let delta = compute_state_delta(&before, state);
-            apply_state_delta(&mut transaction, &delta)?;
-            transaction.commit().map_err(backend_err)?;
-            let mut cached_state = state.clone();
-            cached_state.version = effective_version(cached_state.version);
-            *cache = Some(CachedSnapshot {
-                revision: cached_state.store_revision,
-                next_sequence: cached_state.next_sequence,
-                xmin: new_xmin,
-                state: cached_state,
-            });
-            Ok(())
-        })
-    }
-
-    fn commit(&mut self, before: &ControlState, after: &ControlState) -> Result<(), StoreError> {
+        before: &ControlState,
+        after: &ControlState,
+    ) -> Result<(), StoreError> {
         let delta = compute_state_delta(before, after);
-        self.with_connection(false, |client, cache| {
-            let mut transaction = client.transaction().map_err(backend_err)?;
-            let version = u32_to_i32(effective_version(after.version), "version")?;
-            let expected_revision = u64_to_i64(before.store_revision, "before.store_revision")?;
-            let new_revision = u64_to_i64(after.store_revision, "after.store_revision")?;
-            let next_sequence = u64_to_i64(after.next_sequence, "next_sequence")?;
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let version = u32_to_i32(effective_version(after.version), "version")?;
+        let expected_revision = u64_to_i64(before.store_revision, "before.store_revision")?;
+        let new_revision = u64_to_i64(after.store_revision, "after.store_revision")?;
+        let next_sequence = u64_to_i64(after.next_sequence, "next_sequence")?;
 
-            let updated_row = transaction
-                .query_opt(
-                    "UPDATE mabox_control_meta \
-                     SET version = $1, revision = $2, next_sequence = $3, updated_at = NOW() \
-                     WHERE id = 1 AND revision = $4 \
-                     RETURNING xmin::text",
-                    &[&version, &new_revision, &next_sequence, &expected_revision],
-                )
-                .map_err(backend_err)?;
+        cas_control_meta(
+            &tx,
+            version,
+            expected_revision,
+            new_revision,
+            next_sequence,
+            false,
+        )
+        .await?;
 
-            let new_xmin = if let Some(row) = updated_row {
-                row.try_get::<_, String>(0).map_err(backend_err)?
-            } else if before.store_revision == 0 {
-                let inserted_row = transaction
-                    .query_opt(
-                        "INSERT INTO mabox_control_meta (id, version, revision, next_sequence) \
-                         VALUES (1, $1, $2, $3) \
-                         ON CONFLICT (id) DO NOTHING \
-                         RETURNING xmin::text",
-                        &[&version, &new_revision, &next_sequence],
-                    )
-                    .map_err(backend_err)?;
-                let Some(row) = inserted_row else {
-                    *cache = None;
-                    return Err(StoreError::Conflict);
-                };
-                row.try_get::<_, String>(0).map_err(backend_err)?
-            } else {
-                *cache = None;
-                return Err(StoreError::Conflict);
-            };
-
-            apply_state_delta(&mut transaction, &delta)?;
-            transaction.commit().map_err(backend_err)?;
-            let mut cached_state = after.clone();
-            cached_state.version = effective_version(cached_state.version);
-            *cache = Some(CachedSnapshot {
-                revision: cached_state.store_revision,
-                next_sequence: cached_state.next_sequence,
-                xmin: new_xmin,
-                state: cached_state,
-            });
-            Ok(())
-        })
+        apply_state_delta(&tx, &delta).await?;
+        sync_sequences(&tx, after).await?;
+        tx.commit().await.map_err(backend_err)
     }
 
-    fn get_sandbox(&self, key: &SandboxKey) -> Result<Option<PersistedSandbox>, StoreError> {
+    /// Verifies database connectivity and schema readiness without scanning data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL is unreachable.
+    pub async fn check_ready_async(&self) -> Result<(), StoreError> {
+        let client = self.get_client().await?;
+        client.simple_query("SELECT 1").await.map_err(backend_err)?;
+        Ok(())
+    }
+
+    /// Loads one sandbox by `(tenant_id, sandbox_id)` using the primary key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried.
+    pub async fn get_sandbox_async(
+        &self,
+        key: &SandboxKey,
+    ) -> Result<Option<PersistedSandbox>, StoreError> {
+        let client = self.get_client().await?;
         let tenant = key.tenant.as_str();
         let sandbox = key.sandbox.as_str();
-        self.with_client(true, |client| {
-            let query = format!(
-                "SELECT {SELECT_SANDBOX_COLS} \
-                 FROM mabox_sandboxes \
-                 WHERE tenant_id = $1 AND sandbox_id = $2"
-            );
-            let row = client
-                .query_opt(&query, &[&tenant, &sandbox])
-                .map_err(backend_err)?;
-            row.as_ref().map(|row| decode_sandbox(row, 0)).transpose()
-        })
+        let sql = format!(
+            "SELECT {SELECT_SANDBOX_COLS} FROM mabox_sandboxes \
+             WHERE tenant_id = $1 AND sandbox_id = $2"
+        );
+        let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+        let row = client
+            .query_opt(&stmt, &[&tenant, &sandbox])
+            .await
+            .map_err(backend_err)?;
+        row.as_ref().map(|row| decode_sandbox(row, 0)).transpose()
     }
 
-    fn autopause_due(&self, now_unix_ms: u64) -> Result<Vec<PersistedSandbox>, StoreError> {
+    /// Loads running sandboxes due for autopause using the partial index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried.
+    pub async fn autopause_due_async(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<PersistedSandbox>, StoreError> {
         let Ok(now_i64) = i64::try_from(now_unix_ms) else {
-            // Timestamps above i64::MAX (~year 292M AD) fall back to the exact
-            // u64 Rust filter so pathological boundary callers stay exact.
             return Ok(self
-                .load()?
+                .load_async()
+                .await?
                 .normalized()
                 .sandboxes
                 .into_iter()
@@ -493,243 +467,955 @@ impl ControlStore for NormalizedPostgresStore {
                 })
                 .collect());
         };
-        self.with_client(true, |client| {
-            let query = format!(
-                "SELECT {SELECT_SANDBOX_COLS} \
-                 FROM mabox_sandboxes \
-                 WHERE autopause_enabled = TRUE \
-                   AND observed = 'Running' \
-                   AND autopause_due_at_unix_ms IS NOT NULL \
-                   AND autopause_due_at_unix_ms <= $1 \
-                   AND (lease_hard_deadline_unix_ms IS NULL OR lease_hard_deadline_unix_ms > $1) \
-                 ORDER BY insert_order ASC"
+        let client = self.get_client().await?;
+        let sql = format!(
+            "SELECT {SELECT_SANDBOX_COLS} \
+             FROM mabox_sandboxes \
+             WHERE autopause_enabled = TRUE \
+               AND observed = 'Running' \
+               AND autopause_due_at_unix_ms IS NOT NULL \
+               AND autopause_due_at_unix_ms <= $1 \
+               AND (lease_hard_deadline_unix_ms IS NULL OR lease_hard_deadline_unix_ms > $1) \
+             ORDER BY insert_order ASC"
+        );
+        let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+        let rows = client
+            .query(&stmt, &[&now_i64])
+            .await
+            .map_err(backend_err)?;
+        rows.iter().map(|row| decode_sandbox(row, 0)).collect()
+    }
+
+    /// Loads all audit events in append order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried.
+    pub async fn audit_events_async(&self) -> Result<Vec<AuditEvent>, StoreError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT event_id, at_unix_ms, tenant_id, sandbox_id, \
+                        action, actor, operation_id, details \
+                 FROM mabox_audit_events \
+                 ORDER BY insert_order ASC",
+            )
+            .await
+            .map_err(backend_err)?;
+        let rows = client.query(&stmt, &[]).await.map_err(backend_err)?;
+        rows.iter().map(decode_audit_event).collect()
+    }
+
+    /// Loads pending node lifecycle operations for one node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried.
+    pub async fn pending_node_commands_async(
+        &self,
+        node: &NodeId,
+    ) -> Result<Vec<(PersistedOperation, PersistedSandbox)>, StoreError> {
+        let client = self.get_client().await?;
+        let node_id = node.0.as_str();
+        let stmt = client
+            .prepare_cached(
+                "SELECT \
+                     o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.phase, \
+                     o.generation, o.fence_token, o.command, o.error, \
+                     s.tenant_id, s.sandbox_id, s.spec, s.desired, s.observed, \
+                     s.runtime_generation, s.fence_token, s.assigned_node, s.checkpoint, \
+                     s.lease_expires_at_unix_ms, s.lease_hard_deadline_unix_ms, \
+                     s.lease_renewal_window_ms, s.revision, s.policy, s.last_activity_unix_ms \
+                 FROM mabox_operations o \
+                 INNER JOIN mabox_sandboxes s \
+                     ON s.tenant_id = o.tenant_id AND s.sandbox_id = o.sandbox_id \
+                 WHERE o.phase = 'Running' \
+                   AND o.command IS NOT NULL \
+                   AND s.assigned_node = $1 \
+                 ORDER BY o.insert_order ASC",
+            )
+            .await
+            .map_err(backend_err)?;
+        let rows = client
+            .query(&stmt, &[&node_id])
+            .await
+            .map_err(backend_err)?;
+        rows.iter()
+            .map(|row| {
+                let operation = decode_operation(row, 0)?;
+                let sandbox = decode_sandbox(row, OPERATION_COL_COUNT)?;
+                Ok((operation, sandbox))
+            })
+            .collect()
+    }
+
+    /// Loads pending guest exec operations for one node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried.
+    pub async fn pending_node_execs_async(
+        &self,
+        node: &NodeId,
+    ) -> Result<Vec<(PersistedOperation, PersistedSandbox, PersistedExecRequest)>, StoreError> {
+        let client = self.get_client().await?;
+        let node_id = node.0.as_str();
+        let stmt = client
+            .prepare_cached(
+                "SELECT \
+                     o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.phase, \
+                     o.generation, o.fence_token, o.command, o.error, \
+                     s.tenant_id, s.sandbox_id, s.spec, s.desired, s.observed, \
+                     s.runtime_generation, s.fence_token, s.assigned_node, s.checkpoint, \
+                     s.lease_expires_at_unix_ms, s.lease_hard_deadline_unix_ms, \
+                     s.lease_renewal_window_ms, s.revision, s.policy, s.last_activity_unix_ms, \
+                     r.operation_id, r.tenant_id, r.sandbox_id, r.request \
+                 FROM mabox_operations o \
+                 INNER JOIN mabox_sandboxes s \
+                     ON s.tenant_id = o.tenant_id AND s.sandbox_id = o.sandbox_id \
+                 INNER JOIN mabox_exec_requests r \
+                     ON r.operation_id = o.operation_id \
+                 WHERE o.kind = 'Exec' \
+                   AND o.phase = 'Running' \
+                   AND s.assigned_node = $1 \
+                 ORDER BY o.insert_order ASC",
+            )
+            .await
+            .map_err(backend_err)?;
+        let rows = client
+            .query(&stmt, &[&node_id])
+            .await
+            .map_err(backend_err)?;
+        rows.iter()
+            .map(|row| {
+                let operation = decode_operation(row, 0)?;
+                let sandbox = decode_sandbox(row, OPERATION_COL_COUNT)?;
+                let request = decode_exec_request(row, OPERATION_COL_COUNT + SANDBOX_COL_COUNT)?;
+                Ok((operation, sandbox, request))
+            })
+            .collect()
+    }
+
+    /// Loads one durable operation and its optional exec result by id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried.
+    pub async fn get_operation_async(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<(PersistedOperation, Option<PersistedExecResult>)>, StoreError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT \
+                     o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.phase, \
+                     o.generation, o.fence_token, o.command, o.error, \
+                     r.operation_id, r.request_id, r.stdout, r.stderr, r.exit_code, r.error \
+                 FROM mabox_operations o \
+                 LEFT JOIN mabox_exec_results r \
+                     ON r.operation_id = o.operation_id \
+                 WHERE o.operation_id = $1",
+            )
+            .await
+            .map_err(backend_err)?;
+        let row = client
+            .query_opt(&stmt, &[&operation_id])
+            .await
+            .map_err(backend_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let operation = decode_operation(&row, 0)?;
+        let result_op_id: Option<String> = row.try_get(OPERATION_COL_COUNT).map_err(backend_err)?;
+        let result = if result_op_id.is_some() {
+            Some(decode_exec_result(&row, OPERATION_COL_COUNT)?)
+        } else {
+            None
+        };
+        Ok(Some((operation, result)))
+    }
+
+    /// Async lock-free `record_audit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when persistence fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_audit_async(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        action: &str,
+        actor: &str,
+        at_unix_ms: u64,
+        operation_id: Option<&str>,
+        details: &Value,
+    ) -> Result<AuditEvent, ControlError> {
+        let mut client = self.get_client().await?;
+        normalized_ops::op_record_audit(
+            &mut client,
+            tenant,
+            sandbox,
+            action,
+            actor,
+            at_unix_ms,
+            operation_id,
+            details,
+        )
+        .await
+    }
+
+    /// Async lock-free `create_with_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, duplicate, idempotency conflict,
+    /// or backend failure.
+    pub async fn create_with_policy_async(
+        &self,
+        request: &CreateRequest,
+        policy: &SandboxPolicy,
+    ) -> Result<OperationRef, ControlError> {
+        request
+            .spec
+            .validate()
+            .map_err(|error| ControlError::InvalidSpec(error.to_string()))?;
+        policy.validate()?;
+        let mut client = self.get_client().await?;
+        normalized_ops::op_create_with_policy(&mut client, request, policy).await
+    }
+
+    /// Async lock-free `heartbeat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on backend failure.
+    pub async fn heartbeat_async(
+        &self,
+        node: &NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> Result<(), ControlError> {
+        let mut client = self.get_client().await?;
+        normalized_ops::op_heartbeat(
+            &mut client,
+            node,
+            capacity_cpu,
+            capacity_memory_mib,
+            now_unix_ms,
+        )
+        .await
+    }
+
+    /// Async lock-free `exec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, revision conflict, or backend failure.
+    pub async fn exec_async(
+        &self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        request: &ExecRequest,
+    ) -> Result<ExecOperationRef, ControlError> {
+        if request.program.trim().is_empty() {
+            return Err(ControlError::InvalidSpec(
+                "exec program must not be empty".into(),
+            ));
+        }
+        let mut client = self.get_client().await?;
+        normalized_ops::op_exec(
+            &mut client,
+            key,
+            expected_revision,
+            idempotency_key,
+            request,
+        )
+        .await
+    }
+
+    /// Async lock-free `apply_node_exec_result`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on fence mismatch or backend failure.
+    pub async fn apply_node_exec_result_async(
+        &self,
+        key: &SandboxKey,
+        result: &NodeExecResult,
+    ) -> Result<ExecRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        normalized_ops::op_apply_node_exec_result(&mut client, key, result).await
+    }
+
+    /// Async lock-free `reconcile_node_restart`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on backend failure.
+    pub async fn reconcile_node_restart_async(&self, node: &NodeId) -> Result<u64, ControlError> {
+        let mut client = self.get_client().await?;
+        normalized_ops::op_reconcile_node_restart(&mut client, node).await
+    }
+
+    /// Async lock-free `assign_node`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing node, revision conflict, or backend failure.
+    pub async fn assign_node_async(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<NodeCommand, ControlError> {
+        let mut client = self.get_client().await?;
+        normalized_ops::op_assign_node(&mut client, key, node, expected_revision, idempotency_key)
+            .await
+    }
+
+    /// Async lock-free `restore`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when checkpoint is missing or assignment fails.
+    pub async fn restore_async(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<NodeCommand, ControlError> {
+        let sandbox = self
+            .get_sandbox_async(key)
+            .await?
+            .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+        if sandbox.checkpoint.is_none() {
+            return Err(ControlError::MissingCheckpoint(key.clone()));
+        }
+        self.assign_node_async(key, node, expected_revision, idempotency_key)
+            .await
+    }
+
+    /// Async lock-free `apply_node_event`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on stale fence or backend failure.
+    pub async fn apply_node_event_async(
+        &self,
+        key: &SandboxKey,
+        event: &NodeEvent,
+    ) -> Result<SandboxRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        normalized_ops::op_apply_node_event(&mut client, key, event).await
+    }
+
+    /// Async lock-free lifecycle command (`pause`, `resume`, `destroy`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on state/revision mismatch or backend failure.
+    pub async fn request_node_command_async(
+        &self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: &NodeCommandKind,
+    ) -> Result<OperationRef, ControlError> {
+        let mut client = self.get_client().await?;
+        normalized_ops::op_request_node_command(
+            &mut client,
+            key,
+            expected_revision,
+            idempotency_key,
+            kind,
+            desired,
+            command_kind,
+        )
+        .await
+    }
+
+    /// Async lock-free `renew_lease`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid extension, hard expiry, or revision conflict.
+    pub async fn renew_lease_async(
+        &self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        if extension_ms == 0 {
+            return Err(ControlError::InvalidSpec(
+                "lease extension must be greater than zero".into(),
+            ));
+        }
+        let mut client = self.get_client().await?;
+        normalized_ops::op_renew_lease(
+            &mut client,
+            key,
+            expected_revision,
+            extension_ms,
+            now_unix_ms,
+        )
+        .await
+    }
+
+    /// Async lock-free `fork`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when source has no checkpoint or child already exists.
+    pub async fn fork_async(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> Result<OperationRef, ControlError> {
+        let mut client = self.get_client().await?;
+        normalized_ops::op_fork(&mut client, source, child, idempotency_key, now_unix_ms).await
+    }
+
+    /// Async lock-free `get` returning a public [`SandboxRecord`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when not found or backend fails.
+    pub async fn get_public_sandbox_async(
+        &self,
+        key: &SandboxKey,
+    ) -> Result<SandboxRecord, ControlError> {
+        self.get_sandbox_async(key)
+            .await?
+            .ok_or_else(|| ControlError::NotFound(key.clone()))?
+            .to_public()
+    }
+
+    /// Async lock-free `autopause_due` returning public [`SandboxRecord`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on backend or decode failure.
+    pub async fn autopause_due_records_async(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<SandboxRecord>, ControlError> {
+        self.autopause_due_async(now_unix_ms)
+            .await?
+            .iter()
+            .map(PersistedSandbox::to_public)
+            .collect()
+    }
+
+    /// Async lock-free `reconcile_autopause`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when pausing a candidate fails.
+    pub async fn reconcile_autopause_async(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<OperationRef>, ControlError> {
+        let candidates = self.autopause_due_records_async(now_unix_ms).await?;
+        let mut operations = Vec::new();
+        for sandbox in candidates {
+            if sandbox.assigned_node.is_none() {
+                continue;
+            }
+            let grace_deadline = sandbox
+                .last_activity_unix_ms
+                .saturating_add(sandbox.policy.autopause.idle_ttl_ms)
+                .saturating_add(sandbox.policy.autopause.grace_period_ms);
+            if now_unix_ms < grace_deadline {
+                continue;
+            }
+            let checkpoint_id = format!(
+                "autopause-{}-{}",
+                sandbox.key.sandbox, sandbox.last_activity_unix_ms
             );
-            let rows = client.query(&query, &[&now_i64]).map_err(backend_err)?;
-            rows.iter().map(|row| decode_sandbox(row, 0)).collect()
-        })
+            let idempotency_key = IdempotencyKey::new(format!(
+                "autopause-{}-{}",
+                sandbox.key.sandbox, sandbox.last_activity_unix_ms
+            ))?;
+            operations.push(
+                self.request_node_command_async(
+                    &sandbox.key,
+                    sandbox.revision,
+                    &idempotency_key,
+                    OperationKind::Snapshot,
+                    DesiredState::Paused,
+                    &NodeCommandKind::Snapshot { checkpoint_id },
+                )
+                .await?,
+            );
+        }
+        Ok(operations)
+    }
+
+    /// Async lock-free node poll returning pending commands and execs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on backend failure.
+    pub async fn pending_dispatches_async(
+        &self,
+        node: &NodeId,
+    ) -> Result<(Vec<NodeDispatch>, Vec<NodeExecDispatch>), ControlError> {
+        let (cmd_rows, exec_rows) = tokio::try_join!(
+            self.pending_node_commands_async(node),
+            self.pending_node_execs_async(node)
+        )?;
+        let commands = cmd_rows
+            .into_iter()
+            .filter_map(|(operation, sandbox)| {
+                let kind = operation.command.clone()?;
+                Some((operation, sandbox, kind))
+            })
+            .map(|(operation, sandbox, kind)| {
+                Ok(NodeDispatch {
+                    tenant: sandbox.tenant.clone(),
+                    request: NodeApplyRequest {
+                        command: NodeCommand {
+                            operation_id: operation.id,
+                            sandbox: sandbox.sandbox,
+                            generation: operation.generation,
+                            fence_token: operation.fence_token,
+                            kind,
+                        },
+                        spec: NodeSpec::from_spec_and_policy(
+                            &sandbox.spec.to_spec()?,
+                            sandbox.policy,
+                        ),
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, ControlError>>()?;
+        let execs = exec_rows
+            .into_iter()
+            .map(|(operation, sandbox, request)| NodeExecDispatch {
+                tenant: sandbox.tenant,
+                request: NodeExecRequest {
+                    operation_id: operation.id,
+                    sandbox: sandbox.sandbox,
+                    generation: operation.generation,
+                    fence_token: operation.fence_token,
+                    request: request.request,
+                },
+            })
+            .collect();
+        Ok((commands, execs))
+    }
+}
+
+impl ControlStore for NormalizedPostgresStore {
+    fn load(&self) -> Result<ControlState, StoreError> {
+        self.block_on(self.load_async())
+    }
+
+    fn save(&mut self, state: &ControlState) -> Result<(), StoreError> {
+        self.block_on(self.save_async(state))
+    }
+
+    fn commit(&mut self, before: &ControlState, after: &ControlState) -> Result<(), StoreError> {
+        self.block_on(self.commit_async(before, after))
+    }
+
+    fn get_sandbox(&self, key: &SandboxKey) -> Result<Option<PersistedSandbox>, StoreError> {
+        self.block_on(self.get_sandbox_async(key))
+    }
+
+    fn autopause_due(&self, now_unix_ms: u64) -> Result<Vec<PersistedSandbox>, StoreError> {
+        self.block_on(self.autopause_due_async(now_unix_ms))
     }
 
     fn audit_events(&self) -> Result<Vec<AuditEvent>, StoreError> {
-        self.with_client(true, |client| {
-            let rows = client
-                .query(
-                    "SELECT event_id, at_unix_ms, tenant_id, sandbox_id, \
-                            action, actor, operation_id, details \
-                     FROM mabox_audit_events \
-                     ORDER BY insert_order ASC",
-                    &[],
-                )
-                .map_err(backend_err)?;
-            rows.iter().map(decode_audit_event).collect()
-        })
+        self.block_on(self.audit_events_async())
     }
 
     fn pending_node_commands(
         &self,
         node: &NodeId,
     ) -> Result<Vec<(PersistedOperation, PersistedSandbox)>, StoreError> {
-        let node_id = node.0.as_str();
-        self.with_client(true, |client| {
-            let rows = client
-                .query(
-                    "SELECT \
-                         o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.phase, \
-                         o.generation, o.fence_token, o.command, o.error, \
-                         s.tenant_id, s.sandbox_id, s.spec, s.desired, s.observed, \
-                         s.runtime_generation, s.fence_token, s.assigned_node, s.checkpoint, \
-                         s.lease_expires_at_unix_ms, s.lease_hard_deadline_unix_ms, \
-                         s.lease_renewal_window_ms, s.revision, s.policy, s.last_activity_unix_ms \
-                     FROM mabox_operations o \
-                     INNER JOIN mabox_sandboxes s \
-                         ON s.tenant_id = o.tenant_id AND s.sandbox_id = o.sandbox_id \
-                     WHERE o.phase = 'Running' \
-                       AND o.command IS NOT NULL \
-                       AND s.assigned_node = $1 \
-                     ORDER BY o.insert_order ASC",
-                    &[&node_id],
-                )
-                .map_err(backend_err)?;
-            rows.iter()
-                .map(|row| {
-                    let operation = decode_operation(row, 0)?;
-                    let sandbox = decode_sandbox(row, OPERATION_COL_COUNT)?;
-                    Ok((operation, sandbox))
-                })
-                .collect()
-        })
+        self.block_on(self.pending_node_commands_async(node))
     }
 
     fn pending_node_execs(
         &self,
         node: &NodeId,
     ) -> Result<Vec<(PersistedOperation, PersistedSandbox, PersistedExecRequest)>, StoreError> {
-        let node_id = node.0.as_str();
-        self.with_client(true, |client| {
-            let rows = client
-                .query(
-                    "SELECT \
-                         o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.phase, \
-                         o.generation, o.fence_token, o.command, o.error, \
-                         s.tenant_id, s.sandbox_id, s.spec, s.desired, s.observed, \
-                         s.runtime_generation, s.fence_token, s.assigned_node, s.checkpoint, \
-                         s.lease_expires_at_unix_ms, s.lease_hard_deadline_unix_ms, \
-                         s.lease_renewal_window_ms, s.revision, s.policy, s.last_activity_unix_ms, \
-                         r.operation_id, r.tenant_id, r.sandbox_id, r.request \
-                     FROM mabox_operations o \
-                     INNER JOIN mabox_sandboxes s \
-                         ON s.tenant_id = o.tenant_id AND s.sandbox_id = o.sandbox_id \
-                     INNER JOIN mabox_exec_requests r \
-                         ON r.operation_id = o.operation_id \
-                     WHERE o.kind = 'Exec' \
-                       AND o.phase = 'Running' \
-                       AND s.assigned_node = $1 \
-                     ORDER BY o.insert_order ASC",
-                    &[&node_id],
-                )
-                .map_err(backend_err)?;
-            rows.iter()
-                .map(|row| {
-                    let operation = decode_operation(row, 0)?;
-                    let sandbox = decode_sandbox(row, OPERATION_COL_COUNT)?;
-                    let request =
-                        decode_exec_request(row, OPERATION_COL_COUNT + SANDBOX_COL_COUNT)?;
-                    Ok((operation, sandbox, request))
-                })
-                .collect()
-        })
+        self.block_on(self.pending_node_execs_async(node))
     }
 
     fn get_operation(
         &self,
         operation_id: &str,
     ) -> Result<Option<(PersistedOperation, Option<PersistedExecResult>)>, StoreError> {
-        self.with_client(true, |client| {
-            let row = client
-                .query_opt(
-                    "SELECT \
-                         o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.phase, \
-                         o.generation, o.fence_token, o.command, o.error, \
-                         r.operation_id, r.request_id, r.stdout, r.stderr, r.exit_code, r.error \
-                     FROM mabox_operations o \
-                     LEFT JOIN mabox_exec_results r \
-                         ON r.operation_id = o.operation_id \
-                     WHERE o.operation_id = $1",
-                    &[&operation_id],
-                )
-                .map_err(backend_err)?;
-            let Some(row) = row else {
-                return Ok(None);
-            };
-            let operation = decode_operation(&row, 0)?;
-            let result_op_id: Option<String> =
-                row.try_get(OPERATION_COL_COUNT).map_err(backend_err)?;
-            let result = if result_op_id.is_some() {
-                Some(decode_exec_result(&row, OPERATION_COL_COUNT)?)
-            } else {
-                None
-            };
-            Ok(Some((operation, result)))
-        })
+        self.block_on(self.get_operation_async(operation_id))
     }
 
     fn check_ready(&self) -> Result<(), StoreError> {
-        self.with_client(true, |client| {
-            client.simple_query("SELECT 1").map_err(backend_err)?;
-            Ok(())
-        })
+        self.block_on(self.check_ready_async())
+    }
+
+    fn try_record_audit(
+        &mut self,
+        tenant: &str,
+        sandbox: &str,
+        action: &str,
+        actor: &str,
+        at_unix_ms: u64,
+        operation_id: Option<&str>,
+        details: &Value,
+    ) -> Result<Option<AuditEvent>, ControlError> {
+        self.block_on_control(self.record_audit_async(
+            tenant,
+            sandbox,
+            action,
+            actor,
+            at_unix_ms,
+            operation_id,
+            details,
+        ))
+        .map(Some)
+    }
+
+    fn try_create_with_policy(
+        &mut self,
+        request: &CreateRequest,
+        policy: &SandboxPolicy,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        self.block_on_control(self.create_with_policy_async(request, policy))
+            .map(Some)
+    }
+
+    fn try_heartbeat(
+        &mut self,
+        node: &NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> Result<Option<()>, ControlError> {
+        self.block_on_control(self.heartbeat_async(
+            node,
+            capacity_cpu,
+            capacity_memory_mib,
+            now_unix_ms,
+        ))
+        .map(Some)
+    }
+
+    fn try_exec(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        request: &ExecRequest,
+    ) -> Result<Option<ExecOperationRef>, ControlError> {
+        self.block_on_control(self.exec_async(key, expected_revision, idempotency_key, request))
+            .map(Some)
+    }
+
+    fn try_apply_node_exec_result(
+        &mut self,
+        key: &SandboxKey,
+        result: &NodeExecResult,
+    ) -> Result<Option<ExecRecord>, ControlError> {
+        self.block_on_control(self.apply_node_exec_result_async(key, result))
+            .map(Some)
+    }
+
+    fn try_reconcile_node_restart(&mut self, node: &NodeId) -> Result<Option<u64>, ControlError> {
+        self.block_on_control(self.reconcile_node_restart_async(node))
+            .map(Some)
+    }
+
+    fn try_assign_node(
+        &mut self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<Option<NodeCommand>, ControlError> {
+        self.block_on_control(self.assign_node_async(key, node, expected_revision, idempotency_key))
+            .map(Some)
+    }
+
+    fn try_apply_node_event(
+        &mut self,
+        key: &SandboxKey,
+        event: &NodeEvent,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        self.block_on_control(self.apply_node_event_async(key, event))
+            .map(Some)
+    }
+
+    fn try_request_node_command(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: &NodeCommandKind,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        self.block_on_control(self.request_node_command_async(
+            key,
+            expected_revision,
+            idempotency_key,
+            kind,
+            desired,
+            command_kind,
+        ))
+        .map(Some)
+    }
+
+    fn try_renew_lease(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        self.block_on_control(self.renew_lease_async(
+            key,
+            expected_revision,
+            extension_ms,
+            now_unix_ms,
+        ))
+        .map(Some)
+    }
+
+    fn try_fork(
+        &mut self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        self.block_on_control(self.fork_async(source, child, idempotency_key, now_unix_ms))
+            .map(Some)
     }
 }
 
-fn load_state_in_transaction(
-    transaction: &mut Transaction<'_>,
-) -> Result<(ControlState, Option<String>), StoreError> {
-    let meta = transaction
-        .query_opt(
-            "SELECT version, revision, next_sequence, xmin::text \
-             FROM mabox_control_meta WHERE id = 1",
+fn is_ddl_race_error(error: &tokio_postgres::Error) -> bool {
+    error
+        .as_db_error()
+        .is_some_and(|db| matches!(db.code().code(), "23505" | "42P07"))
+}
+
+async fn cas_control_meta(
+    tx: &Transaction<'_>,
+    version: i32,
+    expected_revision: i64,
+    new_revision: i64,
+    next_sequence: i64,
+    allow_initial_insert: bool,
+) -> Result<(), StoreError> {
+    let meta = tx
+        .query_opt("SELECT revision FROM mabox_control_meta WHERE id = 1", &[])
+        .await
+        .map_err(backend_err)?;
+    let rev_seq: i64 = tx
+        .query_one(
+            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM mabox_revision_seq",
             &[],
         )
+        .await
+        .map_err(backend_err)?
+        .try_get(0)
         .map_err(backend_err)?;
-    let Some(meta) = meta else {
-        return Ok((ControlState::default(), None));
+
+    if let Some(row) = meta {
+        let meta_rev: i64 = row.try_get(0).map_err(backend_err)?;
+        if meta_rev.max(rev_seq) != expected_revision {
+            return Err(StoreError::Conflict);
+        }
+        let updated = tx
+            .execute(
+                "UPDATE mabox_control_meta \
+                 SET version = $1, revision = $2, next_sequence = $3, updated_at = NOW() \
+                 WHERE id = 1 AND revision = $4",
+                &[&version, &new_revision, &next_sequence, &meta_rev],
+            )
+            .await
+            .map_err(backend_err)?;
+        if updated == 0 {
+            return Err(StoreError::Conflict);
+        }
+    } else {
+        let initial_empty = allow_initial_insert && rev_seq == 0;
+        if !initial_empty && rev_seq != expected_revision {
+            return Err(StoreError::Conflict);
+        }
+        let inserted = tx
+            .execute(
+                "INSERT INTO mabox_control_meta (id, version, revision, next_sequence) \
+                 VALUES (1, $1, $2, $3) \
+                 ON CONFLICT (id) DO NOTHING",
+                &[&version, &new_revision, &next_sequence],
+            )
+            .await
+            .map_err(backend_err)?;
+        if inserted == 0 {
+            return Err(StoreError::Conflict);
+        }
+    }
+    Ok(())
+}
+
+async fn sync_sequences(tx: &Transaction<'_>, state: &ControlState) -> Result<(), StoreError> {
+    let rev = u64_to_i64(state.store_revision, "store_revision")?;
+    let seq = u64_to_i64(state.next_sequence, "next_sequence")?;
+    let max_len = [
+        state.sandboxes.len(),
+        state.operations.len(),
+        state.idempotency.len(),
+        state.nodes.len(),
+        state.exec_requests.len(),
+        state.exec_results.len(),
+        state.audit_events.len(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let max_order = usize_to_i64(max_len, "order_seq")?;
+    tx.execute(
+        "SELECT setval('mabox_revision_seq', GREATEST($1::bigint, 1), $1::bigint > 0), \
+                setval('mabox_control_seq', GREATEST($2::bigint, 1), $2::bigint > 0), \
+                setval('mabox_order_seq', GREATEST($3::bigint, 1), $3::bigint > 0)",
+        &[&rev, &seq, &max_order],
+    )
+    .await
+    .map_err(backend_err)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState, StoreError> {
+    let meta = tx
+        .query_opt(
+            "SELECT version, revision, next_sequence FROM mabox_control_meta WHERE id = 1",
+            &[],
+        )
+        .await
+        .map_err(backend_err)?;
+    let seq_row = tx
+        .query_one(
+            "SELECT \
+                 (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM mabox_revision_seq), \
+                 (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM mabox_control_seq)",
+            &[],
+        )
+        .await
+        .map_err(backend_err)?;
+    let rev_seq = i64_to_u64(
+        seq_row.try_get::<_, i64>(0).map_err(backend_err)?,
+        "mabox_revision_seq",
+    )?;
+    let ctrl_seq = i64_to_u64(
+        seq_row.try_get::<_, i64>(1).map_err(backend_err)?,
+        "mabox_control_seq",
+    )?;
+
+    let (version, meta_rev, meta_seq) = if let Some(row) = meta {
+        (
+            i32_to_u32(row.try_get::<_, i32>(0).map_err(backend_err)?, "version")?,
+            i64_to_u64(
+                row.try_get::<_, i64>(1).map_err(backend_err)?,
+                "store_revision",
+            )?,
+            i64_to_u64(
+                row.try_get::<_, i64>(2).map_err(backend_err)?,
+                "next_sequence",
+            )?,
+        )
+    } else if rev_seq == 0 && ctrl_seq == 0 {
+        return Ok(ControlState::default());
+    } else {
+        (STATE_VERSION, 0, 0)
     };
-    let version = i32_to_u32(meta.try_get::<_, i32>(0).map_err(backend_err)?, "version")?;
-    let store_revision = i64_to_u64(
-        meta.try_get::<_, i64>(1).map_err(backend_err)?,
-        "store_revision",
-    )?;
-    let next_sequence = i64_to_u64(
-        meta.try_get::<_, i64>(2).map_err(backend_err)?,
-        "next_sequence",
-    )?;
-    let xmin: String = meta.try_get(3).map_err(backend_err)?;
 
     let sandboxes = query_all(
-        transaction,
+        tx,
         &format!("SELECT {SELECT_SANDBOX_COLS} FROM mabox_sandboxes ORDER BY insert_order ASC"),
         |row| decode_sandbox(row, 0),
-    )?;
+    )
+    .await?;
     let operations = query_all(
-        transaction,
+        tx,
         &format!("SELECT {SELECT_OPERATION_COLS} FROM mabox_operations ORDER BY insert_order ASC"),
         |row| decode_operation(row, 0),
-    )?;
+    )
+    .await?;
     let idempotency = query_all(
-        transaction,
+        tx,
         "SELECT tenant_id, idempotency_key, operation_id \
          FROM mabox_idempotency_keys ORDER BY insert_order ASC",
         decode_idempotency,
-    )?;
+    )
+    .await?;
     let nodes = query_all(
-        transaction,
+        tx,
         "SELECT node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
-    )?;
+    )
+    .await?;
     let exec_requests = query_all(
-        transaction,
+        tx,
         "SELECT operation_id, tenant_id, sandbox_id, request \
          FROM mabox_exec_requests ORDER BY insert_order ASC",
         |row| decode_exec_request(row, 0),
-    )?;
+    )
+    .await?;
     let exec_results = query_all(
-        transaction,
+        tx,
         "SELECT operation_id, request_id, stdout, stderr, exit_code, error \
          FROM mabox_exec_results ORDER BY insert_order ASC",
         |row| decode_exec_result(row, 0),
-    )?;
+    )
+    .await?;
     let audit_events = query_all(
-        transaction,
+        tx,
         "SELECT event_id, at_unix_ms, tenant_id, sandbox_id, \
                 action, actor, operation_id, details \
          FROM mabox_audit_events ORDER BY insert_order ASC",
         decode_audit_event,
-    )?;
+    )
+    .await?;
 
-    Ok((
-        ControlState {
-            version,
-            store_revision,
-            sandboxes,
-            operations,
-            idempotency,
-            nodes,
-            exec_requests,
-            exec_results,
-            audit_events,
-            next_sequence,
-        },
-        Some(xmin),
-    ))
+    Ok(ControlState {
+        version,
+        store_revision: meta_rev.max(rev_seq),
+        sandboxes,
+        operations,
+        idempotency,
+        nodes,
+        exec_requests,
+        exec_results,
+        audit_events,
+        next_sequence: meta_seq.max(ctrl_seq),
+    })
 }
 
-fn query_all<T>(
-    transaction: &mut Transaction<'_>,
+async fn query_all<T>(
+    tx: &Transaction<'_>,
     sql: &str,
     decode: impl Fn(&Row) -> Result<T, StoreError>,
 ) -> Result<Vec<T>, StoreError> {
-    transaction
-        .query(sql, &[])
+    let stmt = tx.prepare_cached(sql).await.map_err(backend_err)?;
+    tx.query(&stmt, &[])
+        .await
         .map_err(backend_err)?
         .iter()
         .map(decode)
@@ -855,56 +1541,30 @@ where
     (deletes, upserts)
 }
 
-fn apply_state_delta(
-    transaction: &mut Transaction<'_>,
-    delta: &StateDelta<'_>,
-) -> Result<(), StoreError> {
-    apply_sandbox_delta(
-        transaction,
-        &delta.delete_sandboxes,
-        &delta.upsert_sandboxes,
-    )?;
-    apply_operation_delta(
-        transaction,
-        &delta.delete_operations,
-        &delta.upsert_operations,
-    )?;
-    apply_idempotency_delta(
-        transaction,
-        &delta.delete_idempotency,
-        &delta.upsert_idempotency,
-    )?;
-    apply_node_delta(transaction, &delta.delete_nodes, &delta.upsert_nodes)?;
-    apply_exec_request_delta(
-        transaction,
-        &delta.delete_exec_requests,
-        &delta.upsert_exec_requests,
-    )?;
-    apply_exec_result_delta(
-        transaction,
-        &delta.delete_exec_results,
-        &delta.upsert_exec_results,
-    )?;
-    apply_audit_delta(
-        transaction,
-        &delta.delete_audit_events,
-        &delta.upsert_audit_events,
-    )?;
+async fn apply_state_delta(tx: &Transaction<'_>, delta: &StateDelta<'_>) -> Result<(), StoreError> {
+    apply_sandbox_delta(tx, &delta.delete_sandboxes, &delta.upsert_sandboxes).await?;
+    apply_operation_delta(tx, &delta.delete_operations, &delta.upsert_operations).await?;
+    apply_idempotency_delta(tx, &delta.delete_idempotency, &delta.upsert_idempotency).await?;
+    apply_node_delta(tx, &delta.delete_nodes, &delta.upsert_nodes).await?;
+    apply_exec_request_delta(tx, &delta.delete_exec_requests, &delta.upsert_exec_requests).await?;
+    apply_exec_result_delta(tx, &delta.delete_exec_results, &delta.upsert_exec_results).await?;
+    apply_audit_delta(tx, &delta.delete_audit_events, &delta.upsert_audit_events).await?;
     Ok(())
 }
 
-fn apply_sandbox_delta(
-    transaction: &mut Transaction<'_>,
+#[allow(clippy::too_many_lines)]
+async fn apply_sandbox_delta(
+    tx: &Transaction<'_>,
     deletes: &[(&str, &str)],
     upserts: &[(usize, &PersistedSandbox)],
 ) -> Result<(), StoreError> {
     for &(tenant, sandbox) in deletes {
-        transaction
-            .execute(
-                "DELETE FROM mabox_sandboxes WHERE tenant_id = $1 AND sandbox_id = $2",
-                &[&tenant, &sandbox],
-            )
-            .map_err(backend_err)?;
+        tx.execute(
+            "DELETE FROM mabox_sandboxes WHERE tenant_id = $1 AND sandbox_id = $2",
+            &[&tenant, &sandbox],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     for &(order, sandbox) in upserts {
         let desired = desired_state_to_str(sandbox.desired);
@@ -933,12 +1593,11 @@ fn apply_sandbox_delta(
             sandbox.policy.autopause.grace_period_ms,
             "policy.autopause.grace_period_ms",
         )?;
-        let autopause_due_at = autopause_due_at(sandbox);
+        let autopause_due = autopause_due_at(sandbox);
         let last_activity = u64_to_i64(sandbox.last_activity_unix_ms, "last_activity_unix_ms")?;
         let insert_order = usize_to_i64(order, "sandbox.insert_order")?;
-
-        transaction
-            .execute(
+        let stmt = tx
+            .prepare_cached(
                 "INSERT INTO mabox_sandboxes (\
                      tenant_id, sandbox_id, spec, desired, observed, runtime_generation, \
                      fence_token, assigned_node, checkpoint, lease_expires_at_unix_ms, \
@@ -968,46 +1627,52 @@ fn apply_sandbox_delta(
                      policy = EXCLUDED.policy, \
                      last_activity_unix_ms = EXCLUDED.last_activity_unix_ms, \
                      insert_order = EXCLUDED.insert_order",
-                &[
-                    &sandbox.tenant,
-                    &sandbox.sandbox,
-                    &Json(&sandbox.spec),
-                    &desired,
-                    &observed,
-                    &runtime_generation,
-                    &fence_token,
-                    &sandbox.assigned_node,
-                    &checkpoint,
-                    &lease_expires,
-                    &lease_hard,
-                    &lease_renewal,
-                    &revision,
-                    &autopause_enabled,
-                    &autopause_idle_ttl,
-                    &autopause_grace,
-                    &autopause_due_at,
-                    &Json(&sandbox.policy),
-                    &last_activity,
-                    &insert_order,
-                ],
             )
+            .await
             .map_err(backend_err)?;
+        tx.execute(
+            &stmt,
+            &[
+                &sandbox.tenant,
+                &sandbox.sandbox,
+                &Json(&sandbox.spec),
+                &desired,
+                &observed,
+                &runtime_generation,
+                &fence_token,
+                &sandbox.assigned_node,
+                &checkpoint,
+                &lease_expires,
+                &lease_hard,
+                &lease_renewal,
+                &revision,
+                &autopause_enabled,
+                &autopause_idle_ttl,
+                &autopause_grace,
+                &autopause_due,
+                &Json(&sandbox.policy),
+                &last_activity,
+                &insert_order,
+            ],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     Ok(())
 }
 
-fn apply_operation_delta(
-    transaction: &mut Transaction<'_>,
+async fn apply_operation_delta(
+    tx: &Transaction<'_>,
     deletes: &[&str],
     upserts: &[(usize, &PersistedOperation)],
 ) -> Result<(), StoreError> {
     for &operation_id in deletes {
-        transaction
-            .execute(
-                "DELETE FROM mabox_operations WHERE operation_id = $1",
-                &[&operation_id],
-            )
-            .map_err(backend_err)?;
+        tx.execute(
+            "DELETE FROM mabox_operations WHERE operation_id = $1",
+            &[&operation_id],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     for &(order, operation) in upserts {
         let kind = operation_kind_to_str(operation.kind);
@@ -1016,8 +1681,8 @@ fn apply_operation_delta(
         let fence_token = u64_to_i64(operation.fence_token, "operation.fence_token")?;
         let command = operation.command.as_ref().map(Json);
         let insert_order = usize_to_i64(order, "operation.insert_order")?;
-        transaction
-            .execute(
+        let stmt = tx
+            .prepare_cached(
                 "INSERT INTO mabox_operations (\
                      operation_id, kind, tenant_id, sandbox_id, phase, \
                      generation, fence_token, command, error, insert_order\
@@ -1032,68 +1697,79 @@ fn apply_operation_delta(
                      command = EXCLUDED.command, \
                      error = EXCLUDED.error, \
                      insert_order = EXCLUDED.insert_order",
-                &[
-                    &operation.id,
-                    &kind,
-                    &operation.tenant,
-                    &operation.sandbox,
-                    &phase,
-                    &generation,
-                    &fence_token,
-                    &command,
-                    &operation.error,
-                    &insert_order,
-                ],
             )
+            .await
             .map_err(backend_err)?;
+        tx.execute(
+            &stmt,
+            &[
+                &operation.id,
+                &kind,
+                &operation.tenant,
+                &operation.sandbox,
+                &phase,
+                &generation,
+                &fence_token,
+                &command,
+                &operation.error,
+                &insert_order,
+            ],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     Ok(())
 }
 
-fn apply_idempotency_delta(
-    transaction: &mut Transaction<'_>,
+async fn apply_idempotency_delta(
+    tx: &Transaction<'_>,
     deletes: &[(&str, &str)],
     upserts: &[(usize, &PersistedIdempotency)],
 ) -> Result<(), StoreError> {
     for &(tenant, key) in deletes {
-        transaction
-            .execute(
-                "DELETE FROM mabox_idempotency_keys \
-                 WHERE tenant_id = $1 AND idempotency_key = $2",
-                &[&tenant, &key],
-            )
-            .map_err(backend_err)?;
+        tx.execute(
+            "DELETE FROM mabox_idempotency_keys WHERE tenant_id = $1 AND idempotency_key = $2",
+            &[&tenant, &key],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     for &(order, entry) in upserts {
         let insert_order = usize_to_i64(order, "idempotency.insert_order")?;
-        transaction
-            .execute(
+        let stmt = tx
+            .prepare_cached(
                 "INSERT INTO mabox_idempotency_keys (\
                      tenant_id, idempotency_key, operation_id, insert_order\
                  ) VALUES ($1, $2, $3, $4) \
                  ON CONFLICT (tenant_id, idempotency_key) DO UPDATE SET \
                      operation_id = EXCLUDED.operation_id, \
                      insert_order = EXCLUDED.insert_order",
-                &[
-                    &entry.tenant,
-                    &entry.key,
-                    &entry.operation_id,
-                    &insert_order,
-                ],
             )
+            .await
             .map_err(backend_err)?;
+        tx.execute(
+            &stmt,
+            &[
+                &entry.tenant,
+                &entry.key,
+                &entry.operation_id,
+                &insert_order,
+            ],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     Ok(())
 }
 
-fn apply_node_delta(
-    transaction: &mut Transaction<'_>,
+async fn apply_node_delta(
+    tx: &Transaction<'_>,
     deletes: &[&str],
     upserts: &[(usize, &PersistedNode)],
 ) -> Result<(), StoreError> {
     for &node_id in deletes {
-        transaction
-            .execute("DELETE FROM mabox_nodes WHERE node_id = $1", &[&node_id])
+        tx.execute("DELETE FROM mabox_nodes WHERE node_id = $1", &[&node_id])
+            .await
             .map_err(backend_err)?;
     }
     for &(order, node) in upserts {
@@ -1101,8 +1777,8 @@ fn apply_node_delta(
         let capacity_cpu = i64::from(node.capacity_cpu);
         let capacity_memory = u64_to_i64(node.capacity_memory_mib, "node.capacity_memory_mib")?;
         let insert_order = usize_to_i64(order, "node.insert_order")?;
-        transaction
-            .execute(
+        let stmt = tx
+            .prepare_cached(
                 "INSERT INTO mabox_nodes (\
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
                      capacity_memory_mib, insert_order\
@@ -1112,36 +1788,42 @@ fn apply_node_delta(
                      capacity_cpu = EXCLUDED.capacity_cpu, \
                      capacity_memory_mib = EXCLUDED.capacity_memory_mib, \
                      insert_order = EXCLUDED.insert_order",
-                &[
-                    &node.id,
-                    &heartbeat,
-                    &capacity_cpu,
-                    &capacity_memory,
-                    &insert_order,
-                ],
             )
+            .await
             .map_err(backend_err)?;
+        tx.execute(
+            &stmt,
+            &[
+                &node.id,
+                &heartbeat,
+                &capacity_cpu,
+                &capacity_memory,
+                &insert_order,
+            ],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     Ok(())
 }
 
-fn apply_exec_request_delta(
-    transaction: &mut Transaction<'_>,
+async fn apply_exec_request_delta(
+    tx: &Transaction<'_>,
     deletes: &[&str],
     upserts: &[(usize, &PersistedExecRequest)],
 ) -> Result<(), StoreError> {
     for &operation_id in deletes {
-        transaction
-            .execute(
-                "DELETE FROM mabox_exec_requests WHERE operation_id = $1",
-                &[&operation_id],
-            )
-            .map_err(backend_err)?;
+        tx.execute(
+            "DELETE FROM mabox_exec_requests WHERE operation_id = $1",
+            &[&operation_id],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     for &(order, request) in upserts {
         let insert_order = usize_to_i64(order, "exec_request.insert_order")?;
-        transaction
-            .execute(
+        let stmt = tx
+            .prepare_cached(
                 "INSERT INTO mabox_exec_requests (\
                      operation_id, tenant_id, sandbox_id, request, insert_order\
                  ) VALUES ($1, $2, $3, $4, $5) \
@@ -1150,39 +1832,45 @@ fn apply_exec_request_delta(
                      sandbox_id = EXCLUDED.sandbox_id, \
                      request = EXCLUDED.request, \
                      insert_order = EXCLUDED.insert_order",
-                &[
-                    &request.operation_id,
-                    &request.tenant,
-                    &request.sandbox,
-                    &Json(&request.request),
-                    &insert_order,
-                ],
             )
+            .await
             .map_err(backend_err)?;
+        tx.execute(
+            &stmt,
+            &[
+                &request.operation_id,
+                &request.tenant,
+                &request.sandbox,
+                &Json(&request.request),
+                &insert_order,
+            ],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     Ok(())
 }
 
-fn apply_exec_result_delta(
-    transaction: &mut Transaction<'_>,
+async fn apply_exec_result_delta(
+    tx: &Transaction<'_>,
     deletes: &[&str],
     upserts: &[(usize, &PersistedExecResult)],
 ) -> Result<(), StoreError> {
     for &operation_id in deletes {
-        transaction
-            .execute(
-                "DELETE FROM mabox_exec_results WHERE operation_id = $1",
-                &[&operation_id],
-            )
-            .map_err(backend_err)?;
+        tx.execute(
+            "DELETE FROM mabox_exec_results WHERE operation_id = $1",
+            &[&operation_id],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     for &(order, result) in upserts {
         let request_id = u64_to_i64(result.request_id, "exec_result.request_id")?;
         let insert_order = usize_to_i64(order, "exec_result.insert_order")?;
         let stdout = result.stdout.as_slice();
         let stderr = result.stderr.as_slice();
-        transaction
-            .execute(
+        let stmt = tx
+            .prepare_cached(
                 "INSERT INTO mabox_exec_results (\
                      operation_id, request_id, stdout, stderr, \
                      exit_code, error, insert_order\
@@ -1194,39 +1882,45 @@ fn apply_exec_result_delta(
                      exit_code = EXCLUDED.exit_code, \
                      error = EXCLUDED.error, \
                      insert_order = EXCLUDED.insert_order",
-                &[
-                    &result.operation_id,
-                    &request_id,
-                    &stdout,
-                    &stderr,
-                    &result.exit_code,
-                    &result.error,
-                    &insert_order,
-                ],
             )
+            .await
             .map_err(backend_err)?;
+        tx.execute(
+            &stmt,
+            &[
+                &result.operation_id,
+                &request_id,
+                &stdout,
+                &stderr,
+                &result.exit_code,
+                &result.error,
+                &insert_order,
+            ],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     Ok(())
 }
 
-fn apply_audit_delta(
-    transaction: &mut Transaction<'_>,
+async fn apply_audit_delta(
+    tx: &Transaction<'_>,
     deletes: &[&str],
     upserts: &[(usize, &AuditEvent)],
 ) -> Result<(), StoreError> {
     for &event_id in deletes {
-        transaction
-            .execute(
-                "DELETE FROM mabox_audit_events WHERE event_id = $1",
-                &[&event_id],
-            )
-            .map_err(backend_err)?;
+        tx.execute(
+            "DELETE FROM mabox_audit_events WHERE event_id = $1",
+            &[&event_id],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     for &(order, event) in upserts {
         let at_unix_ms = u64_to_i64(event.at_unix_ms, "audit_event.at_unix_ms")?;
         let insert_order = usize_to_i64(order, "audit_event.insert_order")?;
-        transaction
-            .execute(
+        let stmt = tx
+            .prepare_cached(
                 "INSERT INTO mabox_audit_events (\
                      event_id, at_unix_ms, tenant_id, sandbox_id, \
                      action, actor, operation_id, details, insert_order\
@@ -1240,24 +1934,30 @@ fn apply_audit_delta(
                      operation_id = EXCLUDED.operation_id, \
                      details = EXCLUDED.details, \
                      insert_order = EXCLUDED.insert_order",
-                &[
-                    &event.event_id,
-                    &at_unix_ms,
-                    &event.tenant,
-                    &event.sandbox,
-                    &event.action,
-                    &event.actor,
-                    &event.operation_id,
-                    &event.details,
-                    &insert_order,
-                ],
             )
+            .await
             .map_err(backend_err)?;
+        tx.execute(
+            &stmt,
+            &[
+                &event.event_id,
+                &at_unix_ms,
+                &event.tenant,
+                &event.sandbox,
+                &event.action,
+                &event.actor,
+                &event.operation_id,
+                &event.details,
+                &insert_order,
+            ],
+        )
+        .await
+        .map_err(backend_err)?;
     }
     Ok(())
 }
 
-fn decode_sandbox(row: &Row, offset: usize) -> Result<PersistedSandbox, StoreError> {
+pub(crate) fn decode_sandbox(row: &Row, offset: usize) -> Result<PersistedSandbox, StoreError> {
     let tenant: String = row.try_get(offset).map_err(backend_err)?;
     let sandbox: String = row.try_get(offset + 1).map_err(backend_err)?;
     let spec: Json<PersistedSpec> = row.try_get(offset + 2).map_err(backend_err)?;
@@ -1318,7 +2018,7 @@ fn decode_sandbox(row: &Row, offset: usize) -> Result<PersistedSandbox, StoreErr
     })
 }
 
-fn decode_operation(row: &Row, offset: usize) -> Result<PersistedOperation, StoreError> {
+pub(crate) fn decode_operation(row: &Row, offset: usize) -> Result<PersistedOperation, StoreError> {
     let id: String = row.try_get(offset).map_err(backend_err)?;
     let kind_raw: String = row.try_get(offset + 1).map_err(backend_err)?;
     let tenant: String = row.try_get(offset + 2).map_err(backend_err)?;
@@ -1374,7 +2074,10 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
     })
 }
 
-fn decode_exec_request(row: &Row, offset: usize) -> Result<PersistedExecRequest, StoreError> {
+pub(crate) fn decode_exec_request(
+    row: &Row,
+    offset: usize,
+) -> Result<PersistedExecRequest, StoreError> {
     let request: Json<ExecRequest> = row.try_get(offset + 3).map_err(backend_err)?;
     Ok(PersistedExecRequest {
         operation_id: row.try_get(offset).map_err(backend_err)?,
@@ -1384,7 +2087,10 @@ fn decode_exec_request(row: &Row, offset: usize) -> Result<PersistedExecRequest,
     })
 }
 
-fn decode_exec_result(row: &Row, offset: usize) -> Result<PersistedExecResult, StoreError> {
+pub(crate) fn decode_exec_result(
+    row: &Row,
+    offset: usize,
+) -> Result<PersistedExecResult, StoreError> {
     Ok(PersistedExecResult {
         operation_id: row.try_get(offset).map_err(backend_err)?,
         request_id: i64_to_u64(
@@ -1414,7 +2120,7 @@ fn decode_audit_event(row: &Row) -> Result<AuditEvent, StoreError> {
     })
 }
 
-fn effective_version(version: u32) -> u32 {
+pub(crate) fn effective_version(version: u32) -> u32 {
     if version == 0 { STATE_VERSION } else { version }
 }
 
@@ -1429,7 +2135,7 @@ pub(crate) fn autopause_due_at(sandbox: &PersistedSandbox) -> Option<i64> {
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn backend_err(error: postgres::Error) -> StoreError {
+pub(crate) fn backend_err(error: tokio_postgres::Error) -> StoreError {
     if let Some(db_error) = error.as_db_error() {
         let mut message = format!(
             "PostgreSQL {} ({}): {}",
@@ -1446,7 +2152,7 @@ fn backend_err(error: postgres::Error) -> StoreError {
     StoreError::Backend(error.to_string())
 }
 
-fn u64_to_i64(value: u64, field: &str) -> Result<i64, StoreError> {
+pub(crate) fn u64_to_i64(value: u64, field: &str) -> Result<i64, StoreError> {
     i64::try_from(value)
         .map_err(|_| StoreError::Backend(format!("{field} exceeds PostgreSQL BIGINT")))
 }
@@ -1456,7 +2162,7 @@ fn i64_to_u64(value: i64, field: &str) -> Result<u64, StoreError> {
         .map_err(|_| StoreError::Backend(format!("negative PostgreSQL BIGINT for {field}")))
 }
 
-fn u32_to_i32(value: u32, field: &str) -> Result<i32, StoreError> {
+pub(crate) fn u32_to_i32(value: u32, field: &str) -> Result<i32, StoreError> {
     i32::try_from(value)
         .map_err(|_| StoreError::Backend(format!("{field} exceeds PostgreSQL INTEGER")))
 }
@@ -1476,7 +2182,7 @@ fn usize_to_i64(value: usize, field: &str) -> Result<i64, StoreError> {
         .map_err(|_| StoreError::Backend(format!("{field} exceeds PostgreSQL BIGINT")))
 }
 
-const fn desired_state_to_str(value: DesiredState) -> &'static str {
+pub(crate) const fn desired_state_to_str(value: DesiredState) -> &'static str {
     match value {
         DesiredState::Running => "Running",
         DesiredState::Paused => "Paused",
@@ -1495,7 +2201,7 @@ fn str_to_desired_state(value: &str) -> Result<DesiredState, StoreError> {
     }
 }
 
-const fn sandbox_state_to_str(value: SandboxStateWire) -> &'static str {
+pub(crate) const fn sandbox_state_to_str(value: SandboxStateWire) -> &'static str {
     match value {
         SandboxStateWire::Creating => "Creating",
         SandboxStateWire::Running => "Running",
@@ -1520,7 +2226,7 @@ fn str_to_sandbox_state(value: &str) -> Result<SandboxStateWire, StoreError> {
     }
 }
 
-const fn operation_kind_to_str(value: OperationKind) -> &'static str {
+pub(crate) const fn operation_kind_to_str(value: OperationKind) -> &'static str {
     match value {
         OperationKind::Create => "Create",
         OperationKind::Start => "Start",
@@ -1553,7 +2259,7 @@ fn str_to_operation_kind(value: &str) -> Result<OperationKind, StoreError> {
     }
 }
 
-const fn operation_phase_to_str(value: OperationPhase) -> &'static str {
+pub(crate) const fn operation_phase_to_str(value: OperationPhase) -> &'static str {
     match value {
         OperationPhase::Pending => "Pending",
         OperationPhase::Running => "Running",
@@ -1588,7 +2294,7 @@ mod tests {
             memory_mib: 512,
             hard_ttl: None,
             lease_ttl: None,
-            renewal_window: std::time::Duration::from_secs(5),
+            renewal_window: Duration::from_secs(5),
         }
     }
 
@@ -1598,13 +2304,17 @@ mod tests {
 
     #[test]
     fn normalized_store_redacts_dsn_and_clones_cleanly() {
-        let store = NormalizedPostgresStore::new("postgres://user:secret@localhost:5432/mabox");
+        let store = NormalizedPostgresStore::with_max_connections(
+            "postgres://user:secret@localhost:5432/mabox",
+            24,
+        );
         let debug = format!("{store:?}");
         assert!(debug.contains("NormalizedPostgresStore"));
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("secret"));
         let cloned = store.clone();
         assert_eq!(cloned.dsn(), store.dsn());
+        assert_eq!(cloned.max_connections(), 24);
     }
 
     #[test]
@@ -1717,7 +2427,6 @@ mod tests {
         }
         let before = plane.state().expect("before");
 
-        // Identical state produces an empty delta.
         let noop = compute_state_delta(&before, &before);
         assert_eq!(noop.upsert_sandboxes.len(), 0);
         assert_eq!(noop.delete_sandboxes.len(), 0);
@@ -1725,7 +2434,6 @@ mod tests {
         assert_eq!(noop.upsert_idempotency.len(), 0);
         assert_eq!(noop.upsert_audit_events.len(), 0);
 
-        // Single lease renewal updates only 1 sandbox row out of 10.
         plane
             .renew_lease(&key("t1", "sb-4"), 1, 5_000, 2_000)
             .expect("renew");
@@ -1739,7 +2447,6 @@ mod tests {
         assert_eq!(renew_delta.upsert_idempotency.len(), 0);
         assert_eq!(renew_delta.upsert_audit_events.len(), 0);
 
-        // Creating one more sandbox appends only 1 row per relevant table.
         plane
             .create(CreateRequest {
                 key: key("t1", "sb-10"),
@@ -1756,7 +2463,6 @@ mod tests {
         assert_eq!(create_delta.upsert_idempotency.len(), 1);
         assert_eq!(create_delta.upsert_audit_events.len(), 1);
 
-        // General fallback: deleting a sandbox and mutating/deleting an audit event.
         let mut mutated = after_create.clone();
         mutated.sandboxes.remove(0);
         mutated.audit_events.remove(0);

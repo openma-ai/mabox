@@ -7,6 +7,8 @@
 use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
@@ -601,6 +603,92 @@ fn run() -> BenchmarkResult<()> {
     drop(normalized_guard);
 
     print_store_result(iterations, &jsonb_store, &normalized_store);
+
+    let par_guard = SchemaGuard::create(&dsn, "par8")?;
+    benchmark_normalized_parallel_8t(&par_guard.scoped_dsn(), iterations)?;
+    drop(par_guard);
+    Ok(())
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn benchmark_normalized_parallel_8t(dsn: &str, iterations: usize) -> BenchmarkResult<()> {
+    let workers = 8_usize;
+    let per_worker = (iterations / workers).max(1);
+    let total = workers * per_worker;
+    let store = NormalizedPostgresStore::with_max_connections(dsn, 32);
+    // Warm schema and pool before timing.
+    store.check_ready()?;
+
+    let spec = SandboxSpec {
+        image_ref: "/rootfs.ext4".into(),
+        vcpu_count: 1,
+        memory_mib: 256,
+        hard_ttl: Some(Duration::from_millis(600_000)),
+        lease_ttl: Some(Duration::from_millis(60_000)),
+        renewal_window: Duration::from_millis(5_000),
+    };
+    let conflicts = AtomicUsize::new(0);
+    let started = Instant::now();
+    let per_worker_timings: Vec<Vec<Duration>> = thread::scope(|scope| {
+        let handles = (0..workers)
+            .map(|worker| {
+                let store = store.clone();
+                let spec = spec.clone();
+                let conflicts = &conflicts;
+                scope.spawn(move || -> Vec<Duration> {
+                    let mut plane = ControlPlane::new(store);
+                    let mut timings = Vec::with_capacity(per_worker);
+                    for idx in 0..per_worker {
+                        let sb = format!("par-w{worker}-s{idx:04}");
+                        let key = SandboxKey::new(
+                            "bench",
+                            SandboxId::new(sb.clone()).expect("valid sandbox id"),
+                        )
+                        .expect("valid key");
+                        let op_started = Instant::now();
+                        match plane.create(CreateRequest {
+                            key,
+                            spec: spec.clone(),
+                            idempotency_key: IdempotencyKey::new(format!("par-{sb}"))
+                                .expect("valid idem"),
+                            now_unix_ms: 1_000 + (worker * per_worker + idx) as u64,
+                        }) {
+                            Ok(_) => {}
+                            Err(mabox_control::ControlError::Store(
+                                mabox_control::StoreError::Conflict,
+                            )) => {
+                                conflicts.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(other) => panic!("unexpected parallel PG bench error: {other}"),
+                        }
+                        timings.push(op_started.elapsed());
+                    }
+                    timings
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("worker join"))
+            .collect()
+    });
+    let elapsed = started.elapsed();
+    let all_timings: Vec<Duration> = per_worker_timings.into_iter().flatten().collect();
+    let payload = json!({
+        "workload": "control-plane-postgres-parallel-8t",
+        "status": "ok",
+        "workers": workers,
+        "iterations": total,
+        "conflicts": conflicts.load(Ordering::Relaxed),
+        "seconds": (elapsed.as_secs_f64() * 1000.0).round() / 1000.0,
+        "operations_per_second": ((total as f64 / elapsed.as_secs_f64().max(f64::MIN_POSITIVE)) * 100.0).round() / 100.0,
+        "create_p50_ms": (percentile_ms(&all_timings, 50) * 1000.0).round() / 1000.0,
+        "create_p95_ms": (percentile_ms(&all_timings, 95) * 1000.0).round() / 1000.0,
+        "timestamp_unix_ms": SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis()),
+    });
+    println!("{payload}");
     Ok(())
 }
 

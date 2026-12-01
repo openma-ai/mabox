@@ -16,12 +16,21 @@ export MABOX_CONTROL_API_TOKEN='replace-with-a-random-control-api-token'
 cargo run -p mabox-control --bin mabox-control-server
 ```
 
-The server selects a PostgreSQL backend whenever `MABOX_DATABASE_DSN` is set:
-`PostgresStore` by default (`MABOX_DATABASE_SCHEMA=jsonb`) or
-`NormalizedPostgresStore` when `MABOX_DATABASE_SCHEMA=normalized` is configured
-(in Helm, `storage.databaseSchema: normalized`; see
-[ADR-009](adr/ADR-009-control-plane-schema-experiment.md)). Setting
-`MABOX_DATABASE_SCHEMA=normalized` without `MABOX_DATABASE_DSN`, or supplying
+The server runs on an asynchronous lock-free `tokio` + `hyper` 1.x HTTP/1.1
+keep-alive transport with zero `Mutex`/`RwLock` guards on the request path. It
+selects a PostgreSQL backend whenever `MABOX_DATABASE_DSN` is set:
+`PostgresStore` by default (`MABOX_DATABASE_SCHEMA=jsonb`) or the lock-free
+pooled `NormalizedPostgresStore` when `MABOX_DATABASE_SCHEMA=normalized` is
+configured (in Helm, `storage.databaseSchema: normalized`; see
+[ADR-009](adr/ADR-009-control-plane-schema-experiment.md); pool size tunable via
+`MABOX_DATABASE_MAX_CONNECTIONS`, default `32`). For single-node or local
+durable deployments without PostgreSQL, set `MABOX_DATABASE_SCHEMA=lsm` (or the
+alias `rocksdb`) to use the lock-free embedded LSM-tree store (`LsmStore`,
+backed by `fjall` v3 + `papaya`, directory configured by `MABOX_LSM_DIR` or
+derived as `<MABOX_CONTROL_STATE>.lsm`, durability tunable via
+`MABOX_LSM_DURABILITY=buffered|sync-data|sync-all`). Setting
+`MABOX_DATABASE_SCHEMA=normalized` without `MABOX_DATABASE_DSN`, combining
+`MABOX_DATABASE_SCHEMA=lsm` with `MABOX_DATABASE_DSN`, or supplying
 an unsupported schema name, fails startup explicitly. In
 cloud mode (`MABOX_PROFILE=cloud` or `MABOX_REQUIRE_DATABASE=true`) startup
 fails when the DSN, `MABOX_NODE_REGISTRATION_TOKEN`, or
@@ -99,11 +108,15 @@ revision. `NormalizedPostgresStore` (`MABOX_DATABASE_SCHEMA=normalized`)
 implements the same `ControlStore` boundary over eight relational tables
 (`mabox_control_meta`, `mabox_sandboxes`, `mabox_operations`,
 `mabox_idempotency_keys`, `mabox_nodes`, `mabox_exec_requests`,
-`mabox_exec_results`, and `mabox_audit_events`), committing only changed rows
-under an optimistic revision check and serving `get`, `autopause_due`,
-`pending_node_commands`, `pending_node_execs`, `get_operation`, `audit_events`,
-and `/readyz` through indexed SQL queries. The Helm chart's in-cluster
-PostgreSQL is intended for an inexpensive validation cluster. Production
-deployments should point `MABOX_DATABASE_DSN` at a managed PostgreSQL service
-or an independently operated HA database.
+`mabox_exec_results`, and `mabox_audit_events`) plus three lock-free sequences
+(`mabox_control_seq`, `mabox_order_seq`, `mabox_revision_seq`), running async
+`deadpool-postgres` prepared statements with row-level optimistic SQL CAS (no
+`FOR UPDATE` or advisory locks) and indexed SQL queries for `get`,
+`autopause_due`, `pending_node_commands`, `pending_node_execs`, `get_operation`,
+`audit_events`, and `/readyz`. `LsmStore` (`MABOX_DATABASE_SCHEMA=lsm|rocksdb`)
+provides a single-node embedded RocksDB-class LSM-tree alternative backed by
+`fjall` v3 keyspaces and `papaya` lock-free concurrent indexes. The Helm chart's
+in-cluster PostgreSQL is intended for an inexpensive validation cluster.
+Production deployments should point `MABOX_DATABASE_DSN` at a managed
+PostgreSQL service or an independently operated HA database.
 

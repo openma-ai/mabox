@@ -5,9 +5,9 @@
 //! `MABOX_DATABASE_URL="postgres://..." cargo test -p mabox-control --test normalized_postgres -- --ignored --nocapture`
 
 use std::env;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
     AutopausePolicy, ControlError, ControlPlane, ControlState, ControlStore, CreateRequest,
@@ -19,9 +19,62 @@ use mabox_control::{
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde_json::json;
 
-fn db_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+struct TestSchema {
+    admin_dsn: String,
+    schema: String,
+    scoped_dsn: String,
+}
+
+impl TestSchema {
+    fn new(suffix: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let admin_dsn = database_url();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let schema = format!("mabox_test_{suffix}_{}_{seq}_{stamp}", std::process::id());
+        let mut client = PostgresStore::connect_dsn(&admin_dsn).expect("connect for schema setup");
+        client
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .expect("create isolated test schema");
+        let scoped_dsn = dsn_with_search_path(&admin_dsn, &schema);
+        Self {
+            admin_dsn,
+            schema,
+            scoped_dsn,
+        }
+    }
+
+    fn dsn(&self) -> &str {
+        &self.scoped_dsn
+    }
+}
+
+impl Drop for TestSchema {
+    fn drop(&mut self) {
+        if let Ok(mut client) = PostgresStore::connect_dsn(&self.admin_dsn) {
+            let _ = client.batch_execute(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema));
+        }
+    }
+}
+
+fn dsn_with_search_path(dsn: &str, schema: &str) -> String {
+    if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
+        let (base, fragment) = match dsn.split_once('#') {
+            Some((base, fragment)) => (base, Some(fragment)),
+            None => (dsn, None),
+        };
+        let separator = if base.contains('?') { '&' } else { '?' };
+        let mut out = format!("{base}{separator}options=-c%20search_path%3D{schema}");
+        if let Some(fragment) = fragment {
+            out.push('#');
+            out.push_str(fragment);
+        }
+        out
+    } else {
+        format!("{dsn} options='-c search_path={schema}'")
+    }
 }
 
 fn database_url() -> String {
@@ -44,9 +97,13 @@ fn reset_tables(dsn: &str) {
              mabox_nodes, \
              mabox_exec_requests, \
              mabox_exec_results, \
-             mabox_audit_events CASCADE;",
+             mabox_audit_events CASCADE;\
+             DROP SEQUENCE IF EXISTS \
+             mabox_control_seq, \
+             mabox_order_seq, \
+             mabox_revision_seq CASCADE;",
         )
-        .expect("drop mabox tables");
+        .expect("drop mabox tables and sequences");
 }
 
 fn key(tenant: &str, sandbox: &str) -> SandboxKey {
@@ -116,8 +173,8 @@ fn strip_dynamic_timestamps(mut state: ControlState) -> ControlState {
 #[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
 #[allow(clippy::too_many_lines)]
 fn normalized_store_full_lifecycle_matches_memory_store() {
-    let _guard = db_lock().lock().unwrap_or_else(PoisonError::into_inner);
-    let dsn = database_url();
+    let schema = TestSchema::new("lifecycle");
+    let dsn = schema.dsn().to_owned();
     reset_tables(&dsn);
 
     let mut mem = ControlPlane::new(MemoryStore::default());
@@ -531,9 +588,10 @@ fn normalized_store_full_lifecycle_matches_memory_store() {
 
 #[test]
 #[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
+#[allow(clippy::too_many_lines)]
 fn normalized_store_enforces_optimistic_concurrency_under_parallel_writers() {
-    let _guard = db_lock().lock().unwrap_or_else(PoisonError::into_inner);
-    let dsn = database_url();
+    let schema = TestSchema::new("concurrency");
+    let dsn = schema.dsn().to_owned();
     reset_tables(&dsn);
 
     // Part A: deterministic optimistic revision conflict between two handles.
@@ -573,18 +631,21 @@ fn normalized_store_enforces_optimistic_concurrency_under_parallel_writers() {
     assert_eq!(persisted.sandboxes.len(), 1);
     assert_eq!(persisted.sandboxes[0].sandbox, "winner");
 
-    // Part B: 4 concurrent threads racing to create 40 sandboxes with retry on Conflict.
+    // Part B: 8 concurrent threads creating 80 distinct sandboxes in parallel
+    // MUST incur ZERO optimistic conflicts thanks to lock-free PG sequences +
+    // row-level MVCC inserts (no hot meta row or FOR UPDATE lock).
     reset_tables(&dsn);
-    let workers = 4_usize;
+    let shared_store = NormalizedPostgresStore::new(dsn.clone());
+    let workers = 8_usize;
     let per_worker = 10_usize;
-    let conflicts = Mutex::new(0_usize);
+    let conflicts = AtomicUsize::new(0);
 
     thread::scope(|scope| {
         for worker in 0..workers {
-            let dsn = dsn.clone();
+            let store = shared_store.clone();
             let conflicts = &conflicts;
             scope.spawn(move || {
-                let mut plane = ControlPlane::new(NormalizedPostgresStore::new(dsn));
+                let mut plane = ControlPlane::new(store);
                 for idx in 0..per_worker {
                     let sb_name = format!("race-w{worker}-s{idx}");
                     let req = CreateRequest {
@@ -594,30 +655,92 @@ fn normalized_store_enforces_optimistic_concurrency_under_parallel_writers() {
                             .expect("idem"),
                         now_unix_ms: 1_000 + (worker * 100 + idx) as u64,
                     };
-                    loop {
-                        match plane.create(req.clone()) {
-                            Ok(_) => break,
-                            Err(ControlError::Store(StoreError::Conflict)) => {
-                                *conflicts.lock().expect("lock") += 1;
-                            }
-                            Err(other) => panic!("unexpected error under concurrency: {other}"),
+                    match plane.create(req) {
+                        Ok(_) => {}
+                        Err(ControlError::Store(StoreError::Conflict)) => {
+                            conflicts.fetch_add(1, Ordering::Relaxed);
                         }
+                        Err(other) => panic!("unexpected error under concurrency: {other}"),
                     }
                 }
             });
         }
     });
 
-    let verifier = ControlPlane::new(NormalizedPostgresStore::new(dsn.clone()));
+    assert_eq!(
+        conflicts.load(Ordering::Relaxed),
+        0,
+        "distinct sandbox creates must incur zero conflicts"
+    );
+    let verifier = ControlPlane::new(shared_store.clone());
     let final_state = verifier.state().expect("final state");
     assert_eq!(final_state.sandboxes.len(), workers * per_worker);
     assert_eq!(final_state.operations.len(), workers * per_worker);
     assert_eq!(final_state.idempotency.len(), workers * per_worker);
     assert_eq!(final_state.audit_events.len(), workers * per_worker);
+
+    // Part C: 8 threads racing renew_lease on the SAME sandbox with expected_revision = 1
+    // -> EXACTLY 1 succeeds and 7 get RevisionConflict.
+    let target = key("tenant-race", "race-w0-s0");
+    let renew_wins = AtomicUsize::new(0);
+    let renew_conflicts = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for worker in 0..workers {
+            let store = shared_store.clone();
+            let target = target.clone();
+            let renew_wins = &renew_wins;
+            let renew_conflicts = &renew_conflicts;
+            scope.spawn(move || {
+                let mut plane = ControlPlane::new(store);
+                match plane.renew_lease(&target, 1, 5_000, 10_000 + worker as u64) {
+                    Ok(record) => {
+                        assert_eq!(record.revision, 2);
+                        renew_wins.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(ControlError::RevisionConflict { expected: 1, .. }) => {
+                        renew_conflicts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(other) => panic!("unexpected same-sandbox renew error: {other}"),
+                }
+            });
+        }
+    });
+    assert_eq!(renew_wins.load(Ordering::Relaxed), 1);
+    assert_eq!(renew_conflicts.load(Ordering::Relaxed), workers - 1);
+
+    // Part D: 8 threads racing create with the SAME (tenant, idempotency_key)
+    // -> EXACTLY 1 creates (replayed: false) and 7 replay (replayed: true), 0 errors.
+    let created = AtomicUsize::new(0);
+    let replayed = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let store = shared_store.clone();
+            let created = &created;
+            let replayed = &replayed;
+            scope.spawn(move || {
+                let mut plane = ControlPlane::new(store);
+                let result = plane
+                    .create(CreateRequest {
+                        key: key("tenant-race", "idem-shared-sb"),
+                        spec: spec_with_leases(None, None),
+                        idempotency_key: IdempotencyKey::new("idem-shared-key").expect("idem"),
+                        now_unix_ms: 20_000,
+                    })
+                    .expect("concurrent idempotent create must succeed or replay");
+                if result.replayed {
+                    replayed.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    created.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    assert_eq!(created.load(Ordering::Relaxed), 1);
+    assert_eq!(replayed.load(Ordering::Relaxed), workers - 1);
     println!(
-        "parallel concurrency test passed: {} sandboxes committed, {} optimistic conflicts cleanly retried",
+        "lock-free parallel PG17 concurrency test passed: {} distinct creates with 0 conflicts, 1/{workers} same-sandbox CAS winner, 1/{workers} idempotent creator + {} replays",
         final_state.sandboxes.len(),
-        *conflicts.lock().expect("lock")
+        replayed.load(Ordering::Relaxed),
     );
 
     reset_tables(&dsn);
@@ -627,8 +750,8 @@ fn normalized_store_enforces_optimistic_concurrency_under_parallel_writers() {
 #[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
 #[allow(clippy::too_many_lines)]
 fn normalized_store_writes_only_delta_rows_and_uses_autopause_index() {
-    let _guard = db_lock().lock().unwrap_or_else(PoisonError::into_inner);
-    let dsn = database_url();
+    let schema = TestSchema::new("delta");
+    let dsn = schema.dsn().to_owned();
     reset_tables(&dsn);
 
     let mut plane = ControlPlane::new(NormalizedPostgresStore::new(dsn.clone()));
@@ -797,8 +920,8 @@ fn normalized_store_writes_only_delta_rows_and_uses_autopause_index() {
 #[test]
 #[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
 fn normalized_store_direct_save_migrates_from_jsonb_and_supports_deletes() {
-    let _guard = db_lock().lock().unwrap_or_else(PoisonError::into_inner);
-    let dsn = database_url();
+    let schema = TestSchema::new("migrate");
+    let dsn = schema.dsn().to_owned();
     reset_tables(&dsn);
 
     // Build state in legacy JSONB PostgresStore.

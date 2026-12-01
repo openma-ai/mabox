@@ -71,11 +71,14 @@ manifest graph before a sandbox is resumed.
 ### Batched durable publication
 
 The checkpoint lease is created before chunk publication. New chunks are
-uploaded concurrently through bounded streams, with local NVMe staging and
+uploaded concurrently through bounded streams (capped at 8 lock-free workers
+coordinated by `AtomicUsize`), with local NVMe staging and
 `io_uring` used where available. The remote CAS adapter uses provider-native
-metadata checks to skip immutable objects already known to be durable. A
-process-local positive existence cache is a follow-up optimization and must be
-invalidated on provider errors. The manifest barrier is committed only after every new
+metadata checks to skip immutable objects already known to be durable.
+`ObjectArtifactBackend::with_positive_existence_cache()` implements the
+process-local positive existence cache over a lock-free `papaya` concurrent map
+and invalidates entries on `remove_blob` and backend errors (`mabox-node-agent`
+enables it by default). The manifest barrier is committed only after every new
 chunk, packed index, VM state, and rootfs object has passed length and digest
 verification.
 

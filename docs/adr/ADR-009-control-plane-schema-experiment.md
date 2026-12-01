@@ -189,12 +189,56 @@ End-to-end `ControlPlane<PostgresStore>` vs.
 | N = 500 | `autopause_due` p50 / p95 (ms) | 12.56 / 13.43 | 0.42 / 0.45 | 30.0x / 30.1x |
 | N = 500 | WAL / relation bytes | 10.38 MiB / 9.90 MiB | 1.07 MiB / 1.03 MiB | 9.7x / 9.6x |
 
-Note that `NormalizedPostgresStore` still uses `mabox_control_meta.revision`
-as a global commit serialization point to preserve exact `ControlPlane::mutate`
-cross-table invariants (including global `sandbox_id` namespace uniqueness and
-monotonic `next_sequence` IDs). Moving hot single-sandbox operations to
-per-sandbox row-level optimistic locking remains a clean follow-up once cloud
-multi-replica concurrency requires removing the single meta-row lock.
+Note that the initial `NormalizedPostgresStore` iteration above still serialized
+writes through `mabox_control_meta.revision` under a process-local `Mutex`.
+
+## Lock-free control plane, pooled async PG17, and embedded LSM store
+
+A follow-up zero-lock optimization pass eliminated every `Mutex`, `RwLock`,
+`Condvar`, `FOR UPDATE`, `FOR SHARE`, and `pg_advisory_xact_lock` across
+`mabox-control` and `mabox-control-server`:
+
+1. **`ControlPlane` and `MemoryStore` (`crates/mabox-control/src/lib.rs`)**:
+   Added O(1) secondary indexes (`MemoryIndexes`), zero-clone in-place state
+   mutation, O(1) explicit operation audit appends (removing O(N^2) diffs), and
+   11 object-safe `ControlStore::try_*` fast-path hooks. `memory-control-create`
+   (2,000 creates) improved from `746.21 ops/s` (`2.680 s`) to
+   `338,589--461,445 ops/s` (`4.3--5.9 ms`, 454x--618x).
+2. **Lock-free async `NormalizedPostgresStore` (`normalized_postgres.rs`,
+   `normalized_ops.rs`)**: Replaced the single `Mutex<ConnectionState>` and hot
+   `mabox_control_meta` lock with `deadpool-postgres` + `tokio-postgres`
+   (default pool size `32`), per-connection `prepare_cached` statements, three
+   lock-free sequences (`mabox_control_seq`, `mabox_order_seq`,
+   `mabox_revision_seq`), catalog-checked DDL race retries (no advisory lock),
+   and row-level optimistic SQL CAS (`WHERE ... AND revision = $expected`).
+3. **Lock-free embedded LSM-tree store (`LsmStore`, `lsm_store.rs`)**: Added a
+   pure-Rust, RocksDB-class embedded store (`MABOX_DATABASE_SCHEMA=lsm|rocksdb`)
+   combining 8 isolated `fjall` v3 LSM keyspaces (shared WAL, atomic cross-
+   keyspace `WriteBatch`, LZ4 compression) with lock-free `papaya::HashMap`
+   in-memory indexes and two-phase atomic idempotency slots.
+4. **Lock-free `tokio` + `hyper` 1.x HTTP server (`mabox-control-server.rs`)**:
+   Replaced `Arc<Mutex<ControlServer>>` and the 1-byte blocking reader with a
+   concurrent HTTP/1.1 keep-alive server dispatching directly to
+   `NormalizedPostgresStore` async methods and lock-free `LsmStore`, while
+   legacy `FileStore`/`PostgresStore` run behind a lock-free bounded
+   `tokio::sync::mpsc` channel.
+
+Measured local PostgreSQL 17 and embedded LSM-tree results (release profile):
+
+| Scale / Store | Metric | Legacy Baseline | Lock-Free After | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| PG 17 N = 200 | `create` p50 / p95 (ms) | 19.67 / 28.74 | 1.89 / 2.15 | 10.4x / 13.4x |
+| PG 17 N = 200 | `renew_lease` p50 / p95 (ms) | 19.29 / 31.76 | 1.14 / 1.25 | 16.9x / 25.5x |
+| PG 17 N = 200 | `get` p50 / p95 (ms) | 7.90 / 9.37 | 0.20 / 0.23 | 39.5x / 41.1x |
+| PG 17 N = 200 | `autopause_due` p50 / p95 (ms) | 11.35 / 15.56 | 0.19 / 0.23 | 59.4x / 67.4x |
+| PG 17 N = 500 | `create` p50 / p95 (ms) | 21.18 / 26.26 | 2.03 / 2.18 | 10.5x / 12.0x |
+| PG 17 N = 500 | `renew_lease` p50 / p95 (ms) | 25.51 / 28.77 | 1.26 / 1.36 | 20.2x / 21.1x |
+| PG 17 N = 500 | `get` p50 / p95 (ms) | 12.36 / 13.41 | 0.20 / 0.24 | 60.9x / 57.1x |
+| PG 17 N = 500 | `autopause_due` p50 / p95 (ms) | 12.10 / 15.26 | 0.21 / 0.23 | 58.7x / 65.5x |
+| PG 17 N = 500 | WAL / relation bytes | 10.86 MiB / 9.83 MiB | 940 KiB / 1.01 MiB | 11.8x / 9.8x |
+| PG 17 8-thread | Parallel creates (`N = 496`) | 42 conflicts @ 4t | 2,624.39 ops/s, p95 3.26 ms, 0 conflicts | 0 conflicts |
+| Local durable | `FileStore` vs `LsmStore` create | 114.84 ops/s | 61,279.05 ops/s (8t: 58,210 ops/s) | 533.6x |
+| Local durable | `LsmStore` point `get` | N/A | 2,499,609.44 ops/s (0.4 us) | wait-free |
 
 ## Low-cost GCP validation
 
@@ -233,6 +277,9 @@ node-side `remote_publish`, rootfs import, or memory materialization phases.
 
 - [ControlStore and current PostgresStore](../../crates/mabox-control/src/lib.rs)
 - [NormalizedPostgresStore implementation](../../crates/mabox-control/src/normalized_postgres.rs)
+- [Lock-free PostgreSQL operations](../../crates/mabox-control/src/normalized_ops.rs)
+- [Lock-free embedded LSM store (`fjall` + `papaya`)](../../crates/mabox-control/src/lsm_store.rs)
 - [Live PostgreSQL normalized store tests](../../crates/mabox-control/tests/normalized_postgres.rs)
+- [Embedded LSM store tests](../../crates/mabox-control/tests/lsm_store.rs)
 - [Incremental checkpoint baseline](ADR-007-incremental-memory-baseline.md)
 - [Shared lazy-memory fast path](ADR-008-shared-template-lazy-memory-fast-path.md)

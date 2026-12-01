@@ -300,3 +300,30 @@ median native GCS `remote_publish`, 232 ms median writable import, 140 ms
 median Firecracker snapshot, 9.05 ms Firecracker restore, 1.576 s memory
 restore, and 1.649 s storage restore). Evidence is under
 `target/evidence/gke-gcs-external-pg`.
+
+## Lock-free storage fast path and verified-fingerprint cache
+
+A subsequent local optimization pass removed every lock from `mabox-storage`:
+the global `StoreLock` (`gc.lock` spin-file) was eliminated from all CAS,
+checkpoint, and restore paths (replaced by a non-blocking atomic `GcGuard`
+scoped solely to `gc()` / `gc_remote()`), and `GcsChannelSource` replaced its
+blocking `std::sync::Mutex<std::sync::mpsc::Receiver<_>>` with an asynchronous
+lock-free `tokio::sync::mpsc` channel. `LayerStore` now caches verified
+`(dev, ino, size, mtime, ctime)` metadata fingerprints in a lock-free `papaya`
+concurrent map for immutable blobs `>= 64 KiB` (recorded after hot-cache hard
+linking so `st_ctime` matches), eliminating redundant 256 MiB SHA-256 passes on
+incremental checkpoints while still detecting in-place corruption or truncation.
+`import_memory_delta_unlocked` defers cache capacity scans to once per layer,
+`CompressedObjectStore::put_precompressed_if_absent` checks remote existence
+before re-compressing or re-streaming existing blobs, and remote upload/prefetch
+workers are bounded to 8 threads via lock-free `AtomicUsize` work indices.
+
+Local release benchmarks (`cargo bench -p mabox-storage`) improved as follows:
+
+- `local-cas` resolve throughput: `2,818 ops/s` to `63,345 ops/s` (22.5x).
+- `local-checkpoint` (256 MiB memory, 2 MiB dirty, 2 MiB chunk, 5 repeats):
+  incremental p50 `127.54 ms` to `42.01 ms` (3.04x), p95 `130.21 ms` to
+  `47.05 ms` (2.77x).
+- `local-checkpoint` (256 MiB memory, 2 MiB dirty, 64 KiB chunk, 5 repeats):
+  incremental p50 `129.92 ms` to `40.37 ms` (3.22x), p95 `134.34 ms` to
+  `44.10 ms` (3.05x).

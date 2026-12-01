@@ -6,6 +6,7 @@
 //! particular transport so the same state machine can run in a cloud service
 //! or in the single-node mode.
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
@@ -18,7 +19,10 @@ use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+mod lsm_store;
+mod normalized_ops;
 mod normalized_postgres;
+pub use lsm_store::{LsmDurability, LsmStore};
 pub use normalized_postgres::NormalizedPostgresStore;
 
 const STATE_VERSION: u32 = 1;
@@ -887,6 +891,172 @@ pub trait ControlStore {
     fn check_ready(&self) -> Result<(), StoreError> {
         self.load().map(|_| ())
     }
+
+    /// Returns mutable access to in-memory state when a store can apply
+    /// rollback-safe transitions in place without cloning the full state.
+    fn state_mut(&mut self) -> Option<&mut ControlState> {
+        None
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::record_audit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    #[allow(clippy::too_many_arguments)]
+    fn try_record_audit(
+        &mut self,
+        _tenant: &str,
+        _sandbox: &str,
+        _action: &str,
+        _actor: &str,
+        _at_unix_ms: u64,
+        _operation_id: Option<&str>,
+        _details: &serde_json::Value,
+    ) -> Result<Option<AuditEvent>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::create_with_policy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_create_with_policy(
+        &mut self,
+        _request: &CreateRequest,
+        _policy: &SandboxPolicy,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::heartbeat`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_heartbeat(
+        &mut self,
+        _node: &NodeId,
+        _capacity_cpu: u32,
+        _capacity_memory_mib: u64,
+        _now_unix_ms: u64,
+    ) -> Result<Option<()>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::exec`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_exec(
+        &mut self,
+        _key: &SandboxKey,
+        _expected_revision: u64,
+        _idempotency_key: &IdempotencyKey,
+        _request: &ExecRequest,
+    ) -> Result<Option<ExecOperationRef>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::apply_node_exec_result`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_apply_node_exec_result(
+        &mut self,
+        _key: &SandboxKey,
+        _result: &NodeExecResult,
+    ) -> Result<Option<ExecRecord>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::reconcile_node_restart`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_reconcile_node_restart(&mut self, _node: &NodeId) -> Result<Option<u64>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::assign_node`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_assign_node(
+        &mut self,
+        _key: &SandboxKey,
+        _node: &NodeId,
+        _expected_revision: u64,
+        _idempotency_key: &IdempotencyKey,
+    ) -> Result<Option<NodeCommand>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::apply_node_event`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_apply_node_event(
+        &mut self,
+        _key: &SandboxKey,
+        _event: &NodeEvent,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for lifecycle commands (`pause`,
+    /// `resume`, `destroy`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_request_node_command(
+        &mut self,
+        _key: &SandboxKey,
+        _expected_revision: u64,
+        _idempotency_key: &IdempotencyKey,
+        _kind: OperationKind,
+        _desired: DesiredState,
+        _command_kind: &NodeCommandKind,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::renew_lease`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_renew_lease(
+        &mut self,
+        _key: &SandboxKey,
+        _expected_revision: u64,
+        _extension_ms: u64,
+        _now_unix_ms: u64,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::fork`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_fork(
+        &mut self,
+        _source: &SandboxKey,
+        _child: &SandboxKey,
+        _idempotency_key: &IdempotencyKey,
+        _now_unix_ms: u64,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        Ok(None)
+    }
 }
 
 /// PostgreSQL-backed control state for cloud deployments.
@@ -1052,6 +1222,42 @@ fn prepare_postgres_connection(
     Ok((rewritten, verify))
 }
 
+pub(crate) fn build_postgres_tls(
+    dsn: &str,
+) -> Result<(String, postgres_openssl::MakeTlsConnector), StoreError> {
+    // `postgres` / `tokio-postgres` only parses `disable`, `prefer`, and
+    // `require` in connection strings. Translate `verify-ca` and
+    // `verify-full` to `require` for the driver while configuring OpenSSL
+    // peer and hostname/IP verification to match libpq semantics.
+    let ca_file = env::var_os("MABOX_DATABASE_CA_FILE").filter(|value| !value.is_empty());
+    let (driver_dsn, verify) = prepare_postgres_connection(dsn, ca_file.as_deref())?;
+    let mut builder = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls())
+        .map_err(|error| StoreError::Backend(format!("PostgreSQL TLS setup failed: {error}")))?;
+    if let Some(ca_file) = ca_file.as_deref() {
+        builder.set_ca_file(ca_file).map_err(|error| {
+            StoreError::Backend(format!(
+                "PostgreSQL CA file {} could not be loaded: {error}",
+                Path::new(ca_file).display()
+            ))
+        })?;
+    }
+    match verify {
+        PostgresTlsVerify::None => {
+            builder.set_verify(openssl::ssl::SslVerifyMode::NONE);
+        }
+        PostgresTlsVerify::VerifyCa | PostgresTlsVerify::VerifyFull => {
+            builder.set_verify(openssl::ssl::SslVerifyMode::PEER);
+        }
+    }
+    let mut connector = postgres_openssl::MakeTlsConnector::new(builder.build());
+    let verify_hostname = matches!(verify, PostgresTlsVerify::VerifyFull);
+    connector.set_callback(move |config, _| {
+        config.set_verify_hostname(verify_hostname);
+        Ok(())
+    });
+    Ok((driver_dsn, connector))
+}
+
 impl PostgresStore {
     /// Creates a store from a `PostgreSQL` connection string.
     #[must_use]
@@ -1074,38 +1280,7 @@ impl PostgresStore {
     /// Returns an error if the DSN `sslmode` is unsupported, TLS or CA setup
     /// fails, or the `PostgreSQL` connection cannot be established.
     pub fn connect_dsn(dsn: &str) -> Result<postgres::Client, StoreError> {
-        // `postgres` / `tokio-postgres` only parses `disable`, `prefer`, and
-        // `require` in connection strings. Translate `verify-ca` and
-        // `verify-full` to `require` for the driver while configuring OpenSSL
-        // peer and hostname/IP verification to match libpq semantics.
-        let ca_file = env::var_os("MABOX_DATABASE_CA_FILE").filter(|value| !value.is_empty());
-        let (driver_dsn, verify) = prepare_postgres_connection(dsn, ca_file.as_deref())?;
-        let mut builder = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls())
-            .map_err(|error| {
-                StoreError::Backend(format!("PostgreSQL TLS setup failed: {error}"))
-            })?;
-        if let Some(ca_file) = ca_file.as_deref() {
-            builder.set_ca_file(ca_file).map_err(|error| {
-                StoreError::Backend(format!(
-                    "PostgreSQL CA file {} could not be loaded: {error}",
-                    Path::new(ca_file).display()
-                ))
-            })?;
-        }
-        match verify {
-            PostgresTlsVerify::None => {
-                builder.set_verify(openssl::ssl::SslVerifyMode::NONE);
-            }
-            PostgresTlsVerify::VerifyCa | PostgresTlsVerify::VerifyFull => {
-                builder.set_verify(openssl::ssl::SslVerifyMode::PEER);
-            }
-        }
-        let mut connector = postgres_openssl::MakeTlsConnector::new(builder.build());
-        let verify_hostname = matches!(verify, PostgresTlsVerify::VerifyFull);
-        connector.set_callback(move |config, _| {
-            config.set_verify_hostname(verify_hostname);
-            Ok(())
-        });
+        let (driver_dsn, connector) = build_postgres_tls(dsn)?;
         postgres::Client::connect(&driver_dsn, connector)
             .map_err(|error| StoreError::Backend(error.to_string()))
     }
@@ -1196,6 +1371,68 @@ impl ControlStore for PostgresStore {
 #[derive(Clone, Debug, Default)]
 pub struct MemoryStore {
     state: ControlState,
+    indexes: MemoryIndexes,
+    indexes_dirty: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MemoryIndexes {
+    sandbox_by_key: HashMap<(String, String), usize>,
+    sandbox_by_id: HashMap<String, usize>,
+    idempotency_by_key: HashMap<(String, String), usize>,
+    operation_by_id: HashMap<String, usize>,
+    node_by_id: HashMap<String, usize>,
+    exec_result_by_op: HashMap<String, usize>,
+}
+
+impl MemoryStore {
+    fn ensure_indexes(&mut self) {
+        if !self.indexes_dirty {
+            return;
+        }
+        self.rebuild_indexes();
+    }
+
+    fn rebuild_indexes(&mut self) {
+        self.indexes.sandbox_by_key.clear();
+        self.indexes.sandbox_by_id.clear();
+        for (index, sandbox) in self.state.sandboxes.iter().enumerate() {
+            self.indexes
+                .sandbox_by_key
+                .insert((sandbox.tenant.clone(), sandbox.sandbox.clone()), index);
+            self.indexes
+                .sandbox_by_id
+                .insert(sandbox.sandbox.clone(), index);
+        }
+        self.indexes.idempotency_by_key.clear();
+        for (index, entry) in self.state.idempotency.iter().enumerate() {
+            self.indexes
+                .idempotency_by_key
+                .insert((entry.tenant.clone(), entry.key.clone()), index);
+        }
+        self.indexes.operation_by_id.clear();
+        for (index, operation) in self.state.operations.iter().enumerate() {
+            self.indexes
+                .operation_by_id
+                .insert(operation.id.clone(), index);
+        }
+        self.indexes.node_by_id.clear();
+        for (index, node) in self.state.nodes.iter().enumerate() {
+            self.indexes.node_by_id.insert(node.id.clone(), index);
+        }
+        self.indexes.exec_result_by_op.clear();
+        for (index, result) in self.state.exec_results.iter().enumerate() {
+            self.indexes
+                .exec_result_by_op
+                .insert(result.operation_id.clone(), index);
+        }
+        self.indexes_dirty = false;
+    }
+
+    fn bump_meta(&mut self) {
+        self.state.version = STATE_VERSION;
+        self.state.store_revision = self.state.store_revision.saturating_add(1);
+    }
 }
 
 impl ControlStore for MemoryStore {
@@ -1205,7 +1442,263 @@ impl ControlStore for MemoryStore {
 
     fn save(&mut self, state: &ControlState) -> Result<(), StoreError> {
         self.state = state.clone();
+        self.rebuild_indexes();
         Ok(())
+    }
+
+    fn state_mut(&mut self) -> Option<&mut ControlState> {
+        self.indexes_dirty = true;
+        Some(&mut self.state)
+    }
+
+    fn get_sandbox(&self, key: &SandboxKey) -> Result<Option<PersistedSandbox>, StoreError> {
+        if !self.indexes_dirty {
+            return Ok(self
+                .indexes
+                .sandbox_by_key
+                .get(&(key.tenant.clone(), key.sandbox.as_str().to_owned()))
+                .and_then(|&index| self.state.sandboxes.get(index).cloned()));
+        }
+        Ok(self
+            .state
+            .sandboxes
+            .iter()
+            .find(|sandbox| sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str())
+            .cloned())
+    }
+
+    fn audit_events(&self) -> Result<Vec<AuditEvent>, StoreError> {
+        Ok(self.state.audit_events.clone())
+    }
+
+    fn get_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<(PersistedOperation, Option<PersistedExecResult>)>, StoreError> {
+        if !self.indexes_dirty {
+            let Some(&op_index) = self.indexes.operation_by_id.get(operation_id) else {
+                return Ok(None);
+            };
+            let operation = self.state.operations[op_index].clone();
+            let result = self
+                .indexes
+                .exec_result_by_op
+                .get(operation_id)
+                .and_then(|&index| self.state.exec_results.get(index).cloned());
+            return Ok(Some((operation, result)));
+        }
+        let Some(operation) = self
+            .state
+            .operations
+            .iter()
+            .find(|operation| operation.id == operation_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let result = self
+            .state
+            .exec_results
+            .iter()
+            .find(|result| result.operation_id == operation_id)
+            .cloned();
+        Ok(Some((operation, result)))
+    }
+
+    fn check_ready(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn try_record_audit(
+        &mut self,
+        tenant: &str,
+        sandbox: &str,
+        action: &str,
+        actor: &str,
+        at_unix_ms: u64,
+        operation_id: Option<&str>,
+        details: &serde_json::Value,
+    ) -> Result<Option<AuditEvent>, ControlError> {
+        self.state.next_sequence = self.state.next_sequence.saturating_add(1);
+        let event = AuditEvent {
+            event_id: format!("audit-{}", self.state.next_sequence),
+            at_unix_ms,
+            tenant: tenant.to_owned(),
+            sandbox: sandbox.to_owned(),
+            action: action.to_owned(),
+            actor: actor.to_owned(),
+            operation_id: operation_id.map(str::to_owned),
+            details: details.clone(),
+        };
+        self.state.audit_events.push(event.clone());
+        self.bump_meta();
+        Ok(Some(event))
+    }
+
+    fn try_create_with_policy(
+        &mut self,
+        request: &CreateRequest,
+        policy: &SandboxPolicy,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        self.ensure_indexes();
+        let idem_key = (
+            request.key.tenant.clone(),
+            request.idempotency_key.0.clone(),
+        );
+        if let Some(&idem_idx) = self.indexes.idempotency_by_key.get(&idem_key) {
+            let operation_id = &self.state.idempotency[idem_idx].operation_id;
+            let &op_idx = self
+                .indexes
+                .operation_by_id
+                .get(operation_id)
+                .ok_or_else(|| {
+                    ControlError::InvalidNodeState("idempotency record has no operation".into())
+                })?;
+            let operation = &self.state.operations[op_idx];
+            let sb_key = (
+                request.key.tenant.clone(),
+                request.key.sandbox.as_str().to_owned(),
+            );
+            let &sb_idx = self.indexes.sandbox_by_key.get(&sb_key).ok_or_else(|| {
+                ControlError::InvalidNodeState("idempotency record has no sandbox".into())
+            })?;
+            let sandbox = &self.state.sandboxes[sb_idx];
+            if sandbox.spec != PersistedSpec::from_spec(&request.spec) || sandbox.policy != *policy
+            {
+                return Err(ControlError::IdempotencyConflict);
+            }
+            let op_ref = OperationRef {
+                operation_id: operation.id.clone(),
+                sandbox: sandbox.to_public()?,
+                operation: operation.to_public()?,
+                command: operation.command.as_ref().map(|kind| NodeCommand {
+                    operation_id: operation.id.clone(),
+                    sandbox: sandbox.sandbox.clone(),
+                    generation: operation.generation,
+                    fence_token: operation.fence_token,
+                    kind: kind.clone(),
+                }),
+                replayed: true,
+            };
+            self.bump_meta();
+            return Ok(Some(op_ref));
+        }
+
+        let sandbox_name = request.key.sandbox.as_str();
+        if self.indexes.sandbox_by_id.contains_key(sandbox_name) {
+            return Err(ControlError::AlreadyExists(request.key.clone()));
+        }
+
+        let sandbox = PersistedSandbox::new(
+            &request.key,
+            &request.spec,
+            request.now_unix_ms,
+            policy.clone(),
+        );
+        let public_sandbox = sandbox.to_public()?;
+        let operation_id = self.state.next_operation_id();
+        let operation = PersistedOperation {
+            id: operation_id.clone(),
+            kind: OperationKind::Create,
+            tenant: request.key.tenant.clone(),
+            sandbox: sandbox_name.to_owned(),
+            phase: OperationPhase::Pending,
+            generation: sandbox.runtime_generation,
+            fence_token: sandbox.fence_token,
+            command: None,
+            error: None,
+        };
+        let public_operation = operation.to_public()?;
+        push_operation_requested_audit(&mut self.state, &operation);
+
+        let sb_idx = self.state.sandboxes.len();
+        self.state.sandboxes.push(sandbox);
+        self.indexes.sandbox_by_key.insert(
+            (request.key.tenant.clone(), sandbox_name.to_owned()),
+            sb_idx,
+        );
+        self.indexes
+            .sandbox_by_id
+            .insert(sandbox_name.to_owned(), sb_idx);
+
+        let op_idx = self.state.operations.len();
+        self.state.operations.push(operation);
+        self.indexes
+            .operation_by_id
+            .insert(operation_id.clone(), op_idx);
+
+        let idem_idx = self.state.idempotency.len();
+        self.state.idempotency.push(PersistedIdempotency {
+            tenant: request.key.tenant.clone(),
+            key: request.idempotency_key.0.clone(),
+            operation_id: operation_id.clone(),
+        });
+        self.indexes.idempotency_by_key.insert(idem_key, idem_idx);
+
+        self.bump_meta();
+        Ok(Some(OperationRef {
+            operation_id,
+            sandbox: public_sandbox,
+            operation: public_operation,
+            command: None,
+            replayed: false,
+        }))
+    }
+
+    fn try_heartbeat(
+        &mut self,
+        node: &NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> Result<Option<()>, ControlError> {
+        self.ensure_indexes();
+        if let Some(&index) = self.indexes.node_by_id.get(&node.0) {
+            let existing = &mut self.state.nodes[index];
+            existing.last_heartbeat_unix_ms = now_unix_ms;
+            existing.capacity_cpu = capacity_cpu;
+            existing.capacity_memory_mib = capacity_memory_mib;
+        } else {
+            let index = self.state.nodes.len();
+            self.state.nodes.push(PersistedNode {
+                id: node.0.clone(),
+                last_heartbeat_unix_ms: now_unix_ms,
+                capacity_cpu,
+                capacity_memory_mib,
+            });
+            self.indexes.node_by_id.insert(node.0.clone(), index);
+        }
+        self.bump_meta();
+        Ok(Some(()))
+    }
+
+    fn try_renew_lease(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        self.ensure_indexes();
+        let sb_key = (key.tenant.clone(), key.sandbox.as_str().to_owned());
+        let &index = self
+            .indexes
+            .sandbox_by_key
+            .get(&sb_key)
+            .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+        let sandbox = &mut self.state.sandboxes[index];
+        if sandbox.revision != expected_revision {
+            return Err(ControlError::RevisionConflict {
+                expected: expected_revision,
+                actual: sandbox.revision,
+            });
+        }
+        sandbox.lease.renew(extension_ms, now_unix_ms)?;
+        sandbox.last_activity_unix_ms = now_unix_ms;
+        sandbox.revision = sandbox.revision.saturating_add(1);
+        let public = sandbox.to_public()?;
+        self.bump_meta();
+        Ok(Some(public))
     }
 }
 
@@ -1544,15 +2037,30 @@ impl<S: ControlStore> ControlPlane<S> {
         operation_id: Option<String>,
         details: serde_json::Value,
     ) -> Result<AuditEvent, ControlError> {
+        let tenant = tenant.into();
+        let sandbox = sandbox.into();
+        let action = action.into();
+        let actor = actor.into();
+        if let Some(event) = self.store.try_record_audit(
+            &tenant,
+            &sandbox,
+            &action,
+            &actor,
+            at_unix_ms,
+            operation_id.as_deref(),
+            &details,
+        )? {
+            return Ok(event);
+        }
         self.mutate(|state| {
             state.next_sequence = state.next_sequence.saturating_add(1);
             let event = AuditEvent {
                 event_id: format!("audit-{}", state.next_sequence),
                 at_unix_ms,
-                tenant: tenant.into(),
-                sandbox: sandbox.into(),
-                action: action.into(),
-                actor: actor.into(),
+                tenant,
+                sandbox,
+                action,
+                actor,
                 operation_id,
                 details,
             };
@@ -1587,6 +2095,9 @@ impl<S: ControlStore> ControlPlane<S> {
             .validate()
             .map_err(|error| ControlError::InvalidSpec(error.to_string()))?;
         policy.validate()?;
+        if let Some(operation) = self.store.try_create_with_policy(&request, &policy)? {
+            return Ok(operation);
+        }
         self.mutate(|state| {
             if let Some(existing) = state.idempotency.iter().find(|entry| {
                 entry.tenant == request.key.tenant && entry.key == request.idempotency_key.0
@@ -1644,9 +2155,10 @@ impl<S: ControlStore> ControlPlane<S> {
             {
                 return Err(ControlError::AlreadyExists(request.key.clone()));
             }
-            let operation_id = state.next_operation_id();
             let sandbox =
                 PersistedSandbox::new(&request.key, &request.spec, request.now_unix_ms, policy);
+            let public_sandbox = sandbox.to_public()?;
+            let operation_id = state.next_operation_id();
             let operation = PersistedOperation {
                 id: operation_id.clone(),
                 kind: OperationKind::Create,
@@ -1658,8 +2170,10 @@ impl<S: ControlStore> ControlPlane<S> {
                 command: None,
                 error: None,
             };
-            state.sandboxes.push(sandbox.clone());
-            state.operations.push(operation.clone());
+            let public_operation = operation.to_public()?;
+            push_operation_requested_audit(state, &operation);
+            state.sandboxes.push(sandbox);
+            state.operations.push(operation);
             state.idempotency.push(PersistedIdempotency {
                 tenant: request.key.tenant,
                 key: request.idempotency_key.0,
@@ -1667,8 +2181,8 @@ impl<S: ControlStore> ControlPlane<S> {
             });
             Ok(OperationRef {
                 operation_id,
-                sandbox: sandbox.to_public()?,
-                operation: operation.to_public()?,
+                sandbox: public_sandbox,
+                operation: public_operation,
                 command: None,
                 replayed: false,
             })
@@ -1687,6 +2201,12 @@ impl<S: ControlStore> ControlPlane<S> {
         capacity_memory_mib: u64,
         now_unix_ms: u64,
     ) -> Result<(), ControlError> {
+        if let Some(()) =
+            self.store
+                .try_heartbeat(&node, capacity_cpu, capacity_memory_mib, now_unix_ms)?
+        {
+            return Ok(());
+        }
         self.mutate(|state| {
             if let Some(existing) = state.nodes.iter_mut().find(|entry| entry.id == node.0) {
                 existing.last_heartbeat_unix_ms = now_unix_ms;
@@ -1788,6 +2308,12 @@ impl<S: ControlStore> ControlPlane<S> {
                 "exec program must not be empty".into(),
             ));
         }
+        if let Some(exec_ref) =
+            self.store
+                .try_exec(key, expected_revision, &idempotency_key, &request)?
+        {
+            return Ok(exec_ref);
+        }
         self.mutate(|state| {
             if let Some(existing) = state
                 .idempotency
@@ -1856,7 +2382,10 @@ impl<S: ControlStore> ControlPlane<S> {
             }
             let generation = sandbox.runtime_generation;
             let fence_token = sandbox.fence_token;
-            state.sandboxes[sandbox_index].last_activity_unix_ms = unix_now_ms();
+            let mut updated_sandbox = sandbox.clone();
+            updated_sandbox.last_activity_unix_ms = unix_now_ms();
+            updated_sandbox.revision = updated_sandbox.revision.saturating_add(1);
+            let public_sandbox = updated_sandbox.to_public()?;
             let operation_id = state.next_operation_id();
             let operation = PersistedOperation {
                 id: operation_id.clone(),
@@ -1869,9 +2398,10 @@ impl<S: ControlStore> ControlPlane<S> {
                 command: None,
                 error: None,
             };
-            state.sandboxes[sandbox_index].revision =
-                state.sandboxes[sandbox_index].revision.saturating_add(1);
-            state.operations.push(operation.clone());
+            let public_operation = operation.to_public()?;
+            push_operation_requested_audit(state, &operation);
+            state.sandboxes[sandbox_index] = updated_sandbox;
+            state.operations.push(operation);
             state.exec_requests.push(PersistedExecRequest {
                 operation_id: operation_id.clone(),
                 tenant: key.tenant.clone(),
@@ -1883,11 +2413,10 @@ impl<S: ControlStore> ControlPlane<S> {
                 key: idempotency_key.0,
                 operation_id: operation_id.clone(),
             });
-            let sandbox = &state.sandboxes[sandbox_index];
             Ok(ExecOperationRef {
                 operation_id: operation_id.clone(),
-                sandbox: sandbox.to_public()?,
-                operation: operation.to_public()?,
+                sandbox: public_sandbox,
+                operation: public_operation,
                 request: NodeExecRequest {
                     operation_id,
                     sandbox: key.sandbox.as_str().to_owned(),
@@ -1911,6 +2440,9 @@ impl<S: ControlStore> ControlPlane<S> {
         key: &SandboxKey,
         result: NodeExecResult,
     ) -> Result<ExecRecord, ControlError> {
+        if let Some(record) = self.store.try_apply_node_exec_result(key, &result)? {
+            return Ok(record);
+        }
         self.mutate(|state| {
             if result.sandbox != key.sandbox.as_str() {
                 return Err(ControlError::InvalidNodeState(
@@ -1985,6 +2517,8 @@ impl<S: ControlStore> ControlPlane<S> {
                 OperationPhase::Succeeded
             };
             operation.error.clone_from(&public.error);
+            let updated_op = operation.clone();
+            push_operation_transitioned_audit(state, &updated_op);
             Ok(public)
         })
     }
@@ -2000,46 +2534,48 @@ impl<S: ControlStore> ControlPlane<S> {
     ///
     /// Returns a store error when the reconciliation cannot be committed.
     pub fn reconcile_node_restart(&mut self, node: &NodeId) -> Result<u64, ControlError> {
+        if let Some(affected) = self.store.try_reconcile_node_restart(node)? {
+            return Ok(affected);
+        }
         self.mutate(|state| {
             let mut affected = 0_u64;
-            for index in 0..state.sandboxes.len() {
-                let identity = {
-                    let sandbox = &mut state.sandboxes[index];
-                    if sandbox.assigned_node.as_deref() != Some(node.0.as_str())
-                        || matches!(
-                            sandbox.observed,
-                            SandboxStateWire::Stopped | SandboxStateWire::Failed
-                        )
-                    {
-                        None
-                    } else {
-                        let identity = (sandbox.tenant.clone(), sandbox.sandbox.clone());
-                        sandbox.observed = SandboxStateWire::Failed;
-                        sandbox.desired = DesiredState::Stopped;
-                        sandbox.assigned_node = None;
-                        sandbox.runtime_generation = sandbox.runtime_generation.saturating_add(1);
-                        sandbox.fence_token = sandbox.fence_token.saturating_add(1);
-                        sandbox.revision = sandbox.revision.saturating_add(1);
-                        Some(identity)
-                    }
-                };
-                let Some((tenant, sandbox_id)) = identity else {
+            let mut affected_keys = HashSet::new();
+            for sandbox in &mut state.sandboxes {
+                if sandbox.assigned_node.as_deref() != Some(node.0.as_str())
+                    || matches!(
+                        sandbox.observed,
+                        SandboxStateWire::Stopped | SandboxStateWire::Failed
+                    )
+                {
                     continue;
-                };
+                }
+                affected_keys.insert((sandbox.tenant.clone(), sandbox.sandbox.clone()));
+                sandbox.observed = SandboxStateWire::Failed;
+                sandbox.desired = DesiredState::Stopped;
+                sandbox.assigned_node = None;
+                sandbox.runtime_generation = sandbox.runtime_generation.saturating_add(1);
+                sandbox.fence_token = sandbox.fence_token.saturating_add(1);
+                sandbox.revision = sandbox.revision.saturating_add(1);
+                affected = affected.saturating_add(1);
+            }
+            if !affected_keys.is_empty() {
+                let mut transitioned = Vec::new();
                 for operation in &mut state.operations {
-                    if operation.tenant == tenant
-                        && operation.sandbox == sandbox_id
-                        && matches!(
-                            operation.phase,
-                            OperationPhase::Pending | OperationPhase::Running
-                        )
+                    if matches!(
+                        operation.phase,
+                        OperationPhase::Pending | OperationPhase::Running
+                    ) && affected_keys
+                        .contains(&(operation.tenant.clone(), operation.sandbox.clone()))
                     {
                         operation.phase = OperationPhase::Failed;
                         operation.error =
                             Some("node agent restarted before runtime reattach".into());
+                        transitioned.push(operation.clone());
                     }
                 }
-                affected = affected.saturating_add(1);
+                for operation in &transitioned {
+                    push_operation_transitioned_audit(state, operation);
+                }
             }
             Ok(affected)
         })
@@ -2051,6 +2587,7 @@ impl<S: ControlStore> ControlPlane<S> {
     ///
     /// Returns an error when the node is unknown, the revision is stale, or
     /// metadata cannot be committed.
+    #[allow(clippy::too_many_lines)]
     pub fn assign_node(
         &mut self,
         key: &SandboxKey,
@@ -2058,6 +2595,12 @@ impl<S: ControlStore> ControlPlane<S> {
         expected_revision: u64,
         idempotency_key: IdempotencyKey,
     ) -> Result<NodeCommand, ControlError> {
+        if let Some(command) =
+            self.store
+                .try_assign_node(key, node, expected_revision, &idempotency_key)?
+        {
+            return Ok(command);
+        }
         self.mutate(|state| {
             if let Some(existing) = state
                 .idempotency
@@ -2143,6 +2686,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 command: Some(command_kind.clone()),
                 error: None,
             };
+            push_operation_requested_audit(state, &operation);
             state.operations.push(operation);
             state.idempotency.push(PersistedIdempotency {
                 tenant: key.tenant.clone(),
@@ -2261,6 +2805,9 @@ impl<S: ControlStore> ControlPlane<S> {
         key: &SandboxKey,
         event: NodeEvent,
     ) -> Result<SandboxRecord, ControlError> {
+        if let Some(record) = self.store.try_apply_node_event(key, &event)? {
+            return Ok(record);
+        }
         self.mutate(|state| {
             let NodeEvent {
                 operation_id,
@@ -2299,30 +2846,29 @@ impl<S: ControlStore> ControlPlane<S> {
                     sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str()
                 })
                 .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-            let public = {
-                let sandbox = &mut state.sandboxes[sandbox_index];
-                if sandbox.runtime_generation != generation || sandbox.fence_token != fence_token {
-                    return Err(ControlError::StaleFence {
-                        expected_generation: sandbox.runtime_generation,
-                        expected_fence: sandbox.fence_token,
-                    });
-                }
-                if operation.phase == OperationPhase::Succeeded
-                    || operation.phase == OperationPhase::Failed
-                {
-                    return sandbox.to_public();
-                }
-                sandbox.observed = observed;
-                if checkpoint.is_some() {
-                    sandbox.checkpoint.clone_from(&checkpoint);
-                }
-                if observed == SandboxStateWire::Stopped && operation.kind == OperationKind::Destroy
-                {
-                    sandbox.assigned_node = None;
-                }
-                sandbox.revision = sandbox.revision.saturating_add(1);
-                sandbox.to_public()?
-            };
+            let sandbox = &state.sandboxes[sandbox_index];
+            if sandbox.runtime_generation != generation || sandbox.fence_token != fence_token {
+                return Err(ControlError::StaleFence {
+                    expected_generation: sandbox.runtime_generation,
+                    expected_fence: sandbox.fence_token,
+                });
+            }
+            if operation.phase == OperationPhase::Succeeded
+                || operation.phase == OperationPhase::Failed
+            {
+                return sandbox.to_public();
+            }
+            let mut updated_sandbox = sandbox.clone();
+            updated_sandbox.observed = observed;
+            if checkpoint.is_some() {
+                updated_sandbox.checkpoint.clone_from(&checkpoint);
+            }
+            if observed == SandboxStateWire::Stopped && operation.kind == OperationKind::Destroy {
+                updated_sandbox.assigned_node = None;
+            }
+            updated_sandbox.revision = updated_sandbox.revision.saturating_add(1);
+            let public = updated_sandbox.to_public()?;
+            state.sandboxes[sandbox_index] = updated_sandbox;
             let operation = &mut state.operations[operation_index];
             operation.phase = if error.is_some() {
                 OperationPhase::Failed
@@ -2330,10 +2876,13 @@ impl<S: ControlStore> ControlPlane<S> {
                 OperationPhase::Succeeded
             };
             operation.error = error;
+            let updated_op = operation.clone();
+            push_operation_transitioned_audit(state, &updated_op);
             Ok(public)
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn request_node_command(
         &mut self,
         key: &SandboxKey,
@@ -2343,6 +2892,16 @@ impl<S: ControlStore> ControlPlane<S> {
         desired: DesiredState,
         command_kind: NodeCommandKind,
     ) -> Result<OperationRef, ControlError> {
+        if let Some(op_ref) = self.store.try_request_node_command(
+            key,
+            expected_revision,
+            &idempotency_key,
+            kind,
+            desired,
+            &command_kind,
+        )? {
+            return Ok(op_ref);
+        }
         self.mutate(|state| {
             if let Some(existing) = state
                 .idempotency
@@ -2392,18 +2951,18 @@ impl<S: ControlStore> ControlPlane<S> {
                     "requested node operation is incompatible with observed sandbox state".into(),
                 ));
             }
-            let sandbox_name = state.sandboxes[sandbox_index].sandbox.clone();
-            let (generation, fence_token) = {
-                let sandbox = &mut state.sandboxes[sandbox_index];
-                if sandbox.assigned_node.is_none() {
-                    return Err(ControlError::InvalidNodeState(
-                        "sandbox has not been assigned to a node".into(),
-                    ));
-                }
-                sandbox.desired = desired;
-                sandbox.revision = sandbox.revision.saturating_add(1);
-                (sandbox.runtime_generation, sandbox.fence_token)
-            };
+            if state.sandboxes[sandbox_index].assigned_node.is_none() {
+                return Err(ControlError::InvalidNodeState(
+                    "sandbox has not been assigned to a node".into(),
+                ));
+            }
+            let mut updated_sandbox = state.sandboxes[sandbox_index].clone();
+            updated_sandbox.desired = desired;
+            updated_sandbox.revision = updated_sandbox.revision.saturating_add(1);
+            let public_sandbox = updated_sandbox.to_public()?;
+            let generation = updated_sandbox.runtime_generation;
+            let fence_token = updated_sandbox.fence_token;
+            let sandbox_name = updated_sandbox.sandbox.clone();
             let operation_id = state.next_operation_id();
             let operation = PersistedOperation {
                 id: operation_id.clone(),
@@ -2416,17 +2975,19 @@ impl<S: ControlStore> ControlPlane<S> {
                 command: Some(command_kind.clone()),
                 error: None,
             };
-            state.operations.push(operation.clone());
+            let public_operation = operation.to_public()?;
+            push_operation_requested_audit(state, &operation);
+            state.sandboxes[sandbox_index] = updated_sandbox;
+            state.operations.push(operation);
             state.idempotency.push(PersistedIdempotency {
                 tenant: key.tenant.clone(),
                 key: idempotency_key.0,
                 operation_id: operation_id.clone(),
             });
-            let sandbox = &state.sandboxes[sandbox_index];
             Ok(OperationRef {
                 operation_id: operation_id.clone(),
-                sandbox: sandbox.to_public()?,
-                operation: operation.to_public()?,
+                sandbox: public_sandbox,
+                operation: public_operation,
                 command: Some(NodeCommand {
                     operation_id,
                     sandbox: key.sandbox.as_str().to_owned(),
@@ -2458,6 +3019,12 @@ impl<S: ControlStore> ControlPlane<S> {
                 "lease extension must be greater than zero".into(),
             ));
         }
+        if let Some(record) =
+            self.store
+                .try_renew_lease(key, expected_revision, extension_ms, now_unix_ms)?
+        {
+            return Ok(record);
+        }
         self.mutate(|state| {
             let sandbox = find_sandbox_mut(state, key)?;
             if sandbox.revision != expected_revision {
@@ -2480,6 +3047,7 @@ impl<S: ControlStore> ControlPlane<S> {
     ///
     /// Returns an error when the source has no checkpoint, the child exists, or
     /// metadata cannot be committed.
+    #[allow(clippy::too_many_lines)]
     pub fn fork(
         &mut self,
         source: &SandboxKey,
@@ -2487,6 +3055,12 @@ impl<S: ControlStore> ControlPlane<S> {
         idempotency_key: IdempotencyKey,
         now_unix_ms: u64,
     ) -> Result<OperationRef, ControlError> {
+        if let Some(op_ref) = self
+            .store
+            .try_fork(source, &child, &idempotency_key, now_unix_ms)?
+        {
+            return Ok(op_ref);
+        }
         self.mutate(|state| {
             if let Some(existing) = state
                 .idempotency
@@ -2547,7 +3121,6 @@ impl<S: ControlStore> ControlPlane<S> {
                 .checkpoint
                 .clone()
                 .ok_or_else(|| ControlError::MissingCheckpoint(source.clone()))?;
-            let operation_id = state.next_operation_id();
             let mut child_record = source_record;
             child.tenant.clone_into(&mut child_record.tenant);
             child.sandbox.as_str().clone_into(&mut child_record.sandbox);
@@ -2560,6 +3133,8 @@ impl<S: ControlStore> ControlPlane<S> {
             child_record.checkpoint = Some(checkpoint);
             child_record.lease = LeaseRecord::from_spec(&child_record.spec.to_spec()?, now_unix_ms);
             child_record.last_activity_unix_ms = now_unix_ms;
+            let public_sandbox = child_record.to_public()?;
+            let operation_id = state.next_operation_id();
             let operation = PersistedOperation {
                 id: operation_id.clone(),
                 kind: OperationKind::Fork,
@@ -2574,8 +3149,10 @@ impl<S: ControlStore> ControlPlane<S> {
                 command: None,
                 error: None,
             };
-            state.sandboxes.push(child_record.clone());
-            state.operations.push(operation.clone());
+            let public_operation = operation.to_public()?;
+            push_operation_requested_audit(state, &operation);
+            state.sandboxes.push(child_record);
+            state.operations.push(operation);
             state.idempotency.push(PersistedIdempotency {
                 tenant: child.tenant,
                 key: idempotency_key.0,
@@ -2583,8 +3160,8 @@ impl<S: ControlStore> ControlPlane<S> {
             });
             Ok(OperationRef {
                 operation_id,
-                sandbox: child_record.to_public()?,
-                operation: operation.to_public()?,
+                sandbox: public_sandbox,
+                operation: public_operation,
                 command: None,
                 replayed: false,
             })
@@ -2669,10 +3246,18 @@ impl<S: ControlStore> ControlPlane<S> {
         &mut self,
         mutation: impl FnOnce(&mut ControlState) -> Result<T, ControlError>,
     ) -> Result<T, ControlError> {
+        if let Some(state) = self.store.state_mut() {
+            if state.version == 0 {
+                state.version = STATE_VERSION;
+            }
+            let result = mutation(state)?;
+            state.version = STATE_VERSION;
+            state.store_revision = state.store_revision.saturating_add(1);
+            return Ok(result);
+        }
         let before = self.store.load()?.normalized();
         let mut state = before.clone();
         let result = mutation(&mut state)?;
-        append_operation_audits(&before, &mut state);
         state.version = STATE_VERSION;
         state.store_revision = state.store_revision.saturating_add(1);
         self.store.commit(&before, &state)?;
@@ -2680,47 +3265,40 @@ impl<S: ControlStore> ControlPlane<S> {
     }
 }
 
-fn append_operation_audits(before: &ControlState, state: &mut ControlState) {
-    let now = unix_now_ms();
-    let mut changes = Vec::new();
-    for operation in &state.operations {
-        let previous = before
-            .operations
-            .iter()
-            .find(|candidate| candidate.id == operation.id);
-        if previous.is_none() {
-            changes.push((
-                operation.tenant.clone(),
-                operation.sandbox.clone(),
-                format!("operation.{:?}.requested", operation.kind).to_ascii_lowercase(),
-                operation.id.clone(),
-                json!({"phase": operation.phase}),
-            ));
-        } else if previous.is_some_and(|candidate| {
-            candidate.phase != operation.phase || candidate.error != operation.error
-        }) {
-            changes.push((
-                operation.tenant.clone(),
-                operation.sandbox.clone(),
-                format!("operation.{:?}.transitioned", operation.kind).to_ascii_lowercase(),
-                operation.id.clone(),
-                json!({"phase": operation.phase, "error": operation.error}),
-            ));
-        }
-    }
-    for (tenant, sandbox, action, operation_id, details) in changes {
-        state.next_sequence = state.next_sequence.saturating_add(1);
-        state.audit_events.push(AuditEvent {
-            event_id: format!("audit-{}", state.next_sequence),
-            at_unix_ms: now,
-            tenant,
-            sandbox,
-            action,
-            actor: "control-plane".into(),
-            operation_id: Some(operation_id),
-            details,
-        });
-    }
+pub(crate) fn requested_audit_action(kind: OperationKind) -> String {
+    format!("operation.{kind:?}.requested").to_ascii_lowercase()
+}
+
+pub(crate) fn transitioned_audit_action(kind: OperationKind) -> String {
+    format!("operation.{kind:?}.transitioned").to_ascii_lowercase()
+}
+
+fn push_operation_requested_audit(state: &mut ControlState, operation: &PersistedOperation) {
+    state.next_sequence = state.next_sequence.saturating_add(1);
+    state.audit_events.push(AuditEvent {
+        event_id: format!("audit-{}", state.next_sequence),
+        at_unix_ms: unix_now_ms(),
+        tenant: operation.tenant.clone(),
+        sandbox: operation.sandbox.clone(),
+        action: requested_audit_action(operation.kind),
+        actor: "control-plane".into(),
+        operation_id: Some(operation.id.clone()),
+        details: json!({"phase": operation.phase}),
+    });
+}
+
+fn push_operation_transitioned_audit(state: &mut ControlState, operation: &PersistedOperation) {
+    state.next_sequence = state.next_sequence.saturating_add(1);
+    state.audit_events.push(AuditEvent {
+        event_id: format!("audit-{}", state.next_sequence),
+        at_unix_ms: unix_now_ms(),
+        tenant: operation.tenant.clone(),
+        sandbox: operation.sandbox.clone(),
+        action: transitioned_audit_action(operation.kind),
+        actor: "control-plane".into(),
+        operation_id: Some(operation.id.clone()),
+        details: json!({"phase": operation.phase, "error": operation.error}),
+    });
 }
 
 impl ControlState {

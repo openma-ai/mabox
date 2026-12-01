@@ -8,11 +8,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,6 +24,7 @@ use google_cloud_storage::client::{Storage, StorageControl};
 use google_cloud_storage::streaming_source::StreamingSource;
 use nix::errno::Errno;
 use nix::unistd::{Whence, lseek};
+use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as ShaDigest, Sha256};
 use tokio::runtime::Runtime;
@@ -31,7 +33,57 @@ const DIGEST_HEX_BYTES: usize = 64;
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const COPY_BUFFER_BYTES: usize = 128 * 1024;
 const DEFAULT_MEMORY_DELTA_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+const VERIFIED_CACHE_MIN_BYTES: u64 = 64 * 1024;
+const MAX_REMOTE_IO_WORKERS: usize = 8;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VerifiedFingerprint {
+    size: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    modified_ns: u128,
+}
+
+impl VerifiedFingerprint {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                size: metadata.len(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                mtime_sec: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+                ctime_sec: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let modified_ns = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            Self {
+                size: metadata.len(),
+                modified_ns,
+            }
+        }
+    }
+}
 
 struct ChannelWriter {
     sender: SyncSender<io::Result<Vec<u8>>>,
@@ -524,9 +576,11 @@ impl<S: ObjectStore> ObjectStore for CompressedObjectStore<S> {
             if raw_metadata.len() < self.minimum_bytes {
                 return self.inner.put_if_absent(key, raw_source);
             }
-            // The regular `put` path may choose a compressed representation.
-            // Without prepared transport bytes it still has to read and encode
-            // the source before selecting the representation.
+            // Skip re-compressing and re-uploading immutable CAS blobs that are
+            // already durable in either raw or compressed form.
+            if self.contains(key)? {
+                return Ok(false);
+            }
             return self
                 .put_precompressed(key, raw_source, None, false, raw_bytes)
                 .map(|_| true);
@@ -553,8 +607,10 @@ impl<S: ObjectStore> ObjectStore for CompressedObjectStore<S> {
                 .put_if_absent(&Self::compressed_key(key), prepared_source);
         }
         // A streaming compressor cannot currently express a conditional
-        // request through every backend. Keep the conservative compatibility
-        // path when no prepared source is available.
+        // request through every backend; avoid re-streaming existing blobs.
+        if self.contains(key)? {
+            return Ok(false);
+        }
         self.put_precompressed(key, raw_source, None, true, raw_bytes)
             .map(|_| true)
     }
@@ -982,37 +1038,19 @@ pub struct GcsObjectStore {
 }
 
 struct GcsChannelSource {
-    receiver: std::sync::Mutex<Receiver<io::Result<Vec<u8>>>>,
-    pending: Option<Vec<u8>>,
+    receiver: tokio::sync::mpsc::Receiver<io::Result<bytes::Bytes>>,
 }
 
 impl StreamingSource for GcsChannelSource {
     type Error = io::Error;
 
-    fn next(&mut self) -> impl Future<Output = Option<Result<bytes::Bytes, Self::Error>>> + Send {
-        let result = loop {
-            if let Some(bytes) = self.pending.take()
-                && !bytes.is_empty()
-            {
-                break Some(Ok(bytes::Bytes::from(bytes)));
+    async fn next(&mut self) -> Option<Result<bytes::Bytes, Self::Error>> {
+        loop {
+            match self.receiver.recv().await {
+                Some(Ok(bytes)) if bytes.is_empty() => {}
+                other => return other,
             }
-            match self
-                .receiver
-                .lock()
-                .map_err(|_| io::Error::other("GCS streaming source receiver lock poisoned"))
-            {
-                Ok(receiver) => match receiver.recv() {
-                    Ok(Ok(bytes)) if !bytes.is_empty() => {
-                        break Some(Ok(bytes::Bytes::from(bytes)));
-                    }
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => break Some(Err(error)),
-                    Err(_) => break None,
-                },
-                Err(error) => break Some(Err(error)),
-            }
-        };
-        std::future::ready(result)
+        }
     }
 }
 
@@ -1183,7 +1221,7 @@ impl ObjectStore for GcsObjectStore {
 
     fn put_reader(&self, key: &str, reader: Box<dyn Read + Send>) -> Result<u64, StorageError> {
         let key = Self::object_name(key)?.to_owned();
-        let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(8);
+        let (sender, receiver) = tokio::sync::mpsc::channel::<io::Result<bytes::Bytes>>(8);
         std::thread::scope(|scope| {
             let producer = scope.spawn(move || -> io::Result<u64> {
                 let mut reader = reader;
@@ -1194,9 +1232,11 @@ impl ObjectStore for GcsObjectStore {
                     if read == 0 {
                         break;
                     }
-                    sender.send(Ok(buffer[..read].to_vec())).map_err(|_| {
-                        io::Error::new(io::ErrorKind::BrokenPipe, "GCS upload closed")
-                    })?;
+                    sender
+                        .blocking_send(Ok(bytes::Bytes::copy_from_slice(&buffer[..read])))
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::BrokenPipe, "GCS upload closed")
+                        })?;
                     bytes = bytes.saturating_add(read as u64);
                 }
                 Ok(bytes)
@@ -1204,10 +1244,7 @@ impl ObjectStore for GcsObjectStore {
             let client = self.storage.clone();
             let bucket = self.bucket.clone();
             let result = self.runtime.block_on(async move {
-                let source = GcsChannelSource {
-                    receiver: std::sync::Mutex::new(receiver),
-                    pending: None,
-                };
+                let source = GcsChannelSource { receiver };
                 Box::pin(client.write_object(bucket, key, source).send_buffered())
                     .await
                     .map_err(|error| StorageError::Backend(error.to_string()))
@@ -1316,19 +1353,50 @@ impl ObjectStore for GcsObjectStore {
 #[derive(Clone, Debug)]
 pub struct ObjectArtifactBackend<S> {
     store: S,
+    known_remote: Option<Arc<LockFreeMap<Digest, ()>>>,
 }
 
 impl<S> ObjectArtifactBackend<S> {
     /// Wraps an object-store implementation.
     #[must_use]
     pub fn new(store: S) -> Self {
-        Self { store }
+        Self {
+            store,
+            known_remote: None,
+        }
+    }
+
+    /// Enables a process-local lock-free positive existence cache (`papaya`)
+    /// per ADR-008. Digests confirmed durable by upload or fetch skip repeated
+    /// remote probes and are invalidated on `remove_blob` or backend errors.
+    #[must_use]
+    pub fn with_positive_existence_cache(mut self) -> Self {
+        self.known_remote = Some(Arc::new(LockFreeMap::new()));
+        self
     }
 
     /// Returns the wrapped object store.
     #[must_use]
     pub fn store(&self) -> &S {
         &self.store
+    }
+
+    fn is_known_remote(&self, digest: &Digest) -> bool {
+        self.known_remote
+            .as_ref()
+            .is_some_and(|cache| cache.pin().contains_key(digest))
+    }
+
+    fn mark_known_remote(&self, digest: &Digest) {
+        if let Some(cache) = &self.known_remote {
+            cache.pin().insert(digest.clone(), ());
+        }
+    }
+
+    fn invalidate_known_remote(&self, digest: &Digest) {
+        if let Some(cache) = &self.known_remote {
+            cache.pin().remove(digest);
+        }
     }
 }
 
@@ -1417,18 +1485,33 @@ impl<S: ObjectStore> ObjectArtifactBackend<S> {
                 metadata.len()
             )));
         }
+        if self.is_known_remote(digest) {
+            return Ok(BlobRef {
+                digest: digest.clone(),
+                bytes: expected_bytes,
+            });
+        }
         let key = blob_key(digest);
-        let _inserted = self.store.put_precompressed_if_absent(
+        let result = self.store.put_precompressed_if_absent(
             &key,
             source,
             blob.precompressed_source.as_deref(),
             blob.precompression_attempted,
             expected_bytes,
-        )?;
-        Ok(BlobRef {
-            digest: digest.clone(),
-            bytes: expected_bytes,
-        })
+        );
+        match result {
+            Ok(_) => {
+                self.mark_known_remote(digest);
+                Ok(BlobRef {
+                    digest: digest.clone(),
+                    bytes: expected_bytes,
+                })
+            }
+            Err(error) => {
+                self.invalidate_known_remote(digest);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1449,23 +1532,45 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
                 actual: actual.digest,
             });
         }
+        if self.is_known_remote(digest) {
+            return Ok(BlobRef {
+                digest: digest.clone(),
+                bytes: actual.bytes,
+            });
+        }
         let key = blob_key(digest);
-        let _inserted = self.store.put_if_absent(&key, source)?;
-        Ok(BlobRef {
-            digest: digest.clone(),
-            bytes: actual.bytes,
-        })
+        match self.store.put_if_absent(&key, source) {
+            Ok(_) => {
+                self.mark_known_remote(digest);
+                Ok(BlobRef {
+                    digest: digest.clone(),
+                    bytes: actual.bytes,
+                })
+            }
+            Err(error) => {
+                self.invalidate_known_remote(digest);
+                Err(error)
+            }
+        }
     }
 
     fn fetch_blob(&self, digest: &Digest, destination: &Path) -> Result<BlobRef, StorageError> {
-        let _stored_bytes = self.store.get(&blob_key(digest), destination)?;
+        let _stored_bytes = match self.store.get(&blob_key(digest), destination) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.invalidate_known_remote(digest);
+                return Err(error);
+            }
+        };
         let actual = file_blob_ref(destination)?;
         if actual.digest != *digest {
+            self.invalidate_known_remote(digest);
             return Err(StorageError::CorruptBlob {
                 expected: digest.clone(),
                 actual: actual.digest,
             });
         }
+        self.mark_known_remote(digest);
         Ok(BlobRef {
             digest: digest.clone(),
             bytes: actual.bytes,
@@ -1524,24 +1629,43 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
                     })
                     .or_insert(blob);
             }
-            let uploads = std::thread::scope(|scope| {
-                let handles = unique_blobs
-                    .values()
-                    .map(|blob| scope.spawn(|| self.publish_verified_cas_blob(blob)))
-                    .collect::<Vec<_>>();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle.join().unwrap_or_else(|_| {
-                            Err(StorageError::Backend(
-                                "checkpoint blob upload thread panicked".into(),
-                            ))
+            let unique_list: Vec<&BlobUpload> = unique_blobs.into_values().collect();
+            let worker_count = unique_list.len().min(MAX_REMOTE_IO_WORKERS);
+            if worker_count <= 1 {
+                for blob in &unique_list {
+                    self.publish_verified_cas_blob(blob)?;
+                }
+            } else {
+                let next_index = AtomicUsize::new(0);
+                let worker_results = std::thread::scope(|scope| {
+                    let handles = (0..worker_count)
+                        .map(|_| {
+                            scope.spawn(|| -> Result<(), StorageError> {
+                                loop {
+                                    let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                                    let Some(blob) = unique_list.get(idx) else {
+                                        break;
+                                    };
+                                    self.publish_verified_cas_blob(blob)?;
+                                }
+                                Ok(())
+                            })
                         })
-                    })
-                    .collect::<Vec<_>>()
-            });
-            for upload in uploads {
-                upload?;
+                        .collect::<Vec<_>>();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(StorageError::Backend(
+                                    "checkpoint blob upload thread panicked".into(),
+                                ))
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                for result in worker_results {
+                    result?;
+                }
             }
             self.publish_manifest(manifest)
         })();
@@ -1583,6 +1707,7 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
     }
 
     fn remove_blob(&self, digest: &Digest) -> Result<(), StorageError> {
+        self.invalidate_known_remote(digest);
         self.store.delete(&blob_key(digest))
     }
 
@@ -1705,6 +1830,9 @@ pub struct LayerStore {
     config: LayerStoreConfig,
     memory_delta_chunk_bytes: u64,
     remote: Option<Arc<dyn ArtifactBackend>>,
+    layout_ready: Arc<AtomicBool>,
+    gc_active: Arc<AtomicBool>,
+    verified_cache: Arc<LockFreeMap<Digest, VerifiedFingerprint>>,
 }
 
 #[derive(Debug)]
@@ -1729,6 +1857,9 @@ impl LayerStore {
             config,
             memory_delta_chunk_bytes: DEFAULT_MEMORY_DELTA_CHUNK_BYTES,
             remote: None,
+            layout_ready: Arc::new(AtomicBool::new(false)),
+            gc_active: Arc::new(AtomicBool::new(false)),
+            verified_cache: Arc::new(LockFreeMap::new()),
         }
     }
 
@@ -1749,6 +1880,9 @@ impl LayerStore {
             config,
             memory_delta_chunk_bytes: DEFAULT_MEMORY_DELTA_CHUNK_BYTES,
             remote: Some(remote),
+            layout_ready: Arc::new(AtomicBool::new(false)),
+            gc_active: Arc::new(AtomicBool::new(false)),
+            verified_cache: Arc::new(LockFreeMap::new()),
         }
     }
 
@@ -1769,9 +1903,20 @@ impl LayerStore {
         &self.root
     }
 
-    fn mutation_lock(&self) -> Result<StoreLock, StorageError> {
-        self.ensure_layout()?;
-        StoreLock::acquire(&self.root, self.config.gc_grace)
+    fn record_verified(&self, digest: &Digest, path: &Path, bytes: u64) {
+        if bytes >= VERIFIED_CACHE_MIN_BYTES
+            && let Ok(metadata) = fs::metadata(path)
+            && metadata.len() == bytes
+        {
+            self.verified_cache.pin().insert(
+                digest.clone(),
+                VerifiedFingerprint::from_metadata(&metadata),
+            );
+        }
+    }
+
+    fn invalidate_verified(&self, digest: &Digest) {
+        self.verified_cache.pin().remove(digest);
     }
 
     /// Imports bytes into the CAS.
@@ -1780,7 +1925,6 @@ impl LayerStore {
     ///
     /// Returns an I/O error when the blob cannot be committed.
     pub fn put_bytes(&self, bytes: &[u8]) -> Result<BlobRef, StorageError> {
-        let _lock = self.mutation_lock()?;
         self.put_bytes_unlocked(bytes)
     }
 
@@ -1793,7 +1937,7 @@ impl LayerStore {
         bytes: &[u8],
         publish_remote: bool,
     ) -> Result<BlobRef, StorageError> {
-        self.put_bytes_unlocked_with_options(bytes, publish_remote, true)
+        self.put_bytes_unlocked_with_options(bytes, publish_remote, true, true)
     }
 
     fn put_bytes_unlocked_with_options(
@@ -1801,6 +1945,7 @@ impl LayerStore {
         bytes: &[u8],
         publish_remote: bool,
         sync_local: bool,
+        enforce_cache: bool,
     ) -> Result<BlobRef, StorageError> {
         self.ensure_layout()?;
         let digest = Digest::from_bytes(bytes);
@@ -1814,7 +1959,12 @@ impl LayerStore {
             }
             Self::commit_object(&temp, &object)?;
         }
-        self.promote_hot(&digest)?;
+        if enforce_cache {
+            self.promote_hot(&digest)?;
+        } else {
+            self.promote_hot_without_eviction(&digest)?;
+        }
+        self.record_verified(&digest, &object, bytes.len() as u64);
         if publish_remote && let Some(remote) = &self.remote {
             remote.publish_blob(&digest, &object)?;
         }
@@ -1830,7 +1980,6 @@ impl LayerStore {
     ///
     /// Returns an error when the source is not a regular file or import fails.
     pub fn put_file(&self, source: &Path) -> Result<BlobRef, StorageError> {
-        let _lock = self.mutation_lock()?;
         self.put_file_unlocked(source)
     }
 
@@ -1867,10 +2016,12 @@ impl LayerStore {
         }
         output.sync_all().map_err(StorageError::Io)?;
         let digest = Digest(hex_encode(&hasher.finalize()));
-        Self::commit_object(&temp, &self.object_path(&digest))?;
+        let object = self.object_path(&digest);
+        Self::commit_object(&temp, &object)?;
         self.promote_hot(&digest)?;
+        self.record_verified(&digest, &object, bytes);
         if publish_remote && let Some(remote) = &self.remote {
-            remote.publish_blob(&digest, &self.object_path(&digest))?;
+            remote.publish_blob(&digest, &object)?;
         }
         Ok(BlobRef { digest, bytes })
     }
@@ -1975,10 +2126,12 @@ impl LayerStore {
             fs::create_dir_all(parent).map_err(StorageError::Io)?;
             match fs::hard_link(source, &object) {
                 Ok(()) => sync_parent(&object)?,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(_) => copy_atomic(source, &object)?,
             }
         }
         self.promote_hot(&digest)?;
+        self.record_verified(&digest, &object, bytes);
         if publish_remote && let Some(remote) = &self.remote {
             remote.publish_blob(&digest, &object)?;
         }
@@ -2012,9 +2165,14 @@ impl LayerStore {
                 input.read_exact(&mut bytes).map_err(StorageError::Io)?;
                 // Remote-backed checkpoint publication is the durability
                 // barrier. Avoid fsyncing each dirty chunk before the remote
-                // upload while retaining fsync for local-only checkpoints.
-                let blob =
-                    self.put_bytes_unlocked_with_options(&bytes, false, self.remote.is_none())?;
+                // upload while retaining fsync for local-only checkpoints, and
+                // defer hot/warm cache eviction scans until the layer completes.
+                let blob = self.put_bytes_unlocked_with_options(
+                    &bytes,
+                    false,
+                    self.remote.is_none(),
+                    false,
+                )?;
                 chunks.push(MemoryChunkRef {
                     offset_bytes: chunk_offset,
                     blob,
@@ -2022,6 +2180,13 @@ impl LayerStore {
                 chunk_offset = chunk_offset.saturating_add(chunk_bytes);
                 remaining -= chunk_bytes;
             }
+        }
+        if !chunks.is_empty() {
+            self.enforce_cache_capacity(
+                CacheTier::Hot,
+                self.config.hot_cache_capacity_bytes,
+                true,
+            )?;
         }
         Ok(MemoryLayerRef {
             logical_bytes,
@@ -2035,7 +2200,6 @@ impl LayerStore {
     ///
     /// Returns an error when the blob does not exist.
     pub fn resolve(&self, digest: &Digest) -> Result<PathBuf, StorageError> {
-        let _lock = self.mutation_lock()?;
         self.resolve_unlocked(digest)
     }
 
@@ -2063,9 +2227,17 @@ impl LayerStore {
             };
         } else if let Some(remote) = &self.remote {
             let object = self.object_path(digest);
-            remote.fetch_blob(digest, &object)?;
-            self.verify_unlocked(digest)?;
+            let temp = self.temp_path("remote-fetch")?;
+            let fetch_result = remote.fetch_blob(digest, &temp).and_then(|fetched| {
+                Self::commit_object(&temp, &object)?;
+                Ok(fetched.bytes)
+            });
+            if fetch_result.is_err() {
+                let _ = fs::remove_file(&temp);
+            }
+            let fetched_bytes = fetch_result?;
             self.promote_hot(digest)?;
+            self.record_verified(digest, &object, fetched_bytes);
             let hot = self.cache_path(CacheTier::Hot, digest);
             if hot.is_file() {
                 return Ok(hot);
@@ -2081,13 +2253,22 @@ impl LayerStore {
     ///
     /// Returns an error when the blob is missing or corrupted.
     pub fn verify(&self, digest: &Digest) -> Result<BlobRef, StorageError> {
-        let _lock = self.mutation_lock()?;
         self.verify_unlocked(digest)
     }
 
     fn verify_unlocked(&self, digest: &Digest) -> Result<BlobRef, StorageError> {
         let path = self.resolve_unlocked(digest)?;
-        let mut file = File::open(path).map_err(StorageError::Io)?;
+        let metadata = fs::metadata(&path).map_err(StorageError::Io)?;
+        let fingerprint = VerifiedFingerprint::from_metadata(&metadata);
+        if metadata.len() >= VERIFIED_CACHE_MIN_BYTES
+            && self.verified_cache.pin().get(digest) == Some(&fingerprint)
+        {
+            return Ok(BlobRef {
+                digest: digest.clone(),
+                bytes: metadata.len(),
+            });
+        }
+        let mut file = File::open(&path).map_err(StorageError::Io)?;
         let mut hasher = Sha256::new();
         let mut bytes = 0_u64;
         let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
@@ -2101,10 +2282,16 @@ impl LayerStore {
         }
         let actual = Digest(hex_encode(&hasher.finalize()));
         if actual != *digest {
+            self.invalidate_verified(digest);
             return Err(StorageError::CorruptBlob {
                 expected: digest.clone(),
                 actual,
             });
+        }
+        if bytes >= VERIFIED_CACHE_MIN_BYTES {
+            self.verified_cache
+                .pin()
+                .insert(digest.clone(), fingerprint);
         }
         Ok(BlobRef {
             digest: digest.clone(),
@@ -2118,7 +2305,6 @@ impl LayerStore {
     ///
     /// Returns an error when the blob or destination is unavailable.
     pub fn materialize(&self, digest: &Digest, destination: &Path) -> Result<(), StorageError> {
-        let _lock = self.mutation_lock()?;
         self.materialize_unlocked(digest, destination)
     }
 
@@ -2152,7 +2338,6 @@ impl LayerStore {
         owner: &str,
         base_layer: &Digest,
     ) -> Result<WritableLayer, StorageError> {
-        let _lock = self.mutation_lock()?;
         validate_component(owner)?;
         self.materialize_unlocked(base_layer, &self.writable_path(owner))?;
         self.pin_unlocked(owner, std::slice::from_ref(base_layer))?;
@@ -2176,7 +2361,6 @@ impl LayerStore {
         snapshot_path: &Path,
         memory_path: &Path,
     ) -> Result<CheckpointManifest, StorageError> {
-        let _lock = self.mutation_lock()?;
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
         let base = self.verify_unlocked(base_layer)?;
@@ -2304,7 +2488,6 @@ impl LayerStore {
         snapshot_path: &Path,
         memory_diff_path: &Path,
     ) -> Result<CheckpointManifest, StorageError> {
-        let _lock = self.mutation_lock()?;
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
         let base = self.verify_unlocked(base_layer)?;
@@ -2491,7 +2674,6 @@ impl LayerStore {
         source_sandbox_id: &str,
         checkpoint_id: &str,
     ) -> Result<PreparedCheckpoint, StorageError> {
-        let _lock = self.mutation_lock()?;
         self.prepare_checkpoint_as_unlocked(target_owner, source_sandbox_id, checkpoint_id)
     }
 
@@ -2505,7 +2687,6 @@ impl LayerStore {
         &self,
         prepared: PreparedCheckpoint,
     ) -> Result<RestoredCheckpoint, StorageError> {
-        let _lock = self.mutation_lock()?;
         self.finish_prepared_checkpoint_unlocked(prepared)
     }
 
@@ -2525,7 +2706,6 @@ impl LayerStore {
         prepared: PreparedCheckpoint,
         destination: &Path,
     ) -> Result<RestoredCheckpoint, StorageError> {
-        let _lock = self.mutation_lock()?;
         self.finish_prepared_checkpoint_to_unlocked(prepared, destination)
     }
 
@@ -2538,7 +2718,6 @@ impl LayerStore {
         &self,
         prepared: &PreparedCheckpoint,
     ) -> Result<(), StorageError> {
-        let _lock = self.mutation_lock()?;
         self.unpin_owner_unlocked(&prepared.target_owner)
     }
 
@@ -2555,10 +2734,72 @@ impl LayerStore {
         source_sandbox_id: &str,
         checkpoint_id: &str,
     ) -> Result<RestoredCheckpoint, StorageError> {
-        let _lock = self.mutation_lock()?;
         let prepared =
             self.prepare_checkpoint_as_unlocked(target_owner, source_sandbox_id, checkpoint_id)?;
         self.finish_prepared_checkpoint_unlocked(prepared)
+    }
+
+    fn prefetch_missing_remote_blobs(&self, digests: &[Digest]) -> Result<(), StorageError> {
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        let mut missing = Vec::new();
+        let mut seen = BTreeSet::new();
+        for digest in digests {
+            if seen.insert(digest) && !self.object_path(digest).is_file() {
+                missing.push(digest);
+            }
+        }
+        if missing.len() <= 1 {
+            return Ok(());
+        }
+        self.ensure_layout()?;
+        let workers = missing.len().min(MAX_REMOTE_IO_WORKERS);
+        let next_index = AtomicUsize::new(0);
+        let results = std::thread::scope(|scope| {
+            let handles = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| -> Result<(), StorageError> {
+                        loop {
+                            let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                            let Some(&digest) = missing.get(idx) else {
+                                break;
+                            };
+                            let object = self.object_path(digest);
+                            if object.is_file() {
+                                continue;
+                            }
+                            let temp = self.temp_path("remote-prefetch")?;
+                            let res = remote.fetch_blob(digest, &temp).and_then(|fetched| {
+                                Self::commit_object(&temp, &object)?;
+                                self.promote_hot_without_eviction(digest)?;
+                                self.record_verified(digest, &object, fetched.bytes);
+                                Ok(())
+                            });
+                            if res.is_err() {
+                                let _ = fs::remove_file(&temp);
+                            }
+                            res?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(StorageError::Backend(
+                            "checkpoint remote prefetch thread panicked".into(),
+                        ))
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        for result in results {
+            result?;
+        }
+        self.enforce_cache_capacity(CacheTier::Hot, self.config.hot_cache_capacity_bytes, true)
     }
 
     fn prepare_checkpoint_as_unlocked(
@@ -2569,17 +2810,6 @@ impl LayerStore {
     ) -> Result<PreparedCheckpoint, StorageError> {
         validate_component(target_owner)?;
         let manifest = self.load_checkpoint(source_sandbox_id, checkpoint_id)?;
-        self.verify_or_fetch_unlocked(&manifest.base_layer.digest)?;
-        self.verify_or_fetch_unlocked(&manifest.writable_layer.digest)?;
-        self.verify_or_fetch_unlocked(&manifest.vm_state.digest)?;
-        self.verify_or_fetch_unlocked(&manifest.memory.digest)?;
-        for layer in &manifest.memory_layers {
-            for chunk in &layer.chunks {
-                self.verify_or_fetch_unlocked(&chunk.blob.digest)?;
-            }
-        }
-        let writable_rootfs = self.writable_path(target_owner);
-        self.materialize_verified_unlocked(&manifest.writable_layer.digest, &writable_rootfs)?;
         let mut pinned = vec![
             manifest.base_layer.digest.clone(),
             manifest.writable_layer.digest.clone(),
@@ -2592,6 +2822,15 @@ impl LayerStore {
                 .iter()
                 .flat_map(|layer| layer.chunks.iter().map(|chunk| chunk.blob.digest.clone())),
         );
+        self.prefetch_missing_remote_blobs(&pinned)?;
+        let mut verified = BTreeSet::new();
+        for digest in &pinned {
+            if verified.insert(digest) {
+                self.verify_or_fetch_unlocked(digest)?;
+            }
+        }
+        let writable_rootfs = self.writable_path(target_owner);
+        self.materialize_verified_unlocked(&manifest.writable_layer.digest, &writable_rootfs)?;
         self.pin_verified_unlocked(target_owner, &pinned)?;
         Ok(PreparedCheckpoint {
             snapshot_path: self.resolve_unlocked(&manifest.vm_state.digest)?,
@@ -2698,12 +2937,25 @@ impl LayerStore {
                 let Some(remote) = &self.remote else {
                     return Err(local_error);
                 };
+                self.invalidate_verified(digest);
                 let object = self.object_path(digest);
                 let _ = fs::remove_file(&object);
                 let _ = fs::remove_file(self.cache_path(CacheTier::Hot, digest));
                 let _ = fs::remove_file(self.cache_path(CacheTier::Warm, digest));
-                remote.fetch_blob(digest, &object)?;
-                self.verify_unlocked(digest)
+                let temp = self.temp_path("remote-refetch")?;
+                let fetched = remote.fetch_blob(digest, &temp);
+                match fetched {
+                    Ok(blob_ref) => {
+                        Self::commit_object(&temp, &object)?;
+                        self.promote_hot(digest)?;
+                        self.record_verified(digest, &object, blob_ref.bytes);
+                        Ok(blob_ref)
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_file(&temp);
+                        Err(error)
+                    }
+                }
             }
         }
     }
@@ -2718,7 +2970,6 @@ impl LayerStore {
         sandbox_id: &str,
         checkpoint_id: &str,
     ) -> Result<(), StorageError> {
-        let _lock = self.mutation_lock()?;
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
         // Remove the remote commit first. If the object service is
@@ -2740,7 +2991,6 @@ impl LayerStore {
     ///
     /// Returns an error when the pin cannot be persisted.
     pub fn pin(&self, owner: &str, digest: &Digest) -> Result<(), StorageError> {
-        let _lock = self.mutation_lock()?;
         self.pin_unlocked(owner, std::slice::from_ref(digest))
     }
 
@@ -2773,7 +3023,6 @@ impl LayerStore {
     ///
     /// Returns an error when the pin index cannot be updated.
     pub fn unpin_owner(&self, owner: &str) -> Result<(), StorageError> {
-        let _lock = self.mutation_lock()?;
         self.unpin_owner_unlocked(owner)
     }
 
@@ -2792,7 +3041,6 @@ impl LayerStore {
     ///
     /// Returns an error when a root or the reference index is malformed.
     pub fn rebuild_refs(&self) -> Result<(), StorageError> {
-        let _lock = self.mutation_lock()?;
         self.rebuild_refs_unlocked()
     }
 
@@ -2831,15 +3079,16 @@ impl LayerStore {
         )
     }
 
-    /// Runs a mark-and-sweep GC pass with a stale-lock recovery path.
+    /// Runs a mark-and-sweep GC pass without blocking concurrent CAS readers
+    /// or writers.
     ///
     /// # Errors
     ///
-    /// Returns an error when another non-stale GC is active or filesystem
-    /// operations fail.
+    /// Returns [`StorageError::GcInProgress`] when another non-stale GC pass is
+    /// already active, or an I/O error if filesystem operations fail.
     pub fn gc(&self, now: SystemTime) -> Result<GcReport, StorageError> {
         self.ensure_layout()?;
-        let _lock = self.mutation_lock()?;
+        let _guard = GcGuard::try_acquire(&self.gc_active, &self.root, self.config.gc_grace)?;
         self.rebuild_refs_unlocked()?;
         let refs: RefIndex =
             serde_json::from_slice(&fs::read(self.refs_path()).map_err(StorageError::Io)?)
@@ -2853,14 +3102,20 @@ impl LayerStore {
         for object in self.object_paths()? {
             report.scanned_blobs += 1;
             let digest = digest_from_object_path(&object)?;
-            let modified = fs::metadata(&object)
-                .and_then(|metadata| metadata.modified())
-                .map_err(StorageError::Io)?;
+            let modified = match fs::metadata(&object).and_then(|metadata| metadata.modified()) {
+                Ok(modified) => modified,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(StorageError::Io(error)),
+            };
             if refs.blobs.contains_key(&digest) || modified > cutoff {
                 report.retained_blobs += 1;
             } else {
-                fs::remove_file(object).map_err(StorageError::Io)?;
-                report.deleted_blobs += 1;
+                self.invalidate_verified(&digest);
+                match fs::remove_file(object) {
+                    Ok(()) => report.deleted_blobs += 1,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(StorageError::Io(error)),
+                }
             }
         }
         self.clean_cache()?;
@@ -2876,11 +3131,11 @@ impl LayerStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the remote listing or deletion, or local
-    /// reference inspection, fails.
+    /// Returns an error when another non-stale GC is active or remote listing,
+    /// deletion, or local reference inspection fails.
     pub fn gc_remote(&self) -> Result<GcReport, StorageError> {
         self.ensure_layout()?;
-        let _lock = self.mutation_lock()?;
+        let _guard = GcGuard::try_acquire(&self.gc_active, &self.root, self.config.gc_grace)?;
         let mut report = GcReport {
             scanned_blobs: 0,
             deleted_blobs: 0,
@@ -2953,6 +3208,9 @@ impl LayerStore {
     }
 
     fn ensure_layout(&self) -> Result<(), StorageError> {
+        if self.layout_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
         for directory in [
             self.root.join("objects/sha256"),
             self.root.join("cache/hot"),
@@ -2964,6 +3222,7 @@ impl LayerStore {
         ] {
             fs::create_dir_all(directory).map_err(StorageError::Io)?;
         }
+        self.layout_ready.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -3017,7 +3276,7 @@ impl LayerStore {
 
     fn commit_object(temp: &Path, object: &Path) -> Result<(), StorageError> {
         if object.is_file() {
-            fs::remove_file(temp).map_err(StorageError::Io)?;
+            let _ = fs::remove_file(temp);
             return Ok(());
         }
         let parent = object
@@ -3028,8 +3287,9 @@ impl LayerStore {
         sync_parent(object)
     }
 
-    fn promote_hot(&self, digest: &Digest) -> Result<(), StorageError> {
-        if self.cache_path(CacheTier::Hot, digest).is_file() {
+    fn promote_hot_without_eviction(&self, digest: &Digest) -> Result<(), StorageError> {
+        let hot = self.cache_path(CacheTier::Hot, digest);
+        if hot.is_file() {
             return Ok(());
         }
         let source = if self.cache_path(CacheTier::Warm, digest).is_file() {
@@ -3037,7 +3297,14 @@ impl LayerStore {
         } else {
             self.object_path(digest)
         };
-        copy_or_link_atomic(&source, &self.cache_path(CacheTier::Hot, digest))?;
+        copy_or_link_atomic(&source, &hot)
+    }
+
+    fn promote_hot(&self, digest: &Digest) -> Result<(), StorageError> {
+        if self.cache_path(CacheTier::Hot, digest).is_file() {
+            return Ok(());
+        }
+        self.promote_hot_without_eviction(digest)?;
         self.enforce_cache_capacity(CacheTier::Hot, self.config.hot_cache_capacity_bytes, true)
     }
 
@@ -3056,12 +3323,18 @@ impl LayerStore {
                 break;
             };
             if demote_to_warm {
-                copy_or_link_atomic(
-                    &entry.path,
-                    &self.cache_path(CacheTier::Warm, &entry.digest),
-                )?;
+                let warm_dest = self.cache_path(CacheTier::Warm, &entry.digest);
+                match copy_or_link_atomic(&entry.path, &warm_dest) {
+                    Ok(()) => {}
+                    Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
             }
-            fs::remove_file(entry.path).map_err(StorageError::Io)?;
+            match fs::remove_file(entry.path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(StorageError::Io(error)),
+            }
             total = total.saturating_sub(entry.bytes);
             entries.remove(0);
         }
@@ -3079,7 +3352,11 @@ impl LayerStore {
         for tier in [CacheTier::Hot, CacheTier::Warm] {
             for entry in cache_entries(&self.root.join("cache").join(tier.directory()))? {
                 if !self.object_path(&entry.digest).is_file() {
-                    fs::remove_file(entry.path).map_err(StorageError::Io)?;
+                    match fs::remove_file(entry.path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(StorageError::Io(error)),
+                    }
                 }
             }
         }
@@ -3184,7 +3461,7 @@ impl ArtifactBackend for LayerStore {
     }
 
     fn remove_blob(&self, digest: &Digest) -> Result<(), StorageError> {
-        let _lock = self.mutation_lock()?;
+        self.invalidate_verified(digest);
         match fs::remove_file(self.object_path(digest)) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -3266,7 +3543,11 @@ fn cache_entries(directory: &Path) -> Result<Vec<CacheEntry>, StorageError> {
         let Ok(digest) = Digest::parse(name) else {
             continue;
         };
-        let metadata = fs::metadata(&path).map_err(StorageError::Io)?;
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(StorageError::Io(error)),
+        };
         entries.push(CacheEntry {
             digest,
             path,
@@ -3468,6 +3749,7 @@ fn copy_or_link_atomic(source: &Path, destination: &Path) -> Result<(), StorageE
     }
     match fs::hard_link(source, destination) {
         Ok(()) => sync_parent(destination),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(_) => copy_atomic(source, destination),
     }
 }
@@ -3525,37 +3807,64 @@ fn unix_now_ms() -> u64 {
     .unwrap_or(u64::MAX)
 }
 
-struct StoreLock {
-    path: PathBuf,
+struct GcGuard<'a> {
+    in_process: &'a AtomicBool,
+    marker_path: PathBuf,
 }
 
-impl StoreLock {
-    fn acquire(root: &Path, grace: Duration) -> Result<Self, StorageError> {
-        let path = root.join("gc.lock");
-        loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self { path }),
+impl<'a> GcGuard<'a> {
+    fn try_acquire(
+        in_process: &'a AtomicBool,
+        root: &Path,
+        grace: Duration,
+    ) -> Result<Self, StorageError> {
+        if in_process
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(StorageError::GcInProgress);
+        }
+        let marker_path = root.join("gc.active");
+        for attempt in 0..2 {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&marker_path)
+            {
+                Ok(_) => {
+                    return Ok(Self {
+                        in_process,
+                        marker_path,
+                    });
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&path)
+                    let stale = fs::metadata(&marker_path)
                         .and_then(|metadata| metadata.modified())
                         .ok()
                         .and_then(|modified| SystemTime::now().duration_since(modified).ok())
                         .is_some_and(|age| age > grace);
-                    if stale {
-                        let _ = fs::remove_file(&path);
-                    } else {
-                        thread::sleep(Duration::from_millis(2));
+                    if stale && attempt == 0 {
+                        let _ = fs::remove_file(&marker_path);
+                        continue;
                     }
+                    in_process.store(false, Ordering::Release);
+                    return Err(StorageError::GcInProgress);
                 }
-                Err(error) => return Err(StorageError::Io(error)),
+                Err(error) => {
+                    in_process.store(false, Ordering::Release);
+                    return Err(StorageError::Io(error));
+                }
             }
         }
+        in_process.store(false, Ordering::Release);
+        Err(StorageError::GcInProgress)
     }
 }
 
-impl Drop for StoreLock {
+impl Drop for GcGuard<'_> {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(&self.marker_path);
+        self.in_process.store(false, Ordering::Release);
     }
 }
 
@@ -3630,7 +3939,6 @@ impl std::error::Error for StorageError {}
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::thread;
 
@@ -3693,7 +4001,7 @@ mod tests {
 
     #[derive(Clone, Debug, Default)]
     struct StreamingObjectStore {
-        objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        objects: Arc<LockFreeMap<String, Vec<u8>>>,
         stream_puts: Arc<AtomicUsize>,
         conditional_puts: Arc<AtomicUsize>,
         contains_calls: Arc<AtomicUsize>,
@@ -3703,27 +4011,19 @@ mod tests {
         fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
             let bytes = fs::read(source).map_err(StorageError::Io)?;
             let length = bytes.len() as u64;
-            self.objects
-                .lock()
-                .expect("object lock")
-                .insert(key.to_owned(), bytes);
+            self.objects.pin().insert(key.to_owned(), bytes);
             Ok(length)
         }
 
         fn contains(&self, key: &str) -> Result<bool, StorageError> {
             self.contains_calls.fetch_add(1, AtomicOrdering::Relaxed);
-            Ok(self.objects.lock().expect("object lock").contains_key(key))
+            Ok(self.objects.pin().contains_key(key))
         }
 
         fn put_if_absent(&self, key: &str, source: &Path) -> Result<bool, StorageError> {
             self.conditional_puts.fetch_add(1, AtomicOrdering::Relaxed);
             let bytes = fs::read(source).map_err(StorageError::Io)?;
-            let mut objects = self.objects.lock().expect("object lock");
-            if objects.contains_key(key) {
-                return Ok(false);
-            }
-            objects.insert(key.to_owned(), bytes);
-            Ok(true)
+            Ok(self.objects.pin().try_insert(key.to_owned(), bytes).is_ok())
         }
 
         fn supports_streaming_put(&self) -> bool {
@@ -3739,18 +4039,14 @@ mod tests {
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).map_err(StorageError::Io)?;
             let length = bytes.len() as u64;
-            self.objects
-                .lock()
-                .expect("object lock")
-                .insert(key.to_owned(), bytes);
+            self.objects.pin().insert(key.to_owned(), bytes);
             Ok(length)
         }
 
         fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
             let bytes = self
                 .objects
-                .lock()
-                .expect("object lock")
+                .pin()
                 .get(key)
                 .cloned()
                 .ok_or_else(|| StorageError::ObjectNotFound(key.to_owned()))?;
@@ -3759,19 +4055,20 @@ mod tests {
         }
 
         fn delete(&self, key: &str) -> Result<(), StorageError> {
-            self.objects.lock().expect("object lock").remove(key);
+            self.objects.pin().remove(key);
             Ok(())
         }
 
         fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
-            Ok(self
+            let mut keys = self
                 .objects
-                .lock()
-                .expect("object lock")
+                .pin()
                 .keys()
                 .filter(|key| key.starts_with(prefix))
                 .cloned()
-                .collect())
+                .collect::<Vec<_>>();
+            keys.sort();
+            Ok(keys)
         }
     }
 
@@ -4700,5 +4997,103 @@ mod tests {
         );
         assert!(!GcsObjectStore::is_not_found(&permission_denied));
         assert!(!GcsObjectStore::is_precondition_failed(&permission_denied));
+    }
+
+    #[test]
+    fn verified_cache_detects_large_blob_in_place_corruption() {
+        let directory = TestDirectory::new("verified-cache-corrupt");
+        let store = LayerStore::new(&directory.path);
+        let payload = vec![0xAB_u8; 128 * 1024];
+        let blob = store.put_bytes(&payload).expect("put large blob");
+        // First verify hits the lock-free verified fingerprint cache.
+        assert_eq!(store.verify(&blob.digest).expect("cached verify"), blob);
+
+        // Overwrite with exact same length: ctime/mtime change invalidates cache.
+        let mut tampered = payload;
+        tampered[4096] ^= 0xFF;
+        let path = store.resolve(&blob.digest).expect("resolve");
+        fs::write(&path, &tampered).expect("tamper large blob");
+        assert!(matches!(
+            store.verify(&blob.digest),
+            Err(StorageError::CorruptBlob { .. })
+        ));
+    }
+
+    #[test]
+    fn compressed_put_precompressed_if_absent_skips_recompression_for_existing_blob() {
+        let directory = TestDirectory::new("compressed-if-absent-skip");
+        let source = directory.path.join("payload.bin");
+        fs::write(&source, vec![0x42_u8; 128 * 1024]).expect("write source");
+        let inner = StreamingObjectStore::default();
+        let store = CompressedObjectStore::new(inner.clone(), 1024);
+
+        assert!(
+            store
+                .put_precompressed_if_absent("blobs/reuse", &source, None, false, 128 * 1024)
+                .expect("first upload")
+        );
+        assert!(
+            !store
+                .put_precompressed_if_absent("blobs/reuse", &source, None, false, 128 * 1024)
+                .expect("second upload skips existing")
+        );
+        assert_eq!(inner.stream_puts.load(AtomicOrdering::Relaxed), 0);
+        assert!(inner.contains_calls.load(AtomicOrdering::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn positive_remote_existence_cache_skips_repeat_probes_and_invalidates_on_remove() {
+        let directory = TestDirectory::new("positive-existence-cache");
+        let remote = CountingObjectStore {
+            inner: FilesystemObjectStore::new(directory.path.join("remote")),
+            puts: Arc::new(AtomicUsize::new(0)),
+            conditional_puts: Arc::new(AtomicUsize::new(0)),
+        };
+        let source = directory.path.join("blob.bin");
+        fs::write(&source, b"cached remote payload").expect("write source");
+        let digest = Digest::from_bytes(b"cached remote payload");
+        let backend = ObjectArtifactBackend::new(remote.clone()).with_positive_existence_cache();
+
+        backend
+            .publish_blob(&digest, &source)
+            .expect("first publish");
+        assert_eq!(remote.conditional_puts.load(AtomicOrdering::Relaxed), 1);
+
+        // Second publish hits the lock-free papaya cache without touching remote.
+        backend
+            .publish_blob(&digest, &source)
+            .expect("cached publish");
+        assert_eq!(remote.conditional_puts.load(AtomicOrdering::Relaxed), 1);
+
+        // Removal invalidates the cache entry so a subsequent publish hits remote again.
+        backend.remove_blob(&digest).expect("remove blob");
+        backend
+            .publish_blob(&digest, &source)
+            .expect("re-publish after remove");
+        assert_eq!(remote.conditional_puts.load(AtomicOrdering::Relaxed), 2);
+    }
+
+    #[test]
+    fn lock_free_parallel_puts_and_restores_succeed_without_store_lock() {
+        let directory = TestDirectory::new("lock-free-parallel");
+        let store = LayerStore::new(&directory.path);
+        let base = store.put_bytes(&vec![0x11_u8; 128 * 1024]).expect("base");
+        thread::scope(|scope| {
+            for worker in 0..8_usize {
+                let store = store.clone();
+                let base_digest = base.digest.clone();
+                scope.spawn(move || {
+                    for iter in 0..4_usize {
+                        let data = format!("worker-{worker}-iter-{iter}").into_bytes();
+                        let b = store.put_bytes(&data).expect("put bytes");
+                        assert_eq!(store.verify(&b.digest).expect("verify"), b);
+                        assert_eq!(
+                            store.verify(&base_digest).expect("verify base").bytes,
+                            128 * 1024
+                        );
+                    }
+                });
+            }
+        });
     }
 }

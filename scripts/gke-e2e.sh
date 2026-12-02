@@ -1100,11 +1100,19 @@ if [[ "$golden_bench" == true ]]; then
         --checkpoint-id "golden-v1-$(date +%s)" \
         --warmup-cmd "printf mabox-golden-baked > /tmp/mabox-golden-marker" \
         >"$evidence_dir/golden-bake.json"
-    profiles_json_str="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["cold_boot_ready_ms"] > 0; print(json.dumps(d["profiles_json"]))' "$evidence_dir/golden-bake.json")"
+    python3 - "$evidence_dir/golden-bake.json" "$evidence_dir/golden-profiles-values.yaml" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["cold_boot_ready_ms"] > 0, data
+profiles_json = json.dumps(data["profiles_json"], separators=(",", ":"))
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    fh.write(f"profilesJson: {json.dumps(profiles_json)}\n")
+PY
 
-    # Roll out baked default profile to control + node pods.
+    # Roll out baked default profile to control + node pods via a values file
+    # (Helm `--set-string` splits unescaped commas inside JSON arrays).
     helm "${helm_args[@]}" \
-        --set-string "profilesJson=${profiles_json_str}" \
+        -f "$evidence_dir/golden-profiles-values.yaml" \
         --wait --timeout 10m
     kubectl rollout status deployment/"$release-control" --namespace "$namespace" --timeout=5m
     kubectl rollout status daemonset/"$release-node" --namespace "$namespace" --timeout=5m

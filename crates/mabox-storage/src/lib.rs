@@ -88,16 +88,17 @@ struct VerifiedFingerprint {
     mtime_sec: i64,
     #[cfg(unix)]
     mtime_nsec: i64,
-    #[cfg(unix)]
-    ctime_sec: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
     #[cfg(not(unix))]
     modified_ns: u128,
 }
 
 impl VerifiedFingerprint {
     fn from_metadata(metadata: &fs::Metadata) -> Self {
+        // Deliberately exclude `st_ctime`: immutable CAS blobs are hardlinked
+        // from staging and cache tiers, and unlinking a staging alias bumps
+        // `st_ctime` on Linux XFS/ext4 without modifying any file bytes. Any
+        // actual byte mutation or file replacement updates `mtime`, `size`, or
+        // `(dev, ino)`.
         #[cfg(unix)]
         {
             Self {
@@ -106,8 +107,6 @@ impl VerifiedFingerprint {
                 ino: metadata.ino(),
                 mtime_sec: metadata.mtime(),
                 mtime_nsec: metadata.mtime_nsec(),
-                ctime_sec: metadata.ctime(),
-                ctime_nsec: metadata.ctime_nsec(),
             }
         }
         #[cfg(not(unix))]
@@ -6016,8 +6015,11 @@ impl LayerStore {
         pins.extend(digests.iter().cloned());
         let encoded = serde_json::to_vec(&pins).map_err(StorageError::Json)?;
         // Defer rebuilding the derived `refs.json` GC index to `gc()` and
-        // explicit `rebuild_refs()` calls so pin writes stay O(1).
-        write_atomic(&path, &encoded)
+        // explicit `rebuild_refs()` calls so pin writes stay O(1). Runtime
+        // sandbox pins only protect live processes on this node (a host reboot
+        // tears down the VM anyway), so atomic rename without double-fsync
+        // keeps hot launch/resume paths free of storage barrier stalls.
+        write_atomic_ephemeral(&path, &encoded)
     }
 
     /// Removes all pins for one sandbox.
@@ -7190,6 +7192,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     file.sync_all().map_err(StorageError::Io)?;
     fs::rename(temp, path).map_err(StorageError::Io)?;
     sync_parent(path)
+}
+
+fn write_atomic_ephemeral(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| StorageError::InvalidPath(path.to_owned()))?;
+    fs::create_dir_all(parent).map_err(StorageError::Io)?;
+    let temp = temp_sibling(path);
+    let mut file = File::create(&temp).map_err(StorageError::Io)?;
+    file.write_all(bytes).map_err(StorageError::Io)?;
+    fs::rename(temp, path).map_err(StorageError::Io)
 }
 
 fn sync_parent(path: &Path) -> Result<(), StorageError> {

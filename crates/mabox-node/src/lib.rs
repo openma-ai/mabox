@@ -60,7 +60,7 @@ pub use mabox_proxy::{
     IngressForwarderHandle as RuntimeIngressForwarderHandle, IngressStatsSnapshot,
     ProxyAuditEvent as RuntimeProxyAuditEvent, ProxyDecision as RuntimeProxyDecision,
     ProxyError as RuntimeProxyError, ProxySecretBinding as RuntimeProxySecretBinding,
-    ProxyStatsSnapshot as RuntimeProxyStatsSnapshot,
+    ProxyStatsSnapshot as RuntimeProxyStatsSnapshot, install_default_crypto_provider,
 };
 pub use mabox_uffd::{
     UffdServerConfig as LazyUffdServerConfig, UffdStatsSnapshot as LazyUffdStatsSnapshot,

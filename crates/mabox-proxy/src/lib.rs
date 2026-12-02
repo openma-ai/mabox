@@ -680,8 +680,17 @@ impl EphemeralCa {
     }
 }
 
-fn install_ring_provider() -> Arc<CryptoProvider> {
+/// Installs `ring` as the process-wide default `rustls` [`CryptoProvider`] if
+/// none is installed yet.
+///
+/// Call once at binary startup whenever a process links crates that pull in
+/// both `ring` (e.g. `mabox-proxy`) and `aws-lc-rs` (e.g. `google-cloud-storage`).
+pub fn install_default_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+fn install_ring_provider() -> Arc<CryptoProvider> {
+    install_default_crypto_provider();
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

@@ -809,6 +809,7 @@ fn record_json(record: &mabox_control::SandboxRecord) -> Value {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    mabox_node::install_default_crypto_provider();
     let mode = env::args().nth(1).unwrap_or_else(|| "stdio".to_owned());
     match mode.as_str() {
         "stdio" => serve_stdio(Daemon::from_env()?),

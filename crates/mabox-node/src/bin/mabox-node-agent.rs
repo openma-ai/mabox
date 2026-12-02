@@ -89,6 +89,7 @@ fn install_shutdown_signal_handler() {
 fn install_shutdown_signal_handler() {}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    mabox_node::install_default_crypto_provider();
     let command = env::args().nth(1).unwrap_or_else(|| "preflight".to_owned());
     match command.as_str() {
         "preflight" => {
@@ -2167,5 +2168,14 @@ MemAvailable:   12000000 kB
         let started = Instant::now();
         sleep_interruptible(Duration::from_secs(5), &flag);
         assert!(started.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn default_crypto_provider_installs_cleanly_for_unified_rustls_features() {
+        mabox_node::install_default_crypto_provider();
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+            "rustls default CryptoProvider must be installed at node-agent startup"
+        );
     }
 }

@@ -63,6 +63,18 @@ node:
       value: "true"
     - name: MABOX_MAX_MEMORY_LAYERS
       value: "8"
+    - name: MABOX_CPU_OVERCOMMIT_RATIO
+      value: "4.0"
+    - name: MABOX_MEMORY_OVERCOMMIT_RATIO
+      value: "2.0"
+    - name: MABOX_MEMORY_RESERVE_MIB
+      value: "512"
+    - name: MABOX_MEMORY_MAX_UTILIZATION_PCT
+      value: "85"
+    - name: MABOX_BALLOON_RECLAIM_THRESHOLD_PCT
+      value: "75"
+    - name: MABOX_FREE_PAGE_REPORTING
+      value: "true"
     - name: MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES
       value: "4096"
     - name: MABOX_CONTROL_IDLE_POLL_MAX_MS

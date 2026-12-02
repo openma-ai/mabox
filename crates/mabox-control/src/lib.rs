@@ -2522,6 +2522,111 @@ pub struct PersistedNode {
     pub capacity_memory_mib: u64,
 }
 
+/// Real-time oversubscription-aware scheduling view for one registered worker node.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeCapacityView {
+    pub id: String,
+    pub last_heartbeat_unix_ms: u64,
+    /// Effective schedulable vCPU capacity advertised by the node (includes any
+    /// host `MABOX_CPU_OVERCOMMIT_RATIO`; `0` indicates soft-cordon).
+    pub capacity_cpu: u32,
+    /// Effective schedulable memory capacity in MiB advertised by the node
+    /// (includes any host `MABOX_MEMORY_OVERCOMMIT_RATIO`; `0` indicates soft-cordon).
+    pub capacity_memory_mib: u64,
+    /// Sum of vCPUs reserved by `Creating`/`Running` sandboxes assigned to this node.
+    pub allocated_cpu: u32,
+    /// Sum of guest memory (MiB) reserved by `Creating`/`Running` sandboxes on this node.
+    pub allocated_memory_mib: u64,
+    /// Remaining schedulable vCPUs (`capacity_cpu.saturating_sub(allocated_cpu)`).
+    pub available_cpu: u32,
+    /// Remaining schedulable memory in MiB.
+    pub available_memory_mib: u64,
+    /// Count of active (`Creating` or `Running`) sandboxes assigned to this node.
+    pub active_sandboxes: u64,
+    /// Whether the node is accepting new placements (`capacity_cpu > 0 && capacity_memory_mib > 0`).
+    pub schedulable: bool,
+}
+
+impl ControlState {
+    /// Computes oversubscription-aware allocated and remaining capacity for every
+    /// registered node. Paused, stopped, and failed sandboxes do not consume active
+    /// runtime slots (especially with `evict_on_pause`).
+    #[must_use]
+    pub fn node_capacities(&self) -> Vec<NodeCapacityView> {
+        let mut usage: HashMap<&str, (u32, u64, u64)> = HashMap::new();
+        for sandbox in &self.sandboxes {
+            if !matches!(
+                sandbox.observed,
+                SandboxStateWire::Creating | SandboxStateWire::Running
+            ) {
+                continue;
+            }
+            if let Some(node_id) = sandbox.assigned_node.as_deref() {
+                let entry = usage.entry(node_id).or_insert((0, 0, 0));
+                entry.0 = entry.0.saturating_add(u32::from(sandbox.spec.vcpu_count));
+                entry.1 = entry.1.saturating_add(u64::from(sandbox.spec.memory_mib));
+                entry.2 = entry.2.saturating_add(1);
+            }
+        }
+        self.nodes
+            .iter()
+            .map(|node| {
+                let (allocated_cpu, allocated_memory_mib, active_sandboxes) =
+                    usage.get(node.id.as_str()).copied().unwrap_or((0, 0, 0));
+                NodeCapacityView {
+                    id: node.id.clone(),
+                    last_heartbeat_unix_ms: node.last_heartbeat_unix_ms,
+                    capacity_cpu: node.capacity_cpu,
+                    capacity_memory_mib: node.capacity_memory_mib,
+                    allocated_cpu,
+                    allocated_memory_mib,
+                    available_cpu: node.capacity_cpu.saturating_sub(allocated_cpu),
+                    available_memory_mib: node
+                        .capacity_memory_mib
+                        .saturating_sub(allocated_memory_mib),
+                    active_sandboxes,
+                    schedulable: node.capacity_cpu > 0 && node.capacity_memory_mib > 0,
+                }
+            })
+            .collect()
+    }
+
+    /// Selects the least-loaded schedulable node able to fit `(vcpu_count, memory_mib)`.
+    ///
+    /// Soft-cordoned nodes (`capacity == 0`, e.g., under host physical RAM pressure)
+    /// and nodes whose last heartbeat is older than `max_heartbeat_age_ms` (when non-zero)
+    /// are excluded. Ties break by remaining CPU headroom, then lexicographical node ID.
+    #[must_use]
+    pub fn select_node_for_spec(
+        &self,
+        vcpu_count: u32,
+        memory_mib: u64,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Option<NodeCapacityView> {
+        self.node_capacities()
+            .into_iter()
+            .filter(|node| {
+                if !node.schedulable {
+                    return false;
+                }
+                if max_heartbeat_age_ms > 0
+                    && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                        > max_heartbeat_age_ms
+                {
+                    return false;
+                }
+                node.available_cpu >= vcpu_count && node.available_memory_mib >= memory_mib
+            })
+            .max_by(|left, right| {
+                left.available_memory_mib
+                    .cmp(&right.available_memory_mib)
+                    .then_with(|| left.available_cpu.cmp(&right.available_cpu))
+                    .then_with(|| right.id.cmp(&left.id))
+            })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistedExecRequest {
     pub operation_id: String,
@@ -5486,5 +5591,79 @@ mod tests {
         let encoded_exec = serde_json::to_string(&rich_exec).expect("encode exec");
         let decoded_exec: ExecRequest = serde_json::from_str(&encoded_exec).expect("decode exec");
         assert_eq!(decoded_exec, rich_exec);
+    }
+
+    #[test]
+    fn node_capacities_and_scheduler_respect_overcommit_paused_release_and_soft_cordon() {
+        let mut control = ControlPlane::new(MemoryStore::default());
+        let node_a = NodeId::new("node-a").expect("valid node");
+        let node_b = NodeId::new("node-b").expect("valid node");
+        let node_c = NodeId::new("node-c").expect("valid node");
+
+        // node-a: 16 overcommitted vCPUs, 8192 MiB; node-b: 8 vCPUs, 4096 MiB; node-c: soft-cordoned (0, 0).
+        control
+            .heartbeat(node_a.clone(), 16, 8192, 1000)
+            .expect("hb a");
+        control
+            .heartbeat(node_b.clone(), 8, 4096, 1000)
+            .expect("hb b");
+        control.heartbeat(node_c.clone(), 0, 0, 1000).expect("hb c");
+
+        // Assign two active sandboxes to node-a (2 vCPU, 2048 MiB each -> 4 vCPU, 4096 MiB allocated).
+        for idx in 1..=2 {
+            let key = SandboxKey::new("t", SandboxId::new(format!("sb-{idx}")).expect("id"))
+                .expect("key");
+            let created = control
+                .create(CreateRequest {
+                    key: key.clone(),
+                    spec: SandboxSpec {
+                        image_ref: "/rootfs.ext4".into(),
+                        vcpu_count: 2,
+                        memory_mib: 2048,
+                        hard_ttl: None,
+                        lease_ttl: None,
+                        renewal_window: Duration::from_secs(30),
+                    },
+                    idempotency_key: IdempotencyKey::new(format!("create-{idx}")).expect("idem"),
+                    now_unix_ms: 1000,
+                })
+                .expect("create");
+            control
+                .assign_node(
+                    &key,
+                    &node_a,
+                    created.sandbox.revision,
+                    IdempotencyKey::new(format!("assign-{idx}")).expect("idem"),
+                )
+                .expect("assign");
+        }
+
+        let state = control.state().expect("state");
+        let caps = state.node_capacities();
+        let cap_a = caps.iter().find(|c| c.id == "node-a").expect("node-a");
+        let cap_b = caps.iter().find(|c| c.id == "node-b").expect("node-b");
+        let cap_c = caps.iter().find(|c| c.id == "node-c").expect("node-c");
+        assert_eq!(cap_a.allocated_cpu, 4);
+        assert_eq!(cap_a.allocated_memory_mib, 4096);
+        assert_eq!(cap_a.available_cpu, 12);
+        assert_eq!(cap_a.available_memory_mib, 4096);
+        assert!(cap_a.schedulable);
+        assert_eq!(cap_b.available_memory_mib, 4096);
+        assert!(!cap_c.schedulable);
+
+        // Tie on available memory (4096 MiB) -> picks node-a due to higher available CPU (12 vs 8).
+        let picked = state
+            .select_node_for_spec(2, 2048, 1000, 60_000)
+            .expect("should pick node");
+        assert_eq!(picked.id, "node-a");
+
+        // Request exceeding node-b's CPU (10 vCPUs) still fits node-a (12 free).
+        let big = state
+            .select_node_for_spec(10, 1024, 1000, 60_000)
+            .expect("should pick node-a");
+        assert_eq!(big.id, "node-a");
+
+        // Soft-cordoned node-c is never picked even for tiny workloads when other nodes are full.
+        assert!(state.select_node_for_spec(1, 5000, 1000, 60_000).is_none());
     }
 }

@@ -20,8 +20,9 @@ use mabox_control::{
 };
 use mabox_core::{SandboxSpec, SandboxState};
 use mabox_node::{
-    BalloonConfig, CheckpointRef, FirecrackerRuntime, FirecrackerRuntimeConfig, LoopbackNode,
-    RuntimeControl, probe_lazy_memory_capabilities, require_firecracker_host,
+    BalloonConfig, CheckpointRef, FirecrackerRuntime, FirecrackerRuntimeConfig, HostMemoryInfo,
+    LoopbackNode, OvercommitConfig, RuntimeControl, detect_host_memory,
+    probe_lazy_memory_capabilities, require_firecracker_host,
 };
 use mabox_storage::{
     CompressedObjectStore, DEFAULT_MAX_MEMORY_LAYERS, FilesystemObjectStore, GcsObjectStore,
@@ -231,18 +232,16 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .filter(|value| !value.is_empty());
     let node_id = env::var("MABOX_NODE_ID").unwrap_or_else(|_| "node-agent".to_owned());
-    let capacity_cpu = env::var("MABOX_CAPACITY_CPU")
+    let explicit_capacity_cpu = env::var("MABOX_CAPACITY_CPU")
         .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
-        })
+        .and_then(|value| value.parse::<u32>().ok());
+    let physical_cpu = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
         .try_into()
         .unwrap_or(u32::MAX);
-    let capacity_memory_mib = env::var("MABOX_CAPACITY_MEMORY_MIB")
+    let explicit_capacity_memory_mib = env::var("MABOX_CAPACITY_MEMORY_MIB")
         .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or_else(detect_host_memory_mib);
+        .and_then(|value| value.parse::<u64>().ok());
     let poll_interval = Duration::from_millis(
         env::var("MABOX_CONTROL_POLL_MS")
             .ok()
@@ -273,10 +272,27 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
     let state_dir = env::var_os("MABOX_STATE_DIR")
         .map_or_else(|| PathBuf::from("/var/lib/mabox"), PathBuf::from);
-    let config = runtime_config(firecracker_bin, kernel_image, state_dir)?;
+    let mut config = runtime_config(firecracker_bin, kernel_image, state_dir)?;
+    let overcommit = config.overcommit;
+    let (initial_cpu, initial_memory_mib) = advertised_node_capacity(
+        overcommit,
+        physical_cpu,
+        explicit_capacity_cpu,
+        explicit_capacity_memory_mib,
+        detect_host_memory(),
+    );
+    if config.overcommit.max_allocated_cpu == 0 && initial_cpu > 0 {
+        config.overcommit.max_allocated_cpu = initial_cpu;
+    }
+    if config.overcommit.max_allocated_memory_mib == 0 && initial_memory_mib > 0 {
+        config.overcommit.max_allocated_memory_mib = initial_memory_mib;
+    }
     let profiles = config.profiles.clone();
     eprintln!(
-        "mabox-node-agent control transport ready node_id={node_id} endpoint={control_endpoint} capacity_cpu={capacity_cpu} capacity_memory_mib={capacity_memory_mib} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} max_memory_layers={:?} profiles={}",
+        "mabox-node-agent control transport ready node_id={node_id} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={initial_memory_mib} overcommit_cpu={:.2}x overcommit_mem={:.2}x max_host_mem_pct={} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} max_memory_layers={:?} profiles={}",
+        overcommit.cpu_ratio,
+        overcommit.memory_ratio,
+        overcommit.max_host_memory_utilization_pct,
         capabilities.kvm,
         capabilities.vsock,
         capabilities.tun,
@@ -294,6 +310,29 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_local_gc = Instant::now();
     install_shutdown_signal_handler();
     while !is_shutting_down() {
+        let host_mem = detect_host_memory();
+        if let Some(mem) = host_mem
+            && overcommit.is_under_balloon_pressure(mem)
+        {
+            let reclaimed = node
+                .agent_mut()
+                .runtime_mut()
+                .reclaim_memory_under_pressure();
+            if reclaimed > 0 {
+                eprintln!(
+                    "mabox-node-agent balloon pressure reclaim triggered used_pct={} available_mib={} inflated_vms={reclaimed}",
+                    mem.used_pct(),
+                    mem.available_mib
+                );
+            }
+        }
+        let (capacity_cpu, capacity_memory_mib) = advertised_node_capacity(
+            overcommit,
+            physical_cpu,
+            explicit_capacity_cpu,
+            explicit_capacity_memory_mib,
+            host_mem,
+        );
         let poll = NodePollRequest {
             node_id: node_id.clone(),
             capacity_cpu,
@@ -537,29 +576,47 @@ fn sleep_interruptible(duration: Duration, shutting_down: &AtomicBool) {
     }
 }
 
+#[cfg(test)]
 fn parse_meminfo_total_mib(meminfo: &str) -> Option<u64> {
-    for line in meminfo.lines() {
-        let Some(rest) = line.strip_prefix("MemTotal:") else {
-            continue;
-        };
-        let mut parts = rest.split_whitespace();
-        let value = parts.next()?.parse::<u64>().ok()?;
-        let unit = parts.next().unwrap_or("kB");
-        return match unit {
-            "mB" | "MB" | "MiB" => Some(value),
-            "gB" | "GB" | "GiB" => Some(value.saturating_mul(1024)),
-            "B" => Some(value / (1024 * 1024)),
-            _ => Some(value / 1024),
-        };
-    }
-    None
+    mabox_node::parse_meminfo(meminfo).map(|info| info.total_mib)
 }
 
-fn detect_host_memory_mib() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|contents| parse_meminfo_total_mib(&contents))
-        .unwrap_or(0)
+fn advertised_node_capacity(
+    overcommit: OvercommitConfig,
+    physical_cpu: u32,
+    explicit_cpu: Option<u32>,
+    explicit_memory_mib: Option<u64>,
+    host_mem: Option<HostMemoryInfo>,
+) -> (u32, u64) {
+    if let Some(mem) = host_mem
+        && overcommit.is_under_hard_memory_pressure(mem)
+    {
+        return (0, 0);
+    }
+    let effective_mem = explicit_memory_mib.map_or(host_mem, |total| {
+        Some(HostMemoryInfo {
+            total_mib: total,
+            available_mib: host_mem.map_or(total, |m| m.available_mib.min(total)),
+        })
+    });
+    let (computed_cpu, computed_mem) = overcommit
+        .effective_advertised_capacity(explicit_cpu.unwrap_or(physical_cpu), effective_mem);
+    (
+        explicit_cpu.map_or(computed_cpu, |v| {
+            if (overcommit.cpu_ratio - 1.0).abs() < f64::EPSILON {
+                v
+            } else {
+                computed_cpu
+            }
+        }),
+        explicit_memory_mib.map_or(computed_mem, |v| {
+            if (overcommit.memory_ratio - 1.0).abs() < f64::EPSILON {
+                v
+            } else {
+                computed_mem
+            }
+        }),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -1335,6 +1392,44 @@ fn parse_max_memory_layers(value: Option<&str>) -> Option<usize> {
     }
 }
 
+fn parse_overcommit_ratio(value: Option<&str>) -> f64 {
+    value
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|ratio| ratio.is_finite() && *ratio >= 1.0)
+        .unwrap_or(1.0)
+}
+
+fn parse_overcommit_config(
+    cpu_ratio: Option<&str>,
+    memory_ratio: Option<&str>,
+    reserve_mib: Option<&str>,
+    max_util_pct: Option<&str>,
+    balloon_reclaim_pct: Option<&str>,
+) -> OvercommitConfig {
+    let cpu_ratio = parse_overcommit_ratio(cpu_ratio);
+    let memory_ratio = parse_overcommit_ratio(memory_ratio);
+    let host_memory_reserve_mib = reserve_mib
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(512);
+    let default_max_pct = if memory_ratio > 1.0 { 85 } else { 0 };
+    let default_balloon_pct = if memory_ratio > 1.0 { 75 } else { 0 };
+    let max_host_memory_utilization_pct = max_util_pct
+        .and_then(|raw| raw.trim().parse::<u8>().ok())
+        .map_or(default_max_pct, |pct| pct.min(99));
+    let balloon_reclaim_threshold_pct = balloon_reclaim_pct
+        .and_then(|raw| raw.trim().parse::<u8>().ok())
+        .map_or(default_balloon_pct, |pct| pct.min(99));
+    OvercommitConfig {
+        cpu_ratio,
+        memory_ratio,
+        host_memory_reserve_mib,
+        max_host_memory_utilization_pct,
+        balloon_reclaim_threshold_pct,
+        max_allocated_cpu: 0,
+        max_allocated_memory_mib: 0,
+    }
+}
+
 fn runtime_config(
     firecracker_bin: PathBuf,
     kernel_image: PathBuf,
@@ -1356,6 +1451,15 @@ fn runtime_config(
         parse_uffd_prefetch_pages(env::var("MABOX_UFFD_PREFETCH_PAGES").ok().as_deref());
     config.max_memory_layers =
         parse_max_memory_layers(env::var("MABOX_MAX_MEMORY_LAYERS").ok().as_deref());
+    config.overcommit = parse_overcommit_config(
+        env::var("MABOX_CPU_OVERCOMMIT_RATIO").ok().as_deref(),
+        env::var("MABOX_MEMORY_OVERCOMMIT_RATIO").ok().as_deref(),
+        env::var("MABOX_MEMORY_RESERVE_MIB").ok().as_deref(),
+        env::var("MABOX_MEMORY_MAX_UTILIZATION_PCT").ok().as_deref(),
+        env::var("MABOX_BALLOON_RECLAIM_THRESHOLD_PCT")
+            .ok()
+            .as_deref(),
+    );
     config.profiles = ProfileCatalog::from_env()?;
     config.balloon = parse_balloon_config(
         env::var("MABOX_BALLOON_MIB").ok().as_deref(),
@@ -1602,17 +1706,18 @@ fn remote_precompression_enabled() -> bool {
 
 fn print_help() {
     println!(
-        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n\nEnvironment for serve modes\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
+        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n\nEnvironment for serve modes\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BalloonConfig, ControlClient, DrainReport, FirecrackerRuntimeConfig, IdleBackoff,
-        NodePollRequest, drain_active_sandboxes, parse_balloon_config, parse_bool_env_default,
-        parse_compression_level, parse_compression_minimum_bytes, parse_max_memory_layers,
-        parse_meminfo_total_mib, parse_uffd_prefetch_pages, runtime_from_storage_backend,
+        BalloonConfig, ControlClient, DrainReport, FirecrackerRuntimeConfig, HostMemoryInfo,
+        IdleBackoff, NodePollRequest, advertised_node_capacity, drain_active_sandboxes,
+        parse_balloon_config, parse_bool_env_default, parse_compression_level,
+        parse_compression_minimum_bytes, parse_max_memory_layers, parse_meminfo_total_mib,
+        parse_overcommit_config, parse_uffd_prefetch_pages, runtime_from_storage_backend,
         sleep_interruptible, validate_cloud_image_ref, validate_storage_config,
     };
     use mabox_core::{SandboxId, SandboxSpec};
@@ -1962,6 +2067,38 @@ MemAvailable:   12000000 kB
         assert_eq!(parse_max_memory_layers(Some("4")), Some(4));
         assert_eq!(parse_max_memory_layers(Some("0")), None);
         assert_eq!(parse_max_memory_layers(Some("none")), None);
+
+        let default_oc = parse_overcommit_config(None, None, None, None, None);
+        assert_eq!(default_oc.max_host_memory_utilization_pct, 0);
+        let cloud_oc = parse_overcommit_config(Some("4.0"), Some("2.0"), Some("512"), None, None);
+        assert_eq!(cloud_oc.max_host_memory_utilization_pct, 85);
+        assert_eq!(cloud_oc.balloon_reclaim_threshold_pct, 75);
+        assert_eq!(
+            advertised_node_capacity(
+                cloud_oc,
+                4,
+                None,
+                None,
+                Some(HostMemoryInfo {
+                    total_mib: 16_384,
+                    available_mib: 10_000
+                })
+            ),
+            (16, (16_384 - 512) * 2)
+        );
+        assert_eq!(
+            advertised_node_capacity(
+                cloud_oc,
+                4,
+                None,
+                None,
+                Some(HostMemoryInfo {
+                    total_mib: 16_384,
+                    available_mib: 2_000
+                })
+            ),
+            (0, 0)
+        );
         assert!(parse_bool_env_default(None, true));
         assert!(!parse_bool_env_default(Some("false"), true));
         assert!(!parse_bool_env_default(Some("0"), true));

@@ -227,7 +227,45 @@ export class MaboxClient {
     return res.profiles;
   }
 
-  async selectHealthyNode(): Promise<string> {
+  async selectHealthyNode(vcpuCount = 1, memoryMib = 256): Promise<string> {
+    try {
+      const res = await this.request<{
+        nodes?: Array<{
+          id: string;
+          available_cpu: number;
+          available_memory_mib: number;
+          schedulable: boolean;
+        }>;
+      }>("GET", "/v1/nodes");
+      const candidates = (res.nodes ?? [])
+        .filter(
+          (node) =>
+            node.schedulable &&
+            node.available_cpu >= vcpuCount &&
+            node.available_memory_mib >= memoryMib,
+        )
+        .sort(
+          (a, b) =>
+            b.available_memory_mib - a.available_memory_mib ||
+            b.available_cpu - a.available_cpu ||
+            a.id.localeCompare(b.id),
+        );
+      if (candidates[0]?.id) {
+        return candidates[0].id;
+      }
+      if ((res.nodes?.length ?? 0) > 0) {
+        throw new Error(
+          `no schedulable mabox worker node has headroom for ${vcpuCount} vCPU / ${memoryMib} MiB`,
+        );
+      }
+    } catch (error) {
+      if (error instanceof MaboxApiError && error.status !== 404 && error.status !== 405) {
+        throw error;
+      }
+      if (!(error instanceof MaboxApiError)) {
+        throw error;
+      }
+    }
     const state = await this.request<{
       nodes?:
         | Array<{ id?: string; node_id?: string }>
@@ -409,7 +447,9 @@ export class Sandbox {
     const client = new MaboxClient(options);
     const sandboxId = options.sandboxId ?? randomId("sb");
     const timeoutMs = options.readyTimeoutMs ?? 30_000;
-    const nodeId = options.nodeId ?? (await client.selectHealthyNode());
+    const nodeId =
+      options.nodeId ??
+      (await client.selectHealthyNode(options.vcpuCount ?? 1, options.memoryMib ?? 256));
     const policy = buildPolicyWire({
       profile: options.profile,
       network: options.network,

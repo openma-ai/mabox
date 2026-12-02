@@ -135,6 +135,11 @@ impl<'a> RecordView<'a> {
 }
 
 #[derive(Serialize)]
+struct NodesView {
+    nodes: Vec<mabox_control::NodeCapacityView>,
+}
+
+#[derive(Serialize)]
 struct OperationView<'a> {
     operation_id: &'a str,
     replayed: bool,
@@ -1701,6 +1706,15 @@ async fn dispatch_normalized_async(
             Ok(state) => HttpResponse::json(200, &state),
             Err(error) => error_response(ControlError::Store(error)),
         },
+        ("GET", "/v1/nodes") => match store.load_async().await {
+            Ok(state) => HttpResponse::json(
+                200,
+                NodesView {
+                    nodes: state.node_capacities(),
+                },
+            ),
+            Err(error) => error_response(ControlError::Store(error)),
+        },
         ("GET", "/v1/audit") => match store.audit_events_async().await {
             Ok(events) => HttpResponse::json(200, AuditEventsView { events: &events }),
             Err(error) => error_response(ControlError::Store(error)),
@@ -2301,6 +2315,15 @@ fn dispatch_lsm_sync(
             Ok(state) => HttpResponse::json(200, &state),
             Err(error) => error_response(ControlError::Store(error)),
         },
+        ("GET", "/v1/nodes") => match store.load_state() {
+            Ok(state) => HttpResponse::json(
+                200,
+                NodesView {
+                    nodes: state.node_capacities(),
+                },
+            ),
+            Err(error) => error_response(ControlError::Store(error)),
+        },
         ("GET", "/v1/audit") => {
             let events = store.audit_events_list();
             HttpResponse::json(200, AuditEventsView { events: &events })
@@ -2768,6 +2791,15 @@ impl LegacyWorker {
             },
             ("GET", "/v1/state") => match self.plane.state() {
                 Ok(state) => HttpResponse::json(200, &state),
+                Err(error) => error_response(error),
+            },
+            ("GET", "/v1/nodes") => match self.plane.state() {
+                Ok(state) => HttpResponse::json(
+                    200,
+                    NodesView {
+                        nodes: state.node_capacities(),
+                    },
+                ),
                 Err(error) => error_response(error),
             },
             ("GET", "/v1/audit") => match self.plane.audit_events() {

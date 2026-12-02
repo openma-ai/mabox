@@ -870,6 +870,172 @@ where
     completed_exec_order: VecDeque<String>,
 }
 
+/// Snapshot of host physical RAM read from Linux `/proc/meminfo`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostMemoryInfo {
+    pub total_mib: u64,
+    pub available_mib: u64,
+}
+
+impl HostMemoryInfo {
+    /// Returns physical host memory utilization percentage (`0..=100`), accounting
+    /// for Linux reclaimable page cache via `MemAvailable`.
+    #[must_use]
+    pub fn used_pct(&self) -> u8 {
+        if self.total_mib == 0 {
+            return 0;
+        }
+        let used = self.total_mib.saturating_sub(self.available_mib);
+        let pct = used.saturating_mul(100) / self.total_mib;
+        u8::try_from(pct.min(100)).unwrap_or(100)
+    }
+}
+
+/// Parses Linux `/proc/meminfo` for `MemTotal` and `MemAvailable` (falling back
+/// to `MemFree` if `MemAvailable` is absent).
+#[must_use]
+pub fn parse_meminfo(meminfo: &str) -> Option<HostMemoryInfo> {
+    let mut total_mib: Option<u64> = None;
+    let mut available_mib: Option<u64> = None;
+    let mut free_mib: Option<u64> = None;
+
+    for line in meminfo.lines() {
+        let (target, rest) = if let Some(r) = line.strip_prefix("MemTotal:") {
+            (&mut total_mib, r)
+        } else if let Some(r) = line.strip_prefix("MemAvailable:") {
+            (&mut available_mib, r)
+        } else if let Some(r) = line.strip_prefix("MemFree:") {
+            (&mut free_mib, r)
+        } else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(value) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        let unit = parts.next().unwrap_or("kB");
+        let mib = match unit {
+            "mB" | "MB" | "MiB" => value,
+            "gB" | "GB" | "GiB" => value.saturating_mul(1024),
+            "B" => value / (1024 * 1024),
+            _ => value / 1024,
+        };
+        *target = Some(mib);
+    }
+
+    let total = total_mib?;
+    let available = available_mib.or(free_mib).unwrap_or(total).min(total);
+    Some(HostMemoryInfo {
+        total_mib: total,
+        available_mib: available,
+    })
+}
+
+/// Reads current host physical memory totals from `/proc/meminfo` (returns
+/// `None` on non-Linux hosts or when `/proc/meminfo` is unreadable).
+#[must_use]
+pub fn detect_host_memory() -> Option<HostMemoryInfo> {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|contents| parse_meminfo(&contents))
+}
+
+/// Safe CPU and memory oversubscription (overcommit) configuration paired with
+/// physical host RAM pressure guardrails and progressive `virtio-balloon` reclaim.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OvercommitConfig {
+    /// CPU oversubscription multiplier applied to physical cores (`>= 1.0`).
+    pub cpu_ratio: f64,
+    /// Memory oversubscription multiplier applied to allocatable host RAM (`>= 1.0`).
+    pub memory_ratio: f64,
+    /// Physical host RAM reserved for kernel, kubelet, and node-agent (MiB).
+    pub host_memory_reserve_mib: u64,
+    /// Hard physical RAM utilization watermark (`1..=99`, `0` disables) above
+    /// which new launches/restores fail closed and heartbeats soft-cordon to `0`.
+    pub max_host_memory_utilization_pct: u8,
+    /// Soft physical RAM utilization watermark (`1..=99`, `0` disables) at which
+    /// active microVMs with `virtio-balloon` inflate to return idle pages.
+    pub balloon_reclaim_threshold_pct: u8,
+    /// Optional aggregate virtual vCPU ceiling across active sandboxes (`0` = unlimited).
+    pub max_allocated_cpu: u32,
+    /// Optional aggregate virtual memory ceiling in MiB across active sandboxes (`0` = unlimited).
+    pub max_allocated_memory_mib: u64,
+}
+
+impl Default for OvercommitConfig {
+    fn default() -> Self {
+        Self {
+            cpu_ratio: 1.0,
+            memory_ratio: 1.0,
+            host_memory_reserve_mib: 512,
+            max_host_memory_utilization_pct: 0,
+            balloon_reclaim_threshold_pct: 0,
+            max_allocated_cpu: 0,
+            max_allocated_memory_mib: 0,
+        }
+    }
+}
+
+impl OvercommitConfig {
+    /// Returns whether host physical memory has crossed the hard OOM-guard watermark.
+    #[must_use]
+    pub fn is_under_hard_memory_pressure(&self, host_mem: HostMemoryInfo) -> bool {
+        self.max_host_memory_utilization_pct > 0
+            && host_mem.used_pct() >= self.max_host_memory_utilization_pct
+    }
+
+    /// Returns whether host physical memory has crossed the soft balloon-reclaim watermark.
+    #[must_use]
+    pub fn is_under_balloon_pressure(&self, host_mem: HostMemoryInfo) -> bool {
+        self.balloon_reclaim_threshold_pct > 0
+            && host_mem.used_pct() >= self.balloon_reclaim_threshold_pct
+    }
+
+    /// Computes effective `(capacity_cpu, capacity_memory_mib)` advertised to the
+    /// control plane, soft-cordoning to `(0, 0)` when physical host RAM pressure
+    /// exceeds `max_host_memory_utilization_pct`.
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub fn effective_advertised_capacity(
+        &self,
+        physical_cpu: u32,
+        host_mem: Option<HostMemoryInfo>,
+    ) -> (u32, u64) {
+        if let Some(mem) = host_mem
+            && self.is_under_hard_memory_pressure(mem)
+        {
+            return (0, 0);
+        }
+        let cpu_ratio = if self.cpu_ratio.is_finite() && self.cpu_ratio >= 1.0 {
+            self.cpu_ratio
+        } else {
+            1.0
+        };
+        let mem_ratio = if self.memory_ratio.is_finite() && self.memory_ratio >= 1.0 {
+            self.memory_ratio
+        } else {
+            1.0
+        };
+        let advertised_cpu = ((f64::from(physical_cpu) * cpu_ratio).floor() as u64)
+            .clamp(u64::from(physical_cpu), u64::from(u32::MAX))
+            as u32;
+        let advertised_mem = host_mem.map_or(0, |mem| {
+            let reserve = if mem.total_mib > self.host_memory_reserve_mib {
+                self.host_memory_reserve_mib
+            } else {
+                0
+            };
+            let allocatable = mem.total_mib.saturating_sub(reserve);
+            (allocatable as f64 * mem_ratio).floor() as u64
+        });
+        (advertised_cpu, advertised_mem)
+    }
+}
+
 /// Host configuration for the Firecracker runtime backend.
 #[derive(Clone)]
 pub struct FirecrackerRuntimeConfig {
@@ -912,6 +1078,8 @@ pub struct FirecrackerRuntimeConfig {
     pub proxy_extra_upstream_ca_pem: Option<String>,
     /// Optional host-to-IP DNS overrides applied by the built-in `mabox-proxy`.
     pub proxy_dns_overrides: BTreeMap<String, IpAddr>,
+    /// Safe CPU/memory oversubscription and physical RAM OOM guardrails.
+    pub overcommit: OvercommitConfig,
     /// Workload-aware microVM trimming profile catalog.
     pub profiles: ProfileCatalog,
 }
@@ -942,6 +1110,7 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
                 &self.proxy_extra_upstream_ca_pem.as_ref().map(|_| "[PEM]"),
             )
             .field("proxy_dns_overrides", &self.proxy_dns_overrides)
+            .field("overcommit", &self.overcommit)
             .field("profiles", &self.profiles)
             .finish()
     }
@@ -972,6 +1141,7 @@ impl FirecrackerRuntimeConfig {
             secret_overrides: BTreeMap::new(),
             proxy_extra_upstream_ca_pem: None,
             proxy_dns_overrides: BTreeMap::new(),
+            overcommit: OvercommitConfig::default(),
             profiles: ProfileCatalog::builtin(),
         }
     }
@@ -1019,6 +1189,8 @@ struct FirecrackerRecord {
     uffd_server: Option<UffdServerHandle>,
     egress_proxy: Option<ProxyServerHandle>,
     proxy_env: BTreeMap<String, String>,
+    balloon_enabled: bool,
+    balloon_mib: u32,
     lazy_memory_provider: Option<UnixLazyMemoryProvider>,
     lazy_memory_lease: Option<LazyMemoryLease>,
     pid_path: PathBuf,
@@ -1181,6 +1353,114 @@ impl FirecrackerRuntime {
     #[must_use]
     pub fn proxy_env(&self, id: &SandboxId) -> Option<&BTreeMap<String, String>> {
         self.sandboxes.get(id).map(|record| &record.proxy_env)
+    }
+
+    /// Returns aggregate `(allocated_vcpu, allocated_memory_mib)` currently held
+    /// by running microVMs on this node.
+    #[must_use]
+    pub fn allocated_capacity(&self) -> (u32, u64) {
+        self.sandboxes
+            .values()
+            .fold((0_u32, 0_u64), |(cpu, mem), record| {
+                let Some(spec) = &record.spec else {
+                    return (cpu, mem);
+                };
+                (
+                    cpu.saturating_add(u32::from(spec.vcpu_count)),
+                    mem.saturating_add(u64::from(spec.memory_mib)),
+                )
+            })
+    }
+
+    /// Proactively inflates `virtio-balloon` on active microVMs with ballooning
+    /// enabled when host physical memory crosses the soft reclaim threshold.
+    /// Returns the number of microVMs whose balloon target was increased.
+    pub fn reclaim_memory_under_pressure(&mut self) -> usize {
+        let mut reclaimed = 0_usize;
+        for (id, record) in &mut self.sandboxes {
+            if !record.balloon_enabled {
+                continue;
+            }
+            let Some(spec) = &record.spec else {
+                continue;
+            };
+            let max_balloon = spec.memory_mib / 2;
+            if max_balloon == 0 || record.balloon_mib >= max_balloon {
+                continue;
+            }
+            let step = (max_balloon / 4).max(16);
+            let next_target = record.balloon_mib.saturating_add(step).min(max_balloon);
+            match record.session.patch_balloon(&BalloonUpdate {
+                amount_mib: next_target,
+            }) {
+                Ok(()) => {
+                    record.balloon_mib = next_target;
+                    reclaimed += 1;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "mabox balloon pressure reclaim failed sandbox_id={} target_mib={} error={error}",
+                        id.as_str(),
+                        next_target
+                    );
+                }
+            }
+        }
+        reclaimed
+    }
+
+    /// Enforces host overcommit virtual ceilings and Linux physical RAM pressure
+    /// guardrails before admitting a new or restored microVM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::CapacityExceeded`] or
+    /// [`FirecrackerRuntimeError::HostMemoryPressure`] when admitting the
+    /// sandbox would exceed overcommit limits or risk host OOM.
+    pub fn check_overcommit_admission(
+        &mut self,
+        spec: Option<&SandboxSpec>,
+        host_mem: Option<HostMemoryInfo>,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        let overcommit = self.config.overcommit;
+        if let Some(spec) = spec {
+            let (used_cpu, used_mem) = self.allocated_capacity();
+            let req_cpu = u32::from(spec.vcpu_count);
+            let req_mem = u64::from(spec.memory_mib);
+            if overcommit.max_allocated_cpu > 0
+                && used_cpu.saturating_add(req_cpu) > overcommit.max_allocated_cpu
+            {
+                return Err(FirecrackerRuntimeError::CapacityExceeded {
+                    resource: "cpu",
+                    requested: u64::from(req_cpu),
+                    allocated: u64::from(used_cpu),
+                    limit: u64::from(overcommit.max_allocated_cpu),
+                });
+            }
+            if overcommit.max_allocated_memory_mib > 0
+                && used_mem.saturating_add(req_mem) > overcommit.max_allocated_memory_mib
+            {
+                return Err(FirecrackerRuntimeError::CapacityExceeded {
+                    resource: "memory_mib",
+                    requested: req_mem,
+                    allocated: used_mem,
+                    limit: overcommit.max_allocated_memory_mib,
+                });
+            }
+        }
+        if let Some(mem) = host_mem {
+            if overcommit.is_under_balloon_pressure(mem) {
+                let _ = self.reclaim_memory_under_pressure();
+            }
+            if overcommit.is_under_hard_memory_pressure(mem) {
+                return Err(FirecrackerRuntimeError::HostMemoryPressure {
+                    used_pct: mem.used_pct(),
+                    max_pct: overcommit.max_host_memory_utilization_pct,
+                    available_mib: mem.available_mib,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Opens a zero-lock host TCP-to-Firecracker-`vsock` multiplexed ingress
@@ -1838,6 +2118,7 @@ impl RuntimeControl for FirecrackerRuntime {
         if self.sandboxes.contains_key(id) || self.evicted_paused.contains_key(id) {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
         }
+        self.check_overcommit_admission(Some(spec), detect_host_memory())?;
         let settings = self.resolve_vm_settings(policy);
         if let Some(golden) = &settings.golden_snapshot {
             let golden_ref = CheckpointRef::from_source(
@@ -1967,6 +2248,14 @@ impl RuntimeControl for FirecrackerRuntime {
             }
         };
 
+        let (balloon_enabled, balloon_mib) = settings.balloon.as_ref().map_or((false, 0), |b| {
+            let mut amount = b.amount_mib;
+            if amount >= spec.memory_mib {
+                amount = spec.memory_mib.saturating_sub(64).min(spec.memory_mib / 2);
+            }
+            let enabled = amount > 0 || b.free_page_reporting == Some(true);
+            (enabled, if enabled { amount } else { 0 })
+        });
         self.sandboxes.insert(
             id.clone(),
             FirecrackerRecord {
@@ -1981,6 +2270,8 @@ impl RuntimeControl for FirecrackerRuntime {
                 uffd_server: None,
                 egress_proxy,
                 proxy_env,
+                balloon_enabled,
+                balloon_mib,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path,
@@ -2164,6 +2455,11 @@ impl RuntimeControl for FirecrackerRuntime {
         if self.sandboxes.contains_key(id) {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
         }
+        let evicted_spec = self
+            .evicted_paused
+            .get(id)
+            .and_then(|record| record.spec.clone());
+        self.check_overcommit_admission(evicted_spec.as_ref(), detect_host_memory())?;
         let source_sandbox = checkpoint
             .source_sandbox
             .as_deref()
@@ -2471,6 +2767,10 @@ impl RuntimeControl for FirecrackerRuntime {
         };
 
         self.evicted_paused.remove(id);
+        let (balloon_enabled, balloon_mib) = settings.balloon.as_ref().map_or((false, 0), |b| {
+            let enabled = b.amount_mib > 0 || b.free_page_reporting == Some(true);
+            (enabled, if enabled { b.amount_mib } else { 0 })
+        });
         self.sandboxes.insert(
             id.clone(),
             FirecrackerRecord {
@@ -2485,6 +2785,8 @@ impl RuntimeControl for FirecrackerRuntime {
                 uffd_server,
                 egress_proxy,
                 proxy_env,
+                balloon_enabled,
+                balloon_mib,
                 lazy_memory_provider,
                 lazy_memory_lease,
                 pid_path,
@@ -2686,6 +2988,17 @@ pub enum FirecrackerRuntimeError {
     Mount(String),
     Policy(String),
     Proxy(ProxyError),
+    CapacityExceeded {
+        resource: &'static str,
+        requested: u64,
+        allocated: u64,
+        limit: u64,
+    },
+    HostMemoryPressure {
+        used_pct: u8,
+        max_pct: u8,
+        available_mib: u64,
+    },
     Io(io::Error),
     Storage(StorageError),
     LazyMemory(LazyMemoryProviderError),
@@ -2721,6 +3034,23 @@ impl fmt::Display for FirecrackerRuntimeError {
                 write!(formatter, "runtime policy enforcement failed: {message}")
             }
             Self::Proxy(error) => write!(formatter, "built-in vsock proxy failed: {error}"),
+            Self::CapacityExceeded {
+                resource,
+                requested,
+                allocated,
+                limit,
+            } => write!(
+                formatter,
+                "node overcommit {resource} ceiling exceeded (requested={requested}, allocated={allocated}, limit={limit})"
+            ),
+            Self::HostMemoryPressure {
+                used_pct,
+                max_pct,
+                available_mib,
+            } => write!(
+                formatter,
+                "host physical memory pressure guard rejected launch (used={used_pct}%, max={max_pct}%, available={available_mib} MiB)"
+            ),
             Self::Io(error) => write!(formatter, "runtime I/O failed: {error}"),
             Self::Storage(error) => write!(formatter, "storage operation failed: {error}"),
             Self::LazyMemory(error) => write!(formatter, "lazy memory provider failed: {error}"),
@@ -4972,6 +5302,8 @@ mod tests {
                 uffd_server: None,
                 egress_proxy: None,
                 proxy_env: std::collections::BTreeMap::new(),
+                balloon_enabled: false,
+                balloon_mib: 0,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path,
@@ -5114,6 +5446,8 @@ mod tests {
                 uffd_server: None,
                 egress_proxy: None,
                 proxy_env: std::collections::BTreeMap::new(),
+                balloon_enabled: false,
+                balloon_mib: 0,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path: pid_path.clone(),

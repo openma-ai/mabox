@@ -52,6 +52,10 @@ The initial HTTP surface has the following routes.
   `micro-tool`, `coding-agent`, `browser-agent`, `data-sandbox`, plus any
   custom overlay from `MABOX_PROFILES_JSON`)
 - `GET /v1/state`
+- `GET /v1/nodes` for oversubscription-aware node capacity views (`capacity_cpu`,
+  `capacity_memory_mib`, `allocated_*`, `available_*`, `active_sandboxes`, and
+  `schedulable`, reflecting host `MABOX_CPU_OVERCOMMIT_RATIO` /
+  `MABOX_MEMORY_OVERCOMMIT_RATIO` and physical RAM pressure soft-cordoning)
 - `GET /v1/audit` for the durable audit event stream
 - `POST /v1/audit` to append an audit event from a gateway, node, or guest
 - `POST /v1/autopause/due` with `{ "now_unix_ms": ... }` to list running

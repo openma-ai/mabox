@@ -1,6 +1,7 @@
 # Testing
 
-The default workspace checks do not require a hypervisor. They cover lifecycle state transitions, protocol framing, Firecracker API request serialization, vsock handshake behavior, and guest-agent command execution.
+The default workspace checks do not require a hypervisor. They cover lifecycle state transitions, protocol framing, Firecracker API request serialization, vsock handshake behavior, guest-agent command execution, packed incremental memory diffs, zero-lock `MemorySnapshotView`, `mabox-uffd` page-fault batching / `EEXIST` retry / `UFFD_EVENT_REMOVE` (`MADV_DONTNEED`) zero-page semantics, and per-workload `RuntimeProfile` trimming.
+The hard correctness & chaos oracle (`crates/mabox-node/tests/kernel_vmm_oracle.rs`) runs offline as part of `cargo test`, validating 5-generation packed diffs + 2-region UFFD memory equivalence bit-for-bit, explicit zero-page overwrites, `virtio-balloon` `UFFD_EVENT_REMOVE` non-resurrection, per-profile VMM/Golden-Snapshot API dispatch, zero-copy read-only CAS immutability on `destroy()`, and fail-closed `CorruptBlob` handling.
 They also exercise the object-store contract with a filesystem-backed remote,
 including blob verification, manifest publication, and restoring into a fresh
 node-local cache.
@@ -166,7 +167,12 @@ labels the worker for the cloud profile, provisions the artifact image, and
 exercises create, assign, Firecracker boot, native guest `exec`, lease renewal,
 memory-and-disk pause, resume, autopause detection and grace-window reconciliation,
 audit retrieval, metadata fork with restore on the worker, cross-node recovery,
-and destroy. The default in-cluster S3-compatible fixture is S3Mock. Set
+and destroy. By default (`MABOX_UFFD_LAZY_MEMORY=true`, `MABOX_E2E_ORACLE=true`),
+the run also verifies `GET /v1/profiles`, exercises built-in `mabox-uffd`
+lazy-memory restore across repeated incremental pause/resume cycles, and runs
+an in-guest correctness oracle covering kernel capability probing, 4 MiB RAM +
+1 MiB ext4 checksum verification, explicit 64 KiB zero-page overwrites across
+diffs, and parent/child copy-on-write fork isolation. The default in-cluster S3-compatible fixture is S3Mock. Set
 `MABOX_OBJECT_STORE_IMAGE_REPOSITORY` and `MABOX_OBJECT_STORE_IMAGE_TAG` to
 use another fixture image. It deletes the release, namespace, and cluster on exit unless
 `MABOX_GKE_KEEP_RESOURCES=true` is set. Evidence is written below

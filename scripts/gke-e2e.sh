@@ -369,10 +369,12 @@ if [[ -n "$node_boot_args" ]]; then
     helm_args+=(--set-string "node.bootArgs=$node_boot_args")
 fi
 # Emit checkpoint phase timings from the worker while preserving the cloud
-# profile's Wave 3 cost-efficiency env defaults (Helm `--set node.env[0]`
-# replaces the array from values.cloud.yaml).
+# profile's Wave 3/4 cost-efficiency and UFFD env defaults (Helm
+# `--set node.env[0]` replaces the array from values.cloud.yaml).
 evict_on_pause="${MABOX_EVICT_ON_PAUSE:-true}"
 incremental_snapshots="${MABOX_INCREMENTAL_SNAPSHOTS:-true}"
+uffd_lazy_memory="${MABOX_UFFD_LAZY_MEMORY:-true}"
+e2e_oracle="${MABOX_E2E_ORACLE:-true}"
 compression_min_bytes="${MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES:-4096}"
 idle_poll_max_ms="${MABOX_CONTROL_IDLE_POLL_MAX_MS:-5000}"
 long_poll_ms="${MABOX_CONTROL_LONG_POLL_MS:-25000}"
@@ -380,6 +382,7 @@ node_env_entries=(
     "MABOX_CHECKPOINT_TIMING=1"
     "MABOX_EVICT_ON_PAUSE=${evict_on_pause}"
     "MABOX_INCREMENTAL_SNAPSHOTS=${incremental_snapshots}"
+    "MABOX_UFFD_LAZY_MEMORY=${uffd_lazy_memory}"
     "MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES=${compression_min_bytes}"
     "MABOX_CONTROL_IDLE_POLL_MAX_MS=${idle_poll_max_ms}"
     "MABOX_CONTROL_LONG_POLL_MS=${long_poll_ms}"
@@ -410,6 +413,8 @@ Path("$evidence_dir/benchmark-config.json").write_text(
             "disk_type": "$disk_type",
             "evict_on_pause": "$evict_on_pause" == "true",
             "incremental_snapshots": "$incremental_snapshots" == "true",
+            "uffd_lazy_memory": "$uffd_lazy_memory" == "true",
+            "e2e_oracle": "$e2e_oracle" == "true",
             "compression_min_bytes": int("$compression_min_bytes"),
             "long_poll_ms": int("$long_poll_ms"),
             "precompress_import": "$precompress_import" == "true",
@@ -554,6 +559,54 @@ if [[ "$target_node" != "$source_node" ]]; then
     wait_node_registered "$target_node"
 fi
 
+run_guest_exec() {
+    local target_sandbox=$1
+    local req_id=$2
+    local idem_key=$3
+    local shell_script=$4
+    local out_file=$5
+    local rev
+    rev="$(state_record "$target_sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+    local body
+    body="$(python3 - "$tenant" "$target_sandbox" "$rev" "$idem_key" "$req_id" "$shell_script" <<'PY'
+import json, sys
+tenant, sandbox, rev, idem, req_id, cmd = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5]), sys.argv[6]
+print(json.dumps({"tenant":tenant, "sandbox":sandbox, "expected_revision":rev,
+    "idempotency_key":idem, "request_id":req_id,
+    "program":"/bin/sh", "args":["-c", cmd]}))
+PY
+)"
+    local op op_id completed status phase
+    op="$(post_json /v1/exec "$body")"
+    op_id="$(printf '%s' "$op" | python3 -c 'import json,sys; print(json.load(sys.stdin)["operation_id"])')"
+    completed=false
+    for _ in {1..60}; do
+        status="$(curl --connect-timeout 5 --max-time 30 -fsS "${api_headers[@]}" "http://127.0.0.1:18080/v1/exec/$op_id")"
+        phase="$(printf '%s' "$status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])')"
+        if [[ "$phase" == Succeeded || "$phase" == Failed ]]; then
+            printf '%s\n' "$status" >"$out_file"
+            [[ "$phase" == Succeeded ]] || { echo "guest exec failed ($idem_key): $status" >&2; return 1; }
+            printf '%s' "$status" | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s["result"]["exit_code"] == 0, s; sys.stdout.write(bytes(s["result"]["stdout"]).decode("utf-8", "replace"))'
+            completed=true
+            break
+        fi
+        sleep 1
+    done
+    [[ "$completed" == true ]] || { echo "timed out waiting for guest exec ($idem_key)" >&2; return 1; }
+}
+
+if [[ "$e2e_oracle" == true ]]; then
+    curl --connect-timeout 5 --max-time 15 -fsS "${api_headers[@]}" \
+        http://127.0.0.1:18080/v1/profiles >"$evidence_dir/profiles.json"
+    python3 - "$evidence_dir/profiles.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+names = {p["name"] for p in data["profiles"]}
+for required in ("default", "micro-tool", "coding-agent", "browser-agent", "data-sandbox"):
+    assert required in names, f"missing profile {required} in {names}"
+PY
+fi
+
 tenant="e2e"
 sandbox="smoke-$(date +%s)"
 now_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
@@ -611,6 +664,21 @@ done
 if [[ "$exec_completed" != true ]]; then
     echo "timed out waiting for guest exec operation $operation_id" >&2
     exit 1
+fi
+
+oracle_req_id=100
+oracle_mem_cksum=""
+oracle_disk_cksum=""
+if [[ "$e2e_oracle" == true ]]; then
+    # Run kernel capability probe + seed 4 MiB RAM oracle + 1 MiB ext4 disk oracle.
+    # shellcheck disable=SC2016
+    oracle_seed_out="$(run_guest_exec "$sandbox" "$oracle_req_id" "oracle-seed-$sandbox" \
+        'set -eu; uname -sr >/dev/null; dd if=/dev/urandom of=/tmp/mabox-mem-oracle.bin bs=65536 count=64 2>/dev/null; dd if=/dev/urandom of=/mabox-disk-oracle.bin bs=65536 count=16 2>/dev/null; sync; sleep 10 & p=$!; kill -TERM "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; printf "%s\n%s\n" "$(cksum /tmp/mabox-mem-oracle.bin)" "$(cksum /mabox-disk-oracle.bin)"' \
+        "$evidence_dir/oracle-seed.json")"
+    oracle_req_id=$((oracle_req_id + 1))
+    oracle_mem_cksum="$(printf '%s\n' "$oracle_seed_out" | sed -n '1p')"
+    oracle_disk_cksum="$(printf '%s\n' "$oracle_seed_out" | sed -n '2p')"
+    [[ -n "$oracle_mem_cksum" && -n "$oracle_disk_cksum" ]] || { echo "oracle seed returned empty checksum" >&2; exit 1; }
 fi
 
 revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
@@ -703,6 +771,13 @@ fi
 # incremental snapshots enabled, the first checkpoint is the full base and
 # these checkpoints form the ordered diff chain used by the production path.
 for ((repeat = 1; repeat <= 10#$checkpoint_repeats; repeat++)); do
+    if [[ "$e2e_oracle" == true ]]; then
+        # Mutate 64 KiB with random dirty bytes AND explicitly overwrite 64 KiB
+        # with zeros to prove zero-page overwrites survive packed Diff + UFFD!
+        oracle_mut_cmd="set -eu; dd if=/dev/urandom of=/tmp/mabox-mem-oracle.bin bs=65536 count=1 seek=$((repeat * 4)) conv=notrunc 2>/dev/null; dd if=/dev/zero of=/tmp/mabox-mem-oracle.bin bs=65536 count=1 seek=$((repeat * 4 + 2)) conv=notrunc 2>/dev/null; cksum /tmp/mabox-mem-oracle.bin"
+        oracle_mem_cksum="$(run_guest_exec "$sandbox" "$oracle_req_id" "oracle-mut-$repeat-$sandbox" "$oracle_mut_cmd" "$evidence_dir/oracle-mut-$repeat.json" | tr -d '\r\n')"
+        oracle_req_id=$((oracle_req_id + 1))
+    fi
     revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
     checkpoint="repeat-$sandbox-$repeat"
     repeat_pause_body="$(python3 - "$tenant" "$sandbox" "$revision" "$checkpoint" "$repeat" <<'PY'
@@ -726,6 +801,15 @@ PY
 )"
     post_json /v1/command "$repeat_resume_body" >"$evidence_dir/repeat-$repeat-resume.json"
     wait_observed "$sandbox" Running >"$evidence_dir/repeat-$repeat-running.json"
+    if [[ "$e2e_oracle" == true ]]; then
+        actual_cksum="$(run_guest_exec "$sandbox" "$oracle_req_id" "oracle-verify-$repeat-$sandbox" \
+            'cksum /tmp/mabox-mem-oracle.bin' "$evidence_dir/oracle-verify-$repeat.json" | tr -d '\r\n')"
+        oracle_req_id=$((oracle_req_id + 1))
+        if [[ "$actual_cksum" != "$oracle_mem_cksum" ]]; then
+            echo "MEMORY INTEGRITY ORACLE FAILED on repeat $repeat: expected '$oracle_mem_cksum', got '$actual_cksum'" >&2
+            exit 1
+        fi
+    fi
 done
 
 # Exercise the controller-owned autopause path after the explicit renewal
@@ -808,6 +892,34 @@ for _ in {1..60}; do
     sleep 1
 done
 [[ "$child_marker_completed" == true ]] || { echo "timed out waiting for fork child guest exec" >&2; exit 1; }
+
+if [[ "$e2e_oracle" == true ]]; then
+    # Verify child inherited bit-identical 4 MiB RAM + 1 MiB disk payloads, then
+    # mutate child and prove parent's RAM + disk + marker remain 100% isolated.
+    # shellcheck disable=SC2016
+    child_cksums="$(run_guest_exec "$forked" "$oracle_req_id" "oracle-child-verify-$forked" \
+        'set -eu; printf "%s\n%s\n" "$(cksum /tmp/mabox-mem-oracle.bin)" "$(cksum /mabox-disk-oracle.bin)"; printf child-mutated > /tmp/mabox-e2e-marker; dd if=/dev/zero of=/tmp/mabox-mem-oracle.bin bs=65536 count=1 conv=notrunc 2>/dev/null; dd if=/dev/zero of=/mabox-disk-oracle.bin bs=65536 count=1 conv=notrunc 2>/dev/null; sync' \
+        "$evidence_dir/oracle-child-verify.json")"
+    oracle_req_id=$((oracle_req_id + 1))
+    child_mem_cksum="$(printf '%s\n' "$child_cksums" | sed -n '1p' | tr -d '\r\n')"
+    child_disk_cksum="$(printf '%s\n' "$child_cksums" | sed -n '2p' | tr -d '\r\n')"
+    if [[ "$child_mem_cksum" != "$oracle_mem_cksum" || "$child_disk_cksum" != "$oracle_disk_cksum" ]]; then
+        echo "FORK MEMORY/DISK ORACLE FAILED: expected ($oracle_mem_cksum / $oracle_disk_cksum), got ($child_mem_cksum / $child_disk_cksum)" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2016
+    parent_after="$(run_guest_exec "$sandbox" "$oracle_req_id" "oracle-parent-isolation-$sandbox" \
+        'set -eu; printf "%s\n%s\n%s\n" "$(cat /tmp/mabox-e2e-marker)" "$(cksum /tmp/mabox-mem-oracle.bin)" "$(cksum /mabox-disk-oracle.bin)"' \
+        "$evidence_dir/oracle-parent-isolation.json")"
+    oracle_req_id=$((oracle_req_id + 1))
+    parent_marker="$(printf '%s\n' "$parent_after" | sed -n '1p' | tr -d '\r\n')"
+    parent_mem_cksum="$(printf '%s\n' "$parent_after" | sed -n '2p' | tr -d '\r\n')"
+    parent_disk_cksum="$(printf '%s\n' "$parent_after" | sed -n '3p' | tr -d '\r\n')"
+    if [[ "$parent_marker" != "mabox-e2e" || "$parent_mem_cksum" != "$oracle_mem_cksum" || "$parent_disk_cksum" != "$oracle_disk_cksum" ]]; then
+        echo "COW FORK ISOLATION FAILED on parent: marker=$parent_marker mem=$parent_mem_cksum disk=$parent_disk_cksum" >&2
+        exit 1
+    fi
+fi
 
 for child in "$forked" "$sandbox"; do
     revision="$(state_record "$child" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"

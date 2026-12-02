@@ -551,6 +551,8 @@ pub struct VsockOverride {
 pub enum MemoryBackendType {
     #[serde(rename = "File")]
     File,
+    #[serde(rename = "Uffd")]
+    Uffd,
 }
 
 /// Request for loading a snapshot into a fresh Firecracker process.
@@ -1007,7 +1009,8 @@ mod tests {
 
     use super::{
         BalloonConfig, BalloonUpdate, BootSource, Drive, FirecrackerClient, FirecrackerError,
-        MachineConfig, Vsock, parse_response, render_json_request,
+        MachineConfig, MemoryBackend, MemoryBackendType, SnapshotLoad, Vsock, VsockOverride,
+        parse_response, render_json_request,
     };
 
     fn read_test_http_request(reader: &mut BufReader<UnixStream>) -> Option<(String, Vec<u8>)> {
@@ -1411,5 +1414,131 @@ mod tests {
                 serde_json::from_slice(&recorded[idx].1).expect("patch body JSON");
             assert_eq!(parsed, expected_patch);
         }
+    }
+
+    #[test]
+    fn serializes_snapshot_load_with_uffd_backend() {
+        let request = SnapshotLoad {
+            snapshot_path: "/var/lib/mabox/snapshots/vmstate.snap".to_owned(),
+            mem_backend: MemoryBackend {
+                backend_path: "/run/mabox/vm-1.uffd.sock".to_owned(),
+                backend_type: MemoryBackendType::Uffd,
+            },
+            track_dirty_pages: Some(true),
+            resume_vm: Some(false),
+            vsock_override: Some(VsockOverride {
+                uds_path: "/run/mabox/vm-1.vsock".to_owned(),
+            }),
+        };
+
+        let encoded = serde_json::to_string(&request).expect("uffd snapshot load should serialize");
+        assert!(encoded.contains("\"backend_type\":\"Uffd\""));
+        assert!(encoded.contains("\"backend_path\":\"/run/mabox/vm-1.uffd.sock\""));
+        assert!(encoded.contains("\"track_dirty_pages\":true"));
+        assert!(encoded.contains("\"vsock_override\""));
+
+        let value: serde_json::Value =
+            serde_json::from_str(&encoded).expect("serialized JSON should parse");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "snapshot_path": "/var/lib/mabox/snapshots/vmstate.snap",
+                "mem_backend": {
+                    "backend_path": "/run/mabox/vm-1.uffd.sock",
+                    "backend_type": "Uffd"
+                },
+                "track_dirty_pages": true,
+                "resume_vm": false,
+                "vsock_override": {
+                    "uds_path": "/run/mabox/vm-1.vsock"
+                }
+            })
+        );
+
+        let minimal = SnapshotLoad {
+            snapshot_path: "/snap/vmstate".to_owned(),
+            mem_backend: MemoryBackend {
+                backend_path: "/run/mabox/uffd.sock".to_owned(),
+                backend_type: MemoryBackendType::Uffd,
+            },
+            track_dirty_pages: None,
+            resume_vm: None,
+            vsock_override: None,
+        };
+        let minimal_val = serde_json::to_value(&minimal).expect("minimal snapshot load JSON");
+        assert_eq!(
+            minimal_val,
+            serde_json::json!({
+                "snapshot_path": "/snap/vmstate",
+                "mem_backend": {
+                    "backend_path": "/run/mabox/uffd.sock",
+                    "backend_type": "Uffd"
+                }
+            })
+        );
+        assert!(minimal_val.get("track_dirty_pages").is_none());
+        assert!(minimal_val.get("resume_vm").is_none());
+        assert!(minimal_val.get("vsock_override").is_none());
+    }
+
+    #[test]
+    fn session_sends_uffd_snapshot_load_over_uds() {
+        let socket_path = unique_socket_path("uffd-load");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("socket should bind");
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("client should connect");
+            let mut reader = BufReader::new(stream);
+            let received =
+                read_test_http_request(&mut reader).expect("snapshot load request should arrive");
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .expect("response should write");
+            received
+        });
+
+        let request = SnapshotLoad {
+            snapshot_path: "/var/lib/mabox/snapshots/base.vmstate".to_owned(),
+            mem_backend: MemoryBackend {
+                backend_path: "/run/mabox/sandbox-42.uffd.sock".to_owned(),
+                backend_type: MemoryBackendType::Uffd,
+            },
+            track_dirty_pages: Some(true),
+            resume_vm: Some(true),
+            vsock_override: Some(VsockOverride {
+                uds_path: "/run/mabox/sandbox-42.vsock".to_owned(),
+            }),
+        };
+
+        let client = FirecrackerClient::new(&socket_path).with_timeout(Duration::from_secs(2));
+        let mut session = client.session();
+        session
+            .load_snapshot(&request)
+            .expect("session load_snapshot with Uffd should succeed");
+        drop(session);
+
+        let (request_line, body) = server.join().expect("server should exit");
+        let _ = std::fs::remove_file(&socket_path);
+
+        assert!(request_line.starts_with("PUT /snapshot/load HTTP/1.1"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body).expect("snapshot load body should be valid JSON");
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "snapshot_path": "/var/lib/mabox/snapshots/base.vmstate",
+                "mem_backend": {
+                    "backend_path": "/run/mabox/sandbox-42.uffd.sock",
+                    "backend_type": "Uffd"
+                },
+                "track_dirty_pages": true,
+                "resume_vm": true,
+                "vsock_override": {
+                    "uds_path": "/run/mabox/sandbox-42.vsock"
+                }
+            })
+        );
     }
 }

@@ -96,6 +96,10 @@ spec:
               value: {{ eq .Values.profile "cloud" | quote }}
             - name: MABOX_PROFILE
               value: {{ .Values.profile | quote }}
+            {{- if .Values.profilesJson }}
+            - name: MABOX_PROFILES_JSON
+              value: {{ .Values.profilesJson | quote }}
+            {{- end }}
             {{- if eq .Values.profile "cloud" }}
             - name: MABOX_REQUIRE_DATABASE
               value: "true"

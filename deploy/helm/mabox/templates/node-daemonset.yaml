@@ -129,6 +129,10 @@ spec:
               value: {{ .Values.node.stateDir | quote }}
             - name: MABOX_CLOUD_ONLY
               value: {{ .Values.node.cloudOnly | quote }}
+            {{- if .Values.profilesJson }}
+            - name: MABOX_PROFILES_JSON
+              value: {{ .Values.profilesJson | quote }}
+            {{- end }}
             - name: MABOX_FIRECRACKER_BIN
               value: {{ .Values.node.firecrackerBin | quote }}
             - name: MABOX_KERNEL_IMAGE

@@ -8,6 +8,7 @@ members = [
     "crates/mabox-node",
     "crates/mabox-protocol",
     "crates/mabox-storage",
+    "crates/mabox-uffd",
 ]
 resolver = "2"
 

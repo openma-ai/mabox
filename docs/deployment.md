@@ -140,6 +140,10 @@ deployed separately and can evolve without changing the control-plane API.
   `mabox-node-agent` catches `SIGTERM` and checkpoints active VMs before exit.
 - **Node compute, storage, and polling efficiency**: `values.cloud.yaml` enables
   `MABOX_EVICT_ON_PAUSE=true`, `MABOX_INCREMENTAL_SNAPSHOTS=true`,
+  `MABOX_UFFD_LAZY_MEMORY=true` (built-in zero-lock `mabox-uffd` `userfaultfd`
+  lazy-memory page server with `MABOX_UFFD_PREFETCH_PAGES`, default `16`, and
+  automatic fallback to zero-copy read-only CAS `File` for Full snapshots or
+  ephemeral coalesced `File` for layered snapshots),
   `MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES=4096`,
   `MABOX_CONTROL_IDLE_POLL_MAX_MS=5000`, and
   `MABOX_CONTROL_LONG_POLL_MS=25000`. Optional node env vars also tune zstd
@@ -147,6 +151,11 @@ deployed separately and can evolve without changing the control-plane API.
   periodic local CAS GC (`MABOX_LOCAL_GC_INTERVAL_SECS`, default `600`), and
   Firecracker `virtio-balloon` memory reclamation (`MABOX_BALLOON_MIB`,
   `MABOX_FREE_PAGE_REPORTING`).
+- **On-demand workload trimming profiles (`profilesJson`)**: Set `profilesJson`
+  in Helm values to pass a shared `MABOX_PROFILES_JSON` overlay to both
+  `mabox-control-server` (`GET /v1/profiles` + admission guardrails) and
+  `mabox-node-agent` (per-profile kernel/rootfs/boot-args/dirty-tracking/balloon/
+  UFFD/Golden-Snapshot execution).
 - **Bucket lifecycle templates**: Apply `deploy/storage-lifecycle/gcs-lifecycle.json`
   or `deploy/storage-lifecycle/s3-lifecycle.json` to your artifact bucket (see
   `deploy/storage-lifecycle/README.md`) to expire interrupted multipart uploads

@@ -12,8 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
-    CheckpointRef as ControlCheckpointRef, NodeCommand, NodeCommandKind, NodeEvent,
-    NodeExecRequest, NodeExecResult, SandboxPolicy, SandboxStateWire,
+    CheckpointRef as ControlCheckpointRef, GoldenSnapshotRef, NodeCommand, NodeCommandKind,
+    NodeEvent, NodeExecRequest, NodeExecResult, ProfileCatalog, SandboxPolicy, SandboxStateWire,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
@@ -23,7 +23,12 @@ use mabox_firecracker::{
 };
 use mabox_protocol::{Frame, Payload, read_frame, write_frame};
 use mabox_storage::{
-    ArtifactBackend, BlobRef, CheckpointManifest, Digest, LayerStore, StorageError,
+    ArtifactBackend, BlobRef, CheckpointManifest, Digest, LayerStore, MemoryReadKind,
+    MemorySnapshotView, StorageError,
+};
+use mabox_uffd::{
+    DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer, UffdServerConfig,
+    UffdServerHandle, UffdStatsSnapshot,
 };
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
@@ -38,7 +43,14 @@ pub use local::{
     ChaosAction, ChaosReport, InMemoryRuntime, InMemoryRuntimeConfig, InMemoryRuntimeError,
     LocalScaleHarness, LocalScaleReport,
 };
+pub use mabox_control::{
+    GoldenSnapshotRef as RuntimeGoldenSnapshotRef, ProfileCatalog as RuntimeProfileCatalog,
+    RuntimeProfile as WorkloadRuntimeProfile,
+};
 pub use mabox_firecracker::{BalloonConfig, BalloonUpdate};
+pub use mabox_uffd::{
+    UffdServerConfig as LazyUffdServerConfig, UffdStatsSnapshot as LazyUffdStatsSnapshot,
+};
 
 const LAZY_MEMORY_PROVIDER_PROTOCOL_VERSION: u64 = 1;
 const LAZY_MEMORY_PROVIDER_MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -518,6 +530,7 @@ pub trait RuntimeControl {
     /// # Errors
     ///
     /// Returns the backend-specific launch error.
+    #[allow(clippy::too_many_lines)]
     fn launch_with_policy(
         &mut self,
         id: &SandboxId,
@@ -854,11 +867,20 @@ pub struct FirecrackerRuntimeConfig {
     /// Optional virtio-balloon device configuration applied during VM boot.
     pub balloon: Option<BalloonConfig>,
     /// Optional node-local service that exposes shared read-only memory
-    /// backends through ublk. The runtime falls back to materialized memory
-    /// when this socket is unset or the provider cannot acquire a lease.
+    /// backends through ublk. The runtime falls back to built-in `userfaultfd`
+    /// or materialized memory when this socket is unset or unavailable.
     pub lazy_memory_socket: Option<PathBuf>,
     /// Bounded request timeout for the optional lazy-memory provider.
     pub lazy_memory_timeout: Duration,
+    /// Enables the built-in zero-lock Linux `userfaultfd` lazy-memory server
+    /// (`MemoryBackendType::Uffd`) on snapshot restore and Golden Snapshot
+    /// clones. Gracefully falls back to zero-copy/zero-fsync `File` restore
+    /// when the host does not permit `userfaultfd`.
+    pub uffd_lazy_memory: bool,
+    /// Contiguous page prefetch batch size for `mabox-uffd` (`1..=64`).
+    pub uffd_prefetch_pages: usize,
+    /// Workload-aware microVM trimming profile catalog.
+    pub profiles: ProfileCatalog,
 }
 
 impl FirecrackerRuntimeConfig {
@@ -880,8 +902,40 @@ impl FirecrackerRuntimeConfig {
             balloon: None,
             lazy_memory_socket: None,
             lazy_memory_timeout: Duration::from_secs(1),
+            uffd_lazy_memory: false,
+            uffd_prefetch_pages: DEFAULT_PREFETCH_PAGES,
+            profiles: ProfileCatalog::builtin(),
         }
     }
+}
+
+struct SnapshotPageSource {
+    view: MemorySnapshotView,
+}
+
+impl PageSource for SnapshotPageSource {
+    fn logical_bytes(&self) -> u64 {
+        self.view.logical_bytes()
+    }
+
+    fn read_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<PageContent> {
+        match self.view.read_at(offset, buf) {
+            Ok(MemoryReadKind::Zero) => Ok(PageContent::Zero),
+            Ok(MemoryReadKind::Data) => Ok(PageContent::Data),
+            Err(error) => Err(io::Error::other(error.to_string())),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EffectiveVmSettings {
+    kernel_image: PathBuf,
+    boot_args: String,
+    track_dirty_pages: bool,
+    evict_on_pause: bool,
+    prefer_uffd: bool,
+    balloon: Option<BalloonConfig>,
+    golden_snapshot: Option<GoldenSnapshotRef>,
 }
 
 #[derive(Debug)]
@@ -893,6 +947,8 @@ struct FirecrackerRecord {
     base_layer: Digest,
     writable_rootfs: PathBuf,
     memory_file: Option<PathBuf>,
+    owns_memory_file: bool,
+    uffd_server: Option<UffdServerHandle>,
     lazy_memory_provider: Option<UnixLazyMemoryProvider>,
     lazy_memory_lease: Option<LazyMemoryLease>,
     pid_path: PathBuf,
@@ -1006,6 +1062,70 @@ impl FirecrackerRuntime {
         &self.storage
     }
 
+    /// Returns a point-in-time snapshot of `userfaultfd` lazy-memory counters
+    /// when the sandbox is backed by an active built-in `mabox-uffd` server.
+    #[must_use]
+    pub fn uffd_stats(&self, id: &SandboxId) -> Option<UffdStatsSnapshot> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.uffd_server.as_ref())
+            .map(UffdServerHandle::stats)
+    }
+
+    fn resolve_vm_settings(&self, policy: &SandboxPolicy) -> EffectiveVmSettings {
+        let Some(profile_name) = policy.profile.as_deref() else {
+            return EffectiveVmSettings {
+                kernel_image: self.config.kernel_image.clone(),
+                boot_args: self.config.boot_args.clone(),
+                track_dirty_pages: self.config.incremental_snapshots,
+                evict_on_pause: self.config.evict_on_pause,
+                prefer_uffd: self.config.uffd_lazy_memory,
+                balloon: self.config.balloon.clone(),
+                golden_snapshot: None,
+            };
+        };
+        let Some(profile) = self.config.profiles.get(profile_name) else {
+            return EffectiveVmSettings {
+                kernel_image: self.config.kernel_image.clone(),
+                boot_args: self.config.boot_args.clone(),
+                track_dirty_pages: self.config.incremental_snapshots,
+                evict_on_pause: self.config.evict_on_pause,
+                prefer_uffd: self.config.uffd_lazy_memory,
+                balloon: self.config.balloon.clone(),
+                golden_snapshot: None,
+            };
+        };
+        let kernel_image = profile
+            .kernel_ref
+            .as_deref()
+            .map_or_else(|| self.config.kernel_image.clone(), PathBuf::from);
+        let boot_args = profile
+            .boot_args
+            .clone()
+            .unwrap_or_else(|| self.config.boot_args.clone());
+        let balloon = if profile.balloon_mib.is_some() || profile.free_page_reporting {
+            Some(BalloonConfig {
+                amount_mib: profile.balloon_mib.unwrap_or(0),
+                deflate_on_oom: true,
+                stats_polling_interval_s: 0,
+                free_page_reporting: profile.free_page_reporting.then_some(true),
+            })
+        } else if profile.name == "default" {
+            self.config.balloon.clone()
+        } else {
+            None
+        };
+        EffectiveVmSettings {
+            kernel_image,
+            boot_args,
+            track_dirty_pages: profile.track_dirty_pages,
+            evict_on_pause: profile.evict_on_pause,
+            prefer_uffd: self.config.uffd_lazy_memory && profile.prefer_uffd,
+            balloon,
+            golden_snapshot: profile.golden_snapshot.clone(),
+        }
+    }
+
     /// Terminates Firecracker processes left by a previous node-agent process.
     ///
     /// The runtime records each child PID only after validating the process
@@ -1097,6 +1217,10 @@ impl FirecrackerRuntime {
             let _ = record.child.kill();
             let _ = record.child.wait();
         }
+        if let Some(mut uffd) = record.uffd_server.take() {
+            emit_uffd_stats(id.as_str(), "evict_on_pause", uffd.stats());
+            uffd.shutdown();
+        }
         if let (Some(provider), Some(lease)) = (
             record.lazy_memory_provider.as_ref(),
             record.lazy_memory_lease.as_ref(),
@@ -1111,7 +1235,9 @@ impl FirecrackerRuntime {
         let sandbox_dir = self.sandbox_dir(id);
         let _ = remove_file_if_exists(&record.socket_path);
         let _ = remove_file_if_exists(&sandbox_dir.join("guest.vsock"));
-        if let Some(memory_file) = &record.memory_file {
+        if record.owns_memory_file
+            && let Some(memory_file) = &record.memory_file
+        {
             let _ = remove_file_if_exists(memory_file);
         }
         let _ = remove_file_if_exists(&record.pid_path);
@@ -1228,6 +1354,7 @@ impl FirecrackerRuntime {
         Ok(())
     }
 
+    #[cfg(test)]
     fn configure_new_vm(
         &self,
         socket_path: &Path,
@@ -1235,14 +1362,32 @@ impl FirecrackerRuntime {
         vsock_path: &Path,
         spec: &SandboxSpec,
     ) -> Result<FirecrackerSession, FirecrackerRuntimeError> {
+        let settings = self.resolve_vm_settings(&SandboxPolicy::default());
+        self.configure_new_vm_with_settings(
+            socket_path,
+            writable_rootfs,
+            vsock_path,
+            spec,
+            &settings,
+        )
+    }
+
+    fn configure_new_vm_with_settings(
+        &self,
+        socket_path: &Path,
+        writable_rootfs: &Path,
+        vsock_path: &Path,
+        spec: &SandboxSpec,
+        settings: &EffectiveVmSettings,
+    ) -> Result<FirecrackerSession, FirecrackerRuntimeError> {
         let stream = self.wait_for_socket(socket_path)?;
         let mut session = FirecrackerClient::new(socket_path)
             .session_with_stream(stream)
             .map_err(FirecrackerRuntimeError::Api)?;
         session
             .put_boot_source(&BootSource {
-                kernel_image_path: self.config.kernel_image.display().to_string(),
-                boot_args: self.config.boot_args.clone(),
+                kernel_image_path: settings.kernel_image.display().to_string(),
+                boot_args: settings.boot_args.clone(),
                 initrd_path: None,
             })
             .map_err(FirecrackerRuntimeError::Api)?;
@@ -1259,7 +1404,7 @@ impl FirecrackerRuntime {
                 vcpu_count: spec.vcpu_count,
                 mem_size_mib: spec.memory_mib,
                 smt: Some(false),
-                track_dirty_pages: Some(self.config.incremental_snapshots),
+                track_dirty_pages: Some(settings.track_dirty_pages),
             })
             .map_err(FirecrackerRuntimeError::Api)?;
         session
@@ -1269,10 +1414,16 @@ impl FirecrackerRuntime {
                 uds_path: vsock_path.display().to_string(),
             })
             .map_err(FirecrackerRuntimeError::Api)?;
-        if let Some(balloon) = &self.config.balloon {
-            session
-                .put_balloon(balloon)
-                .map_err(FirecrackerRuntimeError::Api)?;
+        if let Some(balloon) = &settings.balloon {
+            let mut clamped = balloon.clone();
+            if clamped.amount_mib >= spec.memory_mib {
+                clamped.amount_mib = spec.memory_mib.saturating_sub(64).min(spec.memory_mib / 2);
+            }
+            if clamped.amount_mib > 0 || clamped.free_page_reporting == Some(true) {
+                session
+                    .put_balloon(&clamped)
+                    .map_err(FirecrackerRuntimeError::Api)?;
+            }
         }
         session.start().map_err(FirecrackerRuntimeError::Api)?;
         Ok(session)
@@ -1286,6 +1437,7 @@ impl RuntimeControl for FirecrackerRuntime {
         self.launch_with_policy(id, spec, &SandboxPolicy::default())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn launch_with_policy(
         &mut self,
         id: &SandboxId,
@@ -1295,6 +1447,39 @@ impl RuntimeControl for FirecrackerRuntime {
         validate_path_component(id.as_str())?;
         if self.sandboxes.contains_key(id) || self.evicted_paused.contains_key(id) {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
+        }
+        let settings = self.resolve_vm_settings(policy);
+        if let Some(golden) = &settings.golden_snapshot {
+            let golden_ref = CheckpointRef::from_source(
+                golden.source_sandbox.clone(),
+                golden.checkpoint_id.clone(),
+            );
+            let started_at = Instant::now();
+            match self.restore_with_policy(id, &golden_ref, policy) {
+                Ok(()) => {
+                    if let Some(record) = self.sandboxes.get_mut(id) {
+                        record.spec = Some(spec.clone());
+                    }
+                    emit_checkpoint_timing(
+                        id.as_str(),
+                        golden.checkpoint_id.as_str(),
+                        "golden_clone",
+                        started_at.elapsed(),
+                    );
+                    return Ok(());
+                }
+                Err(FirecrackerRuntimeError::Storage(
+                    StorageError::ManifestNotFound { .. } | StorageError::ObjectNotFound(_),
+                )) => {
+                    eprintln!(
+                        "mabox golden snapshot missing sandbox_id={} golden={}/{} fallback=cold-boot",
+                        id.as_str(),
+                        golden.source_sandbox,
+                        golden.checkpoint_id
+                    );
+                }
+                Err(error) => return Err(error),
+            }
         }
         let rootfs = Path::new(&spec.image_ref);
         if !rootfs.is_absolute() {
@@ -1352,8 +1537,13 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
-        let session = match self.configure_new_vm(&socket_path, &writable_rootfs, &vsock_path, spec)
-        {
+        let session = match self.configure_new_vm_with_settings(
+            &socket_path,
+            &writable_rootfs,
+            &vsock_path,
+            spec,
+            &settings,
+        ) {
             Ok(session) => session,
             Err(error) => {
                 Self::cleanup_failed_child(&mut child, &socket_path);
@@ -1374,6 +1564,8 @@ impl RuntimeControl for FirecrackerRuntime {
                 base_layer: base_blob.digest,
                 writable_rootfs,
                 memory_file: None,
+                owns_memory_file: false,
+                uffd_server: None,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path,
@@ -1423,6 +1615,13 @@ impl RuntimeControl for FirecrackerRuntime {
 
     fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
         validate_path_component(checkpoint.id.as_str())?;
+        let settings = {
+            let record = self
+                .sandboxes
+                .get(id)
+                .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+            self.resolve_vm_settings(&record.policy)
+        };
         let staging_dir = self.sandbox_dir(id).join("staging");
         fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
         let snapshot_path = staging_dir.join(format!("{}.snapshot.tmp", checkpoint.id));
@@ -1432,7 +1631,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 .sandboxes
                 .get_mut(id)
                 .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
-            let incremental = self.config.incremental_snapshots && record.last_checkpoint.is_some();
+            let incremental = settings.track_dirty_pages && record.last_checkpoint.is_some();
             let snapshot_started_at = Instant::now();
             let snapshot_result = record
                 .session
@@ -1516,7 +1715,7 @@ impl RuntimeControl for FirecrackerRuntime {
         let _ = fs::remove_file(&snapshot_path);
         let _ = fs::remove_file(&mem_file_path);
         snapshot_result?;
-        if self.config.evict_on_pause {
+        if settings.evict_on_pause {
             self.evict_paused_sandbox(id, checkpoint)?;
         }
         Ok(())
@@ -1578,26 +1777,28 @@ impl RuntimeControl for FirecrackerRuntime {
             let _ = fs::remove_file(sandbox_dir.join("policy.json"));
             return Err(error);
         }
+        let settings = self.resolve_vm_settings(policy);
         let mut lazy_memory_provider = None;
         let mut lazy_memory_lease = None;
+        let mut uffd_server: Option<UffdServerHandle> = None;
+        let mut mem_file_path: Option<PathBuf> = None;
+        let mut owns_memory_file = false;
+        let mut memory_backend_type = MemoryBackendType::File;
+        let mut memory_backend_path: Option<PathBuf> = None;
+        let mut remaining_prepared = Some(prepared);
+
         let memory_materialization_started_at = Instant::now();
-        let finish_materialized = |prepared| {
-            let path = sandbox_dir.join("restore.mem");
-            self.storage
-                .finish_prepared_checkpoint_to(prepared, &path)
-                .map(|_| path)
-                .map_err(FirecrackerRuntimeError::Storage)
-        };
         let lazy_memory_ready = probe_lazy_memory_capabilities().lazy_restore_ready();
-        let mem_file_path = if let Some(socket_path) = self
+        if let Some(socket_path) = self
             .config
             .lazy_memory_socket
             .clone()
             .filter(|_| lazy_memory_ready)
+            && let Some(prepared_ref) = remaining_prepared.as_ref()
         {
             let provider =
                 UnixLazyMemoryProvider::new(socket_path, self.config.lazy_memory_timeout);
-            match provider.acquire(id.as_str(), checkpoint.id.as_str(), &prepared.manifest) {
+            match provider.acquire(id.as_str(), checkpoint.id.as_str(), &prepared_ref.manifest) {
                 Ok(lease) => {
                     eprintln!(
                         "mabox lazy memory acquired sandbox_id={} checkpoint_id={} lease_id={} backend={}",
@@ -1606,44 +1807,113 @@ impl RuntimeControl for FirecrackerRuntime {
                         lease.lease_id,
                         lease.backend_path.display()
                     );
+                    memory_backend_path = Some(lease.backend_path.clone());
+                    memory_backend_type = MemoryBackendType::File;
                     lazy_memory_provider = Some(provider);
                     lazy_memory_lease = Some(lease);
-                    None
+                    remaining_prepared = None;
                 }
                 Err(error) => {
                     eprintln!(
-                        "mabox lazy memory unavailable sandbox_id={} checkpoint_id={} fallback=materialized error={error}",
+                        "mabox lazy memory unavailable sandbox_id={} checkpoint_id={} fallback=uffd-or-file error={error}",
                         id.as_str(),
                         checkpoint.id.as_str()
                     );
-                    Some(finish_materialized(prepared)?)
                 }
             }
-        } else {
-            if self.config.lazy_memory_socket.is_some() && !lazy_memory_ready {
-                eprintln!(
-                    "mabox lazy memory unavailable sandbox_id={} checkpoint_id={} fallback=materialized reason=host-capability-miss",
-                    id.as_str(),
-                    checkpoint.id.as_str()
-                );
+        } else if self.config.lazy_memory_socket.is_some() && !lazy_memory_ready {
+            eprintln!(
+                "mabox lazy memory unavailable sandbox_id={} checkpoint_id={} fallback=uffd-or-file reason=host-capability-miss",
+                id.as_str(),
+                checkpoint.id.as_str()
+            );
+        }
+
+        if let Some(prepared_ref) = remaining_prepared.as_ref()
+            && settings.prefer_uffd
+            && mabox_uffd::is_supported()
+        {
+            let view = match self
+                .storage
+                .open_memory_snapshot_view(&prepared_ref.manifest)
+            {
+                Ok(view) => view,
+                Err(error) => {
+                    if let Some(prepared_to_abort) = remaining_prepared.take() {
+                        let _ = self.storage.abort_prepared_checkpoint(&prepared_to_abort);
+                    }
+                    self.cleanup_writable_rootfs(&writable_rootfs);
+                    return Err(FirecrackerRuntimeError::Storage(error));
+                }
+            };
+            let uffd_socket = sandbox_dir.join("uffd.sock");
+            let uffd_config = UffdServerConfig {
+                prefetch_pages: self.config.uffd_prefetch_pages,
+                ..UffdServerConfig::default()
+            };
+            let layer_count = view.layer_count();
+            let extent_count = view.extent_count();
+            match UffdMemoryServer::spawn(
+                &uffd_socket,
+                Arc::new(SnapshotPageSource { view }),
+                uffd_config,
+            ) {
+                Ok(handle) => {
+                    eprintln!(
+                        "mabox uffd active sandbox_id={} checkpoint_id={} socket={} layers={} extents={} prefetch_pages={}",
+                        id.as_str(),
+                        checkpoint.id.as_str(),
+                        handle.socket_path().display(),
+                        layer_count,
+                        extent_count,
+                        uffd_config.clamped_prefetch_pages()
+                    );
+                    memory_backend_path = Some(handle.socket_path().to_path_buf());
+                    memory_backend_type = MemoryBackendType::Uffd;
+                    uffd_server = Some(handle);
+                    remaining_prepared = None;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "mabox uffd unavailable sandbox_id={} checkpoint_id={} fallback=file error={error}",
+                        id.as_str(),
+                        checkpoint.id.as_str()
+                    );
+                }
             }
-            Some(finish_materialized(prepared)?)
-        };
+        }
+
+        if let Some(prepared) = remaining_prepared.take() {
+            if prepared.manifest.memory_layers.is_empty() {
+                let restored = self
+                    .storage
+                    .resolve_prepared_full_memory_readonly(prepared)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+                memory_backend_path = Some(restored.memory_path.clone());
+                mem_file_path = Some(restored.memory_path);
+                owns_memory_file = false;
+            } else {
+                let path = sandbox_dir.join("restore.mem");
+                self.storage
+                    .finish_prepared_checkpoint_ephemeral_to(prepared, &path)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+                memory_backend_path = Some(path.clone());
+                mem_file_path = Some(path);
+                owns_memory_file = true;
+            }
+            memory_backend_type = MemoryBackendType::File;
+        }
         emit_checkpoint_timing(
             id.as_str(),
             checkpoint.id.as_str(),
             "restore_memory",
             memory_materialization_started_at.elapsed(),
         );
-        let memory_backend_path = lazy_memory_lease
-            .as_ref()
-            .map(|lease| lease.backend_path.clone())
-            .or_else(|| mem_file_path.clone())
-            .ok_or_else(|| {
-                FirecrackerRuntimeError::LazyMemory(LazyMemoryProviderError::InvalidResponse(
-                    "lazy provider did not return a memory backend".to_owned(),
-                ))
-            })?;
+        let memory_backend_path = memory_backend_path.ok_or_else(|| {
+            FirecrackerRuntimeError::LazyMemory(LazyMemoryProviderError::InvalidResponse(
+                "memory restore did not produce a backend path".to_owned(),
+            ))
+        })?;
         let socket_path = sandbox_dir.join("firecracker.sock");
         let vsock_path = sandbox_dir.join("guest.vsock");
         let pid_path = sandbox_dir.join("firecracker.pid");
@@ -1660,29 +1930,37 @@ impl RuntimeControl for FirecrackerRuntime {
         {
             Ok(child) => child,
             Err(error) => {
+                if let Some(mut uffd) = uffd_server.take() {
+                    uffd.shutdown();
+                }
                 if let (Some(provider), Some(lease)) =
                     (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
                 {
                     let _ = provider.release(lease);
                 }
                 let _ = self.storage.unpin_owner(id.as_str());
-                if let Some(memory_file) = &mem_file_path {
+                if owns_memory_file && let Some(memory_file) = &mem_file_path {
                     let _ = fs::remove_file(memory_file);
                 }
+                self.cleanup_writable_rootfs(&writable_rootfs);
                 return Err(FirecrackerRuntimeError::Io(error));
             }
         };
         if let Err(error) = fs::write(&pid_path, child.id().to_string()) {
             Self::cleanup_failed_child(&mut child, &socket_path);
+            if let Some(mut uffd) = uffd_server.take() {
+                uffd.shutdown();
+            }
             if let (Some(provider), Some(lease)) =
                 (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
             {
                 let _ = provider.release(lease);
             }
             let _ = self.storage.unpin_owner(id.as_str());
-            if let Some(memory_file) = &mem_file_path {
+            if owns_memory_file && let Some(memory_file) = &mem_file_path {
                 let _ = fs::remove_file(memory_file);
             }
+            self.cleanup_writable_rootfs(&writable_rootfs);
             return Err(FirecrackerRuntimeError::Io(error));
         }
         let restore_started_at = Instant::now();
@@ -1695,9 +1973,9 @@ impl RuntimeControl for FirecrackerRuntime {
                     snapshot_path: snapshot_path.display().to_string(),
                     mem_backend: MemoryBackend {
                         backend_path: memory_backend_path.display().to_string(),
-                        backend_type: MemoryBackendType::File,
+                        backend_type: memory_backend_type,
                     },
-                    track_dirty_pages: Some(self.config.incremental_snapshots),
+                    track_dirty_pages: Some(settings.track_dirty_pages),
                     resume_vm: Some(false),
                     vsock_override: Some(VsockOverride {
                         uds_path: vsock_path.display().to_string(),
@@ -1723,13 +2001,17 @@ impl RuntimeControl for FirecrackerRuntime {
                     checkpoint.id.as_str()
                 );
                 Self::cleanup_failed_child(&mut child, &socket_path);
+                if let Some(mut uffd) = uffd_server.take() {
+                    emit_uffd_stats(id.as_str(), "restore_failed", uffd.stats());
+                    uffd.shutdown();
+                }
                 if let (Some(provider), Some(lease)) =
                     (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
                 {
                     let _ = provider.release(lease);
                 }
                 let _ = self.storage.unpin_owner(id.as_str());
-                if let Some(memory_file) = &mem_file_path {
+                if owns_memory_file && let Some(memory_file) = &mem_file_path {
                     let _ = fs::remove_file(memory_file);
                 }
                 let _ = fs::remove_file(&pid_path);
@@ -1749,6 +2031,8 @@ impl RuntimeControl for FirecrackerRuntime {
                 base_layer,
                 writable_rootfs,
                 memory_file: mem_file_path,
+                owns_memory_file,
+                uffd_server,
                 lazy_memory_provider,
                 lazy_memory_lease,
                 pid_path,
@@ -1829,6 +2113,10 @@ impl RuntimeControl for FirecrackerRuntime {
                 record.child.kill().map_err(FirecrackerRuntimeError::Io)?;
                 record.child.wait().map_err(FirecrackerRuntimeError::Io)?;
             }
+            if let Some(mut uffd) = record.uffd_server.take() {
+                emit_uffd_stats(id.as_str(), "destroy", uffd.stats());
+                uffd.shutdown();
+            }
         }
         if let Some(record) = self.sandboxes.get(id)
             && let (Some(provider), Some(lease)) = (
@@ -1850,7 +2138,9 @@ impl RuntimeControl for FirecrackerRuntime {
         remove_file_if_exists(&record.socket_path).map_err(FirecrackerRuntimeError::Io)?;
         let sandbox_dir = self.sandbox_dir(id);
         let _ = remove_file_if_exists(&sandbox_dir.join("guest.vsock"));
-        if let Some(memory_file) = record.memory_file {
+        if record.owns_memory_file
+            && let Some(memory_file) = record.memory_file
+        {
             let _ = remove_file_if_exists(&memory_file);
         }
         let _ = remove_file_if_exists(&record.pid_path);
@@ -1865,6 +2155,21 @@ fn emit_checkpoint_timing(sandbox_id: &str, checkpoint_id: &str, phase: &str, el
         eprintln!(
             "mabox_checkpoint_timing sandbox_id={sandbox_id} checkpoint_id={checkpoint_id} phase={phase} elapsed_ms={}",
             elapsed.as_secs_f64() * 1000.0
+        );
+    }
+}
+
+fn emit_uffd_stats(sandbox_id: &str, phase: &str, stats: UffdStatsSnapshot) {
+    if std::env::var_os("MABOX_CHECKPOINT_TIMING").is_some() {
+        eprintln!(
+            "mabox_uffd_stats sandbox_id={sandbox_id} phase={phase} faults_total={} pages_copied={} pages_zeroed={} prefetch_pages={} remove_events={} already_mapped={} errors={}",
+            stats.faults_total,
+            stats.pages_copied,
+            stats.pages_zeroed,
+            stats.prefetch_pages,
+            stats.remove_events,
+            stats.already_mapped,
+            stats.errors
         );
     }
 }
@@ -3964,6 +4269,8 @@ mod tests {
                 base_layer: base_blob.digest,
                 writable_rootfs: writable.path.clone(),
                 memory_file: Some(memory_file.clone()),
+                owns_memory_file: true,
+                uffd_server: None,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path,
@@ -4102,6 +4409,8 @@ mod tests {
                 base_layer: base_blob.digest,
                 writable_rootfs: writable.path.clone(),
                 memory_file: None,
+                owns_memory_file: false,
+                uffd_server: None,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path: pid_path.clone(),

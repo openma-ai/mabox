@@ -1729,6 +1729,7 @@ dependencies = [
  "mabox-firecracker",
  "mabox-protocol",
  "mabox-storage",
+ "mabox-uffd",
  "nix",
  "papaya",
  "serde",
@@ -1760,6 +1761,16 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "zstd",
+]
+
+[[package]]
+name = "mabox-uffd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

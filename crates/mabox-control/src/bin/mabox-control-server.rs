@@ -33,9 +33,9 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use mabox_control::{
     ControlError, ControlPlane, ControlStore, CreateRequest, DesiredState, ExecRequest, FileStore,
-    IdempotencyKey, LsmDurability, LsmStore, NodeCommandKind, NodeEvent, NodeExecResult, NodeId,
-    NodeSpec, NormalizedPostgresStore, OperationKind, PostgresStore, PruneStats, SandboxKey,
-    SandboxPolicy,
+    IdempotencyKey, LsmDurability, LsmStore, NetworkPolicy, NodeCommandKind, NodeEvent,
+    NodeExecResult, NodeId, NodeSpec, NormalizedPostgresStore, OperationKind, PostgresStore,
+    ProfileCatalog, PruneStats, RuntimeProfile, SandboxKey, SandboxPolicy,
 };
 use mabox_core::{SandboxId, SandboxState};
 use papaya::HashMap as LockFreeMap;
@@ -196,9 +196,11 @@ enum CommandRequest {
     Create {
         tenant: String,
         sandbox: String,
-        spec: NodeSpec,
+        spec: Box<NodeSpec>,
         #[serde(default)]
-        policy: SandboxPolicy,
+        policy: Box<SandboxPolicy>,
+        #[serde(default)]
+        profile: Option<String>,
         idempotency_key: String,
         now_unix_ms: u64,
     },
@@ -583,6 +585,28 @@ struct ServerConfig {
     reaper_interval_ms: u64,
     retention_audit_ms: Option<u64>,
     retention_ops_ms: Option<u64>,
+    profiles: ProfileCatalog,
+}
+
+#[derive(Serialize)]
+struct ProfilesView<'a> {
+    profiles: Vec<&'a RuntimeProfile>,
+}
+
+fn merge_create_profile(
+    top_level: Option<String>,
+    policy: &mut SandboxPolicy,
+) -> Result<(), ControlError> {
+    match (top_level, policy.profile.as_deref()) {
+        (Some(top), Some(in_policy)) if top != in_policy => Err(ControlError::InvalidSpec(
+            format!("conflicting runtime profile: {top:?} vs policy.profile {in_policy:?}"),
+        )),
+        (Some(top), None) => {
+            policy.profile = Some(top);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 impl ServerConfig {
@@ -610,10 +634,11 @@ impl ServerConfig {
             reaper_interval_ms: 0,
             retention_audit_ms: None,
             retention_ops_ms: None,
+            profiles: ProfileCatalog::builtin(),
         }
     }
 
-    fn apply_env_cost_controls(&mut self) {
+    fn apply_env_cost_controls(&mut self) -> Result<(), ControlError> {
         self.max_vcpu = env_u8("MABOX_MAX_VCPU").filter(|&v| v > 0);
         self.max_memory_mib = env_u32("MABOX_MAX_MEMORY_MIB").filter(|&v| v > 0);
         self.max_hard_ttl_ms = env_u64("MABOX_MAX_HARD_TTL_MS").filter(|&v| v > 0);
@@ -628,18 +653,55 @@ impl ServerConfig {
             env_u64("MABOX_REAPER_INTERVAL_MS").unwrap_or(DEFAULT_REAPER_INTERVAL_MS);
         self.retention_audit_ms = env_u64("MABOX_RETENTION_AUDIT_MS").filter(|&v| v > 0);
         self.retention_ops_ms = env_u64("MABOX_RETENTION_OPS_MS").filter(|&v| v > 0);
+        self.profiles = ProfileCatalog::from_env()?;
+        Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_defaults_and_validate_create(
         &self,
         spec: &mut NodeSpec,
         policy: &mut SandboxPolicy,
     ) -> Result<(), ControlError> {
+        let active_profile = if let Some(profile_name) = policy.profile.as_deref() {
+            let profile = self.profiles.get(profile_name).ok_or_else(|| {
+                ControlError::InvalidSpec(format!("unknown runtime profile: {profile_name}"))
+            })?;
+            Some(profile)
+        } else {
+            None
+        };
+        if let Some(profile) = active_profile {
+            if spec.image_ref.trim().is_empty()
+                && let Some(rootfs) = &profile.rootfs_ref
+            {
+                spec.image_ref.clone_from(rootfs);
+            }
+            if spec.hard_ttl_ms.is_none()
+                && let Some(default_hard_ttl_ms) = profile.default_hard_ttl_ms
+            {
+                spec.hard_ttl_ms = Some(default_hard_ttl_ms);
+            }
+            if !policy.autopause.enabled
+                && let Some(default_idle_ms) = profile.default_autopause_idle_ttl_ms
+            {
+                policy.autopause.enabled = true;
+                policy.autopause.idle_ttl_ms = default_idle_ms;
+            }
+            if policy.network == NetworkPolicy::default()
+                && let Some(default_egress) = profile.default_network_egress
+            {
+                policy.network.default_egress = default_egress;
+            }
+        }
         if self.cloud_only {
-            let expected = self.artifact_rootfs.to_string_lossy();
-            if spec.image_ref != expected {
+            let default_rootfs = self.artifact_rootfs.to_string_lossy();
+            let profile_rootfs = active_profile.and_then(|p| p.rootfs_ref.as_deref());
+            let allowed = spec.image_ref == default_rootfs
+                || profile_rootfs.is_some_and(|allowed_rootfs| spec.image_ref == allowed_rootfs);
+            if !allowed {
                 return Err(ControlError::InvalidSpec(format!(
-                    "cloud profile only accepts the controlled artifact rootfs {expected}"
+                    "cloud profile only accepts the controlled artifact rootfs {default_rootfs}"
                 )));
             }
         }
@@ -653,6 +715,24 @@ impl ServerConfig {
         {
             policy.autopause.enabled = true;
             policy.autopause.idle_ttl_ms = default_idle_ms;
+        }
+        if let Some(profile) = active_profile {
+            if let Some(max_vcpu) = profile.max_vcpu_count
+                && spec.vcpu_count > max_vcpu
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "requested vcpu_count {} exceeds profile {} ceiling {max_vcpu}",
+                    spec.vcpu_count, profile.name
+                )));
+            }
+            if let Some(max_mem) = profile.max_memory_mib
+                && spec.memory_mib > max_mem
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "requested memory_mib {} exceeds profile {} ceiling {max_mem}",
+                    spec.memory_mib, profile.name
+                )));
+            }
         }
         if let Some(max_vcpu) = self.max_vcpu
             && spec.vcpu_count > max_vcpu
@@ -825,7 +905,9 @@ impl ControlServer {
         config.require_api_token = require_database;
         config.node_registration_token = node_registration_token;
         config.require_node_registration_token = require_database;
-        config.apply_env_cost_controls();
+        config
+            .apply_env_cost_controls()
+            .map_err(|error| error.to_string())?;
 
         let lsm_dir = env::var_os("MABOX_LSM_DIR").map(PathBuf::from);
         Self::build_with_config(
@@ -1040,6 +1122,14 @@ impl ControlServer {
         {
             return HttpResponse::error(401, "invalid control API token");
         }
+        if method == "GET" && path == "/v1/profiles" {
+            return HttpResponse::json(
+                200,
+                ProfilesView {
+                    profiles: self.config.profiles.list(),
+                },
+            );
+        }
         match &self.backend {
             ServerBackend::NormalizedPostgres(store) => {
                 dispatch_normalized_async(store, &self.config, &self.runtime, method, path, body)
@@ -1073,6 +1163,14 @@ impl ControlServer {
             && !self.config.api_token_valid(authorization)
         {
             return HttpResponse::error(401, "invalid control API token");
+        }
+        if method == "GET" && path == "/v1/profiles" {
+            return HttpResponse::json(
+                200,
+                ProfilesView {
+                    profiles: self.config.profiles.list(),
+                },
+            );
         }
         match &self.backend {
             ServerBackend::Lsm(store) => {
@@ -1327,14 +1425,16 @@ async fn command_normalized_async(
             sandbox,
             mut spec,
             policy,
+            profile,
             idempotency_key,
             now_unix_ms,
         } => {
-            let mut policy = if policy == SandboxPolicy::default() {
+            let mut policy = if *policy == SandboxPolicy::default() {
                 spec.policy.clone()
             } else {
-                policy
+                *policy
             };
+            merge_create_profile(profile, &mut policy)?;
             config.apply_defaults_and_validate_create(&mut spec, &mut policy)?;
             if config.max_sandboxes_per_tenant.is_some() {
                 let active = store.active_sandbox_count_async(&tenant).await?;
@@ -1926,14 +2026,16 @@ fn command_lsm(
             sandbox,
             mut spec,
             policy,
+            profile,
             idempotency_key,
             now_unix_ms,
         } => {
-            let mut policy = if policy == SandboxPolicy::default() {
+            let mut policy = if *policy == SandboxPolicy::default() {
                 spec.policy.clone()
             } else {
-                policy
+                *policy
             };
+            merge_create_profile(profile, &mut policy)?;
             config.apply_defaults_and_validate_create(&mut spec, &mut policy)?;
             if config.max_sandboxes_per_tenant.is_some() {
                 config.check_tenant_quota(&tenant, store.active_sandbox_count(&tenant))?;
@@ -2346,14 +2448,16 @@ impl LegacyWorker {
                 sandbox,
                 mut spec,
                 policy,
+                profile,
                 idempotency_key,
                 now_unix_ms,
             } => {
-                let mut policy = if policy == SandboxPolicy::default() {
+                let mut policy = if *policy == SandboxPolicy::default() {
                     spec.policy.clone()
                 } else {
-                    policy
+                    *policy
                 };
+                merge_create_profile(profile, &mut policy)?;
                 self.config
                     .apply_defaults_and_validate_create(&mut spec, &mut policy)?;
                 if self.config.max_sandboxes_per_tenant.is_some() {
@@ -3509,6 +3613,168 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "long-poll should wake immediately on assign, took {elapsed:?}"
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&lsm_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn profiles_endpoint_and_profile_admission_guardrails_work() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let state_path = std::env::temp_dir().join(format!(
+            "mabox-profiles-lsm-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let lsm_dir = super::derive_lsm_dir(&state_path);
+        let mut config = super::ServerConfig::from_mode(true, Some(PathBuf::from("/rootfs.ext4")));
+        config.profiles = super::ProfileCatalog::from_json_overlay(
+            r#"[{
+                "name": "custom-py",
+                "rootfs_ref": "/artifacts/py.ext4",
+                "default_vcpu_count": 1,
+                "default_memory_mib": 256,
+                "max_vcpu_count": 2,
+                "max_memory_mib": 512,
+                "default_hard_ttl_ms": 120000,
+                "track_dirty_pages": false,
+                "evict_on_pause": true,
+                "prefer_uffd": true
+            }]"#,
+        )
+        .expect("overlay");
+
+        let server = ControlServer::build_with_config(
+            state_path,
+            Some(lsm_dir.clone()),
+            None,
+            DatabaseSchema::Lsm,
+            false,
+            config,
+        )
+        .expect("profile server");
+
+        // GET /v1/profiles returns built-ins plus custom overlay.
+        let list_resp = server
+            .dispatch_async("GET", "/v1/profiles", None, &[])
+            .await;
+        assert_eq!(list_resp.status, 200);
+        let list_json: serde_json::Value =
+            serde_json::from_slice(&list_resp.body).expect("profiles json");
+        let profiles = list_json["profiles"].as_array().expect("profiles array");
+        assert!(profiles.len() >= 6);
+        assert!(profiles.iter().any(|p| p["name"] == "micro-tool"));
+        assert!(profiles.iter().any(|p| p["name"] == "custom-py"));
+
+        // Unknown profile is rejected.
+        let bad_profile = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-prof",
+            "sandbox": "sb-bad",
+            "profile": "nonexistent",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "idem-bad-prof",
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &bad_profile)
+                .await
+                .status,
+            400
+        );
+
+        // micro-tool enforces max_memory_mib=512 ceiling, applies 5-min default hard_ttl,
+        // and defaults network egress to Deny.
+        let over_mem = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-prof",
+            "sandbox": "sb-over",
+            "profile": "micro-tool",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 1024,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "idem-over-mem",
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &over_mem)
+                .await
+                .status,
+            400
+        );
+
+        let micro_ok = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-prof",
+            "sandbox": "sb-micro",
+            "profile": "micro-tool",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "idem-micro-ok",
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        let resp = server
+            .dispatch_async("POST", "/v1/command", None, &micro_ok)
+            .await;
+        assert_eq!(resp.status, 200);
+        let created: serde_json::Value = serde_json::from_slice(&resp.body).expect("json");
+        assert_eq!(created["sandbox"]["policy"]["profile"], "micro-tool");
+        assert_eq!(
+            created["sandbox"]["policy"]["network"]["default_egress"],
+            "Deny"
+        );
+        assert_eq!(
+            created["sandbox"]["lease"]["hard_deadline_unix_ms"],
+            301_000
+        );
+
+        // Cloud mode accepts custom-py allowlisted rootfs `/artifacts/py.ext4`
+        // (and fills it when image_ref is empty), while still blocking arbitrary paths.
+        let custom_ok = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-prof",
+            "sandbox": "sb-py",
+            "profile": "custom-py",
+            "spec": {
+                "image_ref": "",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "idem-py-ok",
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        let resp = server
+            .dispatch_async("POST", "/v1/command", None, &custom_ok)
+            .await;
+        assert_eq!(resp.status, 200);
+        let py_created: serde_json::Value = serde_json::from_slice(&resp.body).expect("json");
+        assert_eq!(py_created["sandbox"]["image_ref"], "/artifacts/py.ext4");
+        assert_eq!(
+            py_created["sandbox"]["lease"]["hard_deadline_unix_ms"],
+            121_000
         );
 
         drop(server);

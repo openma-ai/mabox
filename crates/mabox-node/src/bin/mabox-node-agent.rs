@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use mabox_control::{
-    NodeApplyRequest, NodeEvent, NodeExecResult, NodeWireMessage, SandboxStateWire,
+    NodeApplyRequest, NodeEvent, NodeExecResult, NodeWireMessage, ProfileCatalog, SandboxStateWire,
     read_node_frame, write_node_frame,
 };
 use mabox_core::{SandboxSpec, SandboxState};
@@ -27,6 +27,7 @@ use mabox_storage::{
     CompressedObjectStore, FilesystemObjectStore, GcsObjectStore, ObjectArtifactBackend,
     S3ObjectStore,
 };
+use mabox_uffd::{DEFAULT_PREFETCH_PAGES, is_supported as uffd_is_supported};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -93,10 +94,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let capabilities = require_firecracker_host()?;
             let lazy = probe_lazy_memory_capabilities();
             println!(
-                "{{\"kvm\":{},\"vsock\":{},\"tun\":{},\"lazy_memory\":{{\"ublk\":{},\"io_uring\":{},\"soft_dirty\":{},\"process_vm_readv\":{},\"nvme\":{}}}}}",
+                "{{\"kvm\":{},\"vsock\":{},\"tun\":{},\"uffd\":{},\"lazy_memory\":{{\"ublk\":{},\"io_uring\":{},\"soft_dirty\":{},\"process_vm_readv\":{},\"nvme\":{}}}}}",
                 capabilities.kvm,
                 capabilities.vsock,
                 capabilities.tun,
+                uffd_is_supported(),
                 lazy.ublk,
                 lazy.io_uring,
                 lazy.soft_dirty,
@@ -128,7 +130,9 @@ fn serve_stdio() -> Result<(), Box<dyn std::error::Error>> {
     let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
     let state_dir = env::var_os("MABOX_STATE_DIR")
         .map_or_else(|| PathBuf::from("/var/lib/mabox"), PathBuf::from);
-    let runtime = runtime_from_env(runtime_config(firecracker_bin, kernel_image, state_dir))?;
+    let config = runtime_config(firecracker_bin, kernel_image, state_dir)?;
+    let profiles = config.profiles.clone();
+    let runtime = runtime_from_env(config)?;
     runtime.cleanup_orphaned_processes()?;
     let mut node = LoopbackNode::new(mabox_node::NodeAgent::new(runtime));
     let stdin = io::stdin();
@@ -139,7 +143,7 @@ fn serve_stdio() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let response = match serde_json::from_str::<NodeApplyRequest>(&line) {
-            Ok(request) => match validated_spec(&request) {
+            Ok(request) => match validated_spec(&request, &profiles) {
                 Ok(spec) => {
                     match node.apply_with_policy(&request.command, &spec, &request.spec.policy) {
                         Ok(event) => serde_json::to_string(&event)?,
@@ -166,13 +170,15 @@ fn serve_framed_stdio() -> Result<(), Box<dyn std::error::Error>> {
     let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
     let state_dir = env::var_os("MABOX_STATE_DIR")
         .map_or_else(|| PathBuf::from("/var/lib/mabox"), PathBuf::from);
-    let runtime = runtime_from_env(runtime_config(firecracker_bin, kernel_image, state_dir))?;
+    let config = runtime_config(firecracker_bin, kernel_image, state_dir)?;
+    let profiles = config.profiles.clone();
+    let runtime = runtime_from_env(config)?;
     runtime.cleanup_orphaned_processes()?;
     let mut node = LoopbackNode::new(mabox_node::NodeAgent::new(runtime));
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    serve_framed_connection(&mut reader, &mut stdout, &mut node)?;
+    serve_framed_connection(&mut reader, &mut stdout, &mut node, &profiles)?;
     Ok(())
 }
 
@@ -187,7 +193,9 @@ fn serve_tcp() -> Result<(), Box<dyn std::error::Error>> {
     let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
     let state_dir = env::var_os("MABOX_STATE_DIR")
         .map_or_else(|| PathBuf::from("/var/lib/mabox"), PathBuf::from);
-    let runtime = runtime_from_env(runtime_config(firecracker_bin, kernel_image, state_dir))?;
+    let config = runtime_config(firecracker_bin, kernel_image, state_dir)?;
+    let profiles = config.profiles.clone();
+    let runtime = runtime_from_env(config)?;
     runtime.cleanup_orphaned_processes()?;
     let mut node = LoopbackNode::new(mabox_node::NodeAgent::new(runtime));
     let listener = TcpListener::bind(&address)?;
@@ -197,7 +205,8 @@ fn serve_tcp() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("mabox-node-agent accepted node connection from {peer:?}");
         let mut reader = stream.try_clone()?;
         let mut writer = stream;
-        if let Err(error) = serve_framed_connection(&mut reader, &mut writer, &mut node) {
+        if let Err(error) = serve_framed_connection(&mut reader, &mut writer, &mut node, &profiles)
+        {
             eprintln!("mabox-node-agent connection ended with error: {error}");
         }
     }
@@ -260,15 +269,22 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(DEFAULT_LOCAL_GC_INTERVAL_SECS);
     let local_gc_interval =
         (local_gc_interval_secs > 0).then(|| Duration::from_secs(local_gc_interval_secs));
-    eprintln!(
-        "mabox-node-agent control transport ready node_id={node_id} endpoint={control_endpoint} capacity_cpu={capacity_cpu} capacity_memory_mib={capacity_memory_mib} kvm={} vsock={} tun={}",
-        capabilities.kvm, capabilities.vsock, capabilities.tun
-    );
     let firecracker_bin = required_path("MABOX_FIRECRACKER_BIN")?;
     let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
     let state_dir = env::var_os("MABOX_STATE_DIR")
         .map_or_else(|| PathBuf::from("/var/lib/mabox"), PathBuf::from);
-    let runtime = runtime_from_env(runtime_config(firecracker_bin, kernel_image, state_dir))?;
+    let config = runtime_config(firecracker_bin, kernel_image, state_dir)?;
+    let profiles = config.profiles.clone();
+    eprintln!(
+        "mabox-node-agent control transport ready node_id={node_id} endpoint={control_endpoint} capacity_cpu={capacity_cpu} capacity_memory_mib={capacity_memory_mib} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} profiles={}",
+        capabilities.kvm,
+        capabilities.vsock,
+        capabilities.tun,
+        uffd_is_supported(),
+        config.uffd_lazy_memory,
+        profiles.list().len()
+    );
+    let runtime = runtime_from_env(config)?;
     runtime.cleanup_orphaned_processes()?;
     let mut node = LoopbackNode::new(mabox_node::NodeAgent::new(runtime));
     let mut restarted = true;
@@ -305,7 +321,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
                     let command = dispatch.request.command.clone();
-                    let event = match validated_spec(&dispatch.request) {
+                    let event = match validated_spec(&dispatch.request, &profiles) {
                         Ok(spec) => match node.apply_with_policy(
                             &command,
                             &spec,
@@ -392,10 +408,11 @@ fn serve_framed_connection<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
     node: &mut LoopbackNode<mabox_node::FirecrackerRuntime>,
+    profiles: &ProfileCatalog,
 ) -> Result<(), Box<dyn std::error::Error>> {
     while let Some(message) = read_node_frame(reader)? {
         let response = match message {
-            NodeWireMessage::Apply(request) => match validated_spec(&request) {
+            NodeWireMessage::Apply(request) => match validated_spec(&request, profiles) {
                 Ok(spec) => {
                     match node.apply_with_policy(&request.command, &spec, &request.spec.policy) {
                         Ok(event) => NodeWireMessage::Event(event),
@@ -1298,11 +1315,18 @@ fn parse_balloon_config(
     })
 }
 
+fn parse_uffd_prefetch_pages(value: Option<&str>) -> usize {
+    value
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|pages| *pages > 0)
+        .unwrap_or(DEFAULT_PREFETCH_PAGES)
+}
+
 fn runtime_config(
     firecracker_bin: PathBuf,
     kernel_image: PathBuf,
     state_dir: PathBuf,
-) -> FirecrackerRuntimeConfig {
+) -> Result<FirecrackerRuntimeConfig, Box<dyn std::error::Error>> {
     let mut config = FirecrackerRuntimeConfig::new(firecracker_bin, kernel_image, state_dir);
     if let Ok(boot_args) = env::var("MABOX_BOOT_ARGS") {
         config.boot_args = boot_args;
@@ -1313,6 +1337,11 @@ fn runtime_config(
     );
     config.evict_on_pause =
         parse_bool_env_default(env::var("MABOX_EVICT_ON_PAUSE").ok().as_deref(), false);
+    config.uffd_lazy_memory =
+        parse_bool_env_default(env::var("MABOX_UFFD_LAZY_MEMORY").ok().as_deref(), true);
+    config.uffd_prefetch_pages =
+        parse_uffd_prefetch_pages(env::var("MABOX_UFFD_PREFETCH_PAGES").ok().as_deref());
+    config.profiles = ProfileCatalog::from_env()?;
     config.balloon = parse_balloon_config(
         env::var("MABOX_BALLOON_MIB").ok().as_deref(),
         env::var("MABOX_FREE_PAGE_REPORTING").ok().as_deref(),
@@ -1325,7 +1354,7 @@ fn runtime_config(
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0)
         .map_or(config.lazy_memory_timeout, Duration::from_millis);
-    config
+    Ok(config)
 }
 
 fn runtime_from_env(
@@ -1381,25 +1410,39 @@ fn validate_storage_config(
     Ok(())
 }
 
-fn validated_spec(request: &NodeApplyRequest) -> Result<SandboxSpec, String> {
+fn validated_spec(
+    request: &NodeApplyRequest,
+    profiles: &ProfileCatalog,
+) -> Result<SandboxSpec, String> {
     let spec = request.spec.to_spec().map_err(|error| error.to_string())?;
     let cloud_only =
         env::var("MABOX_CLOUD_ONLY").is_ok_and(|value| value.eq_ignore_ascii_case("true"));
-    validate_cloud_image_ref(&spec.image_ref, cloud_only)?;
+    let profile_rootfs = request
+        .spec
+        .policy
+        .profile
+        .as_deref()
+        .and_then(|name| profiles.get(name))
+        .and_then(|profile| profile.rootfs_ref.as_deref());
+    validate_cloud_image_ref(&spec.image_ref, cloud_only, profile_rootfs)?;
     Ok(spec)
 }
 
-fn validate_cloud_image_ref(image_ref: &str, cloud_only: bool) -> Result<(), String> {
+fn validate_cloud_image_ref(
+    image_ref: &str,
+    cloud_only: bool,
+    profile_rootfs: Option<&str>,
+) -> Result<(), String> {
     if !cloud_only {
         return Ok(());
     }
     let expected = env::var("MABOX_ARTIFACT_ROOTFS").unwrap_or_else(|_| "/rootfs.ext4".to_owned());
-    if image_ref != expected {
-        return Err(format!(
-            "cloud-only worker accepts only controlled artifact rootfs {expected}"
-        ));
+    if image_ref == expected || profile_rootfs.is_some_and(|allowed| image_ref == allowed) {
+        return Ok(());
     }
-    Ok(())
+    Err(format!(
+        "cloud-only worker accepts only controlled artifact rootfs {expected} or an allowlisted profile rootfs"
+    ))
 }
 
 fn runtime_from_storage_backend(
@@ -1544,7 +1587,7 @@ fn remote_precompression_enabled() -> bool {
 
 fn print_help() {
     println!(
-        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n\nEnvironment for serve modes\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
+        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n\nEnvironment for serve modes\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
     );
 }
 
@@ -1554,8 +1597,8 @@ mod tests {
         BalloonConfig, ControlClient, DrainReport, FirecrackerRuntimeConfig, IdleBackoff,
         NodePollRequest, drain_active_sandboxes, parse_balloon_config, parse_bool_env_default,
         parse_compression_level, parse_compression_minimum_bytes, parse_meminfo_total_mib,
-        runtime_from_storage_backend, sleep_interruptible, validate_cloud_image_ref,
-        validate_storage_config,
+        parse_uffd_prefetch_pages, runtime_from_storage_backend, sleep_interruptible,
+        validate_cloud_image_ref, validate_storage_config,
     };
     use mabox_core::{SandboxId, SandboxSpec};
     use mabox_node::{
@@ -1815,8 +1858,22 @@ mod tests {
             validate_storage_config(true, "object", Some("file:///tmp/object"), Some("s3"))
                 .is_err()
         );
-        assert!(validate_cloud_image_ref("/etc/passwd", true).is_err());
-        assert!(validate_cloud_image_ref("/rootfs.ext4", true).is_ok());
+        assert!(validate_cloud_image_ref("/etc/passwd", true, None).is_err());
+        assert!(validate_cloud_image_ref("/rootfs.ext4", true, None).is_ok());
+        assert!(
+            validate_cloud_image_ref(
+                "/artifacts/python.ext4",
+                true,
+                Some("/artifacts/python.ext4")
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_cloud_image_ref("/etc/passwd", true, Some("/artifacts/python.ext4")).is_err()
+        );
+        assert_eq!(parse_uffd_prefetch_pages(None), 16);
+        assert_eq!(parse_uffd_prefetch_pages(Some("0")), 16);
+        assert_eq!(parse_uffd_prefetch_pages(Some("32")), 32);
     }
 
     #[test]

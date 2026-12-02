@@ -7,6 +7,9 @@
       "type": "string",
       "enum": ["singleNode", "cloud", "controlOnly"]
     },
+    "profilesJson": {
+      "type": "string"
+    },
     "control": {
       "type": "object",
       "properties": {

@@ -6,7 +6,7 @@
 //! particular transport so the same state machine can run in a cloud service
 //! or in the single-node mode.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
@@ -283,6 +283,11 @@ impl NodeSpec {
 /// Controller-owned semantic policy attached to a sandbox.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
+    /// Optional named workload trimming profile resolved against the active
+    /// [`ProfileCatalog`] (e.g. `micro-tool`, `coding-agent`, `browser-agent`,
+    /// `data-sandbox`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     #[serde(default)]
     pub autopause: AutopausePolicy,
     #[serde(default)]
@@ -293,6 +298,26 @@ pub struct SandboxPolicy {
     pub mounts: Vec<MountSpec>,
 }
 
+/// Validates a workload runtime profile name (`[a-z0-9_-]`, 1..=64 ASCII chars).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when the profile name is empty,
+/// too long, or contains disallowed characters.
+pub fn validate_profile_name(name: &str) -> Result<(), ControlError> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(ControlError::InvalidSpec(format!(
+            "invalid runtime profile name {name:?}: expected 1..=64 ASCII [a-z0-9_-]"
+        )));
+    }
+    Ok(())
+}
+
 impl SandboxPolicy {
     /// Validates controller-owned policy fields before persistence.
     ///
@@ -300,6 +325,9 @@ impl SandboxPolicy {
     ///
     /// Returns an error when a policy field is invalid.
     pub fn validate(&self) -> Result<(), ControlError> {
+        if let Some(profile) = &self.profile {
+            validate_profile_name(profile)?;
+        }
         if self.autopause.enabled && self.autopause.idle_ttl_ms == 0 {
             return Err(ControlError::InvalidSpec(
                 "autopause idle_ttl_ms must be greater than zero".into(),
@@ -416,6 +444,400 @@ pub struct MountSpec {
     pub source: String,
     pub mount_path: String,
     pub read_only: bool,
+}
+
+/// Checkpoint reference identifying a pre-warmed Golden Snapshot template
+/// stored in the node/remote CAS for sub-50ms clone launches.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GoldenSnapshotRef {
+    pub source_sandbox: String,
+    pub checkpoint_id: String,
+}
+
+const fn default_profile_vcpu() -> u8 {
+    1
+}
+
+const fn default_profile_memory_mib() -> u32 {
+    256
+}
+
+const fn default_profile_true() -> bool {
+    true
+}
+
+/// Workload-aware microVM trimming profile describing kernel/rootfs artifacts,
+/// optional Golden Snapshot template, VMM feature flags, resource guardrails,
+/// and required guest kernel capabilities for contract verification.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RuntimeProfile {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Optional allowlisted rootfs path for this profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_ref: Option<String>,
+    /// Optional allowlisted guest kernel (`vmlinux`) path on the worker node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_ref: Option<String>,
+    /// Optional pre-warmed Golden Snapshot checkpoint to clone on `launch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_snapshot: Option<GoldenSnapshotRef>,
+    /// Optional trimmed kernel boot arguments for this workload class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_args: Option<String>,
+    #[serde(default = "default_profile_vcpu")]
+    pub default_vcpu_count: u8,
+    #[serde(default = "default_profile_memory_mib")]
+    pub default_memory_mib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vcpu_count: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_hard_ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_autopause_idle_ttl_ms: Option<u64>,
+    /// Enables KVM dirty-page logging for incremental Diff snapshots.
+    #[serde(default = "default_profile_true")]
+    pub track_dirty_pages: bool,
+    /// Evicts Firecracker process & local ephemeral files after durable pause.
+    #[serde(default = "default_profile_true")]
+    pub evict_on_pause: bool,
+    /// Prefers `userfaultfd` lazy-memory restore when the worker supports it.
+    #[serde(default = "default_profile_true")]
+    pub prefer_uffd: bool,
+    /// Optional virtio-balloon target in MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balloon_mib: Option<u32>,
+    /// Enables virtio-balloon free-page reporting when `balloon_mib` is set.
+    #[serde(default)]
+    pub free_page_reporting: bool,
+    /// Optional default egress action applied when caller leaves default policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_network_egress: Option<NetworkAction>,
+    /// Required guest kernel/runtime capabilities verified by profile probes.
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+}
+
+impl RuntimeProfile {
+    /// Validates every field of a runtime profile definition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when any field violates safety or
+    /// path invariants.
+    pub fn validate(&self) -> Result<(), ControlError> {
+        validate_profile_name(&self.name)?;
+        if self.default_vcpu_count == 0 {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} default_vcpu_count must be > 0",
+                self.name
+            )));
+        }
+        if self.default_memory_mib == 0 {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} default_memory_mib must be > 0",
+                self.name
+            )));
+        }
+        if let Some(max_vcpu) = self.max_vcpu_count
+            && (max_vcpu == 0 || max_vcpu < self.default_vcpu_count)
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} max_vcpu_count must be >= default_vcpu_count",
+                self.name
+            )));
+        }
+        if let Some(max_mem) = self.max_memory_mib
+            && (max_mem == 0 || max_mem < self.default_memory_mib)
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} max_memory_mib must be >= default_memory_mib",
+                self.name
+            )));
+        }
+        if let Some(rootfs) = &self.rootfs_ref
+            && !is_safe_absolute_artifact_path(rootfs)
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} rootfs_ref must be a clean absolute path: {rootfs:?}",
+                self.name
+            )));
+        }
+        if let Some(kernel) = &self.kernel_ref
+            && !is_safe_absolute_artifact_path(kernel)
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} kernel_ref must be a clean absolute path: {kernel:?}",
+                self.name
+            )));
+        }
+        if let Some(golden) = &self.golden_snapshot
+            && (golden.source_sandbox.trim().is_empty()
+                || golden.checkpoint_id.trim().is_empty()
+                || golden.source_sandbox.contains('/')
+                || golden.source_sandbox.contains("..")
+                || golden.checkpoint_id.contains('/')
+                || golden.checkpoint_id.contains(".."))
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} has invalid golden_snapshot reference",
+                self.name
+            )));
+        }
+        if let Some(ttl) = self.default_hard_ttl_ms
+            && ttl == 0
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} default_hard_ttl_ms must be > 0",
+                self.name
+            )));
+        }
+        if let Some(idle) = self.default_autopause_idle_ttl_ms
+            && idle == 0
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} default_autopause_idle_ttl_ms must be > 0",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn is_safe_absolute_artifact_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.starts_with('/')
+        && !path.chars().any(char::is_control)
+        && !path.split('/').any(|part| part == "..")
+}
+
+/// Immutable, lock-free catalog of workload trimming profiles shared by the
+/// control server (admission + guardrails + `/v1/profiles`) and node agent
+/// (kernel/rootfs/VMM/Golden-Snapshot execution).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProfileCatalog {
+    profiles: BTreeMap<String, RuntimeProfile>,
+}
+
+impl Default for ProfileCatalog {
+    fn default() -> Self {
+        Self::builtin()
+    }
+}
+
+impl ProfileCatalog {
+    /// Returns the 5 built-in workload trimming presets (`default`,
+    /// `micro-tool`, `coding-agent`, `browser-agent`, `data-sandbox`).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn builtin() -> Self {
+        let presets = [
+            RuntimeProfile {
+                name: "default".to_owned(),
+                description: "Balanced general-purpose microVM with incremental snapshots, pause eviction, and UFFD lazy restore.".to_owned(),
+                rootfs_ref: None,
+                kernel_ref: None,
+                golden_snapshot: None,
+                boot_args: None,
+                default_vcpu_count: 1,
+                default_memory_mib: 256,
+                max_vcpu_count: None,
+                max_memory_mib: None,
+                default_hard_ttl_ms: None,
+                default_autopause_idle_ttl_ms: None,
+                track_dirty_pages: true,
+                evict_on_pause: true,
+                prefer_uffd: true,
+                balloon_mib: None,
+                free_page_reporting: false,
+                default_network_egress: None,
+                required_capabilities: vec![
+                    "vsock".to_owned(),
+                    "urandom".to_owned(),
+                    "fsync".to_owned(),
+                    "posix_signals".to_owned(),
+                ],
+            },
+            RuntimeProfile {
+                name: "micro-tool".to_owned(),
+                description: "Ultra-fast ephemeral tool/code execution profile: dirty-page tracking disabled, tight 5-minute hard TTL, network egress denied by default.".to_owned(),
+                rootfs_ref: None,
+                kernel_ref: None,
+                golden_snapshot: None,
+                boot_args: None,
+                default_vcpu_count: 1,
+                default_memory_mib: 256,
+                max_vcpu_count: Some(2),
+                max_memory_mib: Some(512),
+                default_hard_ttl_ms: Some(300_000),
+                default_autopause_idle_ttl_ms: None,
+                track_dirty_pages: false,
+                evict_on_pause: true,
+                prefer_uffd: true,
+                balloon_mib: None,
+                free_page_reporting: false,
+                default_network_egress: Some(NetworkAction::Deny),
+                required_capabilities: vec![
+                    "vsock".to_owned(),
+                    "urandom".to_owned(),
+                    "posix_signals".to_owned(),
+                ],
+            },
+            RuntimeProfile {
+                name: "coding-agent".to_owned(),
+                description: "Long-lived coding/SWE agent profile: incremental Diff snapshots, pause eviction, UFFD lazy restore, virtio-balloon memory reclamation, and 10-minute idle autopause.".to_owned(),
+                rootfs_ref: None,
+                kernel_ref: None,
+                golden_snapshot: None,
+                boot_args: None,
+                default_vcpu_count: 2,
+                default_memory_mib: 2048,
+                max_vcpu_count: Some(8),
+                max_memory_mib: Some(16_384),
+                default_hard_ttl_ms: None,
+                default_autopause_idle_ttl_ms: Some(600_000),
+                track_dirty_pages: true,
+                evict_on_pause: true,
+                prefer_uffd: true,
+                balloon_mib: Some(512),
+                free_page_reporting: true,
+                default_network_egress: None,
+                required_capabilities: vec![
+                    "vsock".to_owned(),
+                    "urandom".to_owned(),
+                    "fsync".to_owned(),
+                    "posix_signals".to_owned(),
+                    "mmap".to_owned(),
+                    "inotify".to_owned(),
+                    "loopback_tcp".to_owned(),
+                ],
+            },
+            RuntimeProfile {
+                name: "browser-agent".to_owned(),
+                description: "Headless browser/automation profile: UFFD lazy restore, pause eviction, virtio-balloon with free-page reporting, and 5-minute idle autopause.".to_owned(),
+                rootfs_ref: None,
+                kernel_ref: None,
+                golden_snapshot: None,
+                boot_args: None,
+                default_vcpu_count: 2,
+                default_memory_mib: 2048,
+                max_vcpu_count: Some(4),
+                max_memory_mib: Some(8192),
+                default_hard_ttl_ms: None,
+                default_autopause_idle_ttl_ms: Some(300_000),
+                track_dirty_pages: true,
+                evict_on_pause: true,
+                prefer_uffd: true,
+                balloon_mib: Some(512),
+                free_page_reporting: true,
+                default_network_egress: None,
+                required_capabilities: vec![
+                    "vsock".to_owned(),
+                    "urandom".to_owned(),
+                    "fsync".to_owned(),
+                    "posix_signals".to_owned(),
+                    "mmap".to_owned(),
+                    "shm".to_owned(),
+                ],
+            },
+            RuntimeProfile {
+                name: "data-sandbox".to_owned(),
+                description: "High-memory batch analytics profile: higher vCPU/RAM ceilings, dirty-page tracking disabled to avoid bulk write-page overhead, and 15-minute idle autopause.".to_owned(),
+                rootfs_ref: None,
+                kernel_ref: None,
+                golden_snapshot: None,
+                boot_args: None,
+                default_vcpu_count: 4,
+                default_memory_mib: 4096,
+                max_vcpu_count: Some(16),
+                max_memory_mib: Some(32_768),
+                default_hard_ttl_ms: None,
+                default_autopause_idle_ttl_ms: Some(900_000),
+                track_dirty_pages: false,
+                evict_on_pause: true,
+                prefer_uffd: true,
+                balloon_mib: None,
+                free_page_reporting: false,
+                default_network_egress: None,
+                required_capabilities: vec![
+                    "vsock".to_owned(),
+                    "urandom".to_owned(),
+                    "fsync".to_owned(),
+                    "posix_signals".to_owned(),
+                    "mmap".to_owned(),
+                ],
+            },
+        ];
+        let mut profiles = BTreeMap::new();
+        for profile in presets {
+            profiles.insert(profile.name.clone(), profile);
+        }
+        Self { profiles }
+    }
+
+    /// Parses a JSON array of [`RuntimeProfile`] entries and overlays them on
+    /// top of [`ProfileCatalog::builtin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when JSON parsing or profile
+    /// validation fails.
+    pub fn from_json_overlay(json: &str) -> Result<Self, ControlError> {
+        let trimmed = json.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::builtin());
+        }
+        let overrides: Vec<RuntimeProfile> = serde_json::from_str(trimmed).map_err(|error| {
+            ControlError::InvalidSpec(format!("invalid MABOX_PROFILES_JSON: {error}"))
+        })?;
+        let mut catalog = Self::builtin();
+        for profile in overrides {
+            profile.validate()?;
+            catalog.profiles.insert(profile.name.clone(), profile);
+        }
+        Ok(catalog)
+    }
+
+    /// Loads the catalog from `MABOX_PROFILES_JSON` if set, otherwise returns
+    /// [`ProfileCatalog::builtin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when `MABOX_PROFILES_JSON` is
+    /// malformed or contains an invalid profile.
+    pub fn from_env() -> Result<Self, ControlError> {
+        match std::env::var("MABOX_PROFILES_JSON") {
+            Ok(raw) if !raw.trim().is_empty() => Self::from_json_overlay(&raw),
+            _ => Ok(Self::builtin()),
+        }
+    }
+
+    /// Looks up one profile by name.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&RuntimeProfile> {
+        self.profiles.get(name)
+    }
+
+    /// Inserts or replaces one validated profile in the catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when validation fails.
+    pub fn upsert(&mut self, profile: RuntimeProfile) -> Result<(), ControlError> {
+        profile.validate()?;
+        self.profiles.insert(profile.name.clone(), profile);
+        Ok(())
+    }
+
+    /// Returns all active profiles sorted by name.
+    #[must_use]
+    pub fn list(&self) -> Vec<&RuntimeProfile> {
+        self.profiles.values().collect()
+    }
 }
 
 /// One command request sent from a control plane to a node agent.
@@ -3703,6 +4125,7 @@ mod tests {
     fn policy_is_durable_and_autopause_is_detectable() {
         let mut plane = ControlPlane::new(MemoryStore::default());
         let policy = SandboxPolicy {
+            profile: None,
             autopause: AutopausePolicy {
                 enabled: true,
                 idle_ttl_ms: 50,
@@ -4519,5 +4942,86 @@ mod tests {
             prepare_postgres_connection("postgresql://mabox@db.example/mabox?sslmode=bogus", None)
                 .expect_err("invalid sslmode should fail");
         assert!(err.to_string().contains("unsupported PostgreSQL sslmode"));
+    }
+
+    #[test]
+    fn runtime_profile_catalog_builtins_overlay_and_validation() {
+        let catalog = ProfileCatalog::builtin();
+        assert_eq!(catalog.list().len(), 5);
+        let micro = catalog.get("micro-tool").expect("micro-tool preset");
+        assert!(!micro.track_dirty_pages);
+        assert_eq!(micro.default_network_egress, Some(NetworkAction::Deny));
+        assert_eq!(micro.max_vcpu_count, Some(2));
+        assert_eq!(micro.max_memory_mib, Some(512));
+
+        let coding = catalog.get("coding-agent").expect("coding-agent preset");
+        assert!(coding.track_dirty_pages);
+        assert!(coding.evict_on_pause);
+        assert!(coding.prefer_uffd);
+        assert_eq!(coding.balloon_mib, Some(512));
+        assert!(coding.free_page_reporting);
+
+        let overlay = ProfileCatalog::from_json_overlay(
+            r#"[{
+                "name": "python-fast",
+                "description": "Trimmed Python golden snapshot profile",
+                "rootfs_ref": "/artifacts/python.ext4",
+                "kernel_ref": "/artifacts/vmlinux-micro",
+                "golden_snapshot": {
+                    "source_sandbox": "golden-python",
+                    "checkpoint_id": "v1"
+                },
+                "boot_args": "reboot=k panic=1 pci=off quiet init=/usr/local/bin/mabox-guest-agent",
+                "default_vcpu_count": 1,
+                "default_memory_mib": 256,
+                "max_vcpu_count": 2,
+                "max_memory_mib": 512,
+                "track_dirty_pages": false,
+                "evict_on_pause": true,
+                "prefer_uffd": true,
+                "required_capabilities": ["vsock", "urandom"]
+            }]"#,
+        )
+        .expect("valid JSON overlay");
+        let py = overlay.get("python-fast").expect("custom profile");
+        assert_eq!(py.rootfs_ref.as_deref(), Some("/artifacts/python.ext4"));
+        assert_eq!(
+            py.golden_snapshot
+                .as_ref()
+                .map(|g| g.checkpoint_id.as_str()),
+            Some("v1")
+        );
+
+        // Rejects path traversal, relative rootfs, and invalid profile names.
+        assert!(
+            ProfileCatalog::from_json_overlay(
+                r#"[{"name":"../escape","default_vcpu_count":1,"default_memory_mib":256}]"#
+            )
+            .is_err()
+        );
+        assert!(
+            ProfileCatalog::from_json_overlay(
+                r#"[{"name":"bad-rootfs","rootfs_ref":"relative/rootfs.ext4","default_vcpu_count":1,"default_memory_mib":256}]"#
+            )
+            .is_err()
+        );
+        assert!(
+            ProfileCatalog::from_json_overlay(
+                r#"[{"name":"bad-kernel","kernel_ref":"/opt/../etc/passwd","default_vcpu_count":1,"default_memory_mib":256}]"#
+            )
+            .is_err()
+        );
+
+        let mut policy = SandboxPolicy {
+            profile: Some("coding-agent".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        policy.validate().expect("valid profile name");
+        let encoded = serde_json::to_string(&policy).expect("serialize");
+        let decoded: SandboxPolicy = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, policy);
+
+        policy.profile = Some("Bad Uppercase!".to_owned());
+        assert!(policy.validate().is_err());
     }
 }

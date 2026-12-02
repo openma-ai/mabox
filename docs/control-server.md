@@ -48,6 +48,9 @@ The initial HTTP surface has the following routes.
 
 - `GET /healthz` for process liveness
 - `GET /readyz` for durable metadata backend readiness
+- `GET /v1/profiles` to list active workload trimming profiles (`default`,
+  `micro-tool`, `coding-agent`, `browser-agent`, `data-sandbox`, plus any
+  custom overlay from `MABOX_PROFILES_JSON`)
 - `GET /v1/state`
 - `GET /v1/audit` for the durable audit event stream
 - `POST /v1/audit` to append an audit event from a gateway, node, or guest
@@ -100,9 +103,15 @@ so both phases are independently observable through `/v1/operation/{operation_id
 In the cloud profile, `create` accepts only the configured artifact rootfs
 path and rejects arbitrary host absolute paths.
 
-`create` accepts a `policy` object with `autopause`, `network`, `vaults`, and
-`mounts`. The same policy is returned by `get` and by lifecycle operation
-responses. Policy metadata is persisted with the sandbox and is carried in the
+`create` accepts a `policy` object with `profile`, `autopause`, `network`,
+`vaults`, and `mounts` (or a top-level `profile` field as shorthand). Named
+profiles from `ProfileCatalog` (`MABOX_PROFILES_JSON` overlay over the 5
+built-in presets) apply per-workload CPU/memory ceilings and defaults, default
+TTL/autopause/egress rules, allowlisted `rootfs_ref` overrides, and node-side
+VMM trimming (`kernel_ref`, `boot_args`, `track_dirty_pages`, `evict_on_pause`,
+`prefer_uffd`, `balloon_mib`, `free_page_reporting`, and optional
+`golden_snapshot` fast-clone). The same policy is returned by `get` and by
+lifecycle operation responses. Policy metadata is persisted with the sandbox and is carried in the
 node apply request. A runtime enforcement adapter can therefore enforce the
 network, Vault, and mount floor without consulting an in-memory control-plane
 cache. The current Firecracker adapter persists and transports this policy but

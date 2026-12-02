@@ -1,5 +1,10 @@
 profile: singleNode
 
+# Optional JSON array of custom RuntimeProfile overlays injected as
+# MABOX_PROFILES_JSON into both control and node pods (merged onto built-ins:
+# default, micro-tool, coding-agent, browser-agent, data-sandbox).
+profilesJson: ""
+
 nameOverride: ""
 fullnameOverride: ""
 

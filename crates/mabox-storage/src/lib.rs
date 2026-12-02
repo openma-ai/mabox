@@ -11,7 +11,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,6 +33,7 @@ use tokio::runtime::Runtime;
 const DIGEST_HEX_BYTES: usize = 64;
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const COPY_BUFFER_BYTES: usize = 128 * 1024;
+const PACK_IN_MEMORY_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_MEMORY_DELTA_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 /// Default minimum raw object size (4 KiB) above which [`CompressedObjectStore`]
 /// applies zstd transport compression so 2 MiB incremental memory delta chunks
@@ -228,6 +229,11 @@ pub struct CheckpointManifest {
     pub created_at_unix_ms: u64,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// One immutable dirty-memory layer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MemoryLayerRef {
@@ -235,6 +241,11 @@ pub struct MemoryLayerRef {
     pub logical_bytes: u64,
     /// Non-hole ranges in ascending guest-memory order.
     pub chunks: Vec<MemoryChunkRef>,
+    /// Optional single packed CAS blob containing all dirty extents for this layer.
+    /// When present, each `chunk` reads `chunk.blob.bytes` bytes starting at
+    /// `chunk.blob_offset_bytes` inside `packed_blob`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packed_blob: Option<BlobRef>,
 }
 
 /// One content-addressed range in a dirty-memory layer.
@@ -242,6 +253,254 @@ pub struct MemoryLayerRef {
 pub struct MemoryChunkRef {
     pub offset_bytes: u64,
     pub blob: BlobRef,
+    /// Byte offset inside the layer's `packed_blob` when packed, or `0` for standalone blobs.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub blob_offset_bytes: u64,
+}
+
+/// Classification of a slice read from [`MemorySnapshotView`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryReadKind {
+    /// Every byte in the requested slice is zero (can be satisfied via `UFFDIO_ZEROPAGE`).
+    Zero,
+    /// Slice contains at least one non-zero byte.
+    Data,
+}
+
+#[derive(Clone, Debug)]
+struct SnapshotFile {
+    #[cfg(unix)]
+    file: Arc<File>,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl SnapshotFile {
+    fn open(path: &Path) -> Result<Self, StorageError> {
+        #[cfg(unix)]
+        {
+            let file = File::open(path).map_err(StorageError::Io)?;
+            Ok(Self {
+                file: Arc::new(file),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = File::open(path).map_err(StorageError::Io)?;
+            Ok(Self {
+                path: path.to_owned(),
+            })
+        }
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), StorageError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            self.file
+                .read_exact_at(buf, offset)
+                .map_err(StorageError::Io)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = File::open(&self.path).map_err(StorageError::Io)?;
+            file.seek(SeekFrom::Start(offset))
+                .map_err(StorageError::Io)?;
+            file.read_exact(buf).map_err(StorageError::Io)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MemoryExtent {
+    logical_start: u64,
+    logical_end: u64,
+    file_idx: usize,
+    file_offset: u64,
+}
+
+/// Lock-free, thread-safe random-access view over a checkpoint's guest memory.
+///
+/// Base memory and ordered sparse incremental memory layers are coalesced at
+/// open time using last-writer-wins semantics so every logical byte maps to at
+/// most one authoritative diff extent (or falls back to the base memory file).
+#[derive(Clone, Debug)]
+pub struct MemorySnapshotView {
+    logical_bytes: u64,
+    layer_count: usize,
+    base_file: SnapshotFile,
+    layer_files: Arc<[SnapshotFile]>,
+    extents: Arc<[MemoryExtent]>,
+}
+
+impl MemorySnapshotView {
+    /// Returns the logical guest-memory length in bytes.
+    #[must_use]
+    pub fn logical_bytes(&self) -> u64 {
+        self.logical_bytes
+    }
+
+    /// Returns the number of incremental memory layers applied on top of base memory.
+    #[must_use]
+    pub fn layer_count(&self) -> usize {
+        self.layer_count
+    }
+
+    /// Returns the number of coalesced non-overlapping diff extents.
+    #[must_use]
+    pub fn extent_count(&self) -> usize {
+        self.extents.len()
+    }
+
+    /// Reads `buf.len()` bytes of guest memory starting at `offset`.
+    ///
+    /// Returns [`MemoryReadKind::Zero`] if every byte in `buf` is zero, or
+    /// [`MemoryReadKind::Data`] if at least one byte is non-zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `offset + buf.len()` overflows or exceeds
+    /// [`Self::logical_bytes`], or when underlying file I/O fails.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<MemoryReadKind, StorageError> {
+        let len = u64::try_from(buf.len())
+            .map_err(|_| StorageError::Backend("memory read length overflow".into()))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| StorageError::Backend("memory read offset overflow".into()))?;
+        if end > self.logical_bytes {
+            return Err(StorageError::Backend(format!(
+                "memory read [{offset}..{end}) exceeds logical memory length {}",
+                self.logical_bytes
+            )));
+        }
+        if buf.is_empty() {
+            return Ok(MemoryReadKind::Zero);
+        }
+
+        let mut idx = self
+            .extents
+            .partition_point(|extent| extent.logical_end <= offset);
+        let mut cursor = offset;
+        let mut buf_pos = 0_usize;
+
+        while cursor < end {
+            if let Some(extent) = self.extents.get(idx)
+                && extent.logical_start < end
+            {
+                if cursor < extent.logical_start {
+                    let gap_len = extent.logical_start - cursor;
+                    let count = usize::try_from(gap_len).map_err(|_| {
+                        StorageError::Backend("memory read slice exceeds usize".into())
+                    })?;
+                    self.base_file
+                        .read_exact_at(&mut buf[buf_pos..buf_pos + count], cursor)?;
+                    cursor += gap_len;
+                    buf_pos += count;
+                } else {
+                    let take_len = (extent.logical_end - cursor).min(end - cursor);
+                    let count = usize::try_from(take_len).map_err(|_| {
+                        StorageError::Backend("memory read slice exceeds usize".into())
+                    })?;
+                    let file_offset = extent.file_offset + (cursor - extent.logical_start);
+                    self.layer_files[extent.file_idx]
+                        .read_exact_at(&mut buf[buf_pos..buf_pos + count], file_offset)?;
+                    cursor += take_len;
+                    buf_pos += count;
+                    if cursor == extent.logical_end {
+                        idx += 1;
+                    }
+                }
+            } else {
+                self.base_file.read_exact_at(&mut buf[buf_pos..], cursor)?;
+                break;
+            }
+        }
+
+        if is_all_zero(buf) {
+            Ok(MemoryReadKind::Zero)
+        } else {
+            Ok(MemoryReadKind::Data)
+        }
+    }
+}
+
+fn is_all_zero(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    chunks.iter().all(|chunk| u64::from_ne_bytes(*chunk) == 0)
+        && remainder.iter().all(|&byte| byte == 0)
+}
+
+fn insert_coalesced_extent(map: &mut BTreeMap<u64, MemoryExtent>, new_extent: MemoryExtent) {
+    let new_start = new_extent.logical_start;
+    let new_end = new_extent.logical_end;
+    if new_start >= new_end {
+        return;
+    }
+
+    if let Some((&prev_start, &prev)) = map.range(..new_start).next_back()
+        && prev.logical_end > new_start
+    {
+        map.insert(
+            prev_start,
+            MemoryExtent {
+                logical_start: prev_start,
+                logical_end: new_start,
+                file_idx: prev.file_idx,
+                file_offset: prev.file_offset,
+            },
+        );
+        if prev.logical_end > new_end {
+            map.insert(
+                new_end,
+                MemoryExtent {
+                    logical_start: new_end,
+                    logical_end: prev.logical_end,
+                    file_idx: prev.file_idx,
+                    file_offset: prev.file_offset + (new_end - prev_start),
+                },
+            );
+        }
+    }
+
+    let overlapped: Vec<u64> = map
+        .range(new_start..new_end)
+        .map(|(&start, _)| start)
+        .collect();
+    for start in overlapped {
+        if let Some(old) = map.remove(&start)
+            && old.logical_end > new_end
+        {
+            map.insert(
+                new_end,
+                MemoryExtent {
+                    logical_start: new_end,
+                    logical_end: old.logical_end,
+                    file_idx: old.file_idx,
+                    file_offset: old.file_offset + (new_end - old.logical_start),
+                },
+            );
+        }
+    }
+
+    map.insert(new_start, new_extent);
+}
+
+fn finish_coalesced_extents(map: BTreeMap<u64, MemoryExtent>) -> Vec<MemoryExtent> {
+    let mut extents: Vec<MemoryExtent> = Vec::with_capacity(map.len());
+    for extent in map.into_values() {
+        if let Some(last) = extents.last_mut()
+            && last.logical_end == extent.logical_start
+            && last.file_idx == extent.file_idx
+            && last.file_offset + (last.logical_end - last.logical_start) == extent.file_offset
+        {
+            last.logical_end = extent.logical_end;
+        } else {
+            extents.push(extent);
+        }
+    }
+    extents
 }
 
 /// A sandbox-private writable rootfs.
@@ -1701,18 +1960,17 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
     fn publish_manifest(&self, manifest: &CheckpointManifest) -> Result<(), StorageError> {
         validate_component(&manifest.sandbox_id)?;
         validate_component(&manifest.checkpoint_id)?;
-        if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
-            return Err(StorageError::InvalidManifest(PathBuf::from(manifest_key(
-                manifest,
-            ))));
-        }
+        let key = manifest_key(manifest);
+        validate_manifest(
+            manifest,
+            &manifest.sandbox_id,
+            &manifest.checkpoint_id,
+            Path::new(&key),
+        )?;
         let temporary = temporary_file("manifest")?;
         let encoded = serde_json::to_vec_pretty(manifest).map_err(StorageError::Json)?;
         fs::write(&temporary, encoded).map_err(StorageError::Io)?;
-        let result = self
-            .store
-            .put(&manifest_key(manifest), &temporary)
-            .map(|_| ());
+        let result = self.store.put(&key, &temporary).map(|_| ());
         let _ = fs::remove_file(temporary);
         result
     }
@@ -1943,6 +2201,9 @@ struct RefIndex {
 pub struct LayerStore {
     root: PathBuf,
     config: LayerStoreConfig,
+    /// Retained for API compatibility with [`Self::with_memory_delta_chunk_bytes`];
+    /// incremental memory layers now pack all dirty extents into one CAS blob.
+    #[allow(dead_code)]
     memory_delta_chunk_bytes: u64,
     remote: Option<Arc<dyn ArtifactBackend>>,
     layout_ready: Arc<AtomicBool>,
@@ -1955,6 +2216,13 @@ struct ImportedBlob {
     blob: BlobRef,
     precompressed_source: Option<PathBuf>,
     precompression_attempted: bool,
+}
+
+#[derive(Debug)]
+struct ImportedMemoryLayer {
+    layer: MemoryLayerRef,
+    packed_precompressed_source: Option<PathBuf>,
+    packed_precompression_attempted: bool,
 }
 
 impl LayerStore {
@@ -2267,60 +2535,132 @@ impl LayerStore {
         })
     }
 
-    fn import_memory_delta_unlocked(&self, source: &Path) -> Result<MemoryLayerRef, StorageError> {
+    fn import_memory_delta_unlocked(
+        &self,
+        source: &Path,
+    ) -> Result<ImportedMemoryLayer, StorageError> {
         let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
         if !metadata.file_type().is_file() {
             return Err(StorageError::SourceNotRegularFile(source.to_owned()));
         }
         let logical_bytes = metadata.len();
         let mut input = File::open(source).map_err(StorageError::Io)?;
-        let mut chunks = Vec::new();
-        let mut chunk_buf = Vec::new();
-        for (offset, length) in sparse_ranges(&input, logical_bytes)? {
-            input
-                .seek(SeekFrom::Start(offset))
-                .map_err(StorageError::Io)?;
-            let mut remaining = length;
-            let mut chunk_offset = offset;
-            while remaining > 0 {
-                let chunk_bytes = remaining.min(self.memory_delta_chunk_bytes);
-                let chunk_len = usize::try_from(chunk_bytes).map_err(|_| {
-                    StorageError::Backend("memory delta chunk exceeds addressable memory".into())
-                })?;
-                if chunk_buf.len() != chunk_len {
-                    chunk_buf.resize(chunk_len, 0);
-                }
-                input.read_exact(&mut chunk_buf).map_err(StorageError::Io)?;
-                // Remote-backed checkpoint publication is the durability
-                // barrier. Avoid fsyncing each dirty chunk before the remote
-                // upload while retaining fsync for local-only checkpoints, and
-                // defer hot/warm cache eviction scans until the layer completes.
-                let blob = self.put_bytes_unlocked_with_options(
-                    &chunk_buf,
-                    false,
-                    self.remote.is_none(),
-                    false,
-                )?;
-                chunks.push(MemoryChunkRef {
-                    offset_bytes: chunk_offset,
-                    blob,
-                });
-                chunk_offset = chunk_offset.saturating_add(chunk_bytes);
-                remaining -= chunk_bytes;
-            }
+        let ranges = sparse_ranges(&input, logical_bytes)?;
+        let mut total_dirty_bytes = 0_u64;
+        for &(_, length) in &ranges {
+            total_dirty_bytes = total_dirty_bytes
+                .checked_add(length)
+                .ok_or_else(|| StorageError::Backend("memory delta total size overflow".into()))?;
         }
-        if !chunks.is_empty() && self.remote.is_none() {
-            self.enforce_cache_capacity(
-                CacheTier::Hot,
-                self.config.hot_cache_capacity_bytes,
-                true,
-                &[],
-            )?;
+        if total_dirty_bytes == 0 {
+            return Ok(ImportedMemoryLayer {
+                layer: MemoryLayerRef {
+                    logical_bytes,
+                    chunks: Vec::new(),
+                    packed_blob: None,
+                },
+                packed_precompressed_source: None,
+                packed_precompression_attempted: false,
+            });
         }
-        Ok(MemoryLayerRef {
-            logical_bytes,
-            chunks,
+
+        let imported = self.pack_memory_extents_to_cas(&mut input, &ranges, total_dirty_bytes)?;
+        let packed_blob = imported.blob;
+        let mut blob_offset = 0_u64;
+        let mut chunks = Vec::with_capacity(ranges.len());
+        for (offset, length) in ranges {
+            chunks.push(MemoryChunkRef {
+                offset_bytes: offset,
+                blob: BlobRef {
+                    digest: packed_blob.digest.clone(),
+                    bytes: length,
+                },
+                blob_offset_bytes: blob_offset,
+            });
+            blob_offset = blob_offset.checked_add(length).ok_or_else(|| {
+                StorageError::Backend("memory delta packed blob offset overflow".into())
+            })?;
+        }
+        Ok(ImportedMemoryLayer {
+            layer: MemoryLayerRef {
+                logical_bytes,
+                chunks,
+                packed_blob: Some(packed_blob),
+            },
+            packed_precompressed_source: imported.precompressed_source,
+            packed_precompression_attempted: imported.precompression_attempted,
         })
+    }
+
+    fn pack_memory_extents_to_cas(
+        &self,
+        input: &mut File,
+        ranges: &[(u64, u64)],
+        total_dirty_bytes: u64,
+    ) -> Result<ImportedBlob, StorageError> {
+        if total_dirty_bytes <= PACK_IN_MEMORY_MAX_BYTES {
+            let total_len = usize::try_from(total_dirty_bytes).map_err(|_| {
+                StorageError::Backend("memory delta exceeds addressable memory".into())
+            })?;
+            let mut packed_bytes = vec![0_u8; total_len];
+            let mut cursor = 0_usize;
+            for &(offset, length) in ranges {
+                let len = usize::try_from(length).map_err(|_| {
+                    StorageError::Backend("memory delta extent exceeds addressable memory".into())
+                })?;
+                input
+                    .seek(SeekFrom::Start(offset))
+                    .map_err(StorageError::Io)?;
+                input
+                    .read_exact(&mut packed_bytes[cursor..cursor + len])
+                    .map_err(StorageError::Io)?;
+                cursor += len;
+            }
+            // Remote-backed checkpoint publication is the durability barrier.
+            // Skip local fsync and defer cache eviction scans when remote-backed.
+            let blob = self.put_bytes_unlocked_with_options(
+                &packed_bytes,
+                false,
+                self.remote.is_none(),
+                self.remote.is_none(),
+            )?;
+            return Ok(ImportedBlob {
+                blob,
+                precompressed_source: None,
+                precompression_attempted: false,
+            });
+        }
+
+        let pack_path = self.temp_path("memory-delta-pack")?;
+        let pack_result = (|| -> Result<ImportedBlob, StorageError> {
+            {
+                let mut output = File::create(&pack_path).map_err(StorageError::Io)?;
+                with_io_buf(|buffer| -> Result<(), StorageError> {
+                    for &(offset, length) in ranges {
+                        input
+                            .seek(SeekFrom::Start(offset))
+                            .map_err(StorageError::Io)?;
+                        let mut remaining = length;
+                        while remaining > 0 {
+                            let to_read = usize::try_from(remaining.min(buffer.len() as u64))
+                                .unwrap_or(buffer.len());
+                            input
+                                .read_exact(&mut buffer[..to_read])
+                                .map_err(StorageError::Io)?;
+                            output
+                                .write_all(&buffer[..to_read])
+                                .map_err(StorageError::Io)?;
+                            remaining -= to_read as u64;
+                        }
+                    }
+                    Ok(())
+                })?;
+                output.flush().map_err(StorageError::Io)?;
+            }
+            self.put_immutable_file_unlocked_with_remote(&pack_path, false)
+        })();
+        let _ = fs::remove_file(&pack_path);
+        pack_result
     }
 
     /// Resolves a digest through hot cache, warm cache, then the durable CAS.
@@ -2386,16 +2726,27 @@ impl LayerStore {
     }
 
     fn verify_unlocked(&self, digest: &Digest) -> Result<BlobRef, StorageError> {
+        self.verify_and_resolve_unlocked(digest)
+            .map(|(blob, _)| blob)
+    }
+
+    fn verify_and_resolve_unlocked(
+        &self,
+        digest: &Digest,
+    ) -> Result<(BlobRef, PathBuf), StorageError> {
         let path = self.resolve_unlocked(digest)?;
         let metadata = fs::metadata(&path).map_err(StorageError::Io)?;
         let fingerprint = VerifiedFingerprint::from_metadata(&metadata);
         if metadata.len() >= VERIFIED_CACHE_MIN_BYTES
             && self.verified_cache.pin().get(digest) == Some(&fingerprint)
         {
-            return Ok(BlobRef {
-                digest: digest.clone(),
-                bytes: metadata.len(),
-            });
+            return Ok((
+                BlobRef {
+                    digest: digest.clone(),
+                    bytes: metadata.len(),
+                },
+                path,
+            ));
         }
         let mut file = File::open(&path).map_err(StorageError::Io)?;
         let (actual, bytes) = with_io_buf(|buffer| {
@@ -2423,10 +2774,13 @@ impl LayerStore {
                 .pin()
                 .insert(digest.clone(), fingerprint);
         }
-        Ok(BlobRef {
-            digest: digest.clone(),
-            bytes,
-        })
+        Ok((
+            BlobRef {
+                digest: digest.clone(),
+                bytes,
+            },
+            path,
+        ))
     }
 
     /// Materializes a blob to a private destination atomically.
@@ -2456,6 +2810,15 @@ impl LayerStore {
     ) -> Result<(), StorageError> {
         let source = self.resolve_unlocked(digest)?;
         copy_atomic(&source, destination)
+    }
+
+    fn materialize_verified_ephemeral_unlocked(
+        &self,
+        digest: &Digest,
+        destination: &Path,
+    ) -> Result<(), StorageError> {
+        let source = self.resolve_unlocked(digest)?;
+        copy_ephemeral_atomic(&source, destination)
     }
 
     /// Creates a private writable layer from an immutable base.
@@ -2633,10 +2996,47 @@ impl LayerStore {
                 "incremental checkpoint base layer differs from parent".into(),
             ));
         }
-        self.verify_or_fetch_unlocked(&parent.memory.digest)?;
+        let verified_base_memory = self.verify_or_fetch_unlocked(&parent.memory.digest)?;
+        if verified_base_memory.bytes != parent.memory.bytes {
+            return Err(StorageError::Backend(format!(
+                "verified parent base memory size {} does not match manifest size {}",
+                verified_base_memory.bytes, parent.memory.bytes
+            )));
+        }
+        let mut verified_parent_blobs = BTreeMap::new();
         for layer in &parent.memory_layers {
-            for chunk in &layer.chunks {
-                self.verify_or_fetch_unlocked(&chunk.blob.digest)?;
+            validate_memory_layer(layer, parent.memory.bytes)?;
+            if let Some(packed) = &layer.packed_blob {
+                let actual_bytes = if let Some(&bytes) = verified_parent_blobs.get(&packed.digest) {
+                    bytes
+                } else {
+                    let verified = self.verify_or_fetch_unlocked(&packed.digest)?;
+                    verified_parent_blobs.insert(packed.digest.clone(), verified.bytes);
+                    verified.bytes
+                };
+                if actual_bytes != packed.bytes {
+                    return Err(StorageError::Backend(format!(
+                        "verified parent packed layer size {actual_bytes} does not match manifest size {}",
+                        packed.bytes
+                    )));
+                }
+            } else {
+                for chunk in &layer.chunks {
+                    let actual_bytes =
+                        if let Some(&bytes) = verified_parent_blobs.get(&chunk.blob.digest) {
+                            bytes
+                        } else {
+                            let verified = self.verify_or_fetch_unlocked(&chunk.blob.digest)?;
+                            verified_parent_blobs.insert(chunk.blob.digest.clone(), verified.bytes);
+                            verified.bytes
+                        };
+                    if actual_bytes != chunk.blob.bytes {
+                        return Err(StorageError::Backend(format!(
+                            "verified parent chunk size {actual_bytes} does not match manifest size {}",
+                            chunk.blob.bytes
+                        )));
+                    }
+                }
             }
         }
 
@@ -2657,7 +3057,15 @@ impl LayerStore {
             vm_state_started_at.elapsed(),
         );
         let memory_started_at = Instant::now();
-        let memory_layer = self.import_memory_delta_unlocked(memory_diff_path)?;
+        let imported_layer = match self.import_memory_delta_unlocked(memory_diff_path) {
+            Ok(layer) => layer,
+            Err(error) => {
+                if let Some(path) = &vm_state.precompressed_source {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(error);
+            }
+        };
         emit_checkpoint_timing(
             sandbox_id,
             checkpoint_id,
@@ -2666,7 +3074,7 @@ impl LayerStore {
         );
 
         let mut memory_layers = parent.memory_layers;
-        memory_layers.push(memory_layer);
+        memory_layers.push(imported_layer.layer);
         let manifest = CheckpointManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             sandbox_id: sandbox_id.to_owned(),
@@ -2701,20 +3109,43 @@ impl LayerStore {
                 precompressed_source: vm_state.precompressed_source.clone(),
                 precompression_attempted: vm_state.precompression_attempted,
             });
-            for layer in &manifest.memory_layers {
-                for chunk in &layer.chunks {
+            let new_layer_idx = manifest.memory_layers.len().saturating_sub(1);
+            for (layer_idx, layer) in manifest.memory_layers.iter().enumerate() {
+                if let Some(packed) = &layer.packed_blob {
+                    let (precompressed_source, precompression_attempted) =
+                        if layer_idx == new_layer_idx {
+                            (
+                                imported_layer.packed_precompressed_source.clone(),
+                                imported_layer.packed_precompression_attempted,
+                            )
+                        } else {
+                            (None, false)
+                        };
                     blobs.push(BlobUpload {
-                        digest: chunk.blob.digest.clone(),
-                        source: self.object_path(&chunk.blob.digest),
-                        bytes: chunk.blob.bytes,
-                        precompressed_source: None,
-                        precompression_attempted: false,
+                        digest: packed.digest.clone(),
+                        source: self.object_path(&packed.digest),
+                        bytes: packed.bytes,
+                        precompressed_source,
+                        precompression_attempted,
                     });
+                } else {
+                    for chunk in &layer.chunks {
+                        blobs.push(BlobUpload {
+                            digest: chunk.blob.digest.clone(),
+                            source: self.object_path(&chunk.blob.digest),
+                            bytes: chunk.blob.bytes,
+                            precompressed_source: None,
+                            precompression_attempted: false,
+                        });
+                    }
                 }
             }
             let remote_started_at = Instant::now();
             let result = remote.publish_checkpoint(&manifest, &blobs);
             if let Some(path) = &vm_state.precompressed_source {
+                let _ = fs::remove_file(path);
+            }
+            if let Some(path) = &imported_layer.packed_precompressed_source {
                 let _ = fs::remove_file(path);
             }
             result?;
@@ -2730,6 +3161,13 @@ impl LayerStore {
                 true,
                 &[],
             )?;
+        } else {
+            if let Some(path) = &vm_state.precompressed_source {
+                let _ = fs::remove_file(path);
+            }
+            if let Some(path) = &imported_layer.packed_precompressed_source {
+                let _ = fs::remove_file(path);
+            }
         }
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
         let manifest_started_at = Instant::now();
@@ -2775,12 +3213,7 @@ impl LayerStore {
         };
         let manifest: CheckpointManifest =
             serde_json::from_slice(&bytes).map_err(StorageError::Json)?;
-        if manifest.schema_version != MANIFEST_SCHEMA_VERSION
-            || manifest.sandbox_id != sandbox_id
-            || manifest.checkpoint_id != checkpoint_id
-        {
-            return Err(StorageError::InvalidManifest(path));
-        }
+        validate_manifest(&manifest, sandbox_id, checkpoint_id, &path)?;
         Ok(manifest)
     }
 
@@ -2849,6 +3282,180 @@ impl LayerStore {
         destination: &Path,
     ) -> Result<RestoredCheckpoint, StorageError> {
         self.finish_prepared_checkpoint_to_unlocked(prepared, destination)
+    }
+
+    /// Completes a prepared checkpoint into an ephemeral caller-owned memory
+    /// path without calling `sync_all`.
+    ///
+    /// When the checkpoint has no incremental memory layers, the base memory
+    /// blob is reflinked or copied to `destination` without fsync. When
+    /// incremental layers are present, the base memory is reflinked or copied
+    /// and only the coalesced last-writer-wins dirty extents are written once.
+    /// The preparation pin is released if materialization fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when memory cannot be materialized.
+    pub fn finish_prepared_checkpoint_ephemeral_to(
+        &self,
+        prepared: PreparedCheckpoint,
+        destination: &Path,
+    ) -> Result<RestoredCheckpoint, StorageError> {
+        self.finish_prepared_checkpoint_ephemeral_to_unlocked(prepared, destination)
+    }
+
+    /// Resolves a full (non-layered) prepared checkpoint's verified local CAS
+    /// memory file directly with zero bytes copied and zero fsyncs.
+    ///
+    /// Safe for runtimes such as Firecracker that open the memory backend
+    /// read-only (`O_RDONLY` + `MAP_PRIVATE`). The preparation pin protects
+    /// the returned CAS object from eviction and GC for the sandbox lifetime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error (and releases the preparation pin) when the checkpoint
+    /// has incremental `memory_layers` or when the local CAS blob cannot be
+    /// resolved.
+    pub fn resolve_prepared_full_memory_readonly(
+        &self,
+        prepared: PreparedCheckpoint,
+    ) -> Result<RestoredCheckpoint, StorageError> {
+        if !prepared.manifest.memory_layers.is_empty() {
+            let _ = self.unpin_owner_unlocked(&prepared.target_owner);
+            return Err(StorageError::Backend(
+                "cannot resolve layered incremental checkpoint as read-only full memory".into(),
+            ));
+        }
+        let memory_path = {
+            let object = self.object_path(&prepared.manifest.memory.digest);
+            if object.is_file() {
+                Ok(object)
+            } else {
+                self.resolve_unlocked(&prepared.manifest.memory.digest)
+            }
+        };
+        let memory_path = match memory_path {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = self.unpin_owner_unlocked(&prepared.target_owner);
+                return Err(error);
+            }
+        };
+        Ok(RestoredCheckpoint {
+            snapshot_path: prepared.snapshot_path,
+            memory_path,
+            writable_rootfs: prepared.writable_rootfs,
+            manifest: prepared.manifest,
+        })
+    }
+
+    /// Opens a lock-free, random-access [`MemorySnapshotView`] over a
+    /// checkpoint's base memory and ordered sparse incremental memory layers.
+    ///
+    /// All referenced CAS blobs are verified and opened read-only. Overlapping
+    /// dirty extents across layers are coalesced using last-writer-wins
+    /// semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when any referenced blob is missing or corrupted, or
+    /// when any layer extent or packed slice is invalid or out of bounds.
+    pub fn open_memory_snapshot_view(
+        &self,
+        manifest: &CheckpointManifest,
+    ) -> Result<MemorySnapshotView, StorageError> {
+        let (verified_base, base_path) =
+            self.verify_and_resolve_unlocked(&manifest.memory.digest)?;
+        if verified_base.bytes != manifest.memory.bytes {
+            return Err(StorageError::Backend(format!(
+                "verified base memory size {} does not match manifest size {}",
+                verified_base.bytes, manifest.memory.bytes
+            )));
+        }
+        let base_file = SnapshotFile::open(&base_path)?;
+
+        let mut layer_files: Vec<SnapshotFile> = Vec::new();
+        let mut digest_to_file: BTreeMap<Digest, (usize, u64)> = BTreeMap::new();
+        let mut extent_map: BTreeMap<u64, MemoryExtent> = BTreeMap::new();
+
+        for layer in &manifest.memory_layers {
+            validate_memory_layer(layer, manifest.memory.bytes)?;
+            if let Some(packed) = &layer.packed_blob {
+                let (file_idx, verified_bytes) = self.open_verified_layer_file(
+                    &packed.digest,
+                    &mut digest_to_file,
+                    &mut layer_files,
+                )?;
+                if verified_bytes != packed.bytes {
+                    return Err(StorageError::Backend(format!(
+                        "verified packed layer size {verified_bytes} does not match manifest size {}",
+                        packed.bytes
+                    )));
+                }
+                for chunk in &layer.chunks {
+                    let logical_end = chunk.offset_bytes + chunk.blob.bytes;
+                    insert_coalesced_extent(
+                        &mut extent_map,
+                        MemoryExtent {
+                            logical_start: chunk.offset_bytes,
+                            logical_end,
+                            file_idx,
+                            file_offset: chunk.blob_offset_bytes,
+                        },
+                    );
+                }
+            } else {
+                for chunk in &layer.chunks {
+                    let (file_idx, verified_bytes) = self.open_verified_layer_file(
+                        &chunk.blob.digest,
+                        &mut digest_to_file,
+                        &mut layer_files,
+                    )?;
+                    if verified_bytes != chunk.blob.bytes {
+                        return Err(StorageError::Backend(format!(
+                            "verified memory chunk size {verified_bytes} does not match manifest size {}",
+                            chunk.blob.bytes
+                        )));
+                    }
+                    let logical_end = chunk.offset_bytes + chunk.blob.bytes;
+                    insert_coalesced_extent(
+                        &mut extent_map,
+                        MemoryExtent {
+                            logical_start: chunk.offset_bytes,
+                            logical_end,
+                            file_idx,
+                            file_offset: 0,
+                        },
+                    );
+                }
+            }
+        }
+
+        let extents = finish_coalesced_extents(extent_map);
+        Ok(MemorySnapshotView {
+            logical_bytes: manifest.memory.bytes,
+            layer_count: manifest.memory_layers.len(),
+            base_file,
+            layer_files: layer_files.into(),
+            extents: extents.into(),
+        })
+    }
+
+    fn open_verified_layer_file(
+        &self,
+        digest: &Digest,
+        digest_to_file: &mut BTreeMap<Digest, (usize, u64)>,
+        layer_files: &mut Vec<SnapshotFile>,
+    ) -> Result<(usize, u64), StorageError> {
+        if let Some(&entry) = digest_to_file.get(digest) {
+            return Ok(entry);
+        }
+        let (verified, path) = self.verify_and_resolve_unlocked(digest)?;
+        let file = SnapshotFile::open(&path)?;
+        let file_idx = layer_files.len();
+        layer_files.push(file);
+        digest_to_file.insert(digest.clone(), (file_idx, verified.bytes));
+        Ok((file_idx, verified.bytes))
     }
 
     /// Aborts a prepared checkpoint and releases its durable pin.
@@ -2958,6 +3565,9 @@ impl LayerStore {
     ) -> Result<PreparedCheckpoint, StorageError> {
         validate_component(target_owner)?;
         let manifest = self.load_checkpoint(source_sandbox_id, checkpoint_id)?;
+        for layer in &manifest.memory_layers {
+            validate_memory_layer(layer, manifest.memory.bytes)?;
+        }
         // Restore materializes the writable disk directly from
         // `manifest.writable_layer` and never reads `manifest.base_layer`.
         // Skip prefetching and verifying `base_layer` here so cold restores do
@@ -2968,17 +3578,49 @@ impl LayerStore {
             manifest.vm_state.digest.clone(),
             manifest.memory.digest.clone(),
         ];
-        required.extend(
-            manifest
-                .memory_layers
-                .iter()
-                .flat_map(|layer| layer.chunks.iter().map(|chunk| chunk.blob.digest.clone())),
-        );
+        for layer in &manifest.memory_layers {
+            if let Some(packed) = &layer.packed_blob {
+                required.push(packed.digest.clone());
+            } else {
+                for chunk in &layer.chunks {
+                    required.push(chunk.blob.digest.clone());
+                }
+            }
+        }
         self.prefetch_missing_remote_blobs(&required)?;
-        let mut verified = BTreeSet::new();
+        let mut verified_sizes = BTreeMap::new();
         for digest in &required {
-            if verified.insert(digest) {
-                self.verify_or_fetch_unlocked(digest)?;
+            if !verified_sizes.contains_key(digest) {
+                let verified = self.verify_or_fetch_unlocked(digest)?;
+                verified_sizes.insert(digest.clone(), verified.bytes);
+            }
+        }
+        if verified_sizes.get(&manifest.memory.digest) != Some(&manifest.memory.bytes) {
+            return Err(StorageError::Backend(format!(
+                "verified base memory size {:?} does not match manifest size {}",
+                verified_sizes.get(&manifest.memory.digest),
+                manifest.memory.bytes
+            )));
+        }
+        for layer in &manifest.memory_layers {
+            if let Some(packed) = &layer.packed_blob {
+                if verified_sizes.get(&packed.digest) != Some(&packed.bytes) {
+                    return Err(StorageError::Backend(format!(
+                        "verified packed layer size {:?} does not match manifest size {}",
+                        verified_sizes.get(&packed.digest),
+                        packed.bytes
+                    )));
+                }
+            } else {
+                for chunk in &layer.chunks {
+                    if verified_sizes.get(&chunk.blob.digest) != Some(&chunk.blob.bytes) {
+                        return Err(StorageError::Backend(format!(
+                            "verified memory chunk size {:?} does not match manifest size {}",
+                            verified_sizes.get(&chunk.blob.digest),
+                            chunk.blob.bytes
+                        )));
+                    }
+                }
             }
         }
         let writable_rootfs = self.writable_path(target_owner);
@@ -3044,44 +3686,121 @@ impl LayerStore {
         })
     }
 
+    fn finish_prepared_checkpoint_ephemeral_to_unlocked(
+        &self,
+        prepared: PreparedCheckpoint,
+        destination: &Path,
+    ) -> Result<RestoredCheckpoint, StorageError> {
+        let memory_result = if prepared.manifest.memory_layers.is_empty() {
+            self.materialize_verified_ephemeral_unlocked(
+                &prepared.manifest.memory.digest,
+                destination,
+            )
+        } else {
+            self.materialize_memory_coalesced_unlocked(&prepared.manifest, destination, false)
+        };
+        if let Err(error) = memory_result {
+            let _ = self.unpin_owner_unlocked(&prepared.target_owner);
+            return Err(error);
+        }
+        Ok(RestoredCheckpoint {
+            snapshot_path: prepared.snapshot_path,
+            memory_path: destination.to_owned(),
+            writable_rootfs: prepared.writable_rootfs,
+            manifest: prepared.manifest,
+        })
+    }
+
     fn materialize_memory_verified_unlocked(
         &self,
         manifest: &CheckpointManifest,
         destination: &Path,
     ) -> Result<(), StorageError> {
-        self.materialize_verified_unlocked(&manifest.memory.digest, destination)?;
-        let mut output = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(destination)
-            .map_err(StorageError::Io)?;
-        for layer in &manifest.memory_layers {
-            if layer.logical_bytes != manifest.memory.bytes {
-                return Err(StorageError::Backend(format!(
-                    "memory layer length {} does not match base memory length {}",
-                    layer.logical_bytes, manifest.memory.bytes
-                )));
-            }
-            for chunk in &layer.chunks {
-                let end = chunk
-                    .offset_bytes
-                    .checked_add(chunk.blob.bytes)
-                    .ok_or_else(|| StorageError::Backend("memory chunk offset overflow".into()))?;
-                if end > layer.logical_bytes {
-                    return Err(StorageError::Backend(
-                        "memory chunk extends past logical memory".into(),
-                    ));
-                }
-                let source = self.resolve_unlocked(&chunk.blob.digest)?;
-                let mut input = File::open(source).map_err(StorageError::Io)?;
-                output
-                    .seek(SeekFrom::Start(chunk.offset_bytes))
-                    .map_err(StorageError::Io)?;
-                io::copy(&mut input, &mut output).map_err(StorageError::Io)?;
-            }
+        self.materialize_memory_coalesced_unlocked(manifest, destination, true)
+    }
+
+    fn materialize_memory_coalesced_unlocked(
+        &self,
+        manifest: &CheckpointManifest,
+        destination: &Path,
+        sync: bool,
+    ) -> Result<(), StorageError> {
+        let view = self.open_memory_snapshot_view(manifest)?;
+        let base_source = self.resolve_unlocked(&manifest.memory.digest)?;
+        let parent = destination
+            .parent()
+            .ok_or_else(|| StorageError::InvalidPath(destination.to_owned()))?;
+        fs::create_dir_all(parent).map_err(StorageError::Io)?;
+        let temp = temp_sibling(destination);
+        match fs::remove_file(&temp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(StorageError::Io(error)),
         }
-        output.sync_all().map_err(StorageError::Io)?;
-        Ok(())
+        let result = (|| {
+            reflink_copy::reflink_or_copy(&base_source, &temp).map_err(StorageError::Io)?;
+            if !view.extents.is_empty() {
+                #[cfg(unix)]
+                let output = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&temp)
+                    .map_err(StorageError::Io)?;
+                #[cfg(not(unix))]
+                let mut output = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&temp)
+                    .map_err(StorageError::Io)?;
+                with_io_buf(|buffer| -> Result<(), StorageError> {
+                    for extent in view.extents.iter() {
+                        let mut remaining = extent.logical_end - extent.logical_start;
+                        let mut src_offset = extent.file_offset;
+                        let mut dst_offset = extent.logical_start;
+                        let layer_file = &view.layer_files[extent.file_idx];
+                        while remaining > 0 {
+                            let to_copy = usize::try_from(remaining.min(buffer.len() as u64))
+                                .unwrap_or(buffer.len());
+                            layer_file.read_exact_at(&mut buffer[..to_copy], src_offset)?;
+                            #[cfg(unix)]
+                            output
+                                .write_all_at(&buffer[..to_copy], dst_offset)
+                                .map_err(StorageError::Io)?;
+                            #[cfg(not(unix))]
+                            {
+                                output
+                                    .seek(SeekFrom::Start(dst_offset))
+                                    .map_err(StorageError::Io)?;
+                                output
+                                    .write_all(&buffer[..to_copy])
+                                    .map_err(StorageError::Io)?;
+                            }
+                            src_offset += to_copy as u64;
+                            dst_offset += to_copy as u64;
+                            remaining -= to_copy as u64;
+                        }
+                    }
+                    Ok(())
+                })?;
+                if sync {
+                    output.sync_all().map_err(StorageError::Io)?;
+                }
+            } else if sync {
+                File::open(&temp)
+                    .map_err(StorageError::Io)?
+                    .sync_all()
+                    .map_err(StorageError::Io)?;
+            }
+            fs::rename(&temp, destination).map_err(StorageError::Io)?;
+            if sync {
+                sync_parent(destination)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
     }
 
     fn verify_or_fetch_unlocked(&self, digest: &Digest) -> Result<BlobRef, StorageError> {
@@ -3210,18 +3929,8 @@ impl LayerStore {
             let manifest: CheckpointManifest =
                 serde_json::from_slice(&fs::read(path).map_err(StorageError::Io)?)
                     .map_err(StorageError::Json)?;
-            for blob in [
-                &manifest.base_layer,
-                &manifest.writable_layer,
-                &manifest.vm_state,
-                &manifest.memory,
-            ] {
-                *refs.blobs.entry(blob.digest.clone()).or_default() += 1;
-            }
-            for layer in &manifest.memory_layers {
-                for chunk in &layer.chunks {
-                    *refs.blobs.entry(chunk.blob.digest.clone()).or_default() += 1;
-                }
+            for digest in manifest_digests(&manifest) {
+                *refs.blobs.entry(digest).or_default() += 1;
             }
         }
         for path in self.pin_paths()? {
@@ -3314,19 +4023,7 @@ impl LayerStore {
             .into_iter()
             .chain(remote.list_pending_manifests()?)
         {
-            for blob in [
-                manifest.base_layer,
-                manifest.writable_layer,
-                manifest.vm_state,
-                manifest.memory,
-            ] {
-                live.insert(blob.digest);
-            }
-            for layer in manifest.memory_layers {
-                for chunk in layer.chunks {
-                    live.insert(chunk.blob.digest);
-                }
-            }
+            live.extend(manifest_digests(&manifest));
         }
         // Keep local references until the remote commit has been observed.
         for path in self.manifest_paths()?.into_iter().chain(self.pin_paths()?) {
@@ -3339,19 +4036,7 @@ impl LayerStore {
                 let manifest: CheckpointManifest =
                     serde_json::from_slice(&fs::read(&path).map_err(StorageError::Io)?)
                         .map_err(StorageError::Json)?;
-                for blob in [
-                    manifest.base_layer,
-                    manifest.writable_layer,
-                    manifest.vm_state,
-                    manifest.memory,
-                ] {
-                    live.insert(blob.digest);
-                }
-                for layer in manifest.memory_layers {
-                    for chunk in layer.chunks {
-                        live.insert(chunk.blob.digest);
-                    }
-                }
+                live.extend(manifest_digests(&manifest));
             }
         }
         for blob in remote.list_blobs()? {
@@ -3930,6 +4615,86 @@ fn temporary_file(prefix: &str) -> Result<PathBuf, StorageError> {
     Ok(path)
 }
 
+fn validate_memory_layer(
+    layer: &MemoryLayerRef,
+    expected_logical_bytes: u64,
+) -> Result<(), StorageError> {
+    if layer.logical_bytes != expected_logical_bytes {
+        return Err(StorageError::Backend(format!(
+            "memory layer length {} does not match base memory length {expected_logical_bytes}",
+            layer.logical_bytes
+        )));
+    }
+    if let Some(packed) = &layer.packed_blob {
+        for chunk in &layer.chunks {
+            let logical_end = chunk
+                .offset_bytes
+                .checked_add(chunk.blob.bytes)
+                .ok_or_else(|| StorageError::Backend("memory chunk offset overflow".into()))?;
+            if logical_end > layer.logical_bytes {
+                return Err(StorageError::Backend(
+                    "memory chunk extends past logical memory".into(),
+                ));
+            }
+            if chunk.blob.digest != packed.digest {
+                return Err(StorageError::Backend(format!(
+                    "packed memory chunk digest {} does not match layer packed_blob digest {}",
+                    chunk.blob.digest, packed.digest
+                )));
+            }
+            let slice_end = chunk
+                .blob_offset_bytes
+                .checked_add(chunk.blob.bytes)
+                .ok_or_else(|| {
+                    StorageError::Backend("packed memory chunk blob offset overflow".into())
+                })?;
+            if slice_end > packed.bytes {
+                return Err(StorageError::Backend(format!(
+                    "packed memory chunk slice [{}..{slice_end}) exceeds packed blob length {}",
+                    chunk.blob_offset_bytes, packed.bytes
+                )));
+            }
+        }
+    } else {
+        for chunk in &layer.chunks {
+            let logical_end = chunk
+                .offset_bytes
+                .checked_add(chunk.blob.bytes)
+                .ok_or_else(|| StorageError::Backend("memory chunk offset overflow".into()))?;
+            if logical_end > layer.logical_bytes {
+                return Err(StorageError::Backend(
+                    "memory chunk extends past logical memory".into(),
+                ));
+            }
+            if chunk.blob_offset_bytes != 0 {
+                return Err(StorageError::Backend(
+                    "unpacked memory chunk has non-zero blob_offset_bytes".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn manifest_digests(manifest: &CheckpointManifest) -> Vec<Digest> {
+    let mut digests = vec![
+        manifest.base_layer.digest.clone(),
+        manifest.writable_layer.digest.clone(),
+        manifest.vm_state.digest.clone(),
+        manifest.memory.digest.clone(),
+    ];
+    for layer in &manifest.memory_layers {
+        if let Some(packed) = &layer.packed_blob {
+            digests.push(packed.digest.clone());
+        } else {
+            for chunk in &layer.chunks {
+                digests.push(chunk.blob.digest.clone());
+            }
+        }
+    }
+    digests
+}
+
 fn validate_manifest(
     manifest: &CheckpointManifest,
     sandbox_id: &str,
@@ -3942,10 +4707,26 @@ fn validate_manifest(
     {
         return Err(StorageError::InvalidManifest(path.to_owned()));
     }
+    for layer in &manifest.memory_layers {
+        validate_memory_layer(layer, manifest.memory.bytes)
+            .map_err(|_| StorageError::InvalidManifest(path.to_owned()))?;
+    }
     Ok(())
 }
 
 fn copy_atomic(source: &Path, destination: &Path) -> Result<(), StorageError> {
+    copy_atomic_with_sync(source, destination, true)
+}
+
+fn copy_ephemeral_atomic(source: &Path, destination: &Path) -> Result<(), StorageError> {
+    copy_atomic_with_sync(source, destination, false)
+}
+
+fn copy_atomic_with_sync(
+    source: &Path,
+    destination: &Path,
+    sync: bool,
+) -> Result<(), StorageError> {
     let parent = destination
         .parent()
         .ok_or_else(|| StorageError::InvalidPath(destination.to_owned()))?;
@@ -3958,12 +4739,17 @@ fn copy_atomic(source: &Path, destination: &Path) -> Result<(), StorageError> {
     }
     let result = (|| {
         reflink_copy::reflink_or_copy(source, &temp).map_err(StorageError::Io)?;
-        File::open(&temp)
-            .map_err(StorageError::Io)?
-            .sync_all()
-            .map_err(StorageError::Io)?;
+        if sync {
+            File::open(&temp)
+                .map_err(StorageError::Io)?
+                .sync_all()
+                .map_err(StorageError::Io)?;
+        }
         fs::rename(&temp, destination).map_err(StorageError::Io)?;
-        sync_parent(destination)
+        if sync {
+            sync_parent(destination)?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -5909,5 +6695,931 @@ mod tests {
             backend.publish_blob(&digest, &source),
             Err(StorageError::CorruptBlob { .. })
         ));
+    }
+
+    const fn assert_send_sync<T: Send + Sync>() {}
+
+    struct Xorshift64(u64);
+
+    impl Xorshift64 {
+        fn new(seed: u64) -> Self {
+            Self(if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            })
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn fill_bytes(&mut self, out: &mut [u8]) {
+            let mut i = 0;
+            while i < out.len() {
+                let word = self.next_u64().to_le_bytes();
+                let take = (out.len() - i).min(word.len());
+                out[i..i + take].copy_from_slice(&word[..take]);
+                i += take;
+            }
+        }
+    }
+
+    fn write_sparse_diff_file(path: &Path, logical_bytes: u64, writes: &[(u64, &[u8])]) {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("create sparse diff file");
+        // Prime sparse extent tracking past the APFS sparse threshold so both
+        // macOS APFS and Linux ext4/xfs/tmpfs retain exact holes across close.
+        let sentinel_offset = logical_bytes.max(16 * 1024 * 1024);
+        file.seek(SeekFrom::Start(sentinel_offset))
+            .expect("seek sentinel");
+        file.write_all(&[1_u8]).expect("write sentinel");
+        file.sync_all().expect("sync sparse sentinel");
+
+        for &(offset, payload) in writes {
+            file.seek(SeekFrom::Start(offset)).expect("seek diff write");
+            file.write_all(payload).expect("write diff extent");
+        }
+        file.sync_all().expect("sync diff writes");
+        file.set_len(logical_bytes)
+            .expect("truncate sparse diff to logical length");
+    }
+
+    #[derive(Clone, Debug)]
+    struct UploadTrackingObjectStore {
+        inner: FilesystemObjectStore,
+        uploaded_keys: Arc<LockFreeMap<String, usize>>,
+        blob_puts: Arc<AtomicUsize>,
+    }
+
+    impl UploadTrackingObjectStore {
+        fn new(root: impl Into<PathBuf>) -> Self {
+            Self {
+                inner: FilesystemObjectStore::new(root),
+                uploaded_keys: Arc::new(LockFreeMap::new()),
+                blob_puts: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn reset_uploads(&self) {
+            self.uploaded_keys.pin().clear();
+            self.blob_puts.store(0, AtomicOrdering::SeqCst);
+        }
+    }
+
+    impl ObjectStore for UploadTrackingObjectStore {
+        fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+            self.uploaded_keys
+                .pin()
+                .update_or_insert_with(key.to_owned(), |count| count + 1, || 1);
+            if key.starts_with("blobs/sha256/") {
+                self.blob_puts.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            self.inner.put(key, source)
+        }
+
+        fn contains(&self, key: &str) -> Result<bool, StorageError> {
+            self.inner.contains(key)
+        }
+
+        fn put_if_absent(&self, key: &str, source: &Path) -> Result<bool, StorageError> {
+            if self.inner.contains(key)? {
+                return Ok(false);
+            }
+            self.put(key, source).map(|_| true)
+        }
+
+        fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+            self.inner.get(key, destination)
+        }
+
+        fn delete(&self, key: &str) -> Result<(), StorageError> {
+            self.inner.delete(key)
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+            self.inner.list(prefix)
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn packed_incremental_checkpoint_uploads_single_remote_blob_per_layer() {
+        const MEM_BYTES: usize = 4 * 1024 * 1024;
+        const EXTENT_COUNT: usize = 20;
+        const EXTENT_BYTES: usize = 16 * 1024;
+        const EXTENT_STRIDE: usize = 128 * 1024;
+
+        let directory = TestDirectory::new("packed-single-upload");
+        let remote = UploadTrackingObjectStore::new(directory.path.join("remote"));
+        let backend =
+            Arc::new(ObjectArtifactBackend::new(remote.clone()).with_positive_existence_cache());
+        let writer = LayerStore::with_backend(
+            directory.path.join("writer"),
+            LayerStoreConfig::default(),
+            backend.clone(),
+        );
+
+        let base = writer.put_bytes(b"base-rootfs").expect("put base");
+        let writable = writer
+            .create_writable_layer("sandbox-a", &base.digest)
+            .expect("create writable");
+        fs::write(&writable.path, b"writable-state").expect("write writable");
+
+        let mut rng = Xorshift64::new(0xA11C_E001);
+        let mut expected_memory = vec![0_u8; MEM_BYTES];
+        rng.fill_bytes(&mut expected_memory);
+        let base_snapshot = directory.path.join("cp1.snapshot");
+        let base_memory = directory.path.join("cp1.mem");
+        fs::write(&base_snapshot, b"vm-state-1").expect("write base snapshot");
+        fs::write(&base_memory, &expected_memory).expect("write base memory");
+        writer
+            .commit_checkpoint(
+                "sandbox-a",
+                "cp-1",
+                &base.digest,
+                &writable.path,
+                &base_snapshot,
+                &base_memory,
+            )
+            .expect("commit base checkpoint");
+
+        // Build 20 disjoint sparse dirty extents across the 4 MiB image.
+        let mut payloads = Vec::with_capacity(EXTENT_COUNT);
+        for idx in 0..EXTENT_COUNT {
+            let mut extent = vec![0_u8; EXTENT_BYTES];
+            rng.fill_bytes(&mut extent);
+            let offset = idx * EXTENT_STRIDE;
+            expected_memory[offset..offset + EXTENT_BYTES].copy_from_slice(&extent);
+            payloads.push((offset as u64, extent));
+        }
+        let write_refs: Vec<(u64, &[u8])> = payloads
+            .iter()
+            .map(|(offset, data)| (*offset, data.as_slice()))
+            .collect();
+        let diff_memory = directory.path.join("cp2.diff.mem");
+        write_sparse_diff_file(&diff_memory, MEM_BYTES as u64, &write_refs);
+        let diff_snapshot = directory.path.join("cp2.snapshot");
+        fs::write(&diff_snapshot, b"vm-state-2").expect("write diff snapshot");
+
+        remote.reset_uploads();
+        let manifest = writer
+            .commit_incremental_checkpoint(
+                "sandbox-a",
+                "cp-2",
+                "sandbox-a",
+                "cp-1",
+                &base.digest,
+                &writable.path,
+                &diff_snapshot,
+                &diff_memory,
+            )
+            .expect("commit packed incremental checkpoint");
+
+        assert_eq!(manifest.memory_layers.len(), 1);
+        let layer = &manifest.memory_layers[0];
+        let packed = layer
+            .packed_blob
+            .as_ref()
+            .expect("incremental layer must emit a single packed_blob");
+        assert_eq!(layer.chunks.len(), EXTENT_COUNT);
+        assert_eq!(packed.bytes, (EXTENT_COUNT * EXTENT_BYTES) as u64);
+        for (idx, chunk) in layer.chunks.iter().enumerate() {
+            assert_eq!(chunk.offset_bytes, (idx * EXTENT_STRIDE) as u64);
+            assert_eq!(chunk.blob.digest, packed.digest);
+            assert_eq!(chunk.blob.bytes, EXTENT_BYTES as u64);
+            assert_eq!(chunk.blob_offset_bytes, (idx * EXTENT_BYTES) as u64);
+        }
+
+        // Only 2 new CAS blobs should be uploaded: new `vm_state` + 1 packed memory blob
+        // (NOT 20 separate memory chunk blobs!).
+        let uploaded_blob_keys: Vec<String> = remote
+            .uploaded_keys
+            .pin()
+            .keys()
+            .filter(|key| key.starts_with("blobs/sha256/"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            remote.blob_puts.load(AtomicOrdering::SeqCst),
+            2,
+            "expected exactly 1 vm_state blob + 1 packed memory blob, got {uploaded_blob_keys:?}"
+        );
+        assert!(uploaded_blob_keys.contains(&blob_key(&manifest.vm_state.digest)));
+        assert!(uploaded_blob_keys.contains(&blob_key(&packed.digest)));
+
+        // Restore on a fresh node sharing only the remote backend and verify bit-for-bit equality.
+        let reader = LayerStore::with_backend(
+            directory.path.join("reader"),
+            LayerStoreConfig::default(),
+            backend,
+        );
+        let restored = reader
+            .restore_checkpoint_as("sandbox-b", "sandbox-a", "cp-2")
+            .expect("restore packed incremental checkpoint on fresh node");
+        assert_eq!(
+            fs::read(&restored.memory_path).expect("read restored memory"),
+            expected_memory
+        );
+
+        let prepared = reader
+            .prepare_checkpoint_as("sandbox-ephem", "sandbox-a", "cp-2")
+            .expect("prepare packed checkpoint");
+        let ephem_path = directory.path.join("ephem-restore.mem");
+        let ephem = reader
+            .finish_prepared_checkpoint_ephemeral_to(prepared, &ephem_path)
+            .expect("ephemeral restore packed checkpoint");
+        assert_eq!(
+            fs::read(&ephem.memory_path).expect("read ephemeral restored memory"),
+            expected_memory
+        );
+
+        // Remote GC must retain the packed blob along with all live checkpoint blobs.
+        let gc = reader.gc_remote().expect("remote gc");
+        assert_eq!(gc.deleted_blobs, 0);
+        assert!(gc.retained_blobs >= 6);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn memory_snapshot_view_oracle_matches_materialized_across_five_generations() {
+        const MEM_BYTES: usize = 4 * 1024 * 1024;
+        const BLOCK: usize = 16 * 1024;
+        const PAGE: usize = 4096;
+
+        assert_send_sync::<MemorySnapshotView>();
+
+        let directory = TestDirectory::new("snapshot-view-oracle-5gen");
+        let store = LayerStore::new(&directory.path);
+        let base = store.put_bytes(b"oracle-base-rootfs").expect("put base");
+        let writable = store
+            .create_writable_layer("sandbox-oracle", &base.digest)
+            .expect("create writable");
+        fs::write(&writable.path, b"oracle-writable").expect("write writable");
+
+        let mut rng = Xorshift64::new(0x5EED_CAFE_F00D_1234);
+        let mut expected = vec![0_u8; MEM_BYTES];
+        rng.fill_bytes(&mut expected);
+        // Carve a few explicit all-zero regions in the base memory itself.
+        expected[3 * BLOCK..4 * BLOCK].fill(0);
+        expected[120 * BLOCK..122 * BLOCK].fill(0);
+
+        let snap0 = directory.path.join("snap-0");
+        let mem0 = directory.path.join("mem-0");
+        fs::write(&snap0, b"vm-state-0").expect("write snap 0");
+        fs::write(&mem0, &expected).expect("write base mem");
+        let mut parent_id = String::from("cp-0");
+        let mut latest_manifest = store
+            .commit_checkpoint(
+                "sandbox-oracle",
+                &parent_id,
+                &base.digest,
+                &writable.path,
+                &snap0,
+                &mem0,
+            )
+            .expect("commit base checkpoint");
+
+        // Five incremental generations with overlapping dirty writes (left/right
+        // partial overlap, interior splits, wider overwrites) and explicit
+        // all-zero overwrites on previously non-zero pages.
+        let generation_plans: [Vec<(usize, usize, bool)>; 5] = [
+            // Gen 1: initial disjoint dirty extents including a 64 KiB block we will later split
+            vec![
+                (0, 2 * BLOCK, false),
+                (10 * BLOCK, 4 * BLOCK, false), // [10..14) will be split in Gen 2
+                (30 * BLOCK, 2 * BLOCK, false),
+                (50 * BLOCK, BLOCK, true), // zero out non-zero base page
+                (200 * BLOCK, 3 * BLOCK, false),
+            ],
+            // Gen 2: strict interior split of [10..14) with zeros, right-overlap on [30..32)
+            vec![
+                (11 * BLOCK, 2 * BLOCK, true), // splits Gen 1 [10..14) into [10..11), zero [11..13), [13..14)
+                (31 * BLOCK, 2 * BLOCK, false), // partial right overlap on [30..32) -> extends to 33
+                (70 * BLOCK, 2 * BLOCK, false),
+                (120 * BLOCK, BLOCK, false), // overwrite base zero region with data
+                (255 * BLOCK, BLOCK, false), // very last 16 KiB of 4 MiB image
+            ],
+            // Gen 3: left-overlap on [31..33), overwrite interior zero [12..13) with data, zero Gen 1 head
+            vec![
+                (0, BLOCK, true),               // zero out Gen 1 [0..1), leaving Gen 1 [1..2) intact
+                (12 * BLOCK, BLOCK, false), // leaves [11..12) zero, [12..13) data, [13..14) Gen 1
+                (29 * BLOCK, 3 * BLOCK, false), // overlaps [29..32), partially covering Gen 1 & Gen 2
+                (90 * BLOCK, 4 * BLOCK, false),
+                (201 * BLOCK, BLOCK, true), // zero middle of Gen 1 [200..203)
+            ],
+            // Gen 4: wide swallow across [89..95), zero out previously dirtied Gen 2 [70..72)
+            vec![
+                (70 * BLOCK, 2 * BLOCK, true),  // zero previously non-zero Gen 2 region
+                (89 * BLOCK, 6 * BLOCK, false), // completely swallows Gen 3 [90..94)
+                (150 * BLOCK, 2 * BLOCK, false),
+                (154 * BLOCK, 2 * BLOCK, false),
+            ],
+            // Gen 5: bridge across [151..155), zero out part of Gen 4 [91..93), re-dirty tail
+            vec![
+                (11 * BLOCK, BLOCK, true),       // re-zero [11..12)
+                (91 * BLOCK, 2 * BLOCK, true),   // punch zero hole inside Gen 4 [89..95)
+                (151 * BLOCK, 4 * BLOCK, false), // bridges Gen 4 [150..152) and [154..156)
+                (254 * BLOCK, 2 * BLOCK, true),  // zero out last 32 KiB including Gen 2 tail
+            ],
+        ];
+
+        for (gen_idx, plan) in generation_plans.iter().enumerate() {
+            let cp_id = format!("cp-{}", gen_idx + 1);
+            let mut extent_buffers: Vec<(u64, Vec<u8>)> = Vec::with_capacity(plan.len());
+            for &(offset, len, is_zero) in plan {
+                let mut payload = vec![0_u8; len];
+                if !is_zero {
+                    rng.fill_bytes(&mut payload);
+                    // Ensure at least one non-zero byte in every 4 KiB page.
+                    for page in payload.chunks_mut(PAGE) {
+                        if page.iter().all(|&b| b == 0) {
+                            page[0] = 0x5A;
+                        }
+                    }
+                }
+                expected[offset..offset + len].copy_from_slice(&payload);
+                extent_buffers.push((offset as u64, payload));
+            }
+            let write_refs: Vec<(u64, &[u8])> = extent_buffers
+                .iter()
+                .map(|(offset, data)| (*offset, data.as_slice()))
+                .collect();
+            let diff_path = directory.path.join(format!("diff-{cp_id}.mem"));
+            write_sparse_diff_file(&diff_path, MEM_BYTES as u64, &write_refs);
+
+            let snap_path = directory.path.join(format!("snap-{cp_id}"));
+            fs::write(&snap_path, format!("vm-state-{cp_id}")).expect("write gen snapshot");
+
+            latest_manifest = store
+                .commit_incremental_checkpoint(
+                    "sandbox-oracle",
+                    &cp_id,
+                    "sandbox-oracle",
+                    &parent_id,
+                    &base.digest,
+                    &writable.path,
+                    &snap_path,
+                    &diff_path,
+                )
+                .expect("commit incremental generation");
+            assert_eq!(latest_manifest.memory_layers.len(), gen_idx + 1);
+            assert!(latest_manifest.memory_layers[gen_idx].packed_blob.is_some());
+            parent_id = cp_id;
+        }
+
+        let view = store
+            .open_memory_snapshot_view(&latest_manifest)
+            .expect("open 5-generation memory snapshot view");
+        assert_eq!(view.logical_bytes(), MEM_BYTES as u64);
+        assert_eq!(view.layer_count(), 5);
+        assert!(view.extent_count() > 0);
+
+        // 1. Exhaustive aligned 4 KiB page oracle across the entire 4 MiB image.
+        let mut page_buf = vec![0_u8; PAGE];
+        let mut observed_zero_pages = 0_usize;
+        let mut observed_data_pages = 0_usize;
+        for page_idx in 0..(MEM_BYTES / PAGE) {
+            let offset = page_idx * PAGE;
+            let kind = view
+                .read_at(offset as u64, &mut page_buf)
+                .expect("read aligned 4 KiB page");
+            let expected_page = &expected[offset..offset + PAGE];
+            assert_eq!(
+                page_buf.as_slice(),
+                expected_page,
+                "4 KiB page mismatch at offset {offset}"
+            );
+            let expected_kind = if expected_page.iter().all(|&b| b == 0) {
+                observed_zero_pages += 1;
+                MemoryReadKind::Zero
+            } else {
+                observed_data_pages += 1;
+                MemoryReadKind::Data
+            };
+            assert_eq!(
+                kind, expected_kind,
+                "MemoryReadKind mismatch at offset {offset}"
+            );
+        }
+        assert!(
+            observed_zero_pages >= 20,
+            "expected explicit zero-overwritten pages, got {observed_zero_pages}"
+        );
+        assert!(observed_data_pages > 0);
+
+        // Specifically verify pages that were non-zero in base or earlier layers
+        // and explicitly overwritten with zeros in later layers return Zero.
+        for zero_block in [0, 11, 50, 70, 71, 91, 92, 201, 254, 255] {
+            let offset = (zero_block * BLOCK) as u64;
+            let kind = view
+                .read_at(offset, &mut page_buf)
+                .expect("read zero-overwritten page");
+            assert_eq!(kind, MemoryReadKind::Zero);
+            assert!(page_buf.iter().all(|&b| b == 0));
+        }
+
+        // 2. Unaligned cross-extent spans (spanning base, multiple diff layers,
+        //    zero-overwritten extents, and boundary edges).
+        let unaligned_spans: &[(usize, usize)] = &[
+            (0, 1),
+            (7, 15),
+            (BLOCK - 13, 2 * BLOCK + 29),
+            (10 * BLOCK - 100, 5 * BLOCK + 250),
+            (11 * BLOCK + 5, BLOCK - 10), // strictly inside zero-overwritten extent
+            (28 * BLOCK + 333, 6 * BLOCK + 777),
+            (69 * BLOCK + 4095, 3 * BLOCK + 3),
+            (88 * BLOCK + 1, 8 * BLOCK + 511),
+            (149 * BLOCK + 17, 8 * BLOCK + 33),
+            (199 * BLOCK + 500, 5 * BLOCK),
+            (MEM_BYTES - 4097, 4097),
+            (MEM_BYTES - 1, 1),
+            (MEM_BYTES, 0),
+        ];
+        for &(offset, len) in unaligned_spans {
+            let mut span_buf = vec![0xCC_u8; len];
+            let kind = view
+                .read_at(offset as u64, &mut span_buf)
+                .expect("read unaligned cross-extent span");
+            let expected_slice = &expected[offset..offset + len];
+            assert_eq!(
+                span_buf.as_slice(),
+                expected_slice,
+                "unaligned span mismatch at [{offset}..{})",
+                offset + len
+            );
+            let expected_kind = if expected_slice.iter().all(|&b| b == 0) {
+                MemoryReadKind::Zero
+            } else {
+                MemoryReadKind::Data
+            };
+            assert_eq!(kind, expected_kind);
+        }
+
+        // Out-of-bounds reads must fail closed.
+        let mut one_byte = [0_u8; 1];
+        assert!(view.read_at(MEM_BYTES as u64, &mut one_byte).is_err());
+        assert!(view.read_at(u64::MAX, &mut one_byte).is_err());
+        assert!(view.read_at((MEM_BYTES + 1) as u64, &mut []).is_err());
+
+        // 3. Concurrent lock-free reads from multiple threads sharing one view.
+        let shared_view = Arc::new(view);
+        let shared_expected = Arc::new(expected.clone());
+        thread::scope(|scope| {
+            for worker in 0..4_u64 {
+                let view = Arc::clone(&shared_view);
+                let expected_ref = Arc::clone(&shared_expected);
+                scope.spawn(move || {
+                    let mut local_rng = Xorshift64::new(0xBEEF_0001 + worker);
+                    let mut buf = vec![0_u8; 65_537];
+                    for _ in 0..64 {
+                        let len = usize::try_from(local_rng.next_u64() % 65_536 + 1).expect("len");
+                        let max_off = MEM_BYTES - len;
+                        let offset = usize::try_from(local_rng.next_u64() % (max_off as u64 + 1))
+                            .expect("offset");
+                        let slice = &mut buf[..len];
+                        let kind = view.read_at(offset as u64, slice).expect("concurrent read");
+                        assert_eq!(slice, &expected_ref[offset..offset + len]);
+                        let expected_kind = if slice.iter().all(|&b| b == 0) {
+                            MemoryReadKind::Zero
+                        } else {
+                            MemoryReadKind::Data
+                        };
+                        assert_eq!(kind, expected_kind);
+                    }
+                });
+            }
+        });
+
+        // 4. Bit-for-bit match against both ephemeral and durable materialized restores.
+        let ephem_dest = directory.path.join("oracle-ephem.mem");
+        let prepared_ephem = store
+            .prepare_checkpoint_as("oracle-ephem", "sandbox-oracle", "cp-5")
+            .expect("prepare ephemeral restore");
+        let restored_ephem = store
+            .finish_prepared_checkpoint_ephemeral_to(prepared_ephem, &ephem_dest)
+            .expect("finish ephemeral restore");
+        assert_eq!(
+            fs::read(&restored_ephem.memory_path).expect("read ephemeral memory"),
+            expected
+        );
+
+        let durable_dest = directory.path.join("oracle-durable.mem");
+        let prepared_durable = store
+            .prepare_checkpoint_as("oracle-durable", "sandbox-oracle", "cp-5")
+            .expect("prepare durable restore");
+        let restored_durable = store
+            .finish_prepared_checkpoint_to(prepared_durable, &durable_dest)
+            .expect("finish durable restore");
+        assert_eq!(
+            fs::read(&restored_durable.memory_path).expect("read durable memory"),
+            expected
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn legacy_unpacked_manifest_still_restores_and_opens_view() {
+        const MEM_BYTES: usize = 64 * 1024;
+
+        let directory = TestDirectory::new("legacy-unpacked-manifest");
+        let store = LayerStore::new(&directory.path);
+
+        let base_layer = store.put_bytes(b"legacy-base").expect("put base");
+        let writable_layer = store.put_bytes(b"legacy-writable").expect("put writable");
+        let vm_state = store.put_bytes(b"legacy-vm-state").expect("put vm state");
+
+        let mut base_mem = vec![0x11_u8; MEM_BYTES];
+        base_mem[48 * 1024..52 * 1024].fill(0);
+        let memory = store.put_bytes(&base_mem).expect("put base memory");
+
+        let chunk1_data = vec![0x22_u8; 8 * 1024];
+        let chunk2_data = vec![0x33_u8; 4 * 1024];
+        let chunk3_data = vec![0x44_u8; 8 * 1024];
+        let chunk4_zero = vec![0_u8; 4 * 1024];
+        let chunk1 = store.put_bytes(&chunk1_data).expect("put chunk1");
+        let chunk2 = store.put_bytes(&chunk2_data).expect("put chunk2");
+        let chunk3 = store.put_bytes(&chunk3_data).expect("put chunk3");
+        let chunk4 = store.put_bytes(&chunk4_zero).expect("put chunk4");
+
+        // Write a pre-Wave-4 JSON manifest that has neither `packed_blob` nor `blob_offset_bytes`.
+        let legacy_json = serde_json::json!({
+            "schema_version": MANIFEST_SCHEMA_VERSION,
+            "sandbox_id": "legacy-sb",
+            "checkpoint_id": "cp-legacy",
+            "base_layer": base_layer,
+            "writable_layer": writable_layer,
+            "vm_state": vm_state,
+            "memory": memory,
+            "memory_layers": [
+                {
+                    "logical_bytes": MEM_BYTES,
+                    "chunks": [
+                        { "offset_bytes": 4096, "blob": chunk1 },
+                        { "offset_bytes": 24576, "blob": chunk2 }
+                    ]
+                },
+                {
+                    "logical_bytes": MEM_BYTES,
+                    "chunks": [
+                        { "offset_bytes": 8192, "blob": chunk3 },
+                        { "offset_bytes": 32768, "blob": chunk4 }
+                    ]
+                }
+            ],
+            "created_at_unix_ms": 123_456
+        });
+        let manifest_path = store.manifest_path("legacy-sb", "cp-legacy");
+        write_atomic(
+            &manifest_path,
+            &serde_json::to_vec_pretty(&legacy_json).expect("serialize legacy json"),
+        )
+        .expect("write legacy manifest");
+
+        let manifest = store
+            .load_checkpoint("legacy-sb", "cp-legacy")
+            .expect("load legacy unpacked manifest");
+        assert_eq!(manifest.memory_layers.len(), 2);
+        assert!(manifest.memory_layers[0].packed_blob.is_none());
+        assert!(manifest.memory_layers[1].packed_blob.is_none());
+        assert!(
+            manifest
+                .memory_layers
+                .iter()
+                .flat_map(|layer| &layer.chunks)
+                .all(|chunk| chunk.blob_offset_bytes == 0)
+        );
+
+        let mut expected = base_mem;
+        expected[4096..4096 + 8192].copy_from_slice(&chunk1_data);
+        expected[24576..24576 + 4096].copy_from_slice(&chunk2_data);
+        expected[8192..8192 + 8192].copy_from_slice(&chunk3_data);
+        expected[32768..32768 + 4096].copy_from_slice(&chunk4_zero);
+
+        let view = store
+            .open_memory_snapshot_view(&manifest)
+            .expect("open view over legacy unpacked manifest");
+        assert_eq!(view.logical_bytes(), MEM_BYTES as u64);
+        assert_eq!(view.layer_count(), 2);
+
+        let mut full_via_view = vec![0_u8; MEM_BYTES];
+        assert_eq!(
+            view.read_at(0, &mut full_via_view)
+                .expect("read full legacy view"),
+            MemoryReadKind::Data
+        );
+        assert_eq!(full_via_view, expected);
+
+        let mut zero_page = vec![0xFF_u8; 4096];
+        assert_eq!(
+            view.read_at(32768, &mut zero_page)
+                .expect("read zero legacy chunk"),
+            MemoryReadKind::Zero
+        );
+        assert!(zero_page.iter().all(|&b| b == 0));
+
+        let prepared_durable = store
+            .prepare_checkpoint_as("legacy-durable", "legacy-sb", "cp-legacy")
+            .expect("prepare legacy checkpoint");
+        let durable_path = directory.path.join("legacy-durable.mem");
+        let restored_durable = store
+            .finish_prepared_checkpoint_to(prepared_durable, &durable_path)
+            .expect("durable restore legacy checkpoint");
+        assert_eq!(
+            fs::read(&restored_durable.memory_path).expect("read durable legacy memory"),
+            expected
+        );
+
+        let prepared_ephem = store
+            .prepare_checkpoint_as("legacy-ephem", "legacy-sb", "cp-legacy")
+            .expect("prepare legacy ephemeral checkpoint");
+        let ephem_path = directory.path.join("legacy-ephem.mem");
+        let restored_ephem = store
+            .finish_prepared_checkpoint_ephemeral_to(prepared_ephem, &ephem_path)
+            .expect("ephemeral restore legacy checkpoint");
+        assert_eq!(
+            fs::read(&restored_ephem.memory_path).expect("read ephemeral legacy memory"),
+            expected
+        );
+
+        // GC must retain every standalone legacy chunk blob.
+        let gc = store
+            .gc(SystemTime::now() + Duration::from_secs(301))
+            .expect("gc legacy store");
+        assert_eq!(gc.deleted_blobs, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn packed_layer_rejects_corrupted_blob_or_out_of_bounds_slice() {
+        const MEM_BYTES: usize = 256 * 1024;
+        const BLOCK: usize = 16 * 1024;
+
+        let directory = TestDirectory::new("packed-fail-closed");
+        let store = LayerStore::new(&directory.path);
+        let base = store.put_bytes(b"base-rootfs").expect("put base");
+        let writable = store
+            .create_writable_layer("sandbox-a", &base.digest)
+            .expect("create writable");
+        fs::write(&writable.path, b"writable").expect("write writable");
+
+        let snap1 = directory.path.join("snap-1");
+        let mem1 = directory.path.join("mem-1");
+        fs::write(&snap1, b"vm-state-1").expect("write snap 1");
+        fs::write(&mem1, vec![0x11_u8; MEM_BYTES]).expect("write mem 1");
+        store
+            .commit_checkpoint(
+                "sandbox-a",
+                "cp-1",
+                &base.digest,
+                &writable.path,
+                &snap1,
+                &mem1,
+            )
+            .expect("commit base");
+
+        let ext_a = vec![0xAA_u8; BLOCK];
+        let ext_b = vec![0xBB_u8; BLOCK];
+        let diff_path = directory.path.join("diff-2.mem");
+        write_sparse_diff_file(
+            &diff_path,
+            MEM_BYTES as u64,
+            &[(0, &ext_a), ((4 * BLOCK) as u64, &ext_b)],
+        );
+        let snap2 = directory.path.join("snap-2");
+        fs::write(&snap2, b"vm-state-2").expect("write snap 2");
+        let manifest = store
+            .commit_incremental_checkpoint(
+                "sandbox-a",
+                "cp-2",
+                "sandbox-a",
+                "cp-1",
+                &base.digest,
+                &writable.path,
+                &snap2,
+                &diff_path,
+            )
+            .expect("commit packed incremental checkpoint");
+        let packed = manifest.memory_layers[0]
+            .packed_blob
+            .clone()
+            .expect("packed blob present");
+
+        // 1. Out-of-bounds `blob_offset_bytes + bytes > packed.bytes`.
+        let mut oob_manifest = manifest.clone();
+        oob_manifest.checkpoint_id = "cp-oob".into();
+        oob_manifest.memory_layers[0].chunks[0].blob_offset_bytes = packed.bytes;
+        assert!(store.open_memory_snapshot_view(&oob_manifest).is_err());
+        write_atomic(
+            &store.manifest_path("sandbox-a", "cp-oob"),
+            &serde_json::to_vec_pretty(&oob_manifest).expect("encode oob"),
+        )
+        .expect("write oob manifest");
+        assert!(matches!(
+            store.load_checkpoint("sandbox-a", "cp-oob"),
+            Err(StorageError::InvalidManifest(_))
+        ));
+        assert!(
+            store
+                .prepare_checkpoint_as("owner-oob", "sandbox-a", "cp-oob")
+                .is_err()
+        );
+
+        // 2. Chunk digest mismatch against `packed_blob.digest`.
+        let mut bad_digest_manifest = manifest.clone();
+        bad_digest_manifest.memory_layers[0].chunks[0].blob.digest =
+            Digest::from_bytes(b"different-blob");
+        assert!(
+            store
+                .open_memory_snapshot_view(&bad_digest_manifest)
+                .is_err()
+        );
+
+        // 3. Inflated `packed_blob.bytes` larger than the verified CAS object length.
+        let mut inflated_manifest = manifest.clone();
+        inflated_manifest.memory_layers[0]
+            .packed_blob
+            .as_mut()
+            .expect("packed")
+            .bytes += 4096;
+        assert!(store.open_memory_snapshot_view(&inflated_manifest).is_err());
+
+        // 4. Unpacked layer (`packed_blob: None`) with non-zero `blob_offset_bytes`.
+        let mut bad_unpacked = manifest.clone();
+        bad_unpacked.memory_layers[0].packed_blob = None;
+        bad_unpacked.memory_layers[0].chunks[0].blob_offset_bytes = 4096;
+        assert!(store.open_memory_snapshot_view(&bad_unpacked).is_err());
+
+        // 5. Corrupted packed CAS blob bytes on disk must fail closed with `CorruptBlob`.
+        let packed_path = store.object_path(&packed.digest);
+        let mut tampered = fs::read(&packed_path).expect("read packed CAS object");
+        tampered[0] ^= 0xFF;
+        fs::write(&packed_path, &tampered).expect("tamper packed CAS object");
+        assert!(matches!(
+            store.open_memory_snapshot_view(&manifest),
+            Err(StorageError::CorruptBlob { .. })
+        ));
+        assert!(matches!(
+            store.prepare_checkpoint_as("owner-corrupt", "sandbox-a", "cp-2"),
+            Err(StorageError::CorruptBlob { .. })
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn resolve_prepared_full_memory_readonly_and_streaming_large_pack() {
+        const MEM_BYTES: usize = 8 * 1024 * 1024;
+        const EXTENT_BYTES: usize = 1024 * 1024;
+
+        let directory = TestDirectory::new("readonly-and-large-pack");
+        let store = LayerStore::new(&directory.path);
+        let base = store.put_bytes(b"base").expect("put base");
+        let writable = store
+            .create_writable_layer("sb-1", &base.digest)
+            .expect("create writable");
+        fs::write(&writable.path, b"writable").expect("write writable");
+
+        let mut rng = Xorshift64::new(0x1234_5678_9ABC_DEF0);
+        let mut expected = vec![0_u8; MEM_BYTES];
+        rng.fill_bytes(&mut expected);
+        let snap1 = directory.path.join("snap1");
+        let mem1 = directory.path.join("mem1");
+        fs::write(&snap1, b"vm1").expect("write snap1");
+        fs::write(&mem1, &expected).expect("write mem1");
+        let full_manifest = store
+            .commit_checkpoint(
+                "sb-1",
+                "cp-full",
+                &base.digest,
+                &writable.path,
+                &snap1,
+                &mem1,
+            )
+            .expect("commit full");
+
+        // Zero-copy read-only resolution of full snapshot returns the pinned CAS path directly.
+        let prepared_full = store
+            .prepare_checkpoint_as("ro-owner", "sb-1", "cp-full")
+            .expect("prepare full");
+        let ro_restored = store
+            .resolve_prepared_full_memory_readonly(prepared_full)
+            .expect("resolve readonly full memory");
+        assert_eq!(
+            ro_restored.memory_path,
+            store.object_path(&full_manifest.memory.digest)
+        );
+        assert!(store.pin_path("ro-owner").is_file());
+        store.unpin_owner("ro-owner").expect("unpin ro-owner");
+
+        // Also exercise ephemeral restore on a full (non-layered) checkpoint.
+        let prepared_full_ephem = store
+            .prepare_checkpoint_as("ephem-full-owner", "sb-1", "cp-full")
+            .expect("prepare full ephemeral");
+        let ephem_full_dest = directory.path.join("ephem-full.mem");
+        let ephem_full = store
+            .finish_prepared_checkpoint_ephemeral_to(prepared_full_ephem, &ephem_full_dest)
+            .expect("finish full ephemeral");
+        assert_eq!(
+            fs::read(&ephem_full.memory_path).expect("read full ephemeral"),
+            expected
+        );
+
+        // Exercise the > 4 MiB streaming temp-file packing path (5 MiB total dirty bytes).
+        let mut large_extents = Vec::new();
+        for idx in 0..5_usize {
+            let mut payload = vec![0_u8; EXTENT_BYTES];
+            rng.fill_bytes(&mut payload);
+            let offset = idx * (EXTENT_BYTES + 256 * 1024);
+            expected[offset..offset + EXTENT_BYTES].copy_from_slice(&payload);
+            large_extents.push((offset as u64, payload));
+        }
+        let write_refs: Vec<(u64, &[u8])> = large_extents
+            .iter()
+            .map(|(offset, data)| (*offset, data.as_slice()))
+            .collect();
+        let diff_large = directory.path.join("diff-large.mem");
+        write_sparse_diff_file(&diff_large, MEM_BYTES as u64, &write_refs);
+        let snap2 = directory.path.join("snap2");
+        fs::write(&snap2, b"vm2").expect("write snap2");
+        let large_manifest = store
+            .commit_incremental_checkpoint(
+                "sb-1",
+                "cp-large",
+                "sb-1",
+                "cp-full",
+                &base.digest,
+                &writable.path,
+                &snap2,
+                &diff_large,
+            )
+            .expect("commit large streaming packed diff");
+        let packed = large_manifest.memory_layers[0]
+            .packed_blob
+            .as_ref()
+            .expect("large packed blob");
+        assert_eq!(packed.bytes, (5 * EXTENT_BYTES) as u64);
+        assert_eq!(large_manifest.memory_layers[0].chunks.len(), 5);
+
+        // Layered checkpoints must be rejected by `resolve_prepared_full_memory_readonly` and unpinned.
+        let prepared_layered = store
+            .prepare_checkpoint_as("ro-layered-owner", "sb-1", "cp-large")
+            .expect("prepare layered");
+        assert!(
+            store
+                .resolve_prepared_full_memory_readonly(prepared_layered)
+                .is_err()
+        );
+        assert!(!store.pin_path("ro-layered-owner").exists());
+
+        // Ephemeral restore and view match the expected 8 MiB image bit-for-bit.
+        let view = store
+            .open_memory_snapshot_view(&large_manifest)
+            .expect("open view over 5 MiB packed diff");
+        let mut via_view = vec![0_u8; MEM_BYTES];
+        assert_eq!(
+            view.read_at(0, &mut via_view).expect("read 8 MiB via view"),
+            MemoryReadKind::Data
+        );
+        assert_eq!(via_view, expected);
+
+        // Exercise zero-dirty-bytes incremental layer (all holes -> packed_blob: None, chunks: []).
+        let empty_diff = directory.path.join("diff-empty.mem");
+        write_sparse_diff_file(&empty_diff, MEM_BYTES as u64, &[]);
+        let snap3 = directory.path.join("snap3");
+        fs::write(&snap3, b"vm3").expect("write snap3");
+        let empty_manifest = store
+            .commit_incremental_checkpoint(
+                "sb-1",
+                "cp-empty",
+                "sb-1",
+                "cp-large",
+                &base.digest,
+                &writable.path,
+                &snap3,
+                &empty_diff,
+            )
+            .expect("commit empty sparse diff");
+        assert_eq!(empty_manifest.memory_layers.len(), 2);
+        assert!(empty_manifest.memory_layers[1].packed_blob.is_none());
+        assert_eq!(empty_manifest.memory_layers[1].chunks.len(), 0);
+        let empty_view = store
+            .open_memory_snapshot_view(&empty_manifest)
+            .expect("open view with trailing empty layer");
+        assert_eq!(empty_view.layer_count(), 2);
+        let mut via_empty_view = vec![0_u8; MEM_BYTES];
+        empty_view
+            .read_at(0, &mut via_empty_view)
+            .expect("read empty layer view");
+        assert_eq!(via_empty_view, expected);
     }
 }

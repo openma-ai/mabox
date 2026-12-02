@@ -380,11 +380,23 @@ e2e_oracle="${MABOX_E2E_ORACLE:-true}"
 compression_min_bytes="${MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES:-4096}"
 idle_poll_max_ms="${MABOX_CONTROL_IDLE_POLL_MAX_MS:-5000}"
 long_poll_ms="${MABOX_CONTROL_LONG_POLL_MS:-25000}"
+max_memory_layers="${MABOX_MAX_MEMORY_LAYERS:-8}"
+cpu_overcommit_ratio="${MABOX_CPU_OVERCOMMIT_RATIO:-4.0}"
+memory_overcommit_ratio="${MABOX_MEMORY_OVERCOMMIT_RATIO:-2.0}"
+memory_reserve_mib="${MABOX_MEMORY_RESERVE_MIB:-512}"
+memory_max_util_pct="${MABOX_MEMORY_MAX_UTILIZATION_PCT:-85}"
+balloon_reclaim_pct="${MABOX_BALLOON_RECLAIM_THRESHOLD_PCT:-75}"
 node_env_entries=(
     "MABOX_CHECKPOINT_TIMING=1"
     "MABOX_EVICT_ON_PAUSE=${evict_on_pause}"
     "MABOX_INCREMENTAL_SNAPSHOTS=${incremental_snapshots}"
     "MABOX_UFFD_LAZY_MEMORY=${uffd_lazy_memory}"
+    "MABOX_MAX_MEMORY_LAYERS=${max_memory_layers}"
+    "MABOX_CPU_OVERCOMMIT_RATIO=${cpu_overcommit_ratio}"
+    "MABOX_MEMORY_OVERCOMMIT_RATIO=${memory_overcommit_ratio}"
+    "MABOX_MEMORY_RESERVE_MIB=${memory_reserve_mib}"
+    "MABOX_MEMORY_MAX_UTILIZATION_PCT=${memory_max_util_pct}"
+    "MABOX_BALLOON_RECLAIM_THRESHOLD_PCT=${balloon_reclaim_pct}"
     "MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES=${compression_min_bytes}"
     "MABOX_CONTROL_IDLE_POLL_MAX_MS=${idle_poll_max_ms}"
     "MABOX_CONTROL_LONG_POLL_MS=${long_poll_ms}"
@@ -392,12 +404,16 @@ node_env_entries=(
 if [[ "$precompress_import" == true ]]; then
     node_env_entries+=("MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT=true")
 fi
-node_env_index=0
-for entry in "${node_env_entries[@]}"; do
-    helm_args+=(--set-string "node.env[$node_env_index].name=${entry%%=*}")
-    helm_args+=(--set-string "node.env[$node_env_index].value=${entry#*=}")
-    node_env_index=$((node_env_index + 1))
-done
+node_env_json="$(python3 - "${node_env_entries[@]}" <<'PY'
+import json, sys
+items = []
+for entry in sys.argv[1:]:
+    name, value = entry.split("=", 1)
+    items.append({"name": name, "value": value})
+print(json.dumps(items))
+PY
+)"
+helm_args+=(--set-json "node.env=${node_env_json}")
 if [[ "$object_store_provider" == gcs && -n "$gcs_service_account" ]]; then
     helm_args+=(--set-string "serviceAccount.annotations.iam\\.gke\\.io/gcp-service-account=$gcs_service_account")
 fi
@@ -605,6 +621,16 @@ data = json.load(open(sys.argv[1], encoding="utf-8"))
 names = {p["name"] for p in data["profiles"]}
 for required in ("default", "micro-tool", "coding-agent", "browser-agent", "data-sandbox"):
     assert required in names, f"missing profile {required} in {names}"
+PY
+    curl --connect-timeout 5 --max-time 15 -fsS "${api_headers[@]}" \
+        http://127.0.0.1:18080/v1/nodes >"$evidence_dir/nodes.json"
+    python3 - "$evidence_dir/nodes.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert len(data["nodes"]) >= 1, data
+node = data["nodes"][0]
+assert node["schedulable"] is True, node
+assert node["capacity_cpu"] > 0 and node["capacity_memory_mib"] > 0, node
 PY
 fi
 

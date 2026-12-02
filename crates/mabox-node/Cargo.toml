@@ -12,6 +12,7 @@ mabox-control = { path = "../mabox-control", version = "0.1.0" }
 mabox-core = { path = "../mabox-core", version = "0.1.0" }
 mabox-firecracker = { path = "../mabox-firecracker", version = "0.1.0" }
 mabox-protocol = { path = "../mabox-protocol", version = "0.1.0" }
+mabox-proxy = { path = "../mabox-proxy", version = "0.1.0" }
 mabox-storage = { path = "../mabox-storage", version = "0.1.0" }
 mabox-uffd = { path = "../mabox-uffd", version = "0.1.0" }
 nix = { version = "0.31", default-features = false, features = ["signal"] }
@@ -19,6 +20,12 @@ papaya = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "signal"] }
+
+[dev-dependencies]
+mabox-guest-agent = { path = "../mabox-guest-agent", version = "0.1.0" }
+openssl = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pki-types = "1"
 
 [lints]
 workspace = true

@@ -24,8 +24,8 @@ use mabox_node::{
     RuntimeControl, probe_lazy_memory_capabilities, require_firecracker_host,
 };
 use mabox_storage::{
-    CompressedObjectStore, FilesystemObjectStore, GcsObjectStore, ObjectArtifactBackend,
-    S3ObjectStore,
+    CompressedObjectStore, DEFAULT_MAX_MEMORY_LAYERS, FilesystemObjectStore, GcsObjectStore,
+    ObjectArtifactBackend, S3ObjectStore,
 };
 use mabox_uffd::{DEFAULT_PREFETCH_PAGES, is_supported as uffd_is_supported};
 use serde::{Deserialize, Serialize};
@@ -276,12 +276,13 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let config = runtime_config(firecracker_bin, kernel_image, state_dir)?;
     let profiles = config.profiles.clone();
     eprintln!(
-        "mabox-node-agent control transport ready node_id={node_id} endpoint={control_endpoint} capacity_cpu={capacity_cpu} capacity_memory_mib={capacity_memory_mib} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} profiles={}",
+        "mabox-node-agent control transport ready node_id={node_id} endpoint={control_endpoint} capacity_cpu={capacity_cpu} capacity_memory_mib={capacity_memory_mib} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} max_memory_layers={:?} profiles={}",
         capabilities.kvm,
         capabilities.vsock,
         capabilities.tun,
         uffd_is_supported(),
         config.uffd_lazy_memory,
+        config.max_memory_layers,
         profiles.list().len()
     );
     let runtime = runtime_from_env(config)?;
@@ -1322,6 +1323,18 @@ fn parse_uffd_prefetch_pages(value: Option<&str>) -> usize {
         .unwrap_or(DEFAULT_PREFETCH_PAGES)
 }
 
+fn parse_max_memory_layers(value: Option<&str>) -> Option<usize> {
+    match value.map(str::trim) {
+        None | Some("") => Some(DEFAULT_MAX_MEMORY_LAYERS),
+        Some(raw) if raw.eq_ignore_ascii_case("none") || raw == "0" => None,
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|count| *count > 0)
+            .or(Some(DEFAULT_MAX_MEMORY_LAYERS)),
+    }
+}
+
 fn runtime_config(
     firecracker_bin: PathBuf,
     kernel_image: PathBuf,
@@ -1341,6 +1354,8 @@ fn runtime_config(
         parse_bool_env_default(env::var("MABOX_UFFD_LAZY_MEMORY").ok().as_deref(), true);
     config.uffd_prefetch_pages =
         parse_uffd_prefetch_pages(env::var("MABOX_UFFD_PREFETCH_PAGES").ok().as_deref());
+    config.max_memory_layers =
+        parse_max_memory_layers(env::var("MABOX_MAX_MEMORY_LAYERS").ok().as_deref());
     config.profiles = ProfileCatalog::from_env()?;
     config.balloon = parse_balloon_config(
         env::var("MABOX_BALLOON_MIB").ok().as_deref(),
@@ -1587,7 +1602,7 @@ fn remote_precompression_enabled() -> bool {
 
 fn print_help() {
     println!(
-        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n\nEnvironment for serve modes\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
+        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n\nEnvironment for serve modes\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
     );
 }
 
@@ -1596,9 +1611,9 @@ mod tests {
     use super::{
         BalloonConfig, ControlClient, DrainReport, FirecrackerRuntimeConfig, IdleBackoff,
         NodePollRequest, drain_active_sandboxes, parse_balloon_config, parse_bool_env_default,
-        parse_compression_level, parse_compression_minimum_bytes, parse_meminfo_total_mib,
-        parse_uffd_prefetch_pages, runtime_from_storage_backend, sleep_interruptible,
-        validate_cloud_image_ref, validate_storage_config,
+        parse_compression_level, parse_compression_minimum_bytes, parse_max_memory_layers,
+        parse_meminfo_total_mib, parse_uffd_prefetch_pages, runtime_from_storage_backend,
+        sleep_interruptible, validate_cloud_image_ref, validate_storage_config,
     };
     use mabox_core::{SandboxId, SandboxSpec};
     use mabox_node::{
@@ -1943,6 +1958,10 @@ MemAvailable:   12000000 kB
         assert_eq!(parse_compression_minimum_bytes(Some("16384")), 16_384);
         assert_eq!(parse_compression_level(None), 3);
         assert_eq!(parse_compression_level(Some("5")), 5);
+        assert_eq!(parse_max_memory_layers(None), Some(8));
+        assert_eq!(parse_max_memory_layers(Some("4")), Some(4));
+        assert_eq!(parse_max_memory_layers(Some("0")), None);
+        assert_eq!(parse_max_memory_layers(Some("none")), None);
         assert!(parse_bool_env_default(None, true));
         assert!(!parse_bool_env_default(Some("false"), true));
         assert!(!parse_bool_env_default(Some("0"), true));

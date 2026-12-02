@@ -1,0 +1,243 @@
+export type NetworkAction = "Allow" | "Deny";
+export type NetworkDirection = "Ingress" | "Egress";
+
+export interface NetworkRule {
+  direction: NetworkDirection;
+  action: NetworkAction;
+  cidr: string;
+  port_start: number;
+  port_end: number;
+  protocol: string;
+}
+
+export interface NetworkPolicyWire {
+  default_ingress: NetworkAction;
+  default_egress: NetworkAction;
+  rules?: NetworkRule[];
+  allowed_hosts?: string[];
+  blocked_hosts?: string[];
+  allow_private_ips?: boolean;
+}
+
+export interface SecretBindingWire {
+  env_name: string;
+  placeholder?: string;
+  allowed_hosts: string[];
+  secret_ref: string;
+}
+
+export type MountKind = "host_path" | "memory" | "shadow";
+export type MountWriteMode = "read_write" | "read_only" | "ephemeral";
+
+export interface MountSpecWire {
+  name: string;
+  source: string;
+  mount_path: string;
+  read_only: boolean;
+  kind?: MountKind;
+  write_mode?: MountWriteMode;
+  hide_paths?: string[];
+}
+
+export interface AutopausePolicyWire {
+  enabled: boolean;
+  idle_ttl_ms: number;
+  grace_period_ms: number;
+}
+
+export interface VaultRefWire {
+  name: string;
+  secret_ref: string;
+  mount_path: string;
+  read_only: boolean;
+}
+
+export interface SandboxPolicyWire {
+  profile?: string;
+  autopause?: AutopausePolicyWire;
+  network?: NetworkPolicyWire;
+  secrets?: SecretBindingWire[];
+  vaults?: VaultRefWire[];
+  mounts?: MountSpecWire[];
+}
+
+export interface SecretConfig {
+  /** Destination hostnames or `*.domain` wildcards permitted to receive the real secret. */
+  hosts: string[];
+  /** Worker-resolved secret reference (e.g. `env://GITHUB_TOKEN`, `file:///run/secrets/gh`). */
+  secretRef: string;
+  /** Optional explicit non-secret placeholder injected into the guest environment. */
+  placeholder?: string;
+}
+
+export interface MountConfig {
+  readonly kind: MountKind;
+  readonly source: string;
+  readonly readOnly: boolean;
+  readonly writeMode: MountWriteMode;
+  readonly hidePaths: string[];
+}
+
+/**
+ * Restricts sandbox outbound traffic to an explicit allowlist of domains
+ * (exact hostnames or `*.domain` wildcards). Private/metadata IPs stay blocked
+ * by default after DNS resolution to defeat SSRF and DNS rebinding.
+ */
+export function allowHosts(
+  hosts: string | readonly string[],
+  options?: {
+    blockedHosts?: readonly string[];
+    allowPrivateIps?: boolean;
+    defaultIngress?: NetworkAction;
+  },
+): NetworkPolicyWire {
+  const allowed = typeof hosts === "string" ? [hosts] : [...hosts];
+  return {
+    default_ingress: options?.defaultIngress ?? "Deny",
+    default_egress: "Deny",
+    rules: [],
+    allowed_hosts: allowed,
+    ...(options?.blockedHosts?.length ? { blocked_hosts: [...options.blockedHosts] } : {}),
+    ...(options?.allowPrivateIps ? { allow_private_ips: true } : {}),
+  };
+}
+
+/** Blocks all outbound and inbound network access for the sandbox. */
+export function denyAllNetwork(): NetworkPolicyWire {
+  return {
+    default_ingress: "Deny",
+    default_egress: "Deny",
+    rules: [],
+    allowed_hosts: [],
+  };
+}
+
+/** Permits outbound HTTP/HTTPS access except explicitly blocked hosts and private/metadata IPs. */
+export function allowAllNetwork(options?: {
+  blockedHosts?: readonly string[];
+  allowPrivateIps?: boolean;
+}): NetworkPolicyWire {
+  return {
+    default_ingress: "Deny",
+    default_egress: "Allow",
+    rules: [],
+    ...(options?.blockedHosts?.length ? { blocked_hosts: [...options.blockedHosts] } : {}),
+    ...(options?.allowPrivateIps ? { allow_private_ips: true } : {}),
+  };
+}
+
+/** Declarative Gondolin-style filesystem mount builders. */
+export const Mount = {
+  /** Pure ephemeral tmpfs/memory workspace discarded on sandbox destroy. */
+  memory(): MountConfig {
+    return {
+      kind: "memory",
+      source: "",
+      readOnly: false,
+      writeMode: "ephemeral",
+      hidePaths: [],
+    };
+  },
+
+  /** Strictly read-only mount backed by a host artifact or volume reference. */
+  readonly(source: string): MountConfig {
+    return {
+      kind: "host_path",
+      source,
+      readOnly: true,
+      writeMode: "read_only",
+      hidePaths: [],
+    };
+  },
+
+  /** Read-write host or storage reference mount. */
+  hostPath(source: string, options?: { readOnly?: boolean }): MountConfig {
+    const readOnly = options?.readOnly ?? false;
+    return {
+      kind: "host_path",
+      source,
+      readOnly,
+      writeMode: readOnly ? "read_only" : "read_write",
+      hidePaths: [],
+    };
+  },
+
+  /**
+   * Shadow overlay mount that hides sensitive subpaths (such as `.env` or
+   * `.git/hooks`) and isolates writes into an ephemeral or read-only layer.
+   */
+  shadow(
+    source: string,
+    options?: {
+      hide?: readonly string[];
+      writeMode?: "ephemeral" | "read_only";
+    },
+  ): MountConfig {
+    const writeMode = options?.writeMode ?? "ephemeral";
+    return {
+      kind: "shadow",
+      source,
+      readOnly: writeMode === "read_only",
+      writeMode,
+      hidePaths: options?.hide ? [...options.hide] : [],
+    };
+  },
+} as const;
+
+/** Helper for defining placeholder-injected secrets bound to explicit hosts. */
+export const Secret = {
+  fromRef(
+    secretRef: string,
+    hosts: string | readonly string[],
+    options?: { placeholder?: string },
+  ): SecretConfig {
+    return {
+      secretRef,
+      hosts: typeof hosts === "string" ? [hosts] : [...hosts],
+      ...(options?.placeholder ? { placeholder: options.placeholder } : {}),
+    };
+  },
+} as const;
+
+export function buildPolicyWire(input: {
+  profile?: string;
+  network?: NetworkPolicyWire;
+  secrets?: Record<string, SecretConfig>;
+  mounts?: Record<string, MountConfig>;
+  autopause?: { enabled: boolean; idleTtlMs: number; gracePeriodMs?: number };
+}): SandboxPolicyWire {
+  const policy: SandboxPolicyWire = {};
+  if (input.profile) {
+    policy.profile = input.profile;
+  }
+  if (input.autopause) {
+    policy.autopause = {
+      enabled: input.autopause.enabled,
+      idle_ttl_ms: input.autopause.idleTtlMs,
+      grace_period_ms: input.autopause.gracePeriodMs ?? 30_000,
+    };
+  }
+  if (input.network) {
+    policy.network = input.network;
+  }
+  if (input.secrets && Object.keys(input.secrets).length > 0) {
+    policy.secrets = Object.entries(input.secrets).map(([envName, cfg]) => ({
+      env_name: envName,
+      allowed_hosts: [...cfg.hosts],
+      secret_ref: cfg.secretRef,
+      ...(cfg.placeholder ? { placeholder: cfg.placeholder } : {}),
+    }));
+  }
+  if (input.mounts && Object.keys(input.mounts).length > 0) {
+    policy.mounts = Object.entries(input.mounts).map(([mountPath, cfg], index) => ({
+      name: `mount-${index}`,
+      source: cfg.source,
+      mount_path: mountPath,
+      read_only: cfg.readOnly,
+      kind: cfg.kind,
+      write_mode: cfg.writeMode,
+      ...(cfg.hidePaths.length > 0 ? { hide_paths: [...cfg.hidePaths] } : {}),
+    }));
+  }
+  return policy;
+}

@@ -1,0 +1,833 @@
+import { randomBytes } from "node:crypto";
+import {
+  ExecProcess,
+  ExecResult,
+  normalizeCommand,
+  type ExecOptions,
+  type ExecStreamEvent,
+} from "./exec.ts";
+import { SandboxFS } from "./fs.ts";
+import {
+  buildPolicyWire,
+  type MountConfig,
+  type NetworkPolicyWire,
+  type SandboxPolicyWire,
+  type SecretConfig,
+} from "./policy.ts";
+
+export interface RuntimeProfileView {
+  name: string;
+  description: string;
+  rootfs_ref?: string;
+  kernel_ref?: string;
+  default_vcpu_count: number;
+  default_memory_mib: number;
+  max_vcpu_count?: number;
+  max_memory_mib?: number;
+  default_hard_ttl_ms?: number;
+  default_autopause_idle_ttl_ms?: number;
+  track_dirty_pages: boolean;
+  evict_on_pause: boolean;
+  prefer_uffd: boolean;
+  balloon_mib?: number;
+  free_page_reporting: boolean;
+  required_capabilities: string[];
+}
+
+export interface SandboxRecordView {
+  tenant: string;
+  sandbox: string;
+  image_ref: string;
+  desired: string;
+  observed: string;
+  runtime_generation: number;
+  fence_token: number;
+  assigned_node: string | null;
+  checkpoint: { source_sandbox?: string | null; checkpoint_id: string } | null;
+  revision: number;
+  last_activity_unix_ms: number;
+  lease: {
+    expires_at_unix_ms: number;
+    hard_deadline_unix_ms: number;
+    renewal_window_ms: number;
+  };
+  policy: SandboxPolicyWire;
+}
+
+export interface OperationResponseView {
+  operation_id: string;
+  replayed: boolean;
+  sandbox: SandboxRecordView;
+}
+
+export interface AuditEventView {
+  timestamp_unix_ms: number;
+  tenant: string;
+  sandbox: string;
+  action: string;
+  detail: string;
+}
+
+export interface MaboxClientOptions {
+  /** Base URL of `mabox-control-server` (e.g. `http://127.0.0.1:8080`). */
+  endpoint: string;
+  /** Optional Bearer API token (`MABOX_CONTROL_API_TOKEN`). */
+  token?: string;
+  /** Default tenant namespace (default `"default"`). */
+  tenant?: string;
+  /** Default long-poll wait window in milliseconds (default `15_000`). */
+  defaultWaitMs?: number;
+}
+
+export interface SandboxCreateOptions extends MaboxClientOptions {
+  /** Optional explicit sandbox ID; auto-generated if omitted. */
+  sandboxId?: string;
+  /** Optional target worker node ID; auto-selected from healthy registered nodes if omitted. */
+  nodeId?: string;
+  /** Rootfs artifact path (default `"/rootfs.ext4"`). */
+  imageRef?: string;
+  /** Workload trimming profile name (e.g. `"micro-tool"`, `"coding-agent"`, `"browser-agent"`). */
+  profile?: string;
+  vcpuCount?: number;
+  memoryMib?: number;
+  hardTtlMs?: number;
+  leaseTtlMs?: number;
+  renewalWindowMs?: number;
+  autopause?: { enabled: boolean; idleTtlMs: number; gracePeriodMs?: number };
+  network?: NetworkPolicyWire;
+  /** Gondolin-style placeholder secret bindings (real values stay on the worker proxy). */
+  secrets?: Record<string, SecretConfig>;
+  /** Gondolin-style declarative mounts (`Mount.memory()`, `Mount.readonly(...)`, `Mount.shadow(...)`). */
+  mounts?: Record<string, MountConfig>;
+  /** Maximum time to wait for VM boot / golden clone to become `Running` (default 30_000 ms). */
+  readyTimeoutMs?: number;
+}
+
+export interface ForkOptions {
+  /** Optional explicit child sandbox ID; auto-generated if omitted. */
+  sandboxId?: string;
+  /** Optional target worker node ID; defaults to the parent's assigned node. */
+  nodeId?: string;
+  /** Optional child tenant; defaults to parent tenant. */
+  tenant?: string;
+  /** Maximum time to wait for forked child to become `Running` (default 30_000 ms). */
+  readyTimeoutMs?: number;
+}
+
+export interface AgentToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  execute: (input: Record<string, unknown>) => Promise<unknown>;
+}
+
+function randomId(prefix: string): string {
+  return `${prefix}-${randomBytes(6).toString("hex")}`;
+}
+
+export class MaboxApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(`mabox API (${status}): ${message}`);
+    this.name = "MaboxApiError";
+    this.status = status;
+  }
+}
+
+/** Low-level HTTP client for `mabox-control-server`. */
+export class MaboxClient {
+  readonly endpoint: string;
+  readonly token?: string;
+  readonly tenant: string;
+  readonly defaultWaitMs: number;
+
+  constructor(options: MaboxClientOptions) {
+    this.endpoint = options.endpoint.replace(/\/+$/, "");
+    this.token = options.token;
+    this.tenant = options.tenant ?? "default";
+    this.defaultWaitMs = options.defaultWaitMs ?? 15_000;
+  }
+
+  #headers(extra?: Record<string, string>): Record<string, string> {
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      ...extra,
+    };
+    if (this.token) {
+      headers.authorization = `Bearer ${this.token}`;
+    }
+    return headers;
+  }
+
+  async request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+    const response = await fetch(`${this.endpoint}${path}`, {
+      method,
+      headers: this.#headers(),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = { error: text };
+      }
+    }
+    if (!response.ok) {
+      const msg =
+        parsed && typeof parsed === "object" && "error" in parsed
+          ? String((parsed as { error: unknown }).error)
+          : response.statusText;
+      throw new MaboxApiError(response.status, msg);
+    }
+    return parsed as T;
+  }
+
+  async *streamNdjson<T>(path: string): AsyncIterable<T> {
+    const response = await fetch(`${this.endpoint}${path}`, {
+      method: "GET",
+      headers: this.#headers({ accept: "application/x-ndjson" }),
+    });
+    if (response.status === 404 || response.status === 405) {
+      throw new Error("stream_unavailable");
+    }
+    if (!response.ok || !response.body) {
+      throw new MaboxApiError(response.status, await response.text());
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let carry = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        carry += decoder.decode(value, { stream: true });
+        const lines = carry.split(/\r?\n/);
+        carry = lines.pop() ?? "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed.length > 0) {
+            yield JSON.parse(trimmed) as T;
+          }
+        }
+      }
+      carry += decoder.decode();
+      if (carry.trim().length > 0) {
+        yield JSON.parse(carry.trim()) as T;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  async listProfiles(): Promise<RuntimeProfileView[]> {
+    const res = await this.request<{ profiles: RuntimeProfileView[] }>("GET", "/v1/profiles");
+    return res.profiles;
+  }
+
+  async selectHealthyNode(): Promise<string> {
+    const state = await this.request<{
+      nodes?:
+        | Array<{ id?: string; node_id?: string }>
+        | Record<string, { id?: string; node_id?: string }>;
+    }>("GET", "/v1/state");
+    if (Array.isArray(state.nodes)) {
+      const first = state.nodes.find((node) => node.id || node.node_id);
+      const id = first?.id ?? first?.node_id;
+      if (id) {
+        return id;
+      }
+    } else if (state.nodes) {
+      const first = Object.keys(state.nodes)[0];
+      if (first) {
+        return first;
+      }
+    }
+    throw new Error("no registered mabox worker nodes available in /v1/state");
+  }
+
+  async command<T = OperationResponseView>(payload: Record<string, unknown>): Promise<T> {
+    return this.request<T>("POST", "/v1/command", payload);
+  }
+
+  async waitForOperation(
+    operationId: string,
+    timeoutMs: number,
+  ): Promise<{ phase: string; error?: string | null }> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const remaining = Math.max(0, deadline - Date.now());
+      const waitMs = Math.min(remaining, this.defaultWaitMs);
+      const query = waitMs > 0 ? `?wait_ms=${waitMs}` : "";
+      const res = await this.request<{
+        operation: { phase: string; error?: string | null };
+      }>("GET", `/v1/operation/${encodeURIComponent(operationId)}${query}`);
+      if (res.operation.phase !== "Pending") {
+        return res.operation;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`timed out waiting for operation ${operationId} after ${timeoutMs}ms`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  async waitForObservedState(
+    tenant: string,
+    sandbox: string,
+    expected: string,
+    timeoutMs: number,
+  ): Promise<SandboxRecordView> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const record = await this.command<SandboxRecordView>({
+        op: "get",
+        tenant,
+        sandbox,
+      });
+      if (record.observed === expected) {
+        return record;
+      }
+      if (record.observed === "Failed") {
+        throw new Error(`sandbox ${sandbox} entered Failed while waiting for ${expected}`);
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `timed out waiting for sandbox ${sandbox} to reach ${expected} (observed=${record.observed})`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+  }
+
+  async auditEvents(): Promise<AuditEventView[]> {
+    const res = await this.request<{ events: AuditEventView[] }>("GET", "/v1/audit");
+    return res.events;
+  }
+}
+
+/**
+ * Durable incremental checkpoint handle capable of sub-100ms CoW `fork()`
+ * via mabox UFFD lazy memory restore.
+ */
+export class Checkpoint {
+  readonly id: string;
+  readonly sourceSandbox: string;
+  readonly tenant: string;
+  readonly #client: MaboxClient;
+  readonly #parent: Sandbox;
+
+  constructor(params: {
+    id: string;
+    sourceSandbox: string;
+    tenant: string;
+    client: MaboxClient;
+    parent: Sandbox;
+  }) {
+    this.id = params.id;
+    this.sourceSandbox = params.sourceSandbox;
+    this.tenant = params.tenant;
+    this.#client = params.client;
+    this.#parent = params.parent;
+  }
+
+  /**
+   * Forks an independent copy-on-write child sandbox from this checkpoint
+   * and boots it via UFFD lazy memory restore.
+   */
+  async fork(options?: ForkOptions): Promise<Sandbox> {
+    const childId = options?.sandboxId ?? randomId("fork");
+    const childTenant = options?.tenant ?? this.tenant;
+    const timeoutMs = options?.readyTimeoutMs ?? 30_000;
+    const parentState = await this.#parent.refresh();
+    const targetNode =
+      options?.nodeId ?? parentState.assigned_node ?? (await this.#client.selectHealthyNode());
+
+    const forked = await this.#client.command<OperationResponseView>({
+      op: "fork",
+      source_tenant: this.tenant,
+      source_sandbox: this.sourceSandbox,
+      child_tenant: childTenant,
+      child_sandbox: childId,
+      idempotency_key: randomId("fork"),
+      now_unix_ms: Date.now(),
+    });
+    const assigned = await this.#client.command<OperationResponseView>({
+      op: "assign",
+      tenant: childTenant,
+      sandbox: childId,
+      node_id: targetNode,
+      expected_revision: forked.sandbox.revision,
+      idempotency_key: randomId("assign"),
+    });
+    const opResult = await this.#client.waitForOperation(assigned.operation_id, timeoutMs);
+    if (opResult.phase === "Failed") {
+      throw new Error(opResult.error ?? `fork assign failed for ${childId}`);
+    }
+    const running = await this.#client.waitForObservedState(
+      childTenant,
+      childId,
+      "Running",
+      timeoutMs,
+    );
+    return Sandbox.fromRecord(this.#client, running);
+  }
+}
+
+/**
+ * High-level Gondolin-inspired sandbox handle backed by mabox's Firecracker
+ * microVM control plane (supports `await using`, streaming `ExecProcess`,
+ * `fs.*`, `checkpoint().fork()`, `transaction()`, and `asTools()`).
+ */
+export class Sandbox {
+  readonly id: string;
+  readonly tenant: string;
+  readonly client: MaboxClient;
+  readonly fs: SandboxFS;
+  #record: SandboxRecordView;
+  #nextRequestId = 1;
+  #destroyed = false;
+
+  private constructor(client: MaboxClient, record: SandboxRecordView) {
+    this.client = client;
+    this.id = record.sandbox;
+    this.tenant = record.tenant;
+    this.#record = record;
+    this.fs = new SandboxFS((cmd, opts) => this.exec(cmd, opts));
+  }
+
+  static fromRecord(client: MaboxClient, record: SandboxRecordView): Sandbox {
+    return new Sandbox(client, record);
+  }
+
+  /**
+   * Creates, assigns, and waits until a microVM sandbox is `Running`.
+   */
+  static async create(options: SandboxCreateOptions): Promise<Sandbox> {
+    const client = new MaboxClient(options);
+    const sandboxId = options.sandboxId ?? randomId("sb");
+    const timeoutMs = options.readyTimeoutMs ?? 30_000;
+    const nodeId = options.nodeId ?? (await client.selectHealthyNode());
+    const policy = buildPolicyWire({
+      profile: options.profile,
+      network: options.network,
+      secrets: options.secrets,
+      mounts: options.mounts,
+      autopause: options.autopause,
+    });
+
+    const created = await client.command<OperationResponseView>({
+      op: "create",
+      tenant: client.tenant,
+      sandbox: sandboxId,
+      ...(options.profile ? { profile: options.profile } : {}),
+      spec: {
+        image_ref: options.imageRef ?? "/rootfs.ext4",
+        vcpu_count: options.vcpuCount ?? 1,
+        memory_mib: options.memoryMib ?? 256,
+        ...(options.hardTtlMs !== undefined ? { hard_ttl_ms: options.hardTtlMs } : {}),
+        ...(options.leaseTtlMs !== undefined ? { lease_ttl_ms: options.leaseTtlMs } : {}),
+        renewal_window_ms: options.renewalWindowMs ?? 30_000,
+      },
+      policy,
+      idempotency_key: randomId("create"),
+      now_unix_ms: Date.now(),
+    });
+
+    const assigned = await client.command<OperationResponseView>({
+      op: "assign",
+      tenant: client.tenant,
+      sandbox: sandboxId,
+      node_id: nodeId,
+      expected_revision: created.sandbox.revision,
+      idempotency_key: randomId("assign"),
+    });
+    const opResult = await client.waitForOperation(assigned.operation_id, timeoutMs);
+    if (opResult.phase === "Failed") {
+      throw new Error(opResult.error ?? `assign failed for ${sandboxId}`);
+    }
+    const running = await client.waitForObservedState(
+      client.tenant,
+      sandboxId,
+      "Running",
+      timeoutMs,
+    );
+    return new Sandbox(client, running);
+  }
+
+  get record(): SandboxRecordView {
+    return this.#record;
+  }
+
+  get revision(): number {
+    return this.#record.revision;
+  }
+
+  get policy(): SandboxPolicyWire {
+    return this.#record.policy;
+  }
+
+  async refresh(): Promise<SandboxRecordView> {
+    this.#record = await this.client.command<SandboxRecordView>({
+      op: "get",
+      tenant: this.tenant,
+      sandbox: this.id,
+    });
+    return this.#record;
+  }
+
+  /**
+   * Executes a command inside the guest microVM, returning a Gondolin-style
+   * Thenable {@link ExecProcess} that can be awaited directly OR streamed via
+   * `proc.stdout` / `proc.stderr` / `proc.lines()`.
+   *
+   * - Passing a `string` runs `/bin/sh -lc <command>`.
+   * - Passing `[program, ...args]` executes directly without a shell.
+   */
+  exec(
+    command: string | readonly [string, ...string[]],
+    options?: ExecOptions,
+  ): ExecProcess {
+    const { program, args } = normalizeCommand(command);
+    const requestId = this.#nextRequestId++;
+    const waitMs = options?.waitMs ?? this.client.defaultWaitMs;
+    const idempotencyKey = options?.idempotencyKey ?? randomId("exec");
+
+    return new ExecProcess({
+      start: async () => {
+        const latest = await this.refresh();
+        const response = await this.client.request<{
+          operation_id: string;
+          sandbox: SandboxRecordView;
+          phase?: string;
+          error?: string | null;
+          result?: {
+            stdout: number[];
+            stderr: number[];
+            exit_code: number;
+            error?: string | null;
+          } | null;
+        }>("POST", "/v1/exec", {
+          tenant: this.tenant,
+          sandbox: this.id,
+          expected_revision: latest.revision,
+          idempotency_key: idempotencyKey,
+          request_id: requestId,
+          program,
+          args,
+          cwd: options?.cwd ?? null,
+          ...(options?.env && Object.keys(options.env).length > 0 ? { env: options.env } : {}),
+          ...(options?.timeoutMs !== undefined ? { timeout_ms: options.timeoutMs } : {}),
+          ...(waitMs > 0 ? { wait_ms: waitMs } : {}),
+        });
+        this.#record = response.sandbox;
+        if (response.phase === "Failed") {
+          throw new Error(response.error ?? "sandbox exec failed");
+        }
+        if (response.phase === "Succeeded" && response.result) {
+          return {
+            operationId: response.operation_id,
+            settled: new ExecResult({
+              operationId: response.operation_id,
+              stdout: new Uint8Array(response.result.stdout),
+              stderr: new Uint8Array(response.result.stderr),
+              exitCode: response.result.exit_code,
+            }),
+          };
+        }
+        return { operationId: response.operation_id };
+      },
+      stream: async function* (operationId: string) {
+        const streamWaitMs = waitMs > 0 ? waitMs : this.client.defaultWaitMs;
+        const deadline = Date.now() + Math.max(options?.timeoutMs ?? 0, streamWaitMs, 60_000);
+        while (true) {
+          let terminal = false;
+          for await (const event of this.client.streamNdjson<ExecStreamEvent>(
+            `/v1/exec/${encodeURIComponent(operationId)}/stream?wait_ms=${streamWaitMs}`,
+          )) {
+            yield event;
+            if (event.kind === "finished" || event.kind === "error") {
+              terminal = true;
+            }
+          }
+          if (terminal || Date.now() >= deadline) {
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      }.bind(this),
+      awaitResult: async (operationId: string) => {
+        const deadline = Date.now() + Math.max(waitMs, 30_000);
+        while (true) {
+          const remaining = Math.max(0, deadline - Date.now());
+          const pollWait = Math.min(remaining, this.client.defaultWaitMs);
+          const status = await this.client.request<{
+            operation_id: string;
+            phase: string;
+            error?: string | null;
+            result?: {
+              stdout: number[];
+              stderr: number[];
+              exit_code: number;
+              error?: string | null;
+            } | null;
+          }>("GET", `/v1/exec/${encodeURIComponent(operationId)}?wait_ms=${pollWait}`);
+          if (status.phase === "Failed") {
+            throw new Error(status.error ?? status.result?.error ?? "sandbox exec failed");
+          }
+          if (status.phase === "Succeeded" && status.result) {
+            return new ExecResult({
+              operationId,
+              stdout: new Uint8Array(status.result.stdout),
+              stderr: new Uint8Array(status.result.stderr),
+              exitCode: status.result.exit_code,
+            });
+          }
+          if (Date.now() >= deadline) {
+            throw new Error(`timed out waiting for exec ${operationId}`);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      },
+    });
+  }
+
+  /** Pauses the sandbox, committing an incremental memory + disk checkpoint. */
+  async pause(checkpointId?: string, timeoutMs = 30_000): Promise<Checkpoint> {
+    const cpId = checkpointId ?? randomId("cp");
+    const latest = await this.refresh();
+    const paused = await this.client.command<OperationResponseView>({
+      op: "pause",
+      tenant: this.tenant,
+      sandbox: this.id,
+      expected_revision: latest.revision,
+      idempotency_key: randomId("pause"),
+      checkpoint_id: cpId,
+    });
+    const opResult = await this.client.waitForOperation(paused.operation_id, timeoutMs);
+    if (opResult.phase === "Failed") {
+      throw new Error(opResult.error ?? `pause failed for ${this.id}`);
+    }
+    this.#record = await this.client.waitForObservedState(this.tenant, this.id, "Paused", timeoutMs);
+    return new Checkpoint({
+      id: cpId,
+      sourceSandbox: this.id,
+      tenant: this.tenant,
+      client: this.client,
+      parent: this,
+    });
+  }
+
+  /** Resumes a paused sandbox via UFFD lazy memory restore. */
+  async resume(timeoutMs = 30_000): Promise<void> {
+    const latest = await this.refresh();
+    const resumed = await this.client.command<OperationResponseView>({
+      op: "resume",
+      tenant: this.tenant,
+      sandbox: this.id,
+      expected_revision: latest.revision,
+      idempotency_key: randomId("resume"),
+    });
+    const opResult = await this.client.waitForOperation(resumed.operation_id, timeoutMs);
+    if (opResult.phase === "Failed") {
+      throw new Error(opResult.error ?? `resume failed for ${this.id}`);
+    }
+    this.#record = await this.client.waitForObservedState(
+      this.tenant,
+      this.id,
+      "Running",
+      timeoutMs,
+    );
+  }
+
+  /**
+   * Commits a durable incremental checkpoint and immediately resumes the sandbox
+   * via UFFD so callers keep running while holding a {@link Checkpoint} for
+   * fast CoW `fork()` or rollback.
+   */
+  async checkpoint(checkpointId?: string, timeoutMs = 30_000): Promise<Checkpoint> {
+    const cp = await this.pause(checkpointId, timeoutMs);
+    await this.resume(timeoutMs);
+    return cp;
+  }
+
+  /**
+   * Runs `fn` inside a time-travel sandbox transaction:
+   * - Takes a lightweight incremental checkpoint before entering `fn`.
+   * - If `fn` throws, restores the sandbox back to the pre-transaction full-memory
+   *   and disk state on the assigned node before rethrowing.
+   */
+  async transaction<T>(fn: (sandbox: Sandbox) => Promise<T>): Promise<T> {
+    const savepoint = await this.checkpoint(randomId("tx"));
+    try {
+      return await fn(this);
+    } catch (error) {
+      const latest = await this.refresh();
+      const targetNode = latest.assigned_node ?? (await this.client.selectHealthyNode());
+      if (latest.observed === "Running") {
+        // Destroy dirty runtime state WITHOUT overwriting `record.checkpoint`
+        // so `op: "restore"` rolls back cleanly to the pre-transaction savepoint.
+        const destroyed = await this.client.command<OperationResponseView>({
+          op: "destroy",
+          tenant: this.tenant,
+          sandbox: this.id,
+          expected_revision: latest.revision,
+          idempotency_key: randomId("tx-discard"),
+        });
+        await this.client.waitForOperation(destroyed.operation_id, 30_000);
+        await this.client.waitForObservedState(this.tenant, this.id, "Stopped", 30_000);
+      }
+      const restored = await this.client.command<OperationResponseView>({
+        op: "restore",
+        tenant: this.tenant,
+        sandbox: this.id,
+        node_id: targetNode,
+        expected_revision: (await this.refresh()).revision,
+        idempotency_key: randomId("tx-rollback"),
+      });
+      await this.client.waitForOperation(restored.operation_id, 30_000);
+      this.#record = await this.client.waitForObservedState(this.tenant, this.id, "Running", 30_000);
+      void savepoint;
+      throw error;
+    }
+  }
+
+  async renewLease(extensionMs: number): Promise<SandboxRecordView> {
+    const latest = await this.refresh();
+    const renewed = await this.client.command<OperationResponseView>({
+      op: "renew_lease",
+      tenant: this.tenant,
+      sandbox: this.id,
+      expected_revision: latest.revision,
+      extension_ms: extensionMs,
+      now_unix_ms: Date.now(),
+    });
+    this.#record = renewed.sandbox;
+    return this.#record;
+  }
+
+  async audit(): Promise<AuditEventView[]> {
+    const all = await this.client.auditEvents();
+    return all.filter((event) => event.sandbox === this.id && event.tenant === this.tenant);
+  }
+
+  async destroy(timeoutMs = 30_000): Promise<void> {
+    if (this.#destroyed) {
+      return;
+    }
+    this.#destroyed = true;
+    const latest = await this.refresh();
+    if (latest.observed === "Stopped") {
+      return;
+    }
+    const destroyed = await this.client.command<OperationResponseView>({
+      op: "destroy",
+      tenant: this.tenant,
+      sandbox: this.id,
+      expected_revision: latest.revision,
+      idempotency_key: randomId("destroy"),
+    });
+    await this.client.waitForOperation(destroyed.operation_id, timeoutMs);
+    this.#record = await this.client.waitForObservedState(
+      this.tenant,
+      this.id,
+      "Stopped",
+      timeoutMs,
+    );
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.destroy();
+  }
+
+  /**
+   * Exports standard JSON-Schema tool descriptors + executable handlers ready
+   * for LLM/MCP agent loops (`exec`, `read_file`, `write_file`, `list_dir`,
+   * `checkpoint`).
+   */
+  asTools(): AgentToolDefinition[] {
+    return [
+      {
+        name: "sandbox_exec",
+        description: "Run a shell command inside the isolated Firecracker sandbox.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            command: { type: "string", description: "Shell command to run" },
+            cwd: { type: "string", description: "Optional working directory" },
+            timeoutMs: { type: "integer", description: "Optional timeout in milliseconds" },
+          },
+          required: ["command"],
+        },
+        execute: async (input) => {
+          const res = await this.exec(String(input.command), {
+            cwd: typeof input.cwd === "string" ? input.cwd : undefined,
+            timeoutMs: typeof input.timeoutMs === "number" ? input.timeoutMs : undefined,
+          });
+          return {
+            exitCode: res.exitCode,
+            stdout: res.text(),
+            stderr: res.stderrText(),
+          };
+        },
+      },
+      {
+        name: "sandbox_read_file",
+        description: "Read a UTF-8 file from the sandbox filesystem.",
+        inputSchema: {
+          type: "object",
+          properties: { path: { type: "string", description: "Absolute path inside sandbox" } },
+          required: ["path"],
+        },
+        execute: async (input) => ({
+          content: await this.fs.readText(String(input.path)),
+        }),
+      },
+      {
+        name: "sandbox_write_file",
+        description: "Write UTF-8 text to a file in the sandbox filesystem.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Absolute path inside sandbox" },
+            content: { type: "string", description: "File contents" },
+            createParents: { type: "boolean", description: "Create missing parent directories" },
+          },
+          required: ["path", "content"],
+        },
+        execute: async (input) => {
+          await this.fs.writeFile(String(input.path), String(input.content), {
+            createParents: Boolean(input.createParents ?? true),
+          });
+          return { ok: true };
+        },
+      },
+      {
+        name: "sandbox_list_dir",
+        description: "List entries inside a sandbox directory.",
+        inputSchema: {
+          type: "object",
+          properties: { path: { type: "string", description: "Absolute directory path" } },
+          required: ["path"],
+        },
+        execute: async (input) => ({
+          entries: await this.fs.listDir(String(input.path)),
+        }),
+      },
+      {
+        name: "sandbox_checkpoint",
+        description: "Take a fast incremental memory+disk checkpoint of the current sandbox state.",
+        inputSchema: {
+          type: "object",
+          properties: { id: { type: "string", description: "Optional checkpoint identifier" } },
+        },
+        execute: async (input) => {
+          const cp = await this.checkpoint(typeof input.id === "string" ? input.id : undefined);
+          return { checkpointId: cp.id, sourceSandbox: cp.sourceSandbox };
+        },
+      },
+    ];
+  }
+}

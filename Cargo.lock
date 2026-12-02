@@ -1727,11 +1727,16 @@ dependencies = [
  "mabox-control",
  "mabox-core",
  "mabox-firecracker",
+ "mabox-guest-agent",
  "mabox-protocol",
+ "mabox-proxy",
  "mabox-storage",
  "mabox-uffd",
  "nix",
+ "openssl",
  "papaya",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
@@ -1743,6 +1748,23 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mabox-proxy"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "httparse",
+ "openssl",
+ "papaya",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2556,6 +2578,7 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

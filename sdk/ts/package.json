@@ -1,0 +1,16 @@
+{
+  "name": "@mabox/sdk",
+  "version": "0.1.0",
+  "description": "Composable TypeScript SDK for mabox Firecracker microVM sandboxes (UFFD lazy restore, CoW fork, vsock secret injection, transactions)",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/sdk.test.ts"
+  }
+}

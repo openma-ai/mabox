@@ -996,6 +996,15 @@ impl LsmStore {
             .validate()
             .map_err(|error| ControlError::InvalidSpec(error.to_string()))?;
         policy.validate()?;
+        let normalized_policy;
+        let policy = if policy.secrets.iter().any(|s| s.placeholder.is_empty()) {
+            let mut copy = policy.clone();
+            copy.ensure_secret_placeholders();
+            normalized_policy = copy;
+            &normalized_policy
+        } else {
+            policy
+        };
 
         let idem_key = (
             request.key.tenant.clone(),

@@ -143,6 +143,8 @@ summarize_checkpoints() {
         python3 scripts/summarize-checkpoint-timings.py "$timing_log" \
             >"$evidence_dir/checkpoint-timing-summary${suffix}.json"
     fi
+    grep -h "mabox_checkpoint_storage\|mabox_uffd_stats\|mabox_proxy_stats" "${logs[@]}" \
+        >"$evidence_dir/checkpoint-storage${suffix}.log" 2>/dev/null || true
 }
 
 cleanup() {
@@ -580,8 +582,8 @@ PY
     op="$(post_json /v1/exec "$body")"
     op_id="$(printf '%s' "$op" | python3 -c 'import json,sys; print(json.load(sys.stdin)["operation_id"])')"
     completed=false
-    for _ in {1..60}; do
-        status="$(curl --connect-timeout 5 --max-time 30 -fsS "${api_headers[@]}" "http://127.0.0.1:18080/v1/exec/$op_id")"
+    for _ in {1..15}; do
+        status="$(curl --connect-timeout 5 --max-time 30 -fsS "${api_headers[@]}" "http://127.0.0.1:18080/v1/exec/$op_id?wait_ms=10000")"
         phase="$(printf '%s' "$status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])')"
         if [[ "$phase" == Succeeded || "$phase" == Failed ]]; then
             printf '%s\n' "$status" >"$out_file"
@@ -590,7 +592,6 @@ PY
             completed=true
             break
         fi
-        sleep 1
     done
     [[ "$completed" == true ]] || { echo "timed out waiting for guest exec ($idem_key)" >&2; return 1; }
 }
@@ -772,10 +773,13 @@ fi
 # these checkpoints form the ordered diff chain used by the production path.
 for ((repeat = 1; repeat <= 10#$checkpoint_repeats; repeat++)); do
     if [[ "$e2e_oracle" == true ]]; then
-        # Mutate 64 KiB with random dirty bytes AND explicitly overwrite 64 KiB
-        # with zeros to prove zero-page overwrites survive packed Diff + UFFD!
-        oracle_mut_cmd="set -eu; dd if=/dev/urandom of=/tmp/mabox-mem-oracle.bin bs=65536 count=1 seek=$((repeat * 4)) conv=notrunc 2>/dev/null; dd if=/dev/zero of=/tmp/mabox-mem-oracle.bin bs=65536 count=1 seek=$((repeat * 4 + 2)) conv=notrunc 2>/dev/null; cksum /tmp/mabox-mem-oracle.bin"
-        oracle_mem_cksum="$(run_guest_exec "$sandbox" "$oracle_req_id" "oracle-mut-$repeat-$sandbox" "$oracle_mut_cmd" "$evidence_dir/oracle-mut-$repeat.json" | tr -d '\r\n')"
+        # Mutate 64 KiB of RAM with random dirty bytes + 64 KiB explicit zeros AND
+        # mutate 64 KiB of ext4 disk (/mabox-disk-oracle.bin) + sync to prove both
+        # packed memory Diff+UFFD AND 4 KiB block-level incremental disk deltas!
+        oracle_mut_cmd="set -eu; dd if=/dev/urandom of=/tmp/mabox-mem-oracle.bin bs=65536 count=1 seek=$((repeat * 4)) conv=notrunc 2>/dev/null; dd if=/dev/zero of=/tmp/mabox-mem-oracle.bin bs=65536 count=1 seek=$((repeat * 4 + 2)) conv=notrunc 2>/dev/null; dd if=/dev/urandom of=/mabox-disk-oracle.bin bs=65536 count=1 seek=$((repeat)) conv=notrunc 2>/dev/null; sync; printf '%s\n%s\n' \"\$(cksum /tmp/mabox-mem-oracle.bin)\" \"\$(cksum /mabox-disk-oracle.bin)\""
+        oracle_mut_out="$(run_guest_exec "$sandbox" "$oracle_req_id" "oracle-mut-$repeat-$sandbox" "$oracle_mut_cmd" "$evidence_dir/oracle-mut-$repeat.json")"
+        oracle_mem_cksum="$(printf '%s\n' "$oracle_mut_out" | sed -n '1p' | tr -d '\r\n')"
+        oracle_disk_cksum="$(printf '%s\n' "$oracle_mut_out" | sed -n '2p' | tr -d '\r\n')"
         oracle_req_id=$((oracle_req_id + 1))
     fi
     revision="$(state_record "$sandbox" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
@@ -802,11 +806,15 @@ PY
     post_json /v1/command "$repeat_resume_body" >"$evidence_dir/repeat-$repeat-resume.json"
     wait_observed "$sandbox" Running >"$evidence_dir/repeat-$repeat-running.json"
     if [[ "$e2e_oracle" == true ]]; then
-        actual_cksum="$(run_guest_exec "$sandbox" "$oracle_req_id" "oracle-verify-$repeat-$sandbox" \
-            'cksum /tmp/mabox-mem-oracle.bin' "$evidence_dir/oracle-verify-$repeat.json" | tr -d '\r\n')"
+        # shellcheck disable=SC2016
+        actual_out="$(run_guest_exec "$sandbox" "$oracle_req_id" "oracle-verify-$repeat-$sandbox" \
+            'printf "%s\n%s\n" "$(cksum /tmp/mabox-mem-oracle.bin)" "$(cksum /mabox-disk-oracle.bin)"' \
+            "$evidence_dir/oracle-verify-$repeat.json")"
+        actual_mem_cksum="$(printf '%s\n' "$actual_out" | sed -n '1p' | tr -d '\r\n')"
+        actual_disk_cksum="$(printf '%s\n' "$actual_out" | sed -n '2p' | tr -d '\r\n')"
         oracle_req_id=$((oracle_req_id + 1))
-        if [[ "$actual_cksum" != "$oracle_mem_cksum" ]]; then
-            echo "MEMORY INTEGRITY ORACLE FAILED on repeat $repeat: expected '$oracle_mem_cksum', got '$actual_cksum'" >&2
+        if [[ "$actual_mem_cksum" != "$oracle_mem_cksum" || "$actual_disk_cksum" != "$oracle_disk_cksum" ]]; then
+            echo "MEMORY/DISK INTEGRITY ORACLE FAILED on repeat $repeat: expected ($oracle_mem_cksum / $oracle_disk_cksum), got ($actual_mem_cksum / $actual_disk_cksum)" >&2
             exit 1
         fi
     fi

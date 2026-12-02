@@ -1,0 +1,493 @@
+import assert from "node:assert/strict";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import test from "node:test";
+import {
+  Mount,
+  Sandbox,
+  Secret,
+  allowHosts,
+  buildPolicyWire,
+  denyAllNetwork,
+  normalizeCommand,
+} from "../src/index.ts";
+
+interface MockSandbox {
+  tenant: string;
+  sandbox: string;
+  image_ref: string;
+  desired: string;
+  observed: string;
+  runtime_generation: number;
+  fence_token: number;
+  assigned_node: string | null;
+  checkpoint: { source_sandbox?: string | null; checkpoint_id: string } | null;
+  revision: number;
+  last_activity_unix_ms: number;
+  lease: {
+    expires_at_unix_ms: number;
+    hard_deadline_unix_ms: number;
+    renewal_window_ms: number;
+  };
+  policy: Record<string, unknown>;
+}
+
+interface MockExecOp {
+  operationId: string;
+  program: string;
+  args: string[];
+  env?: Record<string, string>;
+  stdout: number[];
+  stderr: number[];
+  exitCode: number;
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const raw = Buffer.concat(chunks).toString("utf8");
+  return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "content-length": Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+/**
+ * In-process mock mabox-control-server faithfully exercising every HTTP route
+ * used by `@mabox/sdk`, including `wait_ms`, NDJSON `/stream`, auth headers,
+ * checkpoint/fork, and transaction rollback.
+ */
+async function startMockControlServer() {
+  const sandboxes = new Map<string, MockSandbox>();
+  const ops = new Map<string, { phase: string; error: string | null }>();
+  const execOps = new Map<string, MockExecOp>();
+  const virtualFs = new Map<string, Buffer>();
+  const recordedRequests: Array<{ method: string; url: string; body: Record<string, unknown> }> =
+    [];
+  let opSeq = 1;
+
+  const server = createServer(async (req, res) => {
+    const method = req.method ?? "GET";
+    const urlObj = new URL(req.url ?? "/", "http://127.0.0.1");
+    const pathname = urlObj.pathname;
+
+    if (req.headers.authorization !== "Bearer test-token") {
+      sendJson(res, 401, { error: "unauthorized" });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/state") {
+      sendJson(res, 200, {
+        nodes: [{ id: "node-1", capacity_cpu: 4, capacity_memory_mib: 8192 }],
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/profiles") {
+      sendJson(res, 200, {
+        profiles: [
+          {
+            name: "coding-agent",
+            description: "Coding profile",
+            default_vcpu_count: 2,
+            default_memory_mib: 2048,
+            track_dirty_pages: true,
+            evict_on_pause: true,
+            prefer_uffd: true,
+            free_page_reporting: true,
+            required_capabilities: ["vsock", "mmap"],
+          },
+        ],
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/audit") {
+      sendJson(res, 200, {
+        events: [
+          {
+            timestamp_unix_ms: Date.now(),
+            tenant: "acme",
+            sandbox: "sb-1",
+            action: "create",
+            detail: "created",
+          },
+        ],
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname.startsWith("/v1/operation/")) {
+      const id = decodeURIComponent(pathname.slice("/v1/operation/".length));
+      const op = ops.get(id) ?? { phase: "Succeeded", error: null };
+      sendJson(res, 200, { operation: op, result: null });
+      return;
+    }
+
+    if (method === "GET" && pathname.startsWith("/v1/exec/") && pathname.endsWith("/stream")) {
+      const id = decodeURIComponent(
+        pathname.slice("/v1/exec/".length, pathname.length - "/stream".length),
+      );
+      const exec = execOps.get(id);
+      if (!exec) {
+        sendJson(res, 404, { error: "not found" });
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/x-ndjson" });
+      res.write(`${JSON.stringify({ kind: "accepted", operation_id: id })}\n`);
+      if (exec.stdout.length > 0) {
+        const mid = Math.max(1, Math.floor(exec.stdout.length / 2));
+        res.write(`${JSON.stringify({ kind: "stdout", data: exec.stdout.slice(0, mid) })}\n`);
+        if (mid < exec.stdout.length) {
+          res.write(`${JSON.stringify({ kind: "stdout", data: exec.stdout.slice(mid) })}\n`);
+        }
+      }
+      if (exec.stderr.length > 0) {
+        res.write(`${JSON.stringify({ kind: "stderr", data: exec.stderr })}\n`);
+      }
+      res.write(`${JSON.stringify({ kind: "finished", exit_code: exec.exitCode })}\n`);
+      res.end();
+      return;
+    }
+
+    if (method === "GET" && pathname.startsWith("/v1/exec/")) {
+      const id = decodeURIComponent(pathname.slice("/v1/exec/".length));
+      const exec = execOps.get(id);
+      if (!exec) {
+        sendJson(res, 404, { error: "not found" });
+        return;
+      }
+      sendJson(res, 200, {
+        operation_id: id,
+        phase: "Succeeded",
+        error: null,
+        result: {
+          stdout: exec.stdout,
+          stderr: exec.stderr,
+          exit_code: exec.exitCode,
+        },
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/exec") {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      const key = `${String(body.tenant)}/${String(body.sandbox)}`;
+      const sb = sandboxes.get(key);
+      if (!sb) {
+        sendJson(res, 404, { error: "sandbox not found" });
+        return;
+      }
+      const opId = `exec-op-${opSeq++}`;
+      const program = String(body.program);
+      const args = (body.args as string[]) ?? [];
+      const env = (body.env as Record<string, string>) ?? {};
+      let stdoutStr = "";
+      let stderrStr = "";
+      let exitCode = 0;
+
+      // Simulate SandboxFS write/read/stat/list commands cleanly.
+      if (program === "/bin/sh" && args[0] === "-c" && args[1]?.includes("MABOX_FS_B64")) {
+        const target = args[3] ?? "";
+        virtualFs.set(target, Buffer.from(env.MABOX_FS_B64 ?? "", "base64"));
+      } else if (program === "/bin/sh" && args[0] === "-c" && args[1]?.includes('base64 "$1"')) {
+        const target = args[3] ?? "";
+        const data = virtualFs.get(target);
+        if (!data) {
+          stderrStr = "No such file";
+          exitCode = 1;
+        } else {
+          stdoutStr = data.toString("base64");
+        }
+      } else if (program === "/bin/sh" && args[0] === "-c" && args[1]?.includes("MISSING")) {
+        const target = args[3] ?? "";
+        const data = virtualFs.get(target);
+        stdoutStr = data ? `OK f ${data.length}\n` : "MISSING\n";
+      } else if (program === "/bin/sh" && args[0] === "-c" && args[1]?.includes("for f in")) {
+        const dir = (args[3] ?? "").replace(/\/+$/, "");
+        const lines: string[] = [];
+        for (const [k, v] of virtualFs.entries()) {
+          if (k.startsWith(`${dir}/`)) {
+            const name = k.slice(dir.length + 1);
+            if (!name.includes("/")) {
+              lines.push(`f\t${v.length}\t${name}`);
+            }
+          }
+        }
+        stdoutStr = `${lines.join("\n")}\n`;
+      } else if (program === "stream-cmd") {
+        stdoutStr = "line-1\nline-2\n";
+      } else {
+        stdoutStr = `ran:${program}:${args.join(",")}`;
+      }
+
+      const stdout = Array.from(Buffer.from(stdoutStr, "utf8"));
+      const stderr = Array.from(Buffer.from(stderrStr, "utf8"));
+      execOps.set(opId, { operationId: opId, program, args, env, stdout, stderr, exitCode });
+      sb.revision += 1;
+
+      // Return unsettled for `stream-cmd` so SDK exercises `/v1/exec/{id}/stream` NDJSON path!
+      if (program === "stream-cmd") {
+        sendJson(res, 200, { operation_id: opId, replayed: false, sandbox: sb });
+      } else {
+        sendJson(res, 200, {
+          operation_id: opId,
+          replayed: false,
+          sandbox: sb,
+          phase: "Succeeded",
+          result: { stdout, stderr, exit_code: exitCode },
+        });
+      }
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/command") {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      const op = String(body.op);
+      const tenant = String(op === "fork" ? body.source_tenant : body.tenant);
+      const sandbox = String(op === "fork" ? body.source_sandbox : body.sandbox);
+      const key = `${tenant}/${sandbox}`;
+
+      if (op === "get") {
+        const sb = sandboxes.get(key);
+        if (!sb) {
+          sendJson(res, 404, { error: "not found" });
+          return;
+        }
+        sendJson(res, 200, sb);
+        return;
+      }
+
+      const opId = `op-${opSeq++}`;
+      ops.set(opId, { phase: "Succeeded", error: null });
+
+      if (op === "create") {
+        const spec = (body.spec as Record<string, unknown>) ?? {};
+        const sb: MockSandbox = {
+          tenant,
+          sandbox,
+          image_ref: String(spec.image_ref ?? "/rootfs.ext4"),
+          desired: "Stopped",
+          observed: "Creating",
+          runtime_generation: 0,
+          fence_token: 0,
+          assigned_node: null,
+          checkpoint: null,
+          revision: 1,
+          last_activity_unix_ms: Date.now(),
+          lease: {
+            expires_at_unix_ms: Date.now() + 60_000,
+            hard_deadline_unix_ms: Date.now() + 300_000,
+            renewal_window_ms: 30_000,
+          },
+          policy: (body.policy as Record<string, unknown>) ?? {},
+        };
+        sandboxes.set(key, sb);
+        sendJson(res, 200, { operation_id: opId, replayed: false, sandbox: sb });
+        return;
+      }
+
+      const sb = sandboxes.get(key);
+      if (!sb) {
+        sendJson(res, 404, { error: "not found" });
+        return;
+      }
+
+      if (op === "assign") {
+        sb.assigned_node = String(body.node_id);
+        sb.desired = "Running";
+        sb.observed = "Running";
+        sb.runtime_generation += 1;
+        sb.revision += 1;
+      } else if (op === "pause") {
+        sb.desired = "Paused";
+        sb.observed = "Paused";
+        sb.checkpoint = { source_sandbox: sandbox, checkpoint_id: String(body.checkpoint_id) };
+        sb.revision += 1;
+      } else if (op === "resume" || op === "restore") {
+        sb.desired = "Running";
+        sb.observed = "Running";
+        sb.revision += 1;
+      } else if (op === "destroy") {
+        sb.desired = "Stopped";
+        sb.observed = "Stopped";
+        sb.assigned_node = null;
+        sb.revision += 1;
+      } else if (op === "renew_lease") {
+        sb.lease.expires_at_unix_ms += Number(body.extension_ms ?? 0);
+        sb.revision += 1;
+      } else if (op === "fork") {
+        const childTenant = String(body.child_tenant ?? tenant);
+        const childSandbox = String(body.child_sandbox);
+        const child: MockSandbox = {
+          ...structuredClone(sb),
+          tenant: childTenant,
+          sandbox: childSandbox,
+          observed: "Paused",
+          desired: "Paused",
+          assigned_node: null,
+          revision: 1,
+        };
+        sandboxes.set(`${childTenant}/${childSandbox}`, child);
+        sb.revision += 1;
+        sendJson(res, 200, { operation_id: opId, replayed: false, sandbox: child });
+        return;
+      }
+      sendJson(res, 200, { operation_id: opId, replayed: false, sandbox: sb });
+      return;
+    }
+
+    sendJson(res, 404, { error: `unhandled ${method} ${pathname}` });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  return {
+    endpoint: `http://127.0.0.1:${address.port}`,
+    recordedRequests,
+    sandboxes,
+    close: () => new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve()))),
+  };
+}
+
+test("policy builders produce Gondolin-style network, secret, and shadow mount wire payloads", () => {
+  const wire = buildPolicyWire({
+    profile: "coding-agent",
+    network: allowHosts(["api.github.com", "*.pypi.org"], { blockedHosts: ["evil.pypi.org"] }),
+    secrets: {
+      GITHUB_TOKEN: Secret.fromRef("env://GITHUB_TOKEN", ["api.github.com"]),
+    },
+    mounts: {
+      "/workspace": Mount.memory(),
+      "/repo": Mount.shadow("/artifacts/repo.ext4", {
+        hide: [".env", ".git/hooks"],
+        writeMode: "ephemeral",
+      }),
+    },
+  });
+
+  assert.equal(wire.profile, "coding-agent");
+  assert.equal(wire.network?.default_egress, "Deny");
+  assert.deepEqual(wire.network?.allowed_hosts, ["api.github.com", "*.pypi.org"]);
+  assert.deepEqual(wire.network?.blocked_hosts, ["evil.pypi.org"]);
+  assert.deepEqual(wire.secrets, [
+    {
+      env_name: "GITHUB_TOKEN",
+      allowed_hosts: ["api.github.com"],
+      secret_ref: "env://GITHUB_TOKEN",
+    },
+  ]);
+  assert.equal(wire.mounts?.length, 2);
+  assert.equal(wire.mounts?.[0]?.kind, "memory");
+  assert.equal(wire.mounts?.[1]?.kind, "shadow");
+  assert.deepEqual(wire.mounts?.[1]?.hide_paths, [".env", ".git/hooks"]);
+  assert.equal(denyAllNetwork().default_egress, "Deny");
+  assert.deepEqual(normalizeCommand("echo hi"), { program: "/bin/sh", args: ["-lc", "echo hi"] });
+  assert.deepEqual(normalizeCommand(["node", "-v"]), { program: "node", args: ["-v"] });
+});
+
+test("Sandbox lifecycle, await using, ExecProcess streaming, fs, checkpoint/fork, transaction, and asTools", async () => {
+  const mock = await startMockControlServer();
+  try {
+    let createdId = "";
+    {
+      await using sb = await Sandbox.create({
+        endpoint: mock.endpoint,
+        token: "test-token",
+        tenant: "acme",
+        sandboxId: "sb-1",
+        profile: "coding-agent",
+        network: allowHosts(["api.github.com"]),
+        secrets: {
+          GITHUB_TOKEN: Secret.fromRef("env://GITHUB_TOKEN", ["api.github.com"]),
+        },
+        mounts: {
+          "/workspace": Mount.memory(),
+        },
+      });
+      createdId = sb.id;
+      assert.equal(sb.record.observed, "Running");
+
+      // 1) Direct await ExecProcess (1-RTT settled)
+      const direct = await sb.exec(["echo", "hello"]);
+      assert.equal(direct.ok, true);
+      assert.equal(direct.text(), "ran:echo:hello");
+
+      // 2) Streaming ExecProcess via NDJSON `/v1/exec/{id}/stream`
+      const streamedLines: string[] = [];
+      const streamProc = sb.exec(["stream-cmd"]);
+      for await (const line of streamProc.lines()) {
+        streamedLines.push(line);
+      }
+      assert.deepEqual(streamedLines, ["line-1", "line-2"]);
+      const streamRes = await streamProc;
+      assert.equal(streamRes.exitCode, 0);
+
+      // 3) SandboxFS write / read / stat / listDir
+      await sb.fs.writeFile("/workspace/notes.txt", "wave5-gondolin-style\n", {
+        createParents: true,
+      });
+      assert.equal(await sb.fs.readText("/workspace/notes.txt"), "wave5-gondolin-style\n");
+      assert.equal(await sb.fs.exists("/workspace/notes.txt"), true);
+      assert.equal(await sb.fs.exists("/workspace/missing.txt"), false);
+      const entries = await sb.fs.listDir("/workspace");
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0]?.name, "notes.txt");
+
+      // 4) Checkpoint + CoW Fork
+      const cp = await sb.checkpoint("cp-base");
+      assert.equal(cp.id, "cp-base");
+      await using child = await cp.fork({ sandboxId: "sb-fork-1" });
+      assert.equal(child.id, "sb-fork-1");
+      assert.equal(child.record.observed, "Running");
+
+      // 5) Transaction rollback on thrown error
+      await assert.rejects(
+        sb.transaction(async () => {
+          throw new Error("simulated test failure");
+        }),
+        /simulated test failure/,
+      );
+      const opsSent = mock.recordedRequests
+        .filter((r) => r.url === "/v1/command")
+        .map((r) => r.body.op);
+      assert.ok(opsSent.includes("restore"), "failed transaction must restore savepoint");
+
+      // 6) Agent Tool export (`asTools()`)
+      const tools = sb.asTools();
+      const names = tools.map((t) => t.name);
+      assert.deepEqual(names, [
+        "sandbox_exec",
+        "sandbox_read_file",
+        "sandbox_write_file",
+        "sandbox_list_dir",
+        "sandbox_checkpoint",
+      ]);
+      const readTool = tools.find((t) => t.name === "sandbox_read_file");
+      assert.ok(readTool);
+      const toolOut = (await readTool.execute({ path: "/workspace/notes.txt" })) as {
+        content: string;
+      };
+      assert.equal(toolOut.content, "wave5-gondolin-style\n");
+
+      // 7) Audit events
+      const events = await sb.audit();
+      assert.equal(events.length, 1);
+    }
+
+    // `await using` must have destroyed `sb-1` automatically on block exit!
+    assert.equal(mock.sandboxes.get(`acme/${createdId}`)?.observed, "Stopped");
+  } finally {
+    await mock.close();
+  }
+});

@@ -61,6 +61,8 @@ node:
       value: "true"
     - name: MABOX_UFFD_LAZY_MEMORY
       value: "true"
+    - name: MABOX_MAX_MEMORY_LAYERS
+      value: "8"
     - name: MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES
       value: "4096"
     - name: MABOX_CONTROL_IDLE_POLL_MAX_MS

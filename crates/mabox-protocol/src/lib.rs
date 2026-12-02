@@ -1,5 +1,6 @@
 //! Versioned, length-delimited messages exchanged with the guest agent.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,10 @@ use serde::{Deserialize, Serialize};
 pub const CURRENT_VERSION: u16 = 1;
 
 /// Maximum encoded frame size accepted by either side of the channel.
-pub const MAX_FRAME_BYTES: u32 = 1024 * 1024;
+///
+/// Sized at 4 MiB so up to 512 KiB of raw binary bytes encoded as JSON integer
+/// arrays (`FileData` / `WriteFile`) fit comfortably inside one frame.
+pub const MAX_FRAME_BYTES: u32 = 4 * 1024 * 1024;
 
 /// One request or response exchanged over vsock.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -30,7 +34,17 @@ impl Frame {
     }
 }
 
-/// Guest-agent messages needed by the first runtime milestone.
+/// Directory entry metadata returned by [`Payload::DirEntries`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub size_bytes: u64,
+    pub mode: u32,
+}
+
+/// Guest-agent messages exchanged over vsock.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Payload {
@@ -38,6 +52,10 @@ pub enum Payload {
         program: String,
         args: Vec<String>,
         cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Status,
     Renew {
@@ -61,6 +79,42 @@ pub enum Payload {
     Error {
         code: String,
         message: String,
+    },
+    ReadFile {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    FileData {
+        data: Vec<u8>,
+        truncated: bool,
+    },
+    WriteFile {
+        path: String,
+        data: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+        #[serde(default)]
+        create_parents: bool,
+    },
+    FileWritten {
+        bytes: u64,
+    },
+    StatPath {
+        path: String,
+    },
+    PathStat {
+        exists: bool,
+        is_dir: bool,
+        is_file: bool,
+        size_bytes: u64,
+        mode: u32,
+    },
+    ListDir {
+        path: String,
+    },
+    DirEntries {
+        entries: Vec<DirEntry>,
     },
 }
 
@@ -134,7 +188,9 @@ fn invalid_data(error: impl std::error::Error) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{Frame, OutputStream, Payload, read_frame, write_frame};
+    use std::collections::BTreeMap;
+
+    use super::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
 
     #[test]
     fn round_trips_a_binary_output_frame() {
@@ -192,5 +248,130 @@ mod tests {
         assert_eq!(writer.writes, 1);
         let decoded = read_frame(&mut writer.bytes.as_slice()).expect("frame should decode");
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn legacy_exec_json_decodes_cleanly_and_omits_defaults_on_encode() {
+        let legacy_json = br#"{"version":1,"request_id":5,"payload":{"kind":"exec","program":"/bin/echo","args":["hi"],"cwd":null}}"#;
+        let decoded: Frame =
+            serde_json::from_slice(legacy_json).expect("legacy exec JSON must decode");
+        assert_eq!(
+            decoded,
+            Frame::new(
+                5,
+                Payload::Exec {
+                    program: "/bin/echo".to_owned(),
+                    args: vec!["hi".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
+                },
+            )
+        );
+        let reencoded = serde_json::to_string(&decoded).expect("re-encode");
+        assert!(!reencoded.contains("\"env\""));
+        assert!(!reencoded.contains("\"timeout_ms\""));
+    }
+
+    #[test]
+    fn round_trips_extended_exec_and_all_fs_variants() {
+        let mut env = BTreeMap::new();
+        env.insert("FOO".to_owned(), "bar".to_owned());
+        env.insert("TOKEN".to_owned(), "mabox_secret_abc".to_owned());
+
+        let payloads = vec![
+            Payload::Exec {
+                program: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), "echo $FOO".to_owned()],
+                cwd: Some("/workspace".to_owned()),
+                env,
+                timeout_ms: Some(5_000),
+            },
+            Payload::ReadFile {
+                path: "/workspace/main.rs".to_owned(),
+                max_bytes: Some(4096),
+            },
+            Payload::ReadFile {
+                path: "/workspace/default.txt".to_owned(),
+                max_bytes: None,
+            },
+            Payload::FileData {
+                data: vec![0, 255, b'a', b'b'],
+                truncated: true,
+            },
+            Payload::WriteFile {
+                path: "/workspace/sub/file.bin".to_owned(),
+                data: vec![1, 2, 3, 4],
+                mode: Some(0o640),
+                create_parents: true,
+            },
+            Payload::FileWritten { bytes: 4 },
+            Payload::StatPath {
+                path: "/workspace/sub/file.bin".to_owned(),
+            },
+            Payload::PathStat {
+                exists: true,
+                is_dir: false,
+                is_file: true,
+                size_bytes: 4,
+                mode: 0o100_640,
+            },
+            Payload::ListDir {
+                path: "/workspace".to_owned(),
+            },
+            Payload::DirEntries {
+                entries: vec![
+                    DirEntry {
+                        name: "a.txt".to_owned(),
+                        is_dir: false,
+                        is_file: true,
+                        size_bytes: 12,
+                        mode: 0o100_644,
+                    },
+                    DirEntry {
+                        name: "sub".to_owned(),
+                        is_dir: true,
+                        is_file: false,
+                        size_bytes: 4096,
+                        mode: 0o040_755,
+                    },
+                ],
+            },
+        ];
+
+        for (idx, payload) in payloads.into_iter().enumerate() {
+            let frame = Frame::new(idx as u64 + 1, payload);
+            let mut encoded = Vec::new();
+            write_frame(&mut encoded, &frame).expect("frame should encode");
+            let decoded = read_frame(&mut encoded.as_slice()).expect("frame should decode");
+            assert_eq!(decoded, frame);
+        }
+
+        // Verify optional fields default cleanly when omitted in WriteFile / ReadFile JSON.
+        let minimal_read: Frame = serde_json::from_str(
+            r#"{"version":1,"request_id":99,"payload":{"kind":"read_file","path":"/etc/hosts"}}"#,
+        )
+        .expect("minimal read_file");
+        assert_eq!(
+            minimal_read.payload,
+            Payload::ReadFile {
+                path: "/etc/hosts".to_owned(),
+                max_bytes: None,
+            }
+        );
+
+        let minimal_write: Frame = serde_json::from_str(
+            r#"{"version":1,"request_id":100,"payload":{"kind":"write_file","path":"/tmp/a","data":[65]}}"#,
+        )
+        .expect("minimal write_file");
+        assert_eq!(
+            minimal_write.payload,
+            Payload::WriteFile {
+                path: "/tmp/a".to_owned(),
+                data: vec![65],
+                mode: None,
+                create_parents: false,
+            }
+        );
     }
 }

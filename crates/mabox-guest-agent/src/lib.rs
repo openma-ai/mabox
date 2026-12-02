@@ -1,11 +1,25 @@
-//! Guest-side command execution for the first mabox runtime milestone.
+//! Guest-side command execution and native filesystem RPCs for the mabox sandbox runtime.
 
+use std::collections::BTreeMap;
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
-use std::process::Command;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use mabox_protocol::{Frame, OutputStream, Payload, read_frame, write_frame};
+use mabox_protocol::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
 
-/// Guest agent implementation with bounded command output.
+const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+const STREAM_CHANNEL_CAPACITY: usize = 32;
+const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
+const EXIT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Guest agent implementation with bounded streaming command output and native
+/// filesystem operations.
 #[derive(Clone, Debug)]
 pub struct GuestAgent {
     max_output_bytes: usize,
@@ -17,6 +31,15 @@ impl Default for GuestAgent {
             max_output_bytes: 16 * 1024 * 1024,
         }
     }
+}
+
+struct ExecParams {
+    request_id: u64,
+    program: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+    timeout_ms: Option<u64>,
 }
 
 impl GuestAgent {
@@ -37,14 +60,40 @@ impl GuestAgent {
     /// Returns an I/O error when framing fails or the response cannot be sent.
     pub fn serve_one<R: Read, W: Write>(&self, reader: &mut R, writer: &mut W) -> io::Result<()> {
         let request = read_frame(reader)?;
+        let request_id = request.request_id;
         match request.payload {
-            Payload::Exec { program, args, cwd } => {
-                self.handle_exec(request.request_id, program, args, cwd, writer)
+            Payload::Exec {
+                program,
+                args,
+                cwd,
+                env,
+                timeout_ms,
+            } => self.handle_exec(
+                ExecParams {
+                    request_id,
+                    program,
+                    args,
+                    cwd,
+                    env,
+                    timeout_ms,
+                },
+                writer,
+            ),
+            Payload::ReadFile { path, max_bytes } => {
+                handle_read_file(request_id, &path, max_bytes, writer)
             }
-            Payload::Status => write_frame(
+            Payload::WriteFile {
+                path,
+                data,
+                mode,
+                create_parents,
+            } => handle_write_file(request_id, &path, &data, mode, create_parents, writer),
+            Payload::StatPath { path } => handle_stat_path(request_id, &path, writer),
+            Payload::ListDir { path } => handle_list_dir(request_id, &path, writer),
+            Payload::Status => write_and_flush(
                 writer,
                 &Frame::new(
-                    request.request_id,
+                    request_id,
                     Payload::StatusReport {
                         state: "running".to_owned(),
                     },
@@ -52,10 +101,10 @@ impl GuestAgent {
             ),
             // Lease authority remains in the control plane. The guest agent
             // must not extend its own deadline without a controller decision.
-            Payload::Renew { .. } => write_frame(
+            Payload::Renew { .. } => write_and_flush(
                 writer,
                 &Frame::new(
-                    request.request_id,
+                    request_id,
                     Payload::Error {
                         code: "renew_requires_control_plane".to_owned(),
                         message: "lease renewal must be requested through the control plane"
@@ -63,17 +112,14 @@ impl GuestAgent {
                     },
                 ),
             ),
-            // This is an explicit quiesce barrier for a host-side snapshot.
-            // The guest command path is already synchronous, so accepting the
-            // barrier is the minimum safe semantic until a workload-specific
-            // flush hook is added.
+            // Explicit quiesce barrier for a host-side snapshot.
             Payload::PreparePause => {
-                write_frame(writer, &Frame::new(request.request_id, Payload::Accepted))
+                write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))
             }
-            _ => write_frame(
+            _ => write_and_flush(
                 writer,
                 &Frame::new(
-                    request.request_id,
+                    request_id,
                     Payload::Error {
                         code: "invalid_request".to_owned(),
                         message: "the guest agent accepts requests only".to_owned(),
@@ -83,26 +129,25 @@ impl GuestAgent {
         }
     }
 
-    fn handle_exec<W: Write>(
-        &self,
-        request_id: u64,
-        program: String,
-        args: Vec<String>,
-        cwd: Option<String>,
-        writer: &mut W,
-    ) -> io::Result<()> {
-        write_frame(writer, &Frame::new(request_id, Payload::Accepted))?;
+    fn handle_exec<W: Write>(&self, params: ExecParams, writer: &mut W) -> io::Result<()> {
+        let request_id = params.request_id;
+        write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))?;
 
-        let mut command = Command::new(program);
-        command.args(args);
-        if let Some(cwd) = cwd {
+        let mut command = Command::new(params.program);
+        command.args(params.args);
+        if let Some(cwd) = params.cwd {
             command.current_dir(cwd);
         }
+        command.envs(&params.env);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-        let output = match command.output() {
-            Ok(output) => output,
+        let mut child = match command.spawn() {
+            Ok(child) => child,
             Err(error) => {
-                return write_frame(
+                return write_and_flush(
                     writer,
                     &Frame::new(
                         request_id,
@@ -115,178 +160,813 @@ impl GuestAgent {
             }
         };
 
-        let (stdout, stderr) = truncate_output(output.stdout, output.stderr, self.max_output_bytes);
-        if !stdout.is_empty() {
-            write_frame(
-                writer,
-                &Frame::new(
-                    request_id,
-                    Payload::ExecOutput {
-                        stream: OutputStream::Stdout,
-                        data: stdout,
-                    },
-                ),
-            )?;
+        let deadline = params
+            .timeout_ms
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let timed_out = stream_child_output(
+            &mut child,
+            request_id,
+            self.max_output_bytes,
+            deadline,
+            writer,
+        )?;
+        if timed_out {
+            kill_and_reap(&mut child);
+            return write_timeout_error(writer, request_id, params.timeout_ms.unwrap_or(0));
         }
-        if !stderr.is_empty() {
-            write_frame(
-                writer,
-                &Frame::new(
-                    request_id,
-                    Payload::ExecOutput {
-                        stream: OutputStream::Stderr,
-                        data: stderr,
-                    },
-                ),
-            )?;
-        }
-        write_frame(
+
+        let status = match wait_child_with_deadline(&mut child, deadline) {
+            Ok(Some(status)) => status,
+            Ok(None) => {
+                kill_and_reap(&mut child);
+                return write_timeout_error(writer, request_id, params.timeout_ms.unwrap_or(0));
+            }
+            Err(error) => {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "exec_failed".to_owned(),
+                            message: error.to_string(),
+                        },
+                    ),
+                );
+            }
+        };
+
+        write_and_flush(
             writer,
             &Frame::new(
                 request_id,
                 Payload::ExecFinished {
-                    exit_code: output.status.code().unwrap_or(128),
+                    exit_code: status.code().unwrap_or(128),
                 },
             ),
         )
     }
 }
 
-fn truncate_output(
-    mut stdout: Vec<u8>,
-    mut stderr: Vec<u8>,
-    max_bytes: usize,
-) -> (Vec<u8>, Vec<u8>) {
-    if max_bytes == 0 {
-        return (Vec::new(), Vec::new());
+fn stream_child_output<W: Write>(
+    child: &mut Child,
+    request_id: u64,
+    max_output_bytes: usize,
+    deadline: Option<Instant>,
+    writer: &mut W,
+) -> io::Result<bool> {
+    let (tx, rx) = mpsc::sync_channel::<(OutputStream, Vec<u8>)>(STREAM_CHANNEL_CAPACITY);
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|stdout| spawn_stream_reader(stdout, OutputStream::Stdout, tx.clone()));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|stderr| spawn_stream_reader(stderr, OutputStream::Stderr, tx.clone()));
+    drop(tx);
+
+    let mut remaining_budget = max_output_bytes;
+    let mut timed_out = false;
+    loop {
+        let received = match recv_chunk(&rx, deadline) {
+            ChunkRecv::Chunk(stream, data) => Some((stream, data)),
+            ChunkRecv::Closed => None,
+            ChunkRecv::TimedOut => {
+                timed_out = true;
+                break;
+            }
+        };
+        let Some((stream, mut data)) = received else {
+            break;
+        };
+        if remaining_budget > 0 && !data.is_empty() {
+            let take = data.len().min(remaining_budget);
+            data.truncate(take);
+            remaining_budget -= take;
+            if let Err(err) = write_and_flush(
+                writer,
+                &Frame::new(request_id, Payload::ExecOutput { stream, data }),
+            ) {
+                drop(rx);
+                kill_and_reap(child);
+                return Err(err);
+            }
+        }
     }
 
-    let stdout_len = stdout.len().min(max_bytes);
-    let stderr_budget = max_bytes.saturating_sub(stdout_len);
-    let stderr_len = stderr.len().min(stderr_budget);
-    stdout.truncate(stdout_len);
-    stderr.truncate(stderr_len);
-    (stdout, stderr)
+    if timed_out {
+        drop(rx);
+        return Ok(true);
+    }
+
+    if let Some(handle) = stdout_handle {
+        let _ = handle.join();
+    }
+    if let Some(handle) = stderr_handle {
+        let _ = handle.join();
+    }
+    Ok(false)
+}
+
+enum ChunkRecv {
+    Chunk(OutputStream, Vec<u8>),
+    Closed,
+    TimedOut,
+}
+
+fn recv_chunk(
+    rx: &mpsc::Receiver<(OutputStream, Vec<u8>)>,
+    deadline: Option<Instant>,
+) -> ChunkRecv {
+    let Some(deadline) = deadline else {
+        return match rx.recv() {
+            Ok((stream, data)) => ChunkRecv::Chunk(stream, data),
+            Err(_) => ChunkRecv::Closed,
+        };
+    };
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return ChunkRecv::TimedOut;
+    };
+    match rx.recv_timeout(remaining) {
+        Ok((stream, data)) => ChunkRecv::Chunk(stream, data),
+        Err(mpsc::RecvTimeoutError::Timeout) => ChunkRecv::TimedOut,
+        Err(mpsc::RecvTimeoutError::Disconnected) => ChunkRecv::Closed,
+    }
+}
+
+fn spawn_stream_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    stream: OutputStream,
+    tx: mpsc::SyncSender<(OutputStream, Vec<u8>)>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buf = [0_u8; STREAM_CHUNK_BYTES];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send((stream, buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_child_with_deadline(
+    child: &mut Child,
+    deadline: Option<Instant>,
+) -> io::Result<Option<ExitStatus>> {
+    let Some(deadline) = deadline else {
+        return child.wait().map(Some);
+    };
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(None);
+        };
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        thread::sleep(remaining.min(EXIT_WAIT_POLL_INTERVAL));
+    }
+}
+
+fn write_timeout_error<W: Write>(
+    writer: &mut W,
+    request_id: u64,
+    timeout_ms: u64,
+) -> io::Result<()> {
+    write_and_flush(
+        writer,
+        &Frame::new(
+            request_id,
+            Payload::Error {
+                code: "exec_timed_out".to_owned(),
+                message: format!("command timed out after {timeout_ms} ms"),
+            },
+        ),
+    )
+}
+
+fn write_and_flush<W: Write>(writer: &mut W, frame: &Frame) -> io::Result<()> {
+    write_frame(writer, frame)?;
+    writer.flush()
+}
+
+fn validate_fs_path(path: &str) -> Result<&Path, String> {
+    if path.is_empty() {
+        return Err("path must not be empty".to_owned());
+    }
+    if !path.starts_with('/') {
+        return Err("path must be absolute".to_owned());
+    }
+    if path.as_bytes().contains(&0) {
+        return Err("path must not contain NUL bytes".to_owned());
+    }
+    Ok(Path::new(path))
+}
+
+fn send_fs_error<W: Write>(
+    writer: &mut W,
+    request_id: u64,
+    message: impl Into<String>,
+) -> io::Result<()> {
+    write_and_flush(
+        writer,
+        &Frame::new(
+            request_id,
+            Payload::Error {
+                code: "fs_error".to_owned(),
+                message: message.into(),
+            },
+        ),
+    )
+}
+
+#[cfg(unix)]
+fn metadata_mode(meta: &Metadata) -> u32 {
+    meta.permissions().mode()
+}
+
+#[cfg(not(unix))]
+fn metadata_mode(_meta: &Metadata) -> u32 {
+    0
+}
+
+fn handle_read_file<W: Write>(
+    request_id: u64,
+    raw_path: &str,
+    max_bytes: Option<u64>,
+    writer: &mut W,
+) -> io::Result<()> {
+    let path = match validate_fs_path(raw_path) {
+        Ok(path) => path,
+        Err(message) => return send_fs_error(writer, request_id, message),
+    };
+    let limit = max_bytes
+        .unwrap_or(MAX_READ_FILE_BYTES)
+        .min(MAX_READ_FILE_BYTES);
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+    };
+    let mut data = Vec::new();
+    if let Err(error) = file.take(limit.saturating_add(1)).read_to_end(&mut data) {
+        return send_fs_error(writer, request_id, error.to_string());
+    }
+    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+    let truncated = data.len() > limit_usize;
+    if truncated {
+        data.truncate(limit_usize);
+    }
+    write_and_flush(
+        writer,
+        &Frame::new(request_id, Payload::FileData { data, truncated }),
+    )
+}
+
+fn handle_write_file<W: Write>(
+    request_id: u64,
+    raw_path: &str,
+    data: &[u8],
+    mode: Option<u32>,
+    create_parents: bool,
+    writer: &mut W,
+) -> io::Result<()> {
+    let path = match validate_fs_path(raw_path) {
+        Ok(path) => path,
+        Err(message) => return send_fs_error(writer, request_id, message),
+    };
+    if create_parents
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        return send_fs_error(writer, request_id, error.to_string());
+    }
+    if let Err(error) = fs::write(path, data) {
+        return send_fs_error(writer, request_id, error.to_string());
+    }
+    #[cfg(unix)]
+    if let Some(mode) = mode
+        && let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    {
+        return send_fs_error(writer, request_id, error.to_string());
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    write_and_flush(
+        writer,
+        &Frame::new(request_id, Payload::FileWritten { bytes }),
+    )
+}
+
+fn handle_stat_path<W: Write>(request_id: u64, raw_path: &str, writer: &mut W) -> io::Result<()> {
+    let path = match validate_fs_path(raw_path) {
+        Ok(path) => path,
+        Err(message) => return send_fs_error(writer, request_id, message),
+    };
+    let payload = match fs::metadata(path) {
+        Ok(meta) => Payload::PathStat {
+            exists: true,
+            is_dir: meta.is_dir(),
+            is_file: meta.is_file(),
+            size_bytes: meta.len(),
+            mode: metadata_mode(&meta),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Payload::PathStat {
+            exists: false,
+            is_dir: false,
+            is_file: false,
+            size_bytes: 0,
+            mode: 0,
+        },
+        Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+    };
+    write_and_flush(writer, &Frame::new(request_id, payload))
+}
+
+fn handle_list_dir<W: Write>(request_id: u64, raw_path: &str, writer: &mut W) -> io::Result<()> {
+    let path = match validate_fs_path(raw_path) {
+        Ok(path) => path,
+        Err(message) => return send_fs_error(writer, request_id, message),
+    };
+    let read_dir = match fs::read_dir(path) {
+        Ok(read_dir) => read_dir,
+        Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+    };
+    let mut entries = Vec::new();
+    for item in read_dir {
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+        };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+        };
+        entries.push(DirEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            is_dir: meta.is_dir(),
+            is_file: meta.is_file(),
+            size_bytes: meta.len(),
+            mode: metadata_mode(&meta),
+        });
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    write_and_flush(
+        writer,
+        &Frame::new(request_id, Payload::DirEntries { entries }),
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::{self, Cursor, Write};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use super::GuestAgent;
+    use super::{GuestAgent, MAX_READ_FILE_BYTES};
     use mabox_protocol::{Frame, OutputStream, Payload, read_frame, write_frame};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "mabox-guest-agent-{prefix}-{}-{seq}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn decode_all_frames(bytes: Vec<u8>) -> Vec<Frame> {
+        let total = u64::try_from(bytes.len()).expect("len fits in u64");
+        let mut cursor = Cursor::new(bytes);
+        let mut frames = Vec::new();
+        while cursor.position() < total {
+            frames.push(read_frame(&mut cursor).expect("response frame should decode"));
+        }
+        frames
+    }
+
+    fn serve_frames(agent: &GuestAgent, request: &Frame) -> Vec<Frame> {
+        let mut encoded = Vec::new();
+        write_frame(&mut encoded, request).expect("request should encode");
+        let mut input = Cursor::new(encoded);
+        let mut output = Vec::new();
+        agent
+            .serve_one(&mut input, &mut output)
+            .expect("guest agent should serve request");
+        decode_all_frames(output)
+    }
 
     #[test]
     fn executes_command_and_streams_result_frames() {
-        let mut request = Vec::new();
-        write_frame(
-            &mut request,
+        let frames = serve_frames(
+            &GuestAgent::default(),
             &Frame::new(
                 9,
                 Payload::Exec {
                     program: "/bin/echo".to_owned(),
                     args: vec!["hello".to_owned()],
                     cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
                 },
             ),
-        )
-        .expect("request should encode");
-        let mut input = Cursor::new(request);
-        let mut output = Vec::new();
-
-        GuestAgent::default()
-            .serve_one(&mut input, &mut output)
-            .expect("guest agent should serve request");
-
-        let mut response = Cursor::new(output);
-        assert_eq!(
-            read_frame(&mut response)
-                .expect("accepted frame should decode")
-                .payload,
-            Payload::Accepted
         );
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].payload, Payload::Accepted);
         assert_eq!(
-            read_frame(&mut response)
-                .expect("output frame should decode")
-                .payload,
+            frames[1].payload,
             Payload::ExecOutput {
                 stream: OutputStream::Stdout,
                 data: b"hello\n".to_vec(),
             }
         );
-        assert_eq!(
-            read_frame(&mut response)
-                .expect("finished frame should decode")
-                .payload,
-            Payload::ExecFinished { exit_code: 0 }
-        );
+        assert_eq!(frames[2].payload, Payload::ExecFinished { exit_code: 0 });
     }
 
     #[test]
     fn reports_missing_program_without_panicking() {
-        let mut request = Vec::new();
-        write_frame(
-            &mut request,
+        let frames = serve_frames(
+            &GuestAgent::default(),
             &Frame::new(
                 10,
                 Payload::Exec {
                     program: "/missing/program".to_owned(),
                     args: Vec::new(),
                     cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
                 },
             ),
-        )
-        .expect("request should encode");
-        let mut input = Cursor::new(request);
-        let mut output = Vec::new();
-        GuestAgent::default()
-            .serve_one(&mut input, &mut output)
-            .expect("guest agent should return an error frame");
-
-        let mut response = Cursor::new(output);
-        assert_eq!(
-            read_frame(&mut response)
-                .expect("accepted frame should decode")
-                .payload,
-            Payload::Accepted
         );
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].payload, Payload::Accepted);
         assert!(matches!(
-            read_frame(&mut response).expect("error frame should decode").payload,
+            &frames[1].payload,
             Payload::Error { code, .. } if code == "exec_failed"
         ));
     }
 
     #[test]
     fn bounds_combined_output() {
-        let mut request = Vec::new();
-        write_frame(
-            &mut request,
+        let frames = serve_frames(
+            &GuestAgent::with_max_output_bytes(4),
             &Frame::new(
                 11,
                 Payload::Exec {
                     program: "/bin/sh".to_owned(),
                     args: vec!["-c".to_owned(), "printf 123456789".to_owned()],
                     cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
+                },
+            ),
+        );
+        assert_eq!(frames[0].payload, Payload::Accepted);
+        let mut combined = Vec::new();
+        for frame in &frames[1..frames.len() - 1] {
+            if let Payload::ExecOutput {
+                stream: OutputStream::Stdout,
+                data,
+            } = &frame.payload
+            {
+                combined.extend_from_slice(data);
+            }
+        }
+        assert_eq!(combined, b"1234");
+        assert_eq!(
+            frames.last().expect("finished").payload,
+            Payload::ExecFinished { exit_code: 0 }
+        );
+    }
+
+    #[test]
+    fn streaming_exec_emits_multiple_incremental_frames_applies_env_and_flushes() {
+        struct FlushingBuffer {
+            bytes: Vec<u8>,
+            flush_times: Vec<Instant>,
+        }
+
+        impl Write for FlushingBuffer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flush_times.push(Instant::now());
+                Ok(())
+            }
+        }
+
+        let mut env = BTreeMap::new();
+        env.insert("MABOX_GREETING".to_owned(), "alpha-env".to_owned());
+
+        let mut encoded = Vec::new();
+        write_frame(
+            &mut encoded,
+            &Frame::new(
+                12,
+                Payload::Exec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "printf '%s-1\n' \"$MABOX_GREETING\"; sleep 0.12; printf '%s-2\n' \"$MABOX_GREETING\"".to_owned(),
+                    ],
+                    cwd: None,
+                    env,
+                    timeout_ms: Some(5_000),
                 },
             ),
         )
-        .expect("request should encode");
-        let mut input = Cursor::new(request);
-        let mut output = Vec::new();
-        GuestAgent::with_max_output_bytes(4)
-            .serve_one(&mut input, &mut output)
-            .expect("guest agent should serve request");
+        .expect("encode request");
 
-        let mut response = Cursor::new(output);
-        let _ = read_frame(&mut response).expect("accepted frame should decode");
-        let output_frame = read_frame(&mut response).expect("output frame should decode");
+        let mut input = Cursor::new(encoded);
+        let mut output = FlushingBuffer {
+            bytes: Vec::new(),
+            flush_times: Vec::new(),
+        };
+        GuestAgent::default()
+            .serve_one(&mut input, &mut output)
+            .expect("streaming exec should succeed");
+
+        let frames = decode_all_frames(output.bytes);
+        assert_eq!(frames[0].payload, Payload::Accepted);
         assert_eq!(
-            output_frame.payload,
-            Payload::ExecOutput {
-                stream: OutputStream::Stdout,
-                data: b"1234".to_vec(),
+            frames.last().expect("finished").payload,
+            Payload::ExecFinished { exit_code: 0 }
+        );
+
+        let output_frames: Vec<&[u8]> = frames
+            .iter()
+            .filter_map(|frame| match &frame.payload {
+                Payload::ExecOutput {
+                    stream: OutputStream::Stdout,
+                    data,
+                } => Some(data.as_slice()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            output_frames.len() >= 2,
+            "expected incremental streaming frames, got {output_frames:?}"
+        );
+        let combined: Vec<u8> = output_frames.iter().copied().flatten().copied().collect();
+        assert_eq!(combined, b"alpha-env-1\nalpha-env-2\n");
+
+        // Flush must happen after each streamed frame, with measurable delay between chunks.
+        assert!(output.flush_times.len() >= 4);
+        let delta = output.flush_times[2].saturating_duration_since(output.flush_times[1]);
+        assert!(
+            delta >= Duration::from_millis(60),
+            "expected real-time flush separation, got {delta:?}"
+        );
+    }
+
+    #[test]
+    fn exec_timeout_kills_slow_process_and_emits_timeout_error() {
+        let started = Instant::now();
+        let frames = serve_frames(
+            &GuestAgent::default(),
+            &Frame::new(
+                13,
+                Payload::Exec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "printf start; sleep 10".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(150),
+                },
+            ),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timed out command must be killed promptly, took {elapsed:?}"
+        );
+        assert_eq!(frames[0].payload, Payload::Accepted);
+        assert!(matches!(
+            &frames.last().expect("error frame").payload,
+            Payload::Error { code, .. } if code == "exec_timed_out"
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_fs_write_read_stat_and_list_dir_work() {
+        let dir = TempDir::new("fs");
+        let agent = GuestAgent::default();
+
+        let nested_file = dir.path.join("nested").join("sub").join("hello.txt");
+        let nested_str = nested_file.to_string_lossy().into_owned();
+
+        // WriteFile with create_parents + mode.
+        let write_frames = serve_frames(
+            &agent,
+            &Frame::new(
+                30,
+                Payload::WriteFile {
+                    path: nested_str.clone(),
+                    data: b"0123456789".to_vec(),
+                    mode: Some(0o640),
+                    create_parents: true,
+                },
+            ),
+        );
+        assert_eq!(write_frames.len(), 1);
+        assert_eq!(write_frames[0].payload, Payload::FileWritten { bytes: 10 });
+
+        // StatPath on existing file.
+        let stat_frames = serve_frames(
+            &agent,
+            &Frame::new(
+                31,
+                Payload::StatPath {
+                    path: nested_str.clone(),
+                },
+            ),
+        );
+        match &stat_frames[0].payload {
+            Payload::PathStat {
+                exists,
+                is_dir,
+                is_file,
+                size_bytes,
+                mode,
+            } => {
+                assert!(*exists);
+                assert!(!*is_dir);
+                assert!(*is_file);
+                assert_eq!(*size_bytes, 10);
+                #[cfg(unix)]
+                assert_eq!(*mode & 0o777, 0o640);
+                #[cfg(not(unix))]
+                let _ = mode;
+            }
+            other => panic!("expected PathStat, got {other:?}"),
+        }
+
+        // StatPath on missing file.
+        let missing_path = dir
+            .path
+            .join("does-not-exist")
+            .to_string_lossy()
+            .into_owned();
+        let missing_stat = serve_frames(
+            &agent,
+            &Frame::new(32, Payload::StatPath { path: missing_path }),
+        );
+        assert_eq!(
+            missing_stat[0].payload,
+            Payload::PathStat {
+                exists: false,
+                is_dir: false,
+                is_file: false,
+                size_bytes: 0,
+                mode: 0,
             }
         );
+
+        // ReadFile exact.
+        let read_exact = serve_frames(
+            &agent,
+            &Frame::new(
+                33,
+                Payload::ReadFile {
+                    path: nested_str.clone(),
+                    max_bytes: Some(10),
+                },
+            ),
+        );
+        assert_eq!(
+            read_exact[0].payload,
+            Payload::FileData {
+                data: b"0123456789".to_vec(),
+                truncated: false,
+            }
+        );
+
+        // ReadFile truncated.
+        let read_trunc = serve_frames(
+            &agent,
+            &Frame::new(
+                34,
+                Payload::ReadFile {
+                    path: nested_str,
+                    max_bytes: Some(4),
+                },
+            ),
+        );
+        assert_eq!(
+            read_trunc[0].payload,
+            Payload::FileData {
+                data: b"0123".to_vec(),
+                truncated: true,
+            }
+        );
+
+        // ReadFile caps at 512 KiB even for worst-case 0xFF binary files.
+        let big_file = dir.path.join("big.bin");
+        let big_len = usize::try_from(MAX_READ_FILE_BYTES).expect("usize") + 32;
+        fs::write(&big_file, vec![0xFF_u8; big_len]).expect("write big file");
+        let read_big = serve_frames(
+            &agent,
+            &Frame::new(
+                35,
+                Payload::ReadFile {
+                    path: big_file.to_string_lossy().into_owned(),
+                    max_bytes: Some(MAX_READ_FILE_BYTES * 2),
+                },
+            ),
+        );
+        match &read_big[0].payload {
+            Payload::FileData { data, truncated } => {
+                assert_eq!(
+                    data.len(),
+                    usize::try_from(MAX_READ_FILE_BYTES).expect("usize")
+                );
+                assert!(*truncated);
+            }
+            other => panic!("expected FileData, got {other:?}"),
+        }
+
+        // ListDir returns sorted entries.
+        let z_file = dir.path.join("z.txt");
+        let a_file = dir.path.join("a.txt");
+        fs::write(&z_file, b"z").expect("write z");
+        fs::write(&a_file, b"aa").expect("write a");
+        let list_frames = serve_frames(
+            &agent,
+            &Frame::new(
+                36,
+                Payload::ListDir {
+                    path: dir.path.to_string_lossy().into_owned(),
+                },
+            ),
+        );
+        match &list_frames[0].payload {
+            Payload::DirEntries { entries } => {
+                let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+                assert_eq!(names, vec!["a.txt", "big.bin", "nested", "z.txt"]);
+                assert!(entries[0].is_file);
+                assert_eq!(entries[0].size_bytes, 2);
+                assert!(entries[2].is_dir);
+            }
+            other => panic!("expected DirEntries, got {other:?}"),
+        }
+
+        // Rejects relative paths and NUL bytes cleanly with fs_error.
+        for bad_path in ["relative/path.txt", "", "/tmp/bad\0path"] {
+            let err_frames = serve_frames(
+                &agent,
+                &Frame::new(
+                    37,
+                    Payload::ReadFile {
+                        path: bad_path.to_owned(),
+                        max_bytes: None,
+                    },
+                ),
+            );
+            assert!(matches!(
+                &err_frames[0].payload,
+                Payload::Error { code, .. } if code == "fs_error"
+            ));
+        }
     }
 
     #[test]
@@ -301,44 +981,26 @@ mod tests {
             ),
             (22, Payload::PreparePause, Payload::Accepted),
         ] {
-            let mut request = Vec::new();
-            write_frame(&mut request, &Frame::new(request_id, payload)).expect("request");
-            let mut input = Cursor::new(request);
-            let mut output = Vec::new();
-            GuestAgent::default()
-                .serve_one(&mut input, &mut output)
-                .expect("lifecycle request");
-            assert_eq!(
-                read_frame(&mut Cursor::new(output))
-                    .expect("lifecycle response")
-                    .payload,
-                expected
-            );
+            let frames = serve_frames(&GuestAgent::default(), &Frame::new(request_id, payload));
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].payload, expected);
         }
     }
 
     #[test]
     fn refuses_guest_owned_lease_renewal() {
-        let mut request = Vec::new();
-        write_frame(
-            &mut request,
+        let frames = serve_frames(
+            &GuestAgent::default(),
             &Frame::new(
                 23,
                 Payload::Renew {
                     requested_until_unix_ms: 99_000,
                 },
             ),
-        )
-        .expect("request");
-        let mut input = Cursor::new(request);
-        let mut output = Vec::new();
-        GuestAgent::default()
-            .serve_one(&mut input, &mut output)
-            .expect("renewal response");
+        );
+        assert_eq!(frames.len(), 1);
         assert!(matches!(
-            read_frame(&mut Cursor::new(output))
-                .expect("renewal response frame")
-                .payload,
+            &frames[0].payload,
             Payload::Error { code, .. } if code == "renew_requires_control_plane"
         ));
     }

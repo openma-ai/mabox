@@ -142,6 +142,7 @@ where
             program: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), command],
             cwd: None,
+            ..ExecRequest::default()
         },
     )
 }

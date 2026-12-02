@@ -14,6 +14,7 @@
 //! - Legacy `FileStore` and JSONB `PostgresStore` run behind a lock-free
 //!   bounded `tokio::sync::mpsc` actor channel without mutexes.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
 use std::fs;
@@ -34,8 +35,8 @@ use hyper_util::rt::TokioIo;
 use mabox_control::{
     ControlError, ControlPlane, ControlStore, CreateRequest, DesiredState, ExecRequest, FileStore,
     IdempotencyKey, LsmDurability, LsmStore, NetworkPolicy, NodeCommandKind, NodeEvent,
-    NodeExecResult, NodeId, NodeSpec, NormalizedPostgresStore, OperationKind, PostgresStore,
-    ProfileCatalog, PruneStats, RuntimeProfile, SandboxKey, SandboxPolicy,
+    NodeExecResult, NodeId, NodeSpec, NormalizedPostgresStore, OperationKind, OperationPhase,
+    PostgresStore, ProfileCatalog, PruneStats, RuntimeProfile, SandboxKey, SandboxPolicy,
 };
 use mabox_core::{SandboxId, SandboxState};
 use papaya::HashMap as LockFreeMap;
@@ -158,6 +159,12 @@ struct ExecOperationView<'a> {
     replayed: bool,
     sandbox: RecordView<'a>,
     request: &'a mabox_control::NodeExecRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase: Option<OperationPhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a mabox_control::PersistedExecResult>,
 }
 
 impl<'a> ExecOperationView<'a> {
@@ -167,8 +174,37 @@ impl<'a> ExecOperationView<'a> {
             replayed: operation.replayed,
             sandbox: RecordView::from_record(&operation.sandbox),
             request: &operation.request,
+            phase: None,
+            error: None,
+            result: None,
         }
     }
+
+    fn with_status(
+        operation: &'a mabox_control::ExecOperationRef,
+        persisted_op: &'a mabox_control::PersistedOperation,
+        persisted_result: Option<&'a mabox_control::PersistedExecResult>,
+    ) -> Self {
+        Self {
+            operation_id: &operation.operation_id,
+            replayed: operation.replayed,
+            sandbox: RecordView::from_record(&operation.sandbox),
+            request: &operation.request,
+            phase: Some(persisted_op.phase),
+            error: persisted_op.error.as_deref(),
+            result: persisted_result,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ExecStreamEvent<'a> {
+    Accepted { operation_id: &'a str },
+    Stdout { data: &'a [u8] },
+    Stderr { data: &'a [u8] },
+    Finished { exit_code: i32 },
+    Error { error: &'a str },
 }
 
 const fn desired_state_str(state: DesiredState) -> &'static str {
@@ -279,6 +315,10 @@ enum CommandRequest {
         #[serde(default)]
         args: Vec<String>,
         cwd: Option<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
     },
 }
 
@@ -293,6 +333,12 @@ struct ExecRequestBody {
     #[serde(default)]
     args: Vec<String>,
     cwd: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,17 +456,35 @@ impl ControlStore for LegacyStore {
     }
 }
 
-struct LegacyRequest {
-    method: String,
-    path: String,
-    body: Vec<u8>,
-    reply: oneshot::Sender<HttpResponse>,
+type OperationLookupResult = Result<
+    Option<(
+        mabox_control::PersistedOperation,
+        Option<mabox_control::PersistedExecResult>,
+    )>,
+    ControlError,
+>;
+
+enum LegacyMessage {
+    Http {
+        method: String,
+        path: String,
+        body: Vec<u8>,
+        reply: oneshot::Sender<HttpResponse>,
+    },
+    GetOperation {
+        operation_id: String,
+        reply: oneshot::Sender<OperationLookupResult>,
+    },
+    SubmitExec {
+        request: ExecRequestBody,
+        reply: oneshot::Sender<Result<mabox_control::ExecOperationRef, ControlError>>,
+    },
 }
 
 #[derive(Clone)]
 struct LegacyActor {
     kind: &'static str,
-    sender: mpsc::Sender<LegacyRequest>,
+    sender: mpsc::Sender<LegacyMessage>,
 }
 
 impl fmt::Debug for LegacyActor {
@@ -433,23 +497,45 @@ impl fmt::Debug for LegacyActor {
 }
 
 impl LegacyActor {
-    fn spawn(store: LegacyStore, config: ServerConfig) -> Result<Self, String> {
+    fn spawn(
+        store: LegacyStore,
+        config: ServerConfig,
+        runtime: Arc<ServerRuntime>,
+    ) -> Result<Self, String> {
         let kind = match &store {
             LegacyStore::File(_) => "FileStore",
             LegacyStore::Postgres(_) => "PostgresStore",
         };
-        let (sender, mut receiver) = mpsc::channel::<LegacyRequest>(LEGACY_CHANNEL_CAPACITY);
+        let (sender, mut receiver) = mpsc::channel::<LegacyMessage>(LEGACY_CHANNEL_CAPACITY);
         std::thread::Builder::new()
             .name(format!("mabox-legacy-{kind}"))
             .spawn(move || {
                 let mut worker = LegacyWorker {
                     plane: ControlPlane::new(store),
                     config,
+                    runtime,
                 };
-                while let Some(request) = receiver.blocking_recv() {
-                    let response =
-                        worker.dispatch_authorized(&request.method, &request.path, &request.body);
-                    let _ = request.reply.send(response);
+                while let Some(message) = receiver.blocking_recv() {
+                    match message {
+                        LegacyMessage::Http {
+                            method,
+                            path,
+                            body,
+                            reply,
+                        } => {
+                            let response = worker.dispatch_authorized(&method, &path, &body);
+                            let _ = reply.send(response);
+                        }
+                        LegacyMessage::GetOperation {
+                            operation_id,
+                            reply,
+                        } => {
+                            let _ = reply.send(worker.plane.get_operation(&operation_id));
+                        }
+                        LegacyMessage::SubmitExec { request, reply } => {
+                            let _ = reply.send(worker.submit_exec(request));
+                        }
+                    }
                 }
             })
             .map_err(|error| format!("failed to spawn control store actor: {error}"))?;
@@ -458,7 +544,7 @@ impl LegacyActor {
 
     async fn dispatch_async(&self, method: &str, path: &str, body: Vec<u8>) -> HttpResponse {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let req = LegacyRequest {
+        let req = LegacyMessage::Http {
             method: method.to_owned(),
             path: path.to_owned(),
             body,
@@ -472,9 +558,48 @@ impl LegacyActor {
             .unwrap_or_else(|_| HttpResponse::error(503, "control store worker terminated"))
     }
 
+    async fn get_operation_async(&self, operation_id: &str) -> OperationLookupResult {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let req = LegacyMessage::GetOperation {
+            operation_id: operation_id.to_owned(),
+            reply: reply_tx,
+        };
+        if self.sender.send(req).await.is_err() {
+            return Err(ControlError::Store(mabox_control::StoreError::Backend(
+                "control store worker unavailable".to_owned(),
+            )));
+        }
+        reply_rx.await.unwrap_or_else(|_| {
+            Err(ControlError::Store(mabox_control::StoreError::Backend(
+                "control store worker terminated".to_owned(),
+            )))
+        })
+    }
+
+    async fn submit_exec_async(
+        &self,
+        request: ExecRequestBody,
+    ) -> Result<mabox_control::ExecOperationRef, ControlError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let req = LegacyMessage::SubmitExec {
+            request,
+            reply: reply_tx,
+        };
+        if self.sender.send(req).await.is_err() {
+            return Err(ControlError::Store(mabox_control::StoreError::Backend(
+                "control store worker unavailable".to_owned(),
+            )));
+        }
+        reply_rx.await.unwrap_or_else(|_| {
+            Err(ControlError::Store(mabox_control::StoreError::Backend(
+                "control store worker terminated".to_owned(),
+            )))
+        })
+    }
+
     fn dispatch_blocking(&self, method: &str, path: &str, body: Vec<u8>) -> HttpResponse {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let req = LegacyRequest {
+        let req = LegacyMessage::Http {
             method: method.to_owned(),
             path: path.to_owned(),
             body,
@@ -493,6 +618,7 @@ impl LegacyActor {
 struct ServerRuntime {
     heartbeat_cache: LockFreeMap<String, (u64, u32, u64)>,
     node_notifiers: LockFreeMap<String, Arc<Notify>>,
+    op_notifiers: LockFreeMap<String, Arc<Notify>>,
 }
 
 impl ServerRuntime {
@@ -537,6 +663,35 @@ impl ServerRuntime {
     fn notify_node(&self, node_id: &str) {
         if let Some(notify) = self.node_notifiers.pin().get(node_id) {
             notify.notify_waiters();
+        }
+    }
+
+    fn op_notifier(&self, operation_id: &str) -> Arc<Notify> {
+        let guard = self.op_notifiers.pin();
+        if let Some(existing) = guard.get(operation_id) {
+            return Arc::clone(existing);
+        }
+        let fresh = Arc::new(Notify::new());
+        match guard.try_insert(operation_id.to_owned(), Arc::clone(&fresh)) {
+            Ok(_) => fresh,
+            Err(occupied) => Arc::clone(occupied.current),
+        }
+    }
+
+    fn notify_operation(&self, operation_id: &str) {
+        let guard = self.op_notifiers.pin();
+        if let Some(notify) = guard.remove(operation_id) {
+            notify.notify_waiters();
+        }
+    }
+
+    fn notify_all_operations(&self) {
+        let guard = self.op_notifiers.pin();
+        let keys: Vec<String> = guard.keys().cloned().collect();
+        for key in keys {
+            if let Some(notify) = guard.remove(&key) {
+                notify.notify_waiters();
+            }
         }
     }
 }
@@ -765,6 +920,7 @@ impl ServerConfig {
                 Some(_) => {}
             }
         }
+        policy.ensure_secret_placeholders();
         Ok(())
     }
 
@@ -848,15 +1004,17 @@ impl ControlServer {
     #[allow(dead_code)]
     fn new(state_path: impl Into<PathBuf>) -> Self {
         let config = ServerConfig::from_mode(false, None);
+        let runtime = Arc::new(ServerRuntime::default());
         let actor = LegacyActor::spawn(
             LegacyStore::File(FileStore::new(state_path)),
             config.clone(),
+            Arc::clone(&runtime),
         )
         .expect("legacy file actor");
         Self {
             backend: ServerBackend::Legacy(actor),
             config,
-            runtime: Arc::new(ServerRuntime::default()),
+            runtime,
         }
     }
 
@@ -1002,8 +1160,11 @@ impl ControlServer {
             }
             (DatabaseSchema::Jsonb, Some(dsn)) => {
                 validate_database_dsn(&dsn, require_database)?;
-                let actor =
-                    LegacyActor::spawn(LegacyStore::Postgres(PostgresStore::new(dsn)), config.clone())?;
+                let actor = LegacyActor::spawn(
+                    LegacyStore::Postgres(PostgresStore::new(dsn)),
+                    config.clone(),
+                    Arc::clone(&runtime),
+                )?;
                 Ok(Self {
                     backend: ServerBackend::Legacy(actor),
                     config,
@@ -1028,8 +1189,11 @@ impl ControlServer {
                         )
                     })?;
                 }
-                let actor =
-                    LegacyActor::spawn(LegacyStore::File(FileStore::new(state_path)), config.clone())?;
+                let actor = LegacyActor::spawn(
+                    LegacyStore::File(FileStore::new(state_path)),
+                    config.clone(),
+                    Arc::clone(&runtime),
+                )?;
                 Ok(Self {
                     backend: ServerBackend::Legacy(actor),
                     config,
@@ -1105,6 +1269,195 @@ impl ControlServer {
         }
     }
 
+    async fn get_operation_async(&self, op_id: &str) -> OperationLookupResult {
+        match &self.backend {
+            ServerBackend::NormalizedPostgres(store) => store
+                .get_operation_async(op_id)
+                .await
+                .map_err(ControlError::Store),
+            ServerBackend::Lsm(store) => Ok(store.get_operation_ref(op_id)),
+            ServerBackend::Legacy(actor) => actor.get_operation_async(op_id).await,
+        }
+    }
+
+    async fn wait_for_operation_async(&self, op_id: &str, wait_ms: u64) -> OperationLookupResult {
+        let wait_ms = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
+        let initial = self.get_operation_async(op_id).await?;
+        if wait_ms == 0 {
+            return Ok(initial);
+        }
+        let Some((op, res)) = initial else {
+            return Ok(None);
+        };
+        if is_terminal_phase(op.phase) {
+            return Ok(Some((op, res)));
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let notify = self.runtime.op_notifier(op_id);
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let current = self.get_operation_async(op_id).await?;
+            match &current {
+                None => {
+                    self.runtime.notify_operation(op_id);
+                    return Ok(None);
+                }
+                Some((cur_op, _)) if is_terminal_phase(cur_op.phase) => {
+                    self.runtime.notify_operation(op_id);
+                    return Ok(current);
+                }
+                Some(_) => {}
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(current);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::select! {
+                () = notified => {}
+                () = tokio::time::sleep(remaining) => {
+                    let final_state = self.get_operation_async(op_id).await?;
+                    if final_state
+                        .as_ref()
+                        .is_some_and(|(cur_op, _)| is_terminal_phase(cur_op.phase))
+                    {
+                        self.runtime.notify_operation(op_id);
+                    }
+                    return Ok(final_state);
+                }
+            }
+        }
+    }
+
+    async fn submit_exec_async(
+        &self,
+        req: ExecRequestBody,
+    ) -> Result<mabox_control::ExecOperationRef, ControlError> {
+        let op = match &self.backend {
+            ServerBackend::NormalizedPostgres(store) => {
+                let key = make_key(&req.tenant, &req.sandbox)?;
+                let idem = IdempotencyKey::new(req.idempotency_key)?;
+                let exec_req = ExecRequest {
+                    request_id: req.request_id,
+                    program: req.program,
+                    args: req.args,
+                    cwd: req.cwd,
+                    env: req.env,
+                    timeout_ms: req.timeout_ms,
+                };
+                store
+                    .exec_async(&key, req.expected_revision, &idem, &exec_req)
+                    .await?
+            }
+            ServerBackend::Lsm(store) => {
+                let key = make_key(&req.tenant, &req.sandbox)?;
+                let idem = IdempotencyKey::new(req.idempotency_key)?;
+                let exec_req = ExecRequest {
+                    request_id: req.request_id,
+                    program: req.program,
+                    args: req.args,
+                    cwd: req.cwd,
+                    env: req.env,
+                    timeout_ms: req.timeout_ms,
+                };
+                if store.durability() == LsmDurability::Buffered {
+                    store.exec(&key, req.expected_revision, &idem, &exec_req)?
+                } else {
+                    let store = store.clone();
+                    let expected_revision = req.expected_revision;
+                    tokio::task::spawn_blocking(move || {
+                        store.exec(&key, expected_revision, &idem, &exec_req)
+                    })
+                    .await
+                    .map_err(|error| {
+                        ControlError::Store(mabox_control::StoreError::Backend(format!(
+                            "LSM exec task failed: {error}"
+                        )))
+                    })??
+                }
+            }
+            ServerBackend::Legacy(actor) => actor.submit_exec_async(req).await?,
+        };
+        if let Some(node) = &op.sandbox.assigned_node {
+            self.runtime.notify_node(node.as_str());
+        }
+        Ok(op)
+    }
+
+    async fn handle_post_exec_async(
+        &self,
+        req: ExecRequestBody,
+        query_wait_ms: Option<u64>,
+    ) -> HttpResponse {
+        let wait_ms = req
+            .wait_ms
+            .or(query_wait_ms)
+            .unwrap_or(0)
+            .min(MAX_LONG_POLL_WAIT_MS);
+        let op = match self.submit_exec_async(req).await {
+            Ok(op) => op,
+            Err(error) => return error_response(error),
+        };
+        if wait_ms == 0 {
+            return HttpResponse::json(200, ExecOperationView::from_operation(&op));
+        }
+        match self
+            .wait_for_operation_async(&op.operation_id, wait_ms)
+            .await
+        {
+            Ok(Some((persisted_op, persisted_result))) => HttpResponse::json(
+                200,
+                ExecOperationView::with_status(&op, &persisted_op, persisted_result.as_ref()),
+            ),
+            Ok(None) => HttpResponse::json(200, ExecOperationView::from_operation(&op)),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_get_exec_async(&self, op_id: &str, wait_ms: u64) -> HttpResponse {
+        match self.get_operation_async(op_id).await {
+            Ok(Some((op, _))) if op.kind != OperationKind::Exec => {
+                return HttpResponse::error(404, "exec operation not found");
+            }
+            Ok(None) => return HttpResponse::error(404, "exec operation not found"),
+            Ok(Some((op, res))) if wait_ms == 0 || is_terminal_phase(op.phase) => {
+                return exec_status_response_ctrl(Ok(Some((op, res))));
+            }
+            Ok(Some(_)) => {}
+            Err(error) => return error_response(error),
+        }
+        exec_status_response_ctrl(self.wait_for_operation_async(op_id, wait_ms).await)
+    }
+
+    async fn handle_get_exec_stream_async(&self, op_id: &str, wait_ms: u64) -> HttpResponse {
+        let state = match self.get_operation_async(op_id).await {
+            Ok(Some((op, _))) if op.kind != OperationKind::Exec => {
+                return HttpResponse::error(404, "exec operation not found");
+            }
+            Ok(None) => return HttpResponse::error(404, "exec operation not found"),
+            Ok(Some((op, res))) if wait_ms == 0 || is_terminal_phase(op.phase) => Some((op, res)),
+            Ok(Some(_)) => match self.wait_for_operation_async(op_id, wait_ms).await {
+                Ok(found) => found,
+                Err(error) => return error_response(error),
+            },
+            Err(error) => return error_response(error),
+        };
+        match state {
+            Some((op, res)) if op.kind == OperationKind::Exec => {
+                build_exec_stream_response(&op, res.as_ref())
+            }
+            _ => HttpResponse::error(404, "exec operation not found"),
+        }
+    }
+
+    async fn handle_get_operation_async(&self, op_id: &str, wait_ms: u64) -> HttpResponse {
+        operation_status_response_ctrl(self.wait_for_operation_async(op_id, wait_ms).await)
+    }
+
     async fn dispatch_async(
         &self,
         method: &str,
@@ -1112,17 +1465,18 @@ impl ControlServer {
         authorization: Option<&str>,
         body: &[u8],
     ) -> HttpResponse {
+        let (route_path, query) = split_path_and_query(path);
         // Liveness must never wait for any durable store operation.
-        if method == "GET" && path == "/healthz" {
+        if method == "GET" && route_path == "/healthz" {
             return HttpResponse::static_json(200, HEALTHZ_OK_JSON);
         }
         if self.config.require_api_token
-            && path != "/readyz"
+            && route_path != "/readyz"
             && !self.config.api_token_valid(authorization)
         {
             return HttpResponse::error(401, "invalid control API token");
         }
-        if method == "GET" && path == "/v1/profiles" {
+        if method == "GET" && route_path == "/v1/profiles" {
             return HttpResponse::json(
                 200,
                 ProfilesView {
@@ -1130,15 +1484,61 @@ impl ControlServer {
                 },
             );
         }
+        if method == "POST" && route_path == "/v1/exec" {
+            return match serde_json::from_slice::<ExecRequestBody>(body) {
+                Ok(req) => {
+                    self.handle_post_exec_async(req, parse_wait_ms_opt(query))
+                        .await
+                }
+                Err(error) => HttpResponse::error(400, format!("invalid exec request: {error}")),
+            };
+        }
+        if method == "GET"
+            && let Some(rest) = route_path.strip_prefix("/v1/exec/")
+        {
+            let wait_ms = parse_wait_ms(query);
+            if let Some(op_id) = rest.strip_suffix("/stream") {
+                if op_id.is_empty() || op_id.contains('/') {
+                    return HttpResponse::error(400, "exec operation id must not be empty");
+                }
+                return self.handle_get_exec_stream_async(op_id, wait_ms).await;
+            }
+            if rest.is_empty() || rest.contains('/') {
+                return HttpResponse::error(400, "exec operation id must not be empty");
+            }
+            return self.handle_get_exec_async(rest, wait_ms).await;
+        }
+        if method == "GET"
+            && let Some(op_id) = route_path.strip_prefix("/v1/operation/")
+        {
+            if op_id.is_empty() || op_id.contains('/') {
+                return HttpResponse::error(400, "operation id must not be empty");
+            }
+            return self
+                .handle_get_operation_async(op_id, parse_wait_ms(query))
+                .await;
+        }
         match &self.backend {
             ServerBackend::NormalizedPostgres(store) => {
-                dispatch_normalized_async(store, &self.config, &self.runtime, method, path, body)
-                    .await
+                dispatch_normalized_async(
+                    store,
+                    &self.config,
+                    &self.runtime,
+                    method,
+                    route_path,
+                    body,
+                )
+                .await
             }
             ServerBackend::Lsm(store) => {
-                dispatch_lsm_async(store, &self.config, &self.runtime, method, path, body).await
+                dispatch_lsm_async(store, &self.config, &self.runtime, method, route_path, body)
+                    .await
             }
-            ServerBackend::Legacy(actor) => actor.dispatch_async(method, path, body.to_vec()).await,
+            ServerBackend::Legacy(actor) => {
+                actor
+                    .dispatch_async(method, route_path, body.to_vec())
+                    .await
+            }
         }
     }
 
@@ -1155,16 +1555,17 @@ impl ControlServer {
         authorization: Option<&str>,
         body: &[u8],
     ) -> HttpResponse {
-        if method == "GET" && path == "/healthz" {
+        let (route_path, _query) = split_path_and_query(path);
+        if method == "GET" && route_path == "/healthz" {
             return HttpResponse::static_json(200, HEALTHZ_OK_JSON);
         }
         if self.config.require_api_token
-            && path != "/readyz"
+            && route_path != "/readyz"
             && !self.config.api_token_valid(authorization)
         {
             return HttpResponse::error(401, "invalid control API token");
         }
-        if method == "GET" && path == "/v1/profiles" {
+        if method == "GET" && route_path == "/v1/profiles" {
             return HttpResponse::json(
                 200,
                 ProfilesView {
@@ -1174,22 +1575,29 @@ impl ControlServer {
         }
         match &self.backend {
             ServerBackend::Lsm(store) => {
-                dispatch_lsm_sync(store, &self.config, &self.runtime, method, path, body)
+                dispatch_lsm_sync(store, &self.config, &self.runtime, method, route_path, body)
             }
-            ServerBackend::Legacy(actor) => actor.dispatch_blocking(method, path, body.to_vec()),
+            ServerBackend::Legacy(actor) => {
+                actor.dispatch_blocking(method, route_path, body.to_vec())
+            }
             ServerBackend::NormalizedPostgres(store) => {
                 let store = store.clone();
                 let config = self.config.clone();
                 let runtime = Arc::clone(&self.runtime);
                 let method = method.to_owned();
-                let path = path.to_owned();
+                let route_path = route_path.to_owned();
                 let body = body.to_vec();
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     Ok(rt) => rt.block_on(dispatch_normalized_async(
-                        &store, &config, &runtime, &method, &path, &body,
+                        &store,
+                        &config,
+                        &runtime,
+                        &method,
+                        &route_path,
+                        &body,
                     )),
                     Err(error) => {
                         HttpResponse::error(500, format!("failed to build runtime: {error}"))
@@ -1198,6 +1606,67 @@ impl ControlServer {
             }
         }
     }
+}
+
+fn split_path_and_query(path: &str) -> (&str, Option<&str>) {
+    path.split_once('?')
+        .map_or((path, None), |(route, query)| (route, Some(query)))
+}
+
+fn parse_wait_ms_opt(query: Option<&str>) -> Option<u64> {
+    query?.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == "wait_ms")
+            .then(|| value.trim().parse::<u64>().ok())
+            .flatten()
+    })
+}
+
+fn parse_wait_ms(query: Option<&str>) -> u64 {
+    parse_wait_ms_opt(query)
+        .unwrap_or(0)
+        .min(MAX_LONG_POLL_WAIT_MS)
+}
+
+const fn is_terminal_phase(phase: OperationPhase) -> bool {
+    matches!(phase, OperationPhase::Succeeded | OperationPhase::Failed)
+}
+
+fn build_exec_stream_response(
+    operation: &mabox_control::PersistedOperation,
+    result: Option<&mabox_control::PersistedExecResult>,
+) -> HttpResponse {
+    let mut out = Vec::with_capacity(256);
+    let mut push_event = |event: ExecStreamEvent<'_>| {
+        if serde_json::to_writer(&mut out, &event).is_ok() {
+            out.push(b'\n');
+        }
+    };
+    push_event(ExecStreamEvent::Accepted {
+        operation_id: &operation.id,
+    });
+    if let Some(exec_result) = result {
+        if !exec_result.stdout.is_empty() {
+            push_event(ExecStreamEvent::Stdout {
+                data: &exec_result.stdout,
+            });
+        }
+        if !exec_result.stderr.is_empty() {
+            push_event(ExecStreamEvent::Stderr {
+                data: &exec_result.stderr,
+            });
+        }
+        if let Some(error) = exec_result.error.as_deref() {
+            push_event(ExecStreamEvent::Error { error });
+        } else if let Some(exit_code) = exec_result.exit_code {
+            push_event(ExecStreamEvent::Finished { exit_code });
+        }
+    } else if operation.phase == OperationPhase::Failed {
+        push_event(ExecStreamEvent::Error {
+            error: operation.error.as_deref().unwrap_or("exec failed"),
+        });
+    }
+    HttpResponse::ndjson(200, out)
 }
 
 fn notify_operations(runtime: &ServerRuntime, operations: &[mabox_control::OperationRef]) {
@@ -1353,7 +1822,10 @@ async fn dispatch_normalized_async(
                 }
                 match make_key(&req.tenant, &req.sandbox) {
                     Ok(key) => match store.apply_node_event_async(&key, &req.event).await {
-                        Ok(record) => HttpResponse::json(200, RecordView::from_record(&record)),
+                        Ok(record) => {
+                            runtime.notify_operation(&req.event.operation_id);
+                            HttpResponse::json(200, RecordView::from_record(&record))
+                        }
                         Err(error) => error_response(error),
                     },
                     Err(error) => error_response(error),
@@ -1368,7 +1840,10 @@ async fn dispatch_normalized_async(
                 }
                 match make_key(&req.tenant, &req.sandbox) {
                     Ok(key) => match store.apply_node_exec_result_async(&key, &req.result).await {
-                        Ok(record) => HttpResponse::json(200, &record),
+                        Ok(record) => {
+                            runtime.notify_operation(&req.result.operation_id);
+                            HttpResponse::json(200, &record)
+                        }
                         Err(error) => error_response(error),
                     },
                     Err(error) => error_response(error),
@@ -1624,6 +2099,8 @@ async fn command_normalized_async(
             program,
             args,
             cwd,
+            env,
+            timeout_ms,
         } => {
             let op = store
                 .exec_async(
@@ -1635,6 +2112,8 @@ async fn command_normalized_async(
                         program,
                         args,
                         cwd,
+                        env,
+                        timeout_ms,
                     },
                 )
                 .await?;
@@ -1679,8 +2158,8 @@ async fn poll_normalized_async(
             )
             .await?;
     }
-    if req.restarted {
-        store.reconcile_node_restart_async(&node).await?;
+    if req.restarted && store.reconcile_node_restart_async(&node).await? > 0 {
+        runtime.notify_all_operations();
     }
     let wait_ms = req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS);
     if wait_ms == 0 {
@@ -1763,10 +2242,12 @@ async fn poll_lsm_async(
     ) {
         return error_response(error);
     }
-    if req.restarted
-        && let Err(error) = store.reconcile_node_restart(&node)
-    {
-        return error_response(error);
+    if req.restarted {
+        match store.reconcile_node_restart(&node) {
+            Ok(affected) if affected > 0 => runtime.notify_all_operations(),
+            Ok(_) => {}
+            Err(error) => return error_response(error),
+        }
     }
     let wait_ms = req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS);
     let result = if wait_ms == 0 {
@@ -1932,7 +2413,10 @@ fn dispatch_lsm_sync(
                 }
                 match make_key(&req.tenant, &req.sandbox) {
                     Ok(key) => match store.apply_node_event(&key, &req.event) {
-                        Ok(record) => HttpResponse::json(200, RecordView::from_record(&record)),
+                        Ok(record) => {
+                            runtime.notify_operation(&req.event.operation_id);
+                            HttpResponse::json(200, RecordView::from_record(&record))
+                        }
                         Err(error) => error_response(error),
                     },
                     Err(error) => error_response(error),
@@ -1947,7 +2431,10 @@ fn dispatch_lsm_sync(
                 }
                 match make_key(&req.tenant, &req.sandbox) {
                     Ok(key) => match store.apply_node_exec_result(&key, &req.result) {
-                        Ok(record) => HttpResponse::json(200, &record),
+                        Ok(record) => {
+                            runtime.notify_operation(&req.result.operation_id);
+                            HttpResponse::json(200, &record)
+                        }
                         Err(error) => error_response(error),
                     },
                     Err(error) => error_response(error),
@@ -1977,8 +2464,8 @@ fn dispatch_lsm_sync(
                             req.now_unix_ms,
                         )?;
                     }
-                    if req.restarted {
-                        store.reconcile_node_restart(&node)?;
+                    if req.restarted && store.reconcile_node_restart(&node)? > 0 {
+                        runtime.notify_all_operations();
                     }
                     store.pending_dispatches(&node)
                 })();
@@ -1996,11 +2483,22 @@ fn dispatch_lsm_sync(
             Err(error) => HttpResponse::error(400, format!("invalid node poll: {error}")),
         },
         ("GET", path) if path.strip_prefix("/v1/exec/").is_some() => {
-            let op_id = path.strip_prefix("/v1/exec/").unwrap_or_default();
-            if op_id.is_empty() {
+            let rest = path.strip_prefix("/v1/exec/").unwrap_or_default();
+            if let Some(op_id) = rest.strip_suffix("/stream") {
+                if op_id.is_empty() || op_id.contains('/') {
+                    return HttpResponse::error(400, "exec operation id must not be empty");
+                }
+                return match store.get_operation_ref(op_id) {
+                    Some((op, res)) if op.kind == OperationKind::Exec => {
+                        build_exec_stream_response(&op, res.as_ref())
+                    }
+                    _ => HttpResponse::error(404, "exec operation not found"),
+                };
+            }
+            if rest.is_empty() || rest.contains('/') {
                 return HttpResponse::error(400, "exec operation id must not be empty");
             }
-            exec_status_response(Ok(store.get_operation_ref(op_id)))
+            exec_status_response(Ok(store.get_operation_ref(rest)))
         }
         ("GET", path) if path.strip_prefix("/v1/operation/").is_some() => {
             let op_id = path.strip_prefix("/v1/operation/").unwrap_or_default();
@@ -2209,6 +2707,8 @@ fn command_lsm(
             program,
             args,
             cwd,
+            env,
+            timeout_ms,
         } => {
             let op = store.exec(
                 &make_key(&tenant, &sandbox)?,
@@ -2219,6 +2719,8 @@ fn command_lsm(
                     program,
                     args,
                     cwd,
+                    env,
+                    timeout_ms,
                 },
             )?;
             if let Some(node) = &op.sandbox.assigned_node {
@@ -2235,9 +2737,28 @@ fn command_lsm(
 struct LegacyWorker {
     plane: ControlPlane<LegacyStore>,
     config: ServerConfig,
+    runtime: Arc<ServerRuntime>,
 }
 
 impl LegacyWorker {
+    fn submit_exec(
+        &mut self,
+        request: ExecRequestBody,
+    ) -> Result<mabox_control::ExecOperationRef, ControlError> {
+        self.plane.exec(
+            &make_key(&request.tenant, &request.sandbox)?,
+            request.expected_revision,
+            IdempotencyKey::new(request.idempotency_key)?,
+            ExecRequest {
+                request_id: request.request_id,
+                program: request.program,
+                args: request.args,
+                cwd: request.cwd,
+                env: request.env,
+                timeout_ms: request.timeout_ms,
+            },
+        )
+    }
     #[allow(clippy::too_many_lines)]
     fn dispatch_authorized(&mut self, method: &str, path: &str, body: &[u8]) -> HttpResponse {
         match (method, path) {
@@ -2351,10 +2872,14 @@ impl LegacyWorker {
                     {
                         return HttpResponse::error(401, "invalid node registration token");
                     }
+                    let op_id = request.event.operation_id.clone();
                     match make_key(&request.tenant, &request.sandbox)
                         .and_then(|key| self.plane.apply_node_event(&key, request.event))
                     {
-                        Ok(record) => HttpResponse::json(200, RecordView::from_record(&record)),
+                        Ok(record) => {
+                            self.runtime.notify_operation(&op_id);
+                            HttpResponse::json(200, RecordView::from_record(&record))
+                        }
                         Err(error) => error_response(error),
                     }
                 }
@@ -2368,10 +2893,14 @@ impl LegacyWorker {
                     {
                         return HttpResponse::error(401, "invalid node registration token");
                     }
+                    let op_id = request.result.operation_id.clone();
                     match make_key(&request.tenant, &request.sandbox)
                         .and_then(|key| self.plane.apply_node_exec_result(&key, request.result))
                     {
-                        Ok(record) => HttpResponse::json(200, &record),
+                        Ok(record) => {
+                            self.runtime.notify_operation(&op_id);
+                            HttpResponse::json(200, &record)
+                        }
                         Err(error) => error_response(error),
                     }
                 }
@@ -2399,25 +2928,23 @@ impl LegacyWorker {
                 Err(error) => HttpResponse::error(400, format!("invalid node poll: {error}")),
             },
             ("GET", path) if path.strip_prefix("/v1/exec/").is_some() => {
-                let op_id = path.strip_prefix("/v1/exec/").unwrap_or_default();
-                if op_id.is_empty() {
+                let rest = path.strip_prefix("/v1/exec/").unwrap_or_default();
+                if let Some(op_id) = rest.strip_suffix("/stream") {
+                    if op_id.is_empty() || op_id.contains('/') {
+                        return HttpResponse::error(400, "exec operation id must not be empty");
+                    }
+                    return match self.plane.get_operation(op_id) {
+                        Ok(Some((operation, result))) if operation.kind == OperationKind::Exec => {
+                            build_exec_stream_response(&operation, result.as_ref())
+                        }
+                        Ok(Some(_) | None) => HttpResponse::error(404, "exec operation not found"),
+                        Err(error) => error_response(error),
+                    };
+                }
+                if rest.is_empty() || rest.contains('/') {
                     return HttpResponse::error(400, "exec operation id must not be empty");
                 }
-                match self.plane.get_operation(op_id) {
-                    Ok(Some((operation, result))) if operation.kind == OperationKind::Exec => {
-                        HttpResponse::json(
-                            200,
-                            ExecStatusView {
-                                operation_id: &operation.id,
-                                phase: operation.phase,
-                                error: operation.error.as_deref(),
-                                result: result.as_ref(),
-                            },
-                        )
-                    }
-                    Ok(Some(_) | None) => HttpResponse::error(404, "exec operation not found"),
-                    Err(error) => error_response(error),
-                }
+                exec_status_response_ctrl(self.plane.get_operation(rest))
             }
             ("GET", path) if path.strip_prefix("/v1/operation/").is_some() => {
                 let op_id = path.strip_prefix("/v1/operation/").unwrap_or_default();
@@ -2627,6 +3154,8 @@ impl LegacyWorker {
                 program,
                 args,
                 cwd,
+                env,
+                timeout_ms,
             } => self
                 .plane
                 .exec(
@@ -2638,9 +3167,14 @@ impl LegacyWorker {
                         program,
                         args,
                         cwd,
+                        env,
+                        timeout_ms,
                     },
                 )
                 .map(|operation| {
+                    if let Some(node) = &operation.sandbox.assigned_node {
+                        self.runtime.notify_node(node.as_str());
+                    }
                     HttpResponse::json(200, ExecOperationView::from_operation(&operation))
                 }),
         }
@@ -2663,8 +3197,8 @@ impl LegacyWorker {
             request.capacity_memory_mib,
             request.now_unix_ms,
         )?;
-        if request.restarted {
-            self.plane.reconcile_node_restart(&node)?;
+        if request.restarted && self.plane.reconcile_node_restart(&node)? > 0 {
+            self.runtime.notify_all_operations();
         }
         Ok((
             self.plane.pending_node_commands(&node)?,
@@ -2683,6 +3217,8 @@ fn exec_body_to_command(request: ExecRequestBody) -> CommandRequest {
         program: request.program,
         args: request.args,
         cwd: request.cwd,
+        env: request.env,
+        timeout_ms: request.timeout_ms,
     }
 }
 
@@ -2695,6 +3231,10 @@ fn exec_status_response(
         mabox_control::StoreError,
     >,
 ) -> HttpResponse {
+    exec_status_response_ctrl(result.map_err(ControlError::Store))
+}
+
+fn exec_status_response_ctrl(result: OperationLookupResult) -> HttpResponse {
     match result {
         Ok(Some((operation, exec_result))) if operation.kind == OperationKind::Exec => {
             HttpResponse::json(
@@ -2708,7 +3248,7 @@ fn exec_status_response(
             )
         }
         Ok(Some(_) | None) => HttpResponse::error(404, "exec operation not found"),
-        Err(error) => error_response(ControlError::Store(error)),
+        Err(error) => error_response(error),
     }
 }
 
@@ -2721,6 +3261,10 @@ fn operation_status_response(
         mabox_control::StoreError,
     >,
 ) -> HttpResponse {
+    operation_status_response_ctrl(result.map_err(ControlError::Store))
+}
+
+fn operation_status_response_ctrl(result: OperationLookupResult) -> HttpResponse {
     match result {
         Ok(Some((operation, exec_result))) => HttpResponse::json(
             200,
@@ -2730,7 +3274,7 @@ fn operation_status_response(
             },
         ),
         Ok(None) => HttpResponse::error(404, "operation not found"),
-        Err(error) => error_response(ControlError::Store(error)),
+        Err(error) => error_response(error),
     }
 }
 
@@ -2770,6 +3314,7 @@ fn validate_database_dsn(dsn: &str, require_database: bool) -> Result<(), String
 #[derive(Debug)]
 struct HttpResponse {
     status: u16,
+    content_type: &'static str,
     body: Bytes,
 }
 
@@ -2777,6 +3322,7 @@ impl HttpResponse {
     const fn static_json(status: u16, body: &'static [u8]) -> Self {
         Self {
             status,
+            content_type: "application/json",
             body: Bytes::from_static(body),
         }
     }
@@ -2789,6 +3335,15 @@ impl HttpResponse {
         });
         Self {
             status,
+            content_type: "application/json",
+            body: Bytes::from(body),
+        }
+    }
+
+    fn ndjson(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: "application/x-ndjson",
             body: Bytes::from(body),
         }
     }
@@ -2806,7 +3361,7 @@ impl HttpResponse {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         Response::builder()
             .status(status)
-            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_TYPE, self.content_type)
             .body(Full::new(self.body))
             .expect("valid HTTP response")
     }
@@ -2841,14 +3396,17 @@ async fn handle_hyper_request(
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let method = request.method().as_str().to_owned();
-    let path = request.uri().path().to_owned();
+    let path_and_query = request.uri().path_and_query().map_or_else(
+        || request.uri().path().to_owned(),
+        |pq| pq.as_str().to_owned(),
+    );
     let authorization = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
 
-    if method == "GET" && path == "/healthz" {
+    if method == "GET" && split_path_and_query(&path_and_query).0 == "/healthz" {
         return Ok(HttpResponse::static_json(200, HEALTHZ_OK_JSON).into_hyper());
     }
 
@@ -2871,7 +3429,7 @@ async fn handle_hyper_request(
     };
 
     let response = server
-        .dispatch_async(&method, &path, authorization.as_deref(), &body)
+        .dispatch_async(&method, &path_and_query, authorization.as_deref(), &body)
         .await;
     Ok(response.into_hyper())
 }
@@ -3777,6 +4335,356 @@ mod tests {
             121_000
         );
 
+        drop(server);
+        let _ = std::fs::remove_dir_all(&lsm_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::too_many_lines)]
+    async fn exec_wait_ms_operation_wait_ms_and_ndjson_stream_wake_immediately() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let state_path = std::env::temp_dir().join(format!(
+            "mabox-wait-stream-lsm-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let lsm_dir = super::derive_lsm_dir(&state_path);
+        let server = Arc::new(
+            ControlServer::from_configuration_with_schema(
+                state_path,
+                None,
+                DatabaseSchema::Lsm,
+                false,
+                false,
+                None,
+            )
+            .expect("lsm wait/stream server"),
+        );
+
+        // Register node and create sandbox with a secret binding (empty placeholder auto-fills!).
+        let poll = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-ws",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": 1_000,
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll)
+                .await
+                .status,
+            200
+        );
+
+        let create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-ws",
+            "sandbox": "sb-ws",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "policy": {
+                "secrets": [{
+                    "env_name": "OPENAI_API_KEY",
+                    "allowed_hosts": ["api.openai.com"],
+                    "secret_ref": "gcp://secret/openai"
+                }]
+            },
+            "idempotency_key": "idem-ws-create",
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        let create_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create)
+            .await;
+        assert_eq!(create_resp.status, 200);
+        let create_json: serde_json::Value =
+            serde_json::from_slice(&create_resp.body).expect("create json");
+        let placeholder = create_json["sandbox"]["policy"]["secrets"][0]["placeholder"]
+            .as_str()
+            .expect("auto placeholder");
+        assert!(placeholder.starts_with("mabox_secret_"));
+
+        // Assign sandbox, then verify GET /v1/operation/{id}?wait_ms=5000 wakes immediately on /v1/event.
+        let assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-ws",
+            "sandbox": "sb-ws",
+            "node_id": "node-ws",
+            "expected_revision": 1,
+            "idempotency_key": "idem-ws-assign"
+        }))
+        .expect("json");
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+        let assign_cmd: serde_json::Value =
+            serde_json::from_slice(&assign_resp.body).expect("assign json");
+        let start_op_id = assign_cmd["operation_id"]
+            .as_str()
+            .expect("start op id")
+            .to_owned();
+        let generation = assign_cmd["generation"].as_u64().expect("generation");
+        let fence = assign_cmd["fence_token"].as_u64().expect("fence");
+
+        let op_wait_server = Arc::clone(&server);
+        let op_wait_path = format!("/v1/operation/{start_op_id}?wait_ms=5000");
+        let op_started = std::time::Instant::now();
+        let op_wait_task = tokio::spawn(async move {
+            op_wait_server
+                .dispatch_async("GET", &op_wait_path, None, &[])
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let running_event = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-ws",
+            "sandbox": "sb-ws",
+            "event": {
+                "operation_id": start_op_id,
+                "sandbox": "sb-ws",
+                "generation": generation,
+                "fence_token": fence,
+                "observed": "Running",
+                "checkpoint": null,
+                "error": null
+            }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &running_event)
+                .await
+                .status,
+            200
+        );
+
+        let op_wait_resp = op_wait_task.await.expect("op wait task");
+        assert_eq!(op_wait_resp.status, 200);
+        assert!(
+            op_started.elapsed() < std::time::Duration::from_secs(2),
+            "operation wait_ms should wake immediately on /v1/event"
+        );
+        let op_wait_json: serde_json::Value =
+            serde_json::from_slice(&op_wait_resp.body).expect("op wait json");
+        assert_eq!(op_wait_json["operation"]["phase"], "Succeeded");
+
+        // 1. Submit exec WITHOUT wait_ms (backwards-compatible shape: no phase/result keys),
+        //    then test GET /v1/exec/{id}?wait_ms=5000 AND GET /v1/exec/{id}/stream?wait_ms=5000!
+        let exec1_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-ws",
+            "sandbox": "sb-ws",
+            "expected_revision": 3,
+            "idempotency_key": "idem-ws-exec-1",
+            "request_id": 101,
+            "program": "/bin/sh",
+            "args": ["-c", "echo hi"],
+            "cwd": "/workspace",
+            "env": {"FOO": "BAR"},
+            "timeout_ms": 5000
+        }))
+        .expect("json");
+        let exec1_resp = server
+            .dispatch_async("POST", "/v1/exec", None, &exec1_body)
+            .await;
+        assert_eq!(exec1_resp.status, 200);
+        let exec1_json: serde_json::Value =
+            serde_json::from_slice(&exec1_resp.body).expect("exec1 json");
+        assert!(exec1_json.get("phase").is_none());
+        assert!(exec1_json.get("result").is_none());
+        assert_eq!(exec1_json["request"]["request"]["env"]["FOO"], "BAR");
+        assert_eq!(exec1_json["request"]["request"]["timeout_ms"], 5000);
+        let exec1_op_id = exec1_json["operation_id"]
+            .as_str()
+            .expect("exec1 op id")
+            .to_owned();
+
+        // Bind real Hyper listener to test wire Content-Type & query-string wait_ms on /stream.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(serve_on_listener(Arc::clone(&server), listener));
+
+        let wait_exec_server = Arc::clone(&server);
+        let wait_exec_path = format!("/v1/exec/{exec1_op_id}?wait_ms=5000");
+        let exec_wait_started = std::time::Instant::now();
+        let wait_exec_task = tokio::spawn(async move {
+            wait_exec_server
+                .dispatch_async("GET", &wait_exec_path, None, &[])
+                .await
+        });
+
+        let stream_path = format!("/v1/exec/{exec1_op_id}/stream?wait_ms=5000");
+        let stream_task = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            let req = format!(
+                "GET {stream_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.expect("read");
+            raw
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let exec1_result_event = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-ws",
+            "sandbox": "sb-ws",
+            "result": {
+                "operation_id": exec1_op_id,
+                "sandbox": "sb-ws",
+                "generation": generation,
+                "fence_token": fence,
+                "request_id": 101,
+                "stdout": b"hello\n".to_vec(),
+                "stderr": b"warn\n".to_vec(),
+                "exit_code": 0,
+                "error": null
+            }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/exec/event", None, &exec1_result_event)
+                .await
+                .status,
+            200
+        );
+
+        let wait_exec_resp = wait_exec_task.await.expect("wait exec task");
+        assert_eq!(wait_exec_resp.status, 200);
+        assert!(
+            exec_wait_started.elapsed() < std::time::Duration::from_secs(2),
+            "GET /v1/exec/{{id}}?wait_ms must wake immediately on /v1/exec/event"
+        );
+        let wait_exec_json: serde_json::Value =
+            serde_json::from_slice(&wait_exec_resp.body).expect("wait exec json");
+        assert_eq!(wait_exec_json["phase"], "Succeeded");
+        assert_eq!(wait_exec_json["result"]["exit_code"], 0);
+
+        let raw_stream_http = stream_task.await.expect("stream task");
+        let raw_text = String::from_utf8(raw_stream_http).expect("utf8 http");
+        let (headers, ndjson_body) = raw_text.split_once("\r\n\r\n").expect("http split");
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("content-type: application/x-ndjson"),
+            "expected application/x-ndjson header, got: {headers}"
+        );
+        let lines: Vec<serde_json::Value> = ndjson_body
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("ndjson line"))
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0]["kind"], "accepted");
+        assert_eq!(lines[0]["operation_id"], exec1_op_id);
+        assert_eq!(lines[1]["kind"], "stdout");
+        assert_eq!(lines[1]["data"], serde_json::json!(b"hello\n".to_vec()));
+        assert_eq!(lines[2]["kind"], "stderr");
+        assert_eq!(lines[2]["data"], serde_json::json!(b"warn\n".to_vec()));
+        assert_eq!(lines[3]["kind"], "finished");
+        assert_eq!(lines[3]["exit_code"], 0);
+
+        // 2. POST /v1/exec with wait_ms=5000 wakes immediately when /v1/exec/event arrives
+        //    and returns ExecOperationView with populated phase & result!
+        let post_wait_server = Arc::clone(&server);
+        let post_started = std::time::Instant::now();
+        let post_wait_task = tokio::spawn(async move {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "tenant": "t-ws",
+                "sandbox": "sb-ws",
+                "expected_revision": 4,
+                "idempotency_key": "idem-ws-exec-2",
+                "request_id": 102,
+                "program": "/bin/sh",
+                "args": ["-c", "exit 7"],
+                "cwd": null,
+                "wait_ms": 5000
+            }))
+            .expect("json");
+            post_wait_server
+                .dispatch_async("POST", "/v1/exec", None, &body)
+                .await
+        });
+
+        // Poll for the queued exec2 operation_id and report its completion.
+        let exec2_op_id = loop {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            let poll_resp = server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll)
+                .await;
+            let poll_json: serde_json::Value =
+                serde_json::from_slice(&poll_resp.body).expect("poll json");
+            let execs = poll_json["execs"].as_array().expect("execs");
+            if let Some(first) = execs.first() {
+                break first["request"]["operation_id"]
+                    .as_str()
+                    .expect("exec2 op id")
+                    .to_owned();
+            }
+        };
+        let exec2_event = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-ws",
+            "sandbox": "sb-ws",
+            "result": {
+                "operation_id": exec2_op_id,
+                "sandbox": "sb-ws",
+                "generation": generation,
+                "fence_token": fence,
+                "request_id": 102,
+                "stdout": [],
+                "stderr": b"boom".to_vec(),
+                "exit_code": 7,
+                "error": "command failed"
+            }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/exec/event", None, &exec2_event)
+                .await
+                .status,
+            200
+        );
+
+        let post_wait_resp = post_wait_task.await.expect("post wait task");
+        assert_eq!(post_wait_resp.status, 200);
+        assert!(
+            post_started.elapsed() < std::time::Duration::from_secs(2),
+            "POST /v1/exec with wait_ms must wake immediately"
+        );
+        let post_wait_json: serde_json::Value =
+            serde_json::from_slice(&post_wait_resp.body).expect("post wait json");
+        assert_eq!(post_wait_json["operation_id"], exec2_op_id);
+        assert_eq!(post_wait_json["phase"], "Failed");
+        assert_eq!(post_wait_json["error"], "command failed");
+        assert_eq!(post_wait_json["result"]["error"], "command failed");
+
+        // Error stream emits accepted + stderr + error lines.
+        let err_stream = server
+            .dispatch_async("GET", &format!("/v1/exec/{exec2_op_id}/stream"), None, &[])
+            .await;
+        assert_eq!(err_stream.status, 200);
+        assert_eq!(err_stream.content_type, "application/x-ndjson");
+        let err_lines: Vec<serde_json::Value> = std::str::from_utf8(&err_stream.body)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        assert_eq!(err_lines.len(), 3);
+        assert_eq!(err_lines[0]["kind"], "accepted");
+        assert_eq!(err_lines[1]["kind"], "stderr");
+        assert_eq!(err_lines[2]["kind"], "error");
+        assert_eq!(err_lines[2]["error"], "command failed");
+
+        server_task.abort();
         drop(server);
         let _ = std::fs::remove_dir_all(&lsm_dir);
     }

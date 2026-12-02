@@ -5,6 +5,7 @@
 //! not Kubernetes resources, and can be replaced by gRPC without changing the
 //! control or node state machines.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -97,6 +98,10 @@ enum Request {
         program: String,
         args: Vec<String>,
         cwd: Option<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
     },
 }
 
@@ -619,6 +624,8 @@ impl Daemon {
                 program,
                 args,
                 cwd,
+                env,
+                timeout_ms,
             } => {
                 let key = key(&tenant, &sandbox).map_err(display_error)?;
                 let record = self.control.get(&key).map_err(display_error)?;
@@ -636,6 +643,8 @@ impl Daemon {
                             program,
                             args,
                             cwd,
+                            env,
+                            timeout_ms,
                         },
                     )
                     .map_err(|error| error.to_string())?;

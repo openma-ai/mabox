@@ -30,11 +30,22 @@ real Linux/KVM lane.
 The runtime has no LocalProcess fallback. Untrusted workloads use a microVM boundary.
 
 The current storage slice provides a local SHA-256 layer store, hot and warm
-cache tiers, sandbox-private writable rootfs materialization, checkpoint
-manifests, pins, and recoverable GC. Its `ArtifactBackend` contract mirrors
-immutable blobs and checkpoint manifests to an object service, while
-`LayerStore` keeps the node-local cache. Firecracker launch and restore use this
-store instead of copying rootfs and checkpoint files into runtime directories.
+cache tiers, sandbox-private writable rootfs materialization, 4 KiB block-level
+incremental disk deltas (`writable_delta`), packed incremental memory diffs with
+automatic layer compaction (`MABOX_MAX_MEMORY_LAYERS`), built-in zero-lock
+Linux `userfaultfd` lazy-memory restore (`mabox-uffd`), checkpoint manifests,
+pins, and recoverable GC. Its `ArtifactBackend` contract mirrors immutable blobs
+and checkpoint manifests to an object service, while `LayerStore` keeps the
+node-local cache. Firecracker launch and restore use this store instead of
+copying rootfs and checkpoint files into runtime directories.
+
+For agent workloads, `mabox-node` embeds a zero-lock `virtio-vsock` HTTP/HTTPS
+egress allowlist and TLS MITM placeholder secret injection proxy (`mabox-proxy`,
+with zero guest NIC required, SSRF/DNS-rebinding defense, and cross-host secret
+exfiltration blocking), streaming `exec` with `env`/`timeout_ms` plus native
+binary filesystem RPCs (`ReadFile`/`WriteFile`/`StatPath`/`ListDir`) over
+vsock, workload-aware `RuntimeProfile` trimming (`GET /v1/profiles`), and a
+zero-dependency TypeScript SDK under [sdk/ts](sdk/ts/README.md).
 
 The native control slice is implemented in `mabox-control`. Its PostgreSQL
 backend persists sandbox intent, leases, revisions, operations, policies, audit

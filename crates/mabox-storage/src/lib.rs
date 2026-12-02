@@ -35,6 +35,12 @@ const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const COPY_BUFFER_BYTES: usize = 128 * 1024;
 const PACK_IN_MEMORY_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_MEMORY_DELTA_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+/// Fixed block granularity (4 KiB) used when computing block-level disk deltas.
+pub const DISK_DELTA_BLOCK_BYTES: u32 = 4096;
+const DISK_DELTA_COMPARE_CHUNK_BYTES: usize = 64 * 1024;
+/// Default maximum number of incremental memory layers retained on a checkpoint
+/// before automatic compaction flattens them into a fresh base memory blob.
+pub const DEFAULT_MAX_MEMORY_LAYERS: usize = 8;
 /// Default minimum raw object size (4 KiB) above which [`CompressedObjectStore`]
 /// applies zstd transport compression so 2 MiB incremental memory delta chunks
 /// and `vm_state` blobs are compressed by default.
@@ -208,6 +214,25 @@ pub struct BlobRef {
     pub bytes: u64,
 }
 
+/// One contiguous changed byte range inside a block-level disk delta.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DiskDeltaExtent {
+    pub offset_bytes: u64,
+    pub length_bytes: u64,
+    pub blob_offset_bytes: u64,
+}
+
+/// Block-level incremental diff of a writable rootfs relative to `base_layer`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DiskDeltaRef {
+    pub logical_bytes: u64,
+    pub block_bytes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packed_blob: Option<BlobRef>,
+    #[serde(default)]
+    pub extents: Vec<DiskDeltaExtent>,
+}
+
 /// A committed VM checkpoint manifest.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CheckpointManifest {
@@ -216,6 +241,12 @@ pub struct CheckpointManifest {
     pub checkpoint_id: String,
     pub base_layer: BlobRef,
     pub writable_layer: BlobRef,
+    /// Optional block-level diff of the writable rootfs against `base_layer`.
+    ///
+    /// When present, `writable_layer` equals `base_layer` and restore applies
+    /// `extents` from `packed_blob` onto a copy/reflink of `base_layer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable_delta: Option<DiskDeltaRef>,
     pub vm_state: BlobRef,
     pub memory: BlobRef,
     /// Ordered sparse memory deltas layered on top of `memory`.
@@ -227,6 +258,25 @@ pub struct CheckpointManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_layers: Vec<MemoryLayerRef>,
     pub created_at_unix_ms: u64,
+}
+
+/// Returns `(dirty_bytes, logical_bytes)` for a checkpoint's writable disk.
+///
+/// When `manifest.writable_delta` is present, `dirty_bytes` is the sum of
+/// changed extent lengths and `logical_bytes` is `delta.logical_bytes`.
+/// Otherwise, the full `writable_layer` was stored, returning
+/// `(manifest.writable_layer.bytes, manifest.writable_layer.bytes)`.
+#[must_use]
+pub fn disk_delta_stats(manifest: &CheckpointManifest) -> (u64, u64) {
+    if let Some(delta) = &manifest.writable_delta {
+        let dirty_bytes = delta
+            .extents
+            .iter()
+            .fold(0_u64, |acc, extent| acc.saturating_add(extent.length_bytes));
+        (dirty_bytes, delta.logical_bytes)
+    } else {
+        (manifest.writable_layer.bytes, manifest.writable_layer.bytes)
+    }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1062,9 +1112,6 @@ impl ObjectStore for FilesystemObjectStore {
             return Err(StorageError::SourceNotRegularFile(source.to_owned()));
         }
         let destination = self.object_path(key)?;
-        if destination.is_file() {
-            return Ok(fs::metadata(destination).map_err(StorageError::Io)?.len());
-        }
         copy_atomic(source, &destination)?;
         Ok(metadata.len())
     }
@@ -2205,6 +2252,7 @@ pub struct LayerStore {
     /// incremental memory layers now pack all dirty extents into one CAS blob.
     #[allow(dead_code)]
     memory_delta_chunk_bytes: u64,
+    max_memory_layers: Option<usize>,
     remote: Option<Arc<dyn ArtifactBackend>>,
     layout_ready: Arc<AtomicBool>,
     gc_active: Arc<AtomicBool>,
@@ -2225,6 +2273,35 @@ struct ImportedMemoryLayer {
     packed_precompression_attempted: bool,
 }
 
+#[derive(Debug)]
+struct ImportedWritableLayer {
+    writable_layer: BlobRef,
+    writable_delta: Option<DiskDeltaRef>,
+    packed_precompressed_source: Option<PathBuf>,
+    packed_precompression_attempted: bool,
+}
+
+#[derive(Default)]
+struct TempFileCleanup {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileCleanup {
+    fn track(&mut self, path: Option<PathBuf>) {
+        if let Some(path) = path {
+            self.paths.push(path);
+        }
+    }
+}
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 impl LayerStore {
     /// Creates a store handle. Directories are created lazily.
     #[must_use]
@@ -2239,6 +2316,7 @@ impl LayerStore {
             root: root.into(),
             config,
             memory_delta_chunk_bytes: DEFAULT_MEMORY_DELTA_CHUNK_BYTES,
+            max_memory_layers: Some(DEFAULT_MAX_MEMORY_LAYERS),
             remote: None,
             layout_ready: Arc::new(AtomicBool::new(false)),
             gc_active: Arc::new(AtomicBool::new(false)),
@@ -2262,6 +2340,7 @@ impl LayerStore {
             root: root.into(),
             config,
             memory_delta_chunk_bytes: DEFAULT_MEMORY_DELTA_CHUNK_BYTES,
+            max_memory_layers: Some(DEFAULT_MAX_MEMORY_LAYERS),
             remote: Some(remote),
             layout_ready: Arc::new(AtomicBool::new(false)),
             gc_active: Arc::new(AtomicBool::new(false)),
@@ -2277,6 +2356,16 @@ impl LayerStore {
         if bytes > 0 {
             self.memory_delta_chunk_bytes = bytes;
         }
+        self
+    }
+
+    /// Configures the maximum number of incremental memory layers retained on a
+    /// checkpoint before [`Self::commit_incremental_checkpoint`] automatically
+    /// compacts them into a fresh base memory blob. Pass `None` to disable
+    /// automatic compaction.
+    #[must_use]
+    pub fn with_max_memory_layers(mut self, max: Option<usize>) -> Self {
+        self.max_memory_layers = max;
         self
     }
 
@@ -2564,7 +2653,12 @@ impl LayerStore {
             });
         }
 
-        let imported = self.pack_memory_extents_to_cas(&mut input, &ranges, total_dirty_bytes)?;
+        let imported = self.pack_file_extents_to_cas(
+            &mut input,
+            &ranges,
+            total_dirty_bytes,
+            "memory-delta-pack",
+        )?;
         let packed_blob = imported.blob;
         let mut blob_offset = 0_u64;
         let mut chunks = Vec::with_capacity(ranges.len());
@@ -2592,21 +2686,147 @@ impl LayerStore {
         })
     }
 
-    fn pack_memory_extents_to_cas(
+    fn import_writable_delta_unlocked(
+        &self,
+        base: &BlobRef,
+        writable_rootfs: &Path,
+    ) -> Result<ImportedWritableLayer, StorageError> {
+        let metadata = fs::symlink_metadata(writable_rootfs).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(
+                writable_rootfs.to_owned(),
+            ));
+        }
+        let writable_len = metadata.len();
+        if writable_len != base.bytes || base.bytes == 0 {
+            let writable_layer = self.put_file_unlocked_with_remote(writable_rootfs, false)?;
+            return Ok(ImportedWritableLayer {
+                writable_layer,
+                writable_delta: None,
+                packed_precompressed_source: None,
+                packed_precompression_attempted: false,
+            });
+        }
+
+        let base_path = self.resolve_unlocked(&base.digest)?;
+        let mut base_file = File::open(&base_path).map_err(StorageError::Io)?;
+        let mut writable_file = File::open(writable_rootfs).map_err(StorageError::Io)?;
+        let Some(diff) = diff_files_by_block(
+            &mut base_file,
+            &mut writable_file,
+            base.bytes,
+            DISK_DELTA_BLOCK_BYTES,
+            base.bytes / 2,
+        )?
+        else {
+            drop(base_file);
+            drop(writable_file);
+            let writable_layer = self.put_file_unlocked_with_remote(writable_rootfs, false)?;
+            return Ok(ImportedWritableLayer {
+                writable_layer,
+                writable_delta: None,
+                packed_precompressed_source: None,
+                packed_precompression_attempted: false,
+            });
+        };
+        drop(base_file);
+        let FileBlockDiff {
+            ranges,
+            dirty_bytes,
+        } = diff;
+
+        if dirty_bytes == 0 {
+            return Ok(ImportedWritableLayer {
+                writable_layer: base.clone(),
+                writable_delta: Some(DiskDeltaRef {
+                    logical_bytes: base.bytes,
+                    block_bytes: DISK_DELTA_BLOCK_BYTES,
+                    packed_blob: None,
+                    extents: Vec::new(),
+                }),
+                packed_precompressed_source: None,
+                packed_precompression_attempted: false,
+            });
+        }
+
+        let imported = self.pack_file_extents_to_cas(
+            &mut writable_file,
+            &ranges,
+            dirty_bytes,
+            "disk-delta-pack",
+        )?;
+        let packed_blob = imported.blob;
+        let mut blob_offset = 0_u64;
+        let mut extents = Vec::with_capacity(ranges.len());
+        for (ext_offset, ext_len) in ranges {
+            extents.push(DiskDeltaExtent {
+                offset_bytes: ext_offset,
+                length_bytes: ext_len,
+                blob_offset_bytes: blob_offset,
+            });
+            blob_offset = blob_offset.checked_add(ext_len).ok_or_else(|| {
+                StorageError::Backend("disk delta packed blob offset overflow".into())
+            })?;
+        }
+        Ok(ImportedWritableLayer {
+            writable_layer: base.clone(),
+            writable_delta: Some(DiskDeltaRef {
+                logical_bytes: base.bytes,
+                block_bytes: DISK_DELTA_BLOCK_BYTES,
+                packed_blob: Some(packed_blob),
+                extents,
+            }),
+            packed_precompressed_source: imported.precompressed_source,
+            packed_precompression_attempted: imported.precompression_attempted,
+        })
+    }
+
+    fn compact_memory_view_to_cas_unlocked(
+        &self,
+        view: &MemorySnapshotView,
+    ) -> Result<ImportedBlob, StorageError> {
+        let compact_path = self.temp_path("memory-compact")?;
+        let compact_result = (|| -> Result<ImportedBlob, StorageError> {
+            {
+                let mut output = File::create(&compact_path).map_err(StorageError::Io)?;
+                let logical_bytes = view.logical_bytes();
+                with_io_buf(|buffer| -> Result<(), StorageError> {
+                    let mut offset = 0_u64;
+                    while offset < logical_bytes {
+                        let to_read =
+                            usize::try_from((logical_bytes - offset).min(buffer.len() as u64))
+                                .unwrap_or(buffer.len());
+                        let _ = view.read_at(offset, &mut buffer[..to_read])?;
+                        output
+                            .write_all(&buffer[..to_read])
+                            .map_err(StorageError::Io)?;
+                        offset += to_read as u64;
+                    }
+                    Ok(())
+                })?;
+                output.flush().map_err(StorageError::Io)?;
+            }
+            self.put_immutable_file_unlocked_with_remote(&compact_path, false)
+        })();
+        let _ = fs::remove_file(&compact_path);
+        compact_result
+    }
+
+    fn pack_file_extents_to_cas(
         &self,
         input: &mut File,
         ranges: &[(u64, u64)],
         total_dirty_bytes: u64,
+        temp_prefix: &str,
     ) -> Result<ImportedBlob, StorageError> {
         if total_dirty_bytes <= PACK_IN_MEMORY_MAX_BYTES {
-            let total_len = usize::try_from(total_dirty_bytes).map_err(|_| {
-                StorageError::Backend("memory delta exceeds addressable memory".into())
-            })?;
+            let total_len = usize::try_from(total_dirty_bytes)
+                .map_err(|_| StorageError::Backend("delta exceeds addressable memory".into()))?;
             let mut packed_bytes = vec![0_u8; total_len];
             let mut cursor = 0_usize;
             for &(offset, length) in ranges {
                 let len = usize::try_from(length).map_err(|_| {
-                    StorageError::Backend("memory delta extent exceeds addressable memory".into())
+                    StorageError::Backend("delta extent exceeds addressable memory".into())
                 })?;
                 input
                     .seek(SeekFrom::Start(offset))
@@ -2631,7 +2851,7 @@ impl LayerStore {
             });
         }
 
-        let pack_path = self.temp_path("memory-delta-pack")?;
+        let pack_path = self.temp_path(temp_prefix)?;
         let pack_result = (|| -> Result<ImportedBlob, StorageError> {
             {
                 let mut output = File::create(&pack_path).map_err(StorageError::Io)?;
@@ -2845,6 +3065,7 @@ impl LayerStore {
     /// # Errors
     ///
     /// Returns an error when any input cannot be imported or the manifest fails.
+    #[allow(clippy::too_many_lines)]
     pub fn commit_checkpoint(
         &self,
         sandbox_id: &str,
@@ -2857,11 +3078,13 @@ impl LayerStore {
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
         let base = self.verify_unlocked(base_layer)?;
+        let mut temp_cleanup = TempFileCleanup::default();
         // Import into the local CAS first. Remote publication is deliberately
         // deferred until the complete manifest and its blob set are known, so
         // the backend can stage a lease and commit the manifest atomically.
         let import_started_at = Instant::now();
-        let writable_layer = self.put_file_unlocked_with_remote(writable_rootfs, false)?;
+        let imported_writable = self.import_writable_delta_unlocked(&base, writable_rootfs)?;
+        temp_cleanup.track(imported_writable.packed_precompressed_source.clone());
         emit_checkpoint_timing(
             sandbox_id,
             checkpoint_id,
@@ -2870,6 +3093,7 @@ impl LayerStore {
         );
         let vm_state_started_at = Instant::now();
         let vm_state = self.put_immutable_file_unlocked_with_remote(snapshot_path, false)?;
+        temp_cleanup.track(vm_state.precompressed_source.clone());
         emit_checkpoint_timing(
             sandbox_id,
             checkpoint_id,
@@ -2878,6 +3102,7 @@ impl LayerStore {
         );
         let memory_started_at = Instant::now();
         let memory = self.put_immutable_file_unlocked_with_remote(memory_path, false)?;
+        temp_cleanup.track(memory.precompressed_source.clone());
         emit_checkpoint_timing(
             sandbox_id,
             checkpoint_id,
@@ -2889,50 +3114,60 @@ impl LayerStore {
             sandbox_id: sandbox_id.to_owned(),
             checkpoint_id: checkpoint_id.to_owned(),
             base_layer: base,
-            writable_layer,
+            writable_layer: imported_writable.writable_layer,
+            writable_delta: imported_writable.writable_delta,
             vm_state: vm_state.blob.clone(),
             memory: memory.blob.clone(),
             memory_layers: Vec::new(),
             created_at_unix_ms: unix_now_ms(),
         };
         if let Some(remote) = &self.remote {
-            let blobs = [
-                BlobUpload {
-                    digest: manifest.base_layer.digest.clone(),
-                    source: self.object_path(&manifest.base_layer.digest),
-                    bytes: manifest.base_layer.bytes,
-                    precompressed_source: None,
-                    precompression_attempted: false,
-                },
-                BlobUpload {
+            let mut blobs = vec![BlobUpload {
+                digest: manifest.base_layer.digest.clone(),
+                source: self.object_path(&manifest.base_layer.digest),
+                bytes: manifest.base_layer.bytes,
+                precompressed_source: None,
+                precompression_attempted: false,
+            }];
+            if manifest.writable_layer.digest != manifest.base_layer.digest {
+                blobs.push(BlobUpload {
                     digest: manifest.writable_layer.digest.clone(),
                     source: self.object_path(&manifest.writable_layer.digest),
                     bytes: manifest.writable_layer.bytes,
                     precompressed_source: None,
                     precompression_attempted: false,
-                },
-                BlobUpload {
-                    digest: manifest.vm_state.digest.clone(),
-                    source: self.object_path(&manifest.vm_state.digest),
-                    bytes: manifest.vm_state.bytes,
-                    precompressed_source: vm_state.precompressed_source.clone(),
-                    precompression_attempted: vm_state.precompression_attempted,
-                },
-                BlobUpload {
-                    digest: manifest.memory.digest.clone(),
-                    source: self.object_path(&manifest.memory.digest),
-                    bytes: manifest.memory.bytes,
-                    precompressed_source: memory.precompressed_source.clone(),
-                    precompression_attempted: memory.precompression_attempted,
-                },
-            ];
+                });
+            }
+            if let Some(packed) = manifest
+                .writable_delta
+                .as_ref()
+                .and_then(|delta| delta.packed_blob.as_ref())
+            {
+                blobs.push(BlobUpload {
+                    digest: packed.digest.clone(),
+                    source: self.object_path(&packed.digest),
+                    bytes: packed.bytes,
+                    precompressed_source: imported_writable.packed_precompressed_source.clone(),
+                    precompression_attempted: imported_writable.packed_precompression_attempted,
+                });
+            }
+            blobs.push(BlobUpload {
+                digest: manifest.vm_state.digest.clone(),
+                source: self.object_path(&manifest.vm_state.digest),
+                bytes: manifest.vm_state.bytes,
+                precompressed_source: vm_state.precompressed_source.clone(),
+                precompression_attempted: vm_state.precompression_attempted,
+            });
+            blobs.push(BlobUpload {
+                digest: manifest.memory.digest.clone(),
+                source: self.object_path(&manifest.memory.digest),
+                bytes: manifest.memory.bytes,
+                precompressed_source: memory.precompressed_source.clone(),
+                precompression_attempted: memory.precompression_attempted,
+            });
             let remote_started_at = Instant::now();
             let publish_result = remote.publish_checkpoint(&manifest, &blobs);
-            for blob in &blobs {
-                if let Some(path) = &blob.precompressed_source {
-                    let _ = fs::remove_file(path);
-                }
-            }
+            drop(temp_cleanup);
             publish_result?;
             emit_checkpoint_timing(
                 sandbox_id,
@@ -2946,6 +3181,8 @@ impl LayerStore {
                 true,
                 &[],
             )?;
+        } else {
+            drop(temp_cleanup);
         }
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
         let manifest_started_at = Instant::now();
@@ -3040,8 +3277,10 @@ impl LayerStore {
             }
         }
 
+        let mut temp_cleanup = TempFileCleanup::default();
         let import_started_at = Instant::now();
-        let writable_layer = self.put_file_unlocked_with_remote(writable_rootfs, false)?;
+        let imported_writable = self.import_writable_delta_unlocked(&base, writable_rootfs)?;
+        temp_cleanup.track(imported_writable.packed_precompressed_source.clone());
         emit_checkpoint_timing(
             sandbox_id,
             checkpoint_id,
@@ -3050,6 +3289,7 @@ impl LayerStore {
         );
         let vm_state_started_at = Instant::now();
         let vm_state = self.put_immutable_file_unlocked_with_remote(snapshot_path, false)?;
+        temp_cleanup.track(vm_state.precompressed_source.clone());
         emit_checkpoint_timing(
             sandbox_id,
             checkpoint_id,
@@ -3057,15 +3297,8 @@ impl LayerStore {
             vm_state_started_at.elapsed(),
         );
         let memory_started_at = Instant::now();
-        let imported_layer = match self.import_memory_delta_unlocked(memory_diff_path) {
-            Ok(layer) => layer,
-            Err(error) => {
-                if let Some(path) = &vm_state.precompressed_source {
-                    let _ = fs::remove_file(path);
-                }
-                return Err(error);
-            }
-        };
+        let imported_layer = self.import_memory_delta_unlocked(memory_diff_path)?;
+        temp_cleanup.track(imported_layer.packed_precompressed_source.clone());
         emit_checkpoint_timing(
             sandbox_id,
             checkpoint_id,
@@ -3075,33 +3308,98 @@ impl LayerStore {
 
         let mut memory_layers = parent.memory_layers;
         memory_layers.push(imported_layer.layer);
+        let (manifest_memory, manifest_memory_layers, compacted_memory_precompressed) = if self
+            .max_memory_layers
+            .is_some_and(|max| memory_layers.len() > max)
+        {
+            let compact_started_at = Instant::now();
+            let candidate = CheckpointManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                sandbox_id: sandbox_id.to_owned(),
+                checkpoint_id: checkpoint_id.to_owned(),
+                base_layer: base.clone(),
+                writable_layer: imported_writable.writable_layer.clone(),
+                writable_delta: imported_writable.writable_delta.clone(),
+                vm_state: vm_state.blob.clone(),
+                memory: parent.memory,
+                memory_layers,
+                created_at_unix_ms: unix_now_ms(),
+            };
+            let view = self.open_memory_snapshot_view(&candidate)?;
+            let compacted = self.compact_memory_view_to_cas_unlocked(&view)?;
+            temp_cleanup.track(compacted.precompressed_source.clone());
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "memory_compact",
+                compact_started_at.elapsed(),
+            );
+            (
+                compacted.blob,
+                Vec::new(),
+                Some((
+                    compacted.precompressed_source,
+                    compacted.precompression_attempted,
+                )),
+            )
+        } else {
+            (parent.memory, memory_layers, None)
+        };
+
         let manifest = CheckpointManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             sandbox_id: sandbox_id.to_owned(),
             checkpoint_id: checkpoint_id.to_owned(),
             base_layer: base,
-            writable_layer,
+            writable_layer: imported_writable.writable_layer,
+            writable_delta: imported_writable.writable_delta,
             vm_state: vm_state.blob.clone(),
-            memory: parent.memory,
-            memory_layers,
+            memory: manifest_memory,
+            memory_layers: manifest_memory_layers,
             created_at_unix_ms: unix_now_ms(),
         };
 
         if let Some(remote) = &self.remote {
-            let mut blobs = Vec::new();
-            for blob in [
-                &manifest.base_layer,
-                &manifest.writable_layer,
-                &manifest.memory,
-            ] {
+            let mut blobs = vec![BlobUpload {
+                digest: manifest.base_layer.digest.clone(),
+                source: self.object_path(&manifest.base_layer.digest),
+                bytes: manifest.base_layer.bytes,
+                precompressed_source: None,
+                precompression_attempted: false,
+            }];
+            if manifest.writable_layer.digest != manifest.base_layer.digest {
                 blobs.push(BlobUpload {
-                    digest: blob.digest.clone(),
-                    source: self.object_path(&blob.digest),
-                    bytes: blob.bytes,
+                    digest: manifest.writable_layer.digest.clone(),
+                    source: self.object_path(&manifest.writable_layer.digest),
+                    bytes: manifest.writable_layer.bytes,
                     precompressed_source: None,
                     precompression_attempted: false,
                 });
             }
+            if let Some(packed) = manifest
+                .writable_delta
+                .as_ref()
+                .and_then(|delta| delta.packed_blob.as_ref())
+            {
+                blobs.push(BlobUpload {
+                    digest: packed.digest.clone(),
+                    source: self.object_path(&packed.digest),
+                    bytes: packed.bytes,
+                    precompressed_source: imported_writable.packed_precompressed_source.clone(),
+                    precompression_attempted: imported_writable.packed_precompression_attempted,
+                });
+            }
+            let (mem_precompressed_source, mem_precompression_attempted) =
+                compacted_memory_precompressed
+                    .as_ref()
+                    .map_or((None, false), |(src, attempted)| (src.clone(), *attempted));
+            blobs.push(BlobUpload {
+                digest: manifest.memory.digest.clone(),
+                source: self.object_path(&manifest.memory.digest),
+                bytes: manifest.memory.bytes,
+                precompressed_source: mem_precompressed_source,
+                precompression_attempted: mem_precompression_attempted,
+            });
             blobs.push(BlobUpload {
                 digest: manifest.vm_state.digest.clone(),
                 source: self.object_path(&manifest.vm_state.digest),
@@ -3142,12 +3440,7 @@ impl LayerStore {
             }
             let remote_started_at = Instant::now();
             let result = remote.publish_checkpoint(&manifest, &blobs);
-            if let Some(path) = &vm_state.precompressed_source {
-                let _ = fs::remove_file(path);
-            }
-            if let Some(path) = &imported_layer.packed_precompressed_source {
-                let _ = fs::remove_file(path);
-            }
+            drop(temp_cleanup);
             result?;
             emit_checkpoint_timing(
                 sandbox_id,
@@ -3162,12 +3455,7 @@ impl LayerStore {
                 &[],
             )?;
         } else {
-            if let Some(path) = &vm_state.precompressed_source {
-                let _ = fs::remove_file(path);
-            }
-            if let Some(path) = &imported_layer.packed_precompressed_source {
-                let _ = fs::remove_file(path);
-            }
+            drop(temp_cleanup);
         }
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
         let manifest_started_at = Instant::now();
@@ -3179,6 +3467,95 @@ impl LayerStore {
             manifest_started_at.elapsed(),
         );
         Ok(manifest)
+    }
+
+    /// Flattens a checkpoint's incremental memory layers into a fresh base
+    /// memory CAS blob and atomically updates the checkpoint manifest.
+    ///
+    /// Returns the manifest unchanged when `memory_layers` is already empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the manifest or any referenced memory blob is
+    /// missing or corrupted, or when compaction or remote publication fails.
+    pub fn compact_checkpoint(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<CheckpointManifest, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let manifest = self.load_checkpoint(sandbox_id, checkpoint_id)?;
+        if manifest.memory_layers.is_empty() {
+            return Ok(manifest);
+        }
+
+        let mut memory_digests = vec![manifest.memory.digest.clone()];
+        for layer in &manifest.memory_layers {
+            if let Some(packed) = &layer.packed_blob {
+                memory_digests.push(packed.digest.clone());
+            } else {
+                for chunk in &layer.chunks {
+                    memory_digests.push(chunk.blob.digest.clone());
+                }
+            }
+        }
+        self.prefetch_missing_remote_blobs(&memory_digests)?;
+
+        let mut temp_cleanup = TempFileCleanup::default();
+        let compact_started_at = Instant::now();
+        let view = self.open_memory_snapshot_view(&manifest)?;
+        let compacted = self.compact_memory_view_to_cas_unlocked(&view)?;
+        temp_cleanup.track(compacted.precompressed_source.clone());
+        emit_checkpoint_timing(
+            sandbox_id,
+            checkpoint_id,
+            "memory_compact",
+            compact_started_at.elapsed(),
+        );
+
+        let updated_manifest = CheckpointManifest {
+            memory: compacted.blob.clone(),
+            memory_layers: Vec::new(),
+            ..manifest
+        };
+        if let Some(remote) = &self.remote {
+            let blobs = [BlobUpload {
+                digest: compacted.blob.digest.clone(),
+                source: self.object_path(&compacted.blob.digest),
+                bytes: compacted.blob.bytes,
+                precompressed_source: compacted.precompressed_source.clone(),
+                precompression_attempted: compacted.precompression_attempted,
+            }];
+            let remote_started_at = Instant::now();
+            let result = remote.publish_checkpoint(&updated_manifest, &blobs);
+            drop(temp_cleanup);
+            result?;
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "remote_publish",
+                remote_started_at.elapsed(),
+            );
+            self.enforce_cache_capacity(
+                CacheTier::Hot,
+                self.config.hot_cache_capacity_bytes,
+                true,
+                &[],
+            )?;
+        } else {
+            drop(temp_cleanup);
+        }
+        let encoded = serde_json::to_vec_pretty(&updated_manifest).map_err(StorageError::Json)?;
+        let manifest_started_at = Instant::now();
+        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+        emit_checkpoint_timing(
+            sandbox_id,
+            checkpoint_id,
+            "manifest_commit",
+            manifest_started_at.elapsed(),
+        );
+        Ok(updated_manifest)
     }
 
     /// Loads a committed checkpoint manifest.
@@ -3557,6 +3934,7 @@ impl LayerStore {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn prepare_checkpoint_as_unlocked(
         &self,
         target_owner: &str,
@@ -3565,19 +3943,29 @@ impl LayerStore {
     ) -> Result<PreparedCheckpoint, StorageError> {
         validate_component(target_owner)?;
         let manifest = self.load_checkpoint(source_sandbox_id, checkpoint_id)?;
+        if let Some(delta) = &manifest.writable_delta {
+            validate_disk_delta(delta, manifest.base_layer.bytes)?;
+        }
         for layer in &manifest.memory_layers {
             validate_memory_layer(layer, manifest.memory.bytes)?;
         }
-        // Restore materializes the writable disk directly from
-        // `manifest.writable_layer` and never reads `manifest.base_layer`.
-        // Skip prefetching and verifying `base_layer` here so cold restores do
-        // not download an unused base rootfs image; `base_layer` remains in
-        // the manifest and pin set for lineage and GC reachability.
+        // When `writable_delta` is absent, restore materializes the writable
+        // disk directly from `manifest.writable_layer` and never reads
+        // `manifest.base_layer`, avoiding an unnecessary download of the base
+        // image. When `writable_delta` is present, restore starts from
+        // `manifest.base_layer` and overlays the packed delta blob.
         let mut required = vec![
-            manifest.writable_layer.digest.clone(),
             manifest.vm_state.digest.clone(),
             manifest.memory.digest.clone(),
         ];
+        if let Some(delta) = &manifest.writable_delta {
+            required.push(manifest.base_layer.digest.clone());
+            if let Some(packed) = &delta.packed_blob {
+                required.push(packed.digest.clone());
+            }
+        } else {
+            required.push(manifest.writable_layer.digest.clone());
+        }
         for layer in &manifest.memory_layers {
             if let Some(packed) = &layer.packed_blob {
                 required.push(packed.digest.clone());
@@ -3593,6 +3981,24 @@ impl LayerStore {
             if !verified_sizes.contains_key(digest) {
                 let verified = self.verify_or_fetch_unlocked(digest)?;
                 verified_sizes.insert(digest.clone(), verified.bytes);
+            }
+        }
+        if let Some(delta) = &manifest.writable_delta {
+            if verified_sizes.get(&manifest.base_layer.digest) != Some(&manifest.base_layer.bytes) {
+                return Err(StorageError::Backend(format!(
+                    "verified base layer size {:?} does not match manifest size {}",
+                    verified_sizes.get(&manifest.base_layer.digest),
+                    manifest.base_layer.bytes
+                )));
+            }
+            if let Some(packed) = &delta.packed_blob
+                && verified_sizes.get(&packed.digest) != Some(&packed.bytes)
+            {
+                return Err(StorageError::Backend(format!(
+                    "verified disk delta packed blob size {:?} does not match manifest size {}",
+                    verified_sizes.get(&packed.digest),
+                    packed.bytes
+                )));
             }
         }
         if verified_sizes.get(&manifest.memory.digest) != Some(&manifest.memory.bytes) {
@@ -3624,9 +4030,18 @@ impl LayerStore {
             }
         }
         let writable_rootfs = self.writable_path(target_owner);
-        self.materialize_verified_unlocked(&manifest.writable_layer.digest, &writable_rootfs)?;
+        if let Some(delta) = &manifest.writable_delta {
+            self.materialize_writable_delta_unlocked(
+                &manifest.base_layer.digest,
+                delta,
+                &writable_rootfs,
+            )?;
+        } else {
+            self.materialize_verified_unlocked(&manifest.writable_layer.digest, &writable_rootfs)?;
+        }
         let mut pinned = required;
         pinned.push(manifest.base_layer.digest.clone());
+        pinned.push(manifest.writable_layer.digest.clone());
         self.pin_verified_unlocked(target_owner, &pinned)?;
         Ok(PreparedCheckpoint {
             snapshot_path: self.resolve_unlocked(&manifest.vm_state.digest)?,
@@ -3634,6 +4049,104 @@ impl LayerStore {
             manifest,
             target_owner: target_owner.to_owned(),
         })
+    }
+
+    fn materialize_writable_delta_unlocked(
+        &self,
+        base_digest: &Digest,
+        delta: &DiskDeltaRef,
+        destination: &Path,
+    ) -> Result<(), StorageError> {
+        let base_source = self.resolve_unlocked(base_digest)?;
+        let parent = destination
+            .parent()
+            .ok_or_else(|| StorageError::InvalidPath(destination.to_owned()))?;
+        fs::create_dir_all(parent).map_err(StorageError::Io)?;
+        let temp = temp_sibling(destination);
+        match fs::remove_file(&temp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(StorageError::Io(error)),
+        }
+        let result = (|| {
+            reflink_copy::reflink_or_copy(&base_source, &temp).map_err(StorageError::Io)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(&temp).map_err(StorageError::Io)?.permissions();
+                let mode = perms.mode();
+                if mode & 0o600 != 0o600 {
+                    perms.set_mode(mode | 0o600);
+                    fs::set_permissions(&temp, perms).map_err(StorageError::Io)?;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = fs::metadata(&temp).map_err(StorageError::Io)?.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    fs::set_permissions(&temp, perms).map_err(StorageError::Io)?;
+                }
+            }
+            if let Some(packed) = &delta.packed_blob {
+                let packed_path = self.resolve_unlocked(&packed.digest)?;
+                let packed_file = SnapshotFile::open(&packed_path)?;
+                #[cfg(unix)]
+                let output = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&temp)
+                    .map_err(StorageError::Io)?;
+                #[cfg(not(unix))]
+                let mut output = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&temp)
+                    .map_err(StorageError::Io)?;
+                with_io_buf(|buffer| -> Result<(), StorageError> {
+                    for extent in &delta.extents {
+                        let mut remaining = extent.length_bytes;
+                        let mut src_offset = extent.blob_offset_bytes;
+                        let mut dst_offset = extent.offset_bytes;
+                        while remaining > 0 {
+                            let to_copy = usize::try_from(remaining.min(buffer.len() as u64))
+                                .unwrap_or(buffer.len());
+                            packed_file.read_exact_at(&mut buffer[..to_copy], src_offset)?;
+                            #[cfg(unix)]
+                            output
+                                .write_all_at(&buffer[..to_copy], dst_offset)
+                                .map_err(StorageError::Io)?;
+                            #[cfg(not(unix))]
+                            {
+                                output
+                                    .seek(SeekFrom::Start(dst_offset))
+                                    .map_err(StorageError::Io)?;
+                                output
+                                    .write_all(&buffer[..to_copy])
+                                    .map_err(StorageError::Io)?;
+                            }
+                            src_offset += to_copy as u64;
+                            dst_offset += to_copy as u64;
+                            remaining -= to_copy as u64;
+                        }
+                    }
+                    Ok(())
+                })?;
+                output.sync_all().map_err(StorageError::Io)?;
+            } else {
+                File::open(&temp)
+                    .map_err(StorageError::Io)?
+                    .sync_all()
+                    .map_err(StorageError::Io)?;
+            }
+            fs::rename(&temp, destination).map_err(StorageError::Io)?;
+            sync_parent(destination)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
     }
 
     fn finish_prepared_checkpoint_unlocked(
@@ -4615,6 +5128,71 @@ fn temporary_file(prefix: &str) -> Result<PathBuf, StorageError> {
     Ok(path)
 }
 
+struct FileBlockDiff {
+    ranges: Vec<(u64, u64)>,
+    dirty_bytes: u64,
+}
+
+/// Stream-compares `base_file` and `writable_file` in 64 KiB paired chunks at
+/// `block_bytes` granularity, coalescing contiguous changed blocks.
+///
+/// Returns `Ok(None)` as soon as `dirty_bytes` exceeds `max_delta_bytes`.
+fn diff_files_by_block(
+    base_file: &mut File,
+    writable_file: &mut File,
+    total_bytes: u64,
+    block_bytes: u32,
+    max_delta_bytes: u64,
+) -> Result<Option<FileBlockDiff>, StorageError> {
+    let mut base_buf = vec![0_u8; DISK_DELTA_COMPARE_CHUNK_BYTES];
+    let mut writable_buf = vec![0_u8; DISK_DELTA_COMPARE_CHUNK_BYTES];
+    let block_size = block_bytes as usize;
+    let mut offset = 0_u64;
+    let mut dirty_bytes = 0_u64;
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+
+    while offset < total_bytes {
+        let remaining = total_bytes - offset;
+        let chunk_len = usize::try_from(remaining.min(DISK_DELTA_COMPARE_CHUNK_BYTES as u64))
+            .unwrap_or(DISK_DELTA_COMPARE_CHUNK_BYTES);
+        base_file
+            .read_exact(&mut base_buf[..chunk_len])
+            .map_err(StorageError::Io)?;
+        writable_file
+            .read_exact(&mut writable_buf[..chunk_len])
+            .map_err(StorageError::Io)?;
+
+        let mut pos = 0_usize;
+        while pos < chunk_len {
+            let step = (chunk_len - pos).min(block_size);
+            if base_buf[pos..pos + step] != writable_buf[pos..pos + step] {
+                let block_offset = offset + pos as u64;
+                let block_len = step as u64;
+                dirty_bytes = dirty_bytes.checked_add(block_len).ok_or_else(|| {
+                    StorageError::Backend("disk delta dirty byte count overflow".into())
+                })?;
+                if dirty_bytes > max_delta_bytes {
+                    return Ok(None);
+                }
+                if let Some(last) = ranges.last_mut()
+                    && last.0 + last.1 == block_offset
+                {
+                    last.1 += block_len;
+                } else {
+                    ranges.push((block_offset, block_len));
+                }
+            }
+            pos += step;
+        }
+        offset += chunk_len as u64;
+    }
+
+    Ok(Some(FileBlockDiff {
+        ranges,
+        dirty_bytes,
+    }))
+}
+
 fn validate_memory_layer(
     layer: &MemoryLayerRef,
     expected_logical_bytes: u64,
@@ -4676,6 +5254,75 @@ fn validate_memory_layer(
     Ok(())
 }
 
+fn validate_disk_delta(
+    delta: &DiskDeltaRef,
+    expected_logical_bytes: u64,
+) -> Result<(), StorageError> {
+    if delta.block_bytes == 0 {
+        return Err(StorageError::Backend(
+            "disk delta block_bytes must be non-zero".into(),
+        ));
+    }
+    if delta.logical_bytes != expected_logical_bytes {
+        return Err(StorageError::Backend(format!(
+            "disk delta logical length {} does not match base layer length {expected_logical_bytes}",
+            delta.logical_bytes
+        )));
+    }
+    match &delta.packed_blob {
+        None => {
+            if !delta.extents.is_empty() {
+                return Err(StorageError::Backend(
+                    "disk delta has extents without packed_blob".into(),
+                ));
+            }
+        }
+        Some(packed) => {
+            if delta.extents.is_empty() {
+                return Err(StorageError::Backend(
+                    "disk delta has packed_blob without extents".into(),
+                ));
+            }
+            let mut prev_end = 0_u64;
+            for extent in &delta.extents {
+                if extent.length_bytes == 0 {
+                    return Err(StorageError::Backend(
+                        "disk delta extent length must be non-zero".into(),
+                    ));
+                }
+                if extent.offset_bytes < prev_end {
+                    return Err(StorageError::Backend(
+                        "disk delta extents must be sorted and non-overlapping".into(),
+                    ));
+                }
+                let logical_end = extent
+                    .offset_bytes
+                    .checked_add(extent.length_bytes)
+                    .ok_or_else(|| StorageError::Backend("disk delta offset overflow".into()))?;
+                if logical_end > delta.logical_bytes {
+                    return Err(StorageError::Backend(
+                        "disk delta extent extends past logical disk length".into(),
+                    ));
+                }
+                let blob_end = extent
+                    .blob_offset_bytes
+                    .checked_add(extent.length_bytes)
+                    .ok_or_else(|| {
+                        StorageError::Backend("disk delta blob offset overflow".into())
+                    })?;
+                if blob_end > packed.bytes {
+                    return Err(StorageError::Backend(format!(
+                        "disk delta blob slice [{}..{blob_end}) exceeds packed blob length {}",
+                        extent.blob_offset_bytes, packed.bytes
+                    )));
+                }
+                prev_end = logical_end;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn manifest_digests(manifest: &CheckpointManifest) -> Vec<Digest> {
     let mut digests = vec![
         manifest.base_layer.digest.clone(),
@@ -4683,6 +5330,13 @@ fn manifest_digests(manifest: &CheckpointManifest) -> Vec<Digest> {
         manifest.vm_state.digest.clone(),
         manifest.memory.digest.clone(),
     ];
+    if let Some(packed) = manifest
+        .writable_delta
+        .as_ref()
+        .and_then(|delta| delta.packed_blob.as_ref())
+    {
+        digests.push(packed.digest.clone());
+    }
     for layer in &manifest.memory_layers {
         if let Some(packed) = &layer.packed_blob {
             digests.push(packed.digest.clone());
@@ -4706,6 +5360,10 @@ fn validate_manifest(
         || manifest.checkpoint_id != checkpoint_id
     {
         return Err(StorageError::InvalidManifest(path.to_owned()));
+    }
+    if let Some(delta) = &manifest.writable_delta {
+        validate_disk_delta(delta, manifest.base_layer.bytes)
+            .map_err(|_| StorageError::InvalidManifest(path.to_owned()))?;
     }
     for layer in &manifest.memory_layers {
         validate_memory_layer(layer, manifest.memory.bytes)
@@ -5153,6 +5811,7 @@ mod tests {
             checkpoint_id: "checkpoint-1".into(),
             base_layer: first.clone(),
             writable_layer: first.clone(),
+            writable_delta: None,
             vm_state: first.clone(),
             memory: first,
             memory_layers: Vec::new(),
@@ -5194,6 +5853,7 @@ mod tests {
             checkpoint_id: "checkpoint-duplicates".into(),
             base_layer: second_blob.clone(),
             writable_layer: second_blob.clone(),
+            writable_delta: None,
             vm_state: second_blob.clone(),
             memory: second_blob,
             memory_layers: Vec::new(),
@@ -5606,6 +6266,7 @@ mod tests {
             checkpoint_id: "checkpoint-1".into(),
             base_layer: blob.clone(),
             writable_layer: blob.clone(),
+            writable_delta: None,
             vm_state: blob.clone(),
             memory: blob,
             memory_layers: Vec::new(),
@@ -6201,7 +6862,26 @@ mod tests {
         mutate_in_place(&restored.writable_rootfs, &[(0, b"CHILD-ROOTFS-MUTATION")]);
 
         assert_cas_blob_intact(&store, &manifest.memory, &original_memory);
-        assert_cas_blob_intact(&store, &manifest.writable_layer, &committed_writable);
+        assert_cas_blob_intact(&store, &manifest.base_layer, &original_base);
+        assert_eq!(manifest.writable_layer, manifest.base_layer);
+        let packed_disk_delta = manifest
+            .writable_delta
+            .as_ref()
+            .and_then(|delta| delta.packed_blob.as_ref())
+            .expect("small rootfs mutation should emit a disk delta packed blob");
+        assert_eq!(
+            store
+                .verify(&packed_disk_delta.digest)
+                .expect("packed disk delta CAS blob stays intact"),
+            *packed_disk_delta
+        );
+        let re_restored = store
+            .restore_checkpoint_as("sandbox-child-2", "sandbox-a", "checkpoint-1")
+            .expect("re-restore checkpoint after child mutation");
+        assert_eq!(
+            fs::read(&re_restored.writable_rootfs).expect("read re-restored rootfs"),
+            committed_writable
+        );
 
         // Verify copy_atomic leaves no temp file behind when source is missing.
         let err_dir = directory.path.join("copy-err");
@@ -7621,5 +8301,802 @@ mod tests {
             .read_at(0, &mut via_empty_view)
             .expect("read empty layer view");
         assert_eq!(via_empty_view, expected);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn disk_delta_zero_dirty_and_partial_dirty_round_trips_and_skips_full_upload() {
+        const DISK_BYTES: usize = 1024 * 1024;
+        const BLOCK: usize = DISK_DELTA_BLOCK_BYTES as usize;
+        const MEM_BYTES: usize = 256 * 1024;
+
+        let directory = TestDirectory::new("disk-delta-roundtrip");
+        let remote = UploadTrackingObjectStore::new(directory.path.join("remote"));
+        let backend =
+            Arc::new(ObjectArtifactBackend::new(remote.clone()).with_positive_existence_cache());
+        let writer = LayerStore::with_backend(
+            directory.path.join("writer"),
+            LayerStoreConfig::default(),
+            backend.clone(),
+        );
+
+        let mut rng = Xorshift64::new(0xD15C_DE17_A001);
+        let mut base_disk = vec![0_u8; DISK_BYTES];
+        rng.fill_bytes(&mut base_disk);
+        let base = writer.put_bytes(&base_disk).expect("publish base rootfs");
+        assert_eq!(remote.blob_puts.load(AtomicOrdering::SeqCst), 1);
+        assert!(
+            remote
+                .uploaded_keys
+                .pin()
+                .contains_key(&blob_key(&base.digest))
+        );
+
+        let writable = writer
+            .create_writable_layer("sb-disk", &base.digest)
+            .expect("create writable rootfs");
+        let mut base_mem = vec![0_u8; MEM_BYTES];
+        rng.fill_bytes(&mut base_mem);
+        let snap0 = directory.path.join("snap-0");
+        let mem0 = directory.path.join("mem-0");
+        fs::write(&snap0, b"vm-state-0").expect("write snap 0");
+        fs::write(&mem0, &base_mem).expect("write mem 0");
+
+        // 1. Zero-dirty checkpoint: base rootfs is NOT re-uploaded, packed_blob is None.
+        remote.reset_uploads();
+        let cp_zero = writer
+            .commit_checkpoint(
+                "sb-disk",
+                "cp-zero",
+                &base.digest,
+                &writable.path,
+                &snap0,
+                &mem0,
+            )
+            .expect("commit zero-dirty checkpoint");
+        assert_eq!(cp_zero.writable_layer, base);
+        let zero_delta = cp_zero
+            .writable_delta
+            .as_ref()
+            .expect("zero-dirty checkpoint must record writable_delta");
+        assert_eq!(zero_delta.logical_bytes, DISK_BYTES as u64);
+        assert_eq!(zero_delta.block_bytes, DISK_DELTA_BLOCK_BYTES);
+        assert!(zero_delta.packed_blob.is_none());
+        assert_eq!(zero_delta.extents.len(), 0);
+        assert_eq!(disk_delta_stats(&cp_zero), (0, DISK_BYTES as u64));
+        assert!(
+            !remote
+                .uploaded_keys
+                .pin()
+                .contains_key(&blob_key(&base.digest)),
+            "base rootfs must not be re-uploaded on zero-dirty checkpoint"
+        );
+        assert_eq!(
+            remote.blob_puts.load(AtomicOrdering::SeqCst),
+            2,
+            "only vm_state and base memory should upload on zero-dirty checkpoint"
+        );
+
+        // 2. Partial-dirty (~2.7%, 7 blocks across 4 extents, including coalescing across
+        //    the 64 KiB comparison chunk boundary at offset 512 KiB).
+        let mut expected_cp2 = base_disk.clone();
+        let dirty_ranges_cp2: &[(usize, usize)] = &[
+            (0, 2 * BLOCK),           // blocks 0..2 -> coalesced 8 KiB
+            (17 * BLOCK, BLOCK),      // block 17 -> 4 KiB
+            (127 * BLOCK, 3 * BLOCK), // blocks 127..130 -> straddles 512 KiB chunk boundary
+            (255 * BLOCK, BLOCK),     // last block -> 4 KiB
+        ];
+        for &(offset, len) in dirty_ranges_cp2 {
+            let mut patch = vec![0_u8; len];
+            rng.fill_bytes(&mut patch);
+            patch[0] = base_disk[offset].wrapping_add(1);
+            for block_off in (0..len).step_by(BLOCK) {
+                patch[block_off] = base_disk[offset + block_off].wrapping_add(1);
+            }
+            expected_cp2[offset..offset + len].copy_from_slice(&patch);
+            mutate_in_place(&writable.path, &[(offset as u64, &patch)]);
+        }
+
+        let snap1 = directory.path.join("snap-1");
+        let diff_mem1 = directory.path.join("diff-mem-1");
+        fs::write(&snap1, b"vm-state-1").expect("write snap 1");
+        let mem_patch = vec![0x55_u8; 4096];
+        write_sparse_diff_file(&diff_mem1, MEM_BYTES as u64, &[(4096, &mem_patch)]);
+
+        remote.reset_uploads();
+        let cp_partial = writer
+            .commit_incremental_checkpoint(
+                "sb-disk",
+                "cp-partial",
+                "sb-disk",
+                "cp-zero",
+                &base.digest,
+                &writable.path,
+                &snap1,
+                &diff_mem1,
+            )
+            .expect("commit partial-dirty incremental checkpoint");
+        assert_eq!(cp_partial.writable_layer, base);
+        let partial_delta = cp_partial
+            .writable_delta
+            .as_ref()
+            .expect("partial-dirty checkpoint must emit writable_delta");
+        assert_eq!(partial_delta.logical_bytes, DISK_BYTES as u64);
+        assert_eq!(partial_delta.block_bytes, DISK_DELTA_BLOCK_BYTES);
+        assert_eq!(partial_delta.extents.len(), 4);
+        assert_eq!(partial_delta.extents[0].offset_bytes, 0);
+        assert_eq!(partial_delta.extents[0].length_bytes, (2 * BLOCK) as u64);
+        assert_eq!(partial_delta.extents[0].blob_offset_bytes, 0);
+        assert_eq!(partial_delta.extents[1].offset_bytes, (17 * BLOCK) as u64);
+        assert_eq!(partial_delta.extents[1].length_bytes, BLOCK as u64);
+        assert_eq!(
+            partial_delta.extents[1].blob_offset_bytes,
+            (2 * BLOCK) as u64
+        );
+        assert_eq!(partial_delta.extents[2].offset_bytes, (127 * BLOCK) as u64);
+        assert_eq!(partial_delta.extents[2].length_bytes, (3 * BLOCK) as u64);
+        assert_eq!(
+            partial_delta.extents[2].blob_offset_bytes,
+            (3 * BLOCK) as u64
+        );
+        assert_eq!(partial_delta.extents[3].offset_bytes, (255 * BLOCK) as u64);
+        assert_eq!(partial_delta.extents[3].length_bytes, BLOCK as u64);
+        assert_eq!(
+            partial_delta.extents[3].blob_offset_bytes,
+            (6 * BLOCK) as u64
+        );
+        let partial_packed = partial_delta
+            .packed_blob
+            .as_ref()
+            .expect("partial disk delta must have packed_blob");
+        assert_eq!(partial_packed.bytes, (7 * BLOCK) as u64);
+        assert_eq!(
+            disk_delta_stats(&cp_partial),
+            ((7 * BLOCK) as u64, DISK_BYTES as u64)
+        );
+        {
+            let uploaded = remote.uploaded_keys.pin();
+            assert!(
+                !uploaded.contains_key(&blob_key(&base.digest)),
+                "base rootfs must NEVER be re-uploaded on partial-dirty checkpoint"
+            );
+            assert!(uploaded.contains_key(&blob_key(&partial_packed.digest)));
+        }
+        assert_eq!(
+            remote.blob_puts.load(AtomicOrdering::SeqCst),
+            3,
+            "expected only vm_state + packed memory delta + packed disk delta uploads"
+        );
+
+        // 3. Revert previously dirty blocks (0..2 and 255) back to exact base bytes,
+        //    and dirty one new block (64).
+        let mut expected_cp3 = expected_cp2.clone();
+        expected_cp3[0..2 * BLOCK].copy_from_slice(&base_disk[0..2 * BLOCK]);
+        expected_cp3[255 * BLOCK..256 * BLOCK]
+            .copy_from_slice(&base_disk[255 * BLOCK..256 * BLOCK]);
+        let mut block64_patch = vec![0_u8; BLOCK];
+        rng.fill_bytes(&mut block64_patch);
+        block64_patch[0] = base_disk[64 * BLOCK].wrapping_add(7);
+        expected_cp3[64 * BLOCK..65 * BLOCK].copy_from_slice(&block64_patch);
+        mutate_in_place(
+            &writable.path,
+            &[
+                (0, &base_disk[0..2 * BLOCK]),
+                ((255 * BLOCK) as u64, &base_disk[255 * BLOCK..256 * BLOCK]),
+                ((64 * BLOCK) as u64, &block64_patch),
+            ],
+        );
+
+        let snap2 = directory.path.join("snap-2");
+        fs::write(&snap2, b"vm-state-2").expect("write snap 2");
+        remote.reset_uploads();
+        let cp_reverted = writer
+            .commit_checkpoint(
+                "sb-disk",
+                "cp-reverted",
+                &base.digest,
+                &writable.path,
+                &snap2,
+                &mem0,
+            )
+            .expect("commit checkpoint after reverting dirty blocks");
+        let reverted_delta = cp_reverted
+            .writable_delta
+            .as_ref()
+            .expect("reverted checkpoint must emit writable_delta");
+        assert_eq!(
+            disk_delta_stats(&cp_reverted),
+            ((5 * BLOCK) as u64, DISK_BYTES as u64)
+        );
+        let reverted_packed = reverted_delta
+            .packed_blob
+            .as_ref()
+            .expect("reverted disk delta packed blob");
+        assert_eq!(reverted_packed.bytes, (5 * BLOCK) as u64);
+        assert!(
+            !remote
+                .uploaded_keys
+                .pin()
+                .contains_key(&blob_key(&base.digest))
+        );
+        assert!(
+            remote
+                .uploaded_keys
+                .pin()
+                .contains_key(&blob_key(&reverted_packed.digest))
+        );
+
+        // Restore all three checkpoints on a fresh reader node sharing only remote.
+        let reader = LayerStore::with_backend(
+            directory.path.join("reader"),
+            LayerStoreConfig::default(),
+            backend,
+        );
+        let r_zero = reader
+            .restore_checkpoint_as("restore-zero", "sb-disk", "cp-zero")
+            .expect("restore zero-dirty checkpoint");
+        assert_eq!(
+            fs::read(&r_zero.writable_rootfs).expect("read restored zero rootfs"),
+            base_disk
+        );
+        // Materialized writable rootfs must be writable in-place.
+        mutate_in_place(&r_zero.writable_rootfs, &[(0, b"WRITABLE-CHECK")]);
+
+        let r_partial = reader
+            .restore_checkpoint_as("restore-partial", "sb-disk", "cp-partial")
+            .expect("restore partial-dirty checkpoint");
+        assert_eq!(
+            fs::read(&r_partial.writable_rootfs).expect("read restored partial rootfs"),
+            expected_cp2
+        );
+
+        let r_reverted = reader
+            .restore_checkpoint_as("restore-reverted", "sb-disk", "cp-reverted")
+            .expect("restore reverted-blocks checkpoint");
+        assert_eq!(
+            fs::read(&r_reverted.writable_rootfs).expect("read restored reverted rootfs"),
+            expected_cp3
+        );
+
+        // Both local and remote GC must retain disk delta packed blobs.
+        let local_gc = writer
+            .gc(SystemTime::now() + Duration::from_secs(301))
+            .expect("local gc");
+        assert_eq!(local_gc.deleted_blobs, 0);
+        let remote_gc = reader.gc_remote().expect("remote gc");
+        assert_eq!(remote_gc.deleted_blobs, 0);
+        assert_eq!(
+            writer
+                .verify(&partial_packed.digest)
+                .expect("partial disk delta retained"),
+            *partial_packed
+        );
+        assert_eq!(
+            writer
+                .verify(&reverted_packed.digest)
+                .expect("reverted disk delta retained"),
+            *reverted_packed
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn disk_delta_corrupt_packed_blob_fails_closed() {
+        const DISK_BYTES: usize = 256 * 1024;
+        const BLOCK: usize = DISK_DELTA_BLOCK_BYTES as usize;
+
+        let directory = TestDirectory::new("disk-delta-corrupt");
+        let store = LayerStore::new(&directory.path);
+        let base_disk = vec![0x2A_u8; DISK_BYTES];
+        let base = store.put_bytes(&base_disk).expect("put base disk");
+        let writable = store
+            .create_writable_layer("sb-corrupt", &base.digest)
+            .expect("create writable");
+        mutate_in_place(
+            &writable.path,
+            &[
+                (BLOCK as u64, &vec![0x99_u8; BLOCK]),
+                ((10 * BLOCK) as u64, &vec![0x77_u8; 2 * BLOCK]),
+            ],
+        );
+        let snap = directory.path.join("snap");
+        let mem = directory.path.join("mem");
+        fs::write(&snap, b"vm-state").expect("write snap");
+        fs::write(&mem, b"guest-mem").expect("write mem");
+        let manifest = store
+            .commit_checkpoint(
+                "sb-corrupt",
+                "cp-1",
+                &base.digest,
+                &writable.path,
+                &snap,
+                &mem,
+            )
+            .expect("commit disk delta checkpoint");
+        let delta = manifest
+            .writable_delta
+            .as_ref()
+            .expect("writable_delta present");
+        let packed = delta
+            .packed_blob
+            .as_ref()
+            .expect("packed_blob present")
+            .clone();
+
+        // Validate malformed disk delta manifests fail closed on load.
+        let invalid_cases: Vec<(&str, DiskDeltaRef)> = vec![
+            (
+                "cp-bad-block",
+                DiskDeltaRef {
+                    block_bytes: 0,
+                    ..delta.clone()
+                },
+            ),
+            (
+                "cp-bad-logical",
+                DiskDeltaRef {
+                    logical_bytes: DISK_BYTES as u64 + 4096,
+                    ..delta.clone()
+                },
+            ),
+            (
+                "cp-packed-empty-extents",
+                DiskDeltaRef {
+                    extents: Vec::new(),
+                    ..delta.clone()
+                },
+            ),
+            (
+                "cp-none-nonempty-extents",
+                DiskDeltaRef {
+                    packed_blob: None,
+                    ..delta.clone()
+                },
+            ),
+            (
+                "cp-unsorted-extents",
+                DiskDeltaRef {
+                    extents: vec![delta.extents[1].clone(), delta.extents[0].clone()],
+                    ..delta.clone()
+                },
+            ),
+            (
+                "cp-overlapping-extents",
+                DiskDeltaRef {
+                    extents: vec![
+                        DiskDeltaExtent {
+                            offset_bytes: 0,
+                            length_bytes: (2 * BLOCK) as u64,
+                            blob_offset_bytes: 0,
+                        },
+                        DiskDeltaExtent {
+                            offset_bytes: BLOCK as u64,
+                            length_bytes: BLOCK as u64,
+                            blob_offset_bytes: (2 * BLOCK) as u64,
+                        },
+                    ],
+                    ..delta.clone()
+                },
+            ),
+            (
+                "cp-oob-blob-offset",
+                DiskDeltaRef {
+                    extents: vec![DiskDeltaExtent {
+                        offset_bytes: 0,
+                        length_bytes: BLOCK as u64,
+                        blob_offset_bytes: packed.bytes,
+                    }],
+                    ..delta.clone()
+                },
+            ),
+        ];
+        for (cp_id, bad_delta) in invalid_cases {
+            let mut bad_manifest = manifest.clone();
+            bad_manifest.checkpoint_id = cp_id.into();
+            bad_manifest.writable_delta = Some(bad_delta);
+            write_atomic(
+                &store.manifest_path("sb-corrupt", cp_id),
+                &serde_json::to_vec_pretty(&bad_manifest).expect("encode bad manifest"),
+            )
+            .expect("write bad manifest");
+            assert!(
+                matches!(
+                    store.load_checkpoint("sb-corrupt", cp_id),
+                    Err(StorageError::InvalidManifest(_))
+                ),
+                "malformed disk delta manifest {cp_id} must be rejected"
+            );
+        }
+
+        // Flip 1 byte in the disk delta CAS blob on disk -> restore must fail closed with CorruptBlob.
+        let packed_path = store.object_path(&packed.digest);
+        let mut tampered = fs::read(&packed_path).expect("read disk delta blob");
+        tampered[0] ^= 0x01;
+        fs::write(&packed_path, &tampered).expect("write tampered disk delta blob");
+
+        assert!(matches!(
+            store.prepare_checkpoint_as("owner-corrupt-1", "sb-corrupt", "cp-1"),
+            Err(StorageError::CorruptBlob { .. })
+        ));
+        assert!(matches!(
+            store.restore_checkpoint_as("owner-corrupt-2", "sb-corrupt", "cp-1"),
+            Err(StorageError::CorruptBlob { .. })
+        ));
+    }
+
+    #[test]
+    fn disk_delta_falls_back_to_full_when_over_half_dirty() {
+        const DISK_BYTES: usize = 256 * 1024;
+        const BLOCK: usize = DISK_DELTA_BLOCK_BYTES as usize;
+
+        let directory = TestDirectory::new("disk-delta-fallback");
+        let store = LayerStore::new(&directory.path);
+        let base_disk = vec![0x10_u8; DISK_BYTES];
+        let base = store.put_bytes(&base_disk).expect("put base");
+        let writable = store
+            .create_writable_layer("sb-fallback", &base.digest)
+            .expect("create writable");
+        let snap = directory.path.join("snap");
+        let mem = directory.path.join("mem");
+        fs::write(&snap, b"vm-state").expect("write snap");
+        fs::write(&mem, b"guest-mem").expect("write mem");
+
+        // Exactly 50% dirty (32 of 64 blocks = 128 KiB): still uses disk delta.
+        let half_patch = vec![0xAA_u8; 32 * BLOCK];
+        mutate_in_place(&writable.path, &[(0, &half_patch)]);
+        let expected_half = fs::read(&writable.path).expect("read half-dirty");
+        let cp_half = store
+            .commit_checkpoint(
+                "sb-fallback",
+                "cp-half",
+                &base.digest,
+                &writable.path,
+                &snap,
+                &mem,
+            )
+            .expect("commit 50% dirty checkpoint");
+        assert!(cp_half.writable_delta.is_some());
+        assert_eq!(cp_half.writable_layer, base);
+        assert_eq!(
+            disk_delta_stats(&cp_half),
+            ((32 * BLOCK) as u64, DISK_BYTES as u64)
+        );
+        let restored_half = store
+            .restore_checkpoint_as("restore-half", "sb-fallback", "cp-half")
+            .expect("restore 50% dirty checkpoint");
+        assert_eq!(
+            fs::read(&restored_half.writable_rootfs).expect("read restored half"),
+            expected_half
+        );
+
+        // Over 50% dirty (33 of 64 blocks = 132 KiB): must fall back to full writable blob.
+        let one_more_block = vec![0xBB_u8; BLOCK];
+        mutate_in_place(&writable.path, &[((32 * BLOCK) as u64, &one_more_block)]);
+        let expected_over = fs::read(&writable.path).expect("read over-half-dirty");
+        let cp_over = store
+            .commit_checkpoint(
+                "sb-fallback",
+                "cp-over-half",
+                &base.digest,
+                &writable.path,
+                &snap,
+                &mem,
+            )
+            .expect("commit >50% dirty checkpoint");
+        assert!(cp_over.writable_delta.is_none());
+        assert_ne!(cp_over.writable_layer.digest, base.digest);
+        assert_eq!(cp_over.writable_layer.bytes, DISK_BYTES as u64);
+        assert_eq!(
+            disk_delta_stats(&cp_over),
+            (DISK_BYTES as u64, DISK_BYTES as u64)
+        );
+        let restored_over = store
+            .restore_checkpoint_as("restore-over", "sb-fallback", "cp-over-half")
+            .expect("restore >50% dirty checkpoint");
+        assert_eq!(
+            fs::read(&restored_over.writable_rootfs).expect("read restored over"),
+            expected_over
+        );
+
+        // Size mismatch: must also fall back to full writable blob.
+        let mut extended = expected_over;
+        extended.extend_from_slice(&vec![0xCC_u8; BLOCK]);
+        fs::write(&writable.path, &extended).expect("write extended writable");
+        let cp_resized = store
+            .commit_checkpoint(
+                "sb-fallback",
+                "cp-resized",
+                &base.digest,
+                &writable.path,
+                &snap,
+                &mem,
+            )
+            .expect("commit resized checkpoint");
+        assert!(cp_resized.writable_delta.is_none());
+        assert_eq!(
+            disk_delta_stats(&cp_resized),
+            (extended.len() as u64, extended.len() as u64)
+        );
+        let restored_resized = store
+            .restore_checkpoint_as("restore-resized", "sb-fallback", "cp-resized")
+            .expect("restore resized checkpoint");
+        assert_eq!(
+            fs::read(&restored_resized.writable_rootfs).expect("read restored resized"),
+            extended
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn memory_layer_auto_compaction_and_explicit_compact_preserve_exact_bytes() {
+        const MEM_BYTES: usize = 1024 * 1024;
+        const BLOCK: usize = 16 * 1024;
+        const PAGE: usize = 4096;
+
+        let directory = TestDirectory::new("memory-compaction");
+        let remote = UploadTrackingObjectStore::new(directory.path.join("remote"));
+        let backend =
+            Arc::new(ObjectArtifactBackend::new(remote.clone()).with_positive_existence_cache());
+        let writer = LayerStore::with_backend(
+            directory.path.join("writer"),
+            LayerStoreConfig::default(),
+            backend.clone(),
+        )
+        .with_max_memory_layers(Some(3));
+
+        let base = writer
+            .put_bytes(&vec![0x33_u8; 64 * 1024])
+            .expect("put base rootfs");
+        let writable = writer
+            .create_writable_layer("sb-compact", &base.digest)
+            .expect("create writable");
+
+        let mut rng = Xorshift64::new(0xC000_0AC7_5EED);
+        let mut expected = vec![0_u8; MEM_BYTES];
+        rng.fill_bytes(&mut expected);
+        expected[2 * BLOCK..3 * BLOCK].fill(0);
+        expected[40 * BLOCK..42 * BLOCK].fill(0);
+
+        let snap0 = directory.path.join("snap-0");
+        let mem0 = directory.path.join("mem-0");
+        fs::write(&snap0, b"vm-0").expect("write snap 0");
+        fs::write(&mem0, &expected).expect("write base mem");
+        let cp0 = writer
+            .commit_checkpoint(
+                "sb-compact",
+                "cp-0",
+                &base.digest,
+                &writable.path,
+                &snap0,
+                &mem0,
+            )
+            .expect("commit base checkpoint");
+        assert_eq!(cp0.memory_layers.len(), 0);
+
+        let mut oracles: Vec<(String, CheckpointManifest, Vec<u8>)> =
+            vec![("cp-0".into(), cp0.clone(), expected.clone())];
+
+        let generation_plans: [Vec<(usize, usize, bool)>; 5] = [
+            // Gen 1: 1 layer
+            vec![
+                (0, 2 * BLOCK, false),
+                (10 * BLOCK, 4 * BLOCK, false),
+                (30 * BLOCK, BLOCK, true),
+            ],
+            // Gen 2: 2 layers (interior split + zero overwrite)
+            vec![
+                (11 * BLOCK, 2 * BLOCK, true),
+                (20 * BLOCK, 3 * BLOCK, false),
+                (40 * BLOCK, BLOCK, false),
+            ],
+            // Gen 3: 3 layers (at max_memory_layers = 3, stays layered)
+            vec![
+                (0, BLOCK, true),
+                (12 * BLOCK, BLOCK, false),
+                (22 * BLOCK, 2 * BLOCK, false),
+                (63 * BLOCK, BLOCK, false),
+            ],
+            // Gen 4: 4 > 3 -> triggers automatic compaction!
+            vec![
+                (19 * BLOCK, 4 * BLOCK, false),
+                (30 * BLOCK, BLOCK, false),
+                (50 * BLOCK, 2 * BLOCK, true),
+                (63 * BLOCK, BLOCK, true),
+            ],
+            // Gen 5: 1 layer on top of the compacted base from Gen 4
+            vec![
+                (5 * BLOCK, 2 * BLOCK, false),
+                (20 * BLOCK, BLOCK, true),
+                (62 * BLOCK, 2 * BLOCK, false),
+            ],
+        ];
+
+        let mut parent_id = String::from("cp-0");
+        for (idx, plan) in generation_plans.iter().enumerate() {
+            let gen_num = idx + 1;
+            let cp_id = format!("cp-{gen_num}");
+            let mut extents: Vec<(u64, Vec<u8>)> = Vec::with_capacity(plan.len());
+            for &(offset, len, is_zero) in plan {
+                let mut payload = vec![0_u8; len];
+                if !is_zero {
+                    rng.fill_bytes(&mut payload);
+                    for page in payload.chunks_mut(PAGE) {
+                        if page.iter().all(|&b| b == 0) {
+                            page[0] = 0xA5;
+                        }
+                    }
+                }
+                expected[offset..offset + len].copy_from_slice(&payload);
+                extents.push((offset as u64, payload));
+            }
+            let write_refs: Vec<(u64, &[u8])> = extents
+                .iter()
+                .map(|(off, data)| (*off, data.as_slice()))
+                .collect();
+            let diff_path = directory.path.join(format!("diff-{cp_id}.mem"));
+            write_sparse_diff_file(&diff_path, MEM_BYTES as u64, &write_refs);
+            let snap_path = directory.path.join(format!("snap-{cp_id}"));
+            fs::write(&snap_path, format!("vm-{gen_num}")).expect("write gen snap");
+
+            remote.reset_uploads();
+            let manifest = writer
+                .commit_incremental_checkpoint(
+                    "sb-compact",
+                    &cp_id,
+                    "sb-compact",
+                    &parent_id,
+                    &base.digest,
+                    &writable.path,
+                    &snap_path,
+                    &diff_path,
+                )
+                .expect("commit incremental generation");
+
+            match gen_num {
+                1..=3 => {
+                    assert_eq!(
+                        manifest.memory_layers.len(),
+                        gen_num,
+                        "gen {gen_num} must stay layered (<= max_memory_layers=3)"
+                    );
+                    assert_eq!(manifest.memory, cp0.memory);
+                }
+                4 => {
+                    assert!(
+                        manifest.memory_layers.is_empty(),
+                        "gen 4 must auto-compact to empty memory_layers"
+                    );
+                    assert_ne!(manifest.memory.digest, cp0.memory.digest);
+                    assert_eq!(manifest.memory.bytes, MEM_BYTES as u64);
+                    // Remote publication uploads the compacted base blob (and vm_state), not the uncompacted chain.
+                    let uploaded = remote.uploaded_keys.pin();
+                    assert!(uploaded.contains_key(&blob_key(&manifest.memory.digest)));
+                    assert_eq!(
+                        remote.blob_puts.load(AtomicOrdering::SeqCst),
+                        2,
+                        "auto-compacted gen 4 should upload only vm_state + compacted base memory"
+                    );
+                }
+                5 => {
+                    assert_eq!(
+                        manifest.memory_layers.len(),
+                        1,
+                        "gen 5 must add 1 layer on top of compacted gen 4 base"
+                    );
+                    assert_eq!(manifest.memory, oracles[4].1.memory);
+                }
+                _ => unreachable!(),
+            }
+
+            oracles.push((cp_id.clone(), manifest, expected.clone()));
+            parent_id = cp_id;
+        }
+
+        // Verify every generation 0..=5 matches its exact byte-for-byte oracle via both
+        // MemorySnapshotView (including MemoryReadKind per 4 KiB page) and restore_checkpoint.
+        let reader = LayerStore::with_backend(
+            directory.path.join("reader-all-gens"),
+            LayerStoreConfig::default(),
+            backend.clone(),
+        );
+        for (cp_id, manifest, oracle) in &oracles {
+            let view = writer
+                .open_memory_snapshot_view(manifest)
+                .expect("open view for generation");
+            assert_eq!(view.logical_bytes(), MEM_BYTES as u64);
+            let mut page_buf = vec![0_u8; PAGE];
+            for page_idx in 0..(MEM_BYTES / PAGE) {
+                let offset = page_idx * PAGE;
+                let kind = view
+                    .read_at(offset as u64, &mut page_buf)
+                    .expect("read page via view");
+                let expected_page = &oracle[offset..offset + PAGE];
+                assert_eq!(
+                    page_buf.as_slice(),
+                    expected_page,
+                    "{cp_id} view page mismatch at offset {offset}"
+                );
+                let expected_kind = if expected_page.iter().all(|&b| b == 0) {
+                    MemoryReadKind::Zero
+                } else {
+                    MemoryReadKind::Data
+                };
+                assert_eq!(
+                    kind, expected_kind,
+                    "{cp_id} read kind mismatch at {offset}"
+                );
+            }
+
+            let restored = reader
+                .restore_checkpoint_as(&format!("owner-{cp_id}"), "sb-compact", cp_id)
+                .expect("restore generation on fresh reader");
+            assert_eq!(
+                fs::read(&restored.memory_path).expect("read restored memory"),
+                *oracle,
+                "{cp_id} restore_checkpoint mismatch"
+            );
+        }
+
+        // Explicit compaction on cp-5 (1 layer -> 0 layers) and cp-3 (3 layers -> 0 layers).
+        let compacted_cp5 = writer
+            .compact_checkpoint("sb-compact", "cp-5")
+            .expect("explicitly compact cp-5");
+        assert_eq!(compacted_cp5.memory_layers.len(), 0);
+        assert_ne!(compacted_cp5.memory.digest, oracles[4].1.memory.digest);
+        // Calling compact_checkpoint again on an already-flat checkpoint is an immediate no-op.
+        let compacted_cp5_again = writer
+            .compact_checkpoint("sb-compact", "cp-5")
+            .expect("no-op compact on already compacted cp-5");
+        assert_eq!(compacted_cp5_again, compacted_cp5);
+
+        // Fresh reader fetches the updated compacted manifest from remote and restores bit-for-bit.
+        let fresh_reader = LayerStore::with_backend(
+            directory.path.join("reader-after-compact"),
+            LayerStoreConfig::default(),
+            backend,
+        );
+        let fetched_cp5 = fresh_reader
+            .load_checkpoint("sb-compact", "cp-5")
+            .expect("fetch compacted cp-5 manifest from remote");
+        assert_eq!(fetched_cp5.memory_layers.len(), 0);
+        assert_eq!(fetched_cp5, compacted_cp5);
+        let view_cp5 = fresh_reader
+            .open_memory_snapshot_view(&fetched_cp5)
+            .expect("open view on compacted cp-5");
+        let mut buf_cp5 = vec![0_u8; MEM_BYTES];
+        let _ = view_cp5
+            .read_at(0, &mut buf_cp5)
+            .expect("read compacted cp-5 via view");
+        assert_eq!(buf_cp5, oracles[5].2);
+        let restored_cp5 = fresh_reader
+            .restore_checkpoint_as("owner-cp5-compacted", "sb-compact", "cp-5")
+            .expect("restore compacted cp-5");
+        assert_eq!(
+            fs::read(&restored_cp5.memory_path).expect("read compacted cp-5 memory"),
+            oracles[5].2
+        );
+        // Compacted cp-5 can now also resolve read-only full memory directly.
+        let prepared_ro = fresh_reader
+            .prepare_checkpoint_as("owner-cp5-ro", "sb-compact", "cp-5")
+            .expect("prepare compacted cp-5 for readonly");
+        let ro_restored = fresh_reader
+            .resolve_prepared_full_memory_readonly(prepared_ro)
+            .expect("resolve compacted cp-5 readonly");
+        assert_eq!(
+            fs::read(&ro_restored.memory_path).expect("read readonly compacted memory"),
+            oracles[5].2
+        );
+
+        let compacted_cp3 = writer
+            .compact_checkpoint("sb-compact", "cp-3")
+            .expect("explicitly compact 3-layer cp-3");
+        assert_eq!(compacted_cp3.memory_layers.len(), 0);
+        let restored_cp3 = fresh_reader
+            .restore_checkpoint_as("owner-cp3-compacted", "sb-compact", "cp-3")
+            .expect("restore compacted cp-3");
+        assert_eq!(
+            fs::read(&restored_cp3.memory_path).expect("read compacted cp-3 memory"),
+            oracles[3].2
+        );
     }
 }

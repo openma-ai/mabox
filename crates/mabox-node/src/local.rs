@@ -497,6 +497,7 @@ impl LocalScaleHarness {
                             program: "/bin/true".to_owned(),
                             args: Vec::new(),
                             cwd: None,
+                            ..ExecRequest::default()
                         },
                     )
                     .map(|_| ()),

@@ -1,11 +1,12 @@
 //! Node-side lifecycle coordination for the first mabox vertical slice.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -21,10 +22,15 @@ use mabox_firecracker::{
     MemoryBackend, MemoryBackendType, SnapshotCreate, SnapshotLoad, SnapshotType, Vsock,
     VsockOverride,
 };
-use mabox_protocol::{Frame, Payload, read_frame, write_frame};
+use mabox_protocol::{DirEntry, Frame, Payload, read_frame, write_frame};
+use mabox_proxy::{
+    AuditCallback, EgressProxyPolicy, EgressProxyServer, IngressForwarderHandle,
+    MULTIPLEXED_INGRESS_VSOCK_PORT, ProxyAuditEvent, ProxyDecision, ProxyError, ProxySecretBinding,
+    ProxyServerHandle, ProxyStatsSnapshot,
+};
 use mabox_storage::{
-    ArtifactBackend, BlobRef, CheckpointManifest, Digest, LayerStore, MemoryReadKind,
-    MemorySnapshotView, StorageError,
+    ArtifactBackend, BlobRef, CheckpointManifest, DEFAULT_MAX_MEMORY_LAYERS, Digest, LayerStore,
+    MemoryReadKind, MemorySnapshotView, StorageError, disk_delta_stats,
 };
 use mabox_uffd::{
     DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer, UffdServerConfig,
@@ -48,6 +54,14 @@ pub use mabox_control::{
     RuntimeProfile as WorkloadRuntimeProfile,
 };
 pub use mabox_firecracker::{BalloonConfig, BalloonUpdate};
+pub use mabox_protocol::DirEntry as GuestDirEntry;
+pub use mabox_proxy::{
+    EgressProxyPolicy as RuntimeEgressProxyPolicy,
+    IngressForwarderHandle as RuntimeIngressForwarderHandle, IngressStatsSnapshot,
+    ProxyAuditEvent as RuntimeProxyAuditEvent, ProxyDecision as RuntimeProxyDecision,
+    ProxyError as RuntimeProxyError, ProxySecretBinding as RuntimeProxySecretBinding,
+    ProxyStatsSnapshot as RuntimeProxyStatsSnapshot,
+};
 pub use mabox_uffd::{
     UffdServerConfig as LazyUffdServerConfig, UffdStatsSnapshot as LazyUffdStatsSnapshot,
 };
@@ -63,6 +77,12 @@ const MAX_ROOTFS_CACHE_ENTRIES: usize = 1024;
 
 /// Default guest-agent vsock port used by the first runtime milestone.
 pub const GUEST_AGENT_PORT: u32 = 1024;
+/// Default Firecracker vsock port bound on the host for the built-in egress proxy.
+pub const GUEST_EGRESS_PROXY_PORT: u32 = 1025;
+/// Default Firecracker vsock port used for multiplexed guest ingress forwarding.
+pub const GUEST_INGRESS_PORT: u32 = MULTIPLEXED_INGRESS_VSOCK_PORT;
+/// Guest-local loopback HTTP/HTTPS proxy URL exposed by `mabox-guest-agent`.
+pub const GUEST_PROXY_ENV_URL: &str = "http://127.0.0.1:8118";
 
 /// Host capabilities relevant to the Firecracker node runtime.
 ///
@@ -675,12 +695,14 @@ pub struct LeaseStatus {
 }
 
 /// Command request sent to the guest agent.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ExecRequest {
     pub request_id: u64,
     pub program: String,
     pub args: Vec<String>,
     pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -849,7 +871,7 @@ where
 }
 
 /// Host configuration for the Firecracker runtime backend.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FirecrackerRuntimeConfig {
     pub firecracker_bin: PathBuf,
     pub kernel_image: PathBuf,
@@ -879,8 +901,50 @@ pub struct FirecrackerRuntimeConfig {
     pub uffd_lazy_memory: bool,
     /// Contiguous page prefetch batch size for `mabox-uffd` (`1..=64`).
     pub uffd_prefetch_pages: usize,
+    /// Maximum incremental memory layers retained before automatic compaction
+    /// (`None` disables automatic compaction; defaults to `Some(8)`).
+    pub max_memory_layers: Option<usize>,
+    /// Optional host-memory secret overrides (`secret_ref -> plaintext`) used
+    /// by the built-in `mabox-proxy` when resolving `SandboxPolicy.secrets`.
+    pub secret_overrides: BTreeMap<String, String>,
+    /// Optional additional upstream root CA PEM trusted by the built-in
+    /// `mabox-proxy` TLS MITM client.
+    pub proxy_extra_upstream_ca_pem: Option<String>,
+    /// Optional host-to-IP DNS overrides applied by the built-in `mabox-proxy`.
+    pub proxy_dns_overrides: BTreeMap<String, IpAddr>,
     /// Workload-aware microVM trimming profile catalog.
     pub profiles: ProfileCatalog,
+}
+
+impl fmt::Debug for FirecrackerRuntimeConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FirecrackerRuntimeConfig")
+            .field("firecracker_bin", &self.firecracker_bin)
+            .field("kernel_image", &self.kernel_image)
+            .field("state_dir", &self.state_dir)
+            .field("boot_args", &self.boot_args)
+            .field("startup_timeout", &self.startup_timeout)
+            .field("incremental_snapshots", &self.incremental_snapshots)
+            .field("evict_on_pause", &self.evict_on_pause)
+            .field("balloon", &self.balloon)
+            .field("lazy_memory_socket", &self.lazy_memory_socket)
+            .field("lazy_memory_timeout", &self.lazy_memory_timeout)
+            .field("uffd_lazy_memory", &self.uffd_lazy_memory)
+            .field("uffd_prefetch_pages", &self.uffd_prefetch_pages)
+            .field("max_memory_layers", &self.max_memory_layers)
+            .field(
+                "secret_overrides",
+                &format!("[{} redacted]", self.secret_overrides.len()),
+            )
+            .field(
+                "proxy_extra_upstream_ca_pem",
+                &self.proxy_extra_upstream_ca_pem.as_ref().map(|_| "[PEM]"),
+            )
+            .field("proxy_dns_overrides", &self.proxy_dns_overrides)
+            .field("profiles", &self.profiles)
+            .finish()
+    }
 }
 
 impl FirecrackerRuntimeConfig {
@@ -904,6 +968,10 @@ impl FirecrackerRuntimeConfig {
             lazy_memory_timeout: Duration::from_secs(1),
             uffd_lazy_memory: false,
             uffd_prefetch_pages: DEFAULT_PREFETCH_PAGES,
+            max_memory_layers: Some(DEFAULT_MAX_MEMORY_LAYERS),
+            secret_overrides: BTreeMap::new(),
+            proxy_extra_upstream_ca_pem: None,
+            proxy_dns_overrides: BTreeMap::new(),
             profiles: ProfileCatalog::builtin(),
         }
     }
@@ -949,6 +1017,8 @@ struct FirecrackerRecord {
     memory_file: Option<PathBuf>,
     owns_memory_file: bool,
     uffd_server: Option<UffdServerHandle>,
+    egress_proxy: Option<ProxyServerHandle>,
+    proxy_env: BTreeMap<String, String>,
     lazy_memory_provider: Option<UnixLazyMemoryProvider>,
     lazy_memory_lease: Option<LazyMemoryLease>,
     pid_path: PathBuf,
@@ -1025,8 +1095,10 @@ impl FirecrackerRuntime {
     /// Creates an empty Firecracker runtime backend.
     #[must_use]
     pub fn new(config: FirecrackerRuntimeConfig) -> Self {
+        let storage = LayerStore::new(config.state_dir.join("storage"))
+            .with_max_memory_layers(config.max_memory_layers);
         Self {
-            storage: LayerStore::new(config.state_dir.join("storage")),
+            storage,
             config,
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
@@ -1043,12 +1115,14 @@ impl FirecrackerRuntime {
         backend: Arc<dyn ArtifactBackend>,
     ) -> Self {
         let storage_root = config.state_dir.join("storage");
+        let storage = LayerStore::with_backend(
+            storage_root,
+            mabox_storage::LayerStoreConfig::default(),
+            backend,
+        )
+        .with_max_memory_layers(config.max_memory_layers);
         Self {
-            storage: LayerStore::with_backend(
-                storage_root,
-                mabox_storage::LayerStoreConfig::default(),
-                backend,
-            ),
+            storage,
             config,
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
@@ -1070,6 +1144,153 @@ impl FirecrackerRuntime {
             .get(id)
             .and_then(|record| record.uffd_server.as_ref())
             .map(UffdServerHandle::stats)
+    }
+
+    /// Returns a point-in-time snapshot of built-in `vsock` egress proxy counters
+    /// when the sandbox has an active proxy instance.
+    #[must_use]
+    pub fn proxy_stats(&self, id: &SandboxId) -> Option<ProxyStatsSnapshot> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.egress_proxy.as_ref())
+            .map(ProxyServerHandle::stats)
+    }
+
+    /// Returns the ephemeral PEM-encoded Root CA certificate for the sandbox's
+    /// built-in `mabox-proxy` TLS MITM server, when active.
+    #[must_use]
+    pub fn proxy_ca_cert_pem(&self, id: &SandboxId) -> Option<&str> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.egress_proxy.as_ref())
+            .map(ProxyServerHandle::ca_cert_pem)
+    }
+
+    /// Returns the host Unix domain socket path bound for Firecracker's
+    /// guest-to-host `vsock` egress proxy (`guest.vsock_1025`), when active.
+    #[must_use]
+    pub fn proxy_socket_path(&self, id: &SandboxId) -> Option<&Path> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.egress_proxy.as_ref())
+            .and_then(ProxyServerHandle::unix_socket_path)
+    }
+
+    /// Returns the host-injected environment variables (proxy URL and secret
+    /// placeholders, never plaintext secrets) merged into guest `exec` calls.
+    #[must_use]
+    pub fn proxy_env(&self, id: &SandboxId) -> Option<&BTreeMap<String, String>> {
+        self.sandboxes.get(id).map(|record| &record.proxy_env)
+    }
+
+    /// Opens a zero-lock host TCP-to-Firecracker-`vsock` multiplexed ingress
+    /// forwarder targeting `127.0.0.1:<guest_port>` inside a running sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::NotFound`] if the sandbox is not
+    /// running or [`FirecrackerRuntimeError::Proxy`] if the TCP listener cannot
+    /// be bound.
+    #[cfg(unix)]
+    pub fn open_ingress(
+        &self,
+        id: &SandboxId,
+        bind_addr: SocketAddr,
+        guest_port: u16,
+    ) -> Result<IngressForwarderHandle, FirecrackerRuntimeError> {
+        if !self.sandboxes.contains_key(id) {
+            return Err(FirecrackerRuntimeError::NotFound(id.clone()));
+        }
+        let vsock_path = self.sandbox_dir(id).join("guest.vsock");
+        IngressForwarderHandle::spawn_tcp_to_firecracker_vsock(
+            bind_addr,
+            vsock_path,
+            GUEST_INGRESS_PORT,
+            Some(guest_port),
+        )
+        .map_err(FirecrackerRuntimeError::Proxy)
+    }
+
+    /// Reads a file from a running sandbox via the native binary guest-agent
+    /// filesystem protocol (without spawning a shell).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is not running or the guest-agent call fails.
+    pub fn read_file(
+        &self,
+        id: &SandboxId,
+        request_id: u64,
+        path: impl Into<String>,
+        max_bytes: Option<u64>,
+    ) -> Result<GuestFileData, FirecrackerRuntimeError> {
+        self.sandboxes
+            .get(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
+            .guest_agent
+            .read_file(request_id, path, max_bytes)
+            .map_err(FirecrackerRuntimeError::Guest)
+    }
+
+    /// Writes a file inside a running sandbox via the native binary guest-agent
+    /// filesystem protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is not running or the guest-agent call fails.
+    pub fn write_file(
+        &self,
+        id: &SandboxId,
+        request_id: u64,
+        path: impl Into<String>,
+        data: Vec<u8>,
+        mode: Option<u32>,
+        create_parents: bool,
+    ) -> Result<u64, FirecrackerRuntimeError> {
+        self.sandboxes
+            .get(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
+            .guest_agent
+            .write_file(request_id, path, data, mode, create_parents)
+            .map_err(FirecrackerRuntimeError::Guest)
+    }
+
+    /// Queries metadata for a path inside a running sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is not running or the guest-agent call fails.
+    pub fn stat_path(
+        &self,
+        id: &SandboxId,
+        request_id: u64,
+        path: impl Into<String>,
+    ) -> Result<GuestPathStat, FirecrackerRuntimeError> {
+        self.sandboxes
+            .get(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
+            .guest_agent
+            .stat_path(request_id, path)
+            .map_err(FirecrackerRuntimeError::Guest)
+    }
+
+    /// Lists directory entries inside a running sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is not running or the guest-agent call fails.
+    pub fn list_dir(
+        &self,
+        id: &SandboxId,
+        request_id: u64,
+        path: impl Into<String>,
+    ) -> Result<Vec<GuestDirEntry>, FirecrackerRuntimeError> {
+        self.sandboxes
+            .get(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
+            .guest_agent
+            .list_dir(request_id, path)
+            .map_err(FirecrackerRuntimeError::Guest)
     }
 
     fn resolve_vm_settings(&self, policy: &SandboxPolicy) -> EffectiveVmSettings {
@@ -1221,6 +1442,10 @@ impl FirecrackerRuntime {
             emit_uffd_stats(id.as_str(), "evict_on_pause", uffd.stats());
             uffd.shutdown();
         }
+        if let Some(mut proxy) = record.egress_proxy.take() {
+            emit_proxy_stats(id.as_str(), "evict_on_pause", proxy.stats());
+            proxy.shutdown();
+        }
         if let (Some(provider), Some(lease)) = (
             record.lazy_memory_provider.as_ref(),
             record.lazy_memory_lease.as_ref(),
@@ -1235,6 +1460,10 @@ impl FirecrackerRuntime {
         let sandbox_dir = self.sandbox_dir(id);
         let _ = remove_file_if_exists(&record.socket_path);
         let _ = remove_file_if_exists(&sandbox_dir.join("guest.vsock"));
+        let _ = remove_file_if_exists(
+            &sandbox_dir.join(format!("guest.vsock_{GUEST_EGRESS_PROXY_PORT}")),
+        );
+        let _ = remove_file_if_exists(&sandbox_dir.join("proxy-ca.pem"));
         if record.owns_memory_file
             && let Some(memory_file) = &record.memory_file
         {
@@ -1283,30 +1512,191 @@ impl FirecrackerRuntime {
         let _ = fs::remove_file(socket_path);
     }
 
+    fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
+        !policy.secrets.is_empty()
+            || !policy.network.allowed_hosts.is_empty()
+            || !policy.network.blocked_hosts.is_empty()
+    }
+
+    fn resolve_secret_ref(&self, secret_ref: &str) -> Result<String, FirecrackerRuntimeError> {
+        if let Some(value) = self.config.secret_overrides.get(secret_ref) {
+            if value.is_empty() {
+                return Err(FirecrackerRuntimeError::Policy(format!(
+                    "secret override for {secret_ref} must not be empty"
+                )));
+            }
+            return Ok(value.clone());
+        }
+        if let Some(var_name) = secret_ref.strip_prefix("env://") {
+            if var_name.is_empty()
+                || var_name
+                    .bytes()
+                    .any(|byte| byte == b'=' || byte == 0 || byte.is_ascii_control())
+            {
+                return Err(FirecrackerRuntimeError::Policy(format!(
+                    "invalid env secret_ref: {secret_ref}"
+                )));
+            }
+            let value = std::env::var(var_name).map_err(|_| {
+                FirecrackerRuntimeError::Policy(format!(
+                    "required secret environment variable {var_name} is not set on node"
+                ))
+            })?;
+            if value.is_empty() {
+                return Err(FirecrackerRuntimeError::Policy(format!(
+                    "required secret environment variable {var_name} is empty on node"
+                )));
+            }
+            return Ok(value);
+        }
+        if let Some(raw_path) = secret_ref.strip_prefix("file://") {
+            let path = Path::new(raw_path);
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir))
+            {
+                return Err(FirecrackerRuntimeError::Policy(format!(
+                    "file secret_ref must be a clean absolute path: {secret_ref}"
+                )));
+            }
+            let raw = fs::read_to_string(path).map_err(|error| {
+                FirecrackerRuntimeError::Policy(format!(
+                    "failed to read secret file {raw_path}: {error}"
+                ))
+            })?;
+            let trimmed = raw.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                return Err(FirecrackerRuntimeError::Policy(format!(
+                    "secret file {raw_path} is empty"
+                )));
+            }
+            return Ok(trimmed.to_owned());
+        }
+        Err(FirecrackerRuntimeError::Policy(format!(
+            "unsupported secret_ref scheme: {secret_ref} (expected env:// or file://)"
+        )))
+    }
+
+    fn start_builtin_egress_proxy(
+        &self,
+        id: &SandboxId,
+        sandbox_dir: &Path,
+        policy: &SandboxPolicy,
+    ) -> Result<(Option<ProxyServerHandle>, BTreeMap<String, String>), FirecrackerRuntimeError>
+    {
+        if !Self::policy_uses_builtin_proxy(policy) {
+            return Ok((None, BTreeMap::new()));
+        }
+        let mut proxy_env = BTreeMap::new();
+        proxy_env.insert("HTTP_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("HTTPS_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("http_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("https_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
+        proxy_env.insert("no_proxy".to_owned(), "localhost,127.0.0.1".to_owned());
+
+        let mut proxy_secrets = Vec::with_capacity(policy.secrets.len());
+        for binding in &policy.secrets {
+            if binding.env_name.is_empty() || binding.placeholder.is_empty() {
+                return Err(FirecrackerRuntimeError::Policy(
+                    "secret binding requires non-empty env_name and placeholder".to_owned(),
+                ));
+            }
+            if binding.allowed_hosts.is_empty() {
+                return Err(FirecrackerRuntimeError::Policy(format!(
+                    "secret {} requires at least one allowed_host",
+                    binding.env_name
+                )));
+            }
+            let secret_value = self.resolve_secret_ref(&binding.secret_ref)?;
+            proxy_env.insert(binding.env_name.clone(), binding.placeholder.clone());
+            proxy_secrets.push(ProxySecretBinding {
+                env_name: binding.env_name.clone(),
+                placeholder: binding.placeholder.clone(),
+                allowed_hosts: binding.allowed_hosts.clone(),
+                secret_value,
+            });
+        }
+
+        let default_allow = policy.network.default_egress == mabox_control::NetworkAction::Allow
+            && policy.network.allowed_hosts.is_empty();
+        let proxy_policy = EgressProxyPolicy {
+            default_allow,
+            allowed_hosts: policy.network.allowed_hosts.clone(),
+            blocked_hosts: policy.network.blocked_hosts.clone(),
+            allow_private_ips: policy.network.allow_private_ips,
+            allow_plaintext_secret_injection: false,
+            mitm_all_allowed_https: false,
+            secrets: proxy_secrets,
+            extra_upstream_ca_pem: self.config.proxy_extra_upstream_ca_pem.clone(),
+            dns_overrides: self.config.proxy_dns_overrides.clone(),
+            ..EgressProxyPolicy::default()
+        };
+
+        let sandbox_name = id.as_str().to_owned();
+        let emit_all_audit = std::env::var_os("MABOX_PROXY_AUDIT").is_some();
+        let audit: AuditCallback = Arc::new(move |event: ProxyAuditEvent| {
+            let is_security_alert = matches!(
+                event.decision,
+                ProxyDecision::BlockedCrossHostExfil | ProxyDecision::BlockedPlaintextSecret
+            );
+            if (emit_all_audit || is_security_alert)
+                && let Ok(encoded) = event.to_json()
+            {
+                eprintln!("mabox_proxy_audit sandbox_id={sandbox_name} event={encoded}");
+            }
+        });
+
+        let proxy_socket = sandbox_dir.join(format!("guest.vsock_{GUEST_EGRESS_PROXY_PORT}"));
+        let handle = EgressProxyServer::spawn_unix(&proxy_socket, proxy_policy, Some(audit))
+            .map_err(FirecrackerRuntimeError::Proxy)?;
+        let ca_path = sandbox_dir.join("proxy-ca.pem");
+        if let Err(error) = fs::write(&ca_path, handle.ca_cert_pem()) {
+            let mut handle = handle;
+            handle.shutdown();
+            return Err(FirecrackerRuntimeError::Io(error));
+        }
+        Ok((Some(handle), proxy_env))
+    }
+
     fn apply_policy_hooks(
         id: &SandboxId,
         sandbox_dir: &Path,
         rootfs: &Path,
         policy: &SandboxPolicy,
     ) -> Result<(), FirecrackerRuntimeError> {
+        let mut sanitized_policy = policy.clone();
+        sanitized_policy.ensure_secret_placeholders();
         let manifest_path = sandbox_dir.join("policy.json");
         let manifest = serde_json::json!({
             "sandbox": id.as_str(),
             "rootfs": rootfs,
-            "policy": policy,
+            "policy": &sanitized_policy,
         });
         let bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|error| FirecrackerRuntimeError::Policy(error.to_string()))?;
         fs::write(&manifest_path, bytes).map_err(FirecrackerRuntimeError::Io)?;
 
+        let network_requires_external_hook = !sanitized_policy.network.rules.is_empty()
+            || (!Self::policy_uses_builtin_proxy(&sanitized_policy)
+                && sanitized_policy.network != mabox_control::NetworkPolicy::default());
         let hooks = [
             (
                 "network",
-                policy.network != mabox_control::NetworkPolicy::default(),
+                network_requires_external_hook,
                 "MABOX_NETWORK_HOOK",
             ),
-            ("vault", !policy.vaults.is_empty(), "MABOX_VAULT_HOOK"),
-            ("mount", !policy.mounts.is_empty(), "MABOX_MOUNT_HOOK"),
+            (
+                "vault",
+                !sanitized_policy.vaults.is_empty(),
+                "MABOX_VAULT_HOOK",
+            ),
+            (
+                "mount",
+                !sanitized_policy.mounts.is_empty(),
+                "MABOX_MOUNT_HOOK",
+            ),
         ];
         for (kind, required, variable) in hooks {
             if !required {
@@ -1334,7 +1724,7 @@ impl FirecrackerRuntime {
                             "sandbox": id.as_str(),
                             "sandbox_dir": sandbox_dir,
                             "rootfs": rootfs,
-                            "policy": policy,
+                            "policy": &sanitized_policy,
                         }))
                         .map_err(|error| FirecrackerRuntimeError::Policy(error.to_string()))?,
                     )
@@ -1503,12 +1893,26 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
         let writable_rootfs = writable.path;
-        if let Err(error) = Self::apply_policy_hooks(id, &sandbox_dir, &writable_rootfs, policy) {
+        let mut normalized_policy = policy.clone();
+        normalized_policy.ensure_secret_placeholders();
+        if let Err(error) =
+            Self::apply_policy_hooks(id, &sandbox_dir, &writable_rootfs, &normalized_policy)
+        {
             let _ = self.storage.unpin_owner(id.as_str());
             let _ = fs::remove_file(sandbox_dir.join("policy.json"));
             self.cleanup_writable_rootfs(&writable_rootfs);
             return Err(error);
         }
+        let (mut egress_proxy, proxy_env) =
+            match self.start_builtin_egress_proxy(id, &sandbox_dir, &normalized_policy) {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = self.storage.unpin_owner(id.as_str());
+                    let _ = fs::remove_file(sandbox_dir.join("policy.json"));
+                    self.cleanup_writable_rootfs(&writable_rootfs);
+                    return Err(error);
+                }
+            };
         let socket_path = sandbox_dir.join("firecracker.sock");
         let vsock_path = sandbox_dir.join("guest.vsock");
         let pid_path = sandbox_dir.join("firecracker.pid");
@@ -1525,6 +1929,9 @@ impl RuntimeControl for FirecrackerRuntime {
         {
             Ok(child) => child,
             Err(error) => {
+                if let Some(mut proxy) = egress_proxy.take() {
+                    proxy.shutdown();
+                }
                 let _ = self.storage.unpin_owner(id.as_str());
                 self.cleanup_writable_rootfs(&writable_rootfs);
                 return Err(FirecrackerRuntimeError::Io(error));
@@ -1532,6 +1939,9 @@ impl RuntimeControl for FirecrackerRuntime {
         };
         if let Err(error) = fs::write(&pid_path, child.id().to_string()) {
             Self::cleanup_failed_child(&mut child, &socket_path);
+            if let Some(mut proxy) = egress_proxy.take() {
+                proxy.shutdown();
+            }
             let _ = self.storage.unpin_owner(id.as_str());
             self.cleanup_writable_rootfs(&writable_rootfs);
             return Err(FirecrackerRuntimeError::Io(error));
@@ -1547,6 +1957,9 @@ impl RuntimeControl for FirecrackerRuntime {
             Ok(session) => session,
             Err(error) => {
                 Self::cleanup_failed_child(&mut child, &socket_path);
+                if let Some(mut proxy) = egress_proxy.take() {
+                    proxy.shutdown();
+                }
                 let _ = self.storage.unpin_owner(id.as_str());
                 let _ = fs::remove_file(&pid_path);
                 self.cleanup_writable_rootfs(&writable_rootfs);
@@ -1566,12 +1979,14 @@ impl RuntimeControl for FirecrackerRuntime {
                 memory_file: None,
                 owns_memory_file: false,
                 uffd_server: None,
+                egress_proxy,
+                proxy_env,
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path,
                 last_checkpoint: None,
                 spec: Some(spec.clone()),
-                policy: policy.clone(),
+                policy: normalized_policy,
             },
         );
         Ok(())
@@ -1583,16 +1998,26 @@ impl RuntimeControl for FirecrackerRuntime {
         request: &ExecRequest,
     ) -> Result<GuestExecResult, Self::Error> {
         let started_at = Instant::now();
-        let result = self
+        let record = self
             .sandboxes
             .get(id)
-            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        let mut merged_env = record.proxy_env.clone();
+        merged_env.extend(
+            request
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        let result = record
             .guest_agent
-            .exec(
+            .exec_with_options(
                 request.request_id,
                 request.program.clone(),
                 request.args.clone(),
                 request.cwd.clone(),
+                merged_env,
+                request.timeout_ms,
             )
             .map_err(FirecrackerRuntimeError::Guest);
         emit_checkpoint_timing(
@@ -1613,6 +2038,7 @@ impl RuntimeControl for FirecrackerRuntime {
             .map_err(FirecrackerRuntimeError::Api)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
         validate_path_component(checkpoint.id.as_str())?;
         let settings = {
@@ -1700,13 +2126,14 @@ impl RuntimeControl for FirecrackerRuntime {
             )
         };
         let snapshot_result = commit_result
-            .map(|_| {
+            .map(|manifest| {
                 emit_checkpoint_timing(
                     id.as_str(),
                     checkpoint.id.as_str(),
                     "checkpoint_commit",
                     commit_started_at.elapsed(),
                 );
+                emit_checkpoint_storage(id.as_str(), checkpoint.id.as_str(), &manifest);
                 if let Some(record) = self.sandboxes.get_mut(id) {
                     record.last_checkpoint = Some(checkpoint.clone());
                 }
@@ -1772,12 +2199,25 @@ impl RuntimeControl for FirecrackerRuntime {
             let _ = self.storage.abort_prepared_checkpoint(&prepared);
             return Err(FirecrackerRuntimeError::Io(error));
         }
-        if let Err(error) = Self::apply_policy_hooks(id, &sandbox_dir, &writable_rootfs, policy) {
+        let mut normalized_policy = policy.clone();
+        normalized_policy.ensure_secret_placeholders();
+        if let Err(error) =
+            Self::apply_policy_hooks(id, &sandbox_dir, &writable_rootfs, &normalized_policy)
+        {
             let _ = self.storage.abort_prepared_checkpoint(&prepared);
             let _ = fs::remove_file(sandbox_dir.join("policy.json"));
             return Err(error);
         }
-        let settings = self.resolve_vm_settings(policy);
+        let (mut egress_proxy, proxy_env) =
+            match self.start_builtin_egress_proxy(id, &sandbox_dir, &normalized_policy) {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = self.storage.abort_prepared_checkpoint(&prepared);
+                    let _ = fs::remove_file(sandbox_dir.join("policy.json"));
+                    return Err(error);
+                }
+            };
+        let settings = self.resolve_vm_settings(&normalized_policy);
         let mut lazy_memory_provider = None;
         let mut lazy_memory_lease = None;
         let mut uffd_server: Option<UffdServerHandle> = None;
@@ -1933,6 +2373,9 @@ impl RuntimeControl for FirecrackerRuntime {
                 if let Some(mut uffd) = uffd_server.take() {
                     uffd.shutdown();
                 }
+                if let Some(mut proxy) = egress_proxy.take() {
+                    proxy.shutdown();
+                }
                 if let (Some(provider), Some(lease)) =
                     (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
                 {
@@ -1950,6 +2393,9 @@ impl RuntimeControl for FirecrackerRuntime {
             Self::cleanup_failed_child(&mut child, &socket_path);
             if let Some(mut uffd) = uffd_server.take() {
                 uffd.shutdown();
+            }
+            if let Some(mut proxy) = egress_proxy.take() {
+                proxy.shutdown();
             }
             if let (Some(provider), Some(lease)) =
                 (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
@@ -2005,6 +2451,10 @@ impl RuntimeControl for FirecrackerRuntime {
                     emit_uffd_stats(id.as_str(), "restore_failed", uffd.stats());
                     uffd.shutdown();
                 }
+                if let Some(mut proxy) = egress_proxy.take() {
+                    emit_proxy_stats(id.as_str(), "restore_failed", proxy.stats());
+                    proxy.shutdown();
+                }
                 if let (Some(provider), Some(lease)) =
                     (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
                 {
@@ -2033,12 +2483,14 @@ impl RuntimeControl for FirecrackerRuntime {
                 memory_file: mem_file_path,
                 owns_memory_file,
                 uffd_server,
+                egress_proxy,
+                proxy_env,
                 lazy_memory_provider,
                 lazy_memory_lease,
                 pid_path,
                 last_checkpoint: Some(checkpoint.clone()),
                 spec: None,
-                policy: policy.clone(),
+                policy: normalized_policy,
             },
         );
         Ok(())
@@ -2117,6 +2569,10 @@ impl RuntimeControl for FirecrackerRuntime {
                 emit_uffd_stats(id.as_str(), "destroy", uffd.stats());
                 uffd.shutdown();
             }
+            if let Some(mut proxy) = record.egress_proxy.take() {
+                emit_proxy_stats(id.as_str(), "destroy", proxy.stats());
+                proxy.shutdown();
+            }
         }
         if let Some(record) = self.sandboxes.get(id)
             && let (Some(provider), Some(lease)) = (
@@ -2138,6 +2594,10 @@ impl RuntimeControl for FirecrackerRuntime {
         remove_file_if_exists(&record.socket_path).map_err(FirecrackerRuntimeError::Io)?;
         let sandbox_dir = self.sandbox_dir(id);
         let _ = remove_file_if_exists(&sandbox_dir.join("guest.vsock"));
+        let _ = remove_file_if_exists(
+            &sandbox_dir.join(format!("guest.vsock_{GUEST_EGRESS_PROXY_PORT}")),
+        );
+        let _ = remove_file_if_exists(&sandbox_dir.join("proxy-ca.pem"));
         if record.owns_memory_file
             && let Some(memory_file) = record.memory_file
         {
@@ -2159,6 +2619,24 @@ fn emit_checkpoint_timing(sandbox_id: &str, checkpoint_id: &str, phase: &str, el
     }
 }
 
+fn emit_checkpoint_storage(sandbox_id: &str, checkpoint_id: &str, manifest: &CheckpointManifest) {
+    if std::env::var_os("MABOX_CHECKPOINT_TIMING").is_some() {
+        let (delta_bytes, logical_bytes) = disk_delta_stats(manifest);
+        let delta_extents = manifest
+            .writable_delta
+            .as_ref()
+            .map_or(0, |delta| delta.extents.len());
+        eprintln!(
+            "mabox_checkpoint_storage sandbox_id={sandbox_id} checkpoint_id={checkpoint_id} writable_bytes={} disk_delta_bytes={} disk_logical_bytes={} disk_delta_extents={} memory_layers={}",
+            manifest.writable_layer.bytes,
+            delta_bytes,
+            logical_bytes,
+            delta_extents,
+            manifest.memory_layers.len()
+        );
+    }
+}
+
 fn emit_uffd_stats(sandbox_id: &str, phase: &str, stats: UffdStatsSnapshot) {
     if std::env::var_os("MABOX_CHECKPOINT_TIMING").is_some() {
         eprintln!(
@@ -2170,6 +2648,26 @@ fn emit_uffd_stats(sandbox_id: &str, phase: &str, stats: UffdStatsSnapshot) {
             stats.remove_events,
             stats.already_mapped,
             stats.errors
+        );
+    }
+}
+
+fn emit_proxy_stats(sandbox_id: &str, phase: &str, stats: ProxyStatsSnapshot) {
+    if std::env::var_os("MABOX_CHECKPOINT_TIMING").is_some()
+        || std::env::var_os("MABOX_PROXY_AUDIT").is_some()
+    {
+        eprintln!(
+            "mabox_proxy_stats sandbox_id={sandbox_id} phase={phase} requests_total={} allowed_tunnel={} allowed_mitm={} allowed_http={} secrets_injected={} blocked_host={} blocked_ip={} cross_host_exfil_attempts={} bytes_tx={} bytes_rx={}",
+            stats.requests_total,
+            stats.allowed_tunnel,
+            stats.allowed_mitm,
+            stats.allowed_http,
+            stats.secrets_injected,
+            stats.blocked_host,
+            stats.blocked_ip,
+            stats.cross_host_exfil_attempts,
+            stats.bytes_tx,
+            stats.bytes_rx
         );
     }
 }
@@ -2187,6 +2685,7 @@ pub enum FirecrackerRuntimeError {
     InvalidPathComponent(String),
     Mount(String),
     Policy(String),
+    Proxy(ProxyError),
     Io(io::Error),
     Storage(StorageError),
     LazyMemory(LazyMemoryProviderError),
@@ -2221,6 +2720,7 @@ impl fmt::Display for FirecrackerRuntimeError {
             Self::Policy(message) => {
                 write!(formatter, "runtime policy enforcement failed: {message}")
             }
+            Self::Proxy(error) => write!(formatter, "built-in vsock proxy failed: {error}"),
             Self::Io(error) => write!(formatter, "runtime I/O failed: {error}"),
             Self::Storage(error) => write!(formatter, "storage operation failed: {error}"),
             Self::LazyMemory(error) => write!(formatter, "lazy memory provider failed: {error}"),
@@ -2420,13 +2920,44 @@ impl GuestAgentClient {
         args: Vec<String>,
         cwd: Option<String>,
     ) -> Result<GuestExecResult, GuestAgentError> {
+        self.exec_with_options(request_id, program, args, cwd, BTreeMap::new(), None)
+    }
+
+    /// Executes one command with explicit environment overrides and optional
+    /// execution timeout through the guest-agent protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vsock bridge cannot be connected, the wire
+    /// stream is invalid, or the guest agent rejects or times out the command.
+    pub fn exec_with_options(
+        &self,
+        request_id: u64,
+        program: impl Into<String>,
+        args: Vec<String>,
+        cwd: Option<String>,
+        env: BTreeMap<String, String>,
+        timeout_ms: Option<u64>,
+    ) -> Result<GuestExecResult, GuestAgentError> {
         let mut connection = self.connect()?;
+        if let Some(ms) = timeout_ms {
+            let io_timeout = self
+                .timeout
+                .max(Duration::from_millis(ms).saturating_add(Duration::from_secs(2)));
+            connection
+                .reader
+                .get_ref()
+                .set_read_timeout(Some(io_timeout))
+                .map_err(GuestAgentError::Io)?;
+        }
         let frame = Frame::new(
             request_id,
             Payload::Exec {
                 program: program.into(),
                 args,
                 cwd,
+                env,
+                timeout_ms,
             },
         );
         write_frame(connection.reader.get_mut(), &frame).map_err(GuestAgentError::Io)?;
@@ -2458,6 +2989,148 @@ impl GuestAgentClient {
                     ));
                 }
             }
+        }
+    }
+
+    /// Reads file contents directly from the guest agent without spawning a shell.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vsock bridge fails or the guest agent reports an error.
+    pub fn read_file(
+        &self,
+        request_id: u64,
+        path: impl Into<String>,
+        max_bytes: Option<u64>,
+    ) -> Result<GuestFileData, GuestAgentError> {
+        let mut connection = self.connect()?;
+        let frame = Frame::new(
+            request_id,
+            Payload::ReadFile {
+                path: path.into(),
+                max_bytes,
+            },
+        );
+        write_frame(connection.reader.get_mut(), &frame).map_err(GuestAgentError::Io)?;
+        let response = read_frame(&mut connection.reader).map_err(GuestAgentError::Io)?;
+        if response.request_id != request_id {
+            return Err(GuestAgentError::Protocol(
+                "guest-agent response request id does not match".to_owned(),
+            ));
+        }
+        match response.payload {
+            Payload::FileData { data, truncated } => Ok(GuestFileData { data, truncated }),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to read_file".to_owned(),
+            )),
+        }
+    }
+
+    /// Writes binary bytes directly to a guest file without spawning a shell.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vsock bridge fails or the guest agent reports an error.
+    pub fn write_file(
+        &self,
+        request_id: u64,
+        path: impl Into<String>,
+        data: Vec<u8>,
+        mode: Option<u32>,
+        create_parents: bool,
+    ) -> Result<u64, GuestAgentError> {
+        let mut connection = self.connect()?;
+        let frame = Frame::new(
+            request_id,
+            Payload::WriteFile {
+                path: path.into(),
+                data,
+                mode,
+                create_parents,
+            },
+        );
+        write_frame(connection.reader.get_mut(), &frame).map_err(GuestAgentError::Io)?;
+        let response = read_frame(&mut connection.reader).map_err(GuestAgentError::Io)?;
+        if response.request_id != request_id {
+            return Err(GuestAgentError::Protocol(
+                "guest-agent response request id does not match".to_owned(),
+            ));
+        }
+        match response.payload {
+            Payload::FileWritten { bytes } => Ok(bytes),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to write_file".to_owned(),
+            )),
+        }
+    }
+
+    /// Queries metadata for a path inside the guest filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vsock bridge fails or the guest agent reports an error.
+    pub fn stat_path(
+        &self,
+        request_id: u64,
+        path: impl Into<String>,
+    ) -> Result<GuestPathStat, GuestAgentError> {
+        let mut connection = self.connect()?;
+        let frame = Frame::new(request_id, Payload::StatPath { path: path.into() });
+        write_frame(connection.reader.get_mut(), &frame).map_err(GuestAgentError::Io)?;
+        let response = read_frame(&mut connection.reader).map_err(GuestAgentError::Io)?;
+        if response.request_id != request_id {
+            return Err(GuestAgentError::Protocol(
+                "guest-agent response request id does not match".to_owned(),
+            ));
+        }
+        match response.payload {
+            Payload::PathStat {
+                exists,
+                is_dir,
+                is_file,
+                size_bytes,
+                mode,
+            } => Ok(GuestPathStat {
+                exists,
+                is_dir,
+                is_file,
+                size_bytes,
+                mode,
+            }),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to stat_path".to_owned(),
+            )),
+        }
+    }
+
+    /// Lists directory entries inside the guest filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vsock bridge fails or the guest agent reports an error.
+    pub fn list_dir(
+        &self,
+        request_id: u64,
+        path: impl Into<String>,
+    ) -> Result<Vec<DirEntry>, GuestAgentError> {
+        let mut connection = self.connect()?;
+        let frame = Frame::new(request_id, Payload::ListDir { path: path.into() });
+        write_frame(connection.reader.get_mut(), &frame).map_err(GuestAgentError::Io)?;
+        let response = read_frame(&mut connection.reader).map_err(GuestAgentError::Io)?;
+        if response.request_id != request_id {
+            return Err(GuestAgentError::Protocol(
+                "guest-agent response request id does not match".to_owned(),
+            ));
+        }
+        match response.payload {
+            Payload::DirEntries { entries } => Ok(entries),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to list_dir".to_owned(),
+            )),
         }
     }
 
@@ -2493,6 +3166,23 @@ pub struct GuestExecResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit_code: i32,
+}
+
+/// File contents returned by [`GuestAgentClient::read_file`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GuestFileData {
+    pub data: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// Path metadata returned by [`GuestAgentClient::stat_path`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GuestPathStat {
+    pub exists: bool,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub size_bytes: u64,
+    pub mode: u32,
 }
 
 /// Errors raised by the host-to-guest agent channel.
@@ -3107,6 +3797,8 @@ where
             program: request.request.program.clone(),
             args: request.request.args.clone(),
             cwd: request.request.cwd.clone(),
+            env: request.request.env.clone(),
+            timeout_ms: request.request.timeout_ms,
         };
         let output = self
             .agent
@@ -3273,6 +3965,7 @@ mod tests {
             checkpoint_id: "checkpoint-1".to_owned(),
             base_layer: blob.clone(),
             writable_layer: blob.clone(),
+            writable_delta: None,
             vm_state: blob.clone(),
             memory: blob,
             memory_layers: Vec::new(),
@@ -3320,6 +4013,7 @@ mod tests {
             checkpoint_id: "checkpoint-1".to_owned(),
             base_layer: blob.clone(),
             writable_layer: blob.clone(),
+            writable_delta: None,
             vm_state: blob.clone(),
             memory: blob,
             memory_layers: Vec::new(),
@@ -3389,6 +4083,7 @@ mod tests {
                 default_ingress: NetworkAction::Deny,
                 default_egress: NetworkAction::Deny,
                 rules: Vec::new(),
+                ..NetworkPolicy::default()
             },
             ..SandboxPolicy::default()
         };
@@ -3526,6 +4221,7 @@ mod tests {
             program: "/bin/echo".to_owned(),
             args: vec!["ok".to_owned()],
             cwd: None,
+            ..ExecRequest::default()
         };
 
         let result = agent.exec(&id, &request).expect("exec succeeds");
@@ -3675,6 +4371,7 @@ mod tests {
             program: "/bin/echo".to_owned(),
             args: vec!["must-not-run".to_owned()],
             cwd: None,
+            ..ExecRequest::default()
         };
         assert!(matches!(
             agent.exec(&id, &request),
@@ -3802,6 +4499,7 @@ mod tests {
                 program: "/bin/echo".into(),
                 args: vec!["hello".into()],
                 cwd: None,
+                ..mabox_control::ExecRequest::default()
             },
         };
         let first = loopback.exec(&request).expect("exec should succeed");
@@ -4010,6 +4708,7 @@ mod tests {
                     program: "/bin/echo".to_owned(),
                     args: vec!["hi".to_owned()],
                     cwd: None,
+                    ..mabox_control::ExecRequest::default()
                 },
             };
             loopback
@@ -4271,6 +4970,8 @@ mod tests {
                 memory_file: Some(memory_file.clone()),
                 owns_memory_file: true,
                 uffd_server: None,
+                egress_proxy: None,
+                proxy_env: std::collections::BTreeMap::new(),
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path,
@@ -4411,6 +5112,8 @@ mod tests {
                 memory_file: None,
                 owns_memory_file: false,
                 uffd_server: None,
+                egress_proxy: None,
+                proxy_env: std::collections::BTreeMap::new(),
                 lazy_memory_provider: None,
                 lazy_memory_lease: None,
                 pid_path: pid_path.clone(),

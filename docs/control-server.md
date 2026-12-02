@@ -68,10 +68,15 @@ The initial HTTP surface has the following routes.
 - `POST /v1/command` with `create`, `heartbeat`, `assign`, `pause`, `snapshot`,
   `restore`, `resume`, `destroy`, `renew_lease`, `fork`, `get`, or `exec`
 - `POST /v1/exec` with tenant, sandbox, expected revision, idempotency key,
-  request id, program, arguments, and optional working directory
-- `GET /v1/exec/{operation_id}` for the durable phase and result
-- `GET /v1/operation/{operation_id}` for any durable operation and its optional
-  execution result
+  request id, program, arguments, optional working directory, optional `env`
+  overrides, optional `timeout_ms`, and optional `wait_ms` (`0..=30000`) to wait
+  lock-free for fast completion before returning
+- `GET /v1/exec/{operation_id}` (with optional `?wait_ms=0..=30000`) for the
+  durable phase and result
+- `GET /v1/exec/{operation_id}/stream` (with optional `?wait_ms=0..=30000`) for
+  NDJSON streaming events (`phase`, `stdout`, `stderr`, `exit`, `error`)
+- `GET /v1/operation/{operation_id}` (with optional `?wait_ms=0..=30000`) for
+  any durable operation and its optional execution result
 - `POST /v1/event` with a tenant, sandbox, and native `NodeEvent`
 - `POST /v1/exec/event` for a fenced `NodeExecResult`
 - `POST /v1/node/poll` for node heartbeat plus durable command polling (accepts
@@ -103,22 +108,27 @@ so both phases are independently observable through `/v1/operation/{operation_id
 In the cloud profile, `create` accepts only the configured artifact rootfs
 path and rejects arbitrary host absolute paths.
 
-`create` accepts a `policy` object with `profile`, `autopause`, `network`,
-`vaults`, and `mounts` (or a top-level `profile` field as shorthand). Named
+`create` accepts a `policy` object with `profile`, `autopause`, `network`
+(including L7 `allowed_hosts`, `blocked_hosts`, `allow_private_ips`, and raw
+CIDR `rules`), `secrets` (placeholder bindings with host-side `secret_ref` and
+per-secret `allowed_hosts`), `vaults`, and `mounts` (with `kind` / `write_mode`
+/ `hide_paths`), or a top-level `profile` field as shorthand. Named
 profiles from `ProfileCatalog` (`MABOX_PROFILES_JSON` overlay over the 5
 built-in presets) apply per-workload CPU/memory ceilings and defaults, default
 TTL/autopause/egress rules, allowlisted `rootfs_ref` overrides, and node-side
 VMM trimming (`kernel_ref`, `boot_args`, `track_dirty_pages`, `evict_on_pause`,
 `prefer_uffd`, `balloon_mib`, `free_page_reporting`, and optional
 `golden_snapshot` fast-clone). The same policy is returned by `get` and by
-lifecycle operation responses. Policy metadata is persisted with the sandbox and is carried in the
-node apply request. A runtime enforcement adapter can therefore enforce the
-network, Vault, and mount floor without consulting an in-memory control-plane
-cache. The current Firecracker adapter persists and transports this policy but
-does not embed those external enforcement integrations. It writes a policy
-manifest and invokes the configured `MABOX_NETWORK_HOOK`, `MABOX_VAULT_HOOK`,
-and `MABOX_MOUNT_HOOK` before launch or restore. Required hooks fail closed
-when missing or unsuccessful. `autopause` is a controller decision. The
+lifecycle operation responses (containing only deterministic `mabox_secret_*`
+placeholders, never plaintext secrets). Policy metadata is persisted with the
+sandbox and is carried in the node apply request. When `network.allowed_hosts`,
+`network.blocked_hosts`, or `secrets` are configured (without raw CIDR `rules`),
+`FirecrackerRuntime` enforces them directly via the built-in zero-lock
+`mabox-proxy` on `<sandbox_dir>/guest.vsock_1025`, injecting only placeholders
+into guest `exec` environments and resolving `env://` / `file://` secret
+references exclusively in host memory. Raw L3 `network.rules`, `vaults`, and
+`mounts` continue to fail closed via `MABOX_NETWORK_HOOK`, `MABOX_VAULT_HOOK`,
+and `MABOX_MOUNT_HOOK`. `autopause` is a controller decision. The
 runtime only receives the resulting pause command.
 
 The cloud node path polls `/v1/node/poll`, applies returned lifecycle commands

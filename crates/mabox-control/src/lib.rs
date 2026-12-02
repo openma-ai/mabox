@@ -180,12 +180,18 @@ pub struct NodeCommand {
 }
 
 /// A guest command requested through the native control API.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExecRequest {
     pub request_id: u64,
     pub program: String,
+    #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// A fenced guest command delivered to a node agent.
@@ -280,6 +286,23 @@ impl NodeSpec {
     }
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Host-side secret binding injected into guest env as a non-secret placeholder
+/// and substituted only by the egress proxy on allowlisted hosts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SecretBinding {
+    pub env_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub placeholder: String,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    pub secret_ref: String,
+}
+
 /// Controller-owned semantic policy attached to a sandbox.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
@@ -296,6 +319,8 @@ pub struct SandboxPolicy {
     pub vaults: Vec<VaultRef>,
     #[serde(default)]
     pub mounts: Vec<MountSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<SecretBinding>,
 }
 
 /// Validates a workload runtime profile name (`[a-z0-9_-]`, 1..=64 ASCII chars).
@@ -318,7 +343,84 @@ pub fn validate_profile_name(name: &str) -> Result<(), ControlError> {
     Ok(())
 }
 
+fn is_valid_host_pattern(pattern: &str) -> bool {
+    if pattern.is_empty()
+        || pattern.len() > 253
+        || pattern.contains("://")
+        || pattern.contains('/')
+        || pattern
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return false;
+    }
+    let host = pattern.strip_prefix("*.").unwrap_or(pattern);
+    if host.is_empty() || host.contains('*') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn validate_host_pattern(field: &str, pattern: &str) -> Result<(), ControlError> {
+    if !is_valid_host_pattern(pattern) {
+        return Err(ControlError::InvalidSpec(format!(
+            "invalid {field} host pattern {pattern:?}: expected hostname or *.domain"
+        )));
+    }
+    Ok(())
+}
+
+fn is_valid_posix_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = openssl::sha::sha256(input);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn deterministic_secret_placeholder(env_name: &str, secret_ref: &str) -> String {
+    let mut material = Vec::with_capacity(32 + env_name.len() + secret_ref.len());
+    material.extend_from_slice(b"mabox-secret-placeholder-v1\0");
+    material.extend_from_slice(env_name.as_bytes());
+    material.push(0);
+    material.extend_from_slice(secret_ref.as_bytes());
+    let digest = sha256_hex(&material);
+    format!("mabox_secret_{}", &digest[..24])
+}
+
 impl SandboxPolicy {
+    /// Fills any empty [`SecretBinding::placeholder`] fields with deterministic,
+    /// non-secret tokens so guests never receive empty placeholders or raw secrets.
+    pub fn ensure_secret_placeholders(&mut self) {
+        for secret in &mut self.secrets {
+            if secret.placeholder.is_empty() {
+                secret.placeholder =
+                    deterministic_secret_placeholder(&secret.env_name, &secret.secret_ref);
+            }
+        }
+    }
+
     /// Validates controller-owned policy fields before persistence.
     ///
     /// # Errors
@@ -345,18 +447,14 @@ impl SandboxPolicy {
                 ));
             }
         }
-        for mount in &self.mounts {
-            if mount.name.trim().is_empty() || !mount.mount_path.starts_with('/') {
-                return Err(ControlError::InvalidSpec(
-                    "mount name must be set and mount_path must be absolute".into(),
-                ));
-            }
-            if mount.source.trim().is_empty() {
-                return Err(ControlError::InvalidSpec(
-                    "mount source must not be empty".into(),
-                ));
-            }
+        for host in &self.network.allowed_hosts {
+            validate_host_pattern("network.allowed_hosts", host)?;
         }
+        for host in &self.network.blocked_hosts {
+            validate_host_pattern("network.blocked_hosts", host)?;
+        }
+        validate_secret_bindings(&self.secrets)?;
+        validate_mount_specs(&self.mounts)?;
         for vault in &self.vaults {
             if vault.name.trim().is_empty() || !vault.mount_path.starts_with('/') {
                 return Err(ControlError::InvalidSpec(
@@ -371,6 +469,76 @@ impl SandboxPolicy {
         }
         Ok(())
     }
+}
+
+fn validate_secret_bindings(secrets: &[SecretBinding]) -> Result<(), ControlError> {
+    let mut seen_secret_envs = HashSet::with_capacity(secrets.len());
+    for secret in secrets {
+        if !is_valid_posix_env_name(&secret.env_name) {
+            return Err(ControlError::InvalidSpec(format!(
+                "invalid secret env_name {:?}: expected POSIX [A-Za-z_][A-Za-z0-9_]*",
+                secret.env_name
+            )));
+        }
+        if !seen_secret_envs.insert(secret.env_name.as_str()) {
+            return Err(ControlError::InvalidSpec(format!(
+                "duplicate secret env_name {:?}",
+                secret.env_name
+            )));
+        }
+        if secret.secret_ref.trim().is_empty() {
+            return Err(ControlError::InvalidSpec(format!(
+                "secret {} secret_ref must not be empty",
+                secret.env_name
+            )));
+        }
+        if secret.allowed_hosts.is_empty() {
+            return Err(ControlError::InvalidSpec(format!(
+                "secret {} allowed_hosts must not be empty",
+                secret.env_name
+            )));
+        }
+        for host in &secret.allowed_hosts {
+            validate_host_pattern("secret.allowed_hosts", host)?;
+        }
+        if secret
+            .placeholder
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "secret {} placeholder must not contain control characters or whitespace",
+                secret.env_name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mount_specs(mounts: &[MountSpec]) -> Result<(), ControlError> {
+    for mount in mounts {
+        if mount.name.trim().is_empty() || !mount.mount_path.starts_with('/') {
+            return Err(ControlError::InvalidSpec(
+                "mount name must be set and mount_path must be absolute".into(),
+            ));
+        }
+        if mount.kind != MountKind::Memory && mount.source.trim().is_empty() {
+            return Err(ControlError::InvalidSpec(
+                "mount source must not be empty".into(),
+            ));
+        }
+        for hidden in &mount.hide_paths {
+            if hidden.trim().is_empty()
+                || hidden.chars().any(char::is_control)
+                || hidden.split('/').any(|part| part == "..")
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "invalid mount hide_path {hidden:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -396,6 +564,12 @@ pub struct NetworkPolicy {
     pub default_egress: NetworkAction,
     #[serde(default)]
     pub rules: Vec<NetworkRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_private_ips: bool,
 }
 
 impl Default for NetworkPolicy {
@@ -404,6 +578,9 @@ impl Default for NetworkPolicy {
             default_ingress: NetworkAction::Deny,
             default_egress: NetworkAction::Allow,
             rules: Vec::new(),
+            allowed_hosts: Vec::new(),
+            blocked_hosts: Vec::new(),
+            allow_private_ips: false,
         }
     }
 }
@@ -438,12 +615,40 @@ pub struct VaultRef {
     pub read_only: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Backing storage type for a sandbox mount.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MountKind {
+    #[default]
+    HostPath,
+    Memory,
+    Shadow,
+}
+
+/// Write semantics enforced for a sandbox mount.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MountWriteMode {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+    Ephemeral,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MountSpec {
     pub name: String,
+    #[serde(default)]
     pub source: String,
     pub mount_path: String,
+    #[serde(default)]
     pub read_only: bool,
+    #[serde(default)]
+    pub kind: MountKind,
+    #[serde(default)]
+    pub write_mode: MountWriteMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hide_paths: Vec<String>,
 }
 
 /// Checkpoint reference identifying a pre-warmed Golden Snapshot template
@@ -849,6 +1054,7 @@ pub struct NodeApplyRequest {
 
 /// Transport-neutral node wire message.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum NodeWireMessage {
     Apply(NodeApplyRequest),
     Event(NodeEvent),
@@ -2552,13 +2758,14 @@ impl<S: ControlStore> ControlPlane<S> {
     pub fn create_with_policy(
         &mut self,
         request: CreateRequest,
-        policy: SandboxPolicy,
+        mut policy: SandboxPolicy,
     ) -> Result<OperationRef, ControlError> {
         request
             .spec
             .validate()
             .map_err(|error| ControlError::InvalidSpec(error.to_string()))?;
         policy.validate()?;
+        policy.ensure_secret_placeholders();
         if let Some(operation) = self.store.try_create_with_policy(&request, &policy)? {
             return Ok(operation);
         }
@@ -4142,6 +4349,7 @@ mod tests {
                     port_end: 443,
                     protocol: "tcp".into(),
                 }],
+                ..NetworkPolicy::default()
             },
             vaults: vec![VaultRef {
                 name: "runtime".into(),
@@ -4154,7 +4362,9 @@ mod tests {
                 source: "oss://bucket/workspace".into(),
                 mount_path: "/workspace".into(),
                 read_only: false,
+                ..MountSpec::default()
             }],
+            secrets: Vec::new(),
         };
         let created = plane
             .create_with_policy(
@@ -4241,6 +4451,7 @@ mod tests {
             source: "oss://bucket".into(),
             mount_path: "relative/path".into(),
             read_only: true,
+            ..MountSpec::default()
         });
         assert!(invalid.validate().is_err());
     }
@@ -4280,6 +4491,8 @@ mod tests {
             program: "/bin/echo".into(),
             args: vec!["hello".into()],
             cwd: None,
+            env: BTreeMap::new(),
+            timeout_ms: None,
         };
         let operation = plane
             .exec(
@@ -5023,5 +5236,255 @@ mod tests {
 
         policy.profile = Some("Bad Uppercase!".to_owned());
         assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn network_host_policy_validation_and_backwards_compat() {
+        let mut policy = SandboxPolicy::default();
+        policy.network.allowed_hosts = vec![
+            "api.openai.com".to_owned(),
+            "*.github.com".to_owned(),
+            "localhost".to_owned(),
+        ];
+        policy.network.blocked_hosts = vec!["169.254.169.254".to_owned(), "*.internal".to_owned()];
+        policy.network.allow_private_ips = true;
+        policy.validate().expect("valid host patterns");
+
+        let encoded = serde_json::to_string(&policy).expect("serialize");
+        let decoded: SandboxPolicy = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, policy);
+
+        // Legacy JSON without allowed_hosts/blocked_hosts/allow_private_ips decodes cleanly.
+        let legacy: NetworkPolicy = serde_json::from_str(
+            r#"{"default_ingress":"Deny","default_egress":"Allow","rules":[]}"#,
+        )
+        .expect("legacy network policy");
+        assert_eq!(legacy, NetworkPolicy::default());
+        let legacy_reencoded = serde_json::to_string(&legacy).expect("re-encode");
+        assert!(!legacy_reencoded.contains("allowed_hosts"));
+        assert!(!legacy_reencoded.contains("blocked_hosts"));
+        assert!(!legacy_reencoded.contains("allow_private_ips"));
+
+        for bad in [
+            "",
+            "   ",
+            "https://api.openai.com",
+            "api.openai.com/v1",
+            "bad host.com",
+            "bad\nhost.com",
+            "*",
+            "*.",
+            "foo.*.com",
+            "*.*.com",
+            ".leading.com",
+            "trailing.com.",
+            "-bad.com",
+            "bad-.com",
+        ] {
+            let mut p = SandboxPolicy::default();
+            p.network.allowed_hosts = vec![bad.to_owned()];
+            assert!(
+                p.validate().is_err(),
+                "expected allowed_hosts {bad:?} to fail"
+            );
+
+            let mut p2 = SandboxPolicy::default();
+            p2.network.blocked_hosts = vec![bad.to_owned()];
+            assert!(
+                p2.validate().is_err(),
+                "expected blocked_hosts {bad:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn secret_binding_validation_and_deterministic_placeholder_generation() {
+        let policy = SandboxPolicy {
+            secrets: vec![
+                SecretBinding {
+                    env_name: "OPENAI_API_KEY".to_owned(),
+                    placeholder: String::new(),
+                    allowed_hosts: vec!["api.openai.com".to_owned(), "*.openai.com".to_owned()],
+                    secret_ref: "gcp://secrets/openai".to_owned(),
+                },
+                SecretBinding {
+                    env_name: "GITHUB_TOKEN".to_owned(),
+                    placeholder: "custom_placeholder_token".to_owned(),
+                    allowed_hosts: vec!["api.github.com".to_owned()],
+                    secret_ref: "gcp://secrets/github".to_owned(),
+                },
+            ],
+            ..SandboxPolicy::default()
+        };
+        policy.validate().expect("valid secret bindings");
+
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let req = CreateRequest {
+            key: key("t-sec", "sb-sec"),
+            spec: spec(),
+            idempotency_key: IdempotencyKey::new("create-sec").expect("idem"),
+            now_unix_ms: 1_000,
+        };
+        let created = plane
+            .create_with_policy(req.clone(), policy.clone())
+            .expect("create with secrets");
+        let generated = &created.sandbox.policy.secrets[0].placeholder;
+        assert!(generated.starts_with("mabox_secret_"));
+        assert_eq!(generated.len(), "mabox_secret_".len() + 24);
+        assert_eq!(
+            created.sandbox.policy.secrets[1].placeholder,
+            "custom_placeholder_token"
+        );
+
+        // Idempotent replay with original empty placeholder must compute the exact same token.
+        let replayed = plane
+            .create_with_policy(req, policy.clone())
+            .expect("idempotent replay with empty placeholder");
+        assert!(replayed.replayed);
+        assert_eq!(replayed.sandbox.policy, created.sandbox.policy);
+
+        // Calling ensure_secret_placeholders directly is deterministic and idempotent.
+        let mut copy = policy.clone();
+        copy.ensure_secret_placeholders();
+        assert_eq!(copy.secrets[0].placeholder, *generated);
+        copy.ensure_secret_placeholders();
+        assert_eq!(copy.secrets[0].placeholder, *generated);
+
+        // Rejects empty allowed_hosts.
+        let mut bad = SandboxPolicy::default();
+        bad.secrets.push(SecretBinding {
+            env_name: "API_KEY".to_owned(),
+            placeholder: String::new(),
+            allowed_hosts: Vec::new(),
+            secret_ref: "vault://k".to_owned(),
+        });
+        assert!(bad.validate().is_err());
+
+        // Rejects invalid env_name.
+        for bad_env in ["", "1ABC", "BAD-NAME", "BAD NAME", "BAD.NAME"] {
+            let mut p = SandboxPolicy::default();
+            p.secrets.push(SecretBinding {
+                env_name: bad_env.to_owned(),
+                placeholder: String::new(),
+                allowed_hosts: vec!["api.example.com".to_owned()],
+                secret_ref: "vault://k".to_owned(),
+            });
+            assert!(
+                p.validate().is_err(),
+                "expected env_name {bad_env:?} to fail"
+            );
+        }
+
+        // Rejects duplicate env_name.
+        let mut dup = SandboxPolicy::default();
+        dup.secrets.push(SecretBinding {
+            env_name: "DUP_KEY".to_owned(),
+            placeholder: String::new(),
+            allowed_hosts: vec!["api.example.com".to_owned()],
+            secret_ref: "vault://k1".to_owned(),
+        });
+        dup.secrets.push(SecretBinding {
+            env_name: "DUP_KEY".to_owned(),
+            placeholder: String::new(),
+            allowed_hosts: vec!["api.other.com".to_owned()],
+            secret_ref: "vault://k2".to_owned(),
+        });
+        assert!(dup.validate().is_err());
+
+        // Rejects empty secret_ref and whitespace/control chars in placeholder.
+        let mut empty_ref = SandboxPolicy::default();
+        empty_ref.secrets.push(SecretBinding {
+            env_name: "VALID_KEY".to_owned(),
+            placeholder: String::new(),
+            allowed_hosts: vec!["api.example.com".to_owned()],
+            secret_ref: "   ".to_owned(),
+        });
+        assert!(empty_ref.validate().is_err());
+
+        let mut bad_placeholder = SandboxPolicy::default();
+        bad_placeholder.secrets.push(SecretBinding {
+            env_name: "VALID_KEY".to_owned(),
+            placeholder: "has space".to_owned(),
+            allowed_hosts: vec!["api.example.com".to_owned()],
+            secret_ref: "vault://k".to_owned(),
+        });
+        assert!(bad_placeholder.validate().is_err());
+    }
+
+    #[test]
+    fn mount_kinds_write_modes_hide_paths_and_exec_request_round_trip() {
+        let mut policy = SandboxPolicy::default();
+        policy.mounts.push(MountSpec {
+            name: "scratch".into(),
+            source: String::new(),
+            mount_path: "/tmp/scratch".into(),
+            read_only: false,
+            kind: MountKind::Memory,
+            write_mode: MountWriteMode::ReadWrite,
+            hide_paths: Vec::new(),
+        });
+        policy.mounts.push(MountSpec {
+            name: "repo".into(),
+            source: "/srv/repo".into(),
+            mount_path: "/workspace".into(),
+            read_only: false,
+            kind: MountKind::Shadow,
+            write_mode: MountWriteMode::Ephemeral,
+            hide_paths: vec![".env".into(), "secrets/prod.key".into()],
+        });
+        policy.validate().expect("memory and shadow mounts valid");
+
+        let encoded = serde_json::to_string(&policy).expect("encode policy");
+        let decoded: SandboxPolicy = serde_json::from_str(&encoded).expect("decode policy");
+        assert_eq!(decoded, policy);
+
+        // HostPath / Shadow still require non-empty source.
+        let mut bad_shadow = SandboxPolicy::default();
+        bad_shadow.mounts.push(MountSpec {
+            name: "shadow-empty".into(),
+            source: String::new(),
+            mount_path: "/workspace".into(),
+            read_only: false,
+            kind: MountKind::Shadow,
+            write_mode: MountWriteMode::Ephemeral,
+            hide_paths: Vec::new(),
+        });
+        assert!(bad_shadow.validate().is_err());
+
+        // Traversal in hide_paths is rejected.
+        let mut bad_hide = SandboxPolicy::default();
+        bad_hide.mounts.push(MountSpec {
+            name: "repo".into(),
+            source: "/srv/repo".into(),
+            mount_path: "/workspace".into(),
+            read_only: false,
+            kind: MountKind::Shadow,
+            write_mode: MountWriteMode::ReadOnly,
+            hide_paths: vec!["../escape".into()],
+        });
+        assert!(bad_hide.validate().is_err());
+
+        // Legacy ExecRequest JSON without env/timeout_ms decodes cleanly.
+        let legacy_exec: ExecRequest = serde_json::from_str(
+            r#"{"request_id":1,"program":"/bin/echo","args":["ok"],"cwd":null}"#,
+        )
+        .expect("legacy exec request");
+        assert!(legacy_exec.env.is_empty());
+        assert_eq!(legacy_exec.timeout_ms, None);
+
+        let mut env = BTreeMap::new();
+        env.insert("KEY".into(), "VAL".into());
+        let rich_exec = ExecRequest {
+            request_id: 2,
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo $KEY".into()],
+            cwd: Some("/workspace".into()),
+            env,
+            timeout_ms: Some(10_000),
+        };
+        let encoded_exec = serde_json::to_string(&rich_exec).expect("encode exec");
+        let decoded_exec: ExecRequest = serde_json::from_str(&encoded_exec).expect("decode exec");
+        assert_eq!(decoded_exec, rich_exec);
     }
 }

@@ -724,6 +724,15 @@ impl NormalizedPostgresStore {
             .validate()
             .map_err(|error| ControlError::InvalidSpec(error.to_string()))?;
         policy.validate()?;
+        let normalized_policy;
+        let policy = if policy.secrets.iter().any(|s| s.placeholder.is_empty()) {
+            let mut copy = policy.clone();
+            copy.ensure_secret_placeholders();
+            normalized_policy = copy;
+            &normalized_policy
+        } else {
+            policy
+        };
         let client = self.get_client().await?;
         normalized_ops::op_create_with_policy(&client, request, policy).await
     }

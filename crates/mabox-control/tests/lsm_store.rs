@@ -77,6 +77,7 @@ fn rich_policy(autopause_enabled: bool, idle_ttl_ms: u64, grace_period_ms: u64) 
                 port_end: 80,
                 protocol: "tcp".into(),
             }],
+            ..NetworkPolicy::default()
         },
         vaults: vec![VaultRef {
             name: "api-key".into(),
@@ -89,7 +90,9 @@ fn rich_policy(autopause_enabled: bool, idle_ttl_ms: u64, grace_period_ms: u64) 
             source: "gcs://bucket/workspace".into(),
             mount_path: "/workspace".into(),
             read_only: false,
+            ..MountSpec::default()
         }],
+        secrets: Vec::new(),
     }
 }
 
@@ -294,6 +297,7 @@ fn lsm_store_full_lifecycle_matches_memory_store_and_recovers_after_reopen() {
         program: "/bin/sh".into(),
         args: vec!["-c".into(), "echo hi".into()],
         cwd: Some("/workspace".into()),
+        ..ExecRequest::default()
     };
     let exec_mem = mem
         .exec(

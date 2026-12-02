@@ -2152,6 +2152,17 @@ fn ficlone_cow_disk_isolation_and_golden_bake_oracle() {
             .any(|(line, _)| line.starts_with("PUT /boot-source ")),
         "golden-cloned launch must skip kernel boot-source"
     );
+    // Verify per-sandbox relative rootfs.ext4 symlink points to the cloned VM's
+    // own isolated CoW writable rootfs (not the destroyed golden baking VM!).
+    let clone_rootfs_link = clone_dir.join("rootfs.ext4");
+    let clone_rootfs_target = fs::read_link(&clone_rootfs_link).expect("clone rootfs.ext4 symlink");
+    assert!(
+        clone_rootfs_target
+            .to_string_lossy()
+            .contains("auto-golden-sb"),
+        "cloned VM rootfs.ext4 must point to its own isolated writable layer, got {}",
+        clone_rootfs_target.display()
+    );
     runtime2.destroy(&cloned_id).expect("destroy cloned vm");
     fs::remove_dir_all(&root).expect("cleanup temp dir");
 }

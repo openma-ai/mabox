@@ -2322,15 +2322,26 @@ impl FirecrackerRuntime {
             .map_err(FirecrackerRuntimeError::Api)?;
         session
             .put_boot_source(&BootSource {
-                kernel_image_path: settings.kernel_image.display().to_string(),
+                kernel_image_path: absolutize_path(&settings.kernel_image)
+                    .map_err(FirecrackerRuntimeError::Io)?
+                    .display()
+                    .to_string(),
                 boot_args: settings.boot_args.clone(),
                 initrd_path: None,
             })
             .map_err(FirecrackerRuntimeError::Api)?;
+        // Use a sandbox-relative drive path (`rootfs.ext4`) resolved against
+        // Firecracker's per-sandbox `current_dir`. Firecracker serializes
+        // `path_on_host` inside `vmstate` on `PUT /snapshot/create`, so a
+        // constant relative path lets any Fork, Golden Snapshot clone, or
+        // cross-node restore bind its own private CoW rootfs at
+        // `<sandbox_dir>/rootfs.ext4` without touching the parent's disk or
+        // requiring the original baking sandbox directory to still exist.
+        let _ = writable_rootfs;
         session
             .put_drive(&Drive {
                 drive_id: "rootfs".to_owned(),
-                path_on_host: writable_rootfs.display().to_string(),
+                path_on_host: "rootfs.ext4".to_owned(),
                 is_root_device: true,
                 is_read_only: false,
             })
@@ -2347,7 +2358,10 @@ impl FirecrackerRuntime {
             .put_vsock(&Vsock {
                 vsock_id: "vsock0".to_owned(),
                 guest_cid: 3,
-                uds_path: vsock_path.display().to_string(),
+                uds_path: absolutize_path(vsock_path)
+                    .map_err(FirecrackerRuntimeError::Io)?
+                    .display()
+                    .to_string(),
             })
             .map_err(FirecrackerRuntimeError::Api)?;
         if let Some(balloon) = &settings.balloon {
@@ -2465,10 +2479,22 @@ impl RuntimeControl for FirecrackerRuntime {
         let pid_path = sandbox_dir.join("firecracker.pid");
         let _ = fs::remove_file(&socket_path);
         let _ = fs::remove_file(&vsock_path);
+        if let Err(error) = link_sandbox_rootfs(&sandbox_dir, &writable_rootfs) {
+            if let Some(mut proxy) = egress_proxy.take() {
+                proxy.shutdown();
+            }
+            let _ = self.storage.unpin_owner(id.as_str());
+            self.cleanup_writable_rootfs(&writable_rootfs);
+            return Err(FirecrackerRuntimeError::Io(error));
+        }
 
-        let mut child = match Command::new(&self.config.firecracker_bin)
+        let firecracker_bin =
+            absolutize_path(&self.config.firecracker_bin).map_err(FirecrackerRuntimeError::Io)?;
+        let abs_socket_path = absolutize_path(&socket_path).map_err(FirecrackerRuntimeError::Io)?;
+        let mut child = match Command::new(&firecracker_bin)
+            .current_dir(&sandbox_dir)
             .arg("--api-sock")
-            .arg(&socket_path)
+            .arg(&abs_socket_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2949,10 +2975,33 @@ impl RuntimeControl for FirecrackerRuntime {
         let pid_path = sandbox_dir.join("firecracker.pid");
         let _ = fs::remove_file(&socket_path);
         let _ = fs::remove_file(&vsock_path);
+        if let Err(error) = link_sandbox_rootfs(&sandbox_dir, &writable_rootfs) {
+            if let Some(mut uffd) = uffd_server.take() {
+                uffd.shutdown();
+            }
+            if let Some(mut proxy) = egress_proxy.take() {
+                proxy.shutdown();
+            }
+            if let (Some(provider), Some(lease)) =
+                (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
+            {
+                let _ = provider.release(lease);
+            }
+            let _ = self.storage.unpin_owner(id.as_str());
+            if owns_memory_file && let Some(memory_file) = &mem_file_path {
+                let _ = fs::remove_file(memory_file);
+            }
+            self.cleanup_writable_rootfs(&writable_rootfs);
+            return Err(FirecrackerRuntimeError::Io(error));
+        }
 
-        let mut child = match Command::new(&self.config.firecracker_bin)
+        let firecracker_bin =
+            absolutize_path(&self.config.firecracker_bin).map_err(FirecrackerRuntimeError::Io)?;
+        let abs_socket_path = absolutize_path(&socket_path).map_err(FirecrackerRuntimeError::Io)?;
+        let mut child = match Command::new(&firecracker_bin)
+            .current_dir(&sandbox_dir)
             .arg("--api-sock")
-            .arg(&socket_path)
+            .arg(&abs_socket_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2999,6 +3048,11 @@ impl RuntimeControl for FirecrackerRuntime {
             self.cleanup_writable_rootfs(&writable_rootfs);
             return Err(FirecrackerRuntimeError::Io(error));
         }
+        let abs_snapshot_path =
+            absolutize_path(&snapshot_path).map_err(FirecrackerRuntimeError::Io)?;
+        let abs_memory_backend_path =
+            absolutize_path(&memory_backend_path).map_err(FirecrackerRuntimeError::Io)?;
+        let abs_vsock_path = absolutize_path(&vsock_path).map_err(FirecrackerRuntimeError::Io)?;
         let restore_started_at = Instant::now();
         let restore_result = self.wait_for_socket(&socket_path).and_then(|stream| {
             let mut session = FirecrackerClient::new(&socket_path)
@@ -3006,15 +3060,15 @@ impl RuntimeControl for FirecrackerRuntime {
                 .map_err(FirecrackerRuntimeError::Api)?;
             session
                 .load_snapshot(&SnapshotLoad {
-                    snapshot_path: snapshot_path.display().to_string(),
+                    snapshot_path: abs_snapshot_path.display().to_string(),
                     mem_backend: MemoryBackend {
-                        backend_path: memory_backend_path.display().to_string(),
+                        backend_path: abs_memory_backend_path.display().to_string(),
                         backend_type: memory_backend_type,
                     },
                     track_dirty_pages: Some(settings.track_dirty_pages),
                     resume_vm: Some(false),
                     vsock_override: Some(VsockOverride {
-                        uds_path: vsock_path.display().to_string(),
+                        uds_path: abs_vsock_path.display().to_string(),
                     }),
                 })
                 .map_err(FirecrackerRuntimeError::Api)?;
@@ -3256,6 +3310,28 @@ fn emit_checkpoint_storage(sandbox_id: &str, checkpoint_id: &str, manifest: &Che
             delta_extents,
             manifest.memory_layers.len()
         );
+    }
+}
+
+fn absolutize_path(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_owned())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+fn link_sandbox_rootfs(sandbox_dir: &Path, writable_rootfs: &Path) -> io::Result<()> {
+    let link_path = sandbox_dir.join("rootfs.ext4");
+    let _ = remove_file_if_exists(&link_path);
+    let target = absolutize_path(writable_rootfs)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, &link_path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::hard_link(&target, &link_path)
     }
 }
 

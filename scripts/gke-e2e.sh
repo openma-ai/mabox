@@ -1026,9 +1026,11 @@ if [[ "$e2e_oracle" == true ]]; then
         echo "FORK MEMORY/DISK ORACLE FAILED: expected ($oracle_mem_cksum / $oracle_disk_cksum), got ($child_mem_cksum / $child_disk_cksum)" >&2
         exit 1
     fi
+    # Drop guest page cache on parent before verifying disk oracle so we prove
+    # true block-device CoW isolation (not guest RAM page-cache coincidence!).
     # shellcheck disable=SC2016
     parent_after="$(run_guest_exec "$sandbox" "$oracle_req_id" "oracle-parent-isolation-$sandbox" \
-        'set -eu; printf "%s\n%s\n%s\n" "$(cat /tmp/mabox-e2e-marker)" "$(cksum /tmp/mabox-mem-oracle.bin)" "$(cksum /mabox-disk-oracle.bin)"' \
+        'set -eu; sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; printf "%s\n%s\n%s\n" "$(cat /tmp/mabox-e2e-marker)" "$(cksum /tmp/mabox-mem-oracle.bin)" "$(cksum /mabox-disk-oracle.bin)"' \
         "$evidence_dir/oracle-parent-isolation.json")"
     oracle_req_id=$((oracle_req_id + 1))
     parent_marker="$(printf '%s\n' "$parent_after" | sed -n '1p' | tr -d '\r\n')"

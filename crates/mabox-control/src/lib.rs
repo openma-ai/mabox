@@ -309,14 +309,66 @@ pub struct SecretBinding {
     pub secret_ref: String,
 }
 
+/// Default worker pool identifier when no explicit cloud/region pool is specified.
+pub const DEFAULT_POOL_ID: &str = "default";
+
+/// Returns a canonical non-empty worker pool identifier (`"default"` when blank).
+#[must_use]
+pub fn normalize_pool_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_POOL_ID
+    } else {
+        trimmed
+    }
+}
+
+fn default_pool_id() -> String {
+    DEFAULT_POOL_ID.to_owned()
+}
+
+fn is_default_pool_id(value: &str) -> bool {
+    normalize_pool_id(value) == DEFAULT_POOL_ID
+}
+
+/// Validates a worker pool identifier (`[a-z0-9_-]`, 1..=63 ASCII chars, single DNS label).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when the pool name is empty, too long,
+/// or contains disallowed characters.
+pub fn validate_pool_name(name: &str) -> Result<(), ControlError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 63
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('-')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(ControlError::InvalidSpec(format!(
+            "invalid worker pool name {name:?}: expected 1..=63 ASCII [a-z0-9_-] DNS label"
+        )));
+    }
+    Ok(())
+}
+
 /// Controller-owned semantic policy attached to a sandbox.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
     /// Optional named workload trimming profile resolved against the active
     /// [`ProfileCatalog`] (e.g. `micro-tool`, `coding-agent`, `browser-agent`,
     /// `data-sandbox`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Target worker pool co-locating KVM hosts with their same-region object
+    /// storage bucket and edge ingress proxy (default `"default"`).
+    #[serde(
+        default = "default_pool_id",
+        skip_serializing_if = "is_default_pool_id"
+    )]
+    pub pool: String,
     #[serde(default)]
     pub autopause: AutopausePolicy,
     #[serde(default)]
@@ -327,6 +379,20 @@ pub struct SandboxPolicy {
     pub mounts: Vec<MountSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<SecretBinding>,
+}
+
+impl Default for SandboxPolicy {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            pool: default_pool_id(),
+            autopause: AutopausePolicy::default(),
+            network: NetworkPolicy::default(),
+            vaults: Vec::new(),
+            mounts: Vec::new(),
+            secrets: Vec::new(),
+        }
+    }
 }
 
 /// Validates a workload runtime profile name (`[a-z0-9_-]`, 1..=64 ASCII chars).
@@ -435,6 +501,9 @@ impl SandboxPolicy {
     pub fn validate(&self) -> Result<(), ControlError> {
         if let Some(profile) = &self.profile {
             validate_profile_name(profile)?;
+        }
+        if !self.pool.trim().is_empty() {
+            validate_pool_name(&self.pool)?;
         }
         if self.autopause.enabled && self.autopause.idle_ttl_ms == 0 {
             return Err(ControlError::InvalidSpec(
@@ -1640,6 +1709,8 @@ pub trait ControlStore {
             && metrics.physical_memory_mib == 0
             && metrics.host_memory_used_pct == 0
             && !metrics.preempting
+            && is_default_pool_id(&metrics.pool)
+            && metrics.active_ingress_sandboxes.is_empty()
         {
             return self.try_heartbeat(
                 node,
@@ -2403,6 +2474,7 @@ impl ControlStore for MemoryStore {
         now_unix_ms: u64,
     ) -> Result<Option<()>, ControlError> {
         self.ensure_indexes();
+        let pool = normalize_pool_id(&metrics.pool).to_owned();
         if let Some(&index) = self.indexes.node_by_id.get(&node.0) {
             let existing = &mut self.state.nodes[index];
             existing.last_heartbeat_unix_ms = now_unix_ms;
@@ -2412,6 +2484,8 @@ impl ControlStore for MemoryStore {
             existing.physical_memory_mib = metrics.physical_memory_mib;
             existing.host_memory_used_pct = metrics.host_memory_used_pct;
             existing.preempting = metrics.preempting;
+            existing.pool = pool;
+            existing.active_ingress_sandboxes = metrics.active_ingress_sandboxes;
         } else {
             let index = self.state.nodes.len();
             self.state.nodes.push(PersistedNode {
@@ -2423,6 +2497,8 @@ impl ControlStore for MemoryStore {
                 physical_memory_mib: metrics.physical_memory_mib,
                 host_memory_used_pct: metrics.host_memory_used_pct,
                 preempting: metrics.preempting,
+                pool,
+                active_ingress_sandboxes: metrics.active_ingress_sandboxes,
             });
             self.indexes.node_by_id.insert(node.0.clone(), index);
         }
@@ -2606,8 +2682,9 @@ pub struct PersistedIdempotency {
     pub operation_id: String,
 }
 
-/// Extended worker-node capacity, pressure, and preemption telemetry sent on heartbeats.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// Extended worker-node capacity, pool membership, pressure, preemption, and live
+/// ingress telemetry sent on heartbeats.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NodeHeartbeatMetrics {
     /// Effective schedulable vCPU capacity (includes host overcommit ratio; `0` = soft-cordon).
     pub capacity_cpu: u32,
@@ -2625,6 +2702,27 @@ pub struct NodeHeartbeatMetrics {
     /// Whether the cloud host received a preemption/termination notice (e.g. GCP Spot metadata).
     #[serde(default)]
     pub preempting: bool,
+    /// Worker pool identifier co-locating hosts with their same-region object store and edge proxy.
+    #[serde(default = "default_pool_id")]
+    pub pool: String,
+    /// Sandbox IDs currently serving active ingress streams (HTTP/WS/VNC/PTY) on this host.
+    #[serde(default)]
+    pub active_ingress_sandboxes: Vec<String>,
+}
+
+impl Default for NodeHeartbeatMetrics {
+    fn default() -> Self {
+        Self {
+            capacity_cpu: 0,
+            capacity_memory_mib: 0,
+            physical_cpu: 0,
+            physical_memory_mib: 0,
+            host_memory_used_pct: 0,
+            preempting: false,
+            pool: default_pool_id(),
+            active_ingress_sandboxes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2641,12 +2739,42 @@ pub struct PersistedNode {
     pub host_memory_used_pct: u8,
     #[serde(default)]
     pub preempting: bool,
+    #[serde(default = "default_pool_id")]
+    pub pool: String,
+    #[serde(default)]
+    pub active_ingress_sandboxes: Vec<String>,
+}
+
+impl PersistedNode {
+    /// Returns this node's normalized pool identifier (`"default"` when empty).
+    #[must_use]
+    pub fn pool_id(&self) -> &str {
+        normalize_pool_id(&self.pool)
+    }
+}
+
+impl PersistedSandbox {
+    /// Returns this sandbox's normalized pool identifier (`"default"` when empty).
+    #[must_use]
+    pub fn pool_id(&self) -> &str {
+        normalize_pool_id(&self.policy.pool)
+    }
+}
+
+impl SandboxRecord {
+    /// Returns this sandbox's normalized pool identifier (`"default"` when empty).
+    #[must_use]
+    pub fn pool_id(&self) -> &str {
+        normalize_pool_id(&self.policy.pool)
+    }
 }
 
 /// Real-time oversubscription-aware scheduling view for one registered worker node.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NodeCapacityView {
     pub id: String,
+    #[serde(default = "default_pool_id")]
+    pub pool: String,
     pub last_heartbeat_unix_ms: u64,
     /// Effective schedulable vCPU capacity advertised by the node (includes any
     /// host `MABOX_CPU_OVERCOMMIT_RATIO`; `0` indicates soft-cordon).
@@ -2666,6 +2794,9 @@ pub struct NodeCapacityView {
     /// True when the host reported an imminent Spot/cloud preemption notice.
     #[serde(default)]
     pub preempting: bool,
+    /// Count of sandboxes on this node with live HTTP/WebSocket/VNC/PTY ingress streams.
+    #[serde(default)]
+    pub active_ingress_count: usize,
     /// Sum of vCPUs reserved by `Creating`/`Running` sandboxes assigned to this node.
     pub allocated_cpu: u32,
     /// Sum of guest memory (MiB) reserved by `Creating`/`Running` sandboxes on this node.
@@ -2685,18 +2816,39 @@ pub struct NodeCapacityView {
 }
 
 impl ControlState {
+    /// Returns sandbox IDs currently serving live ingress streams (HTTP/WS/VNC/PTY)
+    /// across all registered worker nodes.
+    #[must_use]
+    pub fn active_ingress_sandbox_ids(&self) -> HashSet<&str> {
+        self.nodes
+            .iter()
+            .flat_map(|node| node.active_ingress_sandboxes.iter().map(String::as_str))
+            .collect()
+    }
+
     /// Returns the set of `(tenant, sandbox)` keys that currently have an active
-    /// in-flight `Exec` operation (`Pending` or `Running`).
+    /// in-flight `Exec` operation (`Pending` or `Running`) OR an active ingress
+    /// stream (WebSocket / noVNC / `KasmVNC` / PTY) reported by their worker node.
     #[must_use]
     pub fn busy_sandbox_keys(&self) -> HashSet<(&str, &str)> {
-        self.operations
+        let mut busy: HashSet<(&str, &str)> = self
+            .operations
             .iter()
             .filter(|op| {
                 op.kind == OperationKind::Exec
                     && matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
             })
             .map(|op| (op.tenant.as_str(), op.sandbox.as_str()))
-            .collect()
+            .collect();
+        let active_ingress = self.active_ingress_sandbox_ids();
+        if !active_ingress.is_empty() {
+            for sb in &self.sandboxes {
+                if active_ingress.contains(sb.sandbox.as_str()) {
+                    busy.insert((sb.tenant.as_str(), sb.sandbox.as_str()));
+                }
+            }
+        }
+        busy
     }
 
     /// Computes oversubscription-aware allocated and remaining capacity for every
@@ -2738,6 +2890,7 @@ impl ControlState {
                     || (physical_memory_mib > 0 && allocated_memory_mib > physical_memory_mib);
                 NodeCapacityView {
                     id: node.id.clone(),
+                    pool: node.pool_id().to_owned(),
                     last_heartbeat_unix_ms: node.last_heartbeat_unix_ms,
                     capacity_cpu: node.capacity_cpu,
                     capacity_memory_mib: node.capacity_memory_mib,
@@ -2745,6 +2898,7 @@ impl ControlState {
                     physical_memory_mib,
                     host_memory_used_pct: node.host_memory_used_pct,
                     preempting: node.preempting,
+                    active_ingress_count: node.active_ingress_sandboxes.len(),
                     allocated_cpu,
                     allocated_memory_mib,
                     available_cpu: node.capacity_cpu.saturating_sub(allocated_cpu),
@@ -2762,23 +2916,25 @@ impl ControlState {
     }
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
-    /// the requested [`SchedulerStrategy`].
-    ///
-    /// Nodes still within their 1:1 physical comfort zone (`allocated + spec <= physical`)
-    /// are strictly preferred over nodes that would spill into their mild overcommit
-    /// sponge zone (`physical < allocated + spec <= capacity`). Soft-cordoned nodes
-    /// (`capacity == 0`), preempting nodes, and stale nodes are excluded.
+    /// the requested [`SchedulerStrategy`], optionally restricted to `pool`.
     #[must_use]
-    pub fn select_node_for_spec_with_strategy(
+    pub fn select_node_for_spec_with_strategy_in_pool(
         &self,
         vcpu_count: u32,
         memory_mib: u64,
         now_unix_ms: u64,
         max_heartbeat_age_ms: u64,
         strategy: SchedulerStrategy,
+        pool: Option<&str>,
     ) -> Option<NodeCapacityView> {
+        let target_pool = pool.map(normalize_pool_id);
         let candidates = self.node_capacities().into_iter().filter(|node| {
             if !node.schedulable {
+                return false;
+            }
+            if let Some(expected_pool) = target_pool
+                && node.pool != expected_pool
+            {
                 return false;
             }
             if max_heartbeat_age_ms > 0
@@ -2835,6 +2991,27 @@ impl ControlState {
                     .then_with(|| right.id.cmp(&left.id))
             }),
         }
+    }
+
+    /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
+    /// the requested [`SchedulerStrategy`] across any pool.
+    #[must_use]
+    pub fn select_node_for_spec_with_strategy(
+        &self,
+        vcpu_count: u32,
+        memory_mib: u64,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+    ) -> Option<NodeCapacityView> {
+        self.select_node_for_spec_with_strategy_in_pool(
+            vcpu_count,
+            memory_mib,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            None,
+        )
     }
 
     /// Selects the least-loaded schedulable node able to fit `(vcpu_count, memory_mib)`.
@@ -2971,6 +3148,7 @@ impl ControlState {
                     .values()
                     .filter(|candidate| {
                         candidate.id != source.id
+                            && candidate.pool == source.pool
                             && !chosen_sources.contains(&candidate.id)
                             && candidate.active_sandboxes > 0
                             && candidate.available_cpu >= need_cpu
@@ -3174,6 +3352,7 @@ impl ControlState {
                     }
                 }
 
+                let source_pool = source_sim.pool.clone();
                 let need_cpu = u32::from(sandbox.spec.vcpu_count);
                 let need_mem = u64::from(sandbox.spec.memory_mib);
 
@@ -3181,6 +3360,7 @@ impl ControlState {
                     .values()
                     .filter(|candidate| {
                         candidate.id != source_id
+                            && candidate.pool == source_pool
                             && !source_ids.contains(&candidate.id)
                             && candidate.schedulable
                             && !candidate.preempting
@@ -4246,18 +4426,20 @@ impl<S: ControlStore> ControlPlane<S> {
     /// # Errors
     ///
     /// Returns a store error when the heartbeat cannot be persisted.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn heartbeat_with_metrics(
         &mut self,
         node: NodeId,
         metrics: NodeHeartbeatMetrics,
         now_unix_ms: u64,
     ) -> Result<(), ControlError> {
-        if let Some(()) = self
-            .store
-            .try_heartbeat_with_metrics(&node, metrics, now_unix_ms)?
+        if let Some(()) =
+            self.store
+                .try_heartbeat_with_metrics(&node, metrics.clone(), now_unix_ms)?
         {
             return Ok(());
         }
+        let pool = normalize_pool_id(&metrics.pool).to_owned();
         self.mutate(|state| {
             if let Some(existing) = state.nodes.iter_mut().find(|entry| entry.id == node.0) {
                 existing.last_heartbeat_unix_ms = now_unix_ms;
@@ -4267,9 +4449,13 @@ impl<S: ControlStore> ControlPlane<S> {
                 existing.physical_memory_mib = metrics.physical_memory_mib;
                 existing.host_memory_used_pct = metrics.host_memory_used_pct;
                 existing.preempting = metrics.preempting;
+                existing.pool.clone_from(&pool);
+                existing
+                    .active_ingress_sandboxes
+                    .clone_from(&metrics.active_ingress_sandboxes);
             } else {
                 state.nodes.push(PersistedNode {
-                    id: node.0,
+                    id: node.0.clone(),
                     last_heartbeat_unix_ms: now_unix_ms,
                     capacity_cpu: metrics.capacity_cpu,
                     capacity_memory_mib: metrics.capacity_memory_mib,
@@ -4277,6 +4463,8 @@ impl<S: ControlStore> ControlPlane<S> {
                     physical_memory_mib: metrics.physical_memory_mib,
                     host_memory_used_pct: metrics.host_memory_used_pct,
                     preempting: metrics.preempting,
+                    pool: pool.clone(),
+                    active_ingress_sandboxes: metrics.active_ingress_sandboxes.clone(),
                 });
             }
             Ok(())
@@ -4741,9 +4929,12 @@ impl<S: ControlStore> ControlPlane<S> {
                     kind: command_kind,
                 });
             }
-            if !state.nodes.iter().any(|entry| entry.id == node.0) {
-                return Err(ControlError::NodeNotFound(node.clone()));
-            }
+            let target_pool = state
+                .nodes
+                .iter()
+                .find(|entry| entry.id == node.0)
+                .map(|entry| entry.pool_id().to_owned())
+                .ok_or_else(|| ControlError::NodeNotFound(node.clone()))?;
             let sandbox_index = state
                 .sandboxes
                 .iter()
@@ -4751,6 +4942,13 @@ impl<S: ControlStore> ControlPlane<S> {
                     sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str()
                 })
                 .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            let sandbox_pool = state.sandboxes[sandbox_index].pool_id();
+            if target_pool != sandbox_pool {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cross-pool assignment rejected: sandbox {} requires pool {sandbox_pool}, node {} belongs to pool {target_pool}",
+                    key.sandbox, node.0
+                )));
+            }
             if state.sandboxes[sandbox_index].revision != expected_revision {
                 return Err(ControlError::RevisionConflict {
                     expected: expected_revision,
@@ -5364,10 +5562,18 @@ impl<S: ControlStore> ControlPlane<S> {
         &mut self,
         now_unix_ms: u64,
     ) -> Result<Vec<OperationRef>, ControlError> {
+        let active_ingress: HashSet<String> = self
+            .state()?
+            .active_ingress_sandbox_ids()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         let candidates = self.autopause_due(now_unix_ms)?;
         let mut operations = Vec::new();
         for sandbox in candidates {
-            if sandbox.assigned_node.is_none() {
+            if sandbox.assigned_node.is_none()
+                || active_ingress.contains(sandbox.key.sandbox.as_str())
+            {
                 continue;
             }
             let grace_deadline = sandbox
@@ -5739,7 +5945,7 @@ impl<S: ControlStore> ControlPlane<S> {
         max_heartbeat_age_ms: u64,
     ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
         let mut assigned = Vec::new();
-        let mut pending: Vec<(String, String, u8, u32, u64)> = self
+        let mut pending: Vec<(String, String, u8, u32, u64, String)> = self
             .state()?
             .sandboxes
             .into_iter()
@@ -5750,25 +5956,28 @@ impl<S: ControlStore> ControlPlane<S> {
                     && sb.assigned_node.is_none()
             })
             .map(|sb| {
+                let pool = sb.pool_id().to_owned();
                 (
                     sb.tenant,
                     sb.sandbox,
                     sb.spec.vcpu_count,
                     sb.spec.memory_mib,
                     sb.revision,
+                    pool,
                 )
             })
             .collect();
         pending.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
 
-        for (tenant, sandbox, vcpu_count, memory_mib, revision) in pending {
+        for (tenant, sandbox, vcpu_count, memory_mib, revision, pool) in pending {
             let state = self.state()?;
-            let Some(target) = state.select_node_for_spec_with_strategy(
+            let Some(target) = state.select_node_for_spec_with_strategy_in_pool(
                 u32::from(vcpu_count),
                 u64::from(memory_mib),
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
+                Some(pool.as_str()),
             ) else {
                 continue;
             };
@@ -6270,6 +6479,7 @@ mod tests {
         let mut plane = ControlPlane::new(MemoryStore::default());
         let policy = SandboxPolicy {
             profile: None,
+            pool: DEFAULT_POOL_ID.into(),
             autopause: AutopausePolicy {
                 enabled: true,
                 idle_ttl_ms: 50,

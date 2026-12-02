@@ -16,13 +16,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mabox_control::{
     NodeApplyRequest, NodeEvent, NodeExecResult, NodeWireMessage, ProfileCatalog, SandboxPolicy,
-    SandboxStateWire, read_node_frame, write_node_frame,
+    SandboxStateWire, normalize_pool_id, read_node_frame, write_node_frame,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_node::{
     BalloonConfig, CheckpointRef, FirecrackerRuntime, FirecrackerRuntimeConfig, GoldenBakeRequest,
     HostMemoryInfo, LoopbackNode, OvercommitConfig, RuntimeControl, detect_host_memory,
     probe_lazy_memory_capabilities, require_firecracker_host,
+};
+use mabox_proxy::ingress_tunnel::{
+    SandboxIngressTarget, WorkerIngressRegistry, WorkerTunnelPoolHandle,
 };
 use mabox_storage::{
     CompressedObjectStore, DEFAULT_MAX_MEMORY_LAYERS, DEFAULT_REMOTE_PREFETCH_CHUNKS,
@@ -234,6 +237,17 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .filter(|value| !value.is_empty());
     let node_id = env::var("MABOX_NODE_ID").unwrap_or_else(|_| "node-agent".to_owned());
+    let node_pool_raw = env::var("MABOX_NODE_POOL").unwrap_or_default();
+    let node_pool = normalize_pool_id(&node_pool_raw).to_owned();
+    let edge_tunnel_addrs = parse_edge_tunnel_addrs(
+        env::var("MABOX_EDGE_TUNNEL_ADDRS").ok().as_deref(),
+        env::var("MABOX_EDGE_TUNNEL_ADDR").ok().as_deref(),
+    );
+    let edge_tunnel_secret = env::var("MABOX_EDGE_TUNNEL_SECRET")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| registration_token.clone())
+        .unwrap_or_default();
     let explicit_capacity_cpu = env::var("MABOX_CAPACITY_CPU")
         .ok()
         .and_then(|value| value.parse::<u32>().ok());
@@ -290,8 +304,18 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         config.overcommit.max_allocated_memory_mib = initial_memory_mib;
     }
     let profiles = config.profiles.clone();
+    let ingress_registry = Arc::new(WorkerIngressRegistry::new());
+    let mut tunnel_pool = WorkerTunnelPoolHandle::spawn(
+        edge_tunnel_addrs,
+        node_id.clone(),
+        node_pool.clone(),
+        edge_tunnel_secret,
+        Duration::from_secs(2),
+        Arc::clone(&ingress_registry),
+    )?;
     eprintln!(
-        "mabox-node-agent control transport ready node_id={node_id} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={initial_memory_mib} overcommit_cpu={:.2}x overcommit_mem={:.2}x max_host_mem_pct={} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} chunked_lazy_memory={} remote_prefetch_chunks={} max_memory_layers={:?} profiles={}",
+        "mabox-node-agent control transport ready node_id={node_id} pool={node_pool} edge_tunnels={} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={initial_memory_mib} overcommit_cpu={:.2}x overcommit_mem={:.2}x max_host_mem_pct={} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} chunked_lazy_memory={} remote_prefetch_chunks={} max_memory_layers={:?} profiles={}",
+        tunnel_pool.endpoint_count(),
         overcommit.cpu_ratio,
         overcommit.memory_ratio,
         overcommit.max_host_memory_utilization_pct,
@@ -354,6 +378,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             );
         let poll = NodePollRequest {
             node_id: node_id.clone(),
+            pool: node_pool.clone(),
             capacity_cpu,
             capacity_memory_mib,
             now_unix_ms: unix_now_ms(),
@@ -364,6 +389,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             physical_memory_mib: advertised_physical_memory_mib,
             host_memory_used_pct,
             preempting,
+            active_ingress_sandboxes: ingress_registry.active_sandbox_ids(),
         };
         let mut had_work = false;
         match control.post::<_, NodePollResponse>("/v1/node/poll", &poll) {
@@ -395,6 +421,20 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                         },
                         Err(error) => failed_event(&command, error.clone()),
                     };
+                    if let Ok(sandbox_id) = SandboxId::new(command.sandbox.clone()) {
+                        if event.observed == SandboxStateWire::Running {
+                            if let Some(vsock_path) =
+                                node.agent().runtime().sandbox_vsock_path(&sandbox_id)
+                            {
+                                ingress_registry.register(
+                                    command.sandbox.clone(),
+                                    SandboxIngressTarget::firecracker_vsock(vsock_path),
+                                );
+                            }
+                        } else {
+                            ingress_registry.unregister(&command.sandbox);
+                        }
+                    }
                     let telemetry = SandboxId::new(command.sandbox.clone())
                         .ok()
                         .and_then(|id| node.agent_mut().runtime_mut().take_last_telemetry(&id))
@@ -465,6 +505,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             sleep_interruptible(sleep, &SHUTTING_DOWN);
         }
     }
+    tunnel_pool.shutdown();
     let report = drain_active_sandboxes(&mut node);
     eprintln!(
         "mabox-node-agent shutdown drain completed checkpointed={} destroyed={} failed={}",
@@ -762,6 +803,8 @@ struct NodePollResponse {
 #[derive(Debug, Serialize)]
 struct NodePollRequest {
     node_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pool: String,
     capacity_cpu: u32,
     capacity_memory_mib: u64,
     now_unix_ms: u64,
@@ -778,6 +821,26 @@ struct NodePollRequest {
     host_memory_used_pct: u8,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     preempting: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    active_ingress_sandboxes: Vec<String>,
+}
+
+fn parse_edge_tunnel_addrs(addrs_csv: Option<&str>, single_addr: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(csv) = addrs_csv {
+        for part in csv.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(single) = single_addr.map(str::trim).filter(|s| !s.is_empty())
+    {
+        out.push(single.to_owned());
+    }
+    out
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -2403,6 +2466,7 @@ MemAvailable:   12000000 kB
     fn node_poll_request_omits_wait_ms_by_default_and_serializes_when_set() {
         let short_poll = NodePollRequest {
             node_id: "node-1".to_owned(),
+            pool: String::new(),
             capacity_cpu: 4,
             capacity_memory_mib: 8192,
             now_unix_ms: 1000,
@@ -2413,6 +2477,7 @@ MemAvailable:   12000000 kB
             physical_memory_mib: 0,
             host_memory_used_pct: 0,
             preempting: false,
+            active_ingress_sandboxes: Vec::new(),
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
@@ -2602,5 +2667,46 @@ MemAvailable:   12000000 kB
         assert!(
             super::parse_bake_golden_args(&["--unknown".to_owned()], "/rootfs.ext4", 1).is_err()
         );
+    }
+
+    #[test]
+    fn edge_tunnel_addrs_and_poll_request_encode_active_active_multi_pool() {
+        assert_eq!(
+            super::parse_edge_tunnel_addrs(
+                Some("edge-a.internal:9443, edge-b.internal:9443, edge-a.internal:9443"),
+                Some("ignored:9443"),
+            ),
+            vec![
+                "edge-a.internal:9443".to_owned(),
+                "edge-b.internal:9443".to_owned()
+            ]
+        );
+        assert_eq!(
+            super::parse_edge_tunnel_addrs(None, Some("edge-single:9443")),
+            vec!["edge-single:9443".to_owned()]
+        );
+        assert_eq!(
+            super::parse_edge_tunnel_addrs(Some(" , "), None),
+            Vec::<String>::new()
+        );
+
+        let req = super::NodePollRequest {
+            node_id: "w-1".to_owned(),
+            pool: "gcp-us".to_owned(),
+            capacity_cpu: 6,
+            capacity_memory_mib: 12_288,
+            now_unix_ms: 1_000,
+            registration_token: None,
+            restarted: false,
+            wait_ms: None,
+            physical_cpu: 4,
+            physical_memory_mib: 8_192,
+            host_memory_used_pct: 30,
+            preempting: false,
+            active_ingress_sandboxes: vec!["sb-vnc".to_owned()],
+        };
+        let encoded = serde_json::to_value(&req).expect("serialize poll");
+        assert_eq!(encoded["pool"], "gcp-us");
+        assert_eq!(encoded["active_ingress_sandboxes"][0], "sb-vnc");
     }
 }

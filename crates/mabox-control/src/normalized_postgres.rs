@@ -114,12 +114,16 @@ CREATE UNLOGGED TABLE IF NOT EXISTS mabox_nodes (\
     physical_memory_mib BIGINT NOT NULL DEFAULT 0,\
     host_memory_used_pct SMALLINT NOT NULL DEFAULT 0,\
     preempting BOOLEAN NOT NULL DEFAULT FALSE,\
+    pool TEXT NOT NULL DEFAULT 'default',\
+    active_ingress_sandboxes JSONB NOT NULL DEFAULT '[]'::jsonb,\
     insert_order BIGINT NOT NULL\
 ) WITH (fillfactor = 50);\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS physical_cpu BIGINT NOT NULL DEFAULT 0;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS physical_memory_mib BIGINT NOT NULL DEFAULT 0;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS host_memory_used_pct SMALLINT NOT NULL DEFAULT 0;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS preempting BOOLEAN NOT NULL DEFAULT FALSE;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS pool TEXT NOT NULL DEFAULT 'default';\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS active_ingress_sandboxes JSONB NOT NULL DEFAULT '[]'::jsonb;\
 CREATE TABLE IF NOT EXISTS mabox_exec_requests (\
     operation_id TEXT PRIMARY KEY,\
     tenant_id TEXT NOT NULL,\
@@ -1254,7 +1258,7 @@ impl NormalizedPostgresStore {
         max_heartbeat_age_ms: u64,
     ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
         let mut assigned = Vec::new();
-        let mut pending: Vec<(String, String, u8, u32, u64)> = self
+        let mut pending: Vec<(String, String, u8, u32, u64, String)> = self
             .load_async()
             .await?
             .sandboxes
@@ -1266,25 +1270,28 @@ impl NormalizedPostgresStore {
                     && sb.assigned_node.is_none()
             })
             .map(|sb| {
+                let pool = sb.pool_id().to_owned();
                 (
                     sb.tenant,
                     sb.sandbox,
                     sb.spec.vcpu_count,
                     sb.spec.memory_mib,
                     sb.revision,
+                    pool,
                 )
             })
             .collect();
         pending.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
 
-        for (tenant, sandbox, vcpu_count, memory_mib, revision) in pending {
+        for (tenant, sandbox, vcpu_count, memory_mib, revision, pool) in pending {
             let state = self.load_async().await?;
-            let Some(target) = state.select_node_for_spec_with_strategy(
+            let Some(target) = state.select_node_for_spec_with_strategy_in_pool(
                 u32::from(vcpu_count),
                 u64::from(memory_mib),
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
+                Some(pool.as_str()),
             ) else {
                 continue;
             };
@@ -1478,6 +1485,26 @@ impl NormalizedPostgresStore {
             .collect()
     }
 
+    /// Looks up one sandbox by globally unique `sandbox_id` for ingress edge routing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried.
+    pub async fn find_sandbox_by_id_async(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<Option<PersistedSandbox>, StoreError> {
+        let client = self.get_client().await?;
+        let sql =
+            format!("SELECT {SELECT_SANDBOX_COLS} FROM mabox_sandboxes WHERE sandbox_id = $1");
+        let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+        let row = client
+            .query_opt(&stmt, &[&sandbox_id])
+            .await
+            .map_err(backend_err)?;
+        row.as_ref().map(|r| decode_sandbox(r, 0)).transpose()
+    }
+
     /// Async lock-free `reconcile_autopause`.
     ///
     /// # Errors
@@ -1487,10 +1514,26 @@ impl NormalizedPostgresStore {
         &self,
         now_unix_ms: u64,
     ) -> Result<Vec<OperationRef>, ControlError> {
+        let active_ingress: HashSet<String> = {
+            let client = self.get_client().await?;
+            let stmt = client
+                .prepare_cached("SELECT active_ingress_sandboxes FROM mabox_nodes")
+                .await
+                .map_err(backend_err)?;
+            let rows = client.query(&stmt, &[]).await.map_err(backend_err)?;
+            let mut set = HashSet::new();
+            for row in rows {
+                let ids: Json<Vec<String>> = row.try_get(0).map_err(backend_err)?;
+                set.extend(ids.0);
+            }
+            set
+        };
         let candidates = self.autopause_due_records_async(now_unix_ms).await?;
         let mut operations = Vec::new();
         for sandbox in candidates {
-            if sandbox.assigned_node.is_none() {
+            if sandbox.assigned_node.is_none()
+                || active_ingress.contains(sandbox.key.sandbox.as_str())
+            {
                 continue;
             }
             let grace_deadline = sandbox
@@ -2085,7 +2128,8 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     let nodes = query_all(
         tx,
         "SELECT node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib, \
-                physical_cpu, physical_memory_mib, host_memory_used_pct, preempting \
+                physical_cpu, physical_memory_mib, host_memory_used_pct, preempting, \
+                pool, active_ingress_sandboxes \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -2525,14 +2569,16 @@ async fn apply_node_delta(
         let physical_memory = u64_to_i64(node.physical_memory_mib, "node.physical_memory_mib")?;
         let host_mem_pct = i16::from(node.host_memory_used_pct);
         let preempting = node.preempting;
+        let pool = node.pool_id();
+        let active_ingress = Json(&node.active_ingress_sandboxes);
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
             .prepare_cached(
                 "INSERT INTO mabox_nodes (\
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
-                     host_memory_used_pct, preempting, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                     host_memory_used_pct, preempting, pool, active_ingress_sandboxes, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -2541,6 +2587,8 @@ async fn apply_node_delta(
                      physical_memory_mib = EXCLUDED.physical_memory_mib, \
                      host_memory_used_pct = EXCLUDED.host_memory_used_pct, \
                      preempting = EXCLUDED.preempting, \
+                     pool = EXCLUDED.pool, \
+                     active_ingress_sandboxes = EXCLUDED.active_ingress_sandboxes, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -2556,6 +2604,8 @@ async fn apply_node_delta(
                 &physical_memory,
                 &host_mem_pct,
                 &preempting,
+                &pool,
+                &active_ingress,
                 &insert_order,
             ],
         )
@@ -2843,6 +2893,11 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
         )?,
         host_memory_used_pct,
         preempting: row.try_get(7).map_err(backend_err)?,
+        pool: row.try_get(8).map_err(backend_err)?,
+        active_ingress_sandboxes: row
+            .try_get::<_, Json<Vec<String>>>(9)
+            .map_err(backend_err)?
+            .0,
     })
 }
 

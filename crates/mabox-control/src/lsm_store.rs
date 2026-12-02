@@ -1003,6 +1003,7 @@ impl LsmStore {
         let order = node_g
             .get(&node.0)
             .map_or_else(|| self.inner.alloc_order(), |existing| existing.order);
+        let pool = crate::normalize_pool_id(&metrics.pool).to_owned();
         let persisted = Arc::new(Ordered {
             order,
             item: PersistedNode {
@@ -1014,6 +1015,8 @@ impl LsmStore {
                 physical_memory_mib: metrics.physical_memory_mib,
                 host_memory_used_pct: metrics.host_memory_used_pct,
                 preempting: metrics.preempting,
+                pool,
+                active_ingress_sandboxes: metrics.active_ingress_sandboxes,
             },
         });
         let _ = self.inner.bump_store_revision();
@@ -1342,15 +1345,29 @@ impl LsmStore {
             }
             drop(idem_g);
 
-            if !self.inner.nodes.pin().contains_key(&node.0) {
+            let Some(target_pool) = self
+                .inner
+                .nodes
+                .pin()
+                .get(&node.0)
+                .map(|entry| entry.item.pool_id().to_owned())
+            else {
                 self.abort_idem(&idem_key, &slot);
                 return Err(ControlError::NodeNotFound(node.clone()));
-            }
+            };
 
             let sb_g = self.inner.sandboxes.pin();
             let compute = sb_g.compute(key.clone(), |entry| match entry {
                 None => Operation::Abort(ControlError::NotFound(key.clone())),
                 Some((_, current)) => {
+                    if current.item.pool_id() != target_pool {
+                        return Operation::Abort(ControlError::InvalidNodeState(format!(
+                            "cross-pool assignment rejected: sandbox {} requires pool {}, node {} belongs to pool {target_pool}",
+                            key.sandbox,
+                            current.item.pool_id(),
+                            node.0
+                        )));
+                    }
                     if current.item.revision != expected_revision {
                         return Operation::Abort(ControlError::RevisionConflict {
                             expected: expected_revision,
@@ -2928,7 +2945,7 @@ impl LsmStore {
         max_heartbeat_age_ms: u64,
     ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
         let mut assigned = Vec::new();
-        let mut pending: Vec<(String, String, u8, u32, u64)> = self
+        let mut pending: Vec<(String, String, u8, u32, u64, String)> = self
             .load_state()?
             .sandboxes
             .into_iter()
@@ -2939,25 +2956,28 @@ impl LsmStore {
                     && sb.assigned_node.is_none()
             })
             .map(|sb| {
+                let pool = sb.pool_id().to_owned();
                 (
                     sb.tenant,
                     sb.sandbox,
                     sb.spec.vcpu_count,
                     sb.spec.memory_mib,
                     sb.revision,
+                    pool,
                 )
             })
             .collect();
         pending.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
 
-        for (tenant, sandbox, vcpu_count, memory_mib, revision) in pending {
+        for (tenant, sandbox, vcpu_count, memory_mib, revision, pool) in pending {
             let state = self.load_state()?;
-            let Some(target) = state.select_node_for_spec_with_strategy(
+            let Some(target) = state.select_node_for_spec_with_strategy_in_pool(
                 u32::from(vcpu_count),
                 u64::from(memory_mib),
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
+                Some(pool.as_str()),
             ) else {
                 continue;
             };
@@ -3063,16 +3083,35 @@ impl LsmStore {
         Ok(())
     }
 
+    /// Looks up a persisted sandbox by globally unique `sandbox_id` for ingress routing.
+    #[must_use]
+    pub fn find_sandbox_by_id(&self, sandbox_id: &str) -> Option<PersistedSandbox> {
+        let guard = self.inner.sandboxes.pin();
+        guard
+            .iter()
+            .find(|(_, entry)| entry.item.sandbox == sandbox_id)
+            .map(|(_, entry)| entry.item.clone())
+    }
+
     /// Lock-free `reconcile_autopause`.
     ///
     /// # Errors
     ///
     /// Returns [`ControlError`] when pausing a candidate fails.
     pub fn reconcile_autopause(&self, now_unix_ms: u64) -> Result<Vec<OperationRef>, ControlError> {
+        let active_ingress: HashSet<String> = {
+            let node_g = self.inner.nodes.pin();
+            node_g
+                .iter()
+                .flat_map(|(_, entry)| entry.item.active_ingress_sandboxes.iter().cloned())
+                .collect()
+        };
         let candidates = self.autopause_due_records(now_unix_ms)?;
         let mut operations = Vec::new();
         for sandbox in candidates {
-            if sandbox.assigned_node.is_none() {
+            if sandbox.assigned_node.is_none()
+                || active_ingress.contains(sandbox.key.sandbox.as_str())
+            {
                 continue;
             }
             let grace_deadline = sandbox

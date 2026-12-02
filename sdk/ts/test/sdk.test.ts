@@ -253,6 +253,54 @@ async function startMockControlServer() {
       return;
     }
 
+    if (method === "GET" && pathname.startsWith("/v1/ingress/route/")) {
+      const sandboxId = decodeURIComponent(pathname.slice("/v1/ingress/route/".length));
+      const found = [...sandboxes.values()].find((s) => s.sandbox === sandboxId);
+      if (!found) {
+        sendJson(res, 404, { error: "sandbox not found" });
+        return;
+      }
+      sendJson(res, 200, {
+        tenant: found.tenant,
+        sandbox: found.sandbox,
+        pool: typeof found.policy.pool === "string" ? found.policy.pool : "default",
+        observed: found.observed.toLowerCase(),
+        assigned_node: found.assigned_node,
+        revision: found.revision,
+        runtime_generation: found.runtime_generation,
+        fence_token: found.fence_token,
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/sandboxes/preview-url") {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      const tenant = String(body.tenant ?? "acme");
+      const sandboxId = String(body.sandbox ?? "");
+      const port = Number(body.port ?? 0);
+      const path = typeof body.path === "string" ? body.path : "/";
+      const scheme = typeof body.scheme === "string" ? body.scheme : "https";
+      const found = sandboxes.get(`${tenant}/${sandboxId}`);
+      if (!found) {
+        sendJson(res, 404, { error: "sandbox not found" });
+        return;
+      }
+      const pool = typeof found.policy.pool === "string" ? found.policy.pool : "default";
+      const host =
+        pool === "default" ? `${port}-${sandboxId}.mabox.dev` : `${port}-${sandboxId}.${pool}.mabox.dev`;
+      const token = `v1.mock.${port}`;
+      sendJson(res, 200, {
+        url: `${scheme}://${host}${path}?mabox_token=${token}`,
+        host,
+        pool,
+        port,
+        token,
+        expires_at_unix_s: Math.floor(Date.now() / 1000) + Number(body.ttl_secs ?? 3600),
+      });
+      return;
+    }
+
     if (method === "GET" && pathname.startsWith("/v1/operation/")) {
       const id = decodeURIComponent(pathname.slice("/v1/operation/".length));
       const op = ops.get(id) ?? { phase: "Succeeded", error: null };
@@ -691,6 +739,43 @@ test("MaboxClient.meteringUsage and MaboxClient.defragNodes query control plane 
     assert.equal(reconciled.skipped_lease_held, false);
     assert.equal(reconciled.decision.scale_up_count, 1);
     assert.deepEqual(reconciled.decision.scale_up_roles, ["burst"]);
+  } finally {
+    await mock.close();
+  }
+});
+
+test("Wave 8 multi-pool create, getIngressRoute, getPreviewUrl, and getVncUrl", async () => {
+  const mock = await startMockControlServer();
+  try {
+    await using sb = await Sandbox.create({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+      sandboxId: "sb-gui",
+      pool: "gcp-us",
+    });
+
+    const route = await sb.client.getIngressRoute("sb-gui");
+    assert.equal(route.sandbox, "sb-gui");
+    assert.equal(route.pool, "gcp-us");
+    assert.equal(route.observed, "running");
+
+    const preview = await sb.getPreviewUrl(3000, { path: "/app", ttlSecs: 600 });
+    assert.equal(preview.host, "3000-sb-gui.gcp-us.mabox.dev");
+    assert.equal(preview.pool, "gcp-us");
+    assert.equal(preview.port, 3000);
+    assert.equal(
+      preview.url,
+      "https://3000-sb-gui.gcp-us.mabox.dev/app?mabox_token=v1.mock.3000",
+    );
+
+    const vnc = await sb.getVncUrl();
+    assert.equal(vnc.host, "6080-sb-gui.gcp-us.mabox.dev");
+    assert.equal(vnc.port, 6080);
+    assert.equal(
+      vnc.url,
+      "https://6080-sb-gui.gcp-us.mabox.dev/vnc.html?mabox_token=v1.mock.6080",
+    );
   } finally {
     await mock.close();
   }

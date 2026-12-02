@@ -343,6 +343,34 @@ K8s-free deployment kit in
 with a `0→N` (or `1→N` warm-seed) GCE KVM worker fleet managed by
 `mabox-autoscaler`.
 
+### Multi-Pool Isolation & Active-Active Edge Ingress (`mabox-edge-proxy`)
+
+`mabox` is strictly cloud-agnostic: a single control plane can manage isolated
+worker pools spanning GCP (`GceWorkerDriver`), AWS/Hetzner/bare-metal
+(`StaticPoolDriver`), and on-prem hosts (`MultiPoolAutoscaler`):
+
+- **Pool-Scoped Isolation (`MABOX_NODE_POOL`)**: Every worker registers with its
+  pool name (`default` if unset), and sandboxes inherit their pool on `fork`.
+  Auto-scheduling, `assign`, `restore`, `rebalance`, `defrag`, and autoscaling
+  fail closed across pool boundaries so checkpoints stay in each pool's
+  same-region object store.
+- **Zero-Lock Multiplexed Reverse-Tunnel Edge Proxy (`mabox-edge-proxy`)**:
+  Workers require **zero public IP** and dial outbound to one or more pool-local
+  edge proxies (`MABOX_EDGE_TUNNEL_ADDRS="edge-a:9443,edge-b:9443"` for
+  Active-Active HA with zero Redis/state sync). Incoming HTTP/1.1, WebSocket,
+  noVNC/KasmVNC, PTY, SSE, and raw TCP `CONNECT` streams traverse `MaboxMux`
+  straight into the guest Firecracker `vsock:1026` ingress bridge (working even
+  when the guest has full network egress blocked).
+- **Strict Subdomain Isolation & Coalesced Auto-Resume**:
+  `POST /v1/sandboxes/preview-url` mints HMAC-SHA256 preview URLs
+  (`<port>-<sandbox>.<pool>.<domain>?mabox_token=...`). On first visit,
+  `mabox-edge-proxy` upgrades to a **host-only `HttpOnly; SameSite=Lax`** cookie
+  (no `Domain=` attribute, stripped before reaching the guest), coalesces
+  concurrent requests hitting a `Paused` sandbox into a single `restore` call,
+  and transparently re-routes after hot migrations. Workers report live ingress
+  streams (`active_ingress_sandboxes`) so `rebalance` and `autopause` never
+  interrupt active VNC/WebSocket/PTY sessions.
+
 ## Validation
 
 ```bash

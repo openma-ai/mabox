@@ -1,0 +1,1460 @@
+//! Lock-free multiplexed reverse-tunnel protocol (`MaboxMux`) connecting
+//! private-subnet KVM worker hosts (`mabox-node-agent`) to a pool-local
+//! `mabox-edge-proxy` with per-stream credit-based flow control.
+//!
+//! Workers dial outbound to the edge proxy (requiring zero public worker IP,
+//! zero inbound firewall rules, and zero `WireGuard` mesh), authenticate once,
+//! and multiplex thousands of concurrent HTTP, WebSocket, noVNC, PTY, and raw
+//! TCP streams directly into Firecracker `virtio-vsock` port 1026 (`CONNECT 1026\n`
+//! + 2-byte guest port).
+
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::{BufMut, Bytes, BytesMut};
+use papaya::HashMap as ConcurrentHashMap;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::time::timeout;
+
+#[cfg(unix)]
+use tokio::net::UnixStream;
+
+use crate::preview_token::DEFAULT_POOL_ID;
+use crate::{MULTIPLEXED_INGRESS_VSOCK_PORT, ProxyError};
+
+/// Maximum payload per `MaboxMux` frame (64 KiB) to prevent `HoL` blocking across
+/// interleaved VNC/WebSocket/HTTP streams.
+pub const MAX_MUX_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Initial per-stream credit window (256 KiB).
+pub const INITIAL_STREAM_WINDOW: u32 = 256 * 1024;
+/// Credit replenishment threshold (128 KiB).
+const WINDOW_UPDATE_THRESHOLD: u32 = INITIAL_STREAM_WINDOW / 2;
+const FRAME_HEADER_LEN: usize = 9;
+const TUNNEL_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const WRITER_CHANNEL_CAPACITY: usize = 1024;
+
+const FRAME_AUTH: u8 = 1;
+const FRAME_AUTH_OK: u8 = 2;
+const FRAME_AUTH_ERR: u8 = 3;
+const FRAME_OPEN: u8 = 4;
+const FRAME_OPEN_OK: u8 = 5;
+const FRAME_OPEN_ERR: u8 = 6;
+const FRAME_DATA: u8 = 7;
+const FRAME_WINDOW_UPDATE: u8 = 8;
+const FRAME_FIN: u8 = 9;
+const FRAME_RST: u8 = 10;
+const FRAME_PING: u8 = 11;
+const FRAME_PONG: u8 = 12;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AuthPayload {
+    node_id: String,
+    #[serde(default = "default_pool")]
+    pool: String,
+    #[serde(default)]
+    token: String,
+}
+
+fn default_pool() -> String {
+    DEFAULT_POOL_ID.to_owned()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct OpenPayload {
+    sandbox_id: String,
+    guest_port: u16,
+}
+
+#[derive(Clone, Debug)]
+struct MuxFrame {
+    frame_type: u8,
+    stream_id: u32,
+    payload: Bytes,
+}
+
+impl MuxFrame {
+    fn encode_into(&self, dst: &mut BytesMut) -> Result<(), ProxyError> {
+        let len = u32::try_from(self.payload.len())
+            .map_err(|_| ProxyError::Runtime("mux payload exceeds u32".to_owned()))?;
+        dst.reserve(FRAME_HEADER_LEN + self.payload.len());
+        dst.put_u8(self.frame_type);
+        dst.put_u32(self.stream_id);
+        dst.put_u32(len);
+        dst.extend_from_slice(&self.payload);
+        Ok(())
+    }
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<MuxFrame>> {
+    let mut header = [0_u8; FRAME_HEADER_LEN];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let frame_type = header[0];
+    let stream_id = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    let payload_len = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
+    if payload_len > MAX_MUX_PAYLOAD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("mux frame payload {payload_len} exceeds limit {MAX_MUX_PAYLOAD_BYTES}"),
+        ));
+    }
+    let mut buf = vec![0_u8; payload_len];
+    if payload_len > 0 {
+        reader.read_exact(&mut buf).await?;
+    }
+    Ok(Some(MuxFrame {
+        frame_type,
+        stream_id,
+        payload: Bytes::from(buf),
+    }))
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &MuxFrame) -> io::Result<()> {
+    let mut buf = BytesMut::with_capacity(FRAME_HEADER_LEN + frame.payload.len());
+    frame
+        .encode_into(&mut buf)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    writer.write_all(&buf).await?;
+    writer.flush().await
+}
+
+#[derive(Clone, Debug)]
+enum InboundEvent {
+    Data(Bytes),
+    Fin,
+    Rst,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OpenReply {
+    Pending,
+    Ok,
+    Err(String),
+}
+
+struct StreamSlot {
+    /// Unbounded channel bounded by protocol credit (`INITIAL_STREAM_WINDOW`),
+    /// so the tunnel reader loop NEVER blocks awaiting a slow stream (zero `HoL`
+    /// blocking and zero `WindowUpdate` deadlock).
+    inbound_tx: mpsc::UnboundedSender<InboundEvent>,
+    /// Remaining receive credit the peer is permitted to send before we RST.
+    recv_window: AtomicU32,
+    send_window: AtomicU32,
+    window_notify: Notify,
+    closed: AtomicBool,
+}
+
+impl StreamSlot {
+    fn new(inbound_tx: mpsc::UnboundedSender<InboundEvent>) -> Self {
+        Self {
+            inbound_tx,
+            recv_window: AtomicU32::new(INITIAL_STREAM_WINDOW),
+            send_window: AtomicU32::new(INITIAL_STREAM_WINDOW),
+            window_notify: Notify::new(),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn consume_recv_credit(&self, len: u32) -> bool {
+        loop {
+            let cur = self.recv_window.load(Ordering::Acquire);
+            if len > cur {
+                return false;
+            }
+            if self
+                .recv_window
+                .compare_exchange_weak(cur, cur - len, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    fn replenish_recv_credit(&self, delta: u32) {
+        self.recv_window.fetch_add(delta, Ordering::AcqRel);
+    }
+
+    fn add_credit(&self, delta: u32) {
+        self.send_window.fetch_add(delta, Ordering::AcqRel);
+        self.window_notify.notify_waiters();
+    }
+
+    fn take_credit(&self, wanted: usize) -> usize {
+        let wanted_u32 = u32::try_from(wanted.min(MAX_MUX_PAYLOAD_BYTES)).unwrap_or(u32::MAX);
+        loop {
+            let current = self.send_window.load(Ordering::Acquire);
+            if current == 0 {
+                return 0;
+            }
+            let grant = current.min(wanted_u32);
+            if self
+                .send_window
+                .compare_exchange_weak(
+                    current,
+                    current - grant,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return grant as usize;
+            }
+        }
+    }
+}
+
+/// A bidirectional multiplexed stream implementing Tokio's [`AsyncRead`] and [`AsyncWrite`].
+pub struct MuxStream {
+    inner: DuplexStream,
+}
+
+impl MuxStream {
+    fn new(inner: DuplexStream) -> Self {
+        Self { inner }
+    }
+}
+
+impl AsyncRead for MuxStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for MuxStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn spawn_stream_pumps(
+    stream_id: u32,
+    slot: Arc<StreamSlot>,
+    mut inbound_rx: mpsc::UnboundedReceiver<InboundEvent>,
+    outbound_tx: mpsc::Sender<MuxFrame>,
+    streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
+    mux_side: DuplexStream,
+) {
+    let (mut mux_read, mut mux_write) = tokio::io::split(mux_side);
+    let active_halves = Arc::new(std::sync::atomic::AtomicU8::new(2));
+
+    // Pump inbound mux frames -> DuplexStream write half, replenishing window credits.
+    let inbound_slot = Arc::clone(&slot);
+    let inbound_out_tx = outbound_tx.clone();
+    let inbound_streams = Arc::clone(&streams);
+    let inbound_halves = Arc::clone(&active_halves);
+    tokio::spawn(async move {
+        let mut unacked: u32 = 0;
+        while let Some(event) = inbound_rx.recv().await {
+            match event {
+                InboundEvent::Data(data) => {
+                    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+                    if mux_write.write_all(&data).await.is_err() {
+                        let _ = inbound_out_tx
+                            .send(MuxFrame {
+                                frame_type: FRAME_RST,
+                                stream_id,
+                                payload: Bytes::new(),
+                            })
+                            .await;
+                        break;
+                    }
+                    unacked = unacked.saturating_add(len);
+                    if unacked >= WINDOW_UPDATE_THRESHOLD {
+                        let credit = unacked;
+                        unacked = 0;
+                        inbound_slot.replenish_recv_credit(credit);
+                        let _ = inbound_out_tx
+                            .send(MuxFrame {
+                                frame_type: FRAME_WINDOW_UPDATE,
+                                stream_id,
+                                payload: Bytes::copy_from_slice(&credit.to_be_bytes()),
+                            })
+                            .await;
+                    }
+                }
+                InboundEvent::Fin => {
+                    let _ = mux_write.shutdown().await;
+                    break;
+                }
+                InboundEvent::Rst => {
+                    inbound_slot.closed.store(true, Ordering::Release);
+                    inbound_slot.window_notify.notify_waiters();
+                    break;
+                }
+            }
+        }
+        drop(mux_write);
+        if inbound_halves.fetch_sub(1, Ordering::AcqRel) == 1 {
+            inbound_streams.pin().remove(&stream_id);
+        }
+    });
+
+    // Pump DuplexStream read half -> outbound mux Data frames respecting per-stream credit window.
+    tokio::spawn(async move {
+        let mut buf = vec![0_u8; MAX_MUX_PAYLOAD_BYTES];
+        loop {
+            let read_len = match mux_read.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = outbound_tx
+                        .send(MuxFrame {
+                            frame_type: FRAME_FIN,
+                            stream_id,
+                            payload: Bytes::new(),
+                        })
+                        .await;
+                    break;
+                }
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = outbound_tx
+                        .send(MuxFrame {
+                            frame_type: FRAME_RST,
+                            stream_id,
+                            payload: Bytes::new(),
+                        })
+                        .await;
+                    break;
+                }
+            };
+
+            let mut offset = 0;
+            while offset < read_len {
+                if slot.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                // Register waiter BEFORE checking send_window to prevent lost wakeups!
+                let notified = slot.window_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let grant = slot.take_credit(read_len - offset);
+                if grant == 0 {
+                    if slot.closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    notified.await;
+                    continue;
+                }
+                let chunk = Bytes::copy_from_slice(&buf[offset..offset + grant]);
+                offset += grant;
+                if outbound_tx
+                    .send(MuxFrame {
+                        frame_type: FRAME_DATA,
+                        stream_id,
+                        payload: chunk,
+                    })
+                    .await
+                    .is_err()
+                {
+                    slot.closed.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            if slot.closed.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        if active_halves.fetch_sub(1, Ordering::AcqRel) == 1 {
+            streams.pin().remove(&stream_id);
+        }
+    });
+}
+
+/// Active edge-side multiplexed session to one authenticated worker node.
+pub struct EdgeNodeSession {
+    node_id: String,
+    pool: String,
+    next_stream_id: AtomicU32,
+    outbound_tx: mpsc::Sender<MuxFrame>,
+    streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
+    pending_opens: Arc<ConcurrentHashMap<u32, watch::Sender<OpenReply>>>,
+    alive: Arc<AtomicBool>,
+    streams_opened_total: AtomicU64,
+}
+
+impl EdgeNodeSession {
+    /// Returns the authenticated worker node ID.
+    #[must_use]
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    /// Returns the worker pool ID.
+    #[must_use]
+    pub fn pool(&self) -> &str {
+        &self.pool
+    }
+
+    /// Returns whether the underlying reverse tunnel is still connected.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Total streams opened over this worker tunnel.
+    #[must_use]
+    pub fn streams_opened_total(&self) -> u64 {
+        self.streams_opened_total.load(Ordering::Relaxed)
+    }
+
+    /// Opens a new multiplexed stream targeting `(sandbox_id, guest_port)` on this worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] when the tunnel is closed, timed out, or the worker
+    /// rejected the target sandbox/port.
+    pub async fn open_stream(
+        &self,
+        sandbox_id: &str,
+        guest_port: u16,
+    ) -> Result<MuxStream, ProxyError> {
+        if !self.is_alive() {
+            return Err(ProxyError::Runtime(format!(
+                "reverse tunnel for node {} is disconnected",
+                self.node_id
+            )));
+        }
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let slot = Arc::new(StreamSlot::new(inbound_tx));
+        self.streams.pin().insert(stream_id, Arc::clone(&slot));
+
+        let (reply_tx, mut reply_rx) = watch::channel(OpenReply::Pending);
+        self.pending_opens.pin().insert(stream_id, reply_tx);
+
+        let payload = serde_json::to_vec(&OpenPayload {
+            sandbox_id: sandbox_id.to_owned(),
+            guest_port,
+        })
+        .map_err(|err| ProxyError::Runtime(format!("encode open payload: {err}")))?;
+
+        if self
+            .outbound_tx
+            .send(MuxFrame {
+                frame_type: FRAME_OPEN,
+                stream_id,
+                payload: Bytes::from(payload),
+            })
+            .await
+            .is_err()
+        {
+            self.pending_opens.pin().remove(&stream_id);
+            self.streams.pin().remove(&stream_id);
+            return Err(ProxyError::Runtime("tunnel writer closed".to_owned()));
+        }
+
+        let reply = timeout(STREAM_OPEN_TIMEOUT, async {
+            loop {
+                let current = reply_rx.borrow().clone();
+                if current != OpenReply::Pending {
+                    return Ok(current);
+                }
+                if reply_rx.changed().await.is_err() {
+                    return Err(ProxyError::Runtime(
+                        "tunnel closed while awaiting Open reply".to_owned(),
+                    ));
+                }
+            }
+        })
+        .await
+        .map_err(|_| ProxyError::Handshake("timed out awaiting worker stream OpenOk".to_owned()))?;
+
+        self.pending_opens.pin().remove(&stream_id);
+        match reply? {
+            OpenReply::Ok => {
+                self.streams_opened_total.fetch_add(1, Ordering::Relaxed);
+                let (client_side, mux_side) = tokio::io::duplex(INITIAL_STREAM_WINDOW as usize);
+                spawn_stream_pumps(
+                    stream_id,
+                    slot,
+                    inbound_rx,
+                    self.outbound_tx.clone(),
+                    Arc::clone(&self.streams),
+                    mux_side,
+                );
+                Ok(MuxStream::new(client_side))
+            }
+            OpenReply::Err(message) => {
+                self.streams.pin().remove(&stream_id);
+                Err(ProxyError::Handshake(format!(
+                    "worker {} rejected ingress to {sandbox_id}:{guest_port}: {message}",
+                    self.node_id
+                )))
+            }
+            OpenReply::Pending => {
+                self.streams.pin().remove(&stream_id);
+                Err(ProxyError::Handshake("unexpected pending state".to_owned()))
+            }
+        }
+    }
+}
+
+/// Lock-free registry of all connected worker reverse tunnels on `mabox-edge-proxy`.
+#[derive(Default)]
+pub struct EdgeTunnelRegistry {
+    sessions: ConcurrentHashMap<String, Arc<EdgeNodeSession>>,
+}
+
+impl EdgeTunnelRegistry {
+    /// Creates an empty lock-free tunnel registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the active session for `node_id` when connected.
+    #[must_use]
+    pub fn get(&self, node_id: &str) -> Option<Arc<EdgeNodeSession>> {
+        let guard = self.sessions.pin();
+        guard
+            .get(node_id)
+            .filter(|session| session.is_alive())
+            .cloned()
+    }
+
+    /// Lists all currently connected `(node_id, pool)` pairs.
+    #[must_use]
+    pub fn connected_nodes(&self) -> Vec<(String, String)> {
+        let guard = self.sessions.pin();
+        guard
+            .iter()
+            .filter(|(_, s)| s.is_alive())
+            .map(|(id, s)| (id.clone(), s.pool().to_owned()))
+            .collect()
+    }
+
+    /// Opens a multiplexed stream to `(sandbox_id, guest_port)` on `node_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] when `node_id` has no live tunnel or stream open fails.
+    pub async fn open_sandbox_stream(
+        &self,
+        node_id: &str,
+        sandbox_id: &str,
+        guest_port: u16,
+    ) -> Result<MuxStream, ProxyError> {
+        let session = self.get(node_id).ok_or_else(|| {
+            ProxyError::Runtime(format!("no active reverse tunnel for worker {node_id}"))
+        })?;
+        session.open_stream(sandbox_id, guest_port).await
+    }
+
+    /// Authenticates and serves one incoming outbound worker reverse-tunnel connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] if the handshake fails or authentication is rejected.
+    #[allow(clippy::too_many_lines)]
+    pub async fn accept_worker_stream<S>(
+        self: &Arc<Self>,
+        mut stream: S,
+        expected_token: Option<&str>,
+        expected_pool: Option<&str>,
+    ) -> Result<(), ProxyError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let auth_frame = timeout(TUNNEL_AUTH_TIMEOUT, read_frame(&mut stream))
+            .await
+            .map_err(|_| ProxyError::Handshake("timed out awaiting worker tunnel auth".to_owned()))?
+            .map_err(ProxyError::Io)?
+            .ok_or_else(|| ProxyError::Handshake("EOF before worker tunnel auth".to_owned()))?;
+
+        if auth_frame.frame_type != FRAME_AUTH {
+            let _ = write_frame(
+                &mut stream,
+                &MuxFrame {
+                    frame_type: FRAME_AUTH_ERR,
+                    stream_id: 0,
+                    payload: Bytes::from_static(b"expected auth frame"),
+                },
+            )
+            .await;
+            return Err(ProxyError::Handshake("expected auth frame".to_owned()));
+        }
+
+        let auth: AuthPayload = serde_json::from_slice(&auth_frame.payload)
+            .map_err(|err| ProxyError::Handshake(format!("invalid worker auth payload: {err}")))?;
+        if auth.node_id.trim().is_empty() {
+            let _ = write_frame(
+                &mut stream,
+                &MuxFrame {
+                    frame_type: FRAME_AUTH_ERR,
+                    stream_id: 0,
+                    payload: Bytes::from_static(b"empty node_id"),
+                },
+            )
+            .await;
+            return Err(ProxyError::Handshake("empty node_id".to_owned()));
+        }
+        if let Some(expected) = expected_token.filter(|v| !v.is_empty())
+            && !constant_time_str_eq(&auth.token, expected)
+        {
+            let _ = write_frame(
+                &mut stream,
+                &MuxFrame {
+                    frame_type: FRAME_AUTH_ERR,
+                    stream_id: 0,
+                    payload: Bytes::from_static(b"unauthorized tunnel token"),
+                },
+            )
+            .await;
+            return Err(ProxyError::Handshake(
+                "unauthorized worker tunnel token".to_owned(),
+            ));
+        }
+        if let Some(pool) = expected_pool.filter(|v| !v.is_empty())
+            && auth.pool != pool
+        {
+            let _ = write_frame(
+                &mut stream,
+                &MuxFrame {
+                    frame_type: FRAME_AUTH_ERR,
+                    stream_id: 0,
+                    payload: Bytes::from(format!("pool mismatch: expected {pool}")),
+                },
+            )
+            .await;
+            return Err(ProxyError::Handshake(format!(
+                "worker {} pool {} does not match edge pool {pool}",
+                auth.node_id, auth.pool
+            )));
+        }
+
+        write_frame(
+            &mut stream,
+            &MuxFrame {
+                frame_type: FRAME_AUTH_OK,
+                stream_id: 0,
+                payload: Bytes::new(),
+            },
+        )
+        .await
+        .map_err(ProxyError::Io)?;
+
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<MuxFrame>(WRITER_CHANNEL_CAPACITY);
+        let streams = Arc::new(ConcurrentHashMap::new());
+        let pending_opens = Arc::new(ConcurrentHashMap::new());
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let session = Arc::new(EdgeNodeSession {
+            node_id: auth.node_id.clone(),
+            pool: auth.pool.clone(),
+            next_stream_id: AtomicU32::new(1),
+            outbound_tx: outbound_tx.clone(),
+            streams: Arc::clone(&streams),
+            pending_opens: Arc::clone(&pending_opens),
+            alive: Arc::clone(&alive),
+            streams_opened_total: AtomicU64::new(0),
+        });
+        self.sessions
+            .pin()
+            .insert(auth.node_id.clone(), Arc::clone(&session));
+
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let writer_alive = Arc::clone(&alive);
+        let writer_task = tokio::spawn(async move {
+            let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut ping_seq: u64 = 1;
+            loop {
+                tokio::select! {
+                    maybe_frame = outbound_rx.recv() => {
+                        let Some(frame) = maybe_frame else {
+                            break;
+                        };
+                        if write_frame(&mut writer, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = keepalive.tick() => {
+                        let ping = MuxFrame {
+                            frame_type: FRAME_PING,
+                            stream_id: 0,
+                            payload: Bytes::copy_from_slice(&ping_seq.to_be_bytes()),
+                        };
+                        ping_seq = ping_seq.wrapping_add(1);
+                        if write_frame(&mut writer, &ping).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            writer_alive.store(false, Ordering::Release);
+        });
+
+        while let Ok(Some(frame)) = read_frame(&mut reader).await {
+            match frame.frame_type {
+                FRAME_OPEN_OK => {
+                    if let Some(tx) = pending_opens.pin().get(&frame.stream_id) {
+                        let _ = tx.send(OpenReply::Ok);
+                    }
+                }
+                FRAME_OPEN_ERR => {
+                    let msg = String::from_utf8_lossy(&frame.payload).into_owned();
+                    if let Some(tx) = pending_opens.pin().get(&frame.stream_id) {
+                        let _ = tx.send(OpenReply::Err(msg));
+                    }
+                }
+                FRAME_DATA => {
+                    let maybe_slot = streams.pin().get(&frame.stream_id).cloned();
+                    if let Some(slot) = maybe_slot {
+                        let len = u32::try_from(frame.payload.len()).unwrap_or(u32::MAX);
+                        if slot.consume_recv_credit(len) {
+                            let _ = slot.inbound_tx.send(InboundEvent::Data(frame.payload));
+                        } else {
+                            slot.closed.store(true, Ordering::Release);
+                            slot.window_notify.notify_waiters();
+                            let _ = slot.inbound_tx.send(InboundEvent::Rst);
+                            let _ = outbound_tx.try_send(MuxFrame {
+                                frame_type: FRAME_RST,
+                                stream_id: frame.stream_id,
+                                payload: Bytes::new(),
+                            });
+                        }
+                    }
+                }
+                FRAME_WINDOW_UPDATE => {
+                    if frame.payload.len() == 4 {
+                        let delta = u32::from_be_bytes([
+                            frame.payload[0],
+                            frame.payload[1],
+                            frame.payload[2],
+                            frame.payload[3],
+                        ]);
+                        if let Some(slot) = streams.pin().get(&frame.stream_id) {
+                            slot.add_credit(delta);
+                        }
+                    }
+                }
+                FRAME_FIN => {
+                    let maybe_slot = streams.pin().get(&frame.stream_id).cloned();
+                    if let Some(slot) = maybe_slot {
+                        let _ = slot.inbound_tx.send(InboundEvent::Fin);
+                    }
+                }
+                FRAME_RST => {
+                    let maybe_slot = streams.pin().remove(&frame.stream_id).cloned();
+                    if let Some(slot) = maybe_slot {
+                        slot.closed.store(true, Ordering::Release);
+                        slot.window_notify.notify_waiters();
+                        let _ = slot.inbound_tx.send(InboundEvent::Rst);
+                    }
+                }
+                FRAME_PING => {
+                    let _ = outbound_tx.try_send(MuxFrame {
+                        frame_type: FRAME_PONG,
+                        stream_id: 0,
+                        payload: frame.payload,
+                    });
+                }
+                FRAME_PONG => {}
+                _ => break,
+            }
+        }
+
+        alive.store(false, Ordering::Release);
+        writer_task.abort();
+        // Wake any pending opens and tear down open streams cleanly.
+        {
+            let guard = pending_opens.pin();
+            for (_, tx) in &guard {
+                let _ = tx.send(OpenReply::Err("worker tunnel disconnected".to_owned()));
+            }
+        }
+        {
+            let guard = streams.pin();
+            for (_, slot) in &guard {
+                slot.closed.store(true, Ordering::Release);
+                slot.window_notify.notify_waiters();
+            }
+        }
+        // Only remove from registry if our exact Arc is still the active entry (a faster reconnect
+        // may already have replaced it).
+        let guard = self.sessions.pin();
+        if guard
+            .get(&auth.node_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &session))
+        {
+            guard.remove(&auth.node_id);
+        }
+        Ok(())
+    }
+}
+
+/// Target backend inside a running sandbox for worker-side ingress dispatch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SandboxIngressTarget {
+    /// Production Firecracker `virtio-vsock` host Unix domain socket (`CONNECT 1026\n` + 2-byte port).
+    FirecrackerVsock {
+        vsock_uds_path: PathBuf,
+        vsock_port: u32,
+    },
+    /// Direct TCP loopback/host target (used for tests or local non-KVM backends).
+    DirectTcp { host_ip: std::net::IpAddr },
+    /// Fixed single TCP socket override (testing convenience when backend binds an ephemeral port).
+    FixedTcp { addr: SocketAddr },
+}
+
+impl SandboxIngressTarget {
+    /// Creates a production Firecracker multiplexed `vsock:1026` ingress target.
+    #[must_use]
+    pub fn firecracker_vsock(vsock_uds_path: PathBuf) -> Self {
+        Self::FirecrackerVsock {
+            vsock_uds_path,
+            vsock_port: MULTIPLEXED_INGRESS_VSOCK_PORT,
+        }
+    }
+}
+
+/// Lock-free worker-side registry of local sandboxes and their live ingress stream counts.
+#[derive(Default)]
+pub struct WorkerIngressRegistry {
+    targets: ConcurrentHashMap<String, SandboxIngressTarget>,
+    active_streams: ConcurrentHashMap<String, Arc<AtomicU64>>,
+}
+
+impl WorkerIngressRegistry {
+    /// Creates an empty worker ingress registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers or replaces the ingress backend for `sandbox_id`.
+    pub fn register(&self, sandbox_id: String, target: SandboxIngressTarget) {
+        self.targets.pin().insert(sandbox_id.clone(), target);
+        self.active_streams
+            .pin()
+            .get_or_insert_with(sandbox_id, || Arc::new(AtomicU64::new(0)));
+    }
+
+    /// Unregisters `sandbox_id` when paused or stopped.
+    pub fn unregister(&self, sandbox_id: &str) {
+        self.targets.pin().remove(sandbox_id);
+    }
+
+    /// Looks up the ingress target for `sandbox_id`.
+    #[must_use]
+    pub fn lookup(&self, sandbox_id: &str) -> Option<SandboxIngressTarget> {
+        self.targets.pin().get(sandbox_id).cloned()
+    }
+
+    /// Returns the sorted list of sandbox IDs that currently have at least one
+    /// active ingress stream (HTTP, WebSocket, noVNC, PTY, or raw TCP).
+    ///
+    /// Reported on worker heartbeats so `plan_rebalance`, `plan_defrag`, and
+    /// `reconcile_autopause` never interrupt live user sessions.
+    #[must_use]
+    pub fn active_sandbox_ids(&self) -> Vec<String> {
+        let guard = self.active_streams.pin();
+        let mut out: Vec<String> = guard
+            .iter()
+            .filter(|(_, count)| count.load(Ordering::Acquire) > 0)
+            .map(|(id, _)| id.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn acquire_stream_guard(&self, sandbox_id: &str) -> ActiveStreamGuard {
+        let counter = self
+            .active_streams
+            .pin()
+            .get_or_insert_with(sandbox_id.to_owned(), || Arc::new(AtomicU64::new(0)))
+            .clone();
+        counter.fetch_add(1, Ordering::AcqRel);
+        ActiveStreamGuard { counter }
+    }
+}
+
+struct ActiveStreamGuard {
+    counter: Arc<AtomicU64>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Configuration for the worker-side outbound reverse tunnel client.
+#[derive(Clone, Debug)]
+pub struct WorkerTunnelConfig {
+    pub edge_tunnel_addr: String,
+    pub node_id: String,
+    pub pool: String,
+    pub registration_token: String,
+    pub reconnect_delay: Duration,
+}
+
+/// Runs a persistent auto-reconnecting worker reverse-tunnel client until `shutdown_rx` fires.
+pub async fn run_worker_tunnel_loop(
+    config: WorkerTunnelConfig,
+    registry: Arc<WorkerIngressRegistry>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let connect_fut = TcpStream::connect(&config.edge_tunnel_addr);
+        let stream = tokio::select! {
+            _ = shutdown_rx.changed() => return,
+            res = timeout(TUNNEL_AUTH_TIMEOUT, connect_fut) => res,
+        };
+        if let Ok(Ok(tcp)) = stream {
+            let _ = tcp.set_nodelay(true);
+            let _ = serve_worker_tunnel_connection(
+                tcp,
+                &config.node_id,
+                &config.pool,
+                &config.registration_token,
+                Arc::clone(&registry),
+                shutdown_rx.clone(),
+            )
+            .await;
+        }
+        tokio::select! {
+            _ = shutdown_rx.changed() => return,
+            () = tokio::time::sleep(config.reconnect_delay) => {}
+        }
+    }
+}
+
+/// Zero-lock background handle managing one or more persistent worker outbound
+/// reverse tunnels (`Active-Active` multi-edge fan-out) sharing a single
+/// [`WorkerIngressRegistry`].
+pub struct WorkerTunnelPoolHandle {
+    shutdown_tx: watch::Sender<bool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    endpoint_count: usize,
+}
+
+impl WorkerTunnelPoolHandle {
+    /// Spawns a dedicated background Tokio runtime thread that dials and
+    /// maintains one concurrent [`run_worker_tunnel_loop`] per endpoint in
+    /// `endpoints`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError::Io`] if the background thread cannot be spawned.
+    pub fn spawn(
+        endpoints: Vec<String>,
+        node_id: String,
+        pool: String,
+        registration_token: String,
+        reconnect_delay: Duration,
+        registry: Arc<WorkerIngressRegistry>,
+    ) -> Result<Self, ProxyError> {
+        let cleaned: Vec<String> = endpoints
+            .into_iter()
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty())
+            .collect();
+        let endpoint_count = cleaned.len();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        if cleaned.is_empty() {
+            return Ok(Self {
+                shutdown_tx,
+                thread: None,
+                endpoint_count: 0,
+            });
+        }
+        let thread = std::thread::Builder::new()
+            .name("mabox-edge-tunnels".to_owned())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                    let mut handles = Vec::with_capacity(cleaned.len());
+                    for edge_tunnel_addr in cleaned {
+                        let cfg = WorkerTunnelConfig {
+                            edge_tunnel_addr,
+                            node_id: node_id.clone(),
+                            pool: pool.clone(),
+                            registration_token: registration_token.clone(),
+                            reconnect_delay,
+                        };
+                        let reg = Arc::clone(&registry);
+                        let rx = shutdown_rx.clone();
+                        handles.push(tokio::spawn(async move {
+                            run_worker_tunnel_loop(cfg, reg, rx).await;
+                        }));
+                    }
+                    for handle in handles {
+                        let _ = handle.await;
+                    }
+                });
+            })?;
+        Ok(Self {
+            shutdown_tx,
+            thread: Some(thread),
+            endpoint_count,
+        })
+    }
+
+    /// Number of configured Active-Active edge tunnel endpoints.
+    #[must_use]
+    pub const fn endpoint_count(&self) -> usize {
+        self.endpoint_count
+    }
+
+    /// Signals all tunnel loops to close and waits for the background thread.
+    pub fn shutdown(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WorkerTunnelPoolHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Runs one authenticated worker reverse-tunnel session over `stream`.
+///
+/// # Errors
+///
+/// Returns [`ProxyError`] when authentication fails or the connection drops.
+#[allow(clippy::too_many_lines)]
+pub async fn serve_worker_tunnel_connection<S>(
+    mut stream: S,
+    node_id: &str,
+    pool: &str,
+    token: &str,
+    registry: Arc<WorkerIngressRegistry>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let auth_bytes = serde_json::to_vec(&AuthPayload {
+        node_id: node_id.to_owned(),
+        pool: pool.to_owned(),
+        token: token.to_owned(),
+    })
+    .map_err(|err| ProxyError::Handshake(format!("encode auth: {err}")))?;
+    write_frame(
+        &mut stream,
+        &MuxFrame {
+            frame_type: FRAME_AUTH,
+            stream_id: 0,
+            payload: Bytes::from(auth_bytes),
+        },
+    )
+    .await
+    .map_err(ProxyError::Io)?;
+
+    let reply = timeout(TUNNEL_AUTH_TIMEOUT, read_frame(&mut stream))
+        .await
+        .map_err(|_| ProxyError::Handshake("timed out awaiting AuthOk".to_owned()))?
+        .map_err(ProxyError::Io)?
+        .ok_or_else(|| ProxyError::Handshake("EOF awaiting AuthOk".to_owned()))?;
+    if reply.frame_type != FRAME_AUTH_OK {
+        let msg = String::from_utf8_lossy(&reply.payload);
+        return Err(ProxyError::Handshake(format!(
+            "edge rejected worker tunnel auth: {msg}"
+        )));
+    }
+
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<MuxFrame>(WRITER_CHANNEL_CAPACITY);
+    let streams = Arc::new(ConcurrentHashMap::<u32, Arc<StreamSlot>>::new());
+    let (mut reader, mut writer) = tokio::io::split(stream);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = outbound_rx.recv().await {
+            if write_frame(&mut writer, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    loop {
+        let frame = tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            res = read_frame(&mut reader) => match res {
+                Ok(Some(frame)) => frame,
+                _ => break,
+            },
+        };
+
+        match frame.frame_type {
+            FRAME_OPEN => {
+                let open_res: Result<OpenPayload, _> = serde_json::from_slice(&frame.payload);
+                let Ok(open) = open_res else {
+                    let _ = outbound_tx
+                        .send(MuxFrame {
+                            frame_type: FRAME_OPEN_ERR,
+                            stream_id: frame.stream_id,
+                            payload: Bytes::from_static(b"invalid open payload"),
+                        })
+                        .await;
+                    continue;
+                };
+                if open.guest_port == 0 {
+                    let _ = outbound_tx
+                        .send(MuxFrame {
+                            frame_type: FRAME_OPEN_ERR,
+                            stream_id: frame.stream_id,
+                            payload: Bytes::from_static(b"guest_port must be > 0"),
+                        })
+                        .await;
+                    continue;
+                }
+                let Some(target) = registry.lookup(&open.sandbox_id) else {
+                    let _ = outbound_tx
+                        .send(MuxFrame {
+                            frame_type: FRAME_OPEN_ERR,
+                            stream_id: frame.stream_id,
+                            payload: Bytes::from(format!(
+                                "sandbox {} not registered on worker",
+                                open.sandbox_id
+                            )),
+                        })
+                        .await;
+                    continue;
+                };
+
+                let stream_id = frame.stream_id;
+                let tx_clone = outbound_tx.clone();
+                let streams_clone = Arc::clone(&streams);
+                let reg_clone = Arc::clone(&registry);
+                tokio::spawn(async move {
+                    spawn_worker_backend_splice(
+                        stream_id,
+                        open.sandbox_id,
+                        open.guest_port,
+                        target,
+                        tx_clone,
+                        streams_clone,
+                        reg_clone,
+                    )
+                    .await;
+                });
+            }
+            FRAME_DATA => {
+                let maybe_slot = streams.pin().get(&frame.stream_id).cloned();
+                if let Some(slot) = maybe_slot {
+                    let len = u32::try_from(frame.payload.len()).unwrap_or(u32::MAX);
+                    if slot.consume_recv_credit(len) {
+                        let _ = slot.inbound_tx.send(InboundEvent::Data(frame.payload));
+                    } else {
+                        slot.closed.store(true, Ordering::Release);
+                        slot.window_notify.notify_waiters();
+                        let _ = slot.inbound_tx.send(InboundEvent::Rst);
+                        let _ = outbound_tx.try_send(MuxFrame {
+                            frame_type: FRAME_RST,
+                            stream_id: frame.stream_id,
+                            payload: Bytes::new(),
+                        });
+                    }
+                }
+            }
+            FRAME_WINDOW_UPDATE => {
+                if frame.payload.len() == 4 {
+                    let delta = u32::from_be_bytes([
+                        frame.payload[0],
+                        frame.payload[1],
+                        frame.payload[2],
+                        frame.payload[3],
+                    ]);
+                    if let Some(slot) = streams.pin().get(&frame.stream_id) {
+                        slot.add_credit(delta);
+                    }
+                }
+            }
+            FRAME_FIN => {
+                let maybe_slot = streams.pin().get(&frame.stream_id).cloned();
+                if let Some(slot) = maybe_slot {
+                    let _ = slot.inbound_tx.send(InboundEvent::Fin);
+                }
+            }
+            FRAME_RST => {
+                let maybe_slot = streams.pin().remove(&frame.stream_id).cloned();
+                if let Some(slot) = maybe_slot {
+                    slot.closed.store(true, Ordering::Release);
+                    slot.window_notify.notify_waiters();
+                    let _ = slot.inbound_tx.send(InboundEvent::Rst);
+                }
+            }
+            FRAME_PING => {
+                let _ = outbound_tx.try_send(MuxFrame {
+                    frame_type: FRAME_PONG,
+                    stream_id: 0,
+                    payload: frame.payload,
+                });
+            }
+            FRAME_PONG => {}
+            _ => break,
+        }
+    }
+
+    writer_task.abort();
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn spawn_worker_backend_splice(
+    stream_id: u32,
+    sandbox_id: String,
+    guest_port: u16,
+    target: SandboxIngressTarget,
+    outbound_tx: mpsc::Sender<MuxFrame>,
+    streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
+    registry: Arc<WorkerIngressRegistry>,
+) {
+    enum BackendStream {
+        Tcp(TcpStream),
+        #[cfg(unix)]
+        Vsock(UnixStream),
+    }
+
+    let backend_result: Result<BackendStream, String> = match target {
+        SandboxIngressTarget::DirectTcp { host_ip } => {
+            let addr = SocketAddr::new(host_ip, guest_port);
+            match timeout(STREAM_OPEN_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => {
+                    let _ = tcp.set_nodelay(true);
+                    Ok(BackendStream::Tcp(tcp))
+                }
+                Ok(Err(err)) => Err(format!("connect {addr}: {err}")),
+                Err(_) => Err(format!("connect {addr} timed out")),
+            }
+        }
+        SandboxIngressTarget::FixedTcp { addr } => {
+            match timeout(STREAM_OPEN_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => {
+                    let _ = tcp.set_nodelay(true);
+                    Ok(BackendStream::Tcp(tcp))
+                }
+                Ok(Err(err)) => Err(format!("connect {addr}: {err}")),
+                Err(_) => Err(format!("connect {addr} timed out")),
+            }
+        }
+        SandboxIngressTarget::FirecrackerVsock {
+            vsock_uds_path,
+            vsock_port,
+        } => {
+            #[cfg(unix)]
+            {
+                match timeout(STREAM_OPEN_TIMEOUT, UnixStream::connect(&vsock_uds_path)).await {
+                    Ok(Ok(mut uds)) => {
+                        match crate::perform_vsock_connect_handshake(
+                            &mut uds,
+                            vsock_port,
+                            Some(guest_port),
+                        )
+                        .await
+                        {
+                            Ok(()) => Ok(BackendStream::Vsock(uds)),
+                            Err(err) => Err(err.to_string()),
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        Err(format!("connect vsock {}: {err}", vsock_uds_path.display()))
+                    }
+                    Err(_) => Err("connect vsock timed out".to_owned()),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (vsock_uds_path, vsock_port);
+                Err("Firecracker vsock requires Unix".to_owned())
+            }
+        }
+    };
+
+    let backend = match backend_result {
+        Ok(b) => b,
+        Err(message) => {
+            let _ = outbound_tx
+                .send(MuxFrame {
+                    frame_type: FRAME_OPEN_ERR,
+                    stream_id,
+                    payload: Bytes::from(message),
+                })
+                .await;
+            return;
+        }
+    };
+
+    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+    let slot = Arc::new(StreamSlot::new(inbound_tx));
+    streams.pin().insert(stream_id, Arc::clone(&slot));
+
+    if outbound_tx
+        .send(MuxFrame {
+            frame_type: FRAME_OPEN_OK,
+            stream_id,
+            payload: Bytes::new(),
+        })
+        .await
+        .is_err()
+    {
+        streams.pin().remove(&stream_id);
+        return;
+    }
+
+    let _active_guard = registry.acquire_stream_guard(&sandbox_id);
+    let (mut local_side, mux_side) = tokio::io::duplex(INITIAL_STREAM_WINDOW as usize);
+    spawn_stream_pumps(stream_id, slot, inbound_rx, outbound_tx, streams, mux_side);
+
+    match backend {
+        BackendStream::Tcp(mut tcp) => {
+            let _ = tokio::io::copy_bidirectional(&mut local_side, &mut tcp).await;
+        }
+        #[cfg(unix)]
+        BackendStream::Vsock(mut uds) => {
+            let _ = tokio::io::copy_bidirectional(&mut local_side, &mut uds).await;
+        }
+    }
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && openssl::memcmp::eq(a.as_bytes(), b.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn multiplexed_reverse_tunnel_streams_concurrently_and_tracks_active_sandboxes() {
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind echo");
+        let echo_addr = echo_listener.local_addr().expect("echo addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = echo_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (mut r, mut w) = sock.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+
+        let edge_registry = Arc::new(EdgeTunnelRegistry::new());
+        let worker_registry = Arc::new(WorkerIngressRegistry::new());
+        worker_registry.register(
+            "sb-mux-1".to_owned(),
+            SandboxIngressTarget::FixedTcp { addr: echo_addr },
+        );
+
+        let (edge_io, worker_io) = tokio::io::duplex(512 * 1024);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let edge_reg_clone = Arc::clone(&edge_registry);
+        let edge_task = tokio::spawn(async move {
+            edge_reg_clone
+                .accept_worker_stream(edge_io, Some("secret-tok"), Some("gcp-us-central1"))
+                .await
+        });
+        let worker_reg_clone = Arc::clone(&worker_registry);
+        let worker_task = tokio::spawn(async move {
+            serve_worker_tunnel_connection(
+                worker_io,
+                "worker-1",
+                "gcp-us-central1",
+                "secret-tok",
+                worker_reg_clone,
+                shutdown_rx,
+            )
+            .await
+        });
+
+        // Wait briefly for worker auth handshake.
+        for _ in 0..50 {
+            if edge_registry.get("worker-1").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(edge_registry.get("worker-1").is_some());
+
+        // Open 8 concurrent streams transferring 512 KiB each (exceeding INITIAL_STREAM_WINDOW=256KiB
+        // to prove credit WindowUpdate replenishment works cleanly without HoL blocking!).
+        let mut handles = Vec::new();
+        for idx in 0..8_u8 {
+            let reg = Arc::clone(&edge_registry);
+            let wreg = Arc::clone(&worker_registry);
+            handles.push(tokio::spawn(async move {
+                let stream = reg
+                    .open_sandbox_stream("worker-1", "sb-mux-1", 6080)
+                    .await
+                    .expect("open stream");
+                assert!(wreg.active_sandbox_ids().contains(&"sb-mux-1".to_owned()));
+                let payload = vec![idx.wrapping_add(0x41); 384 * 1024];
+                let expected = payload.clone();
+                let (mut r, mut w) = tokio::io::split(stream);
+                let write_fut = tokio::spawn(async move {
+                    w.write_all(&payload).await.expect("write");
+                    w.shutdown().await.expect("shutdown");
+                });
+                let mut received = Vec::with_capacity(expected.len());
+                r.read_to_end(&mut received).await.expect("read");
+                write_fut.await.expect("writer join");
+                assert_eq!(received.len(), expected.len());
+                assert_eq!(received, expected);
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("stream task");
+        }
+
+        // After all streams close, active_sandbox_ids drains back to empty.
+        for _ in 0..50 {
+            if worker_registry.active_sandbox_ids().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(worker_registry.active_sandbox_ids(), Vec::<String>::new());
+
+        drop(edge_task);
+        drop(worker_task);
+    }
+}

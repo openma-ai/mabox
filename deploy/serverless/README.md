@@ -68,6 +68,8 @@ Deploy `mabox` on Google Cloud Platform with **zero Kubernetes control-plane ove
 - [`bake-worker-image.sh`](./bake-worker-image.sh) — Pre-bakes `xfsprogs`, `mabox-node-agent`, `firecracker`, `vmlinux`, and `rootfs.ext4` into a custom GCE image (`mabox-kvm-worker`) to cut cold worker boot to ~15–20s.
 - [`autoscaler-scale-to-zero.env`](./autoscaler-scale-to-zero.env) — `mabox-autoscaler` preset for Tier A (`MABOX_AUTOSCALER_MIN_NODES=0`).
 - [`autoscaler-warm-seed.env`](./autoscaler-warm-seed.env) — `mabox-autoscaler` preset for Tier B (`MABOX_AUTOSCALER_MIN_NODES=1`, `c3-highcpu-4` Spot seed + `n4-highcpu-8` burst + Spot stockout fallback).
+- [`edge-proxy.env`](./edge-proxy.env) — Pool-local `mabox-edge-proxy` config for zero-lock multiplexed reverse-tunnel ingress (HTTP/1.1, WebSocket, noVNC/KasmVNC, PTY, `CONNECT` TCP, coalesced Auto-Resume, and HMAC-SHA256 host-only preview cookies).
+- [`Caddyfile.edge-proxy`](./Caddyfile.edge-proxy) — Wildcard TLS front-door (`*.mabox.dev`, `*.<pool>.mabox.dev`) with zero-buffering streaming for VNC/WebSocket/PTY.
 
 ## Step-by-Step Deployment
 
@@ -278,6 +280,27 @@ export MABOX_CONTROL_API_TOKEN="$(gcloud secrets versions access latest \
 curl -fsS \
   -H "Authorization: Bearer ${MABOX_CONTROL_API_TOKEN}" \
   "${CONTROL_URL}/v1/metering/usage?tenant=acme"
+```
+
+### 8. Expose Sandbox Previews, WebSockets & noVNC/KasmVNC (`mabox-edge-proxy`)
+
+`mabox` separates public ingress from KVM worker networking via a **zero-lock multiplexed reverse-tunnel edge proxy (`mabox-edge-proxy`)** that dials directly into each Firecracker VM's `vsock:1026` ingress bridge (even when the sandbox has zero public IP and egress-deny firewalls):
+
+- **Cloud-Agnostic Multi-Pool Isolation**: Tag each worker pool with `MABOX_NODE_POOL=<pool>` (e.g. `gcp-us`, `hetzner-eu`, `onprem-gpu`). Scheduling, defrag, rebalance, and autoscaling strictly obey pool boundaries while sharing one control plane.
+- **Zero-SPOF Active-Active Edge HA (`MABOX_EDGE_TUNNEL_ADDRS`)**: Run **2+ stateless `mabox-edge-proxy` replicas** per pool (on Fly.io Machines, GKE/MIG behind GCP LB, or 2 small multi-zone VMs behind Cloudflare/Caddy) and pass comma-separated endpoints to workers:
+  ```bash
+  MABOX_EDGE_TUNNEL_ADDRS="edge-a.us-central1.internal:9443,edge-b.us-central1.internal:9443"
+  ```
+  Every worker dials outbound to all pool edges simultaneously (~8 KiB RAM per idle socket). Any edge replica can restart or crash with instant failover and zero Redis/state synchronization.
+- **Strict Subdomain Isolation & Host-Only Cookies**: Call `POST /v1/sandboxes/preview-url` (or `sandbox.getPreviewUrl(3000)` / `sandbox.getVncUrl()` in `@mabox/sdk`) to mint an HMAC-SHA256 URL (`https://6080-<sb>.<pool>.mabox.dev/vnc.html?mabox_token=...`). On first visit, `mabox-edge-proxy` verifies the token, redirects with `302` stripping the query secret, sets a **host-only `HttpOnly; SameSite=Lax`** cookie (no `Domain=` attribute), and strips the cookie before forwarding to untrusted guest code.
+- **Coalesced Auto-Resume & Live-Stream Protection**: Concurrent HTTP/WebSocket requests hitting a `Paused` sandbox coalesce into a single `restore` call and hold open until ready. Workers report live ingress streams (`active_ingress_sandboxes`) on heartbeats so `rebalance` and `autopause` never interrupt active VNC/WebSocket/PTY sessions.
+
+```bash
+# Run pool-local edge proxy (behind Caddyfile.edge-proxy, Cloudflare, or Fly.io Anycast):
+set -a
+source deploy/serverless/edge-proxy.env
+set +a
+mabox-edge-proxy
 ```
 
 ## Related Documentation

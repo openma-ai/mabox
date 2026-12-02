@@ -61,6 +61,7 @@ fn spec_with_leases(hard_ms: Option<u64>, lease_ms: Option<u64>) -> SandboxSpec 
 fn rich_policy(autopause_enabled: bool, idle_ttl_ms: u64, grace_period_ms: u64) -> SandboxPolicy {
     SandboxPolicy {
         profile: None,
+        pool: mabox_control::DEFAULT_POOL_ID.into(),
         autopause: AutopausePolicy {
             enabled: autopause_enabled,
             idle_ttl_ms,

@@ -248,6 +248,8 @@ enum CommandRequest {
         policy: Box<SandboxPolicy>,
         #[serde(default)]
         profile: Option<String>,
+        #[serde(default)]
+        pool: Option<String>,
         idempotency_key: String,
         now_unix_ms: u64,
     },
@@ -264,6 +266,10 @@ enum CommandRequest {
         host_memory_used_pct: u8,
         #[serde(default)]
         preempting: bool,
+        #[serde(default)]
+        pool: String,
+        #[serde(default)]
+        active_ingress_sandboxes: Vec<String>,
     },
     Assign {
         tenant: String,
@@ -479,10 +485,14 @@ struct NodePollRequest {
     host_memory_used_pct: u8,
     #[serde(default)]
     preempting: bool,
+    #[serde(default)]
+    pool: String,
+    #[serde(default)]
+    active_ingress_sandboxes: Vec<String>,
 }
 
 impl NodePollRequest {
-    const fn metrics(&self) -> NodeHeartbeatMetrics {
+    fn metrics(&self) -> NodeHeartbeatMetrics {
         NodeHeartbeatMetrics {
             capacity_cpu: self.capacity_cpu,
             capacity_memory_mib: self.capacity_memory_mib,
@@ -490,8 +500,189 @@ impl NodePollRequest {
             physical_memory_mib: self.physical_memory_mib,
             host_memory_used_pct: self.host_memory_used_pct,
             preempting: self.preempting,
+            pool: mabox_control::normalize_pool_id(&self.pool).to_owned(),
+            active_ingress_sandboxes: self.active_ingress_sandboxes.clone(),
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+struct IngressRouteResponse {
+    tenant: String,
+    sandbox: String,
+    pool: String,
+    observed: &'static str,
+    assigned_node: Option<String>,
+    revision: u64,
+    runtime_generation: u64,
+    fence_token: u64,
+}
+
+impl IngressRouteResponse {
+    fn from_persisted(sb: &mabox_control::PersistedSandbox) -> Self {
+        let observed = match sb.observed {
+            SandboxStateWire::Creating => "creating",
+            SandboxStateWire::Running => "running",
+            SandboxStateWire::Paused => "paused",
+            SandboxStateWire::Stopping => "stopping",
+            SandboxStateWire::Stopped => "stopped",
+            SandboxStateWire::Failed => "failed",
+        };
+        Self {
+            tenant: sb.tenant.clone(),
+            sandbox: sb.sandbox.clone(),
+            pool: sb.pool_id().to_owned(),
+            observed,
+            assigned_node: sb.assigned_node.clone(),
+            revision: sb.revision,
+            runtime_generation: sb.runtime_generation,
+            fence_token: sb.fence_token,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PreviewUrlRequest {
+    tenant: String,
+    sandbox: String,
+    port: u16,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    scheme: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PreviewUrlResponse {
+    url: String,
+    host: String,
+    pool: String,
+    port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    expires_at_unix_s: u64,
+}
+
+#[derive(Serialize)]
+struct WirePreviewClaims<'a> {
+    tenant: &'a str,
+    sandbox: &'a str,
+    port: u16,
+    pool: &'a str,
+    exp_unix_s: u64,
+}
+
+fn sign_wire_preview_token(secret: &str, claims: &WirePreviewClaims<'_>) -> Result<String, String> {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let json = serde_json::to_vec(claims).map_err(|err| err.to_string())?;
+    let mut b64 = String::with_capacity(json.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < json.len() {
+        let b0 = json[i];
+        let b1 = json.get(i + 1).copied().unwrap_or(0);
+        let b2 = json.get(i + 2).copied().unwrap_or(0);
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        b64.push(char::from(B64[((triple >> 18) & 0x3F) as usize]));
+        b64.push(char::from(B64[((triple >> 12) & 0x3F) as usize]));
+        if i + 1 < json.len() {
+            b64.push(char::from(B64[((triple >> 6) & 0x3F) as usize]));
+        }
+        if i + 2 < json.len() {
+            b64.push(char::from(B64[(triple & 0x3F) as usize]));
+        }
+        i += 3;
+    }
+    let signing_input = format!("v1.{b64}");
+    let key = openssl::pkey::PKey::hmac(secret.as_bytes()).map_err(|err| err.to_string())?;
+    let mut signer = openssl::sign::Signer::new(openssl::hash::MessageDigest::sha256(), &key)
+        .map_err(|err| err.to_string())?;
+    signer
+        .update(signing_input.as_bytes())
+        .map_err(|err| err.to_string())?;
+    let mac = signer.sign_to_vec().map_err(|err| err.to_string())?;
+    let mut sig = String::with_capacity(mac.len() * 2);
+    for byte in mac {
+        sig.push(char::from(HEX[(byte >> 4) as usize]));
+        sig.push(char::from(HEX[(byte & 0x0F) as usize]));
+    }
+    Ok(format!("{signing_input}.{sig}"))
+}
+
+fn build_preview_url_response(
+    config: &ServerConfig,
+    sandbox: &mabox_control::PersistedSandbox,
+    req: &PreviewUrlRequest,
+) -> HttpResponse {
+    if req.port == 0 {
+        return HttpResponse::error(400, "preview port must be > 0");
+    }
+    let pool = sandbox.pool_id();
+    let domain = config.preview_domain.trim().trim_start_matches('.');
+    let host = if pool == mabox_control::DEFAULT_POOL_ID {
+        format!("{}-{}.{domain}", req.port, sandbox.sandbox)
+    } else {
+        format!("{}-{}.{pool}.{domain}", req.port, sandbox.sandbox)
+    };
+    let scheme = req
+        .scheme
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "http" | "https" | "ws" | "wss"))
+        .unwrap_or("https");
+    let raw_path = req
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
+    let norm_path = if raw_path.starts_with('/') {
+        raw_path.to_owned()
+    } else {
+        format!("/{raw_path}")
+    };
+    let ttl_secs = req.ttl_secs.unwrap_or(3600).clamp(10, 86_400);
+    let expires_at_unix_s = (unix_now_ms() / 1_000).saturating_add(ttl_secs);
+
+    let token = match config.preview_signing_secret.as_deref() {
+        Some(secret) => match sign_wire_preview_token(
+            secret,
+            &WirePreviewClaims {
+                tenant: &sandbox.tenant,
+                sandbox: &sandbox.sandbox,
+                port: req.port,
+                pool,
+                exp_unix_s: expires_at_unix_s,
+            },
+        ) {
+            Ok(tok) => Some(tok),
+            Err(err) => {
+                return HttpResponse::error(500, format!("failed to sign preview token: {err}"));
+            }
+        },
+        None => None,
+    };
+    let url = match token.as_deref() {
+        Some(tok) => {
+            let sep = if norm_path.contains('?') { '&' } else { '?' };
+            format!("{scheme}://{host}{norm_path}{sep}mabox_token={tok}")
+        }
+        None => format!("{scheme}://{host}{norm_path}"),
+    };
+    HttpResponse::json(
+        200,
+        PreviewUrlResponse {
+            url,
+            host,
+            pool: pool.to_owned(),
+            port: req.port,
+            token,
+            expires_at_unix_s,
+        },
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -833,7 +1024,7 @@ impl ServerRuntime {
     fn should_persist_heartbeat(
         &self,
         node_id: &str,
-        metrics: NodeHeartbeatMetrics,
+        metrics: &NodeHeartbeatMetrics,
         now_unix_ms: u64,
         restarted: bool,
         min_interval_ms: u64,
@@ -841,13 +1032,13 @@ impl ServerRuntime {
         let guard = self.heartbeat_cache.pin();
         if !restarted
             && min_interval_ms > 0
-            && let Some(&(last_ms, last_metrics)) = guard.get(node_id)
+            && let Some((last_ms, last_metrics)) = guard.get(node_id)
             && last_metrics == metrics
-            && now_unix_ms.saturating_sub(last_ms) < min_interval_ms
+            && now_unix_ms.saturating_sub(*last_ms) < min_interval_ms
         {
             return false;
         }
-        guard.insert(node_id.to_owned(), (now_unix_ms, metrics));
+        guard.insert(node_id.to_owned(), (now_unix_ms, metrics.clone()));
         true
     }
 
@@ -959,11 +1150,32 @@ struct ServerConfig {
     scheduler_strategy: SchedulerStrategy,
     profiles: ProfileCatalog,
     autoscaler: Option<EmbeddedAutoscalerConfig>,
+    preview_domain: String,
+    preview_signing_secret: Option<String>,
 }
 
 #[derive(Serialize)]
 struct ProfilesView<'a> {
     profiles: Vec<&'a RuntimeProfile>,
+}
+
+fn merge_create_pool(
+    top_level: Option<String>,
+    policy: &mut SandboxPolicy,
+) -> Result<(), ControlError> {
+    if let Some(pool) = top_level {
+        let trimmed = pool.trim();
+        if !trimmed.is_empty() {
+            let existing = mabox_control::normalize_pool_id(&policy.pool);
+            if existing != mabox_control::DEFAULT_POOL_ID && existing != trimmed {
+                return Err(ControlError::InvalidSpec(format!(
+                    "conflicting worker pool: {trimmed:?} vs policy.pool {existing:?}"
+                )));
+            }
+            trimmed.clone_into(&mut policy.pool);
+        }
+    }
+    Ok(())
 }
 
 fn merge_create_profile(
@@ -1010,6 +1222,15 @@ impl ServerConfig {
             scheduler_strategy: SchedulerStrategy::LeastLoaded,
             profiles: ProfileCatalog::builtin(),
             autoscaler: None,
+            preview_domain: env::var("MABOX_PREVIEW_DOMAIN")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "preview.mabox.local".to_owned()),
+            preview_signing_secret: env::var("MABOX_PREVIEW_SIGNING_SECRET")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
         }
     }
 
@@ -2544,12 +2765,13 @@ fn resolve_auto_node(
     else {
         return Err(error_response(ControlError::NotFound(key.clone())));
     };
-    if let Some(node) = state.select_node_for_spec_with_strategy(
+    if let Some(node) = state.select_node_for_spec_with_strategy_in_pool(
         u32::from(sandbox.spec.vcpu_count),
         u64::from(sandbox.spec.memory_mib),
         unix_now_ms(),
         60_000,
         strategy,
+        Some(sandbox.pool_id()),
     ) {
         return NodeId::new(node.id).map(Some).map_err(error_response);
     }
@@ -2989,6 +3211,31 @@ async fn dispatch_normalized_async(
             }
             exec_status_response(store.get_operation_async(op_id).await)
         }
+        ("GET", path) if path.strip_prefix("/v1/ingress/route/").is_some() => {
+            let sandbox_id = path.strip_prefix("/v1/ingress/route/").unwrap_or_default();
+            if sandbox_id.is_empty() || sandbox_id.contains('/') {
+                return HttpResponse::error(400, "sandbox id must not be empty");
+            }
+            match store.find_sandbox_by_id_async(sandbox_id).await {
+                Ok(Some(sb)) => HttpResponse::json(200, IngressRouteResponse::from_persisted(&sb)),
+                Ok(None) => HttpResponse::error(404, "sandbox not found"),
+                Err(error) => error_response(ControlError::Store(error)),
+            }
+        }
+        ("POST", "/v1/sandboxes/preview-url") => {
+            match serde_json::from_slice::<PreviewUrlRequest>(body) {
+                Ok(req) => match store.find_sandbox_by_id_async(&req.sandbox).await {
+                    Ok(Some(sb)) if sb.tenant == req.tenant => {
+                        build_preview_url_response(config, &sb, &req)
+                    }
+                    Ok(_) => HttpResponse::error(404, "sandbox not found"),
+                    Err(error) => error_response(ControlError::Store(error)),
+                },
+                Err(error) => {
+                    HttpResponse::error(400, format!("invalid preview-url request: {error}"))
+                }
+            }
+        }
         ("GET", path) if path.strip_prefix("/v1/operation/").is_some() => {
             let op_id = path.strip_prefix("/v1/operation/").unwrap_or_default();
             if op_id.is_empty() {
@@ -3014,6 +3261,7 @@ async fn command_normalized_async(
             mut spec,
             policy,
             profile,
+            pool,
             idempotency_key,
             now_unix_ms,
         } => {
@@ -3023,6 +3271,7 @@ async fn command_normalized_async(
                 *policy
             };
             merge_create_profile(profile, &mut policy)?;
+            merge_create_pool(pool, &mut policy)?;
             config.apply_defaults_and_validate_create(&mut spec, &mut policy)?;
             if config.max_sandboxes_per_tenant.is_some() {
                 let active = store.active_sandbox_count_async(&tenant).await?;
@@ -3048,6 +3297,8 @@ async fn command_normalized_async(
             physical_memory_mib,
             host_memory_used_pct,
             preempting,
+            pool,
+            active_ingress_sandboxes,
         } => store
             .heartbeat_with_metrics_async(
                 &NodeId::new(node_id)?,
@@ -3058,6 +3309,8 @@ async fn command_normalized_async(
                     physical_memory_mib,
                     host_memory_used_pct,
                     preempting,
+                    pool,
+                    active_ingress_sandboxes,
                 },
                 now_unix_ms,
             )
@@ -3302,10 +3555,12 @@ async fn poll_normalized_async(
     ControlError,
 > {
     let metrics = req.metrics();
+    let should_claim =
+        metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting;
     let node = NodeId::new(req.node_id)?;
     let persisted = runtime.should_persist_heartbeat(
         node.as_str(),
-        metrics,
+        &metrics,
         req.now_unix_ms,
         req.restarted,
         config.heartbeat_write_interval_ms,
@@ -3314,7 +3569,7 @@ async fn poll_normalized_async(
         store
             .heartbeat_with_metrics_async(&node, metrics, req.now_unix_ms)
             .await?;
-        if metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting {
+        if should_claim {
             for (claimed_node, _) in store
                 .claim_pending_assignments_async(config.scheduler_strategy, req.now_unix_ms, 60_000)
                 .await?
@@ -3399,13 +3654,15 @@ async fn poll_lsm_async(
         return HttpResponse::error(401, "invalid node registration token");
     }
     let metrics = req.metrics();
+    let should_claim =
+        metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting;
     let node = match NodeId::new(req.node_id) {
         Ok(node) => node,
         Err(error) => return error_response(error),
     };
     if runtime.should_persist_heartbeat(
         node.as_str(),
-        metrics,
+        &metrics,
         req.now_unix_ms,
         req.restarted,
         config.heartbeat_write_interval_ms,
@@ -3413,7 +3670,7 @@ async fn poll_lsm_async(
         if let Err(error) = store.heartbeat_with_metrics(&node, metrics, req.now_unix_ms) {
             return error_response(error);
         }
-        if metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting {
+        if should_claim {
             match store.claim_pending_assignments(
                 config.scheduler_strategy,
                 req.now_unix_ms,
@@ -3714,19 +3971,19 @@ fn dispatch_lsm_sync(
                 }
                 let result = (|| -> Result<_, ControlError> {
                     let metrics = req.metrics();
+                    let should_claim = metrics.capacity_cpu > 0
+                        && metrics.capacity_memory_mib > 0
+                        && !metrics.preempting;
                     let node = NodeId::new(req.node_id)?;
                     if runtime.should_persist_heartbeat(
                         node.as_str(),
-                        metrics,
+                        &metrics,
                         req.now_unix_ms,
                         req.restarted,
                         config.heartbeat_write_interval_ms,
                     ) {
                         store.heartbeat_with_metrics(&node, metrics, req.now_unix_ms)?;
-                        if metrics.capacity_cpu > 0
-                            && metrics.capacity_memory_mib > 0
-                            && !metrics.preempting
-                        {
+                        if should_claim {
                             for (claimed_node, _) in store.claim_pending_assignments(
                                 config.scheduler_strategy,
                                 req.now_unix_ms,
@@ -3772,6 +4029,29 @@ fn dispatch_lsm_sync(
             }
             exec_status_response(Ok(store.get_operation_ref(rest)))
         }
+        ("GET", path) if path.strip_prefix("/v1/ingress/route/").is_some() => {
+            let sandbox_id = path.strip_prefix("/v1/ingress/route/").unwrap_or_default();
+            if sandbox_id.is_empty() || sandbox_id.contains('/') {
+                return HttpResponse::error(400, "sandbox id must not be empty");
+            }
+            match store.find_sandbox_by_id(sandbox_id) {
+                Some(sb) => HttpResponse::json(200, IngressRouteResponse::from_persisted(&sb)),
+                None => HttpResponse::error(404, "sandbox not found"),
+            }
+        }
+        ("POST", "/v1/sandboxes/preview-url") => {
+            match serde_json::from_slice::<PreviewUrlRequest>(body) {
+                Ok(req) => match store.find_sandbox_by_id(&req.sandbox) {
+                    Some(sb) if sb.tenant == req.tenant => {
+                        build_preview_url_response(config, &sb, &req)
+                    }
+                    _ => HttpResponse::error(404, "sandbox not found"),
+                },
+                Err(error) => {
+                    HttpResponse::error(400, format!("invalid preview-url request: {error}"))
+                }
+            }
+        }
         ("GET", path) if path.strip_prefix("/v1/operation/").is_some() => {
             let op_id = path.strip_prefix("/v1/operation/").unwrap_or_default();
             if op_id.is_empty() {
@@ -3797,6 +4077,7 @@ fn command_lsm(
             mut spec,
             policy,
             profile,
+            pool,
             idempotency_key,
             now_unix_ms,
         } => {
@@ -3806,6 +4087,7 @@ fn command_lsm(
                 *policy
             };
             merge_create_profile(profile, &mut policy)?;
+            merge_create_pool(pool, &mut policy)?;
             config.apply_defaults_and_validate_create(&mut spec, &mut policy)?;
             if config.max_sandboxes_per_tenant.is_some() {
                 config.check_tenant_quota(&tenant, store.active_sandbox_count(&tenant))?;
@@ -3829,6 +4111,8 @@ fn command_lsm(
             physical_memory_mib,
             host_memory_used_pct,
             preempting,
+            pool,
+            active_ingress_sandboxes,
         } => store
             .heartbeat_with_metrics(
                 &NodeId::new(node_id)?,
@@ -3839,6 +4123,8 @@ fn command_lsm(
                     physical_memory_mib,
                     host_memory_used_pct,
                     preempting,
+                    pool,
+                    active_ingress_sandboxes,
                 },
                 now_unix_ms,
             )
@@ -4351,6 +4637,39 @@ impl LegacyWorker {
                 }
                 exec_status_response_ctrl(self.plane.get_operation(rest))
             }
+            ("GET", path) if path.strip_prefix("/v1/ingress/route/").is_some() => {
+                let sandbox_id = path.strip_prefix("/v1/ingress/route/").unwrap_or_default();
+                if sandbox_id.is_empty() || sandbox_id.contains('/') {
+                    return HttpResponse::error(400, "sandbox id must not be empty");
+                }
+                match self.plane.state() {
+                    Ok(state) => match state.sandboxes.iter().find(|sb| sb.sandbox == sandbox_id) {
+                        Some(sb) => {
+                            HttpResponse::json(200, IngressRouteResponse::from_persisted(sb))
+                        }
+                        None => HttpResponse::error(404, "sandbox not found"),
+                    },
+                    Err(error) => error_response(error),
+                }
+            }
+            ("POST", "/v1/sandboxes/preview-url") => {
+                match serde_json::from_slice::<PreviewUrlRequest>(body) {
+                    Ok(req) => match self.plane.state() {
+                        Ok(state) => match state
+                            .sandboxes
+                            .iter()
+                            .find(|sb| sb.tenant == req.tenant && sb.sandbox == req.sandbox)
+                        {
+                            Some(sb) => build_preview_url_response(&self.config, sb, &req),
+                            None => HttpResponse::error(404, "sandbox not found"),
+                        },
+                        Err(error) => error_response(error),
+                    },
+                    Err(error) => {
+                        HttpResponse::error(400, format!("invalid preview-url request: {error}"))
+                    }
+                }
+            }
             ("GET", path) if path.strip_prefix("/v1/operation/").is_some() => {
                 let op_id = path.strip_prefix("/v1/operation/").unwrap_or_default();
                 if op_id.is_empty() {
@@ -4381,6 +4700,7 @@ impl LegacyWorker {
                 mut spec,
                 policy,
                 profile,
+                pool,
                 idempotency_key,
                 now_unix_ms,
             } => {
@@ -4390,6 +4710,7 @@ impl LegacyWorker {
                     *policy
                 };
                 merge_create_profile(profile, &mut policy)?;
+                merge_create_pool(pool, &mut policy)?;
                 self.config
                     .apply_defaults_and_validate_create(&mut spec, &mut policy)?;
                 if self.config.max_sandboxes_per_tenant.is_some() {
@@ -4419,6 +4740,8 @@ impl LegacyWorker {
                 physical_memory_mib,
                 host_memory_used_pct,
                 preempting,
+                pool,
+                active_ingress_sandboxes,
             } => self
                 .plane
                 .heartbeat_with_metrics(
@@ -4430,6 +4753,8 @@ impl LegacyWorker {
                         physical_memory_mib,
                         host_memory_used_pct,
                         preempting,
+                        pool,
+                        active_ingress_sandboxes,
                     },
                     now_unix_ms,
                 )
@@ -4648,10 +4973,12 @@ impl LegacyWorker {
         ControlError,
     > {
         let metrics = request.metrics();
+        let should_claim =
+            metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting;
         let node = NodeId::new(request.node_id)?;
         self.plane
             .heartbeat_with_metrics(node.clone(), metrics, request.now_unix_ms)?;
-        if metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting {
+        if should_claim {
             for (claimed_node, _) in self.plane.claim_pending_assignments(
                 self.config.scheduler_strategy,
                 request.now_unix_ms,
@@ -6731,6 +7058,161 @@ mod tests {
                 .dispatch_async("POST", "/v1/nodes/rebalance", None, br#"{"dry_run":true}"#)
                 .await;
             assert_eq!(rebal_resp.status, 200);
+
+            drop(server);
+            let _ = std::fs::remove_dir_all(&base);
+            let _ = std::fs::remove_file(base.with_extension("json"));
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn wave8_pool_isolation_ingress_route_and_preview_url_work_across_lsm_and_legacy() {
+        for schema in [DatabaseSchema::Lsm, DatabaseSchema::Jsonb] {
+            let suffix = format!(
+                "mabox-w8-srv-{schema:?}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("time")
+                    .as_nanos()
+            );
+            let base = std::env::temp_dir().join(suffix);
+            let mut config = super::ServerConfig::from_mode(false, None);
+            config.preview_domain = "mabox.dev".to_owned();
+            config.preview_signing_secret = Some("wave8-test-secret".to_owned());
+            let server = ControlServer::build_with_config(
+                base.with_extension("json"),
+                Some(base.clone()),
+                None,
+                schema,
+                false,
+                config,
+            )
+            .expect("build server");
+
+            let now = super::unix_now_ms();
+            // Register EU node in hetzner-eu and US node in gcp-us.
+            for (node_id, pool, active) in [
+                ("eu-node-1", "hetzner-eu", serde_json::json!([])),
+                ("us-node-1", "gcp-us", serde_json::json!(["sb-us"])),
+            ] {
+                let poll = serde_json::to_vec(&serde_json::json!({
+                    "node_id": node_id,
+                    "pool": pool,
+                    "capacity_cpu": 4,
+                    "capacity_memory_mib": 8192,
+                    "physical_cpu": 4,
+                    "physical_memory_mib": 8192,
+                    "host_memory_used_pct": 15,
+                    "preempting": false,
+                    "active_ingress_sandboxes": active,
+                    "now_unix_ms": now,
+                    "restarted": false
+                }))
+                .expect("poll json");
+                assert_eq!(
+                    server
+                        .dispatch_async("POST", "/v1/node/poll", None, &poll)
+                        .await
+                        .status,
+                    200
+                );
+            }
+
+            // Create sandbox pinned to gcp-us pool.
+            let create = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "t-w8",
+                "sandbox": "sb-us",
+                "pool": "gcp-us",
+                "spec": { "image_ref": "/rootfs.ext4", "vcpu_count": 1, "memory_mib": 512, "renewal_window_ms": 5000 },
+                "idempotency_key": "cr-w8",
+                "now_unix_ms": now
+            }))
+            .expect("create json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &create)
+                    .await
+                    .status,
+                200
+            );
+
+            // Explicit cross-pool assignment onto eu-node-1 must be rejected fail-closed!
+            let bad_assign = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "t-w8",
+                "sandbox": "sb-us",
+                "node_id": "eu-node-1",
+                "expected_revision": 1,
+                "idempotency_key": "asgn-bad"
+            }))
+            .expect("bad assign json");
+            let bad_resp = server
+                .dispatch_async("POST", "/v1/command", None, &bad_assign)
+                .await;
+            assert_eq!(bad_resp.status, 400);
+            let bad_body = String::from_utf8_lossy(&bad_resp.body);
+            assert!(
+                bad_body.contains("gcp-us") && bad_body.contains("hetzner-eu"),
+                "expected cross-pool mismatch message, got: {bad_body}"
+            );
+
+            // Auto-assign selects us-node-1 inside gcp-us pool.
+            let good_assign = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "t-w8",
+                "sandbox": "sb-us",
+                "node_id": "auto",
+                "expected_revision": 1,
+                "idempotency_key": "asgn-good"
+            }))
+            .expect("good assign json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &good_assign)
+                    .await
+                    .status,
+                200
+            );
+
+            // GET /v1/ingress/route/sb-us returns exact routing metadata.
+            let route_resp = server
+                .dispatch_async("GET", "/v1/ingress/route/sb-us", None, b"")
+                .await;
+            assert_eq!(route_resp.status, 200);
+            let route_json: serde_json::Value =
+                serde_json::from_slice(&route_resp.body).expect("route json");
+            assert_eq!(route_json["tenant"], "t-w8");
+            assert_eq!(route_json["sandbox"], "sb-us");
+            assert_eq!(route_json["pool"], "gcp-us");
+            assert_eq!(route_json["assigned_node"], "us-node-1");
+
+            // POST /v1/sandboxes/preview-url issues host-isolated signed preview URL.
+            let preview_req = serde_json::to_vec(&serde_json::json!({
+                "tenant": "t-w8",
+                "sandbox": "sb-us",
+                "port": 6080,
+                "path": "/vnc.html",
+                "ttl_secs": 300
+            }))
+            .expect("preview req");
+            let preview_resp = server
+                .dispatch_async("POST", "/v1/sandboxes/preview-url", None, &preview_req)
+                .await;
+            assert_eq!(preview_resp.status, 200);
+            let preview_json: serde_json::Value =
+                serde_json::from_slice(&preview_resp.body).expect("preview json");
+            assert_eq!(preview_json["host"], "6080-sb-us.gcp-us.mabox.dev");
+            assert_eq!(preview_json["pool"], "gcp-us");
+            let token = preview_json["token"].as_str().expect("signed token");
+            assert!(token.starts_with("v1."));
+            assert!(
+                preview_json["url"]
+                    .as_str()
+                    .expect("url")
+                    .starts_with("https://6080-sb-us.gcp-us.mabox.dev/vnc.html?mabox_token=v1.")
+            );
 
             drop(server);
             let _ = std::fs::remove_dir_all(&base);

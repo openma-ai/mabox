@@ -210,6 +210,8 @@ pub(crate) async fn op_heartbeat(
     let physical_mem = u64_to_i64(metrics.physical_memory_mib, "node.physical_memory_mib")?;
     let host_mem_pct = i16::from(metrics.host_memory_used_pct);
     let preempting = metrics.preempting;
+    let pool = crate::normalize_pool_id(&metrics.pool);
+    let active_ingress = Json(&metrics.active_ingress_sandboxes);
     let node_id = node.0.as_str();
     let stmt = client
         .prepare_cached(
@@ -217,8 +219,8 @@ pub(crate) async fn op_heartbeat(
                  INSERT INTO mabox_nodes (\
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
-                     host_memory_used_pct, preempting, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, nextval('mabox_order_seq')) \
+                     host_memory_used_pct, preempting, pool, active_ingress_sandboxes, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -226,7 +228,9 @@ pub(crate) async fn op_heartbeat(
                      physical_cpu = EXCLUDED.physical_cpu, \
                      physical_memory_mib = EXCLUDED.physical_memory_mib, \
                      host_memory_used_pct = EXCLUDED.host_memory_used_pct, \
-                     preempting = EXCLUDED.preempting \
+                     preempting = EXCLUDED.preempting, \
+                     pool = EXCLUDED.pool, \
+                     active_ingress_sandboxes = EXCLUDED.active_ingress_sandboxes \
                  RETURNING 1\
              ) \
              SELECT nextval('mabox_revision_seq') FROM upserted",
@@ -245,6 +249,8 @@ pub(crate) async fn op_heartbeat(
                 &physical_mem,
                 &host_mem_pct,
                 &preempting,
+                &pool,
+                &active_ingress,
             ],
         )
         .await
@@ -602,7 +608,11 @@ pub(crate) async fn op_assign_node(
                    AND sandbox_id = $2 \
                    AND revision = $4 \
                    AND (NOT $7 OR checkpoint IS NOT NULL) \
-                   AND EXISTS (SELECT 1 FROM mabox_nodes WHERE node_id = $3) \
+                   AND EXISTS (\
+                       SELECT 1 FROM mabox_nodes \
+                       WHERE node_id = $3 \
+                         AND pool = COALESCE(NULLIF(policy->>'pool', ''), 'default')\
+                   ) \
                    AND NOT EXISTS (\
                        SELECT 1 FROM mabox_idempotency_keys \
                        WHERE tenant_id = $1 AND idempotency_key = $5\
@@ -728,21 +738,30 @@ pub(crate) async fn op_assign_node(
         }
 
         let node_stmt = client
-            .prepare_cached("SELECT 1 FROM mabox_nodes WHERE node_id = $1")
+            .prepare_cached("SELECT pool FROM mabox_nodes WHERE node_id = $1")
             .await
             .map_err(backend_err)?;
-        if client
+        let Some(node_row) = client
             .query_opt(&node_stmt, &[&node_id])
             .await
             .map_err(backend_err)?
-            .is_none()
-        {
+        else {
             return Err(ControlError::NodeNotFound(node.clone()));
-        }
+        };
+        let node_pool: String = node_row.try_get(0).map_err(backend_err)?;
 
         let sandbox = fetch_sandbox(client, key)
             .await?
             .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+        if crate::normalize_pool_id(&node_pool) != sandbox.pool_id() {
+            return Err(ControlError::InvalidNodeState(format!(
+                "cross-pool assignment rejected: sandbox {} requires pool {}, node {} belongs to pool {}",
+                key.sandbox,
+                sandbox.pool_id(),
+                node.0,
+                crate::normalize_pool_id(&node_pool)
+            )));
+        }
         if sandbox.revision != expected_revision {
             return Err(ControlError::RevisionConflict {
                 expected: expected_revision,

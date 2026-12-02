@@ -1,0 +1,130 @@
+//! Pool-local zero-lock Edge Ingress Proxy binary (`mabox-edge-proxy`).
+//!
+//! Co-located in the same cloud and region as a KVM worker pool, accepting
+//! outbound reverse tunnels (`MABOX_EDGE_TUNNEL_ADDR`) from private-subnet
+//! `mabox-node-agent` hosts and routing public wildcard HTTP/1.1, WebSocket,
+//! KasmVNC/noVNC, PTY, and `CONNECT` TCP streams (`MABOX_EDGE_PUBLIC_ADDR`).
+
+use std::collections::HashSet;
+use std::env;
+use std::net::SocketAddr;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mabox_proxy::edge_proxy::{EdgeProxyConfig, EdgeProxyHandle, HttpControlRouteResolver};
+use mabox_proxy::preview_token::DEFAULT_POOL_ID;
+
+fn env_non_empty(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    env_non_empty(name).map_or(default, |v| {
+        matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    })
+}
+
+fn env_port_set(name: &str) -> HashSet<u16> {
+    env_non_empty(name).map_or_default(|raw| {
+        raw.split(',')
+            .filter_map(|p| p.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .collect()
+    })
+}
+
+fn main() -> ExitCode {
+    let public_addr: SocketAddr = match env_non_empty("MABOX_EDGE_PUBLIC_ADDR")
+        .unwrap_or_else(|| "0.0.0.0:8443".to_owned())
+        .parse()
+    {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("invalid MABOX_EDGE_PUBLIC_ADDR: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let tunnel_addr: SocketAddr = match env_non_empty("MABOX_EDGE_TUNNEL_ADDR")
+        .unwrap_or_else(|| "0.0.0.0:9443".to_owned())
+        .parse()
+    {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("invalid MABOX_EDGE_TUNNEL_ADDR: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let control_endpoint = env_non_empty("MABOX_CONTROL_ENDPOINT")
+        .unwrap_or_else(|| "http://127.0.0.1:8080".to_owned());
+    let control_api_token = env_non_empty("MABOX_CONTROL_API_TOKEN");
+
+    let resolver = match HttpControlRouteResolver::parse(&control_endpoint, control_api_token) {
+        Ok(r) => Arc::new(r),
+        Err(err) => {
+            eprintln!("invalid MABOX_CONTROL_ENDPOINT: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let config = EdgeProxyConfig {
+        pool: env_non_empty("MABOX_EDGE_POOL").unwrap_or_else(|| DEFAULT_POOL_ID.to_owned()),
+        preview_domain: env_non_empty("MABOX_EDGE_PREVIEW_DOMAIN")
+            .unwrap_or_else(|| "preview.mabox.local".to_owned()),
+        preview_signing_secret: env_non_empty("MABOX_EDGE_PREVIEW_SECRET")
+            .or_else(|| env_non_empty("MABOX_PREVIEW_SIGNING_SECRET")),
+        node_registration_token: env_non_empty("MABOX_NODE_REGISTRATION_TOKEN"),
+        public_ports: env_port_set("MABOX_EDGE_PUBLIC_PORTS"),
+        blocked_ports: env_port_set("MABOX_EDGE_BLOCKED_PORTS"),
+        rewrite_host_header: env_bool("MABOX_EDGE_REWRITE_HOST", true),
+        secure_cookies: env_bool("MABOX_EDGE_SECURE_COOKIES", true),
+        auto_resume: env_bool("MABOX_EDGE_AUTO_RESUME", true),
+        auto_resume_timeout: Duration::from_secs(
+            env_non_empty("MABOX_EDGE_AUTO_RESUME_TIMEOUT_SECS")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(15),
+        ),
+        route_cache_ttl: Duration::from_millis(
+            env_non_empty("MABOX_EDGE_ROUTE_CACHE_MS")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(2_000),
+        ),
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("mabox-edge")
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("failed to build tokio runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    rt.block_on(async move {
+        let handle =
+            match EdgeProxyHandle::bind(public_addr, tunnel_addr, config.clone(), resolver).await {
+                Ok(h) => h,
+                Err(err) => {
+                    eprintln!("failed to start mabox-edge-proxy: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        eprintln!(
+            "mabox-edge-proxy ready pool={} public={} tunnel={} domain={}",
+            config.pool,
+            handle.public_addr(),
+            handle.tunnel_addr(),
+            config.preview_domain
+        );
+        // Wait indefinitely until process signal terminates the daemon.
+        loop {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    })
+}

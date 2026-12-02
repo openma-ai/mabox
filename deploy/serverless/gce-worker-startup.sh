@@ -300,13 +300,14 @@ main() {
     kernel_image="$(gce_attr "mabox-kernel-image" "/opt/mabox/artifacts/vmlinux")"
     staged_rootfs="$(gce_attr "mabox-staged-rootfs" "/opt/mabox/artifacts/rootfs.ext4")"
     artifact_rootfs="$(gce_attr "mabox-artifact-rootfs" "/rootfs.ext4")"
-    boot_args="$(gce_attr "mabox-boot-args" "console=ttyS0 reboot=k panic=1 pci=off init=/usr/local/bin/mabox-guest-agent")"
+    boot_args="$(gce_attr "mabox-boot-args" "console=ttyS0 reboot=k panic=1 pci=off")"
     artifacts_prefix="$(gce_attr "mabox-artifacts-gcs-prefix")"
 
     stage_artifacts_if_needed "$artifacts_prefix" "$node_agent_bin" "$firecracker_bin" "$kernel_image" "$staged_rootfs"
 
     if [[ "$artifact_rootfs" != "$staged_rootfs" ]]; then
-        ln -sfn "$staged_rootfs" "$artifact_rootfs"
+        rm -f "$artifact_rootfs"
+        ln -f "$staged_rootfs" "$artifact_rootfs" 2>/dev/null || cp -f "$staged_rootfs" "$artifact_rootfs"
     fi
 
     # Resolve control plane and node registration tokens from Secret Manager

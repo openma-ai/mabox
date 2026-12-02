@@ -263,15 +263,41 @@ impl EdgeRouteResolver for HttpControlRouteResolver {
         route: &'a SandboxRouteInfo,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            let cmd = serde_json::json!({
+            // A sandbox still assigned to its worker node must use in-place `resume`
+            // (preserving its existing node-side record); an unassigned/evicted sandbox
+            // restores from object storage onto an auto-selected node in its pool.
+            if route.assigned_node.is_some() {
+                let resume_cmd = serde_json::json!({
+                    "op": "resume",
+                    "tenant": route.tenant,
+                    "sandbox": route.sandbox,
+                    "expected_revision": route.revision,
+                    "idempotency_key": format!("edge-auto-resume-{}-r{}", route.sandbox, route.revision),
+                });
+                let body = serde_json::to_vec(&resume_cmd).map_err(|err| err.to_string())?;
+                let (status, resp) = self
+                    .http_request("POST", "/v1/command", Some(&body))
+                    .await?;
+                if matches!(status, 200 | 202 | 409) {
+                    return Ok(());
+                }
+                if status != 400 {
+                    return Err(format!(
+                        "POST /v1/command resume returned HTTP {status}: {}",
+                        String::from_utf8_lossy(&resp).trim()
+                    ));
+                }
+            }
+
+            let restore_cmd = serde_json::json!({
                 "op": "restore",
                 "tenant": route.tenant,
                 "sandbox": route.sandbox,
                 "node_id": "auto",
                 "expected_revision": route.revision,
-                "idempotency_key": format!("edge-auto-resume-{}-r{}", route.sandbox, route.revision),
+                "idempotency_key": format!("edge-auto-restore-{}-r{}", route.sandbox, route.revision),
             });
-            let body = serde_json::to_vec(&cmd).map_err(|err| err.to_string())?;
+            let body = serde_json::to_vec(&restore_cmd).map_err(|err| err.to_string())?;
             let (status, resp) = self
                 .http_request("POST", "/v1/command", Some(&body))
                 .await?;
@@ -966,18 +992,31 @@ async fn coalesce_auto_resume(
 
                 let deadline = Instant::now() + state.config.auto_resume_timeout;
                 loop {
-                    if let Ok(Some(fresh)) = state.resolver.lookup_route(&sandbox_id).await
-                        && fresh.observed.eq_ignore_ascii_case("running")
-                        && fresh.assigned_node.is_some()
-                    {
-                        state.route_cache.pin().insert(
-                            sandbox_id.clone(),
-                            CachedRoute {
-                                info: fresh.clone(),
-                                cached_at: Instant::now(),
-                            },
-                        );
-                        return Ok(fresh);
+                    if let Ok(Some(fresh)) = state.resolver.lookup_route(&sandbox_id).await {
+                        if fresh.observed.eq_ignore_ascii_case("running")
+                            && fresh.assigned_node.is_some()
+                        {
+                            state.route_cache.pin().insert(
+                                sandbox_id.clone(),
+                                CachedRoute {
+                                    info: fresh.clone(),
+                                    cached_at: Instant::now(),
+                                },
+                            );
+                            return Ok(fresh);
+                        }
+                        if fresh.observed.eq_ignore_ascii_case("failed")
+                            || fresh.observed.eq_ignore_ascii_case("stopped")
+                        {
+                            return Err((
+                                503,
+                                "Service Unavailable",
+                                format!(
+                                    "sandbox {sandbox_id} entered {} state during auto-resume",
+                                    fresh.observed
+                                ),
+                            ));
+                        }
                     }
                     if Instant::now() >= deadline {
                         return Err((
@@ -1330,5 +1369,59 @@ mod tests {
             strip_cookie("mabox_preview=v1.a.b", PREVIEW_COOKIE_NAME),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn trigger_resume_prefers_in_place_resume_when_assigned_and_restore_when_unassigned() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let mut ops = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0_u8; 4096];
+                let n = sock.read(&mut buf).await.expect("read");
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let json: serde_json::Value = serde_json::from_str(body).expect("cmd json");
+                ops.push(json["op"].as_str().unwrap_or("").to_owned());
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await
+                .expect("write");
+            }
+            ops
+        });
+
+        let resolver = HttpControlRouteResolver::parse(&format!("http://{addr}"), None)
+            .expect("parse resolver");
+        let assigned = SandboxRouteInfo {
+            tenant: "t1".to_owned(),
+            sandbox: "sb-1".to_owned(),
+            pool: "gcp-us".to_owned(),
+            observed: "paused".to_owned(),
+            assigned_node: Some("gcp-us-kvm-1".to_owned()),
+            revision: 6,
+            runtime_generation: 1,
+            fence_token: 1,
+        };
+        resolver
+            .trigger_resume(&assigned)
+            .await
+            .expect("resume assigned");
+
+        let unassigned = SandboxRouteInfo {
+            assigned_node: None,
+            ..assigned
+        };
+        resolver
+            .trigger_resume(&unassigned)
+            .await
+            .expect("restore unassigned");
+
+        let seen_ops = server.await.expect("server join");
+        assert_eq!(seen_ops, vec!["resume".to_owned(), "restore".to_owned()]);
     }
 }

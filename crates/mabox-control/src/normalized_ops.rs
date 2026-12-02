@@ -26,10 +26,10 @@ use crate::normalized_postgres::{
 use crate::{
     AuditEvent, CheckpointRef, ControlError, CreateRequest, DesiredState, ExecOperationRef,
     ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeCommand, NodeCommandKind, NodeEvent,
-    NodeExecRequest, NodeExecResult, NodeId, Operation, OperationKind, OperationPhase,
-    OperationRef, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, SandboxKey,
-    SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError, command_is_valid_for_state,
-    requested_audit_action, unix_now_ms,
+    NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId, Operation, OperationKind,
+    OperationPhase, OperationRef, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats,
+    SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError,
+    command_is_valid_for_state, requested_audit_action, unix_now_ms,
 };
 
 fn is_unique_violation(error: &tokio_postgres::Error, constraint: &str) -> bool {
@@ -200,25 +200,33 @@ pub(crate) async fn op_record_audit(
 pub(crate) async fn op_heartbeat(
     client: &Client,
     node: &NodeId,
-    capacity_cpu: u32,
-    capacity_memory_mib: u64,
+    metrics: NodeHeartbeatMetrics,
     now_unix_ms: u64,
 ) -> Result<(), ControlError> {
     let heartbeat = u64_to_i64(now_unix_ms, "node.last_heartbeat_unix_ms")?;
-    let cpu = i64::from(capacity_cpu);
-    let mem = u64_to_i64(capacity_memory_mib, "node.capacity_memory_mib")?;
+    let cpu = i64::from(metrics.capacity_cpu);
+    let mem = u64_to_i64(metrics.capacity_memory_mib, "node.capacity_memory_mib")?;
+    let physical_cpu = i64::from(metrics.physical_cpu);
+    let physical_mem = u64_to_i64(metrics.physical_memory_mib, "node.physical_memory_mib")?;
+    let host_mem_pct = i16::from(metrics.host_memory_used_pct);
+    let preempting = metrics.preempting;
     let node_id = node.0.as_str();
     let stmt = client
         .prepare_cached(
             "WITH upserted AS (\
                  INSERT INTO mabox_nodes (\
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
-                     capacity_memory_mib, insert_order\
-                 ) VALUES ($1, $2, $3, $4, nextval('mabox_order_seq')) \
+                     capacity_memory_mib, physical_cpu, physical_memory_mib, \
+                     host_memory_used_pct, preempting, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
-                     capacity_memory_mib = EXCLUDED.capacity_memory_mib \
+                     capacity_memory_mib = EXCLUDED.capacity_memory_mib, \
+                     physical_cpu = EXCLUDED.physical_cpu, \
+                     physical_memory_mib = EXCLUDED.physical_memory_mib, \
+                     host_memory_used_pct = EXCLUDED.host_memory_used_pct, \
+                     preempting = EXCLUDED.preempting \
                  RETURNING 1\
              ) \
              SELECT nextval('mabox_revision_seq') FROM upserted",
@@ -226,7 +234,19 @@ pub(crate) async fn op_heartbeat(
         .await
         .map_err(backend_err)?;
     client
-        .query_one(&stmt, &[&node_id, &heartbeat, &cpu, &mem])
+        .query_one(
+            &stmt,
+            &[
+                &node_id,
+                &heartbeat,
+                &cpu,
+                &mem,
+                &physical_cpu,
+                &physical_mem,
+                &host_mem_pct,
+                &preempting,
+            ],
+        )
         .await
         .map_err(backend_err)?;
     Ok(())
@@ -569,6 +589,7 @@ pub(crate) async fn op_assign_node(
             "WITH updated_sb AS (\
                  UPDATE mabox_sandboxes \
                  SET assigned_node = $3, \
+                     pending_assignment = FALSE, \
                      desired = 'Running', \
                      observed = 'Creating', \
                      runtime_generation = CASE \
@@ -959,7 +980,7 @@ pub(crate) async fn op_apply_node_event_at(
                      s.runtime_generation, s.fence_token, s.assigned_node, s.checkpoint, \
                      s.lease_expires_at_unix_ms, s.lease_hard_deadline_unix_ms, \
                      s.lease_renewal_window_ms, s.revision, s.policy, \
-                     s.last_activity_unix_ms, o.kind AS op_kind, o.prev_observed\
+                     s.last_activity_unix_ms, s.pending_assignment, o.kind AS op_kind, o.prev_observed\
              ), ins_audit AS (\
                  INSERT INTO mabox_audit_events (\
                      event_id, at_unix_ms, tenant_id, sandbox_id, \
@@ -996,7 +1017,7 @@ pub(crate) async fn op_apply_node_event_at(
                     u.runtime_generation, u.fence_token, u.assigned_node, u.checkpoint, \
                     u.lease_expires_at_unix_ms, u.lease_hard_deadline_unix_ms, \
                     u.lease_renewal_window_ms, u.revision, u.policy, \
-                    u.last_activity_unix_ms, \
+                    u.last_activity_unix_ms, u.pending_assignment, \
                     CASE WHEN u.tenant_id IS NULL THEN (1::bigint / (CASE WHEN u.tenant_id IS NULL THEN 0::bigint ELSE 1::bigint END)) ELSE nextval('mabox_revision_seq') END \
              FROM updated_op o \
              LEFT JOIN updated_sb u ON TRUE",
@@ -1507,7 +1528,7 @@ pub(crate) async fn op_fork(
                 b.tenant_id, b.sandbox_id, b.spec, b.desired, b.observed, b.runtime_generation, \
                 b.fence_token, b.assigned_node, b.checkpoint, b.lease_expires_at_unix_ms, \
                 b.lease_hard_deadline_unix_ms, b.lease_renewal_window_ms, b.revision, \
-                b.policy, b.last_activity_unix_ms \
+                b.policy, b.last_activity_unix_ms, b.pending_assignment \
          FROM seqs s \
          INNER JOIN ins_sb b ON TRUE"
     );

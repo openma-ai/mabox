@@ -91,6 +91,54 @@ spec:
               value: "REPLACE_ME_MABOX_BUCKET"
             - name: MABOX_OBJECT_STORE_REGION
               value: "us-central1"
+            # Embedded HA control-plane autoscaler (zero separate e2-micro SPOF):
+            # - Event-driven fast wake on queued Assign (202) or Spot preemption notices
+            # - Periodic 1-min Cloud Scheduler POST /v1/autoscaler/reconcile ($0 free tier)
+            # - Lock-free PG17 CAS lease prevents duplicate VM creation across Cloud Run replicas
+            - name: MABOX_AUTOSCALER_ENABLED
+              value: "true"
+            - name: MABOX_CONTROL_PUBLIC_ENDPOINT
+              value: "https://mabox-control-server-REPLACE_ME.a.run.app"
+            - name: MABOX_AUTOSCALER_MIN_NODES
+              value: "1"
+            - name: MABOX_AUTOSCALER_MAX_NODES
+              value: "16"
+            - name: MABOX_AUTOSCALER_IDLE_COOLDOWN_SECS
+              value: "300"
+            - name: MABOX_AUTOSCALER_SCALE_UP_UTILIZATION_PCT
+              value: "80"
+            - name: MABOX_AUTOSCALER_SCALE_UP_ON_OVERCOMMIT
+              value: "true"
+            - name: MABOX_AUTOSCALER_ENABLE_REBALANCE
+              value: "true"
+            - name: MABOX_AUTOSCALER_ENABLE_DEFRAG
+              value: "true"
+            - name: MABOX_GCE_PROJECT
+              value: "REPLACE_ME_PROJECT_ID"
+            - name: MABOX_GCE_ZONE
+              value: "us-central1-a"
+            - name: MABOX_GCE_SEED_MACHINE_TYPE
+              value: "c3-highcpu-4"
+            - name: MABOX_GCE_MACHINE_TYPE
+              value: "n4-highcpu-8"
+            - name: MABOX_GCE_FALLBACK_MACHINE_TYPES
+              value: "c3-highcpu-8,n4-highcpu-4"
+            - name: MABOX_GCE_FALLBACK_ZONES
+              value: "us-central1-b,us-central1-c"
+            - name: MABOX_GCE_FALLBACK_TO_ON_DEMAND
+              value: "true"
+            - name: MABOX_GCE_SPOT
+              value: "true"
+            - name: MABOX_GCE_CPU_OVERCOMMIT_RATIO
+              value: "1.5"
+            - name: MABOX_GCE_MEMORY_OVERCOMMIT_RATIO
+              value: "1.35"
+            - name: MABOX_GCE_SERVICE_ACCOUNT
+              value: "mabox-worker@REPLACE_ME_PROJECT_ID.iam.gserviceaccount.com"
+            - name: MABOX_GCE_GCS_BUCKET
+              value: "REPLACE_ME_MABOX_BUCKET"
+            - name: MABOX_GCE_ARTIFACTS_GCS_PREFIX
+              value: "gs://REPLACE_ME_MABOX_BUCKET/artifacts/v0.1.0"
             - name: MABOX_DATABASE_DSN
               valueFrom:
                 secretKeyRef:

@@ -312,9 +312,12 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let mut registered = false;
     let mut idle_backoff = IdleBackoff::new(poll_interval, idle_poll_max);
     let mut last_local_gc = Instant::now();
+    let mut preemption_probe = PreemptionProbe::from_env();
     install_shutdown_signal_handler();
     while !is_shutting_down() {
         let host_mem = detect_host_memory();
+        let host_memory_used_pct = host_mem.as_ref().map_or(0, HostMemoryInfo::used_pct);
+        let preempting = preemption_probe.is_preempting();
         if let Some(mem) = host_mem
             && overcommit.is_under_balloon_pressure(mem)
         {
@@ -330,13 +333,25 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
-        let (capacity_cpu, capacity_memory_mib) = advertised_node_capacity(
-            overcommit,
-            physical_cpu,
-            explicit_capacity_cpu,
-            explicit_capacity_memory_mib,
-            host_mem,
-        );
+        let (capacity_cpu, capacity_memory_mib) = if preempting {
+            (0, 0)
+        } else {
+            advertised_node_capacity(
+                overcommit,
+                physical_cpu,
+                explicit_capacity_cpu,
+                explicit_capacity_memory_mib,
+                host_mem,
+            )
+        };
+        let (advertised_physical_cpu, advertised_physical_memory_mib) =
+            advertised_physical_capacity(
+                overcommit,
+                physical_cpu,
+                explicit_capacity_cpu,
+                explicit_capacity_memory_mib,
+                host_mem,
+            );
         let poll = NodePollRequest {
             node_id: node_id.clone(),
             capacity_cpu,
@@ -345,6 +360,10 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             registration_token: registration_token.clone(),
             restarted,
             wait_ms: long_poll_ms,
+            physical_cpu: advertised_physical_cpu,
+            physical_memory_mib: advertised_physical_memory_mib,
+            host_memory_used_pct,
+            preempting,
         };
         let mut had_work = false;
         match control.post::<_, NodePollResponse>("/v1/node/poll", &poll) {
@@ -629,6 +648,110 @@ fn advertised_node_capacity(
     )
 }
 
+fn advertised_physical_capacity(
+    overcommit: OvercommitConfig,
+    physical_cpu: u32,
+    explicit_cpu: Option<u32>,
+    explicit_memory_mib: Option<u64>,
+    host_mem: Option<HostMemoryInfo>,
+) -> (u32, u64) {
+    let base_cpu = explicit_cpu.unwrap_or(physical_cpu);
+    let base_mem = if let Some(explicit) = explicit_memory_mib {
+        explicit
+    } else if let Some(mem) = host_mem {
+        mem.total_mib
+            .saturating_sub(overcommit.host_memory_reserve_mib)
+    } else {
+        0
+    };
+    (base_cpu, base_mem)
+}
+
+const PREEMPTION_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+const GCP_METADATA_PREEMPT_ADDR: &str = "169.254.169.254:80";
+
+struct PreemptionProbe {
+    file_override: Option<PathBuf>,
+    gcp_probe_enabled: bool,
+    last_checked: Option<Instant>,
+    cached_preempting: bool,
+}
+
+impl PreemptionProbe {
+    fn from_env() -> Self {
+        let file_override = env::var_os("MABOX_PREEMPTING_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let gcp_probe_enabled = env::var("MABOX_GCP_PREEMPTION_PROBE").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        Self {
+            file_override,
+            gcp_probe_enabled,
+            last_checked: None,
+            cached_preempting: false,
+        }
+    }
+
+    fn is_preempting(&mut self) -> bool {
+        if self.cached_preempting {
+            return true;
+        }
+        if let Some(path) = &self.file_override
+            && let Ok(raw) = std::fs::read_to_string(path)
+        {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "1" | "true" | "yes" | "preempted") {
+                self.cached_preempting = true;
+                return true;
+            }
+            return false;
+        }
+        if !self.gcp_probe_enabled {
+            return false;
+        }
+        if self
+            .last_checked
+            .is_some_and(|last| last.elapsed() < PREEMPTION_PROBE_INTERVAL)
+        {
+            return self.cached_preempting;
+        }
+        self.last_checked = Some(Instant::now());
+        if probe_gcp_metadata_preempted() {
+            eprintln!("mabox-node-agent detected GCP Spot preemption notice via metadata server");
+            self.cached_preempting = true;
+        }
+        self.cached_preempting
+    }
+}
+
+fn probe_gcp_metadata_preempted() -> bool {
+    let Ok(addr) = GCP_METADATA_PREEMPT_ADDR.parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let request = b"GET /computeMetadata/v1/instance/preempted HTTP/1.1\r\nHost: metadata.google.internal\r\nMetadata-Flavor: Google\r\nConnection: close\r\n\r\n";
+    if stream.write_all(request).is_err() {
+        return false;
+    }
+    let mut raw = Vec::with_capacity(256);
+    if stream.read_to_end(&mut raw).is_err() {
+        return false;
+    }
+    let Ok((status, body)) = mabox_control::http_client::parse_http_response(&raw) else {
+        return false;
+    };
+    status == 200
+        && std::str::from_utf8(&body).is_ok_and(|text| text.trim().eq_ignore_ascii_case("true"))
+}
+
 #[derive(Debug, Deserialize)]
 struct NodePollResponse {
     commands: Vec<mabox_control::NodeDispatch>,
@@ -647,6 +770,29 @@ struct NodePollRequest {
     restarted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     wait_ms: Option<u64>,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    physical_cpu: u32,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    physical_memory_mib: u64,
+    #[serde(skip_serializing_if = "is_zero_u8")]
+    host_memory_used_pct: u8,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    preempting: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -706,11 +852,14 @@ fn unix_now_ms() -> u64 {
 }
 
 struct ControlClient {
+    use_tls: bool,
     host: String,
     port: u16,
+    host_header: String,
+    base_path: String,
     api_token: Option<String>,
     read_timeout: Duration,
-    connection: Option<BufReader<TcpStream>>,
+    connection: Option<BufReader<mabox_control::http_client::TransportStream>>,
     cached_addrs: Vec<SocketAddr>,
     resolved_at: Option<Instant>,
 }
@@ -734,8 +883,11 @@ impl fmt::Debug for ControlClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ControlClient")
+            .field("use_tls", &self.use_tls)
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("host_header", &self.host_header)
+            .field("base_path", &self.base_path)
             .field("api_token", &self.api_token.as_ref().map(|_| "[REDACTED]"))
             .field("read_timeout", &self.read_timeout)
             .field("connection", &self.connection.is_some())
@@ -746,10 +898,19 @@ impl fmt::Debug for ControlClient {
 }
 
 impl ControlClient {
+    #[cfg(test)]
     fn new(host: String, port: u16, api_token: Option<String>) -> Self {
+        let host_header = if port == 80 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
         Self {
+            use_tls: false,
             host,
             port,
+            host_header,
+            base_path: String::new(),
             api_token,
             read_timeout: CONTROL_IO_TIMEOUT,
             connection: None,
@@ -759,35 +920,14 @@ impl ControlClient {
     }
 
     fn parse(endpoint: &str) -> Result<Self, io::Error> {
-        let authority = endpoint
-            .strip_prefix("http://")
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "control endpoint must use http://",
-                )
-            })?
-            .split('/')
-            .next()
-            .unwrap_or_default();
-        let (host, port) = authority.rsplit_once(':').ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "control endpoint must include host:port",
-            )
-        })?;
-        if host.is_empty() {
+        if !endpoint.trim().starts_with("http://") && !endpoint.trim().starts_with("https://") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "control endpoint host must not be empty",
+                "control endpoint must use http:// or https://",
             ));
         }
-        let port = port.parse::<u16>().map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid control port: {error}"),
-            )
-        })?;
+        let parsed = mabox_control::http_client::HttpEndpoint::parse(endpoint)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let api_token = env::var("MABOX_CONTROL_API_TOKEN")
             .ok()
             .filter(|value| !value.trim().is_empty());
@@ -800,7 +940,18 @@ impl ControlClient {
                 "control API token must not contain newlines",
             ));
         }
-        Ok(Self::new(host.to_owned(), port, api_token))
+        Ok(Self {
+            use_tls: parsed.use_tls,
+            host: parsed.host,
+            port: parsed.port,
+            host_header: parsed.host_header,
+            base_path: parsed.base_path,
+            api_token,
+            read_timeout: CONTROL_IO_TIMEOUT,
+            connection: None,
+            cached_addrs: Vec::new(),
+            resolved_at: None,
+        })
     }
 
     fn post<T: Serialize, R: for<'de> Deserialize<'de>>(
@@ -818,7 +969,13 @@ impl ControlClient {
         body: &T,
     ) -> Result<Value, Box<dyn std::error::Error>> {
         let body = serde_json::to_vec(body)?;
-        let request = render_control_request(&self.host, path, self.api_token.as_deref(), &body);
+        let full_path = format!("{}{}", self.base_path, path);
+        let request = render_control_request(
+            &self.host_header,
+            &full_path,
+            self.api_token.as_deref(),
+            &body,
+        );
 
         let response = self.send_request(&request)?;
         let value: Value = serde_json::from_slice(&response.body)?;
@@ -884,21 +1041,20 @@ impl ControlClient {
     }
 
     /// Connects to the control endpoint with TTL-cached DNS, invalidation on
-    /// connect failure, and bounded retry.
-    ///
-    /// Kubernetes Service records and endpoint slices can change while a
-    /// node-agent is running. Keeping cached addresses for 30 seconds avoids
-    /// per-request resolver overhead, while invalidating on any connect error
-    /// ensures rollouts immediately observe updated endpoints.
-    fn connect(&mut self) -> Result<TcpStream, io::Error> {
+    /// connect failure, bounded retry, and native TLS when using `https://`.
+    fn connect(&mut self) -> Result<mabox_control::http_client::TransportStream, io::Error> {
         let mut last_error = None;
         if self.has_fresh_dns_cache() {
-            for address in &self.cached_addrs {
-                match TcpStream::connect_timeout(address, CONTROL_CONNECT_TIMEOUT) {
-                    Ok(stream) => {
-                        configure_control_stream(&stream, self.read_timeout)?;
-                        return Ok(stream);
-                    }
+            for &address in &self.cached_addrs {
+                match mabox_control::http_client::connect_transport(
+                    &self.host,
+                    self.use_tls,
+                    address,
+                    CONTROL_CONNECT_TIMEOUT,
+                    self.read_timeout,
+                    CONTROL_IO_TIMEOUT,
+                ) {
+                    Ok(stream) => return Ok(stream),
                     Err(error) => last_error = Some(error),
                 }
             }
@@ -917,12 +1073,16 @@ impl ControlClient {
                     ),
                 ));
             }
-            for address in &addresses {
-                match TcpStream::connect_timeout(address, CONTROL_CONNECT_TIMEOUT) {
-                    Ok(stream) => {
-                        configure_control_stream(&stream, self.read_timeout)?;
-                        return Ok(stream);
-                    }
+            for &address in &addresses {
+                match mabox_control::http_client::connect_transport(
+                    &self.host,
+                    self.use_tls,
+                    address,
+                    CONTROL_CONNECT_TIMEOUT,
+                    self.read_timeout,
+                    CONTROL_IO_TIMEOUT,
+                ) {
+                    Ok(stream) => return Ok(stream),
                     Err(error) => last_error = Some(error),
                 }
             }
@@ -976,13 +1136,6 @@ impl ControlClient {
             )),
         }
     }
-}
-
-fn configure_control_stream(stream: &TcpStream, read_timeout: Duration) -> io::Result<()> {
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(read_timeout))?;
-    stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT))?;
-    Ok(())
 }
 
 fn render_control_request(host: &str, path: &str, api_token: Option<&str>, body: &[u8]) -> Vec<u8> {
@@ -1971,12 +2124,30 @@ mod tests {
     }
 
     #[test]
-    fn control_endpoint_requires_http_host_and_port() {
+    fn control_endpoint_supports_http_and_https_with_default_ports() {
         let client = ControlClient::parse("http://control.mabox.svc:8080").expect("endpoint");
+        assert!(!client.use_tls);
         assert_eq!(client.host, "control.mabox.svc");
         assert_eq!(client.port, 8080);
-        assert!(ControlClient::parse("https://control.mabox.svc:8443").is_err());
-        assert!(ControlClient::parse("http://control.mabox.svc").is_err());
+
+        let tls_default =
+            ControlClient::parse("https://mabox-control.a.run.app").expect("https endpoint");
+        assert!(tls_default.use_tls);
+        assert_eq!(tls_default.host, "mabox-control.a.run.app");
+        assert_eq!(tls_default.port, 443);
+
+        let tls_custom =
+            ControlClient::parse("https://control.mabox.svc:8443/api").expect("https custom");
+        assert!(tls_custom.use_tls);
+        assert_eq!(tls_custom.port, 8443);
+        assert_eq!(tls_custom.base_path, "/api");
+
+        let plain_default = ControlClient::parse("http://control.mabox.svc").expect("http default");
+        assert!(!plain_default.use_tls);
+        assert_eq!(plain_default.port, 80);
+
+        assert!(ControlClient::parse("ftp://control.mabox.svc").is_err());
+        assert!(ControlClient::parse("control.mabox.svc:8080").is_err());
     }
 
     #[test]
@@ -2238,6 +2409,10 @@ MemAvailable:   12000000 kB
             registration_token: None,
             restarted: false,
             wait_ms: None,
+            physical_cpu: 0,
+            physical_memory_mib: 0,
+            host_memory_used_pct: 0,
+            preempting: false,
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());

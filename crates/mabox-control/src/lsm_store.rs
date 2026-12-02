@@ -33,10 +33,11 @@ use crate::{
     DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
     ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord,
     METERING_STATE_TRANSITION_ACTION, NodeApplyRequest, NodeCommand, NodeCommandKind, NodeDispatch,
-    NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeId, NodeSpec, OperationKind,
-    OperationPhase, OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency,
-    PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, STATE_VERSION,
-    SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError,
+    NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId,
+    NodeSpec, OperationKind, OperationPhase, OperationRef, PersistedExecRequest,
+    PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
+    PersistedSpec, PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION,
+    SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
     command_is_valid_for_state, metering_state_transition_details, requested_audit_action,
     transitioned_audit_action, unix_now_ms,
 };
@@ -54,6 +55,7 @@ const SYNC_ERR: u8 = 2;
 const LSM_BIN_MAGIC: u8 = 0x01;
 
 const META_KEY: &[u8] = b"meta";
+const AUTOSCALER_KEY: &[u8] = b"autoscaler";
 
 /// Durability level applied to every atomic LSM `WriteBatch` commit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -212,6 +214,7 @@ struct LsmBackend {
     exec_requests: LockFreeMap<String, Arc<Ordered<PersistedExecRequest>>>,
     exec_results: LockFreeMap<String, Arc<Ordered<PersistedExecResult>>>,
     audit_events: LockFreeMap<u64, Arc<AuditEvent>>,
+    autoscaler_state: LockFreeMap<u8, Arc<crate::autoscaler::PersistedAutoscalerState>>,
 }
 
 impl Drop for LsmBackend {
@@ -553,6 +556,13 @@ impl LsmStore {
             (Some(tx), Some(handle))
         };
 
+        let autoscaler_state: LockFreeMap<u8, Arc<crate::autoscaler::PersistedAutoscalerState>> =
+            LockFreeMap::new();
+        if let Some(raw_as) = ks_meta.get(AUTOSCALER_KEY).map_err(lsm_err)? {
+            let loaded: crate::autoscaler::PersistedAutoscalerState = decode_lsm_record(&raw_as)?;
+            autoscaler_state.pin().insert(0, Arc::new(loaded));
+        }
+
         Ok(Self {
             inner: Arc::new(LsmBackend {
                 path,
@@ -582,6 +592,7 @@ impl LsmStore {
                 exec_requests,
                 exec_results,
                 audit_events,
+                autoscaler_state,
             }),
         })
     }
@@ -688,6 +699,12 @@ impl LsmStore {
             .collect();
         audit_events.sort_by_key(|(order, _)| *order);
 
+        let autoscaler = self
+            .inner
+            .autoscaler_state
+            .pin()
+            .get(&0)
+            .map_or_else(Default::default, |entry| entry.as_ref().clone());
         let version =
             u32::try_from(self.inner.version.load(Ordering::Acquire)).unwrap_or(STATE_VERSION);
         Ok(ControlState {
@@ -700,6 +717,7 @@ impl LsmStore {
             exec_requests: exec_requests.into_iter().map(|(_, item)| item).collect(),
             exec_results: exec_results.into_iter().map(|(_, item)| item).collect(),
             audit_events: audit_events.into_iter().map(|(_, item)| item).collect(),
+            autoscaler,
             next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
         })
     }
@@ -959,6 +977,28 @@ impl LsmStore {
         capacity_memory_mib: u64,
         now_unix_ms: u64,
     ) -> Result<(), ControlError> {
+        self.heartbeat_with_metrics(
+            node,
+            NodeHeartbeatMetrics {
+                capacity_cpu,
+                capacity_memory_mib,
+                ..NodeHeartbeatMetrics::default()
+            },
+            now_unix_ms,
+        )
+    }
+
+    /// Lock-free `heartbeat` with physical baseline, RAM pressure, and Spot preemption flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when LSM persistence fails.
+    pub fn heartbeat_with_metrics(
+        &self,
+        node: &NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> Result<(), ControlError> {
         let node_g = self.inner.nodes.pin();
         let order = node_g
             .get(&node.0)
@@ -968,8 +1008,12 @@ impl LsmStore {
             item: PersistedNode {
                 id: node.0.clone(),
                 last_heartbeat_unix_ms: now_unix_ms,
-                capacity_cpu,
-                capacity_memory_mib,
+                capacity_cpu: metrics.capacity_cpu,
+                capacity_memory_mib: metrics.capacity_memory_mib,
+                physical_cpu: metrics.physical_cpu,
+                physical_memory_mib: metrics.physical_memory_mib,
+                host_memory_used_pct: metrics.host_memory_used_pct,
+                preempting: metrics.preempting,
             },
         });
         let _ = self.inner.bump_store_revision();
@@ -1319,6 +1363,7 @@ impl LsmStore {
                     }
                     updated.desired = DesiredState::Running;
                     updated.assigned_node = Some(node.0.clone());
+                    updated.pending_assignment = false;
                     updated.observed = SandboxStateWire::Creating;
                     updated.fence_token = updated.fence_token.saturating_add(1);
                     updated.revision = updated.revision.saturating_add(1);
@@ -2678,6 +2723,346 @@ impl LsmStore {
         })
     }
 
+    /// Lock-free two-phase smooth rebalance evacuation step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when metadata cannot be read or committed.
+    #[allow(clippy::too_many_lines)]
+    pub fn execute_rebalance_step(
+        &self,
+        config: &RebalanceConfig,
+        dry_run: bool,
+    ) -> Result<RebalanceExecutionReport, ControlError> {
+        let mut restored_operations = Vec::new();
+        let mut paused_operations = Vec::new();
+        let audit_at = if config.now_unix_ms > 0 {
+            config.now_unix_ms
+        } else {
+            unix_now_ms()
+        };
+
+        if !dry_run {
+            let state = self.load_state()?;
+            for pending in state.pending_defrag_restores()? {
+                if restored_operations.len() >= config.max_migrations {
+                    break;
+                }
+                match self.restore(
+                    &pending.key,
+                    &pending.target_node,
+                    pending.expected_revision,
+                    &pending.idempotency_key,
+                ) {
+                    Ok(cmd) => restored_operations.push(cmd.operation_id),
+                    Err(
+                        ControlError::RevisionConflict { .. }
+                        | ControlError::MissingCheckpoint(_)
+                        | ControlError::NodeNotFound(_)
+                        | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        let plan_state = self.load_state()?;
+        let remaining_budget = if dry_run {
+            config.max_migrations
+        } else {
+            config
+                .max_migrations
+                .saturating_sub(restored_operations.len())
+        };
+        let plan_cfg = RebalanceConfig {
+            max_migrations: remaining_budget,
+            ..*config
+        };
+        let planned = plan_state.plan_rebalance(&plan_cfg);
+
+        if !dry_run {
+            for entry in &planned {
+                let plan = &entry.migration;
+                let key = SandboxKey::new(
+                    plan.tenant.clone(),
+                    mabox_core::SandboxId::new(plan.sandbox.clone())
+                        .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
+                )?;
+                let idem = IdempotencyKey::new(format!(
+                    "rebalance-pause-{}-g{}",
+                    plan.sandbox, plan.current_generation
+                ))?;
+                let checkpoint_id = format!(
+                    "rebalance-{}-g{}-{}",
+                    entry.reason.as_str(),
+                    plan.current_generation,
+                    plan.target_node
+                );
+                match self.request_node_command(
+                    &key,
+                    plan.current_revision,
+                    &idem,
+                    OperationKind::Snapshot,
+                    DesiredState::Paused,
+                    &NodeCommandKind::Snapshot { checkpoint_id },
+                ) {
+                    Ok(op) => {
+                        let op_id = op.operation_id.clone();
+                        self.record_audit(
+                            &plan.tenant,
+                            &plan.sandbox,
+                            DEFRAG_MIGRATION_PLANNED_ACTION,
+                            "control-plane",
+                            audit_at,
+                            Some(op_id.as_str()),
+                            &json!({
+                                "source_node": plan.source_node,
+                                "target_node": plan.target_node,
+                                "source_generation": plan.current_generation,
+                                "fence_token": plan.current_fence_token,
+                                "reason": entry.reason.as_str(),
+                            }),
+                        )?;
+                        paused_operations.push(op_id);
+                    }
+                    Err(
+                        ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        let final_caps = self.load_state()?.node_capacities();
+        let mut overcommitted_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.overcommitted)
+            .map(|node| node.id.clone())
+            .collect();
+        overcommitted_nodes.sort();
+        let mut preempting_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.preempting)
+            .map(|node| node.id.clone())
+            .collect();
+        preempting_nodes.sort();
+
+        Ok(RebalanceExecutionReport {
+            planned,
+            paused_operations,
+            restored_operations,
+            overcommitted_nodes,
+            preempting_nodes,
+        })
+    }
+
+    /// Marks an unassigned `Creating` sandbox as durably queued for automatic
+    /// placement once worker capacity arrives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when the sandbox does not exist, its revision
+    /// conflicts, or persistence fails.
+    pub fn queue_pending_assignment(
+        &self,
+        key: &SandboxKey,
+        expected_revision: u64,
+    ) -> Result<u64, ControlError> {
+        let sb_g = self.inner.sandboxes.pin();
+        let compute = sb_g.compute(key.clone(), |entry| match entry {
+            None => Operation::Abort(ControlError::NotFound(key.clone())),
+            Some((_, current)) => {
+                if current.item.revision != expected_revision {
+                    return Operation::Abort(ControlError::RevisionConflict {
+                        expected: expected_revision,
+                        actual: current.item.revision,
+                    });
+                }
+                if current.item.observed != SandboxStateWire::Creating
+                    || current.item.assigned_node.is_some()
+                {
+                    return Operation::Abort(ControlError::InvalidNodeState(format!(
+                        "sandbox {} is not unassigned in Creating state ({:?})",
+                        current.item.sandbox, current.item.observed
+                    )));
+                }
+                let mut updated = current.item.clone();
+                updated.pending_assignment = true;
+                Operation::Insert(Arc::new(Ordered {
+                    order: current.order,
+                    item: updated,
+                }))
+            }
+        });
+        let (old_arc, new_arc) = match compute {
+            Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
+            Compute::Aborted(error) => return Err(error),
+            Compute::Inserted(_, _) | Compute::Removed(_, _) => {
+                return Err(ControlError::NotFound(key.clone()));
+            }
+        };
+        drop(sb_g);
+
+        let rev = new_arc.item.revision;
+        let _ = self.inner.bump_store_revision();
+        let mut batch = self.inner.new_batch();
+        let bytes = encode_lsm_record(new_arc.as_ref())?;
+        batch.insert(&self.inner.ks_sandboxes, sandbox_storage_key(key), bytes);
+        if let Err(error) = self.inner.commit_batch(batch) {
+            self.revert_sandbox(key, &new_arc, &old_arc);
+            return Err(ControlError::Store(error));
+        }
+        Ok(rev)
+    }
+
+    /// Auto-claims durably queued unassigned `Creating` sandboxes onto available
+    /// worker nodes using `strategy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when metadata cannot be read or committed.
+    pub fn claim_pending_assignments(
+        &self,
+        strategy: SchedulerStrategy,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
+        let mut assigned = Vec::new();
+        let mut pending: Vec<(String, String, u8, u32, u64)> = self
+            .load_state()?
+            .sandboxes
+            .into_iter()
+            .filter(|sb| {
+                sb.pending_assignment
+                    && sb.observed == SandboxStateWire::Creating
+                    && sb.desired == DesiredState::Running
+                    && sb.assigned_node.is_none()
+            })
+            .map(|sb| {
+                (
+                    sb.tenant,
+                    sb.sandbox,
+                    sb.spec.vcpu_count,
+                    sb.spec.memory_mib,
+                    sb.revision,
+                )
+            })
+            .collect();
+        pending.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+
+        for (tenant, sandbox, vcpu_count, memory_mib, revision) in pending {
+            let state = self.load_state()?;
+            let Some(target) = state.select_node_for_spec_with_strategy(
+                u32::from(vcpu_count),
+                u64::from(memory_mib),
+                now_unix_ms,
+                max_heartbeat_age_ms,
+                strategy,
+            ) else {
+                continue;
+            };
+            let key = SandboxKey::new(
+                tenant,
+                mabox_core::SandboxId::new(sandbox.clone())
+                    .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
+            )?;
+            let node_id = NodeId::new(target.id)?;
+            let idem = IdempotencyKey::new(format!("auto-claim-{sandbox}-r{revision}"))?;
+            match self.assign_node(&key, &node_id, revision, &idem) {
+                Ok(cmd) => assigned.push((node_id, cmd)),
+                Err(ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(assigned)
+    }
+
+    /// Lock-free atomic CAS lease acquisition via `papaya::HashMap::compute`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when LSM persistence fails.
+    pub fn try_acquire_autoscaler_lease(
+        &self,
+        holder: &str,
+        now_unix_ms: u64,
+        lease_ttl_ms: u64,
+    ) -> Result<Option<std::collections::BTreeMap<String, u64>>, ControlError> {
+        let expires_at = now_unix_ms.saturating_add(lease_ttl_ms.max(1_000));
+        let guard = self.inner.autoscaler_state.pin();
+        let outcome = guard.compute(0, |existing| {
+            let current = existing.map(|(_, value)| value.as_ref());
+            let can_acquire = current.is_none_or(|state| {
+                state.lease_holder.is_empty()
+                    || state.lease_holder == holder
+                    || state.lease_expires_at_unix_ms <= now_unix_ms
+            });
+            if !can_acquire {
+                return Operation::Abort(());
+            }
+            let idle_since_ms = current.map_or_default(|state| state.idle_since_ms.clone());
+            Operation::Insert(Arc::new(crate::autoscaler::PersistedAutoscalerState {
+                lease_holder: holder.to_owned(),
+                lease_expires_at_unix_ms: expires_at,
+                idle_since_ms,
+            }))
+        });
+        let (Compute::Inserted(_, updated)
+        | Compute::Updated {
+            new: (_, updated), ..
+        }) = outcome
+        else {
+            return Ok(None);
+        };
+        let bytes = encode_lsm_record(updated.as_ref())?;
+        let mut batch = self.inner.new_batch();
+        batch.insert(&self.inner.ks_meta, AUTOSCALER_KEY, bytes);
+        self.inner.commit_batch(batch)?;
+        Ok(Some(updated.idle_since_ms.clone()))
+    }
+
+    /// Lock-free conditional CAS commit of updated autoscaler idle timestamps and
+    /// optional lease release.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when LSM persistence fails.
+    pub fn commit_autoscaler_state(
+        &self,
+        holder: &str,
+        idle_since_ms: &std::collections::BTreeMap<String, u64>,
+        release_lease: bool,
+    ) -> Result<(), ControlError> {
+        let guard = self.inner.autoscaler_state.pin();
+        let outcome = guard.compute(0, |existing| {
+            let Some((_, current)) = existing else {
+                return Operation::Abort(());
+            };
+            if current.lease_holder != holder {
+                return Operation::Abort(());
+            }
+            Operation::Insert(Arc::new(crate::autoscaler::PersistedAutoscalerState {
+                lease_holder: current.lease_holder.clone(),
+                lease_expires_at_unix_ms: if release_lease {
+                    0
+                } else {
+                    current.lease_expires_at_unix_ms
+                },
+                idle_since_ms: idle_since_ms.clone(),
+            }))
+        });
+        if let Compute::Updated {
+            new: (_, updated), ..
+        } = outcome
+        {
+            let bytes = encode_lsm_record(updated.as_ref())?;
+            let mut batch = self.inner.new_batch();
+            batch.insert(&self.inner.ks_meta, AUTOSCALER_KEY, bytes);
+            self.inner.commit_batch(batch)?;
+        }
+        Ok(())
+    }
+
     /// Lock-free `reconcile_autopause`.
     ///
     /// # Errors
@@ -3460,6 +3845,15 @@ impl ControlStore for LsmStore {
         now_unix_ms: u64,
     ) -> Result<Option<()>, ControlError> {
         Self::heartbeat(self, node, capacity_cpu, capacity_memory_mib, now_unix_ms).map(Some)
+    }
+
+    fn try_heartbeat_with_metrics(
+        &mut self,
+        node: &NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> Result<Option<()>, ControlError> {
+        Self::heartbeat_with_metrics(self, node, metrics, now_unix_ms).map(Some)
     }
 
     fn try_exec(

@@ -8,31 +8,26 @@ Deploy `mabox` on Google Cloud Platform with **zero Kubernetes control-plane ove
                        HTTPS / Internal Gateway
                                   │
                                   ▼
-           ┌────────────────────────────────────────────┐
-           │   Cloud Run: mabox-control-server          │
-           │   minScale: 0  maxScale: 10  (HTTP/1.1)    │
-           │   MABOX_DATABASE_SCHEMA=normalized         │
-           │   MABOX_SCHEDULER_STRATEGY=most_loaded     │
-           └───────────┬────────────────────┬───────────┘
-                       │                    │
-                       ▼                    ▼
-     ┌─────────────────────────┐  ┌──────────────────────────────────┐
-     │ Serverless PostgreSQL 17│  │ mabox-autoscaler (0→N loop)      │
-     │ Neon / Supabase /       │  │ MIN_NODES=0 (Tier A) or 1 (TierB)│
-     │ Cloud SQL / AlloyDB     │  │ Bin-packing + /v1/nodes/defrag   │
-     └─────────────────────────┘  └─────────────────┬────────────────┘
-                                                    │ GCE API (Spot / On-Demand)
-                                                    ▼
-           ┌────────────────────────────────────────────────────────┐
-           │ GCE KVM Worker Fleet (0→N)                             │
-           │ n4-highcpu-8 / c3-highcpu-8 (--enable-nested-virt)     │
-           │ or c3-standard-192-metal (native bare-metal KVM)       │
-           │ • Strict 1:1 non-overcommit (CPU=1.0, Memory=1.0)      │
-           │ • XFS reflink=1 (/var/lib/mabox) for FICLONE CoW       │
-           │ • Chunked Range-GET Lazy UFFD + SIGTERM 60s Spot drain │
-           └───────────────────────────┬────────────────────────────┘
-                                       │ Same-Region DirectPath / PGA ($0 egress)
-                                       ▼
+           ┌──────────────────────────────────────────────────────────┐
+           │   Cloud Run: mabox-control-server                        │
+           │   minScale: 0  maxScale: 10  (HTTP/1.1 + HTTPS)          │
+           │   MABOX_DATABASE_SCHEMA=normalized                       │
+           │   MABOX_SCHEDULER_STRATEGY=most_loaded (comfort-first)   │
+           │   Embedded HA Autoscaler: POST /v1/autoscaler/reconcile  │
+           └───────────┬──────────────────────────────┬───────────────┘
+                       │                              │ GCE API (Spot + fallback)
+                       ▼                              ▼
+     ┌─────────────────────────┐  ┌────────────────────────────────────────┐
+     │ Serverless PostgreSQL 17│  │ GCE KVM Worker Fleet (0→N)             │
+     │ Neon / Supabase /       │  │ Seed: c3-highcpu-4 / Burst: n4-highcpu │
+     │ Cloud SQL / AlloyDB     │  │ (--enable-nested-virt, Intel only)     │
+     │ + lock-free CAS lease   │  │ • 1.5x CPU / 1.35x RAM mild sponge     │
+     └─────────────────────────┘  │ • Idle-first /v1/nodes/rebalance       │
+                                  │ • XFS reflink=1 FICLONE + Lazy UFFD    │
+                                  │ • Preemption probe + 60s Spot drain    │
+                                  └───────────────────┬────────────────────┘
+                                                      │ Same-Region DirectPath ($0 egress)
+                                                      ▼
            ┌────────────────────────────────────────────────────────┐
            │ Same-Region Google Cloud Storage (us-central1)         │
            │ CAS blobs, Golden Snapshots, incremental checkpoints   │
@@ -52,7 +47,7 @@ Deploy `mabox` on Google Cloud Platform with **zero Kubernetes control-plane ove
    Native GCE VMs running `mabox-node-agent serve-control` under systemd (`TimeoutStopSec=60` for graceful Spot preemption checkpointing):
    - **Machine types**: Intel nested-virtualization shapes **`n4-highcpu-8`** or **`c3-highcpu-8`** (Spot or On-Demand, `--enable-nested-virtualization`, 1:2 vCPU:GiB RAM ratio matching strict 1:1 non-overcommit cleanly), or bare-metal **`c3-standard-192-metal`** (native KVM, zero nested-virt overhead).
    - **Important**: AMD **`c3d`** and **`n2d`** instances do **not** support nested virtualization on GCP and cannot run Firecracker KVM workers. See [`docs/deployment.md`](../../docs/deployment.md) for the full GCP machine-selection matrix.
-   - **Strict 1:1 Non-Overcommit**: `MABOX_CPU_OVERCOMMIT_RATIO=1.0`, `MABOX_MEMORY_OVERCOMMIT_RATIO=1.0`, plus `MABOX_UFFD_LAZY_MEMORY=true`, `MABOX_CHUNKED_LAZY_MEMORY=true`, `MABOX_INCREMENTAL_SNAPSHOTS=true`, `MABOX_EVICT_ON_PAUSE=true`, and `MABOX_MAX_MEMORY_LAYERS=8`.
+   - **Controlled Mild Overcommit Sponge**: Default `MABOX_CPU_OVERCOMMIT_RATIO=1.5`, `MABOX_MEMORY_OVERCOMMIT_RATIO=1.35` (or set `1.0`/`1.0` for strict 1:1). The control plane schedules into the 1:1 physical comfort zone first, absorbs bursts temporarily into the sponge with zero queuing, proactively provisions larger burst workers, and smoothly evacuates idle sandboxes back to 1:1 via `POST /v1/nodes/rebalance` while skipping busy in-flight `Exec` sandboxes. Combined with `MABOX_UFFD_LAZY_MEMORY=true`, `MABOX_CHUNKED_LAZY_MEMORY=true`, `MABOX_INCREMENTAL_SNAPSHOTS=true`, `MABOX_EVICT_ON_PAUSE=true`, and `MABOX_MAX_MEMORY_LAYERS=8`.
    - **XFS `reflink=1` Storage**: Formats an attached NVMe Local SSD (`/dev/disk/by-id/google-local-nvme-ssd-0`) with `mkfs.xfs -f -m reflink=1,crc=1` mounted at `/var/lib/mabox`, or automatically provisions a sparse XFS `reflink=1` loopback image fallback (e.g., on `n4-highcpu-8` Hyperdisk nodes) so Linux `FICLONE` CoW disk cloning always remains active.
 
 ## Operating Tiers: Tier A vs. Tier B
@@ -60,18 +55,19 @@ Deploy `mabox` on Google Cloud Platform with **zero Kubernetes control-plane ove
 | Dimension | Tier A — Pure Scale-to-Zero (`MIN_NODES=0`) | Tier B — 1 Warm Seed Node (`MIN_NODES=1`) |
 | --- | --- | --- |
 | **Autoscaler env file** | [`autoscaler-scale-to-zero.env`](./autoscaler-scale-to-zero.env) | [`autoscaler-warm-seed.env`](./autoscaler-warm-seed.env) |
-| **Idle compute cost** | **Near `$0/mo`** (only GCS checkpoint storage + serverless PG) | **1 Spot seed VM** (`n4-highcpu-8` / `c3-highcpu-8` Spot, 24/7) |
-| **First-request latency after full idle** | **~35–50s** cold GCE worker boot + **~30–50ms** Golden Snapshot launch | **~30–50ms** immediate Golden Snapshot launch (zero worker wait) |
-| **Warm / burst launch latency** | **~30–50ms** on active workers; bursts to `MAX_NODES` under load | **~30–50ms** on seed node; bursts to `MAX_NODES` under load |
+| **Idle compute cost** | **Near `$0/mo`** (only GCS checkpoint storage + serverless PG) | **1 cheap Spot seed VM** (`c3-highcpu-4` Spot, ~$26–50/mo, 24/7) |
+| **First-request latency after full idle** | **~15–20s** (pre-baked image) / **~35–50s** (stock Debian) + **~10–36ms** Golden Snapshot | **~10–36ms** immediate Golden Snapshot launch (zero worker wait) |
+| **Burst handling** | Queues durably (`queue_if_unavailable=true` → `202`) + immediate wake | **Zero queue**: 1.5×/1.35× sponge absorbs burst while `n4-highcpu-8` boots, then idle-first rebalance |
 | **Scale-in & consolidation** | `most_loaded` bin-packing + defrag drains fleet back to `0` after `IDLE_COOLDOWN_SECS=300` | `most_loaded` bin-packing + defrag consolidates back to `1` warm seed after `IDLE_COOLDOWN_SECS=300` |
 | **Best fit** | Dev/staging, batch agents, intermittent CI/PR sandboxes, bursty low-traffic apps | Interactive user-facing AI agents, latency-sensitive coding/tool sandboxes |
 
 ## Files in This Directory
 
-- [`cloud-run-control.yaml`](./cloud-run-control.yaml) — Cloud Run v1 `Service` manifest for `mabox-control-server` (`minScale: 0`, Secret Manager bindings, `/readyz` + `/healthz` probes).
-- [`gce-worker-startup.sh`](./gce-worker-startup.sh) — GCE startup script verifying KVM devices, mounting XFS `reflink=1` at `/var/lib/mabox`, writing strict 1:1 non-overcommit env config, and enabling `mabox-node-agent.service`.
+- [`cloud-run-control.yaml`](./cloud-run-control.yaml) — Cloud Run v1 `Service` manifest for `mabox-control-server` (`minScale: 0`, embedded HA autoscaler `POST /v1/autoscaler/reconcile`, Secret Manager bindings, `/readyz` + `/healthz` probes).
+- [`gce-worker-startup.sh`](./gce-worker-startup.sh) — GCE startup script verifying KVM devices, mounting XFS `reflink=1` at `/var/lib/mabox`, writing mild overcommit sponge env config (`1.5×`/`1.35×` default) + GCP Spot preemption probe, and enabling `mabox-node-agent.service`.
+- [`bake-worker-image.sh`](./bake-worker-image.sh) — Pre-bakes `xfsprogs`, `mabox-node-agent`, `firecracker`, `vmlinux`, and `rootfs.ext4` into a custom GCE image (`mabox-kvm-worker`) to cut cold worker boot to ~15–20s.
 - [`autoscaler-scale-to-zero.env`](./autoscaler-scale-to-zero.env) — `mabox-autoscaler` preset for Tier A (`MABOX_AUTOSCALER_MIN_NODES=0`).
-- [`autoscaler-warm-seed.env`](./autoscaler-warm-seed.env) — `mabox-autoscaler` preset for Tier B (`MABOX_AUTOSCALER_MIN_NODES=1`).
+- [`autoscaler-warm-seed.env`](./autoscaler-warm-seed.env) — `mabox-autoscaler` preset for Tier B (`MABOX_AUTOSCALER_MIN_NODES=1`, `c3-highcpu-4` Spot seed + `n4-highcpu-8` burst + Spot stockout fallback).
 
 ## Step-by-Step Deployment
 
@@ -206,9 +202,37 @@ sudo bash -c 'set -a; source /etc/mabox/node-agent.env; set +a; \
 
 Reference the resulting `{ "source_sandbox": "golden-default", "checkpoint_id": "v1" }` in `MABOX_PROFILES_JSON` on both `mabox-control-server` (Cloud Run) and GCE workers (`mabox-profiles-json` instance metadata). New sandboxes using that profile skip kernel cold boot and clone in ~30–50ms using XFS `FICLONE` + chunked lazy UFFD.
 
-### 6. Run `mabox-autoscaler` (`0→N` or `1→N`)
+### 6. Enable Embedded HA Autoscaler on Cloud Run (Zero `e2-micro` SPOF)
 
-Choose either **Tier A** ([`autoscaler-scale-to-zero.env`](./autoscaler-scale-to-zero.env), `MIN_NODES=0`) or **Tier B** ([`autoscaler-warm-seed.env`](./autoscaler-warm-seed.env), `MIN_NODES=1`), fill in the `REPLACE_ME_*` placeholders, and start `mabox-autoscaler` (on Cloud Run as a small always-on 0.25 vCPU sidecar/job, an `e2-micro` controller VM, or any host with GCE compute admin permissions):
+Instead of running a separate single-point-of-failure `e2-micro` VM, `mabox-control-server` embeds the autoscaler directly behind **`POST /v1/autoscaler/reconcile`** with a **lock-free PostgreSQL 17 CAS lease** (`mabox_autoscaler_state`) that persists per-node idle cooldowns across Cloud Run scale-to-zero restarts and prevents duplicate VM creation across concurrent Cloud Run replicas:
+
+- **Event-driven fast wake**: When a sandbox queues on a 0-node/full cluster (`Assign` with `queue_if_unavailable: true` returning `202`) or a Spot worker reports a preemption notice, `mabox-control-server` immediately triggers an async lease-gated reconcile in milliseconds.
+- **Periodic scale-down, rebalance & defrag (`$0/mo` Free Tier)**: Point a Google Cloud Scheduler job (3 jobs free per billing account) at `POST /v1/autoscaler/reconcile` every 1 minute:
+
+```bash
+gcloud scheduler jobs create http mabox-autoscaler-reconcile \
+  --project="${PROJECT_ID}" \
+  --location="${REGION}" \
+  --schedule="* * * * *" \
+  --uri="${CONTROL_URL}/v1/autoscaler/reconcile" \
+  --http-method=POST \
+  --headers="Authorization=Bearer ${MABOX_CONTROL_API_TOKEN},Content-Type=application/json" \
+  --message-body='{}'
+```
+
+#### Optional: Pre-Bake a Custom Worker Image (~15–20s Cold Boot)
+
+Run [`bake-worker-image.sh`](./bake-worker-image.sh) once per release to bake `xfsprogs`, `mabox-node-agent`, `firecracker`, `vmlinux`, and `rootfs.ext4` into a custom GCE image (`mabox-kvm-worker`), cutting cold scale-up time in half:
+
+```bash
+PROJECT_ID="${PROJECT_ID}" ZONE="${ZONE}" \
+  ARTIFACTS_GCS_PREFIX="gs://${BUCKET}/artifacts/v0.1.0" \
+  ./deploy/serverless/bake-worker-image.sh
+```
+
+#### Optional: Standalone `mabox-autoscaler` Daemon (Non-Cloud-Run / Custom Hosts)
+
+If you prefer running the autoscaler outside Cloud Run (talking directly over native HTTPS/TLS), load either **Tier A** ([`autoscaler-scale-to-zero.env`](./autoscaler-scale-to-zero.env), `MIN_NODES=0`) or **Tier B** ([`autoscaler-warm-seed.env`](./autoscaler-warm-seed.env), `MIN_NODES=1` with `c3-highcpu-4` Spot seed + `n4-highcpu-8` burst + `1.5×/1.35×` mild overcommit sponge + Spot stockout fallback):
 
 ```bash
 # Tier A — pure scale-to-zero (MIN_NODES=0)
@@ -217,16 +241,24 @@ source deploy/serverless/autoscaler-scale-to-zero.env
 set +a
 mabox-autoscaler
 
-# Or Tier B — 1 warm Spot seed node (MIN_NODES=1)
+# Or Tier B — 1 cheap warm Spot seed + mild overcommit sponge (MIN_NODES=1)
 set -a
 source deploy/serverless/autoscaler-warm-seed.env
 set +a
 mabox-autoscaler
 ```
 
-You can also trigger fleet consolidation on demand at any time:
+You can also trigger smooth idle-first overflow evacuation or low-utilization defragmentation on demand at any time:
 
 ```bash
+# Smooth idle-first evacuation of overcommitted / pressured / preempting nodes
+curl -fsS -X POST \
+  -H "Authorization: Bearer ${MABOX_CONTROL_API_TOKEN}" \
+  -H "Content-Type: application/json" \
+  "${CONTROL_URL}/v1/nodes/rebalance" \
+  -d '{}'
+
+# Low-utilization bin-packing consolidation
 curl -fsS -X POST \
   -H "Authorization: Bearer ${MABOX_CONTROL_API_TOKEN}" \
   -H "Content-Type: application/json" \

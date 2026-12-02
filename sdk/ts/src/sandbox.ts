@@ -119,6 +119,48 @@ export interface DefragExecutionReport {
   drained_nodes: string[];
 }
 
+export type RebalanceReason = "overcommitted" | "host_memory_pressure" | "preempting";
+
+export interface RebalanceMigrationPlan extends DefragMigrationPlan {
+  reason: RebalanceReason;
+}
+
+export interface RebalanceExecutionReport {
+  planned: RebalanceMigrationPlan[];
+  paused_operations: string[];
+  restored_operations: string[];
+  overcommitted_nodes: string[];
+  preempting_nodes: string[];
+}
+
+export interface AutoscalerDecisionView {
+  scale_up_count: number;
+  scale_up_roles: Array<"seed" | "burst">;
+  scale_down_nodes: string[];
+  trigger_rebalance: boolean;
+  trigger_defrag: boolean;
+  reason: string;
+}
+
+export interface AutoscalerReconcileReport {
+  skipped_lease_held: boolean;
+  lease_holder: string | null;
+  dry_run: boolean;
+  decision: AutoscalerDecisionView;
+  created_instances: Array<{
+    name: string;
+    zone: string;
+    machine_type: string;
+    spot: boolean;
+    created_unix_ms: number;
+  }>;
+  deleted_instances: string[];
+  rebalance_paused: number;
+  rebalance_restored: number;
+  defrag_paused: number;
+  defrag_restored: number;
+}
+
 export interface MaboxClientOptions {
   /** Base URL of `mabox-control-server` (e.g. `http://127.0.0.1:8080`). */
   endpoint: string;
@@ -152,6 +194,12 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   mounts?: Record<string, MountConfig>;
   /** Maximum time to wait for VM boot / golden clone to become `Running` (default 30_000 ms). */
   readyTimeoutMs?: number;
+  /**
+   * When true (with `nodeId` omitted or `"auto"`), durably queue the sandbox on
+   * 0-node / full-capacity clusters (`202 Accepted`) and wait for an autoscaled
+   * worker to register and auto-claim it.
+   */
+  queueIfUnavailable?: boolean;
 }
 
 export interface ForkOptions {
@@ -420,6 +468,7 @@ export class MaboxClient {
     dryRun?: boolean;
     maxSourceUtilizationPct?: number;
     maxMigrations?: number;
+    protectBusySandboxes?: boolean;
   }): Promise<DefragExecutionReport> {
     const payload: Record<string, unknown> = {};
     if (options?.dryRun !== undefined) {
@@ -431,7 +480,66 @@ export class MaboxClient {
     if (options?.maxMigrations !== undefined) {
       payload.max_migrations = options.maxMigrations;
     }
+    if (options?.protectBusySandboxes !== undefined) {
+      payload.protect_busy_sandboxes = options.protectBusySandboxes;
+    }
     return this.request<DefragExecutionReport>("POST", "/v1/nodes/defrag", payload);
+  }
+
+  async rebalanceNodes(options?: {
+    dryRun?: boolean;
+    maxHostMemoryUsedPct?: number;
+    maxMigrations?: number;
+    protectBusySandboxes?: boolean;
+    allowBusyOnPreempting?: boolean;
+  }): Promise<RebalanceExecutionReport> {
+    const payload: Record<string, unknown> = {};
+    if (options?.dryRun !== undefined) {
+      payload.dry_run = options.dryRun;
+    }
+    if (options?.maxHostMemoryUsedPct !== undefined) {
+      payload.max_host_memory_used_pct = options.maxHostMemoryUsedPct;
+    }
+    if (options?.maxMigrations !== undefined) {
+      payload.max_migrations = options.maxMigrations;
+    }
+    if (options?.protectBusySandboxes !== undefined) {
+      payload.protect_busy_sandboxes = options.protectBusySandboxes;
+    }
+    if (options?.allowBusyOnPreempting !== undefined) {
+      payload.allow_busy_on_preempting = options.allowBusyOnPreempting;
+    }
+    return this.request<RebalanceExecutionReport>("POST", "/v1/nodes/rebalance", payload);
+  }
+
+  async claimPending(): Promise<{ assigned: Array<Record<string, unknown>> }> {
+    return this.request<{ assigned: Array<Record<string, unknown>> }>(
+      "POST",
+      "/v1/nodes/claim-pending",
+      {},
+    );
+  }
+
+  async reconcileAutoscaler(options?: {
+    dryRun?: boolean;
+    nowUnixMs?: number;
+    leaseTtlMs?: number;
+    holder?: string;
+  }): Promise<AutoscalerReconcileReport> {
+    const payload: Record<string, unknown> = {};
+    if (options?.dryRun !== undefined) {
+      payload.dry_run = options.dryRun;
+    }
+    if (options?.nowUnixMs !== undefined) {
+      payload.now_unix_ms = options.nowUnixMs;
+    }
+    if (options?.leaseTtlMs !== undefined) {
+      payload.lease_ttl_ms = options.leaseTtlMs;
+    }
+    if (options?.holder !== undefined) {
+      payload.holder = options.holder;
+    }
+    return this.request<AutoscalerReconcileReport>("POST", "/v1/autoscaler/reconcile", payload);
   }
 }
 
@@ -536,9 +644,11 @@ export class Sandbox {
     const client = new MaboxClient(options);
     const sandboxId = options.sandboxId ?? randomId("sb");
     const timeoutMs = options.readyTimeoutMs ?? 30_000;
-    const nodeId =
-      options.nodeId ??
-      (await client.selectHealthyNode(options.vcpuCount ?? 1, options.memoryMib ?? 256));
+    const queueIfUnavailable = Boolean(options.queueIfUnavailable);
+    const nodeId = queueIfUnavailable
+      ? (options.nodeId ?? "auto")
+      : (options.nodeId ??
+        (await client.selectHealthyNode(options.vcpuCount ?? 1, options.memoryMib ?? 256)));
     const policy = buildPolicyWire({
       profile: options.profile,
       network: options.network,
@@ -565,17 +675,22 @@ export class Sandbox {
       now_unix_ms: Date.now(),
     });
 
-    const assigned = await client.command<OperationResponseView>({
+    const assigned = await client.command<
+      OperationResponseView | { queued: true; tenant: string; sandbox: string; revision: number }
+    >({
       op: "assign",
       tenant: client.tenant,
       sandbox: sandboxId,
       node_id: nodeId,
       expected_revision: created.sandbox.revision,
       idempotency_key: randomId("assign"),
+      ...(queueIfUnavailable ? { queue_if_unavailable: true } : {}),
     });
-    const opResult = await client.waitForOperation(assigned.operation_id, timeoutMs);
-    if (opResult.phase === "Failed") {
-      throw new Error(opResult.error ?? `assign failed for ${sandboxId}`);
+    if (!("queued" in assigned && assigned.queued)) {
+      const opResult = await client.waitForOperation(assigned.operation_id, timeoutMs);
+      if (opResult.phase === "Failed") {
+        throw new Error(opResult.error ?? `assign failed for ${sandboxId}`);
+      }
     }
     const running = await client.waitForObservedState(
       client.tenant,

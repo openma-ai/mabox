@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub mod autoscaler;
+pub mod http_client;
 mod lsm_store;
 mod normalized_ops;
 mod normalized_postgres;
@@ -1620,6 +1621,36 @@ pub trait ControlStore {
         Ok(None)
     }
 
+    /// Optional backend-native fast path for [`ControlPlane::heartbeat_with_metrics`].
+    ///
+    /// Defaults to [`Self::try_heartbeat`] when no extended physical/pressure/preemption
+    /// telemetry is present, and returns `Ok(None)` otherwise so legacy backends fall
+    /// back to full state mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_heartbeat_with_metrics(
+        &mut self,
+        node: &NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> Result<Option<()>, ControlError> {
+        if metrics.physical_cpu == 0
+            && metrics.physical_memory_mib == 0
+            && metrics.host_memory_used_pct == 0
+            && !metrics.preempting
+        {
+            return self.try_heartbeat(
+                node,
+                metrics.capacity_cpu,
+                metrics.capacity_memory_mib,
+                now_unix_ms,
+            );
+        }
+        Ok(None)
+    }
+
     /// Optional backend-native fast path for [`ControlPlane::exec`].
     ///
     /// # Errors
@@ -2354,19 +2385,44 @@ impl ControlStore for MemoryStore {
         capacity_memory_mib: u64,
         now_unix_ms: u64,
     ) -> Result<Option<()>, ControlError> {
+        self.try_heartbeat_with_metrics(
+            node,
+            NodeHeartbeatMetrics {
+                capacity_cpu,
+                capacity_memory_mib,
+                ..NodeHeartbeatMetrics::default()
+            },
+            now_unix_ms,
+        )
+    }
+
+    fn try_heartbeat_with_metrics(
+        &mut self,
+        node: &NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> Result<Option<()>, ControlError> {
         self.ensure_indexes();
         if let Some(&index) = self.indexes.node_by_id.get(&node.0) {
             let existing = &mut self.state.nodes[index];
             existing.last_heartbeat_unix_ms = now_unix_ms;
-            existing.capacity_cpu = capacity_cpu;
-            existing.capacity_memory_mib = capacity_memory_mib;
+            existing.capacity_cpu = metrics.capacity_cpu;
+            existing.capacity_memory_mib = metrics.capacity_memory_mib;
+            existing.physical_cpu = metrics.physical_cpu;
+            existing.physical_memory_mib = metrics.physical_memory_mib;
+            existing.host_memory_used_pct = metrics.host_memory_used_pct;
+            existing.preempting = metrics.preempting;
         } else {
             let index = self.state.nodes.len();
             self.state.nodes.push(PersistedNode {
                 id: node.0.clone(),
                 last_heartbeat_unix_ms: now_unix_ms,
-                capacity_cpu,
-                capacity_memory_mib,
+                capacity_cpu: metrics.capacity_cpu,
+                capacity_memory_mib: metrics.capacity_memory_mib,
+                physical_cpu: metrics.physical_cpu,
+                physical_memory_mib: metrics.physical_memory_mib,
+                host_memory_used_pct: metrics.host_memory_used_pct,
+                preempting: metrics.preempting,
             });
             self.indexes.node_by_id.insert(node.0.clone(), index);
         }
@@ -2481,6 +2537,8 @@ pub struct ControlState {
     pub exec_results: Vec<PersistedExecResult>,
     #[serde(default)]
     pub audit_events: Vec<AuditEvent>,
+    #[serde(default)]
+    pub autoscaler: autoscaler::PersistedAutoscalerState,
     next_sequence: u64,
 }
 
@@ -2514,6 +2572,8 @@ pub struct PersistedSandbox {
     pub policy: SandboxPolicy,
     #[serde(default)]
     pub last_activity_unix_ms: u64,
+    #[serde(default)]
+    pub pending_assignment: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2546,12 +2606,41 @@ pub struct PersistedIdempotency {
     pub operation_id: String,
 }
 
+/// Extended worker-node capacity, pressure, and preemption telemetry sent on heartbeats.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeHeartbeatMetrics {
+    /// Effective schedulable vCPU capacity (includes host overcommit ratio; `0` = soft-cordon).
+    pub capacity_cpu: u32,
+    /// Effective schedulable memory in MiB (includes host overcommit ratio; `0` = soft-cordon).
+    pub capacity_memory_mib: u64,
+    /// Physical 1:1 vCPU baseline before overcommit (`0` = same as `capacity_cpu`).
+    #[serde(default)]
+    pub physical_cpu: u32,
+    /// Physical 1:1 schedulable memory baseline in MiB before overcommit (`0` = same as `capacity_memory_mib`).
+    #[serde(default)]
+    pub physical_memory_mib: u64,
+    /// Live host physical memory utilization percentage (`0..=100`, `0` = unreported).
+    #[serde(default)]
+    pub host_memory_used_pct: u8,
+    /// Whether the cloud host received a preemption/termination notice (e.g. GCP Spot metadata).
+    #[serde(default)]
+    pub preempting: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistedNode {
     pub id: String,
     pub last_heartbeat_unix_ms: u64,
     pub capacity_cpu: u32,
     pub capacity_memory_mib: u64,
+    #[serde(default)]
+    pub physical_cpu: u32,
+    #[serde(default)]
+    pub physical_memory_mib: u64,
+    #[serde(default)]
+    pub host_memory_used_pct: u8,
+    #[serde(default)]
+    pub preempting: bool,
 }
 
 /// Real-time oversubscription-aware scheduling view for one registered worker node.
@@ -2565,6 +2654,18 @@ pub struct NodeCapacityView {
     /// Effective schedulable memory capacity in MiB advertised by the node
     /// (includes any host `MABOX_MEMORY_OVERCOMMIT_RATIO`; `0` indicates soft-cordon).
     pub capacity_memory_mib: u64,
+    /// Physical 1:1 comfort-zone vCPU baseline (`capacity_cpu` when unreported).
+    #[serde(default)]
+    pub physical_cpu: u32,
+    /// Physical 1:1 comfort-zone memory baseline in MiB (`capacity_memory_mib` when unreported).
+    #[serde(default)]
+    pub physical_memory_mib: u64,
+    /// Live host physical RAM usage percentage (`0..=100`, `0` when unreported).
+    #[serde(default)]
+    pub host_memory_used_pct: u8,
+    /// True when the host reported an imminent Spot/cloud preemption notice.
+    #[serde(default)]
+    pub preempting: bool,
     /// Sum of vCPUs reserved by `Creating`/`Running` sandboxes assigned to this node.
     pub allocated_cpu: u32,
     /// Sum of guest memory (MiB) reserved by `Creating`/`Running` sandboxes on this node.
@@ -2575,11 +2676,29 @@ pub struct NodeCapacityView {
     pub available_memory_mib: u64,
     /// Count of active (`Creating` or `Running`) sandboxes assigned to this node.
     pub active_sandboxes: u64,
-    /// Whether the node is accepting new placements (`capacity_cpu > 0 && capacity_memory_mib > 0`).
+    /// True when allocated workload currently spills past the 1:1 physical comfort zone
+    /// into the mild overcommit sponge zone.
+    #[serde(default)]
+    pub overcommitted: bool,
+    /// Whether the node is accepting new placements (`capacity > 0 && !preempting`).
     pub schedulable: bool,
 }
 
 impl ControlState {
+    /// Returns the set of `(tenant, sandbox)` keys that currently have an active
+    /// in-flight `Exec` operation (`Pending` or `Running`).
+    #[must_use]
+    pub fn busy_sandbox_keys(&self) -> HashSet<(&str, &str)> {
+        self.operations
+            .iter()
+            .filter(|op| {
+                op.kind == OperationKind::Exec
+                    && matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
+            })
+            .map(|op| (op.tenant.as_str(), op.sandbox.as_str()))
+            .collect()
+    }
+
     /// Computes oversubscription-aware allocated and remaining capacity for every
     /// registered node. Paused, stopped, and failed sandboxes do not consume active
     /// runtime slots (especially with `evict_on_pause`).
@@ -2605,11 +2724,27 @@ impl ControlState {
             .map(|node| {
                 let (allocated_cpu, allocated_memory_mib, active_sandboxes) =
                     usage.get(node.id.as_str()).copied().unwrap_or((0, 0, 0));
+                let physical_cpu = if node.physical_cpu > 0 {
+                    node.physical_cpu
+                } else {
+                    node.capacity_cpu
+                };
+                let physical_memory_mib = if node.physical_memory_mib > 0 {
+                    node.physical_memory_mib
+                } else {
+                    node.capacity_memory_mib
+                };
+                let overcommitted = (physical_cpu > 0 && allocated_cpu > physical_cpu)
+                    || (physical_memory_mib > 0 && allocated_memory_mib > physical_memory_mib);
                 NodeCapacityView {
                     id: node.id.clone(),
                     last_heartbeat_unix_ms: node.last_heartbeat_unix_ms,
                     capacity_cpu: node.capacity_cpu,
                     capacity_memory_mib: node.capacity_memory_mib,
+                    physical_cpu,
+                    physical_memory_mib,
+                    host_memory_used_pct: node.host_memory_used_pct,
+                    preempting: node.preempting,
                     allocated_cpu,
                     allocated_memory_mib,
                     available_cpu: node.capacity_cpu.saturating_sub(allocated_cpu),
@@ -2617,7 +2752,10 @@ impl ControlState {
                         .capacity_memory_mib
                         .saturating_sub(allocated_memory_mib),
                     active_sandboxes,
-                    schedulable: node.capacity_cpu > 0 && node.capacity_memory_mib > 0,
+                    overcommitted,
+                    schedulable: node.capacity_cpu > 0
+                        && node.capacity_memory_mib > 0
+                        && !node.preempting,
                 }
             })
             .collect()
@@ -2626,9 +2764,10 @@ impl ControlState {
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
     /// the requested [`SchedulerStrategy`].
     ///
-    /// Soft-cordoned nodes (`capacity == 0`, e.g., under host physical RAM pressure)
-    /// and nodes whose last heartbeat is older than `max_heartbeat_age_ms` (when non-zero)
-    /// are excluded.
+    /// Nodes still within their 1:1 physical comfort zone (`allocated + spec <= physical`)
+    /// are strictly preferred over nodes that would spill into their mild overcommit
+    /// sponge zone (`physical < allocated + spec <= capacity`). Soft-cordoned nodes
+    /// (`capacity == 0`), preempting nodes, and stale nodes are excluded.
     #[must_use]
     pub fn select_node_for_spec_with_strategy(
         &self,
@@ -2649,20 +2788,50 @@ impl ControlState {
             }
             node.available_cpu >= vcpu_count && node.available_memory_mib >= memory_mib
         });
+        let fits_comfort = |node: &NodeCapacityView| -> bool {
+            node.allocated_cpu.saturating_add(vcpu_count) <= node.physical_cpu
+                && node.allocated_memory_mib.saturating_add(memory_mib) <= node.physical_memory_mib
+        };
         match strategy {
             SchedulerStrategy::LeastLoaded => candidates.max_by(|left, right| {
-                left.available_memory_mib
-                    .cmp(&right.available_memory_mib)
+                let left_comfort = fits_comfort(left);
+                let right_comfort = fits_comfort(right);
+                left_comfort
+                    .cmp(&right_comfort)
+                    .then_with(|| right.host_memory_used_pct.cmp(&left.host_memory_used_pct))
+                    .then_with(|| left.available_memory_mib.cmp(&right.available_memory_mib))
                     .then_with(|| left.available_cpu.cmp(&right.available_cpu))
                     .then_with(|| right.id.cmp(&left.id))
             }),
             SchedulerStrategy::MostLoaded => candidates.max_by(|left, right| {
+                let left_comfort = fits_comfort(left);
+                let right_comfort = fits_comfort(right);
                 let left_active = left.active_sandboxes > 0;
                 let right_active = right.active_sandboxes > 0;
-                left_active
-                    .cmp(&right_active)
-                    .then_with(|| right.available_memory_mib.cmp(&left.available_memory_mib))
-                    .then_with(|| right.available_cpu.cmp(&left.available_cpu))
+                left_comfort
+                    .cmp(&right_comfort)
+                    .then_with(|| {
+                        if left_comfort {
+                            // Inside 1:1 comfort zone: bin-pack onto active nodes with tightest
+                            // remaining physical/effective headroom.
+                            left_active
+                                .cmp(&right_active)
+                                .then_with(|| {
+                                    right.available_memory_mib.cmp(&left.available_memory_mib)
+                                })
+                                .then_with(|| right.available_cpu.cmp(&left.available_cpu))
+                        } else {
+                            // Inside mild overcommit sponge zone: prefer lower host RAM pressure
+                            // and more remaining sponge headroom so bursts spread safely.
+                            right
+                                .host_memory_used_pct
+                                .cmp(&left.host_memory_used_pct)
+                                .then_with(|| {
+                                    left.available_memory_mib.cmp(&right.available_memory_mib)
+                                })
+                                .then_with(|| left.available_cpu.cmp(&right.available_cpu))
+                        }
+                    })
                     .then_with(|| right.id.cmp(&left.id))
             }),
         }
@@ -2761,6 +2930,8 @@ impl ControlState {
         let mut chosen_targets: HashSet<String> = HashSet::new();
         let mut plans = Vec::new();
 
+        let busy_sandboxes = self.busy_sandbox_keys();
+
         for source in source_nodes {
             if plans.len() >= config.max_migrations {
                 break;
@@ -2775,11 +2946,17 @@ impl ControlState {
                     sandbox.assigned_node.as_deref() == Some(source.id.as_str())
                         && sandbox.observed == SandboxStateWire::Running
                         && sandbox.desired == DesiredState::Running
+                        && (!config.protect_busy_sandboxes
+                            || !busy_sandboxes
+                                .contains(&(sandbox.tenant.as_str(), sandbox.sandbox.as_str())))
                 })
                 .collect();
+            // Idle-first: migrate least-recently-active sandboxes first so interactive
+            // workloads remain undisturbed.
             running_sandboxes.sort_by(|left, right| {
-                left.tenant
-                    .cmp(&right.tenant)
+                left.last_activity_unix_ms
+                    .cmp(&right.last_activity_unix_ms)
+                    .then_with(|| left.tenant.cmp(&right.tenant))
                     .then_with(|| left.sandbox.cmp(&right.sandbox))
             });
 
@@ -2798,19 +2975,23 @@ impl ControlState {
                             && candidate.active_sandboxes > 0
                             && candidate.available_cpu >= need_cpu
                             && candidate.available_memory_mib >= need_mem
+                            && candidate.allocated_cpu.saturating_add(need_cpu)
+                                <= candidate.physical_cpu
+                            && candidate.allocated_memory_mib.saturating_add(need_mem)
+                                <= candidate.physical_memory_mib
                     })
                     .max_by(|left, right| {
                         let left_util = node_utilization_pct(
                             left.allocated_cpu,
-                            left.capacity_cpu,
+                            left.physical_cpu,
                             left.allocated_memory_mib,
-                            left.capacity_memory_mib,
+                            left.physical_memory_mib,
                         );
                         let right_util = node_utilization_pct(
                             right.allocated_cpu,
-                            right.capacity_cpu,
+                            right.physical_cpu,
                             right.allocated_memory_mib,
-                            right.capacity_memory_mib,
+                            right.physical_memory_mib,
                         );
                         left_util
                             .cmp(&right_util)
@@ -2853,6 +3034,227 @@ impl ControlState {
         plans
     }
 
+    /// Plans smooth, idle-first migrations to shed load from nodes that are:
+    /// 1. Preempting (`preempting == true`, e.g. GCP Spot 30s termination notice),
+    /// 2. Under host physical RAM pressure (`host_memory_used_pct >= max_host_memory_used_pct`), or
+    /// 3. Temporarily spilling into their mild overcommit sponge zone (`allocated > physical`).
+    ///
+    /// Target nodes must be healthy, non-preempting, below the host memory pressure
+    /// watermark, and able to absorb the sandbox strictly inside their 1:1 physical
+    /// comfort zone (`target.allocated + need <= target.physical`). Sandboxes with
+    /// active in-flight `Exec` operations are skipped on overcommitted/pressured nodes
+    /// (when `protect_busy_sandboxes` is enabled) so user commands are not interrupted.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn plan_rebalance(&self, config: &RebalanceConfig) -> Vec<RebalanceMigrationPlan> {
+        if config.max_migrations == 0 {
+            return Vec::new();
+        }
+        let fresh_nodes: Vec<NodeCapacityView> = self
+            .node_capacities()
+            .into_iter()
+            .filter(|node| {
+                config.max_heartbeat_age_ms == 0
+                    || config
+                        .now_unix_ms
+                        .saturating_sub(node.last_heartbeat_unix_ms)
+                        <= config.max_heartbeat_age_ms
+            })
+            .collect();
+        if fresh_nodes.len() < 2 {
+            return Vec::new();
+        }
+
+        let mut sim_nodes: BTreeMap<String, NodeCapacityView> = fresh_nodes
+            .iter()
+            .map(|node| (node.id.clone(), node.clone()))
+            .collect();
+
+        let classify_source = |node: &NodeCapacityView| -> Option<RebalanceReason> {
+            if node.active_sandboxes == 0 {
+                return None;
+            }
+            if node.preempting {
+                return Some(RebalanceReason::Preempting);
+            }
+            if config.max_host_memory_used_pct > 0
+                && node.host_memory_used_pct >= config.max_host_memory_used_pct
+            {
+                return Some(RebalanceReason::HostMemoryPressure);
+            }
+            if node.overcommitted {
+                return Some(RebalanceReason::Overcommitted);
+            }
+            None
+        };
+
+        let mut sources: Vec<(u8, RebalanceReason, String)> = fresh_nodes
+            .iter()
+            .filter_map(|node| {
+                let reason = classify_source(node)?;
+                let priority = match reason {
+                    RebalanceReason::Preempting => 0,
+                    RebalanceReason::HostMemoryPressure => 1,
+                    RebalanceReason::Overcommitted => 2,
+                };
+                Some((priority, reason, node.id.clone()))
+            })
+            .collect();
+        sources.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.2.cmp(&right.2)));
+
+        let busy_sandboxes = self.busy_sandbox_keys();
+        let source_ids: HashSet<String> = sources.iter().map(|(_, _, id)| id.clone()).collect();
+        let mut plans = Vec::new();
+
+        for (_, reason, source_id) in sources {
+            if plans.len() >= config.max_migrations {
+                break;
+            }
+            let mut candidates: Vec<(bool, &PersistedSandbox)> = self
+                .sandboxes
+                .iter()
+                .filter(|sandbox| {
+                    sandbox.assigned_node.as_deref() == Some(source_id.as_str())
+                        && sandbox.observed == SandboxStateWire::Running
+                        && sandbox.desired == DesiredState::Running
+                })
+                .filter_map(|sandbox| {
+                    let is_busy = busy_sandboxes
+                        .contains(&(sandbox.tenant.as_str(), sandbox.sandbox.as_str()));
+                    if is_busy && config.protect_busy_sandboxes {
+                        if reason == RebalanceReason::Preempting && config.allow_busy_on_preempting
+                        {
+                            Some((true, sandbox))
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some((is_busy, sandbox))
+                    }
+                })
+                .collect();
+
+            // Idle sandboxes strictly first (is_busy = false < true), then oldest activity first.
+            candidates.sort_by(|left, right| {
+                left.0
+                    .cmp(&right.0)
+                    .then_with(|| {
+                        left.1
+                            .last_activity_unix_ms
+                            .cmp(&right.1.last_activity_unix_ms)
+                    })
+                    .then_with(|| left.1.tenant.cmp(&right.1.tenant))
+                    .then_with(|| left.1.sandbox.cmp(&right.1.sandbox))
+            });
+
+            let mut shed_on_source = 0_usize;
+            for (_, sandbox) in candidates {
+                if plans.len() >= config.max_migrations {
+                    break;
+                }
+                let Some(source_sim) = sim_nodes.get(&source_id) else {
+                    break;
+                };
+                match reason {
+                    RebalanceReason::Preempting => {}
+                    RebalanceReason::Overcommitted => {
+                        if source_sim.allocated_cpu <= source_sim.physical_cpu
+                            && source_sim.allocated_memory_mib <= source_sim.physical_memory_mib
+                        {
+                            break;
+                        }
+                    }
+                    RebalanceReason::HostMemoryPressure => {
+                        if shed_on_source > 0
+                            && source_sim.allocated_cpu <= source_sim.physical_cpu
+                            && source_sim.allocated_memory_mib <= source_sim.physical_memory_mib
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                let need_cpu = u32::from(sandbox.spec.vcpu_count);
+                let need_mem = u64::from(sandbox.spec.memory_mib);
+
+                let best_target_id = sim_nodes
+                    .values()
+                    .filter(|candidate| {
+                        candidate.id != source_id
+                            && !source_ids.contains(&candidate.id)
+                            && candidate.schedulable
+                            && !candidate.preempting
+                            && (config.max_host_memory_used_pct == 0
+                                || candidate.host_memory_used_pct < config.max_host_memory_used_pct)
+                            && candidate.available_cpu >= need_cpu
+                            && candidate.available_memory_mib >= need_mem
+                            && candidate.allocated_cpu.saturating_add(need_cpu)
+                                <= candidate.physical_cpu
+                            && candidate.allocated_memory_mib.saturating_add(need_mem)
+                                <= candidate.physical_memory_mib
+                    })
+                    .max_by(|left, right| {
+                        let left_comfort_mem = left
+                            .physical_memory_mib
+                            .saturating_sub(left.allocated_memory_mib);
+                        let right_comfort_mem = right
+                            .physical_memory_mib
+                            .saturating_sub(right.allocated_memory_mib);
+                        let left_comfort_cpu = left.physical_cpu.saturating_sub(left.allocated_cpu);
+                        let right_comfort_cpu =
+                            right.physical_cpu.saturating_sub(right.allocated_cpu);
+                        right
+                            .host_memory_used_pct
+                            .cmp(&left.host_memory_used_pct)
+                            .then_with(|| left_comfort_mem.cmp(&right_comfort_mem))
+                            .then_with(|| left_comfort_cpu.cmp(&right_comfort_cpu))
+                            .then_with(|| right.id.cmp(&left.id))
+                    })
+                    .map(|node| node.id.clone());
+
+                if let Some(target_id) = best_target_id {
+                    if let Some(src) = sim_nodes.get_mut(&source_id) {
+                        src.allocated_cpu = src.allocated_cpu.saturating_sub(need_cpu);
+                        src.allocated_memory_mib =
+                            src.allocated_memory_mib.saturating_sub(need_mem);
+                        src.available_cpu = src.capacity_cpu.saturating_sub(src.allocated_cpu);
+                        src.available_memory_mib = src
+                            .capacity_memory_mib
+                            .saturating_sub(src.allocated_memory_mib);
+                        src.active_sandboxes = src.active_sandboxes.saturating_sub(1);
+                    }
+                    if let Some(dst) = sim_nodes.get_mut(&target_id) {
+                        dst.allocated_cpu = dst.allocated_cpu.saturating_add(need_cpu);
+                        dst.allocated_memory_mib =
+                            dst.allocated_memory_mib.saturating_add(need_mem);
+                        dst.available_cpu = dst.capacity_cpu.saturating_sub(dst.allocated_cpu);
+                        dst.available_memory_mib = dst
+                            .capacity_memory_mib
+                            .saturating_sub(dst.allocated_memory_mib);
+                        dst.active_sandboxes = dst.active_sandboxes.saturating_add(1);
+                    }
+                    shed_on_source += 1;
+                    plans.push(RebalanceMigrationPlan {
+                        migration: DefragMigrationPlan {
+                            tenant: sandbox.tenant.clone(),
+                            sandbox: sandbox.sandbox.clone(),
+                            source_node: source_id.clone(),
+                            target_node: target_id,
+                            vcpu_count: sandbox.spec.vcpu_count,
+                            memory_mib: sandbox.spec.memory_mib,
+                            current_revision: sandbox.revision,
+                            current_generation: sandbox.runtime_generation,
+                            current_fence_token: sandbox.fence_token,
+                        },
+                        reason,
+                    });
+                }
+            }
+        }
+
+        plans
+    }
+
     pub(crate) fn pending_defrag_restores(
         &self,
     ) -> Result<Vec<PendingDefragRestore>, ControlError> {
@@ -2865,7 +3267,9 @@ impl ControlState {
         let schedulable_nodes: HashSet<&str> = self
             .nodes
             .iter()
-            .filter(|node| node.capacity_cpu > 0 && node.capacity_memory_mib > 0)
+            .filter(|node| {
+                node.capacity_cpu > 0 && node.capacity_memory_mib > 0 && !node.preempting
+            })
             .map(|node| node.id.as_str())
             .collect();
 
@@ -3265,6 +3669,10 @@ impl SchedulerStrategy {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Configuration for low-utilization worker node defragmentation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DefragConfig {
@@ -3276,6 +3684,9 @@ pub struct DefragConfig {
     pub max_heartbeat_age_ms: u64,
     /// Reference Unix timestamp in milliseconds (`0` skips staleness filtering).
     pub now_unix_ms: u64,
+    /// Skip sandboxes with active in-flight `Exec` operations (default `true`).
+    #[serde(default = "default_true")]
+    pub protect_busy_sandboxes: bool,
 }
 
 impl Default for DefragConfig {
@@ -3285,6 +3696,59 @@ impl Default for DefragConfig {
             max_migrations: 8,
             max_heartbeat_age_ms: 60_000,
             now_unix_ms: 0,
+            protect_busy_sandboxes: true,
+        }
+    }
+}
+
+/// Reason a sandbox was selected for smooth overflow/preemption rebalance evacuation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebalanceReason {
+    Overcommitted,
+    HostMemoryPressure,
+    Preempting,
+}
+
+impl RebalanceReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Overcommitted => "overcommitted",
+            Self::HostMemoryPressure => "host_memory_pressure",
+            Self::Preempting => "preempting",
+        }
+    }
+}
+
+/// Configuration for smooth idle-first overflow evacuation and preemption draining.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RebalanceConfig {
+    /// Host physical memory watermark (`0..=100`, `0` disables pressure-triggered shedding).
+    pub max_host_memory_used_pct: u8,
+    /// Maximum migrations to advance/initiate in one rebalance step.
+    pub max_migrations: usize,
+    /// Maximum node heartbeat age in milliseconds (`0` disables staleness filtering).
+    pub max_heartbeat_age_ms: u64,
+    /// Reference Unix timestamp in milliseconds (`0` skips staleness filtering).
+    pub now_unix_ms: u64,
+    /// Skip sandboxes with active in-flight `Exec` operations on overcommitted/pressured nodes.
+    #[serde(default = "default_true")]
+    pub protect_busy_sandboxes: bool,
+    /// When a Spot host is actively preempting, allow migrating busy sandboxes after idle ones.
+    #[serde(default = "default_true")]
+    pub allow_busy_on_preempting: bool,
+}
+
+impl Default for RebalanceConfig {
+    fn default() -> Self {
+        Self {
+            max_host_memory_used_pct: 80,
+            max_migrations: 8,
+            max_heartbeat_age_ms: 60_000,
+            now_unix_ms: 0,
+            protect_busy_sandboxes: true,
+            allow_busy_on_preempting: true,
         }
     }
 }
@@ -3304,6 +3768,14 @@ pub struct DefragMigrationPlan {
     pub current_fence_token: u64,
 }
 
+/// One planned rebalance migration tagged with the evacuation trigger reason.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RebalanceMigrationPlan {
+    #[serde(flatten)]
+    pub migration: DefragMigrationPlan,
+    pub reason: RebalanceReason,
+}
+
 /// Summary returned by one defragmentation planning/execution step.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DefragExecutionReport {
@@ -3311,6 +3783,16 @@ pub struct DefragExecutionReport {
     pub paused_operations: Vec<String>,
     pub restored_operations: Vec<String>,
     pub drained_nodes: Vec<String>,
+}
+
+/// Summary returned by one smooth rebalance evacuation planning/execution step.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RebalanceExecutionReport {
+    pub planned: Vec<RebalanceMigrationPlan>,
+    pub paused_operations: Vec<String>,
+    pub restored_operations: Vec<String>,
+    pub overcommitted_nodes: Vec<String>,
+    pub preempting_nodes: Vec<String>,
 }
 
 /// Per-sandbox billable compute, storage, and egress metering totals.
@@ -3747,23 +4229,54 @@ impl<S: ControlStore> ControlPlane<S> {
         capacity_memory_mib: u64,
         now_unix_ms: u64,
     ) -> Result<(), ControlError> {
-        if let Some(()) =
-            self.store
-                .try_heartbeat(&node, capacity_cpu, capacity_memory_mib, now_unix_ms)?
+        self.heartbeat_with_metrics(
+            node,
+            NodeHeartbeatMetrics {
+                capacity_cpu,
+                capacity_memory_mib,
+                ..NodeHeartbeatMetrics::default()
+            },
+            now_unix_ms,
+        )
+    }
+
+    /// Registers or refreshes a node heartbeat with extended physical baseline,
+    /// host physical memory pressure, and Spot preemption telemetry.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the heartbeat cannot be persisted.
+    pub fn heartbeat_with_metrics(
+        &mut self,
+        node: NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> Result<(), ControlError> {
+        if let Some(()) = self
+            .store
+            .try_heartbeat_with_metrics(&node, metrics, now_unix_ms)?
         {
             return Ok(());
         }
         self.mutate(|state| {
             if let Some(existing) = state.nodes.iter_mut().find(|entry| entry.id == node.0) {
                 existing.last_heartbeat_unix_ms = now_unix_ms;
-                existing.capacity_cpu = capacity_cpu;
-                existing.capacity_memory_mib = capacity_memory_mib;
+                existing.capacity_cpu = metrics.capacity_cpu;
+                existing.capacity_memory_mib = metrics.capacity_memory_mib;
+                existing.physical_cpu = metrics.physical_cpu;
+                existing.physical_memory_mib = metrics.physical_memory_mib;
+                existing.host_memory_used_pct = metrics.host_memory_used_pct;
+                existing.preempting = metrics.preempting;
             } else {
                 state.nodes.push(PersistedNode {
                     id: node.0,
                     last_heartbeat_unix_ms: now_unix_ms,
-                    capacity_cpu,
-                    capacity_memory_mib,
+                    capacity_cpu: metrics.capacity_cpu,
+                    capacity_memory_mib: metrics.capacity_memory_mib,
+                    physical_cpu: metrics.physical_cpu,
+                    physical_memory_mib: metrics.physical_memory_mib,
+                    host_memory_used_pct: metrics.host_memory_used_pct,
+                    preempting: metrics.preempting,
                 });
             }
             Ok(())
@@ -4251,6 +4764,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 }
                 sandbox.desired = DesiredState::Running;
                 sandbox.assigned_node = Some(node.0.clone());
+                sandbox.pending_assignment = false;
                 // Re-assignment is also the recovery transition after a
                 // failed node or restore. Keep the public state honest while
                 // the replacement node materializes the runtime.
@@ -5050,6 +5564,282 @@ impl<S: ControlStore> ControlPlane<S> {
         })
     }
 
+    /// Advances pending rebalance restores and initiates fenced idle-first pauses
+    /// to shed overcommit sponge overflow, host RAM pressure, or preempting nodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when metadata cannot be read or committed.
+    #[allow(clippy::too_many_lines)]
+    pub fn execute_rebalance_step(
+        &mut self,
+        config: &RebalanceConfig,
+        dry_run: bool,
+    ) -> Result<RebalanceExecutionReport, ControlError> {
+        let mut restored_operations = Vec::new();
+        let mut paused_operations = Vec::new();
+        let audit_at = if config.now_unix_ms > 0 {
+            config.now_unix_ms
+        } else {
+            unix_now_ms()
+        };
+
+        if !dry_run {
+            let state = self.state()?;
+            for pending in state.pending_defrag_restores()? {
+                if restored_operations.len() >= config.max_migrations {
+                    break;
+                }
+                match self.restore(
+                    &pending.key,
+                    &pending.target_node,
+                    pending.expected_revision,
+                    pending.idempotency_key,
+                ) {
+                    Ok(cmd) => restored_operations.push(cmd.operation_id),
+                    Err(
+                        ControlError::RevisionConflict { .. }
+                        | ControlError::MissingCheckpoint(_)
+                        | ControlError::NodeNotFound(_)
+                        | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        let plan_state = self.state()?;
+        let remaining_budget = if dry_run {
+            config.max_migrations
+        } else {
+            config
+                .max_migrations
+                .saturating_sub(restored_operations.len())
+        };
+        let plan_cfg = RebalanceConfig {
+            max_migrations: remaining_budget,
+            ..*config
+        };
+        let planned = plan_state.plan_rebalance(&plan_cfg);
+
+        if !dry_run {
+            for entry in &planned {
+                let plan = &entry.migration;
+                let key = SandboxKey::new(
+                    plan.tenant.clone(),
+                    SandboxId::new(plan.sandbox.clone())
+                        .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
+                )?;
+                let idem = IdempotencyKey::new(format!(
+                    "rebalance-pause-{}-g{}",
+                    plan.sandbox, plan.current_generation
+                ))?;
+                let checkpoint_id = format!(
+                    "rebalance-{}-g{}-{}",
+                    entry.reason.as_str(),
+                    plan.current_generation,
+                    plan.target_node
+                );
+                match self.pause(&key, plan.current_revision, idem, checkpoint_id) {
+                    Ok(op) => {
+                        let op_id = op.operation_id.clone();
+                        self.record_audit(
+                            plan.tenant.clone(),
+                            plan.sandbox.clone(),
+                            DEFRAG_MIGRATION_PLANNED_ACTION,
+                            "control-plane",
+                            audit_at,
+                            Some(op_id.clone()),
+                            json!({
+                                "source_node": plan.source_node,
+                                "target_node": plan.target_node,
+                                "source_generation": plan.current_generation,
+                                "fence_token": plan.current_fence_token,
+                                "reason": entry.reason.as_str(),
+                            }),
+                        )?;
+                        paused_operations.push(op_id);
+                    }
+                    Err(
+                        ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        let final_caps = self.state()?.node_capacities();
+        let mut overcommitted_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.overcommitted)
+            .map(|node| node.id.clone())
+            .collect();
+        overcommitted_nodes.sort();
+        let mut preempting_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.preempting)
+            .map(|node| node.id.clone())
+            .collect();
+        preempting_nodes.sort();
+
+        Ok(RebalanceExecutionReport {
+            planned,
+            paused_operations,
+            restored_operations,
+            overcommitted_nodes,
+            preempting_nodes,
+        })
+    }
+
+    /// Marks an unassigned `Creating` sandbox as durably queued for automatic
+    /// placement once worker capacity arrives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when the sandbox does not exist, its revision
+    /// conflicts, or it is no longer unassigned in `Creating`.
+    pub fn queue_pending_assignment(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+    ) -> Result<u64, ControlError> {
+        self.mutate(|state| {
+            let sandbox = state
+                .sandboxes
+                .iter_mut()
+                .find(|sb| sb.tenant == key.tenant && sb.sandbox == key.sandbox.as_str())
+                .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            if sandbox.revision != expected_revision {
+                return Err(ControlError::RevisionConflict {
+                    expected: expected_revision,
+                    actual: sandbox.revision,
+                });
+            }
+            if sandbox.observed != SandboxStateWire::Creating || sandbox.assigned_node.is_some() {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "sandbox {} is not unassigned in Creating state ({:?})",
+                    sandbox.sandbox, sandbox.observed
+                )));
+            }
+            sandbox.pending_assignment = true;
+            Ok(sandbox.revision)
+        })
+    }
+
+    /// Auto-claims durably queued unassigned `Creating` sandboxes onto available
+    /// worker nodes using `strategy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when metadata cannot be read or updated.
+    pub fn claim_pending_assignments(
+        &mut self,
+        strategy: SchedulerStrategy,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
+        let mut assigned = Vec::new();
+        let mut pending: Vec<(String, String, u8, u32, u64)> = self
+            .state()?
+            .sandboxes
+            .into_iter()
+            .filter(|sb| {
+                sb.pending_assignment
+                    && sb.observed == SandboxStateWire::Creating
+                    && sb.desired == DesiredState::Running
+                    && sb.assigned_node.is_none()
+            })
+            .map(|sb| {
+                (
+                    sb.tenant,
+                    sb.sandbox,
+                    sb.spec.vcpu_count,
+                    sb.spec.memory_mib,
+                    sb.revision,
+                )
+            })
+            .collect();
+        pending.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+
+        for (tenant, sandbox, vcpu_count, memory_mib, revision) in pending {
+            let state = self.state()?;
+            let Some(target) = state.select_node_for_spec_with_strategy(
+                u32::from(vcpu_count),
+                u64::from(memory_mib),
+                now_unix_ms,
+                max_heartbeat_age_ms,
+                strategy,
+            ) else {
+                continue;
+            };
+            let key = SandboxKey::new(
+                tenant,
+                SandboxId::new(sandbox.clone())
+                    .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
+            )?;
+            let node_id = NodeId::new(target.id)?;
+            let idem = IdempotencyKey::new(format!("auto-claim-{sandbox}-r{revision}"))?;
+            match self.assign_node(&key, &node_id, revision, idem) {
+                Ok(cmd) => assigned.push((node_id, cmd)),
+                Err(ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(assigned)
+    }
+
+    /// Lock-free optimistic CAS lease acquisition for multi-replica embedded
+    /// control-plane autoscaling. Returns `Ok(Some(idle_since_ms))` when `holder`
+    /// owns the lease, or `Ok(None)` when another replica currently holds a live lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when durable metadata cannot be read or saved.
+    pub fn try_acquire_autoscaler_lease(
+        &mut self,
+        holder: &str,
+        now_unix_ms: u64,
+        lease_ttl_ms: u64,
+    ) -> Result<Option<BTreeMap<String, u64>>, ControlError> {
+        let expires_at = now_unix_ms.saturating_add(lease_ttl_ms.max(1_000));
+        let mut acquired = None;
+        self.mutate(|state| {
+            let can_acquire = state.autoscaler.lease_holder.is_empty()
+                || state.autoscaler.lease_holder == holder
+                || state.autoscaler.lease_expires_at_unix_ms <= now_unix_ms;
+            if can_acquire {
+                holder.clone_into(&mut state.autoscaler.lease_holder);
+                state.autoscaler.lease_expires_at_unix_ms = expires_at;
+                acquired = Some(state.autoscaler.idle_since_ms.clone());
+            }
+            Ok(())
+        })?;
+        Ok(acquired)
+    }
+
+    /// Persists updated per-node idle cooldown timestamps (surviving stateless
+    /// control-plane scale-to-zero restarts) and optionally releases the CAS lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when durable metadata cannot be saved.
+    pub fn commit_autoscaler_state(
+        &mut self,
+        holder: &str,
+        idle_since_ms: &BTreeMap<String, u64>,
+        release_lease: bool,
+    ) -> Result<(), ControlError> {
+        self.mutate(|state| {
+            if state.autoscaler.lease_holder == holder {
+                state.autoscaler.idle_since_ms = idle_since_ms.clone();
+                if release_lease {
+                    state.autoscaler.lease_expires_at_unix_ms = 0;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Counts non-terminal (`observed` not `Stopped` or `Failed`) sandboxes
     /// belonging to `tenant`.
     ///
@@ -5296,6 +6086,7 @@ impl PersistedSandbox {
             revision: 1,
             policy,
             last_activity_unix_ms: now,
+            pending_assignment: false,
         }
     }
 
@@ -6890,6 +7681,7 @@ mod tests {
             max_migrations: 8,
             max_heartbeat_age_ms: 60_000,
             now_unix_ms: 2_000,
+            ..DefragConfig::default()
         };
 
         // Dry run plans the migration without mutating state.

@@ -6,7 +6,7 @@
 //! with per-connection prepared statement caching (`prepare_cached`) and zero
 //! Rust `Mutex`/`RwLock` or SQL `FOR UPDATE`/advisory locks on the hot path.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,10 +26,11 @@ use crate::{
     DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
     ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeApplyRequest,
     NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
-    NodeExecResult, NodeId, NodeSpec, OperationKind, OperationPhase, OperationRef,
-    PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
-    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, STATE_VERSION, SandboxKey,
-    SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError, build_postgres_tls, unix_now_ms,
+    NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, OperationKind, OperationPhase,
+    OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
+    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceConfig,
+    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord,
+    SandboxStateWire, SchedulerStrategy, StoreError, build_postgres_tls, unix_now_ms,
 };
 
 const DEFAULT_MAX_POOL_CONNECTIONS: usize = 32;
@@ -65,10 +66,12 @@ CREATE TABLE IF NOT EXISTS mabox_sandboxes (\
     autopause_due_at_unix_ms BIGINT,\
     policy JSONB COMPRESSION lz4 NOT NULL,\
     last_activity_unix_ms BIGINT NOT NULL,\
+    pending_assignment BOOLEAN NOT NULL DEFAULT FALSE,\
     insert_order BIGINT NOT NULL,\
     PRIMARY KEY (tenant_id, sandbox_id),\
     UNIQUE (sandbox_id)\
 ) WITH (fillfactor = 70);\
+ALTER TABLE mabox_sandboxes ADD COLUMN IF NOT EXISTS pending_assignment BOOLEAN NOT NULL DEFAULT FALSE;\
 CREATE INDEX IF NOT EXISTS idx_mabox_sandboxes_assigned_node \
     ON mabox_sandboxes (assigned_node) \
     WHERE assigned_node IS NOT NULL;\
@@ -107,8 +110,16 @@ CREATE UNLOGGED TABLE IF NOT EXISTS mabox_nodes (\
     last_heartbeat_unix_ms BIGINT NOT NULL,\
     capacity_cpu BIGINT NOT NULL,\
     capacity_memory_mib BIGINT NOT NULL,\
+    physical_cpu BIGINT NOT NULL DEFAULT 0,\
+    physical_memory_mib BIGINT NOT NULL DEFAULT 0,\
+    host_memory_used_pct SMALLINT NOT NULL DEFAULT 0,\
+    preempting BOOLEAN NOT NULL DEFAULT FALSE,\
     insert_order BIGINT NOT NULL\
 ) WITH (fillfactor = 50);\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS physical_cpu BIGINT NOT NULL DEFAULT 0;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS physical_memory_mib BIGINT NOT NULL DEFAULT 0;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS host_memory_used_pct SMALLINT NOT NULL DEFAULT 0;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS preempting BOOLEAN NOT NULL DEFAULT FALSE;\
 CREATE TABLE IF NOT EXISTS mabox_exec_requests (\
     operation_id TEXT PRIMARY KEY,\
     tenant_id TEXT NOT NULL,\
@@ -137,16 +148,22 @@ CREATE TABLE IF NOT EXISTS mabox_audit_events (\
     insert_order BIGINT NOT NULL\
 );\
 CREATE INDEX IF NOT EXISTS idx_mabox_audit_events_sandbox_time \
-    ON mabox_audit_events (tenant_id, sandbox_id, at_unix_ms);";
+    ON mabox_audit_events (tenant_id, sandbox_id, at_unix_ms);\
+CREATE TABLE IF NOT EXISTS mabox_autoscaler_state (\
+    id SMALLINT PRIMARY KEY CHECK (id = 1),\
+    lease_holder TEXT NOT NULL DEFAULT '',\
+    lease_expires_at_unix_ms BIGINT NOT NULL DEFAULT 0,\
+    idle_since_ms JSONB NOT NULL DEFAULT '{}'::jsonb\
+);";
 
 const OPERATION_COL_COUNT: usize = 9;
-const SANDBOX_COL_COUNT: usize = 15;
+const SANDBOX_COL_COUNT: usize = 16;
 
 pub(crate) const SELECT_SANDBOX_COLS: &str = "\
     tenant_id, sandbox_id, spec, desired, observed, runtime_generation, \
     fence_token, assigned_node, checkpoint, lease_expires_at_unix_ms, \
     lease_hard_deadline_unix_ms, lease_renewal_window_ms, revision, \
-    policy, last_activity_unix_ms";
+    policy, last_activity_unix_ms, pending_assignment";
 
 pub(crate) const SELECT_OPERATION_COLS: &str = "\
     operation_id, kind, tenant_id, sandbox_id, phase, \
@@ -568,7 +585,8 @@ impl NormalizedPostgresStore {
                      s.tenant_id, s.sandbox_id, s.spec, s.desired, s.observed, \
                      s.runtime_generation, s.fence_token, s.assigned_node, s.checkpoint, \
                      s.lease_expires_at_unix_ms, s.lease_hard_deadline_unix_ms, \
-                     s.lease_renewal_window_ms, s.revision, s.policy, s.last_activity_unix_ms \
+                     s.lease_renewal_window_ms, s.revision, s.policy, s.last_activity_unix_ms, \
+                     s.pending_assignment \
                  FROM mabox_operations o \
                  INNER JOIN mabox_sandboxes s \
                      ON s.tenant_id = o.tenant_id AND s.sandbox_id = o.sandbox_id \
@@ -612,6 +630,7 @@ impl NormalizedPostgresStore {
                      s.runtime_generation, s.fence_token, s.assigned_node, s.checkpoint, \
                      s.lease_expires_at_unix_ms, s.lease_hard_deadline_unix_ms, \
                      s.lease_renewal_window_ms, s.revision, s.policy, s.last_activity_unix_ms, \
+                     s.pending_assignment, \
                      r.operation_id, r.tenant_id, r.sandbox_id, r.request \
                  FROM mabox_operations o \
                  INNER JOIN mabox_sandboxes s \
@@ -750,15 +769,31 @@ impl NormalizedPostgresStore {
         capacity_memory_mib: u64,
         now_unix_ms: u64,
     ) -> Result<(), ControlError> {
-        let client = self.get_client().await?;
-        normalized_ops::op_heartbeat(
-            &client,
+        self.heartbeat_with_metrics_async(
             node,
-            capacity_cpu,
-            capacity_memory_mib,
+            NodeHeartbeatMetrics {
+                capacity_cpu,
+                capacity_memory_mib,
+                ..NodeHeartbeatMetrics::default()
+            },
             now_unix_ms,
         )
         .await
+    }
+
+    /// Async lock-free `heartbeat` with physical baseline, RAM pressure, and Spot preemption flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on backend failure.
+    pub async fn heartbeat_with_metrics_async(
+        &self,
+        node: &NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> Result<(), ControlError> {
+        let client = self.get_client().await?;
+        normalized_ops::op_heartbeat(&client, node, metrics, now_unix_ms).await
     }
 
     /// Async lock-free `exec`.
@@ -1009,6 +1044,342 @@ impl NormalizedPostgresStore {
             restored_operations,
             drained_nodes,
         })
+    }
+
+    /// Async lock-free two-phase smooth rebalance evacuation step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when metadata cannot be read or committed.
+    #[allow(clippy::too_many_lines)]
+    pub async fn execute_rebalance_step_async(
+        &self,
+        config: &RebalanceConfig,
+        dry_run: bool,
+    ) -> Result<RebalanceExecutionReport, ControlError> {
+        let mut restored_operations = Vec::new();
+        let mut paused_operations = Vec::new();
+        let audit_at = if config.now_unix_ms > 0 {
+            config.now_unix_ms
+        } else {
+            unix_now_ms()
+        };
+
+        if !dry_run {
+            let state = self.load_async().await?;
+            for pending in state.pending_defrag_restores()? {
+                if restored_operations.len() >= config.max_migrations {
+                    break;
+                }
+                match self
+                    .restore_async(
+                        &pending.key,
+                        &pending.target_node,
+                        pending.expected_revision,
+                        &pending.idempotency_key,
+                    )
+                    .await
+                {
+                    Ok(cmd) => restored_operations.push(cmd.operation_id),
+                    Err(
+                        ControlError::RevisionConflict { .. }
+                        | ControlError::MissingCheckpoint(_)
+                        | ControlError::NodeNotFound(_)
+                        | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        let plan_state = self.load_async().await?;
+        let remaining_budget = if dry_run {
+            config.max_migrations
+        } else {
+            config
+                .max_migrations
+                .saturating_sub(restored_operations.len())
+        };
+        let plan_cfg = RebalanceConfig {
+            max_migrations: remaining_budget,
+            ..*config
+        };
+        let planned = plan_state.plan_rebalance(&plan_cfg);
+
+        if !dry_run {
+            for entry in &planned {
+                let plan = &entry.migration;
+                let key = SandboxKey::new(
+                    plan.tenant.clone(),
+                    mabox_core::SandboxId::new(plan.sandbox.clone())
+                        .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
+                )?;
+                let idem = IdempotencyKey::new(format!(
+                    "rebalance-pause-{}-g{}",
+                    plan.sandbox, plan.current_generation
+                ))?;
+                let checkpoint_id = format!(
+                    "rebalance-{}-g{}-{}",
+                    entry.reason.as_str(),
+                    plan.current_generation,
+                    plan.target_node
+                );
+                match self
+                    .request_node_command_async(
+                        &key,
+                        plan.current_revision,
+                        &idem,
+                        OperationKind::Snapshot,
+                        DesiredState::Paused,
+                        &NodeCommandKind::Snapshot { checkpoint_id },
+                    )
+                    .await
+                {
+                    Ok(op) => {
+                        let op_id = op.operation_id.clone();
+                        self.record_audit_async(
+                            &plan.tenant,
+                            &plan.sandbox,
+                            DEFRAG_MIGRATION_PLANNED_ACTION,
+                            "control-plane",
+                            audit_at,
+                            Some(op_id.as_str()),
+                            &json!({
+                                "source_node": plan.source_node,
+                                "target_node": plan.target_node,
+                                "source_generation": plan.current_generation,
+                                "fence_token": plan.current_fence_token,
+                                "reason": entry.reason.as_str(),
+                            }),
+                        )
+                        .await?;
+                        paused_operations.push(op_id);
+                    }
+                    Err(
+                        ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        let final_caps = self.load_async().await?.node_capacities();
+        let mut overcommitted_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.overcommitted)
+            .map(|node| node.id.clone())
+            .collect();
+        overcommitted_nodes.sort();
+        let mut preempting_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.preempting)
+            .map(|node| node.id.clone())
+            .collect();
+        preempting_nodes.sort();
+
+        Ok(RebalanceExecutionReport {
+            planned,
+            paused_operations,
+            restored_operations,
+            overcommitted_nodes,
+            preempting_nodes,
+        })
+    }
+
+    /// Durably marks an unassigned `Creating` sandbox as queued for automatic
+    /// placement once worker capacity arrives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when the sandbox does not exist, its revision
+    /// conflicts, or PostgreSQL fails.
+    pub async fn queue_pending_assignment_async(
+        &self,
+        key: &SandboxKey,
+        expected_revision: u64,
+    ) -> Result<u64, ControlError> {
+        let client = self.get_client().await?;
+        let tenant = key.tenant.as_str();
+        let sandbox_id = key.sandbox.as_str();
+        let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
+        let stmt = client
+            .prepare_cached(
+                "WITH updated AS (\
+                     UPDATE mabox_sandboxes \
+                     SET pending_assignment = TRUE \
+                     WHERE tenant_id = $1 \
+                       AND sandbox_id = $2 \
+                       AND revision = $3 \
+                       AND observed = 'Creating' \
+                       AND assigned_node IS NULL \
+                     RETURNING revision\
+                 ) \
+                 SELECT revision, nextval('mabox_revision_seq') FROM updated",
+            )
+            .await
+            .map_err(backend_err)?;
+        if let Some(row) = client
+            .query_opt(&stmt, &[&tenant, &sandbox_id, &expected_i64])
+            .await
+            .map_err(backend_err)?
+        {
+            let rev: i64 = row.try_get(0).map_err(backend_err)?;
+            return i64_to_u64(rev, "revision").map_err(ControlError::Store);
+        }
+        let existing = self
+            .get_sandbox_async(key)
+            .await?
+            .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+        if existing.revision != expected_revision {
+            return Err(ControlError::RevisionConflict {
+                expected: expected_revision,
+                actual: existing.revision,
+            });
+        }
+        Err(ControlError::InvalidNodeState(format!(
+            "sandbox {} is not unassigned in Creating state ({:?})",
+            existing.sandbox, existing.observed
+        )))
+    }
+
+    /// Async lock-free auto-claim of durably queued `Creating` sandboxes onto available nodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when metadata cannot be read or committed.
+    pub async fn claim_pending_assignments_async(
+        &self,
+        strategy: SchedulerStrategy,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
+        let mut assigned = Vec::new();
+        let mut pending: Vec<(String, String, u8, u32, u64)> = self
+            .load_async()
+            .await?
+            .sandboxes
+            .into_iter()
+            .filter(|sb| {
+                sb.pending_assignment
+                    && sb.observed == SandboxStateWire::Creating
+                    && sb.desired == DesiredState::Running
+                    && sb.assigned_node.is_none()
+            })
+            .map(|sb| {
+                (
+                    sb.tenant,
+                    sb.sandbox,
+                    sb.spec.vcpu_count,
+                    sb.spec.memory_mib,
+                    sb.revision,
+                )
+            })
+            .collect();
+        pending.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+
+        for (tenant, sandbox, vcpu_count, memory_mib, revision) in pending {
+            let state = self.load_async().await?;
+            let Some(target) = state.select_node_for_spec_with_strategy(
+                u32::from(vcpu_count),
+                u64::from(memory_mib),
+                now_unix_ms,
+                max_heartbeat_age_ms,
+                strategy,
+            ) else {
+                continue;
+            };
+            let key = SandboxKey::new(
+                tenant,
+                mabox_core::SandboxId::new(sandbox.clone())
+                    .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
+            )?;
+            let node_id = NodeId::new(target.id)?;
+            let idem = IdempotencyKey::new(format!("auto-claim-{sandbox}-r{revision}"))?;
+            match self
+                .assign_node_async(&key, &node_id, revision, &idem)
+                .await
+            {
+                Ok(cmd) => assigned.push((node_id, cmd)),
+                Err(ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(assigned)
+    }
+
+    /// Lock-free 1-RTT SQL CAS lease acquisition for multi-replica embedded autoscaling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on backend failure.
+    pub async fn try_acquire_autoscaler_lease_async(
+        &self,
+        holder: &str,
+        now_unix_ms: u64,
+        lease_ttl_ms: u64,
+    ) -> Result<Option<BTreeMap<String, u64>>, ControlError> {
+        let client = self.get_client().await?;
+        let now = u64_to_i64(now_unix_ms, "autoscaler.now_unix_ms")?;
+        let expires = u64_to_i64(
+            now_unix_ms.saturating_add(lease_ttl_ms.max(1_000)),
+            "autoscaler.lease_expires_at_unix_ms",
+        )?;
+        let stmt = client
+            .prepare_cached(
+                "INSERT INTO mabox_autoscaler_state (\
+                     id, lease_holder, lease_expires_at_unix_ms, idle_since_ms\
+                 ) VALUES (1, $1, $3, '{}'::jsonb) \
+                 ON CONFLICT (id) DO UPDATE SET \
+                     lease_holder = EXCLUDED.lease_holder, \
+                     lease_expires_at_unix_ms = EXCLUDED.lease_expires_at_unix_ms \
+                 WHERE mabox_autoscaler_state.lease_expires_at_unix_ms <= $2 \
+                    OR mabox_autoscaler_state.lease_holder = $1 \
+                    OR mabox_autoscaler_state.lease_holder = '' \
+                 RETURNING idle_since_ms",
+            )
+            .await
+            .map_err(backend_err)?;
+        let maybe_row = client
+            .query_opt(&stmt, &[&holder, &now, &expires])
+            .await
+            .map_err(backend_err)?;
+        match maybe_row {
+            Some(row) => {
+                let idle: Json<BTreeMap<String, u64>> = row.try_get(0).map_err(backend_err)?;
+                Ok(Some(idle.0))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lock-free conditional CAS commit of updated autoscaler idle timestamps and
+    /// optional lease release.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on backend failure.
+    pub async fn commit_autoscaler_state_async(
+        &self,
+        holder: &str,
+        idle_since_ms: &BTreeMap<String, u64>,
+        release_lease: bool,
+    ) -> Result<(), ControlError> {
+        let client = self.get_client().await?;
+        let idle_json = Json(idle_since_ms);
+        let stmt = client
+            .prepare_cached(
+                "UPDATE mabox_autoscaler_state \
+                 SET idle_since_ms = $2, \
+                     lease_expires_at_unix_ms = CASE WHEN $3 THEN 0 ELSE lease_expires_at_unix_ms END \
+                 WHERE id = 1 AND lease_holder = $1",
+            )
+            .await
+            .map_err(backend_err)?;
+        client
+            .execute(&stmt, &[&holder, &idle_json, &release_lease])
+            .await
+            .map_err(backend_err)?;
+        Ok(())
     }
 
     /// Async lock-free lifecycle command (`pause`, `resume`, `destroy`).
@@ -1432,6 +1803,16 @@ impl ControlStore for NormalizedPostgresStore {
         .map(Some)
     }
 
+    fn try_heartbeat_with_metrics(
+        &mut self,
+        node: &NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> Result<Option<()>, ControlError> {
+        self.block_on_control(self.heartbeat_with_metrics_async(node, metrics, now_unix_ms))
+            .map(Some)
+    }
+
     fn try_exec(
         &mut self,
         key: &SandboxKey,
@@ -1703,7 +2084,8 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     .await?;
     let nodes = query_all(
         tx,
-        "SELECT node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib \
+        "SELECT node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib, \
+                physical_cpu, physical_memory_mib, host_memory_used_pct, preempting \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -1731,6 +2113,29 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     )
     .await?;
 
+    let autoscaler = match tx
+        .query_opt(
+            "SELECT lease_holder, lease_expires_at_unix_ms, idle_since_ms \
+             FROM mabox_autoscaler_state WHERE id = 1",
+            &[],
+        )
+        .await
+        .map_err(backend_err)?
+    {
+        Some(row) => {
+            let idle: Json<BTreeMap<String, u64>> = row.try_get(2).map_err(backend_err)?;
+            crate::autoscaler::PersistedAutoscalerState {
+                lease_holder: row.try_get(0).map_err(backend_err)?,
+                lease_expires_at_unix_ms: i64_to_u64(
+                    row.try_get::<_, i64>(1).map_err(backend_err)?,
+                    "autoscaler.lease_expires_at_unix_ms",
+                )?,
+                idle_since_ms: idle.0,
+            }
+        }
+        None => crate::autoscaler::PersistedAutoscalerState::default(),
+    };
+
     Ok(ControlState {
         version,
         store_revision: meta_rev.max(rev_seq),
@@ -1741,6 +2146,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         exec_requests,
         exec_results,
         audit_events,
+        autoscaler,
         next_sequence: meta_seq.max(ctrl_seq),
     })
 }
@@ -1940,10 +2346,10 @@ async fn apply_sandbox_delta(
                      fence_token, assigned_node, checkpoint, lease_expires_at_unix_ms, \
                      lease_hard_deadline_unix_ms, lease_renewal_window_ms, revision, \
                      autopause_enabled, autopause_idle_ttl_ms, autopause_grace_period_ms, \
-                     autopause_due_at_unix_ms, policy, last_activity_unix_ms, insert_order\
+                     autopause_due_at_unix_ms, policy, last_activity_unix_ms, pending_assignment, insert_order\
                  ) VALUES (\
                      $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
-                     $11, $12, $13, $14, $15, $16, $17, $18, $19, $20\
+                     $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21\
                  ) \
                  ON CONFLICT (tenant_id, sandbox_id) DO UPDATE SET \
                      spec = EXCLUDED.spec, \
@@ -1963,6 +2369,7 @@ async fn apply_sandbox_delta(
                      autopause_due_at_unix_ms = EXCLUDED.autopause_due_at_unix_ms, \
                      policy = EXCLUDED.policy, \
                      last_activity_unix_ms = EXCLUDED.last_activity_unix_ms, \
+                     pending_assignment = EXCLUDED.pending_assignment, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -1989,6 +2396,7 @@ async fn apply_sandbox_delta(
                 &autopause_due,
                 &Json(&sandbox.policy),
                 &last_activity,
+                &sandbox.pending_assignment,
                 &insert_order,
             ],
         )
@@ -2113,17 +2521,26 @@ async fn apply_node_delta(
         let heartbeat = u64_to_i64(node.last_heartbeat_unix_ms, "node.last_heartbeat_unix_ms")?;
         let capacity_cpu = i64::from(node.capacity_cpu);
         let capacity_memory = u64_to_i64(node.capacity_memory_mib, "node.capacity_memory_mib")?;
+        let physical_cpu = i64::from(node.physical_cpu);
+        let physical_memory = u64_to_i64(node.physical_memory_mib, "node.physical_memory_mib")?;
+        let host_mem_pct = i16::from(node.host_memory_used_pct);
+        let preempting = node.preempting;
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
             .prepare_cached(
                 "INSERT INTO mabox_nodes (\
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
-                     capacity_memory_mib, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5) \
+                     capacity_memory_mib, physical_cpu, physical_memory_mib, \
+                     host_memory_used_pct, preempting, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
                      capacity_memory_mib = EXCLUDED.capacity_memory_mib, \
+                     physical_cpu = EXCLUDED.physical_cpu, \
+                     physical_memory_mib = EXCLUDED.physical_memory_mib, \
+                     host_memory_used_pct = EXCLUDED.host_memory_used_pct, \
+                     preempting = EXCLUDED.preempting, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -2135,6 +2552,10 @@ async fn apply_node_delta(
                 &heartbeat,
                 &capacity_cpu,
                 &capacity_memory,
+                &physical_cpu,
+                &physical_memory,
+                &host_mem_pct,
+                &preempting,
                 &insert_order,
             ],
         )
@@ -2333,6 +2754,7 @@ pub(crate) fn decode_sandbox(row: &Row, offset: usize) -> Result<PersistedSandbo
         row.try_get::<_, i64>(offset + 14).map_err(backend_err)?,
         "last_activity_unix_ms",
     )?;
+    let pending_assignment: bool = row.try_get(offset + 15).map_err(backend_err)?;
 
     Ok(PersistedSandbox {
         tenant,
@@ -2352,6 +2774,7 @@ pub(crate) fn decode_sandbox(row: &Row, offset: usize) -> Result<PersistedSandbo
         revision,
         policy: policy.0,
         last_activity_unix_ms,
+        pending_assignment,
     })
 }
 
@@ -2394,6 +2817,8 @@ fn decode_idempotency(row: &Row) -> Result<PersistedIdempotency, StoreError> {
 }
 
 fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
+    let host_mem_pct_raw: i16 = row.try_get(6).map_err(backend_err)?;
+    let host_memory_used_pct = u8::try_from(host_mem_pct_raw.clamp(0, 100)).unwrap_or(0);
     Ok(PersistedNode {
         id: row.try_get(0).map_err(backend_err)?,
         last_heartbeat_unix_ms: i64_to_u64(
@@ -2408,6 +2833,16 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             row.try_get::<_, i64>(3).map_err(backend_err)?,
             "node.capacity_memory_mib",
         )?,
+        physical_cpu: i64_to_u32(
+            row.try_get::<_, i64>(4).map_err(backend_err)?,
+            "node.physical_cpu",
+        )?,
+        physical_memory_mib: i64_to_u64(
+            row.try_get::<_, i64>(5).map_err(backend_err)?,
+            "node.physical_memory_mib",
+        )?,
+        host_memory_used_pct,
+        preempting: row.try_get(7).map_err(backend_err)?,
     })
 }
 

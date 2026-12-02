@@ -268,11 +268,19 @@ main() {
     [[ -n "$instance_name" ]] || die "failed to read GCE instance name from instance metadata"
 
     local control_endpoint gcs_bucket gcs_region gcs_endpoint profiles_json
+    local cpu_overcommit_ratio memory_overcommit_ratio memory_reserve_mib
+    local memory_max_util_pct balloon_reclaim_pct gcp_preemption_probe
     control_endpoint="$(gce_attr "mabox-control-endpoint")"
     gcs_bucket="$(gce_attr "mabox-gcs-bucket")"
     gcs_region="$(gce_attr "mabox-gcs-region" "${region:-us-central1}")"
     gcs_endpoint="$(gce_attr "mabox-gcs-endpoint" "https://storage.googleapis.com")"
     profiles_json="$(gce_attr "mabox-profiles-json")"
+    cpu_overcommit_ratio="$(gce_attr "mabox-cpu-overcommit-ratio" "1.0")"
+    memory_overcommit_ratio="$(gce_attr "mabox-memory-overcommit-ratio" "1.0")"
+    memory_reserve_mib="$(gce_attr "mabox-memory-reserve-mib" "512")"
+    memory_max_util_pct="$(gce_attr "mabox-memory-max-utilization-pct" "85")"
+    balloon_reclaim_pct="$(gce_attr "mabox-balloon-reclaim-threshold-pct" "75")"
+    gcp_preemption_probe="$(gce_attr "mabox-gcp-preemption-probe" "true")"
 
     [[ -n "$control_endpoint" ]] || die "instance metadata 'mabox-control-endpoint' is required"
     [[ -n "$gcs_bucket" ]] || die "instance metadata 'mabox-gcs-bucket' is required"
@@ -330,10 +338,14 @@ main() {
         printf 'MABOX_OBJECT_STORE_ENDPOINT=%s\n' "$gcs_endpoint"
         printf 'MABOX_OBJECT_STORE_BUCKET=%s\n' "$gcs_bucket"
         printf 'MABOX_OBJECT_STORE_REGION=%s\n' "$gcs_region"
-        # Strict 1:1 non-overcommit + lazy chunked UFFD + incremental checkpoints.
-        printf 'MABOX_CPU_OVERCOMMIT_RATIO=1.0\n'
-        printf 'MABOX_MEMORY_OVERCOMMIT_RATIO=1.0\n'
-        printf 'MABOX_MEMORY_RESERVE_MIB=512\n'
+        # Controlled capacity ratios (1.0/1.0 strict or e.g. 1.5/1.35 mild sponge)
+        # + live Spot preemption probe + lazy chunked UFFD + incremental checkpoints.
+        printf 'MABOX_CPU_OVERCOMMIT_RATIO=%s\n' "$cpu_overcommit_ratio"
+        printf 'MABOX_MEMORY_OVERCOMMIT_RATIO=%s\n' "$memory_overcommit_ratio"
+        printf 'MABOX_MEMORY_RESERVE_MIB=%s\n' "$memory_reserve_mib"
+        printf 'MABOX_MEMORY_MAX_UTILIZATION_PCT=%s\n' "$memory_max_util_pct"
+        printf 'MABOX_BALLOON_RECLAIM_THRESHOLD_PCT=%s\n' "$balloon_reclaim_pct"
+        printf 'MABOX_GCP_PREEMPTION_PROBE=%s\n' "$gcp_preemption_probe"
         printf 'MABOX_UFFD_LAZY_MEMORY=true\n'
         printf 'MABOX_CHUNKED_LAZY_MEMORY=true\n'
         printf 'MABOX_INCREMENTAL_SNAPSHOTS=true\n'

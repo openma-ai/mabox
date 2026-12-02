@@ -194,6 +194,65 @@ async function startMockControlServer() {
       return;
     }
 
+    if (method === "POST" && pathname === "/v1/nodes/rebalance") {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      const dryRun = Boolean(body.dry_run);
+      sendJson(res, 200, {
+        planned: [
+          {
+            tenant: "acme",
+            sandbox: "sb-idle",
+            source_node: "seed-1",
+            target_node: "burst-1",
+            vcpu_count: 1,
+            memory_mib: 512,
+            current_revision: 4,
+            current_generation: 1,
+            current_fence_token: 2,
+            reason: "overcommitted",
+          },
+        ],
+        paused_operations: dryRun ? [] : ["op-rebalance-pause-1"],
+        restored_operations: [],
+        overcommitted_nodes: ["seed-1"],
+        preempting_nodes: [],
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/nodes/claim-pending") {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      sendJson(res, 200, { assigned: [{ operation_id: "op-claim-1", sandbox: "sb-queued" }] });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/autoscaler/reconcile") {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      sendJson(res, 200, {
+        skipped_lease_held: false,
+        lease_holder: "cloudrun-rev1-pid1",
+        dry_run: Boolean(body.dry_run),
+        decision: {
+          scale_up_count: 1,
+          scale_up_roles: ["burst"],
+          scale_down_nodes: [],
+          trigger_rebalance: false,
+          trigger_defrag: false,
+          reason: "scale_up=1 to shed mild-overcommit sponge overflow",
+        },
+        created_instances: [],
+        deleted_instances: [],
+        rebalance_paused: 0,
+        rebalance_restored: 0,
+        defrag_paused: 0,
+        defrag_restored: 0,
+      });
+      return;
+    }
+
     if (method === "GET" && pathname.startsWith("/v1/operation/")) {
       const id = decodeURIComponent(pathname.slice("/v1/operation/".length));
       const op = ops.get(id) ?? { phase: "Succeeded", error: null };
@@ -615,6 +674,23 @@ test("MaboxClient.meteringUsage and MaboxClient.defragNodes query control plane 
       max_migrations: 4,
     });
     assert.deepEqual(defragReqs[1]?.body, { dry_run: false });
+
+    const rebal = await client.rebalanceNodes({
+      dryRun: true,
+      maxHostMemoryUsedPct: 80,
+      protectBusySandboxes: true,
+    });
+    assert.equal(rebal.planned.length, 1);
+    assert.equal(rebal.planned[0]?.reason, "overcommitted");
+    assert.deepEqual(rebal.overcommitted_nodes, ["seed-1"]);
+
+    const claimed = await client.claimPending();
+    assert.equal(claimed.assigned.length, 1);
+
+    const reconciled = await client.reconcileAutoscaler({ dryRun: true, nowUnixMs: 12_345 });
+    assert.equal(reconciled.skipped_lease_held, false);
+    assert.equal(reconciled.decision.scale_up_count, 1);
+    assert.deepEqual(reconciled.decision.scale_up_roles, ["burst"]);
   } finally {
     await mock.close();
   }

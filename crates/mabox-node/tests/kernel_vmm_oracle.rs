@@ -2536,6 +2536,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
         max_migrations: 4,
         max_heartbeat_age_ms: 60_000,
         now_unix_ms: 20_000,
+        ..DefragConfig::default()
     };
     // Step 1: initiates Pause on mig-1.
     let step1 = defrag_plane
@@ -2855,6 +2856,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
         headroom_vcpu: 0,
         headroom_memory_mib: 0,
         enable_defrag: true,
+        ..AutoscalerPolicy::default()
     };
     let d_up = auto_state.reconcile(&policy_zero, &scale_plane.state().unwrap(), &[], 1_000);
     assert_eq!(
@@ -2903,6 +2905,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
             instance_prefix: "mabox-w".to_owned(),
             labels: BTreeMap::new(),
             local_ssd_count: 1,
+            ..GceWorkerConfig::default()
         })
     };
     assert!(make_gce("n4-highcpu-8").is_ok());
@@ -2916,4 +2919,474 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
         make_gce("n2d-standard-8").is_err(),
         "AMD n2d lacks nested KVM on GCP"
     );
+}
+
+/// Oracle 12 (Wave 7): Controlled Mild Overcommit Sponge, Smooth Idle-First Rebalance
+/// Evacuation, Busy-Exec Protection, Spot Preemption Replacement, 0-Node Auto-Claim,
+/// Lock-Free HA Embedded Autoscaler CAS Lease, Mixed Seed/Burst Tiers + Spot Fallback,
+/// and Verified Native HTTPS/TLS Control Transport.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wave7_mild_overcommit_sponge_rebalance_ha_autoscaler_and_https_oracle() {
+    use mabox_control::autoscaler::{
+        AutoscalerPolicy, AutoscalerState, CloudWorkerInstance, GceWorkerConfig, GceWorkerDriver,
+        ScaleUpRole,
+    };
+    use mabox_control::{
+        ControlError, ControlPlane, CreateRequest, ExecRequest, IdempotencyKey, MemoryStore,
+        NodeEvent, NodeHeartbeatMetrics, NodeId, RebalanceConfig, RebalanceReason, SandboxKey,
+        SandboxStateWire, SchedulerStrategy,
+    };
+    use mabox_core::{SandboxId, SandboxSpec};
+    use openssl::asn1::Asn1Time;
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::PKey;
+    use openssl::rsa::Rsa;
+    use openssl::ssl::{SslAcceptor, SslMethod};
+    use openssl::x509::extension::SubjectAlternativeName;
+    use openssl::x509::{X509, X509NameBuilder};
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    let make_create =
+        |tenant: &str, sb: &str, vcpu: u8, mem: u32, idem: &str, now: u64| CreateRequest {
+            key: SandboxKey::new(tenant, SandboxId::new(sb).expect("sb")).expect("key"),
+            spec: SandboxSpec {
+                image_ref: "/rootfs.ext4".to_owned(),
+                vcpu_count: vcpu,
+                memory_mib: mem,
+                hard_ttl: Some(Duration::from_secs(3600)),
+                lease_ttl: Some(Duration::from_secs(600)),
+                renewal_window: Duration::from_secs(60),
+            },
+            idempotency_key: IdempotencyKey::new(idem).expect("idem"),
+            now_unix_ms: now,
+        };
+
+    // 1) 0-Node pending queue -> Autoscaler 0->1 -> Auto-claim on first worker heartbeat!
+    let mut plane = ControlPlane::new(MemoryStore::default());
+    let queued_key = SandboxKey::new("t-w7", SandboxId::new("queued-sb").unwrap()).unwrap();
+    plane
+        .create(make_create("t-w7", "queued-sb", 1, 1024, "cr-q1", 1_000))
+        .expect("create queued");
+    assert_eq!(
+        plane
+            .queue_pending_assignment(&queued_key, 1)
+            .expect("queue"),
+        1
+    );
+    let mut auto = AutoscalerState::new();
+    let policy_zero = AutoscalerPolicy {
+        min_nodes: 0,
+        max_nodes: 4,
+        node_vcpu: 4,
+        node_memory_mib: 8_192,
+        idle_cooldown_ms: 300_000,
+        ..AutoscalerPolicy::default()
+    };
+    let d_wake = auto.reconcile(&policy_zero, &plane.state().unwrap(), &[], 1_000);
+    assert_eq!(d_wake.scale_up_count, 1);
+
+    // Seed worker registers with 4C/8G physical baseline and 1.5x/1.35x mild overcommit sponge (6C / 11059 MiB).
+    let seed = NodeId::new("mabox-worker-seed-1").expect("seed");
+    plane
+        .heartbeat_with_metrics(
+            seed.clone(),
+            NodeHeartbeatMetrics {
+                capacity_cpu: 6,
+                capacity_memory_mib: 11_059,
+                physical_cpu: 4,
+                physical_memory_mib: 8_192,
+                host_memory_used_pct: 25,
+                preempting: false,
+            },
+            2_000,
+        )
+        .expect("hb seed");
+    let claimed = plane
+        .claim_pending_assignments(SchedulerStrategy::MostLoaded, 2_000, 60_000)
+        .expect("auto-claim");
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].0, seed);
+    assert_eq!(claimed[0].1.sandbox, "queued-sb");
+    plane
+        .apply_node_event_at(
+            &SandboxKey::new("t-w7", SandboxId::new("queued-sb").unwrap()).unwrap(),
+            NodeEvent {
+                operation_id: claimed[0].1.operation_id.clone(),
+                sandbox: "queued-sb".to_owned(),
+                generation: claimed[0].1.generation,
+                fence_token: claimed[0].1.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+            2_500,
+        )
+        .expect("queued-sb running");
+
+    // 2) Burst 4 more 1vCPU/1536MiB sandboxes onto the 4C physical seed -> spills into 1.5x sponge (5/4 vCPU)
+    //    with ZERO queuing! Mark sb-busy with an active in-flight Exec so rebalance MUST skip it!
+    for (idx, (sb_name, ts)) in [
+        ("sb-busy", 3_000_u64),
+        ("sb-idle-oldest", 3_100),
+        ("sb-idle-mid", 3_200),
+        ("sb-idle-newest", 3_300),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cr = plane
+            .create(make_create(
+                "t-w7",
+                sb_name,
+                1,
+                1536,
+                &format!("cr-{idx}"),
+                ts,
+            ))
+            .expect("create burst");
+        let chosen = plane
+            .state()
+            .unwrap()
+            .select_node_for_spec_with_strategy(1, 1536, ts, 60_000, SchedulerStrategy::MostLoaded)
+            .expect("sponge absorbs burst immediately without queuing");
+        assert_eq!(chosen.id, seed.as_str());
+        let cmd = plane
+            .assign_node(
+                &cr.sandbox.key,
+                &seed,
+                cr.sandbox.revision,
+                IdempotencyKey::new(format!("asgn-{idx}")).unwrap(),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event_at(
+                &cr.sandbox.key,
+                NodeEvent {
+                    operation_id: cmd.operation_id,
+                    sandbox: sb_name.to_owned(),
+                    generation: cmd.generation,
+                    fence_token: cmd.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                ts + 50,
+            )
+            .expect("running");
+    }
+
+    // Queue an active in-flight Exec on `queued-sb` and `sb-busy` so oldest truly idle is `sb-idle-oldest`.
+    for (sb_name, req_id) in [("queued-sb", 1_u64), ("sb-busy", 2_u64)] {
+        let key = SandboxKey::new("t-w7", SandboxId::new(sb_name).unwrap()).unwrap();
+        let rev = plane
+            .state()
+            .unwrap()
+            .sandboxes
+            .into_iter()
+            .find(|s| s.sandbox == sb_name)
+            .unwrap()
+            .revision;
+        plane
+            .exec(
+                &key,
+                rev,
+                IdempotencyKey::new(format!("exec-busy-{sb_name}")).unwrap(),
+                ExecRequest {
+                    request_id: req_id,
+                    program: "/bin/sleep".to_owned(),
+                    args: vec!["10".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(15_000),
+                },
+            )
+            .expect("start busy exec");
+    }
+
+    // Seed node is now overcommitted (5/4 physical vCPU) -> Autoscaler immediately requests 1 Burst worker!
+    let seed_inst = CloudWorkerInstance {
+        name: seed.as_str().to_owned(),
+        zone: "us-central1-a".to_owned(),
+        machine_type: "c3-highcpu-4".to_owned(),
+        spot: true,
+        created_unix_ms: 1_000,
+    };
+    let policy_warm = AutoscalerPolicy {
+        min_nodes: 1,
+        max_nodes: 4,
+        node_vcpu: 8,
+        node_memory_mib: 16_384,
+        ..AutoscalerPolicy::default()
+    };
+    let d_sponge = auto.reconcile(
+        &policy_warm,
+        &plane.state().unwrap(),
+        std::slice::from_ref(&seed_inst),
+        4_000,
+    );
+    assert_eq!(d_sponge.scale_up_count, 1);
+    assert_eq!(d_sponge.scale_up_roles, vec![ScaleUpRole::Burst]);
+
+    // 3) Burst node arrives: comfort-zone-first scheduling prefers burst over overcommitted seed,
+    //    AND smooth rebalance evacuates ONLY `sb-idle-oldest` (strictly skipping busy exec sandboxes
+    //    and stopping as soon as seed returns to 4/4 physical 1:1 comfort!).
+    let burst = NodeId::new("mabox-worker-burst-2").expect("burst");
+    plane
+        .heartbeat_with_metrics(
+            burst.clone(),
+            NodeHeartbeatMetrics {
+                capacity_cpu: 12,
+                capacity_memory_mib: 22_000,
+                physical_cpu: 8,
+                physical_memory_mib: 16_384,
+                host_memory_used_pct: 15,
+                preempting: false,
+            },
+            5_000,
+        )
+        .expect("hb burst");
+    let next_place = plane
+        .state()
+        .unwrap()
+        .select_node_for_spec_with_strategy(1, 512, 5_000, 60_000, SchedulerStrategy::MostLoaded)
+        .expect("comfort zone beats sponge");
+    assert_eq!(
+        next_place.id,
+        burst.as_str(),
+        "1:1 comfort-zone node must strictly beat overcommitted sponge node"
+    );
+
+    let rebal_cfg = RebalanceConfig {
+        now_unix_ms: 5_100,
+        ..RebalanceConfig::default()
+    };
+    let rebal_step1 = plane
+        .execute_rebalance_step(&rebal_cfg, false)
+        .expect("rebalance step 1");
+    assert_eq!(
+        rebal_step1.planned.len(),
+        1,
+        "must shed exactly 1 excess sandbox to return seed from 5/4 back to 4/4 physical"
+    );
+    assert_eq!(
+        rebal_step1.planned[0].reason,
+        RebalanceReason::Overcommitted
+    );
+    assert_eq!(
+        rebal_step1.planned[0].migration.sandbox, "sb-idle-oldest",
+        "must protect busy sandboxes and pick oldest-idle sandbox first"
+    );
+    assert_eq!(rebal_step1.planned[0].migration.target_node, burst.as_str());
+
+    let mig_key = SandboxKey::new("t-w7", SandboxId::new("sb-idle-oldest").unwrap()).unwrap();
+    let old_gen = rebal_step1.planned[0].migration.current_generation;
+    let old_fence = rebal_step1.planned[0].migration.current_fence_token;
+    plane
+        .apply_node_event_at(
+            &mig_key,
+            NodeEvent {
+                operation_id: rebal_step1.paused_operations[0].clone(),
+                sandbox: "sb-idle-oldest".to_owned(),
+                generation: old_gen,
+                fence_token: old_fence,
+                observed: SandboxStateWire::Paused,
+                checkpoint: Some(mabox_control::CheckpointRef {
+                    checkpoint_id: format!("rebalance-overcommitted-g{old_gen}-{}", burst.as_str()),
+                    source_sandbox: "sb-idle-oldest".to_owned(),
+                }),
+                error: None,
+            },
+            5_200,
+        )
+        .expect("paused");
+    let rebal_step2 = plane
+        .execute_rebalance_step(&rebal_cfg, false)
+        .expect("rebalance step 2");
+    assert_eq!(rebal_step2.restored_operations.len(), 1);
+    assert_eq!(rebal_step2.overcommitted_nodes, Vec::<String>::new());
+
+    // Anti-split-brain fence check: stale source event MUST fail closed!
+    let stale = plane
+        .apply_node_event_at(
+            &mig_key,
+            NodeEvent {
+                operation_id: rebal_step2.restored_operations[0].clone(),
+                sandbox: "sb-idle-oldest".to_owned(),
+                generation: old_gen,
+                fence_token: old_fence,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+            5_300,
+        )
+        .expect_err("stale source fence must fail closed");
+    assert!(matches!(stale, ControlError::StaleFence { .. }));
+
+    // 4) Spot Preemption: marking seed `preempting = true` blocks new placements, triggers
+    //    proactive evacuation (idle first, then busy!), and triggers replacement scale-up.
+    plane
+        .heartbeat_with_metrics(
+            seed.clone(),
+            NodeHeartbeatMetrics {
+                capacity_cpu: 0,
+                capacity_memory_mib: 0,
+                physical_cpu: 4,
+                physical_memory_mib: 8_192,
+                host_memory_used_pct: 55,
+                preempting: true,
+            },
+            6_000,
+        )
+        .expect("hb preempting");
+    let preempt_plans = plane.state().unwrap().plan_rebalance(&RebalanceConfig {
+        now_unix_ms: 6_100,
+        ..RebalanceConfig::default()
+    });
+    assert_eq!(preempt_plans.len(), 4);
+    assert!(
+        preempt_plans
+            .iter()
+            .all(|p| p.reason == RebalanceReason::Preempting)
+    );
+    // Idle sandboxes (`sb-idle-mid`, `sb-idle-newest`) must be ordered strictly before busy ones!
+    assert_eq!(preempt_plans[0].migration.sandbox, "sb-idle-mid");
+    assert_eq!(preempt_plans[1].migration.sandbox, "sb-idle-newest");
+
+    // 5) Embedded HA Control-Plane Autoscaler lock-free CAS lease prevents split-brain across
+    //    concurrent Cloud Run replicas and persists `idle_since_ms` across scale-to-zero restarts!
+    let lease_r1 = plane
+        .try_acquire_autoscaler_lease("cloudrun-rev1", 10_000, 30_000)
+        .expect("acquire r1");
+    assert!(lease_r1.is_some());
+    let lease_r2 = plane
+        .try_acquire_autoscaler_lease("cloudrun-rev2", 15_000, 30_000)
+        .expect("contend r2");
+    assert!(
+        lease_r2.is_none(),
+        "concurrent Cloud Run replica must skip while lease is live"
+    );
+    let mut persisted_idle = BTreeMap::new();
+    persisted_idle.insert("mabox-worker-burst-2".to_owned(), 10_000);
+    plane
+        .commit_autoscaler_state("cloudrun-rev1", &persisted_idle, true)
+        .expect("commit r1");
+    let lease_r2_after = plane
+        .try_acquire_autoscaler_lease("cloudrun-rev2", 16_000, 30_000)
+        .expect("acquire r2 after release")
+        .expect("r2 acquires released lease");
+    assert_eq!(
+        lease_r2_after.get("mabox-worker-burst-2"),
+        Some(&10_000),
+        "idle cooldown timestamp must survive across stateless Cloud Run instances"
+    );
+
+    // 6) Mixed Seed/Burst tiers + Spot stockout fallback chain (Spot primary -> Spot fallback -> On-Demand).
+    let gce_driver = GceWorkerDriver::new(GceWorkerConfig {
+        project: "mabox-prod".to_owned(),
+        zone: "us-central1-a".to_owned(),
+        machine_type: "n4-highcpu-8".to_owned(),
+        seed_machine_type: Some("c3-highcpu-4".to_owned()),
+        fallback_machine_types: vec!["c3-highcpu-8".to_owned()],
+        fallback_zones: vec!["us-central1-b".to_owned()],
+        fallback_to_on_demand: true,
+        spot: true,
+        ..GceWorkerConfig::default()
+    })
+    .expect("valid mixed-tier GCE driver");
+    let mut attempts = 0_usize;
+    let created = gce_driver
+        .create_instance_with_runner("mabox-seed-1", ScaleUpRole::Seed, |args| {
+            attempts += 1;
+            // Fail all 6 Spot attempts (3 shapes x 2 zones) with stockout -> must succeed on 1st On-Demand attempt!
+            if args.iter().any(|a| a == "--provisioning-model=SPOT") {
+                Err("ZONE_RESOURCE_POOL_EXHAUSTED".to_owned())
+            } else {
+                Ok(())
+            }
+        })
+        .expect("On-Demand fallback must succeed after Spot exhaustion");
+    assert_eq!(attempts, 7);
+    assert!(!created.spot);
+    assert_eq!(created.machine_type, "c3-highcpu-4");
+    assert_eq!(created.zone, "us-central1-a");
+
+    // 7) Verified native HTTPS/TLS transport (shared by mabox-autoscaler & mabox-node-agent).
+    let rsa = Rsa::generate(2048).expect("rsa");
+    let pkey = PKey::from_rsa(rsa).expect("pkey");
+    let mut name = X509NameBuilder::new().expect("name");
+    name.append_entry_by_text("CN", "localhost").expect("cn");
+    let name = name.build();
+    let mut builder = X509::builder().expect("x509");
+    builder.set_version(2).expect("v3");
+    builder.set_subject_name(&name).expect("subj");
+    builder.set_issuer_name(&name).expect("issuer");
+    builder.set_pubkey(&pkey).expect("pubkey");
+    builder
+        .set_not_before(Asn1Time::days_from_now(0).expect("nb").as_ref())
+        .expect("nb");
+    builder
+        .set_not_after(Asn1Time::days_from_now(7).expect("na").as_ref())
+        .expect("na");
+    let san = SubjectAlternativeName::new()
+        .dns("localhost")
+        .ip("127.0.0.1")
+        .build(&builder.x509v3_context(None, None))
+        .expect("san");
+    builder.append_extension(san).expect("ext");
+    builder.sign(&pkey, MessageDigest::sha256()).expect("sign");
+    let cert = builder.build();
+
+    let ca_path =
+        std::env::temp_dir().join(format!("mabox-w7-oracle-ca-{}.pem", std::process::id()));
+    std::fs::write(&ca_path, cert.to_pem().expect("pem")).expect("write ca");
+
+    let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).expect("ssl");
+    acceptor.set_private_key(&pkey).expect("key");
+    acceptor.set_certificate(&cert).expect("cert");
+    let acceptor = acceptor.build();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls");
+    let port = listener.local_addr().expect("addr").port();
+    let tls_server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().expect("accept tls");
+        let mut tls = acceptor.accept(tcp).expect("handshake");
+        let mut buf = [0_u8; 1024];
+        let n = tls.read(&mut buf).expect("read tls");
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.starts_with("GET /v1/state HTTP/1.1"));
+        assert!(req.contains("Authorization: Bearer tls-token"));
+        let body = br#"{"ok":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        tls.write_all(resp.as_bytes()).expect("hdr");
+        tls.write_all(body).expect("body");
+        tls.flush().expect("flush");
+    });
+
+    let endpoint =
+        mabox_control::http_client::HttpEndpoint::parse(&format!("https://127.0.0.1:{port}"))
+            .expect("https endpoint");
+    assert!(endpoint.use_tls);
+    let (status, body) = mabox_control::http_client::request_with_ca(
+        &endpoint,
+        Some("tls-token"),
+        "GET",
+        "/v1/state",
+        None,
+        Duration::from_secs(5),
+        Some(&ca_path),
+    )
+    .expect("verified HTTPS request via shared http_client");
+    assert_eq!(status, 200);
+    assert_eq!(body, br#"{"ok":true}"#);
+    tls_server.join().expect("tls server join");
+    let _ = std::fs::remove_file(&ca_path);
 }

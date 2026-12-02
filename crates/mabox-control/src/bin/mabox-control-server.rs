@@ -32,12 +32,17 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use mabox_control::autoscaler::{
+    AutoscalerPolicy, AutoscalerReconcileReport, AutoscalerState, CloudWorkerDriver,
+    CloudWorkerInstance, GceWorkerConfig, GceWorkerDriver, ScaleUpRole,
+};
 use mabox_control::{
     ControlError, ControlPlane, ControlStore, CreateRequest, DefragConfig, DefragExecutionReport,
     DesiredState, ExecRequest, FileStore, IdempotencyKey, LsmDurability, LsmStore,
-    METERING_TELEMETRY_ACTION, NetworkPolicy, NodeCommandKind, NodeEvent, NodeExecResult, NodeId,
-    NodeSpec, NormalizedPostgresStore, OperationKind, OperationPhase, PostgresStore,
-    ProfileCatalog, PruneStats, RuntimeProfile, SandboxKey, SandboxPolicy, SchedulerStrategy,
+    METERING_TELEMETRY_ACTION, NetworkPolicy, NodeCommandKind, NodeEvent, NodeExecResult,
+    NodeHeartbeatMetrics, NodeId, NodeSpec, NormalizedPostgresStore, OperationKind, OperationPhase,
+    PostgresStore, ProfileCatalog, PruneStats, RebalanceConfig, RebalanceExecutionReport,
+    RuntimeProfile, SandboxKey, SandboxPolicy, SandboxStateWire, SchedulerStrategy,
 };
 use mabox_core::{SandboxId, SandboxState};
 use papaya::HashMap as LockFreeMap;
@@ -251,6 +256,14 @@ enum CommandRequest {
         capacity_cpu: u32,
         capacity_memory_mib: u64,
         now_unix_ms: u64,
+        #[serde(default)]
+        physical_cpu: u32,
+        #[serde(default)]
+        physical_memory_mib: u64,
+        #[serde(default)]
+        host_memory_used_pct: u8,
+        #[serde(default)]
+        preempting: bool,
     },
     Assign {
         tenant: String,
@@ -258,6 +271,8 @@ enum CommandRequest {
         node_id: String,
         expected_revision: u64,
         idempotency_key: String,
+        #[serde(default)]
+        queue_if_unavailable: bool,
     },
     Pause {
         tenant: String,
@@ -389,6 +404,52 @@ struct DefragRequest {
     max_heartbeat_age_ms: Option<u64>,
     #[serde(default)]
     now_unix_ms: Option<u64>,
+    #[serde(default)]
+    protect_busy_sandboxes: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RebalanceRequest {
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    max_host_memory_used_pct: Option<u8>,
+    #[serde(default)]
+    max_migrations: Option<usize>,
+    #[serde(default)]
+    max_heartbeat_age_ms: Option<u64>,
+    #[serde(default)]
+    now_unix_ms: Option<u64>,
+    #[serde(default)]
+    protect_busy_sandboxes: Option<bool>,
+    #[serde(default)]
+    allow_busy_on_preempting: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct QueuedAssignResponse {
+    queued: bool,
+    tenant: String,
+    sandbox: String,
+    revision: u64,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct ClaimPendingResponse {
+    assigned: Vec<mabox_control::NodeCommand>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AutoscalerReconcileRequest {
+    #[serde(default)]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    now_unix_ms: Option<u64>,
+    #[serde(default)]
+    lease_ttl_ms: Option<u64>,
+    #[serde(default)]
+    holder: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,6 +471,27 @@ struct NodePollRequest {
     restarted: bool,
     #[serde(default)]
     wait_ms: Option<u64>,
+    #[serde(default)]
+    physical_cpu: u32,
+    #[serde(default)]
+    physical_memory_mib: u64,
+    #[serde(default)]
+    host_memory_used_pct: u8,
+    #[serde(default)]
+    preempting: bool,
+}
+
+impl NodePollRequest {
+    const fn metrics(&self) -> NodeHeartbeatMetrics {
+        NodeHeartbeatMetrics {
+            capacity_cpu: self.capacity_cpu,
+            capacity_memory_mib: self.capacity_memory_mib,
+            physical_cpu: self.physical_cpu,
+            physical_memory_mib: self.physical_memory_mib,
+            host_memory_used_pct: self.host_memory_used_pct,
+            preempting: self.preempting,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -521,6 +603,31 @@ enum LegacyMessage {
         request: ExecRequestBody,
         reply: oneshot::Sender<Result<mabox_control::ExecOperationRef, ControlError>>,
     },
+    LoadState {
+        reply: oneshot::Sender<Result<mabox_control::ControlState, ControlError>>,
+    },
+    AcquireAutoscalerLease {
+        holder: String,
+        now_unix_ms: u64,
+        lease_ttl_ms: u64,
+        reply: oneshot::Sender<Result<Option<BTreeMap<String, u64>>, ControlError>>,
+    },
+    CommitAutoscalerState {
+        holder: String,
+        idle_since_ms: BTreeMap<String, u64>,
+        release_lease: bool,
+        reply: oneshot::Sender<Result<(), ControlError>>,
+    },
+    ExecuteRebalance {
+        config: RebalanceConfig,
+        dry_run: bool,
+        reply: oneshot::Sender<Result<RebalanceExecutionReport, ControlError>>,
+    },
+    ExecuteDefrag {
+        config: DefragConfig,
+        dry_run: bool,
+        reply: oneshot::Sender<Result<DefragExecutionReport, ControlError>>,
+    },
 }
 
 #[derive(Clone)]
@@ -576,6 +683,65 @@ impl LegacyActor {
                         }
                         LegacyMessage::SubmitExec { request, reply } => {
                             let _ = reply.send(worker.submit_exec(request));
+                        }
+                        LegacyMessage::LoadState { reply } => {
+                            let _ = reply.send(worker.plane.state());
+                        }
+                        LegacyMessage::AcquireAutoscalerLease {
+                            holder,
+                            now_unix_ms,
+                            lease_ttl_ms,
+                            reply,
+                        } => {
+                            let _ = reply.send(worker.plane.try_acquire_autoscaler_lease(
+                                &holder,
+                                now_unix_ms,
+                                lease_ttl_ms,
+                            ));
+                        }
+                        LegacyMessage::CommitAutoscalerState {
+                            holder,
+                            idle_since_ms,
+                            release_lease,
+                            reply,
+                        } => {
+                            let _ = reply.send(worker.plane.commit_autoscaler_state(
+                                &holder,
+                                &idle_since_ms,
+                                release_lease,
+                            ));
+                        }
+                        LegacyMessage::ExecuteRebalance {
+                            config,
+                            dry_run,
+                            reply,
+                        } => {
+                            let res = worker.plane.execute_rebalance_step(&config, dry_run);
+                            if !dry_run
+                                && let Ok(ref report) = res
+                                && (!report.paused_operations.is_empty()
+                                    || !report.restored_operations.is_empty())
+                                && let Ok(state) = worker.plane.state()
+                            {
+                                notify_rebalance_nodes(&worker.runtime, report, &state);
+                            }
+                            let _ = reply.send(res);
+                        }
+                        LegacyMessage::ExecuteDefrag {
+                            config,
+                            dry_run,
+                            reply,
+                        } => {
+                            let res = worker.plane.execute_defrag_step(&config, dry_run);
+                            if !dry_run
+                                && let Ok(ref report) = res
+                                && (!report.paused_operations.is_empty()
+                                    || !report.restored_operations.is_empty())
+                                && let Ok(state) = worker.plane.state()
+                            {
+                                notify_defrag_nodes(&worker.runtime, report, &state);
+                            }
+                            let _ = reply.send(res);
                         }
                     }
                 }
@@ -658,7 +824,7 @@ impl LegacyActor {
 
 #[derive(Default)]
 struct ServerRuntime {
-    heartbeat_cache: LockFreeMap<String, (u64, u32, u64)>,
+    heartbeat_cache: LockFreeMap<String, (u64, NodeHeartbeatMetrics)>,
     node_notifiers: LockFreeMap<String, Arc<Notify>>,
     op_notifiers: LockFreeMap<String, Arc<Notify>>,
 }
@@ -667,8 +833,7 @@ impl ServerRuntime {
     fn should_persist_heartbeat(
         &self,
         node_id: &str,
-        capacity_cpu: u32,
-        capacity_memory_mib: u64,
+        metrics: NodeHeartbeatMetrics,
         now_unix_ms: u64,
         restarted: bool,
         min_interval_ms: u64,
@@ -676,17 +841,13 @@ impl ServerRuntime {
         let guard = self.heartbeat_cache.pin();
         if !restarted
             && min_interval_ms > 0
-            && let Some(&(last_ms, last_cpu, last_mem)) = guard.get(node_id)
-            && last_cpu == capacity_cpu
-            && last_mem == capacity_memory_mib
+            && let Some(&(last_ms, last_metrics)) = guard.get(node_id)
+            && last_metrics == metrics
             && now_unix_ms.saturating_sub(last_ms) < min_interval_ms
         {
             return false;
         }
-        guard.insert(
-            node_id.to_owned(),
-            (now_unix_ms, capacity_cpu, capacity_memory_mib),
-        );
+        guard.insert(node_id.to_owned(), (now_unix_ms, metrics));
         true
     }
 
@@ -764,6 +925,19 @@ fn unix_now_ms() -> u64 {
         })
 }
 
+const DEFAULT_AUTOSCALER_LEASE_TTL_MS: u64 = 45_000;
+
+#[derive(Clone)]
+struct EmbeddedAutoscalerConfig {
+    enabled: bool,
+    policy: AutoscalerPolicy,
+    instance_prefix: String,
+    lease_holder: String,
+    lease_ttl_ms: u64,
+    default_dry_run: bool,
+    driver: Option<Arc<dyn CloudWorkerDriver>>,
+}
+
 #[derive(Clone)]
 struct ServerConfig {
     api_token: Option<String>,
@@ -784,6 +958,7 @@ struct ServerConfig {
     retention_ops_ms: Option<u64>,
     scheduler_strategy: SchedulerStrategy,
     profiles: ProfileCatalog,
+    autoscaler: Option<EmbeddedAutoscalerConfig>,
 }
 
 #[derive(Serialize)]
@@ -834,6 +1009,7 @@ impl ServerConfig {
             retention_ops_ms: None,
             scheduler_strategy: SchedulerStrategy::LeastLoaded,
             profiles: ProfileCatalog::builtin(),
+            autoscaler: None,
         }
     }
 
@@ -856,6 +1032,44 @@ impl ServerConfig {
         self.scheduler_strategy =
             SchedulerStrategy::parse(strategy_raw.as_deref()).map_err(ControlError::InvalidSpec)?;
         self.profiles = ProfileCatalog::from_env()?;
+        let autoscaler_enabled = env::var("MABOX_AUTOSCALER_ENABLED").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        if autoscaler_enabled {
+            let gce = GceWorkerConfig::from_env(None);
+            let policy = AutoscalerPolicy::from_env(&gce.machine_type);
+            let default_dry_run = env::var("MABOX_AUTOSCALER_DRY_RUN").is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+            let lease_ttl_ms =
+                env_u64("MABOX_AUTOSCALER_LEASE_TTL_MS").unwrap_or(DEFAULT_AUTOSCALER_LEASE_TTL_MS);
+            let host = env::var("K_REVISION")
+                .or_else(|_| env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "control".to_owned());
+            let lease_holder = format!("{host}-pid{}", std::process::id());
+            let driver: Option<Arc<dyn CloudWorkerDriver>> = if gce.project.trim().is_empty() {
+                None
+            } else {
+                Some(Arc::new(
+                    GceWorkerDriver::new(gce.clone()).map_err(ControlError::InvalidSpec)?,
+                ))
+            };
+            self.autoscaler = Some(EmbeddedAutoscalerConfig {
+                enabled: true,
+                policy,
+                instance_prefix: gce.instance_prefix,
+                lease_holder,
+                lease_ttl_ms,
+                default_dry_run,
+                driver,
+            });
+        }
         Ok(())
     }
 
@@ -1505,6 +1719,7 @@ impl ControlServer {
         operation_status_response_ctrl(self.wait_for_operation_async(op_id, wait_ms).await)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn dispatch_async(
         &self,
         method: &str,
@@ -1565,7 +1780,23 @@ impl ControlServer {
                 .handle_get_operation_async(op_id, parse_wait_ms(query))
                 .await;
         }
-        match &self.backend {
+        if method == "POST" && route_path == "/v1/autoscaler/reconcile" {
+            let req = if body.iter().all(u8::is_ascii_whitespace) {
+                AutoscalerReconcileRequest::default()
+            } else {
+                match serde_json::from_slice::<AutoscalerReconcileRequest>(body) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid autoscaler reconcile request: {error}"),
+                        );
+                    }
+                }
+            };
+            return self.handle_autoscaler_reconcile_async(req).await;
+        }
+        let response = match &self.backend {
             ServerBackend::NormalizedPostgres(store) => {
                 dispatch_normalized_async(
                     store,
@@ -1591,7 +1822,461 @@ impl ControlServer {
                 .await
             }
             ServerBackend::Legacy(actor) => actor.dispatch_async(method, path, body.to_vec()).await,
+        };
+        // Event-driven fast wake: when a sandbox is queued awaiting node capacity (202)
+        // or a node reports Spot preemption, immediately trigger an async lease-gated
+        // reconcile without waiting for the Cloud Scheduler periodic tick.
+        if self.should_fast_wake_autoscaler(method, route_path, response.status, body) {
+            let server = self.clone();
+            tokio::spawn(async move {
+                let _ = server
+                    .handle_autoscaler_reconcile_async(AutoscalerReconcileRequest::default())
+                    .await;
+            });
         }
+        response
+    }
+
+    fn should_fast_wake_autoscaler(
+        &self,
+        method: &str,
+        route_path: &str,
+        status: u16,
+        body: &[u8],
+    ) -> bool {
+        let Some(cfg) = &self.config.autoscaler else {
+            return false;
+        };
+        if !cfg.enabled || cfg.driver.is_none() {
+            return false;
+        }
+        if method == "POST" && route_path == "/v1/command" && status == 202 {
+            return true;
+        }
+        if method == "POST"
+            && route_path == "/v1/node/poll"
+            && status == 200
+            && serde_json::from_slice::<NodePollRequest>(body).is_ok_and(|req| req.preempting)
+        {
+            return true;
+        }
+        false
+    }
+
+    async fn acquire_autoscaler_lease_backend(
+        &self,
+        holder: &str,
+        now_unix_ms: u64,
+        lease_ttl_ms: u64,
+    ) -> Result<Option<BTreeMap<String, u64>>, ControlError> {
+        match &self.backend {
+            ServerBackend::NormalizedPostgres(store) => {
+                store
+                    .try_acquire_autoscaler_lease_async(holder, now_unix_ms, lease_ttl_ms)
+                    .await
+            }
+            ServerBackend::Lsm(store) => {
+                store.try_acquire_autoscaler_lease(holder, now_unix_ms, lease_ttl_ms)
+            }
+            ServerBackend::Legacy(actor) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                actor
+                    .sender
+                    .send(LegacyMessage::AcquireAutoscalerLease {
+                        holder: holder.to_owned(),
+                        now_unix_ms,
+                        lease_ttl_ms,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| {
+                        ControlError::Store(mabox_control::StoreError::Backend(
+                            "legacy actor closed".to_owned(),
+                        ))
+                    })?;
+                reply_rx.await.unwrap_or_else(|_| {
+                    Err(ControlError::Store(mabox_control::StoreError::Backend(
+                        "legacy actor dropped".to_owned(),
+                    )))
+                })
+            }
+        }
+    }
+
+    async fn commit_autoscaler_state_backend(
+        &self,
+        holder: &str,
+        idle_since_ms: &BTreeMap<String, u64>,
+        release_lease: bool,
+    ) -> Result<(), ControlError> {
+        match &self.backend {
+            ServerBackend::NormalizedPostgres(store) => {
+                store
+                    .commit_autoscaler_state_async(holder, idle_since_ms, release_lease)
+                    .await
+            }
+            ServerBackend::Lsm(store) => {
+                store.commit_autoscaler_state(holder, idle_since_ms, release_lease)
+            }
+            ServerBackend::Legacy(actor) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                actor
+                    .sender
+                    .send(LegacyMessage::CommitAutoscalerState {
+                        holder: holder.to_owned(),
+                        idle_since_ms: idle_since_ms.clone(),
+                        release_lease,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| {
+                        ControlError::Store(mabox_control::StoreError::Backend(
+                            "legacy actor closed".to_owned(),
+                        ))
+                    })?;
+                reply_rx.await.unwrap_or_else(|_| {
+                    Err(ControlError::Store(mabox_control::StoreError::Backend(
+                        "legacy actor dropped".to_owned(),
+                    )))
+                })
+            }
+        }
+    }
+
+    async fn load_state_backend(&self) -> Result<mabox_control::ControlState, ControlError> {
+        match &self.backend {
+            ServerBackend::NormalizedPostgres(store) => {
+                store.load_async().await.map_err(ControlError::Store)
+            }
+            ServerBackend::Lsm(store) => store.load_state().map_err(ControlError::Store),
+            ServerBackend::Legacy(actor) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                actor
+                    .sender
+                    .send(LegacyMessage::LoadState { reply: reply_tx })
+                    .await
+                    .map_err(|_| {
+                        ControlError::Store(mabox_control::StoreError::Backend(
+                            "legacy actor closed".to_owned(),
+                        ))
+                    })?;
+                reply_rx.await.unwrap_or_else(|_| {
+                    Err(ControlError::Store(mabox_control::StoreError::Backend(
+                        "legacy actor dropped".to_owned(),
+                    )))
+                })
+            }
+        }
+    }
+
+    async fn execute_rebalance_backend(
+        &self,
+        config: &RebalanceConfig,
+        dry_run: bool,
+    ) -> Result<RebalanceExecutionReport, ControlError> {
+        match &self.backend {
+            ServerBackend::NormalizedPostgres(store) => {
+                let report = store.execute_rebalance_step_async(config, dry_run).await?;
+                if !dry_run
+                    && (!report.paused_operations.is_empty()
+                        || !report.restored_operations.is_empty())
+                    && let Ok(state) = store.load_async().await
+                {
+                    notify_rebalance_nodes(&self.runtime, &report, &state);
+                }
+                Ok(report)
+            }
+            ServerBackend::Lsm(store) => {
+                let report = store.execute_rebalance_step(config, dry_run)?;
+                if !dry_run
+                    && (!report.paused_operations.is_empty()
+                        || !report.restored_operations.is_empty())
+                    && let Ok(state) = store.load_state()
+                {
+                    notify_rebalance_nodes(&self.runtime, &report, &state);
+                }
+                Ok(report)
+            }
+            ServerBackend::Legacy(actor) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                actor
+                    .sender
+                    .send(LegacyMessage::ExecuteRebalance {
+                        config: *config,
+                        dry_run,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| {
+                        ControlError::Store(mabox_control::StoreError::Backend(
+                            "legacy actor closed".to_owned(),
+                        ))
+                    })?;
+                reply_rx.await.unwrap_or_else(|_| {
+                    Err(ControlError::Store(mabox_control::StoreError::Backend(
+                        "legacy actor dropped".to_owned(),
+                    )))
+                })
+            }
+        }
+    }
+
+    async fn execute_defrag_backend(
+        &self,
+        config: &DefragConfig,
+        dry_run: bool,
+    ) -> Result<DefragExecutionReport, ControlError> {
+        match &self.backend {
+            ServerBackend::NormalizedPostgres(store) => {
+                let report = store.execute_defrag_step_async(config, dry_run).await?;
+                if !dry_run
+                    && (!report.paused_operations.is_empty()
+                        || !report.restored_operations.is_empty())
+                    && let Ok(state) = store.load_async().await
+                {
+                    notify_defrag_nodes(&self.runtime, &report, &state);
+                }
+                Ok(report)
+            }
+            ServerBackend::Lsm(store) => {
+                let report = store.execute_defrag_step(config, dry_run)?;
+                if !dry_run
+                    && (!report.paused_operations.is_empty()
+                        || !report.restored_operations.is_empty())
+                    && let Ok(state) = store.load_state()
+                {
+                    notify_defrag_nodes(&self.runtime, &report, &state);
+                }
+                Ok(report)
+            }
+            ServerBackend::Legacy(actor) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                actor
+                    .sender
+                    .send(LegacyMessage::ExecuteDefrag {
+                        config: *config,
+                        dry_run,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| {
+                        ControlError::Store(mabox_control::StoreError::Backend(
+                            "legacy actor closed".to_owned(),
+                        ))
+                    })?;
+                reply_rx.await.unwrap_or_else(|_| {
+                    Err(ControlError::Store(mabox_control::StoreError::Backend(
+                        "legacy actor dropped".to_owned(),
+                    )))
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_autoscaler_reconcile_async(
+        &self,
+        req: AutoscalerReconcileRequest,
+    ) -> HttpResponse {
+        let Some(cfg) = self.config.autoscaler.clone() else {
+            return HttpResponse::error(
+                503,
+                "embedded autoscaler is disabled (set MABOX_AUTOSCALER_ENABLED=true)",
+            );
+        };
+        if !cfg.enabled {
+            return HttpResponse::error(
+                503,
+                "embedded autoscaler is disabled (set MABOX_AUTOSCALER_ENABLED=true)",
+            );
+        }
+
+        let now_ms = req.now_unix_ms.unwrap_or_else(unix_now_ms);
+        let lease_ttl_ms = req.lease_ttl_ms.unwrap_or(cfg.lease_ttl_ms);
+        let holder = req.holder.unwrap_or_else(|| cfg.lease_holder.clone());
+        let dry_run = req.dry_run.unwrap_or(cfg.default_dry_run);
+
+        let idle_since = match self
+            .acquire_autoscaler_lease_backend(&holder, now_ms, lease_ttl_ms)
+            .await
+        {
+            Ok(Some(idle)) => idle,
+            Ok(None) => {
+                let current_holder = self
+                    .load_state_backend()
+                    .await
+                    .ok()
+                    .map(|s| s.autoscaler.lease_holder)
+                    .filter(|h| !h.is_empty());
+                return HttpResponse::json(
+                    200,
+                    AutoscalerReconcileReport {
+                        skipped_lease_held: true,
+                        lease_holder: current_holder,
+                        dry_run,
+                        ..AutoscalerReconcileReport::default()
+                    },
+                );
+            }
+            Err(error) => return error_response(error),
+        };
+
+        let control_state = match self.load_state_backend().await {
+            Ok(state) => state,
+            Err(error) => {
+                let _ = self
+                    .commit_autoscaler_state_backend(&holder, &idle_since, true)
+                    .await;
+                return error_response(error);
+            }
+        };
+
+        let instances: Vec<CloudWorkerInstance> = if let Some(driver) = cfg.driver.clone() {
+            match tokio::task::spawn_blocking(move || driver.list_instances()).await {
+                Ok(Ok(list)) => list,
+                Ok(Err(error)) => {
+                    let _ = self
+                        .commit_autoscaler_state_backend(&holder, &idle_since, true)
+                        .await;
+                    return HttpResponse::error(
+                        502,
+                        format!("autoscaler list_instances failed: {error}"),
+                    );
+                }
+                Err(error) => {
+                    let _ = self
+                        .commit_autoscaler_state_backend(&holder, &idle_since, true)
+                        .await;
+                    return HttpResponse::error(
+                        500,
+                        format!("autoscaler worker join failed: {error}"),
+                    );
+                }
+            }
+        } else {
+            control_state
+                .nodes
+                .iter()
+                .map(|node| CloudWorkerInstance {
+                    name: node.id.clone(),
+                    zone: "local".to_owned(),
+                    machine_type: "local".to_owned(),
+                    spot: false,
+                    created_unix_ms: node.last_heartbeat_unix_ms,
+                })
+                .collect()
+        };
+
+        let mut reconciler = AutoscalerState::from_idle_since(idle_since);
+        let decision = reconciler.reconcile(&cfg.policy, &control_state, &instances, now_ms);
+        let updated_idle = reconciler.into_idle_since();
+
+        let mut report = AutoscalerReconcileReport {
+            skipped_lease_held: false,
+            lease_holder: Some(holder.clone()),
+            dry_run,
+            decision: decision.clone(),
+            ..AutoscalerReconcileReport::default()
+        };
+
+        if decision.trigger_rebalance {
+            let rebalance_cfg = RebalanceConfig {
+                max_host_memory_used_pct: cfg.policy.max_host_memory_used_pct,
+                now_unix_ms: now_ms,
+                ..RebalanceConfig::default()
+            };
+            if let Ok(rebal) = self
+                .execute_rebalance_backend(&rebalance_cfg, dry_run)
+                .await
+            {
+                report.rebalance_paused = rebal.paused_operations.len();
+                report.rebalance_restored = rebal.restored_operations.len();
+            }
+        }
+
+        if decision.trigger_defrag {
+            let defrag_cfg = DefragConfig {
+                now_unix_ms: now_ms,
+                ..DefragConfig::default()
+            };
+            if let Ok(defrag) = self.execute_defrag_backend(&defrag_cfg, dry_run).await {
+                report.defrag_paused = defrag.paused_operations.len();
+                report.defrag_restored = defrag.restored_operations.len();
+            }
+        }
+
+        if !dry_run && let Some(driver) = cfg.driver.clone() {
+            for idx in 0..decision.scale_up_count {
+                let role = decision
+                    .scale_up_roles
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(ScaleUpRole::Burst);
+                let name = format!(
+                    "{}-{}-{}-{idx}",
+                    cfg.instance_prefix,
+                    role.as_str(),
+                    now_ms / 1_000
+                );
+                let drv = Arc::clone(&driver);
+                match tokio::task::spawn_blocking(move || {
+                    drv.create_instance_with_role(&name, role)
+                })
+                .await
+                {
+                    Ok(Ok(created)) => report.created_instances.push(created),
+                    Ok(Err(error)) => {
+                        let _ = self
+                            .commit_autoscaler_state_backend(&holder, &updated_idle, true)
+                            .await;
+                        return HttpResponse::error(
+                            502,
+                            format!("autoscaler create_instance failed: {error}"),
+                        );
+                    }
+                    Err(error) => {
+                        let _ = self
+                            .commit_autoscaler_state_backend(&holder, &updated_idle, true)
+                            .await;
+                        return HttpResponse::error(
+                            500,
+                            format!("autoscaler worker join failed: {error}"),
+                        );
+                    }
+                }
+            }
+
+            for node_name in &decision.scale_down_nodes {
+                let target = node_name.clone();
+                let drv = Arc::clone(&driver);
+                match tokio::task::spawn_blocking(move || drv.delete_instance(&target)).await {
+                    Ok(Ok(())) => report.deleted_instances.push(node_name.clone()),
+                    Ok(Err(error)) => {
+                        let _ = self
+                            .commit_autoscaler_state_backend(&holder, &updated_idle, true)
+                            .await;
+                        return HttpResponse::error(
+                            502,
+                            format!("autoscaler delete_instance failed: {error}"),
+                        );
+                    }
+                    Err(error) => {
+                        let _ = self
+                            .commit_autoscaler_state_backend(&holder, &updated_idle, true)
+                            .await;
+                        return HttpResponse::error(
+                            500,
+                            format!("autoscaler worker join failed: {error}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = self
+            .commit_autoscaler_state_backend(&holder, &updated_idle, true)
+            .await;
+        HttpResponse::json(200, report)
     }
 
     #[allow(dead_code)]
@@ -1755,6 +2440,36 @@ fn parse_defrag_request(body: &[u8]) -> Result<(DefragConfig, bool), String> {
             .max_heartbeat_age_ms
             .unwrap_or(defaults.max_heartbeat_age_ms),
         now_unix_ms: req.now_unix_ms.unwrap_or_else(unix_now_ms),
+        protect_busy_sandboxes: req
+            .protect_busy_sandboxes
+            .unwrap_or(defaults.protect_busy_sandboxes),
+    };
+    Ok((cfg, req.dry_run))
+}
+
+fn parse_rebalance_request(body: &[u8]) -> Result<(RebalanceConfig, bool), String> {
+    let req = if body.iter().all(u8::is_ascii_whitespace) {
+        RebalanceRequest::default()
+    } else {
+        serde_json::from_slice::<RebalanceRequest>(body)
+            .map_err(|error| format!("invalid rebalance request: {error}"))?
+    };
+    let defaults = RebalanceConfig::default();
+    let cfg = RebalanceConfig {
+        max_host_memory_used_pct: req
+            .max_host_memory_used_pct
+            .unwrap_or(defaults.max_host_memory_used_pct),
+        max_migrations: req.max_migrations.unwrap_or(defaults.max_migrations),
+        max_heartbeat_age_ms: req
+            .max_heartbeat_age_ms
+            .unwrap_or(defaults.max_heartbeat_age_ms),
+        now_unix_ms: req.now_unix_ms.unwrap_or_else(unix_now_ms),
+        protect_busy_sandboxes: req
+            .protect_busy_sandboxes
+            .unwrap_or(defaults.protect_busy_sandboxes),
+        allow_busy_on_preempting: req
+            .allow_busy_on_preempting
+            .unwrap_or(defaults.allow_busy_on_preempting),
     };
     Ok((cfg, req.dry_run))
 }
@@ -1802,12 +2517,26 @@ fn handle_metering_on_state(
     }
 }
 
+fn queued_assign_response(key: &SandboxKey, revision: u64) -> HttpResponse {
+    HttpResponse::json(
+        202,
+        QueuedAssignResponse {
+            queued: true,
+            tenant: key.tenant.clone(),
+            sandbox: key.sandbox.as_str().to_owned(),
+            revision,
+            reason: "awaiting_node_capacity",
+        },
+    )
+}
+
 fn resolve_auto_node(
     state: &mabox_control::ControlState,
     key: &SandboxKey,
     idempotency_key: &str,
     strategy: SchedulerStrategy,
-) -> Result<NodeId, HttpResponse> {
+    queue_if_unavailable: bool,
+) -> Result<Option<NodeId>, HttpResponse> {
     let Some(sandbox) = state
         .sandboxes
         .iter()
@@ -1822,7 +2551,7 @@ fn resolve_auto_node(
         60_000,
         strategy,
     ) {
-        return NodeId::new(node.id).map_err(error_response);
+        return NodeId::new(node.id).map(Some).map_err(error_response);
     }
     if state
         .idempotency
@@ -1830,7 +2559,15 @@ fn resolve_auto_node(
         .any(|entry| entry.tenant == key.tenant && entry.key == idempotency_key)
         && let Some(existing_node) = sandbox.assigned_node.as_deref()
     {
-        return NodeId::new(existing_node.to_owned()).map_err(error_response);
+        return NodeId::new(existing_node.to_owned())
+            .map(Some)
+            .map_err(error_response);
+    }
+    if queue_if_unavailable
+        && sandbox.observed == SandboxStateWire::Creating
+        && sandbox.assigned_node.is_none()
+    {
+        return Ok(None);
     }
     Err(HttpResponse::error(
         409,
@@ -1866,8 +2603,28 @@ fn notify_defrag_nodes(
         runtime.notify_node(&plan.source_node);
         runtime.notify_node(&plan.target_node);
     }
-    if !report.restored_operations.is_empty() {
-        for op_id in &report.restored_operations {
+    notify_restored_ops(runtime, &report.restored_operations, state);
+}
+
+fn notify_rebalance_nodes(
+    runtime: &ServerRuntime,
+    report: &RebalanceExecutionReport,
+    state: &mabox_control::ControlState,
+) {
+    for plan in &report.planned {
+        runtime.notify_node(&plan.migration.source_node);
+        runtime.notify_node(&plan.migration.target_node);
+    }
+    notify_restored_ops(runtime, &report.restored_operations, state);
+}
+
+fn notify_restored_ops(
+    runtime: &ServerRuntime,
+    restored_operations: &[String],
+    state: &mabox_control::ControlState,
+) {
+    if !restored_operations.is_empty() {
+        for op_id in restored_operations {
             if let Some(op) = state.operations.iter().find(|op| op.id == *op_id)
                 && let Some(sb) = state
                     .sandboxes
@@ -2001,6 +2758,43 @@ async fn dispatch_normalized_async(
             }
             Err(error) => HttpResponse::error(400, error),
         },
+        ("POST", "/v1/nodes/rebalance") => match parse_rebalance_request(body) {
+            Ok((rebalance_cfg, dry_run)) => {
+                match store
+                    .execute_rebalance_step_async(&rebalance_cfg, dry_run)
+                    .await
+                {
+                    Ok(report) => {
+                        if !dry_run
+                            && (!report.paused_operations.is_empty()
+                                || !report.restored_operations.is_empty())
+                            && let Ok(state) = store.load_async().await
+                        {
+                            notify_rebalance_nodes(runtime, &report, &state);
+                        }
+                        HttpResponse::json(200, report)
+                    }
+                    Err(error) => error_response(error),
+                }
+            }
+            Err(error) => HttpResponse::error(400, error),
+        },
+        ("POST", "/v1/nodes/claim-pending") => {
+            match store
+                .claim_pending_assignments_async(config.scheduler_strategy, unix_now_ms(), 60_000)
+                .await
+            {
+                Ok(claimed) => {
+                    let mut commands = Vec::with_capacity(claimed.len());
+                    for (node_id, cmd) in claimed {
+                        runtime.notify_node(node_id.as_str());
+                        commands.push(cmd);
+                    }
+                    HttpResponse::json(200, ClaimPendingResponse { assigned: commands })
+                }
+                Err(error) => error_response(error),
+            }
+        }
         ("GET", "/v1/metering/usage") => match store.load_async().await {
             Ok(state) => handle_metering_on_state(&state, query),
             Err(error) => error_response(ControlError::Store(error)),
@@ -2250,11 +3044,21 @@ async fn command_normalized_async(
             capacity_cpu,
             capacity_memory_mib,
             now_unix_ms,
+            physical_cpu,
+            physical_memory_mib,
+            host_memory_used_pct,
+            preempting,
         } => store
-            .heartbeat_async(
+            .heartbeat_with_metrics_async(
                 &NodeId::new(node_id)?,
-                capacity_cpu,
-                capacity_memory_mib,
+                NodeHeartbeatMetrics {
+                    capacity_cpu,
+                    capacity_memory_mib,
+                    physical_cpu,
+                    physical_memory_mib,
+                    host_memory_used_pct,
+                    preempting,
+                },
                 now_unix_ms,
             )
             .await
@@ -2265,12 +3069,25 @@ async fn command_normalized_async(
             node_id,
             expected_revision,
             idempotency_key,
+            queue_if_unavailable,
         } => {
             let key = make_key(&tenant, &sandbox)?;
             let node = if node_id == "auto" {
                 let state = store.load_async().await?;
-                match resolve_auto_node(&state, &key, &idempotency_key, config.scheduler_strategy) {
-                    Ok(node) => node,
+                match resolve_auto_node(
+                    &state,
+                    &key,
+                    &idempotency_key,
+                    config.scheduler_strategy,
+                    queue_if_unavailable,
+                ) {
+                    Ok(Some(node)) => node,
+                    Ok(None) => {
+                        let rev = store
+                            .queue_pending_assignment_async(&key, expected_revision)
+                            .await?;
+                        return Ok(queued_assign_response(&key, rev));
+                    }
                     Err(response) => return Ok(response),
                 }
             } else {
@@ -2326,8 +3143,15 @@ async fn command_normalized_async(
             let key = make_key(&tenant, &sandbox)?;
             let node = if node_id == "auto" {
                 let state = store.load_async().await?;
-                match resolve_auto_node(&state, &key, &idempotency_key, config.scheduler_strategy) {
-                    Ok(node) => node,
+                match resolve_auto_node(
+                    &state,
+                    &key,
+                    &idempotency_key,
+                    config.scheduler_strategy,
+                    false,
+                ) {
+                    Ok(Some(node)) => node,
+                    Ok(None) => return Ok(HttpResponse::error(409, "no schedulable node")),
                     Err(response) => return Ok(response),
                 }
             } else {
@@ -2477,23 +3301,27 @@ async fn poll_normalized_async(
     ),
     ControlError,
 > {
+    let metrics = req.metrics();
     let node = NodeId::new(req.node_id)?;
-    if runtime.should_persist_heartbeat(
+    let persisted = runtime.should_persist_heartbeat(
         node.as_str(),
-        req.capacity_cpu,
-        req.capacity_memory_mib,
+        metrics,
         req.now_unix_ms,
         req.restarted,
         config.heartbeat_write_interval_ms,
-    ) {
+    );
+    if persisted {
         store
-            .heartbeat_async(
-                &node,
-                req.capacity_cpu,
-                req.capacity_memory_mib,
-                req.now_unix_ms,
-            )
+            .heartbeat_with_metrics_async(&node, metrics, req.now_unix_ms)
             .await?;
+        if metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting {
+            for (claimed_node, _) in store
+                .claim_pending_assignments_async(config.scheduler_strategy, req.now_unix_ms, 60_000)
+                .await?
+            {
+                runtime.notify_node(claimed_node.as_str());
+            }
+        }
     }
     if req.restarted && store.reconcile_node_restart_async(&node).await? > 0 {
         runtime.notify_all_operations();
@@ -2570,24 +3398,35 @@ async fn poll_lsm_async(
     if !config.node_token_valid(req.registration_token.as_deref()) {
         return HttpResponse::error(401, "invalid node registration token");
     }
+    let metrics = req.metrics();
     let node = match NodeId::new(req.node_id) {
         Ok(node) => node,
         Err(error) => return error_response(error),
     };
     if runtime.should_persist_heartbeat(
         node.as_str(),
-        req.capacity_cpu,
-        req.capacity_memory_mib,
+        metrics,
         req.now_unix_ms,
         req.restarted,
         config.heartbeat_write_interval_ms,
-    ) && let Err(error) = store.heartbeat(
-        &node,
-        req.capacity_cpu,
-        req.capacity_memory_mib,
-        req.now_unix_ms,
     ) {
-        return error_response(error);
+        if let Err(error) = store.heartbeat_with_metrics(&node, metrics, req.now_unix_ms) {
+            return error_response(error);
+        }
+        if metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting {
+            match store.claim_pending_assignments(
+                config.scheduler_strategy,
+                req.now_unix_ms,
+                60_000,
+            ) {
+                Ok(claimed) => {
+                    for (claimed_node, _) in claimed {
+                        runtime.notify_node(claimed_node.as_str());
+                    }
+                }
+                Err(error) => return error_response(error),
+            }
+        }
     }
     if req.restarted {
         match store.reconcile_node_restart(&node) {
@@ -2678,6 +3517,38 @@ fn dispatch_lsm_sync(
             },
             Err(error) => HttpResponse::error(400, error),
         },
+        ("POST", "/v1/nodes/rebalance") => match parse_rebalance_request(body) {
+            Ok((rebalance_cfg, dry_run)) => {
+                match store.execute_rebalance_step(&rebalance_cfg, dry_run) {
+                    Ok(report) => {
+                        if !dry_run
+                            && (!report.paused_operations.is_empty()
+                                || !report.restored_operations.is_empty())
+                            && let Ok(state) = store.load_state()
+                        {
+                            notify_rebalance_nodes(runtime, &report, &state);
+                        }
+                        HttpResponse::json(200, report)
+                    }
+                    Err(error) => error_response(error),
+                }
+            }
+            Err(error) => HttpResponse::error(400, error),
+        },
+        ("POST", "/v1/nodes/claim-pending") => {
+            match store.claim_pending_assignments(config.scheduler_strategy, unix_now_ms(), 60_000)
+            {
+                Ok(claimed) => {
+                    let mut commands = Vec::with_capacity(claimed.len());
+                    for (node_id, cmd) in claimed {
+                        runtime.notify_node(node_id.as_str());
+                        commands.push(cmd);
+                    }
+                    HttpResponse::json(200, ClaimPendingResponse { assigned: commands })
+                }
+                Err(error) => error_response(error),
+            }
+        }
         ("GET", "/v1/metering/usage") => match store.load_state() {
             Ok(state) => handle_metering_on_state(&state, query),
             Err(error) => error_response(ControlError::Store(error)),
@@ -2842,21 +3713,28 @@ fn dispatch_lsm_sync(
                     return HttpResponse::error(401, "invalid node registration token");
                 }
                 let result = (|| -> Result<_, ControlError> {
+                    let metrics = req.metrics();
                     let node = NodeId::new(req.node_id)?;
                     if runtime.should_persist_heartbeat(
                         node.as_str(),
-                        req.capacity_cpu,
-                        req.capacity_memory_mib,
+                        metrics,
                         req.now_unix_ms,
                         req.restarted,
                         config.heartbeat_write_interval_ms,
                     ) {
-                        store.heartbeat(
-                            &node,
-                            req.capacity_cpu,
-                            req.capacity_memory_mib,
-                            req.now_unix_ms,
-                        )?;
+                        store.heartbeat_with_metrics(&node, metrics, req.now_unix_ms)?;
+                        if metrics.capacity_cpu > 0
+                            && metrics.capacity_memory_mib > 0
+                            && !metrics.preempting
+                        {
+                            for (claimed_node, _) in store.claim_pending_assignments(
+                                config.scheduler_strategy,
+                                req.now_unix_ms,
+                                60_000,
+                            )? {
+                                runtime.notify_node(claimed_node.as_str());
+                            }
+                        }
                     }
                     if req.restarted && store.reconcile_node_restart(&node)? > 0 {
                         runtime.notify_all_operations();
@@ -2947,11 +3825,21 @@ fn command_lsm(
             capacity_cpu,
             capacity_memory_mib,
             now_unix_ms,
+            physical_cpu,
+            physical_memory_mib,
+            host_memory_used_pct,
+            preempting,
         } => store
-            .heartbeat(
+            .heartbeat_with_metrics(
                 &NodeId::new(node_id)?,
-                capacity_cpu,
-                capacity_memory_mib,
+                NodeHeartbeatMetrics {
+                    capacity_cpu,
+                    capacity_memory_mib,
+                    physical_cpu,
+                    physical_memory_mib,
+                    host_memory_used_pct,
+                    preempting,
+                },
                 now_unix_ms,
             )
             .map(|()| HttpResponse::static_json(200, ACCEPTED_JSON)),
@@ -2961,12 +3849,23 @@ fn command_lsm(
             node_id,
             expected_revision,
             idempotency_key,
+            queue_if_unavailable,
         } => {
             let key = make_key(&tenant, &sandbox)?;
             let node = if node_id == "auto" {
                 let state = store.load_state()?;
-                match resolve_auto_node(&state, &key, &idempotency_key, config.scheduler_strategy) {
-                    Ok(node) => node,
+                match resolve_auto_node(
+                    &state,
+                    &key,
+                    &idempotency_key,
+                    config.scheduler_strategy,
+                    queue_if_unavailable,
+                ) {
+                    Ok(Some(node)) => node,
+                    Ok(None) => {
+                        let rev = store.queue_pending_assignment(&key, expected_revision)?;
+                        return Ok(queued_assign_response(&key, rev));
+                    }
                     Err(response) => return Ok(response),
                 }
             } else {
@@ -3018,8 +3917,15 @@ fn command_lsm(
             let key = make_key(&tenant, &sandbox)?;
             let node = if node_id == "auto" {
                 let state = store.load_state()?;
-                match resolve_auto_node(&state, &key, &idempotency_key, config.scheduler_strategy) {
-                    Ok(node) => node,
+                match resolve_auto_node(
+                    &state,
+                    &key,
+                    &idempotency_key,
+                    config.scheduler_strategy,
+                    false,
+                ) {
+                    Ok(Some(node)) => node,
+                    Ok(None) => return Ok(HttpResponse::error(409, "no schedulable node")),
                     Err(response) => return Ok(response),
                 }
             } else {
@@ -3214,6 +4120,41 @@ impl LegacyWorker {
                 }
                 Err(error) => HttpResponse::error(400, error),
             },
+            ("POST", "/v1/nodes/rebalance") => match parse_rebalance_request(body) {
+                Ok((rebalance_cfg, dry_run)) => {
+                    match self.plane.execute_rebalance_step(&rebalance_cfg, dry_run) {
+                        Ok(report) => {
+                            if !dry_run
+                                && (!report.paused_operations.is_empty()
+                                    || !report.restored_operations.is_empty())
+                                && let Ok(state) = self.plane.state()
+                            {
+                                notify_rebalance_nodes(&self.runtime, &report, &state);
+                            }
+                            HttpResponse::json(200, report)
+                        }
+                        Err(error) => error_response(error),
+                    }
+                }
+                Err(error) => HttpResponse::error(400, error),
+            },
+            ("POST", "/v1/nodes/claim-pending") => {
+                match self.plane.claim_pending_assignments(
+                    self.config.scheduler_strategy,
+                    unix_now_ms(),
+                    60_000,
+                ) {
+                    Ok(claimed) => {
+                        let mut commands = Vec::with_capacity(claimed.len());
+                        for (node_id, cmd) in claimed {
+                            self.runtime.notify_node(node_id.as_str());
+                            commands.push(cmd);
+                        }
+                        HttpResponse::json(200, ClaimPendingResponse { assigned: commands })
+                    }
+                    Err(error) => error_response(error),
+                }
+            }
             ("GET", "/v1/metering/usage") => match self.plane.state() {
                 Ok(state) => handle_metering_on_state(&state, query),
                 Err(error) => error_response(error),
@@ -3474,12 +4415,22 @@ impl LegacyWorker {
                 capacity_cpu,
                 capacity_memory_mib,
                 now_unix_ms,
+                physical_cpu,
+                physical_memory_mib,
+                host_memory_used_pct,
+                preempting,
             } => self
                 .plane
-                .heartbeat(
+                .heartbeat_with_metrics(
                     NodeId::new(node_id)?,
-                    capacity_cpu,
-                    capacity_memory_mib,
+                    NodeHeartbeatMetrics {
+                        capacity_cpu,
+                        capacity_memory_mib,
+                        physical_cpu,
+                        physical_memory_mib,
+                        host_memory_used_pct,
+                        preempting,
+                    },
                     now_unix_ms,
                 )
                 .map(|()| HttpResponse::static_json(200, ACCEPTED_JSON)),
@@ -3489,6 +4440,7 @@ impl LegacyWorker {
                 node_id,
                 expected_revision,
                 idempotency_key,
+                queue_if_unavailable,
             } => {
                 let key = make_key(&tenant, &sandbox)?;
                 let node = if node_id == "auto" {
@@ -3498,8 +4450,15 @@ impl LegacyWorker {
                         &key,
                         &idempotency_key,
                         self.config.scheduler_strategy,
+                        queue_if_unavailable,
                     ) {
-                        Ok(node) => node,
+                        Ok(Some(node)) => node,
+                        Ok(None) => {
+                            let rev = self
+                                .plane
+                                .queue_pending_assignment(&key, expected_revision)?;
+                            return Ok(queued_assign_response(&key, rev));
+                        }
                         Err(response) => return Ok(response),
                     }
                 } else {
@@ -3553,8 +4512,10 @@ impl LegacyWorker {
                         &key,
                         &idempotency_key,
                         self.config.scheduler_strategy,
+                        false,
                     ) {
-                        Ok(node) => node,
+                        Ok(Some(node)) => node,
+                        Ok(None) => return Ok(HttpResponse::error(409, "no schedulable node")),
                         Err(response) => return Ok(response),
                     }
                 } else {
@@ -3686,13 +4647,19 @@ impl LegacyWorker {
         ),
         ControlError,
     > {
+        let metrics = request.metrics();
         let node = NodeId::new(request.node_id)?;
-        self.plane.heartbeat(
-            node.clone(),
-            request.capacity_cpu,
-            request.capacity_memory_mib,
-            request.now_unix_ms,
-        )?;
+        self.plane
+            .heartbeat_with_metrics(node.clone(), metrics, request.now_unix_ms)?;
+        if metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting {
+            for (claimed_node, _) in self.plane.claim_pending_assignments(
+                self.config.scheduler_strategy,
+                request.now_unix_ms,
+                60_000,
+            )? {
+                self.runtime.notify_node(claimed_node.as_str());
+            }
+        }
         if request.restarted && self.plane.reconcile_node_restart(&node)? > 0 {
             self.runtime.notify_all_operations();
         }
@@ -5638,6 +6605,132 @@ mod tests {
                     .unwrap_or(0.0)
                     > 0.0
             );
+
+            drop(server);
+            let _ = std::fs::remove_dir_all(&base);
+            let _ = std::fs::remove_file(base.with_extension("json"));
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn wave7_queued_assign_auto_claim_rebalance_and_ha_autoscaler_work_across_backends() {
+        for schema in [DatabaseSchema::Lsm, DatabaseSchema::Jsonb] {
+            let unique = format!(
+                "mabox-w7-test-{}-{}-{schema:?}",
+                std::process::id(),
+                super::unix_now_ms()
+            );
+            let base = std::env::temp_dir().join(&unique);
+            let mut config = super::ServerConfig::from_mode(false, None);
+            config.scheduler_strategy = super::SchedulerStrategy::MostLoaded;
+            config.autoscaler = Some(super::EmbeddedAutoscalerConfig {
+                enabled: true,
+                policy: super::AutoscalerPolicy {
+                    min_nodes: 0,
+                    max_nodes: 4,
+                    node_vcpu: 4,
+                    node_memory_mib: 8_192,
+                    idle_cooldown_ms: 60_000,
+                    ..super::AutoscalerPolicy::default()
+                },
+                instance_prefix: "mabox-w7".to_owned(),
+                lease_holder: "rev-a".to_owned(),
+                lease_ttl_ms: 30_000,
+                default_dry_run: true,
+                driver: None,
+            });
+            let server = ControlServer::build_with_config(
+                base.with_extension("json"),
+                Some(base.clone()),
+                None,
+                schema,
+                false,
+                config,
+            )
+            .expect("build server");
+
+            // 1) 0-node create + assign(queue_if_unavailable=true) returns 202 Accepted!
+            let create = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "t-w7",
+                "sandbox": "sb-queued",
+                "spec": { "image_ref": "/rootfs.ext4", "vcpu_count": 1, "memory_mib": 1024, "renewal_window_ms": 5000 },
+                "idempotency_key": "cr-q",
+                "now_unix_ms": 1000
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &create)
+                    .await
+                    .status,
+                200
+            );
+            let assign_queued = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "t-w7",
+                "sandbox": "sb-queued",
+                "node_id": "auto",
+                "expected_revision": 1,
+                "idempotency_key": "asgn-q",
+                "queue_if_unavailable": true
+            }))
+            .expect("json");
+            let q_resp = server
+                .dispatch_async("POST", "/v1/command", None, &assign_queued)
+                .await;
+            assert_eq!(q_resp.status, 202);
+            let q_json: serde_json::Value = serde_json::from_slice(&q_resp.body).expect("q json");
+            assert_eq!(q_json["queued"], true);
+
+            // 2) Embedded HA autoscaler sees pending queued sandbox and plans 0->1 scale-up!
+            let rec_resp = server
+                .dispatch_async(
+                    "POST",
+                    "/v1/autoscaler/reconcile",
+                    None,
+                    br#"{"dry_run":true,"now_unix_ms":2000,"holder":"rev-a"}"#,
+                )
+                .await;
+            assert_eq!(rec_resp.status, 200);
+            let rec_json: serde_json::Value =
+                serde_json::from_slice(&rec_resp.body).expect("rec json");
+            assert_eq!(rec_json["skipped_lease_held"], false);
+            assert_eq!(rec_json["decision"]["scale_up_count"], 1);
+
+            // 3) First worker polls with 4C/8G physical + 6C/12G mild overcommit sponge ->
+            //    immediately auto-claims `sb-queued` in the very same `/v1/node/poll`!
+            let now = super::unix_now_ms();
+            let poll_seed = serde_json::to_vec(&serde_json::json!({
+                "node_id": "seed-1",
+                "capacity_cpu": 6,
+                "capacity_memory_mib": 12288,
+                "physical_cpu": 4,
+                "physical_memory_mib": 8192,
+                "host_memory_used_pct": 20,
+                "preempting": false,
+                "now_unix_ms": now,
+                "restarted": false
+            }))
+            .expect("json");
+            let poll_resp = server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_seed)
+                .await;
+            assert_eq!(poll_resp.status, 200);
+            let poll_json: serde_json::Value =
+                serde_json::from_slice(&poll_resp.body).expect("poll json");
+            assert_eq!(poll_json["commands"].as_array().map(Vec::len), Some(1));
+            assert_eq!(
+                poll_json["commands"][0]["request"]["command"]["sandbox"],
+                "sb-queued"
+            );
+
+            // 4) POST /v1/nodes/rebalance dry_run returns 200 OK cleanly!
+            let rebal_resp = server
+                .dispatch_async("POST", "/v1/nodes/rebalance", None, br#"{"dry_run":true}"#)
+                .await;
+            assert_eq!(rebal_resp.status, 200);
 
             drop(server);
             let _ = std::fs::remove_dir_all(&base);

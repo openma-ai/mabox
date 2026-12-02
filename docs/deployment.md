@@ -297,8 +297,28 @@ snapshot reference is missing.
   Packing leaves underutilized hosts empty sooner so node autoscalers can scale
   them in.
 - **`POST /v1/nodes/defrag`**: Triggers controlled fleet consolidation across
-  underutilized workers (checkpointing and migrating/re-packing sandboxes onto
-  denser hosts) so fragmented clusters drain idle nodes cleanly for scale-down.
+  underutilized workers (checkpointing and migrating/re-packing idle sandboxes
+  onto denser comfort-zone hosts, skipping sandboxes with active in-flight execs
+  by default) so fragmented clusters drain idle nodes cleanly for scale-down.
+- **Controlled Mild Overcommit Sponge & Smooth Rebalance (`POST /v1/nodes/rebalance`)**:
+  Workers report both physical 1:1 baseline (`physical_cpu` / `physical_memory_mib`)
+  and mild overcommit ceiling (e.g., `MABOX_CPU_OVERCOMMIT_RATIO=1.5`,
+  `MABOX_MEMORY_OVERCOMMIT_RATIO=1.35`) alongside live `host_memory_used_pct`
+  and GCP Spot preemption notices (`MABOX_GCP_PREEMPTION_PROBE=true`). The
+  scheduler strictly prefers nodes within their 1:1 comfort zone and only spills
+  sudden bursts into the mild sponge zone (eliminating 20–40s worker boot waits).
+  As soon as a burst worker registers, `POST /v1/nodes/rebalance` smoothly
+  evacuates idle sandboxes back to 1:1 comfort (protecting active in-flight
+  `exec` commands) with strict monotonic `(generation, fence_token)` fencing.
+- **Embedded HA Control-Plane Autoscaler (`POST /v1/autoscaler/reconcile`)**:
+  Set `MABOX_AUTOSCALER_ENABLED=true` on `mabox-control-server` (Cloud Run) plus
+  a free-tier 1-minute Cloud Scheduler job to get zero-SPOF `0→N` and `1→N`
+  autoscaling (with lock-free PG17/LSM CAS lease across multi-replica Cloud Run,
+  mixed `c3-highcpu-4` seed + `n4-highcpu-8` burst tiers, Spot stockout fallback
+  chains, and event-driven fast wake on `queue_if_unavailable: true` assigns or
+  Spot preemption notices). Pre-bake custom GCE worker images via
+  [`deploy/serverless/bake-worker-image.sh`](../deploy/serverless/bake-worker-image.sh)
+  to cut cold worker boot to ~15–20s.
 
 ### Per-Second Tenant Metering (`GET /v1/metering/usage`)
 

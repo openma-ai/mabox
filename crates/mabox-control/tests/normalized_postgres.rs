@@ -1086,3 +1086,101 @@ fn normalized_store_reclaims_expired_leases_and_prunes_aged_history() {
 
     reset_tables(&dsn);
 }
+
+#[test]
+#[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
+#[allow(clippy::too_many_lines)]
+fn normalized_store_wave7_metrics_rebalance_claim_and_ha_autoscaler_lease() {
+    let schema = TestSchema::new("wave7");
+    let dsn = schema.dsn().to_owned();
+    reset_tables(&dsn);
+
+    let store = NormalizedPostgresStore::new(dsn.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    // 1) Create unassigned sandbox, heartbeat with mild overcommit metrics, and auto-claim!
+    let sb_key = key("t-w7", "sb-pg-w7");
+    rt.block_on(store.create_with_policy_async(
+        &CreateRequest {
+            key: sb_key.clone(),
+            spec: spec_with_leases(Some(60_000), Some(60_000)),
+            idempotency_key: IdempotencyKey::new("pg-w7-cr").expect("idem"),
+            now_unix_ms: 1_000,
+        },
+        &mabox_control::SandboxPolicy::default(),
+    ))
+    .expect("create");
+    assert_eq!(
+        rt.block_on(store.queue_pending_assignment_async(&sb_key, 1))
+            .expect("queue pending"),
+        1
+    );
+
+    let seed = NodeId::new("pg-seed-1").expect("seed");
+    rt.block_on(store.heartbeat_with_metrics_async(
+        &seed,
+        mabox_control::NodeHeartbeatMetrics {
+            capacity_cpu: 6,
+            capacity_memory_mib: 12_288,
+            physical_cpu: 4,
+            physical_memory_mib: 8_192,
+            host_memory_used_pct: 42,
+            preempting: false,
+        },
+        2_000,
+    ))
+    .expect("hb metrics");
+
+    let claimed = rt
+        .block_on(store.claim_pending_assignments_async(
+            mabox_control::SchedulerStrategy::MostLoaded,
+            2_000,
+            60_000,
+        ))
+        .expect("claim pending");
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].0, seed);
+
+    let loaded = rt.block_on(store.load_async()).expect("load");
+    let cap = loaded
+        .node_capacities()
+        .into_iter()
+        .find(|n| n.id == "pg-seed-1")
+        .expect("seed cap");
+    assert_eq!(cap.physical_cpu, 4);
+    assert_eq!(cap.physical_memory_mib, 8_192);
+    assert_eq!(cap.host_memory_used_pct, 42);
+    assert!(!cap.preempting);
+
+    // 2) Lock-free 1-RTT SQL CAS autoscaler lease across concurrent Cloud Run replicas!
+    let l1 = rt
+        .block_on(store.try_acquire_autoscaler_lease_async("cr-rev-1", 10_000, 30_000))
+        .expect("acquire 1");
+    assert!(l1.is_some());
+    let l2 = rt
+        .block_on(store.try_acquire_autoscaler_lease_async("cr-rev-2", 15_000, 30_000))
+        .expect("contend 2");
+    assert!(l2.is_none(), "live lease must block second replica");
+    let mut idle = std::collections::BTreeMap::new();
+    idle.insert("pg-burst-1".to_owned(), 10_000);
+    rt.block_on(store.commit_autoscaler_state_async("cr-rev-1", &idle, true))
+        .expect("commit 1");
+    let l2_after = rt
+        .block_on(store.try_acquire_autoscaler_lease_async("cr-rev-2", 16_000, 30_000))
+        .expect("acquire 2 after release")
+        .expect("released lease acquired");
+    assert_eq!(l2_after.get("pg-burst-1"), Some(&10_000));
+
+    // 3) Rebalance endpoint dry_run succeeds cleanly on normalized PG17!
+    let rebal = rt
+        .block_on(
+            store.execute_rebalance_step_async(&mabox_control::RebalanceConfig::default(), true),
+        )
+        .expect("rebalance");
+    assert_eq!(rebal.planned.len(), 0);
+
+    reset_tables(&dsn);
+}

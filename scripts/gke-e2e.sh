@@ -368,20 +368,31 @@ fi
 if [[ -n "$node_boot_args" ]]; then
     helm_args+=(--set-string "node.bootArgs=$node_boot_args")
 fi
-# Emit checkpoint phase timings from the worker. This stays opt-in for normal
-# deployments and makes the performance lane independently auditable.
-helm_args+=(--set-string 'node.env[0].name=MABOX_CHECKPOINT_TIMING')
-helm_args+=(--set-string 'node.env[0].value=1')
-node_env_index=1
-if [[ "${MABOX_INCREMENTAL_SNAPSHOTS:-false}" == true ]]; then
-    helm_args+=(--set-string "node.env[$node_env_index].name=MABOX_INCREMENTAL_SNAPSHOTS")
-    helm_args+=(--set-string "node.env[$node_env_index].value=true")
-    node_env_index=$((node_env_index + 1))
-fi
+# Emit checkpoint phase timings from the worker while preserving the cloud
+# profile's Wave 3 cost-efficiency env defaults (Helm `--set node.env[0]`
+# replaces the array from values.cloud.yaml).
+evict_on_pause="${MABOX_EVICT_ON_PAUSE:-true}"
+incremental_snapshots="${MABOX_INCREMENTAL_SNAPSHOTS:-true}"
+compression_min_bytes="${MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES:-4096}"
+idle_poll_max_ms="${MABOX_CONTROL_IDLE_POLL_MAX_MS:-5000}"
+long_poll_ms="${MABOX_CONTROL_LONG_POLL_MS:-25000}"
+node_env_entries=(
+    "MABOX_CHECKPOINT_TIMING=1"
+    "MABOX_EVICT_ON_PAUSE=${evict_on_pause}"
+    "MABOX_INCREMENTAL_SNAPSHOTS=${incremental_snapshots}"
+    "MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES=${compression_min_bytes}"
+    "MABOX_CONTROL_IDLE_POLL_MAX_MS=${idle_poll_max_ms}"
+    "MABOX_CONTROL_LONG_POLL_MS=${long_poll_ms}"
+)
 if [[ "$precompress_import" == true ]]; then
-    helm_args+=(--set-string "node.env[$node_env_index].name=MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT")
-    helm_args+=(--set-string "node.env[$node_env_index].value=true")
+    node_env_entries+=("MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT=true")
 fi
+node_env_index=0
+for entry in "${node_env_entries[@]}"; do
+    helm_args+=(--set-string "node.env[$node_env_index].name=${entry%%=*}")
+    helm_args+=(--set-string "node.env[$node_env_index].value=${entry#*=}")
+    node_env_index=$((node_env_index + 1))
+done
 if [[ "$object_store_provider" == gcs && -n "$gcs_service_account" ]]; then
     helm_args+=(--set-string "serviceAccount.annotations.iam\\.gke\\.io/gcp-service-account=$gcs_service_account")
 fi
@@ -397,7 +408,10 @@ Path("$evidence_dir/benchmark-config.json").write_text(
         {
             "machine_type": "$machine_type",
             "disk_type": "$disk_type",
-            "incremental_snapshots": "${MABOX_INCREMENTAL_SNAPSHOTS:-false}" == "true",
+            "evict_on_pause": "$evict_on_pause" == "true",
+            "incremental_snapshots": "$incremental_snapshots" == "true",
+            "compression_min_bytes": int("$compression_min_bytes"),
+            "long_poll_ms": int("$long_poll_ms"),
             "precompress_import": "$precompress_import" == "true",
             "checkpoint_repeats": int("$checkpoint_repeats"),
             "memory_mib": 256,

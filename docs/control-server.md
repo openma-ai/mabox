@@ -59,7 +59,7 @@ The initial HTTP surface has the following routes.
 - `POST /v1/leases/reconcile` with `{ "now_unix_ms": ... }` to reclaim
   sandboxes whose hard lease deadline has elapsed (emitting `Destroy` commands
   for assigned sandboxes and stopping unassigned sandboxes immediately).
-- `POST /v1/maintenance/prune` with `{ "audit_older_than_unix_ms": ..., "ops_older_than_unix_ms": ..., "limit": ... }`
+- `POST /v1/maintenance/prune` with `{ "audit_before_unix_ms": ..., "ops_before_unix_ms": ..., "max_rows": ... }`
   to prune aged audit events and terminal operations/exec records in bounded
   batches without locks.
 - `POST /v1/command` with `create`, `heartbeat`, `assign`, `pause`, `snapshot`,

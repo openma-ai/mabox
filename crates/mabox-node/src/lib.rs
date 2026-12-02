@@ -17,8 +17,9 @@ use mabox_control::{
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
-    BootSource, Drive, FirecrackerClient, FirecrackerError, MachineConfig, MemoryBackend,
-    MemoryBackendType, SnapshotCreate, SnapshotLoad, SnapshotType, Vsock, VsockOverride,
+    BootSource, Drive, FirecrackerClient, FirecrackerError, FirecrackerSession, MachineConfig,
+    MemoryBackend, MemoryBackendType, SnapshotCreate, SnapshotLoad, SnapshotType, Vsock,
+    VsockOverride,
 };
 use mabox_protocol::{Frame, Payload, read_frame, write_frame};
 use mabox_storage::{ArtifactBackend, CheckpointManifest, Digest, LayerStore, StorageError};
@@ -35,6 +36,9 @@ pub use local::{
 const LAZY_MEMORY_PROVIDER_PROTOCOL_VERSION: u64 = 1;
 const LAZY_MEMORY_PROVIDER_MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const LAZY_MEMORY_PROVIDER_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const POLL_BACKOFF_INITIAL: Duration = Duration::from_millis(1);
+const POLL_BACKOFF_MAX: Duration = Duration::from_millis(16);
+const TERMINATE_GRACE_PERIOD: Duration = Duration::from_millis(500);
 
 /// Default guest-agent vsock port used by the first runtime milestone.
 pub const GUEST_AGENT_PORT: u32 = 1024;
@@ -277,24 +281,22 @@ fn write_provider_request(
 fn read_provider_response(
     stream: &mut impl Read,
 ) -> Result<serde_json::Value, LazyMemoryProviderError> {
+    let max_bytes_with_newline =
+        u64::try_from(LAZY_MEMORY_PROVIDER_MAX_RESPONSE_BYTES.saturating_add(1))
+            .unwrap_or(u64::MAX);
+    let mut reader = BufReader::new(stream.take(max_bytes_with_newline));
     let mut bytes = Vec::new();
-    let mut byte = [0_u8; 1];
-    loop {
-        let read = stream.read(&mut byte)?;
-        if read == 0 {
-            return Err(LazyMemoryProviderError::InvalidResponse(
-                "response ended before newline".to_owned(),
-            ));
-        }
-        if byte[0] == b'\n' {
-            break;
-        }
-        bytes.push(byte[0]);
-        if bytes.len() > LAZY_MEMORY_PROVIDER_MAX_RESPONSE_BYTES {
-            return Err(LazyMemoryProviderError::InvalidResponse(
-                "response exceeds 64 KiB".to_owned(),
-            ));
-        }
+    reader.read_until(b'\n', &mut bytes)?;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    } else if bytes.len() > LAZY_MEMORY_PROVIDER_MAX_RESPONSE_BYTES {
+        return Err(LazyMemoryProviderError::InvalidResponse(
+            "response exceeds 64 KiB".to_owned(),
+        ));
+    } else {
+        return Err(LazyMemoryProviderError::InvalidResponse(
+            "response ended before newline".to_owned(),
+        ));
     }
     serde_json::from_slice(&bytes)
         .map_err(|error| LazyMemoryProviderError::InvalidResponse(error.to_string()))
@@ -866,7 +868,7 @@ impl FirecrackerRuntimeConfig {
 #[derive(Debug)]
 struct FirecrackerRecord {
     child: Child,
-    client: FirecrackerClient,
+    session: FirecrackerSession,
     guest_agent: GuestAgentClient,
     socket_path: PathBuf,
     base_layer: Digest,
@@ -955,20 +957,25 @@ impl FirecrackerRuntime {
         self.config.state_dir.join("sandboxes").join(id.as_str())
     }
 
-    fn wait_for_socket(&self, socket_path: &Path) -> Result<(), FirecrackerRuntimeError> {
+    fn wait_for_socket(
+        &self,
+        socket_path: &Path,
+    ) -> Result<std::os::unix::net::UnixStream, FirecrackerRuntimeError> {
         let deadline = Instant::now() + self.config.startup_timeout;
+        let mut backoff = POLL_BACKOFF_INITIAL;
         loop {
             match std::os::unix::net::UnixStream::connect(socket_path) {
-                Ok(_) => return Ok(()),
-                Err(error) if Instant::now() < deadline => {
+                Ok(stream) => return Ok(stream),
+                Err(error) => {
                     if error.kind() != io::ErrorKind::NotFound
                         && error.kind() != io::ErrorKind::ConnectionRefused
                     {
                         return Err(FirecrackerRuntimeError::Io(error));
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    if !sleep_with_backoff(&mut backoff, deadline) {
+                        return Err(FirecrackerRuntimeError::Io(error));
+                    }
                 }
-                Err(error) => return Err(FirecrackerRuntimeError::Io(error)),
             }
         }
     }
@@ -1052,21 +1059,23 @@ impl FirecrackerRuntime {
 
     fn configure_new_vm(
         &self,
-        client: &FirecrackerClient,
         socket_path: &Path,
         writable_rootfs: &Path,
         vsock_path: &Path,
         spec: &SandboxSpec,
-    ) -> Result<(), FirecrackerRuntimeError> {
-        self.wait_for_socket(socket_path)?;
-        client
+    ) -> Result<FirecrackerSession, FirecrackerRuntimeError> {
+        let stream = self.wait_for_socket(socket_path)?;
+        let mut session = FirecrackerClient::new(socket_path)
+            .session_with_stream(stream)
+            .map_err(FirecrackerRuntimeError::Api)?;
+        session
             .put_boot_source(&BootSource {
                 kernel_image_path: self.config.kernel_image.display().to_string(),
                 boot_args: self.config.boot_args.clone(),
                 initrd_path: None,
             })
             .map_err(FirecrackerRuntimeError::Api)?;
-        client
+        session
             .put_drive(&Drive {
                 drive_id: "rootfs".to_owned(),
                 path_on_host: writable_rootfs.display().to_string(),
@@ -1074,7 +1083,7 @@ impl FirecrackerRuntime {
                 is_read_only: false,
             })
             .map_err(FirecrackerRuntimeError::Api)?;
-        client
+        session
             .put_machine_config(&MachineConfig {
                 vcpu_count: spec.vcpu_count,
                 mem_size_mib: spec.memory_mib,
@@ -1082,14 +1091,15 @@ impl FirecrackerRuntime {
                 track_dirty_pages: Some(true),
             })
             .map_err(FirecrackerRuntimeError::Api)?;
-        client
+        session
             .put_vsock(&Vsock {
                 vsock_id: "vsock0".to_owned(),
                 guest_cid: 3,
                 uds_path: vsock_path.display().to_string(),
             })
             .map_err(FirecrackerRuntimeError::Api)?;
-        client.start().map_err(FirecrackerRuntimeError::Api)
+        session.start().map_err(FirecrackerRuntimeError::Api)?;
+        Ok(session)
     }
 }
 
@@ -1165,22 +1175,22 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
-        let client = FirecrackerClient::new(&socket_path);
-        let configure_result =
-            self.configure_new_vm(&client, &socket_path, &writable_rootfs, &vsock_path, spec);
-
-        if let Err(error) = configure_result {
-            Self::cleanup_failed_child(&mut child, &socket_path);
-            let _ = self.storage.unpin_owner(id.as_str());
-            let _ = fs::remove_file(&pid_path);
-            return Err(error);
-        }
+        let session = match self.configure_new_vm(&socket_path, &writable_rootfs, &vsock_path, spec)
+        {
+            Ok(session) => session,
+            Err(error) => {
+                Self::cleanup_failed_child(&mut child, &socket_path);
+                let _ = self.storage.unpin_owner(id.as_str());
+                let _ = fs::remove_file(&pid_path);
+                return Err(error);
+            }
+        };
 
         self.sandboxes.insert(
             id.clone(),
             FirecrackerRecord {
                 child,
-                client,
+                session,
                 guest_agent: GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT),
                 socket_path,
                 base_layer: base_blob.digest,
@@ -1224,9 +1234,9 @@ impl RuntimeControl for FirecrackerRuntime {
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         self.sandboxes
-            .get(id)
+            .get_mut(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
-            .client
+            .session
             .pause()
             .map_err(FirecrackerRuntimeError::Api)
     }
@@ -1237,37 +1247,40 @@ impl RuntimeControl for FirecrackerRuntime {
         fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
         let snapshot_path = staging_dir.join(format!("{}.snapshot.tmp", checkpoint.id));
         let mem_file_path = staging_dir.join(format!("{}.mem.tmp", checkpoint.id));
-        let (client, base_layer, writable_rootfs, parent_checkpoint) = {
+        let (base_layer, writable_rootfs, parent_checkpoint, incremental, snapshot_result, elapsed) = {
             let record = self
                 .sandboxes
-                .get(id)
+                .get_mut(id)
                 .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+            let incremental = self.config.incremental_snapshots && record.last_checkpoint.is_some();
+            let snapshot_started_at = Instant::now();
+            let snapshot_result = record
+                .session
+                .create_snapshot(&SnapshotCreate {
+                    snapshot_type: if incremental {
+                        SnapshotType::Diff
+                    } else {
+                        SnapshotType::Full
+                    },
+                    snapshot_path: snapshot_path.display().to_string(),
+                    mem_file_path: mem_file_path.display().to_string(),
+                    // The storage import below hashes and fsyncs each snapshot file
+                    // before publishing the checkpoint manifest. Avoid paying for
+                    // Firecracker's redundant fsync while the sandbox is paused.
+                    // The checkpoint only becomes visible after the durable CAS
+                    // import and manifest commit complete.
+                    sync_snapshot_files: Some(false),
+                })
+                .map_err(FirecrackerRuntimeError::Api);
             (
-                record.client.clone(),
                 record.base_layer.clone(),
                 record.writable_rootfs.clone(),
                 record.last_checkpoint.clone(),
+                incremental,
+                snapshot_result,
+                snapshot_started_at.elapsed(),
             )
         };
-        let incremental = self.config.incremental_snapshots && parent_checkpoint.is_some();
-        let snapshot_started_at = Instant::now();
-        let snapshot_result = client
-            .create_snapshot(&SnapshotCreate {
-                snapshot_type: if incremental {
-                    SnapshotType::Diff
-                } else {
-                    SnapshotType::Full
-                },
-                snapshot_path: snapshot_path.display().to_string(),
-                mem_file_path: mem_file_path.display().to_string(),
-                // The storage import below hashes and fsyncs each snapshot file
-                // before publishing the checkpoint manifest. Avoid paying for
-                // Firecracker's redundant fsync while the sandbox is paused.
-                // The checkpoint only becomes visible after the durable CAS
-                // import and manifest commit complete.
-                sync_snapshot_files: Some(false),
-            })
-            .map_err(FirecrackerRuntimeError::Api);
         if let Err(error) = snapshot_result {
             let _ = fs::remove_file(&snapshot_path);
             let _ = fs::remove_file(&mem_file_path);
@@ -1277,7 +1290,7 @@ impl RuntimeControl for FirecrackerRuntime {
             id.as_str(),
             checkpoint.id.as_str(),
             "firecracker_snapshot",
-            snapshot_started_at.elapsed(),
+            elapsed,
         );
         let commit_started_at = Instant::now();
         let commit_result = if incremental {
@@ -1488,27 +1501,28 @@ impl RuntimeControl for FirecrackerRuntime {
             }
             return Err(FirecrackerRuntimeError::Io(error));
         }
-        let client = FirecrackerClient::new(&socket_path);
         let restore_started_at = Instant::now();
-        let restore_result = self
-            .wait_for_socket(&socket_path)
-            .and_then(|()| {
-                client
-                    .load_snapshot(&SnapshotLoad {
-                        snapshot_path: snapshot_path.display().to_string(),
-                        mem_backend: MemoryBackend {
-                            backend_path: memory_backend_path.display().to_string(),
-                            backend_type: MemoryBackendType::File,
-                        },
-                        track_dirty_pages: Some(true),
-                        resume_vm: Some(false),
-                        vsock_override: Some(VsockOverride {
-                            uds_path: vsock_path.display().to_string(),
-                        }),
-                    })
-                    .map_err(FirecrackerRuntimeError::Api)
-            })
-            .and_then(|()| client.resume().map_err(FirecrackerRuntimeError::Api));
+        let restore_result = self.wait_for_socket(&socket_path).and_then(|stream| {
+            let mut session = FirecrackerClient::new(&socket_path)
+                .session_with_stream(stream)
+                .map_err(FirecrackerRuntimeError::Api)?;
+            session
+                .load_snapshot(&SnapshotLoad {
+                    snapshot_path: snapshot_path.display().to_string(),
+                    mem_backend: MemoryBackend {
+                        backend_path: memory_backend_path.display().to_string(),
+                        backend_type: MemoryBackendType::File,
+                    },
+                    track_dirty_pages: Some(true),
+                    resume_vm: Some(false),
+                    vsock_override: Some(VsockOverride {
+                        uds_path: vsock_path.display().to_string(),
+                    }),
+                })
+                .map_err(FirecrackerRuntimeError::Api)?;
+            session.resume().map_err(FirecrackerRuntimeError::Api)?;
+            Ok(session)
+        });
         emit_checkpoint_timing(
             id.as_str(),
             checkpoint.id.as_str(),
@@ -1516,31 +1530,34 @@ impl RuntimeControl for FirecrackerRuntime {
             restore_started_at.elapsed(),
         );
 
-        if let Err(error) = restore_result {
-            eprintln!(
-                "mabox restore firecracker failed sandbox_id={} checkpoint_id={} error={error}",
-                id.as_str(),
-                checkpoint.id.as_str()
-            );
-            Self::cleanup_failed_child(&mut child, &socket_path);
-            if let (Some(provider), Some(lease)) =
-                (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
-            {
-                let _ = provider.release(lease);
+        let session = match restore_result {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!(
+                    "mabox restore firecracker failed sandbox_id={} checkpoint_id={} error={error}",
+                    id.as_str(),
+                    checkpoint.id.as_str()
+                );
+                Self::cleanup_failed_child(&mut child, &socket_path);
+                if let (Some(provider), Some(lease)) =
+                    (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
+                {
+                    let _ = provider.release(lease);
+                }
+                let _ = self.storage.unpin_owner(id.as_str());
+                if let Some(memory_file) = &mem_file_path {
+                    let _ = fs::remove_file(memory_file);
+                }
+                let _ = fs::remove_file(&pid_path);
+                return Err(error);
             }
-            let _ = self.storage.unpin_owner(id.as_str());
-            if let Some(memory_file) = &mem_file_path {
-                let _ = fs::remove_file(memory_file);
-            }
-            let _ = fs::remove_file(&pid_path);
-            return Err(error);
-        }
+        };
 
         self.sandboxes.insert(
             id.clone(),
             FirecrackerRecord {
                 child,
-                client,
+                session,
                 guest_agent: GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT),
                 socket_path,
                 base_layer,
@@ -1585,9 +1602,9 @@ impl RuntimeControl for FirecrackerRuntime {
 
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         self.sandboxes
-            .get(id)
+            .get_mut(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
-            .client
+            .session
             .resume()
             .map_err(FirecrackerRuntimeError::Api)
     }
@@ -1736,16 +1753,38 @@ fn process_is_firecracker(pid: u32) -> bool {
     })
 }
 
+fn next_backoff(current: Duration, remaining: Duration) -> (Duration, Duration) {
+    let sleep = current.min(remaining);
+    let next = current.saturating_mul(2).min(POLL_BACKOFF_MAX);
+    (sleep, next)
+}
+
+fn sleep_with_backoff(backoff: &mut Duration, deadline: Instant) -> bool {
+    let now = Instant::now();
+    if now >= deadline {
+        return false;
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    let (sleep, next) = next_backoff(*backoff, remaining);
+    thread::sleep(sleep);
+    *backoff = next;
+    true
+}
+
 fn terminate_process(pid: u32) {
-    let pid = pid.to_string();
-    let _ = Command::new("kill").args(["-TERM", &pid]).status();
-    for _ in 0..20 {
-        if !process_is_firecracker(pid.parse().unwrap_or_default()) {
+    let pid_arg = pid.to_string();
+    let _ = Command::new("kill").args(["-TERM", &pid_arg]).status();
+    let deadline = Instant::now() + TERMINATE_GRACE_PERIOD;
+    let mut backoff = POLL_BACKOFF_INITIAL;
+    loop {
+        if !process_is_firecracker(pid) {
             return;
         }
-        thread::sleep(Duration::from_millis(25));
+        if !sleep_with_backoff(&mut backoff, deadline) {
+            break;
+        }
     }
-    let _ = Command::new("kill").args(["-KILL", &pid]).status();
+    let _ = Command::new("kill").args(["-KILL", &pid_arg]).status();
 }
 
 fn unix_now_ms() -> u64 {
@@ -3160,5 +3199,148 @@ mod tests {
                 checkpoint_id: "checkpoint-1".to_owned(),
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_provider_response_enforces_size_limit_and_newline() {
+        use std::io::Cursor;
+
+        let mut ok = Cursor::new(b"{\"version\":1,\"ok\":true}\n".to_vec());
+        let parsed = super::read_provider_response(&mut ok).expect("valid response should parse");
+        assert_eq!(parsed["ok"], true);
+
+        let prefix = b"{\"v\":\"";
+        let suffix = b"\"}";
+        let fill_len = super::LAZY_MEMORY_PROVIDER_MAX_RESPONSE_BYTES - prefix.len() - suffix.len();
+        let mut exact = Vec::with_capacity(super::LAZY_MEMORY_PROVIDER_MAX_RESPONSE_BYTES + 1);
+        exact.extend_from_slice(prefix);
+        exact.resize(prefix.len() + fill_len, b'a');
+        exact.extend_from_slice(suffix);
+        assert_eq!(exact.len(), super::LAZY_MEMORY_PROVIDER_MAX_RESPONSE_BYTES);
+        exact.push(b'\n');
+        let mut exact_cursor = Cursor::new(exact);
+        assert!(super::read_provider_response(&mut exact_cursor).is_ok());
+
+        let mut oversized = vec![b'x'; super::LAZY_MEMORY_PROVIDER_MAX_RESPONSE_BYTES + 1];
+        oversized.push(b'\n');
+        let mut oversized_cursor = Cursor::new(oversized);
+        assert!(matches!(
+            super::read_provider_response(&mut oversized_cursor),
+            Err(super::LazyMemoryProviderError::InvalidResponse(message))
+                if message == "response exceeds 64 KiB"
+        ));
+
+        let mut truncated = Cursor::new(b"{\"version\":1}".to_vec());
+        assert!(matches!(
+            super::read_provider_response(&mut truncated),
+            Err(super::LazyMemoryProviderError::InvalidResponse(message))
+                if message == "response ended before newline"
+        ));
+    }
+
+    #[test]
+    fn readiness_backoff_doubles_caps_at_16ms_and_bounds_by_deadline() {
+        let mut backoff = super::POLL_BACKOFF_INITIAL;
+        let mut sleeps = Vec::new();
+        for _ in 0..6 {
+            let (sleep, next) = super::next_backoff(backoff, Duration::from_secs(1));
+            sleeps.push(sleep);
+            backoff = next;
+        }
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(4),
+                Duration::from_millis(8),
+                Duration::from_millis(16),
+                Duration::from_millis(16),
+            ]
+        );
+        let (bounded, _) = super::next_backoff(Duration::from_millis(16), Duration::from_millis(3));
+        assert_eq!(bounded, Duration::from_millis(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configure_new_vm_reuses_single_keep_alive_uds_connection() {
+        use std::io::Read;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let socket_path = std::env::temp_dir().join(format!(
+            "mabox-boot-ka-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+                % 1_000_000_000
+        ));
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("mock firecracker socket");
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accept_count);
+        let server_requests = Arc::clone(&request_count);
+
+        let server = thread::spawn(move || {
+            while server_requests.load(Ordering::SeqCst) < 5 {
+                let (stream, _) = listener.accept().expect("boot client should connect");
+                server_accepts.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).expect("request line") == 0 {
+                        break;
+                    }
+                    let mut content_length = 0_usize;
+                    loop {
+                        let mut line = String::new();
+                        let read = reader.read_line(&mut line).expect("header line");
+                        assert!(read > 0);
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse().expect("content-length");
+                        }
+                    }
+                    let mut body = vec![0_u8; content_length];
+                    reader.read_exact(&mut body).expect("body");
+                    reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .expect("response");
+                    if server_requests.fetch_add(1, Ordering::SeqCst) + 1 >= 5 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let runtime = FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(
+            "/firecracker",
+            "/vmlinux",
+            "/tmp/mabox-boot-ka-state",
+        ));
+        let session = runtime
+            .configure_new_vm(
+                &socket_path,
+                &PathBuf::from("/tmp/rootfs.ext4"),
+                &PathBuf::from("/tmp/guest.vsock"),
+                &spec(),
+            )
+            .expect("configure_new_vm should succeed over keep-alive");
+        drop(session);
+        server.join().expect("mock firecracker server should exit");
+        let _ = std::fs::remove_file(&socket_path);
+
+        assert_eq!(request_count.load(Ordering::SeqCst), 5);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
     }
 }

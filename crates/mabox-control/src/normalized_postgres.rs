@@ -652,9 +652,9 @@ impl NormalizedPostgresStore {
         operation_id: Option<&str>,
         details: &Value,
     ) -> Result<AuditEvent, ControlError> {
-        let mut client = self.get_client().await?;
+        let client = self.get_client().await?;
         normalized_ops::op_record_audit(
-            &mut client,
+            &client,
             tenant,
             sandbox,
             action,
@@ -682,8 +682,8 @@ impl NormalizedPostgresStore {
             .validate()
             .map_err(|error| ControlError::InvalidSpec(error.to_string()))?;
         policy.validate()?;
-        let mut client = self.get_client().await?;
-        normalized_ops::op_create_with_policy(&mut client, request, policy).await
+        let client = self.get_client().await?;
+        normalized_ops::op_create_with_policy(&client, request, policy).await
     }
 
     /// Async lock-free `heartbeat`.
@@ -698,9 +698,9 @@ impl NormalizedPostgresStore {
         capacity_memory_mib: u64,
         now_unix_ms: u64,
     ) -> Result<(), ControlError> {
-        let mut client = self.get_client().await?;
+        let client = self.get_client().await?;
         normalized_ops::op_heartbeat(
-            &mut client,
+            &client,
             node,
             capacity_cpu,
             capacity_memory_mib,
@@ -726,15 +726,8 @@ impl NormalizedPostgresStore {
                 "exec program must not be empty".into(),
             ));
         }
-        let mut client = self.get_client().await?;
-        normalized_ops::op_exec(
-            &mut client,
-            key,
-            expected_revision,
-            idempotency_key,
-            request,
-        )
-        .await
+        let client = self.get_client().await?;
+        normalized_ops::op_exec(&client, key, expected_revision, idempotency_key, request).await
     }
 
     /// Async lock-free `apply_node_exec_result`.
@@ -747,8 +740,8 @@ impl NormalizedPostgresStore {
         key: &SandboxKey,
         result: &NodeExecResult,
     ) -> Result<ExecRecord, ControlError> {
-        let mut client = self.get_client().await?;
-        normalized_ops::op_apply_node_exec_result(&mut client, key, result).await
+        let client = self.get_client().await?;
+        normalized_ops::op_apply_node_exec_result(&client, key, result).await
     }
 
     /// Async lock-free `reconcile_node_restart`.
@@ -757,8 +750,8 @@ impl NormalizedPostgresStore {
     ///
     /// Returns [`ControlError`] on backend failure.
     pub async fn reconcile_node_restart_async(&self, node: &NodeId) -> Result<u64, ControlError> {
-        let mut client = self.get_client().await?;
-        normalized_ops::op_reconcile_node_restart(&mut client, node).await
+        let client = self.get_client().await?;
+        normalized_ops::op_reconcile_node_restart(&client, node).await
     }
 
     /// Async lock-free `assign_node`.
@@ -773,9 +766,16 @@ impl NormalizedPostgresStore {
         expected_revision: u64,
         idempotency_key: &IdempotencyKey,
     ) -> Result<NodeCommand, ControlError> {
-        let mut client = self.get_client().await?;
-        normalized_ops::op_assign_node(&mut client, key, node, expected_revision, idempotency_key)
-            .await
+        let client = self.get_client().await?;
+        normalized_ops::op_assign_node(
+            &client,
+            key,
+            node,
+            expected_revision,
+            idempotency_key,
+            false,
+        )
+        .await
     }
 
     /// Async lock-free `restore`.
@@ -790,14 +790,8 @@ impl NormalizedPostgresStore {
         expected_revision: u64,
         idempotency_key: &IdempotencyKey,
     ) -> Result<NodeCommand, ControlError> {
-        let sandbox = self
-            .get_sandbox_async(key)
-            .await?
-            .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-        if sandbox.checkpoint.is_none() {
-            return Err(ControlError::MissingCheckpoint(key.clone()));
-        }
-        self.assign_node_async(key, node, expected_revision, idempotency_key)
+        let client = self.get_client().await?;
+        normalized_ops::op_assign_node(&client, key, node, expected_revision, idempotency_key, true)
             .await
     }
 
@@ -811,8 +805,8 @@ impl NormalizedPostgresStore {
         key: &SandboxKey,
         event: &NodeEvent,
     ) -> Result<SandboxRecord, ControlError> {
-        let mut client = self.get_client().await?;
-        normalized_ops::op_apply_node_event(&mut client, key, event).await
+        let client = self.get_client().await?;
+        normalized_ops::op_apply_node_event(&client, key, event).await
     }
 
     /// Async lock-free lifecycle command (`pause`, `resume`, `destroy`).
@@ -829,9 +823,9 @@ impl NormalizedPostgresStore {
         desired: DesiredState,
         command_kind: &NodeCommandKind,
     ) -> Result<OperationRef, ControlError> {
-        let mut client = self.get_client().await?;
+        let client = self.get_client().await?;
         normalized_ops::op_request_node_command(
-            &mut client,
+            &client,
             key,
             expected_revision,
             idempotency_key,
@@ -859,15 +853,9 @@ impl NormalizedPostgresStore {
                 "lease extension must be greater than zero".into(),
             ));
         }
-        let mut client = self.get_client().await?;
-        normalized_ops::op_renew_lease(
-            &mut client,
-            key,
-            expected_revision,
-            extension_ms,
-            now_unix_ms,
-        )
-        .await
+        let client = self.get_client().await?;
+        normalized_ops::op_renew_lease(&client, key, expected_revision, extension_ms, now_unix_ms)
+            .await
     }
 
     /// Async lock-free `fork`.
@@ -882,8 +870,8 @@ impl NormalizedPostgresStore {
         idempotency_key: &IdempotencyKey,
         now_unix_ms: u64,
     ) -> Result<OperationRef, ControlError> {
-        let mut client = self.get_client().await?;
-        normalized_ops::op_fork(&mut client, source, child, idempotency_key, now_unix_ms).await
+        let client = self.get_client().await?;
+        normalized_ops::op_fork(&client, source, child, idempotency_key, now_unix_ms).await
     }
 
     /// Async lock-free `get` returning a public [`SandboxRecord`].

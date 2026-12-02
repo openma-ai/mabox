@@ -327,3 +327,39 @@ Local release benchmarks (`cargo bench -p mabox-storage`) improved as follows:
 - `local-checkpoint` (256 MiB memory, 2 MiB dirty, 64 KiB chunk, 5 repeats):
   incremental p50 `129.92 ms` to `40.37 ms` (3.22x), p95 `134.34 ms` to
   `44.10 ms` (3.05x).
+
+## Wave 2: CoW reflink materialization, deferred `refs.json`, and transport polish
+
+A second zero-lock optimization pass targeted materialization, I/O buffer churn,
+and node/runtime transport round-trips:
+
+- **`mabox-storage` CoW reflink (`copy_atomic`)**: replaced physical `fs::copy`
+  with `reflink_copy::reflink_or_copy` (O(1) APFS `clonefile` / Linux XFS &
+  Btrfs `FICLONE` with automatic `fs::copy` fallback) while preserving atomic
+  temp-file rename and copy-on-write parent/child isolation.
+- **Deferred GC index rebuilds**: removed synchronous `rebuild_refs_unlocked()`
+  from `pin_verified_unlocked`, `unpin_owner_unlocked`, and `remove_checkpoint`
+  (`gc()` already rebuilds `refs.json` before sweeping; `rebuild_refs()`
+  remains explicit).
+- **Reusable thread-local 128 KiB I/O buffers**: eliminated per-call 128 KiB
+  heap allocations across streaming SHA-256 hashing and copy paths using a
+  reentrancy-safe `thread_local!` buffer (`try_borrow_mut` with fallback).
+- **Node, Firecracker, protocol, and guest-agent polish**: `mabox-node-agent`
+  now uses a persistent HTTP/1.1 keep-alive `ControlClient` (`TCP_NODELAY`,
+  30 s TTL DNS cache invalidated on connect error, adaptive zero-sleep re-poll
+  while work is pending); `mabox-firecracker` adds `FirecrackerSession`
+  keep-alive UDS reuse across multi-step VM boot; `mabox-node` replaces the
+  1-byte lazy-memory response loop with bounded `BufReader::read_until` and
+  replaces fixed 5 ms / 25 ms readiness sleeps with capped exponential backoff
+  (`1..16 ms`); `mabox-protocol` coalesces 4-byte length prefix + payload into
+  a single `write_all`; `mabox-guest-agent` truncates output vectors in place.
+
+Measured local release benchmarks (`cargo bench -p mabox-storage`, 5 repeats):
+
+- `local-cas` write throughput: `67.04 MiB/s` to `70.42 MiB/s`.
+- `local-checkpoint` (256 MiB memory, 2 MiB dirty, 2 MiB chunk): full capture
+  `170.11 ms` to `125.96 ms` (-26.0%), incremental p50 `42.01 ms` to
+  `38.01 ms`, p95 `47.05 ms` to `43.96 ms`.
+- `local-restore` (256 MiB memory + rootfs via CoW reflink): full restore
+  p50 `20.00 ms` / p95 `22.95 ms` (~12.8 GiB/s effective); 5-layer incremental
+  restore p50 `43.86 ms` / p95 `50.91 ms`.

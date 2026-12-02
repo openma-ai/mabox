@@ -240,6 +240,47 @@ Measured local PostgreSQL 17 and embedded LSM-tree results (release profile):
 | Local durable | `FileStore` vs `LsmStore` create | 114.84 ops/s | 61,279.05 ops/s (8t: 58,210 ops/s) | 533.6x |
 | Local durable | `LsmStore` point `get` | N/A | 2,499,609.44 ops/s (0.4 us) | wait-free |
 
+## Wave 2: 1-RTT atomic CTEs, binary LSM + group commit, and zero-allocation JSON
+
+A follow-up lock-free pass eliminated remaining per-request round-trips, hot-key
+writes, and intermediate JSON allocations:
+
+1. **1-RTT PostgreSQL Data-Modifying CTEs (`crates/mabox-control/src/normalized_ops.rs`)**:
+   Collapsed all hot control-plane mutations (`create_with_policy`, `renew_lease`,
+   `heartbeat`, `assign_node`, `restore`, `request_node_command`,
+   `apply_node_event`, `exec`, `apply_node_exec_result`, `fork`, `record_audit`,
+   and `reconcile_node_restart`) from 4–9 SQL round-trips (including `BEGIN` /
+   `COMMIT`) into single-statement atomic `WITH ... AS MATERIALIZED (...)` CTEs
+   using `prepare_cached`. Sequence advancement is gated on mutation predicates
+   so replays and conflicts never waste sequence numbers, and unique-constraint
+   violations roll back the implicit statement atomically.
+2. **Accelerated `LsmStore` (`crates/mabox-control/src/lsm_store.rs`)**:
+   Replaced internal JSON record encoding with compact `MessagePack`
+   (`rmp-serde`, magic byte `0x01`, transparent legacy JSON decode fallback),
+   removed the global `META_KEY` write from every hot-path `commit_batch()`
+   (written on `flush()`, `save()`, `commit()`, and `Drop`, with crash-safe
+   recovery from persisted records), and added a lock-free group-commit
+   flusher (`tokio::sync::mpsc::unbounded_channel` + `AtomicU8`/`thread::park`)
+   coalescing concurrent `SyncData` / `SyncAll` `db.persist()` barriers.
+3. **Zero-intermediate-allocation HTTP JSON (`mabox-control-server`) & `mabox-daemon` LSM**:
+   Replaced `serde_json::Value` response trees with borrowed `#[derive(Serialize)]`
+   view structs and static `Bytes::from_static` health/ready/accepted responses;
+   enabled `MABOX_DAEMON_STORE=lsm|rocksdb|file` in `mabox-daemon`.
+
+Measured Wave 1 vs. Wave 2 release benchmarks (live PostgreSQL 17 and local LSM):
+
+| Scale / Store | Metric | Wave 1 Lock-Free | Wave 2 Optimized | Gain (vs Wave 1 / vs Legacy) |
+| --- | --- | ---: | ---: | ---: |
+| PG 17 N = 200 | `create` p50 / p95 (ms) | 1.89 / 2.15 | 0.41 / 0.52 | 4.6x / 4.1x (43.1x vs JSONB) |
+| PG 17 N = 200 | `renew_lease` p50 / p95 (ms) | 1.14 / 1.25 | 0.33 / 0.38 | 3.4x / 3.3x (54.6x vs JSONB) |
+| PG 17 N = 200 | 8-thread parallel creates | 2,430.14 ops/s | 7,374.00 ops/s (0 conflicts) | 3.03x |
+| PG 17 N = 500 | `create` p50 / p95 (ms) | 2.03 / 2.18 | 0.68 / 0.97 | 3.0x / 2.3x (33.3x vs JSONB) |
+| PG 17 N = 500 | `renew_lease` p50 / p95 (ms) | 1.26 / 1.36 | 0.53 / 0.63 | 2.4x / 2.2x (46.8x vs JSONB) |
+| PG 17 N = 500 | 8-thread parallel creates (`N = 496`) | 2,624.39 ops/s | 6,529.48 ops/s (0 conflicts) | 2.49x |
+| Local durable | `LsmStore` create (Buffered) | 61,279.05 ops/s | 70,552.44 ops/s | +15.1% (621x vs `FileStore`) |
+| Local durable | `LsmStore` point `get` | 2,499,609.44 ops/s | 2,681,712.86 ops/s | +7.3% (0.37 us) |
+| Local durable | `LsmStore` 8t `SyncData` group commit | N/A | 1,717.83 ops/s | ~7x vs per-op fsync |
+
 ## Low-cost GCP validation
 
 The cloud lane is intentionally small:

@@ -29,7 +29,7 @@ fn main() {
     let iterations = env_u64("MABOX_BENCH_CHECKPOINT_ITERATIONS", 3).max(1);
     let result = run(&root, memory_bytes, dirty_bytes, chunk_bytes, iterations);
     fs::remove_dir_all(&root).expect("remove benchmark root");
-    let (full, incremental) = result.expect("checkpoint benchmark should succeed");
+    let results = result.expect("checkpoint benchmark should succeed");
 
     println!(
         "{{\"workload\":\"local-checkpoint\",\"memory_bytes\":{},\"dirty_bytes\":{},\"chunk_bytes\":{},\"incremental_iterations\":{},\"full_seconds\":{:.6},\"incremental_seconds\":{},\"incremental_p50_seconds\":{:.6},\"incremental_p95_seconds\":{:.6}}}",
@@ -37,11 +37,31 @@ fn main() {
         dirty_bytes,
         chunk_bytes,
         iterations,
-        full.as_secs_f64(),
-        json_durations(&incremental),
-        percentile(&incremental, 1, 2),
-        percentile(&incremental, 95, 100),
+        results.full.as_secs_f64(),
+        json_durations(&results.incremental),
+        percentile(&results.incremental, 1, 2),
+        percentile(&results.incremental, 95, 100),
     );
+    println!(
+        "{{\"workload\":\"local-restore\",\"memory_bytes\":{},\"dirty_bytes\":{},\"chunk_bytes\":{},\"iterations\":{},\"full_restore_seconds\":{},\"full_restore_p50_seconds\":{:.6},\"full_restore_p95_seconds\":{:.6},\"incremental_restore_seconds\":{},\"incremental_restore_p50_seconds\":{:.6},\"incremental_restore_p95_seconds\":{:.6}}}",
+        memory_bytes,
+        dirty_bytes,
+        chunk_bytes,
+        iterations,
+        json_durations(&results.full_restore),
+        percentile(&results.full_restore, 1, 2),
+        percentile(&results.full_restore, 95, 100),
+        json_durations(&results.incremental_restore),
+        percentile(&results.incremental_restore, 1, 2),
+        percentile(&results.incremental_restore, 95, 100),
+    );
+}
+
+struct BenchResults {
+    full: Duration,
+    incremental: Vec<Duration>,
+    full_restore: Vec<Duration>,
+    incremental_restore: Vec<Duration>,
 }
 
 fn run(
@@ -50,7 +70,7 @@ fn run(
     dirty_bytes: u64,
     chunk_bytes: u64,
     iterations: u64,
-) -> Result<(Duration, Vec<Duration>), mabox_storage::StorageError> {
+) -> Result<BenchResults, mabox_storage::StorageError> {
     let storage_root = root.join("store");
     let store = LayerStore::new(&storage_root).with_memory_delta_chunk_bytes(chunk_bytes);
     let base_path = root.join("base.ext4");
@@ -106,7 +126,35 @@ fn run(
         parent = checkpoint_id;
     }
 
-    Ok((full_elapsed, incremental_durations))
+    let mut full_restore_durations = Vec::with_capacity(usize::try_from(iterations).unwrap_or(0));
+    for iteration in 0..iterations {
+        let target_owner = format!("restore-full-{iteration}");
+        let restore_mem = root.join(&target_owner).join("restore.mem");
+        let started = Instant::now();
+        let prepared = store.prepare_checkpoint_as(&target_owner, "bench", "full")?;
+        let restored = store.finish_prepared_checkpoint_to(prepared, &restore_mem)?;
+        full_restore_durations.push(started.elapsed());
+        debug_assert_eq!(restored.memory_path, restore_mem);
+    }
+
+    let mut incremental_restore_durations =
+        Vec::with_capacity(usize::try_from(iterations).unwrap_or(0));
+    for iteration in 0..iterations {
+        let target_owner = format!("restore-incremental-{iteration}");
+        let restore_mem = root.join(&target_owner).join("restore.mem");
+        let started = Instant::now();
+        let prepared = store.prepare_checkpoint_as(&target_owner, "bench", &parent)?;
+        let restored = store.finish_prepared_checkpoint_to(prepared, &restore_mem)?;
+        incremental_restore_durations.push(started.elapsed());
+        debug_assert_eq!(restored.memory_path, restore_mem);
+    }
+
+    Ok(BenchResults {
+        full: full_elapsed,
+        incremental: incremental_durations,
+        full_restore: full_restore_durations,
+        incremental_restore: incremental_restore_durations,
+    })
 }
 
 fn write_pattern(

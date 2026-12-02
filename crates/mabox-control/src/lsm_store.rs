@@ -20,11 +20,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle, Thread};
 
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use papaya::{Compute, HashMap as LockFreeMap, Operation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc::{self, UnboundedSender};
 
 use crate::{
     AuditEvent, ControlError, ControlState, ControlStore, CreateRequest, DesiredState,
@@ -40,6 +42,14 @@ use crate::{
 const IDEM_PENDING: u8 = 0;
 const IDEM_COMMITTED: u8 = 1;
 const IDEM_ABORTED: u8 = 2;
+
+const SYNC_PENDING: u8 = 0;
+const SYNC_OK: u8 = 1;
+const SYNC_ERR: u8 = 2;
+
+/// Leading magic byte distinguishing compact `MessagePack` records from legacy
+/// JSON records (which always begin with `{` = `0x7b`).
+const LSM_BIN_MAGIC: u8 = 0x01;
 
 const META_KEY: &[u8] = b"meta";
 
@@ -143,6 +153,35 @@ impl IdemSlot {
     }
 }
 
+struct SyncWaiter {
+    state: AtomicU8,
+    thread: Thread,
+}
+
+impl SyncWaiter {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(SYNC_PENDING),
+            thread: thread::current(),
+        }
+    }
+
+    fn wait(&self) -> u8 {
+        loop {
+            let state = self.state.load(Ordering::Acquire);
+            if state != SYNC_PENDING {
+                return state;
+            }
+            thread::park();
+        }
+    }
+
+    fn complete(&self, code: u8) {
+        self.state.store(code, Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
 struct LsmBackend {
     path: PathBuf,
     durability: LsmDurability,
@@ -155,6 +194,8 @@ struct LsmBackend {
     ks_exec_requests: Keyspace,
     ks_exec_results: Keyspace,
     ks_audit_events: Keyspace,
+    sync_tx: Option<UnboundedSender<Arc<SyncWaiter>>>,
+    sync_thread: Option<JoinHandle<()>>,
     version: AtomicU64,
     store_revision: AtomicU64,
     next_sequence: AtomicU64,
@@ -173,6 +214,12 @@ struct LsmBackend {
 
 impl Drop for LsmBackend {
     fn drop(&mut self) {
+        // Close the group-commit channel first so the flusher thread drains
+        // any pending waiters and exits cleanly before final shutdown sync.
+        let _ = self.sync_tx.take();
+        if let Some(handle) = self.sync_thread.take() {
+            let _ = handle.join();
+        }
         let _ = self.write_meta_snapshot();
         let _ = self.db.persist(PersistMode::SyncAll);
     }
@@ -181,7 +228,7 @@ impl Drop for LsmBackend {
 impl LsmBackend {
     fn write_meta_snapshot(&self) -> Result<(), StoreError> {
         let meta = self.current_meta();
-        let bytes = serde_json::to_vec(&meta).map_err(StoreError::Serialization)?;
+        let bytes = encode_lsm_record(&meta)?;
         self.ks_meta.insert(META_KEY, bytes).map_err(lsm_err)?;
         Ok(())
     }
@@ -226,17 +273,53 @@ impl LsmBackend {
         }
     }
 
-    fn commit_batch(&self, mut batch: fjall::OwnedWriteBatch) -> Result<(), StoreError> {
+    fn await_durability(&self) -> Result<(), StoreError> {
+        let Some(tx) = self.sync_tx.as_ref() else {
+            return Ok(());
+        };
+        let waiter = Arc::new(SyncWaiter::new());
+        if tx.send(Arc::clone(&waiter)).is_err() {
+            return self
+                .db
+                .persist(self.durability.persist_mode())
+                .map_err(lsm_err);
+        }
+        if waiter.wait() == SYNC_OK {
+            Ok(())
+        } else {
+            // Re-run persist directly to surface the exact storage error.
+            self.db
+                .persist(self.durability.persist_mode())
+                .map_err(lsm_err)
+        }
+    }
+
+    /// Commits a hot-path `WriteBatch` without touching the global `META_KEY`.
+    ///
+    /// Order and sequence counters are recovered from persisted records on
+    /// reopen; `META_KEY` is written on `flush()`, `save()`, `commit()`, and
+    /// `Drop`. Under `SyncData` / `SyncAll`, concurrent callers share a single
+    /// lock-free group-commit `db.persist()` barrier.
+    fn commit_batch(&self, batch: fjall::OwnedWriteBatch) -> Result<(), StoreError> {
+        batch.commit().map_err(lsm_err)?;
+        self.await_durability()
+    }
+
+    /// Commits a full-state replacement batch together with an explicit
+    /// `META_KEY` snapshot (`save` / `commit`).
+    fn commit_batch_with_meta(&self, mut batch: fjall::OwnedWriteBatch) -> Result<(), StoreError> {
         let meta = self.current_meta();
-        let meta_bytes = serde_json::to_vec(&meta).map_err(StoreError::Serialization)?;
+        let meta_bytes = encode_lsm_record(&meta)?;
         batch.insert(&self.ks_meta, META_KEY, meta_bytes);
-        batch.commit().map_err(lsm_err)
+        batch.commit().map_err(lsm_err)?;
+        self.await_durability()
     }
 
     fn new_batch(&self) -> fjall::OwnedWriteBatch {
-        self.db
-            .batch()
-            .durability(Some(self.durability.persist_mode()))
+        // Always buffer the WAL append inside `batch.commit()`; `SyncData` /
+        // `SyncAll` durability is enforced by the lock-free group-commit
+        // barrier in `await_durability()`.
+        self.db.batch().durability(Some(PersistMode::Buffer))
     }
 }
 
@@ -317,7 +400,7 @@ impl LsmStore {
             .map_err(lsm_err)?;
 
         let meta: LsmMeta = match ks_meta.get(META_KEY).map_err(lsm_err)? {
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(StoreError::Serialization)?,
+            Some(bytes) => decode_lsm_record(&bytes)?,
             None => LsmMeta {
                 version: STATE_VERSION,
                 store_revision: 0,
@@ -339,6 +422,7 @@ impl LsmStore {
 
         let mut max_order = meta.order_seq;
         let mut max_seq = meta.next_sequence;
+        let mut sandbox_rev_sum = 0_u64;
 
         {
             let sb_g = sandboxes.pin();
@@ -346,9 +430,9 @@ impl LsmStore {
             let ap_g = autopause_candidates.pin();
             for entry in ks_sandboxes.iter() {
                 let (_, value) = entry.into_inner().map_err(lsm_err)?;
-                let ordered: Ordered<PersistedSandbox> =
-                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                let ordered: Ordered<PersistedSandbox> = decode_lsm_record(&value)?;
                 max_order = max_order.max(ordered.order);
+                sandbox_rev_sum = sandbox_rev_sum.saturating_add(ordered.item.revision);
                 let sb_key = persisted_sandbox_key(&ordered.item)?;
                 if ordered.item.policy.autopause.enabled
                     && ordered.item.observed == SandboxStateWire::Running
@@ -364,8 +448,7 @@ impl LsmStore {
             let run_g = running_ops.pin();
             for entry in ks_operations.iter() {
                 let (_, value) = entry.into_inner().map_err(lsm_err)?;
-                let ordered: Ordered<PersistedOperation> =
-                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                let ordered: Ordered<PersistedOperation> = decode_lsm_record(&value)?;
                 max_order = max_order.max(ordered.order);
                 max_seq = max_seq.max(parse_seq_suffix(&ordered.item.id, "op-"));
                 if ordered.item.phase == OperationPhase::Running {
@@ -378,8 +461,7 @@ impl LsmStore {
             let idem_g = idempotency.pin();
             for entry in ks_idempotency.iter() {
                 let (_, value) = entry.into_inner().map_err(lsm_err)?;
-                let ordered: Ordered<PersistedIdempotency> =
-                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                let ordered: Ordered<PersistedIdempotency> = decode_lsm_record(&value)?;
                 max_order = max_order.max(ordered.order);
                 idem_g.insert(
                     (ordered.item.tenant.clone(), ordered.item.key.clone()),
@@ -394,8 +476,7 @@ impl LsmStore {
             let node_g = nodes.pin();
             for entry in ks_nodes.iter() {
                 let (_, value) = entry.into_inner().map_err(lsm_err)?;
-                let ordered: Ordered<PersistedNode> =
-                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                let ordered: Ordered<PersistedNode> = decode_lsm_record(&value)?;
                 max_order = max_order.max(ordered.order);
                 node_g.insert(ordered.item.id.clone(), Arc::new(ordered));
             }
@@ -404,8 +485,7 @@ impl LsmStore {
             let req_g = exec_requests.pin();
             for entry in ks_exec_requests.iter() {
                 let (_, value) = entry.into_inner().map_err(lsm_err)?;
-                let ordered: Ordered<PersistedExecRequest> =
-                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                let ordered: Ordered<PersistedExecRequest> = decode_lsm_record(&value)?;
                 max_order = max_order.max(ordered.order);
                 req_g.insert(ordered.item.operation_id.clone(), Arc::new(ordered));
             }
@@ -414,8 +494,7 @@ impl LsmStore {
             let res_g = exec_results.pin();
             for entry in ks_exec_results.iter() {
                 let (_, value) = entry.into_inner().map_err(lsm_err)?;
-                let ordered: Ordered<PersistedExecResult> =
-                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                let ordered: Ordered<PersistedExecResult> = decode_lsm_record(&value)?;
                 max_order = max_order.max(ordered.order);
                 res_g.insert(ordered.item.operation_id.clone(), Arc::new(ordered));
             }
@@ -424,8 +503,7 @@ impl LsmStore {
             let aud_g = audit_events.pin();
             for entry in ks_audit_events.iter() {
                 let (key, value) = entry.into_inner().map_err(lsm_err)?;
-                let event: AuditEvent =
-                    serde_json::from_slice(&value).map_err(StoreError::Serialization)?;
+                let event: AuditEvent = decode_lsm_record(&value)?;
                 let order = parse_order_key(&key)?;
                 max_order = max_order.max(order);
                 max_seq = max_seq.max(parse_seq_suffix(&event.event_id, "audit-"));
@@ -437,6 +515,40 @@ impl LsmStore {
             STATE_VERSION
         } else {
             meta.version
+        };
+
+        let (sync_tx, sync_thread) = if durability == LsmDurability::Buffered {
+            (None, None)
+        } else {
+            let (tx, mut rx) = mpsc::unbounded_channel::<Arc<SyncWaiter>>();
+            let sync_db = db.clone();
+            let mode = durability.persist_mode();
+            let handle = thread::Builder::new()
+                .name("mabox-lsm-group-commit".into())
+                .spawn(move || {
+                    let mut waiters = Vec::with_capacity(64);
+                    while let Some(first) = rx.blocking_recv() {
+                        waiters.clear();
+                        waiters.push(first);
+                        while let Ok(next) = rx.try_recv() {
+                            waiters.push(next);
+                        }
+                        let code = if sync_db.persist(mode).is_ok() {
+                            SYNC_OK
+                        } else {
+                            SYNC_ERR
+                        };
+                        for waiter in waiters.drain(..) {
+                            waiter.complete(code);
+                        }
+                    }
+                })
+                .map_err(|error| {
+                    StoreError::Backend(format!(
+                        "failed to spawn LSM group-commit flusher thread: {error}"
+                    ))
+                })?;
+            (Some(tx), Some(handle))
         };
 
         Ok(Self {
@@ -452,8 +564,10 @@ impl LsmStore {
                 ks_exec_requests,
                 ks_exec_results,
                 ks_audit_events,
+                sync_tx,
+                sync_thread,
                 version: AtomicU64::new(u64::from(effective_version)),
-                store_revision: AtomicU64::new(meta.store_revision),
+                store_revision: AtomicU64::new(meta.store_revision.max(sandbox_rev_sum)),
                 next_sequence: AtomicU64::new(max_seq),
                 order_seq: AtomicU64::new(max_order),
                 sandboxes,
@@ -821,7 +935,7 @@ impl LsmStore {
             details: details.clone(),
         };
         let mut batch = self.inner.new_batch();
-        let bytes = serde_json::to_vec(&event).map_err(StoreError::Serialization)?;
+        let bytes = encode_lsm_record(&event)?;
         batch.insert(&self.inner.ks_audit_events, format_order_key(order), bytes);
         self.inner.commit_batch(batch)?;
         self.inner
@@ -858,7 +972,7 @@ impl LsmStore {
         });
         let _ = self.inner.bump_store_revision();
         let mut batch = self.inner.new_batch();
-        let bytes = serde_json::to_vec(persisted.as_ref()).map_err(StoreError::Serialization)?;
+        let bytes = encode_lsm_record(persisted.as_ref())?;
         batch.insert(&self.inner.ks_nodes, node.0.as_bytes(), bytes);
         self.inner.commit_batch(batch)?;
         node_g.insert(node.0.clone(), persisted);
@@ -999,22 +1113,22 @@ impl LsmStore {
                 batch.insert(
                     &self.inner.ks_sandboxes,
                     sandbox_storage_key(&request.key),
-                    serde_json::to_vec(ordered_sb.as_ref()).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(ordered_sb.as_ref())?,
                 );
                 batch.insert(
                     &self.inner.ks_operations,
                     op_id.as_bytes(),
-                    serde_json::to_vec(ordered_op.as_ref()).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(ordered_op.as_ref())?,
                 );
                 batch.insert(
                     &self.inner.ks_idempotency,
                     idem_storage_key(&request.key.tenant, &request.idempotency_key.0),
-                    serde_json::to_vec(&ordered_idem).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(&ordered_idem)?,
                 );
                 batch.insert(
                     &self.inner.ks_audit_events,
                     format_order_key(order),
-                    serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(&audit)?,
                 );
                 self.inner.commit_batch(batch)
             })();
@@ -1101,7 +1215,7 @@ impl LsmStore {
         let public = new_arc.item.to_public()?;
         let _ = self.inner.bump_store_revision();
         let mut batch = self.inner.new_batch();
-        let bytes = serde_json::to_vec(new_arc.as_ref()).map_err(StoreError::Serialization)?;
+        let bytes = encode_lsm_record(new_arc.as_ref())?;
         batch.insert(&self.inner.ks_sandboxes, sandbox_storage_key(key), bytes);
         if let Err(error) = self.inner.commit_batch(batch) {
             self.revert_sandbox(key, &new_arc, &old_arc);
@@ -1259,22 +1373,22 @@ impl LsmStore {
                 batch.insert(
                     &self.inner.ks_sandboxes,
                     sandbox_storage_key(key),
-                    serde_json::to_vec(new_arc.as_ref()).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(new_arc.as_ref())?,
                 );
                 batch.insert(
                     &self.inner.ks_operations,
                     op_id.as_bytes(),
-                    serde_json::to_vec(ordered_op.as_ref()).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(ordered_op.as_ref())?,
                 );
                 batch.insert(
                     &self.inner.ks_idempotency,
                     idem_storage_key(&key.tenant, &idempotency_key.0),
-                    serde_json::to_vec(&ordered_idem).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(&ordered_idem)?,
                 );
                 batch.insert(
                     &self.inner.ks_audit_events,
                     format_order_key(order),
-                    serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(&audit)?,
                 );
                 self.inner.commit_batch(batch)
             })();
@@ -1460,22 +1574,22 @@ impl LsmStore {
                 batch.insert(
                     &self.inner.ks_sandboxes,
                     sandbox_storage_key(key),
-                    serde_json::to_vec(new_arc.as_ref()).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(new_arc.as_ref())?,
                 );
                 batch.insert(
                     &self.inner.ks_operations,
                     op_id.as_bytes(),
-                    serde_json::to_vec(ordered_op.as_ref()).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(ordered_op.as_ref())?,
                 );
                 batch.insert(
                     &self.inner.ks_idempotency,
                     idem_storage_key(&key.tenant, &idempotency_key.0),
-                    serde_json::to_vec(&ordered_idem).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(&ordered_idem)?,
                 );
                 batch.insert(
                     &self.inner.ks_audit_events,
                     format_order_key(order),
-                    serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(&audit)?,
                 );
                 self.inner.commit_batch(batch)
             })();
@@ -1647,17 +1761,17 @@ impl LsmStore {
             batch.insert(
                 &self.inner.ks_operations,
                 new_op.item.id.as_bytes(),
-                serde_json::to_vec(new_op.as_ref()).map_err(StoreError::Serialization)?,
+                encode_lsm_record(new_op.as_ref())?,
             );
             batch.insert(
                 &self.inner.ks_sandboxes,
                 sandbox_storage_key(key),
-                serde_json::to_vec(new_sb.as_ref()).map_err(StoreError::Serialization)?,
+                encode_lsm_record(new_sb.as_ref())?,
             );
             batch.insert(
                 &self.inner.ks_audit_events,
                 format_order_key(order),
-                serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+                encode_lsm_record(&audit)?,
             );
             self.inner.commit_batch(batch)
         })();
@@ -1846,27 +1960,27 @@ impl LsmStore {
                 batch.insert(
                     &self.inner.ks_sandboxes,
                     sandbox_storage_key(key),
-                    serde_json::to_vec(new_arc.as_ref()).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(new_arc.as_ref())?,
                 );
                 batch.insert(
                     &self.inner.ks_operations,
                     op_id.as_bytes(),
-                    serde_json::to_vec(ordered_op.as_ref()).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(ordered_op.as_ref())?,
                 );
                 batch.insert(
                     &self.inner.ks_exec_requests,
                     op_id.as_bytes(),
-                    serde_json::to_vec(ordered_req.as_ref()).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(ordered_req.as_ref())?,
                 );
                 batch.insert(
                     &self.inner.ks_idempotency,
                     idem_storage_key(&key.tenant, &idempotency_key.0),
-                    serde_json::to_vec(&ordered_idem).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(&ordered_idem)?,
                 );
                 batch.insert(
                     &self.inner.ks_audit_events,
                     format_order_key(order),
-                    serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(&audit)?,
                 );
                 self.inner.commit_batch(batch)
             })();
@@ -2004,17 +2118,17 @@ impl LsmStore {
             batch.insert(
                 &self.inner.ks_exec_results,
                 result.operation_id.as_bytes(),
-                serde_json::to_vec(persisted_res.as_ref()).map_err(StoreError::Serialization)?,
+                encode_lsm_record(persisted_res.as_ref())?,
             );
             batch.insert(
                 &self.inner.ks_operations,
                 new_op.item.id.as_bytes(),
-                serde_json::to_vec(new_op.as_ref()).map_err(StoreError::Serialization)?,
+                encode_lsm_record(new_op.as_ref())?,
             );
             batch.insert(
                 &self.inner.ks_audit_events,
                 format_order_key(order),
-                serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+                encode_lsm_record(&audit)?,
             );
             self.inner.commit_batch(batch)
         })();
@@ -2180,22 +2294,22 @@ impl LsmStore {
                 batch.insert(
                     &self.inner.ks_sandboxes,
                     sandbox_storage_key(child),
-                    serde_json::to_vec(ordered_sb.as_ref()).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(ordered_sb.as_ref())?,
                 );
                 batch.insert(
                     &self.inner.ks_operations,
                     op_id.as_bytes(),
-                    serde_json::to_vec(ordered_op.as_ref()).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(ordered_op.as_ref())?,
                 );
                 batch.insert(
                     &self.inner.ks_idempotency,
                     idem_storage_key(&child.tenant, &idempotency_key.0),
-                    serde_json::to_vec(&ordered_idem).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(&ordered_idem)?,
                 );
                 batch.insert(
                     &self.inner.ks_audit_events,
                     format_order_key(order),
-                    serde_json::to_vec(&audit).map_err(StoreError::Serialization)?,
+                    encode_lsm_record(&audit)?,
                 );
                 self.inner.commit_batch(batch)
             })();
@@ -2278,8 +2392,7 @@ impl LsmStore {
             });
             if let Compute::Updated { new, .. } = compute {
                 self.inner.sync_autopause_index(&key, &new.1.item);
-                let bytes =
-                    serde_json::to_vec(new.1.as_ref()).map_err(StoreError::Serialization)?;
+                let bytes = encode_lsm_record(new.1.as_ref())?;
                 batch.insert(&self.inner.ks_sandboxes, sandbox_storage_key(&key), bytes);
                 affected.insert((key.tenant.clone(), key.sandbox.as_str().to_owned()));
             }
@@ -2324,14 +2437,12 @@ impl LsmStore {
                 });
                 if let Compute::Updated { new, .. } = compute {
                     self.inner.sync_running_op_index(&new.1.item);
-                    let op_bytes =
-                        serde_json::to_vec(new.1.as_ref()).map_err(StoreError::Serialization)?;
+                    let op_bytes = encode_lsm_record(new.1.as_ref())?;
                     batch.insert(&self.inner.ks_operations, op_id.as_bytes(), op_bytes);
                     let audit_seq = self.inner.alloc_seq();
                     let audit_order = self.inner.alloc_order();
                     let audit = make_op_transitioned_audit(audit_seq, &new.1.item);
-                    let aud_bytes =
-                        serde_json::to_vec(&audit).map_err(StoreError::Serialization)?;
+                    let aud_bytes = encode_lsm_record(&audit)?;
                     batch.insert(
                         &self.inner.ks_audit_events,
                         format_order_key(audit_order),
@@ -2480,7 +2591,7 @@ impl LsmStore {
                 order,
                 item: sb.clone(),
             });
-            let bytes = serde_json::to_vec(ordered.as_ref()).map_err(StoreError::Serialization)?;
+            let bytes = encode_lsm_record(ordered.as_ref())?;
             batch.insert(&self.inner.ks_sandboxes, sandbox_storage_key(&key), bytes);
             sb_g.insert(key.clone(), ordered);
             id_g.insert(sb.sandbox.clone(), key.clone());
@@ -2512,7 +2623,7 @@ impl LsmStore {
                 order,
                 item: op.clone(),
             });
-            let bytes = serde_json::to_vec(ordered.as_ref()).map_err(StoreError::Serialization)?;
+            let bytes = encode_lsm_record(ordered.as_ref())?;
             batch.insert(&self.inner.ks_operations, op.id.as_bytes(), bytes);
             op_g.insert(op.id.clone(), ordered);
             if op.phase == OperationPhase::Running {
@@ -2542,7 +2653,7 @@ impl LsmStore {
                 order,
                 item: idem.clone(),
             };
-            let bytes = serde_json::to_vec(&ordered).map_err(StoreError::Serialization)?;
+            let bytes = encode_lsm_record(&ordered)?;
             batch.insert(
                 &self.inner.ks_idempotency,
                 idem_storage_key(&idem.tenant, &idem.key),
@@ -2572,7 +2683,7 @@ impl LsmStore {
                 order,
                 item: node.clone(),
             });
-            let bytes = serde_json::to_vec(ordered.as_ref()).map_err(StoreError::Serialization)?;
+            let bytes = encode_lsm_record(ordered.as_ref())?;
             batch.insert(&self.inner.ks_nodes, node.id.as_bytes(), bytes);
             node_g.insert(node.id.clone(), ordered);
         }
@@ -2595,7 +2706,7 @@ impl LsmStore {
                 order,
                 item: req.clone(),
             });
-            let bytes = serde_json::to_vec(ordered.as_ref()).map_err(StoreError::Serialization)?;
+            let bytes = encode_lsm_record(ordered.as_ref())?;
             batch.insert(
                 &self.inner.ks_exec_requests,
                 req.operation_id.as_bytes(),
@@ -2622,7 +2733,7 @@ impl LsmStore {
                 order,
                 item: res.clone(),
             });
-            let bytes = serde_json::to_vec(ordered.as_ref()).map_err(StoreError::Serialization)?;
+            let bytes = encode_lsm_record(ordered.as_ref())?;
             batch.insert(
                 &self.inner.ks_exec_results,
                 res.operation_id.as_bytes(),
@@ -2646,7 +2757,7 @@ impl LsmStore {
         for (idx, event) in state.audit_events.iter().enumerate() {
             let order = (idx as u64) + 1;
             next_audit_orders.insert(order);
-            let bytes = serde_json::to_vec(event).map_err(StoreError::Serialization)?;
+            let bytes = encode_lsm_record(event)?;
             batch.insert(&self.inner.ks_audit_events, format_order_key(order), bytes);
             aud_g.insert(order, Arc::new(event.clone()));
         }
@@ -2670,7 +2781,7 @@ impl LsmStore {
         .max()
         .unwrap_or(0) as u64;
         self.inner.order_seq.fetch_max(max_len, Ordering::AcqRel);
-        self.inner.commit_batch(batch)
+        self.inner.commit_batch_with_meta(batch)
     }
 }
 
@@ -2848,6 +2959,23 @@ impl ControlStore for LsmStore {
     }
 }
 
+fn encode_lsm_record<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
+    let mut out = Vec::with_capacity(256);
+    out.push(LSM_BIN_MAGIC);
+    rmp_serde::encode::write_named(&mut out, value)
+        .map_err(|error| StoreError::Backend(format!("LSM MessagePack encode failed: {error}")))?;
+    Ok(out)
+}
+
+fn decode_lsm_record<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, StoreError> {
+    if let Some(payload) = bytes.strip_prefix(&[LSM_BIN_MAGIC]) {
+        rmp_serde::from_slice(payload)
+            .map_err(|error| StoreError::Backend(format!("LSM MessagePack decode failed: {error}")))
+    } else {
+        serde_json::from_slice(bytes).map_err(StoreError::Serialization)
+    }
+}
+
 fn lsm_err(error: impl fmt::Display) -> StoreError {
     StoreError::Backend(format!("LSM store error: {error}"))
 }
@@ -2973,5 +3101,29 @@ mod tests {
             LsmDurability::SyncAll
         );
         assert!(LsmDurability::parse(Some("none")).is_err());
+    }
+
+    #[test]
+    fn binary_and_legacy_json_records_decode_identically() {
+        let event = AuditEvent {
+            event_id: "audit-42".into(),
+            at_unix_ms: 1_700_000_000_000,
+            tenant: "t1".into(),
+            sandbox: "sb-1".into(),
+            action: "operation.create.requested".into(),
+            actor: "control-plane".into(),
+            operation_id: Some("op-41".into()),
+            details: json!({"phase": "Pending", "nested": {"count": 7, "ok": true, "err": null}}),
+        };
+        let encoded = encode_lsm_record(&event).expect("msgpack encode");
+        assert_eq!(encoded.first().copied(), Some(LSM_BIN_MAGIC));
+        let decoded_bin: AuditEvent = decode_lsm_record(&encoded).expect("msgpack decode");
+        assert_eq!(decoded_bin, event);
+
+        let legacy_json = serde_json::to_vec(&event).expect("json encode");
+        assert_eq!(legacy_json.first().copied(), Some(b'{'));
+        let decoded_json: AuditEvent = decode_lsm_record(&legacy_json).expect("json decode");
+        assert_eq!(decoded_json, event);
+        assert!(encoded.len() < legacy_json.len());
     }
 }

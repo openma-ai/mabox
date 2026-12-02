@@ -10,11 +10,14 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use mabox_control::{
-    ControlError, ControlPlane, CreateRequest, FileStore, IdempotencyKey, NodeCommand, NodeId,
-    NodeSpec, SandboxKey,
+    AuditEvent, ControlError, ControlPlane, ControlState, ControlStore, CreateRequest,
+    DesiredState, ExecOperationRef, ExecRecord, ExecRequest as ControlExecRequest, FileStore,
+    IdempotencyKey, LsmStore, NodeCommand, NodeCommandKind, NodeEvent, NodeExecResult, NodeId,
+    NodeSpec, OperationKind, OperationRef, PersistedExecRequest, PersistedExecResult,
+    PersistedOperation, PersistedSandbox, SandboxKey, SandboxPolicy, SandboxRecord, StoreError,
 };
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_node::{
@@ -106,8 +109,321 @@ struct Response {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DaemonStoreKind {
+    Lsm,
+    File,
+}
+
+impl DaemonStoreKind {
+    fn from_env(raw: Option<&str>, state_dir: &Path) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value)
+                if value.eq_ignore_ascii_case("lsm") || value.eq_ignore_ascii_case("rocksdb") =>
+            {
+                Ok(Self::Lsm)
+            }
+            Some(value) if value.eq_ignore_ascii_case("file") => Ok(Self::File),
+            Some(value) => Err(format!(
+                "unsupported MABOX_DAEMON_STORE={value}; use lsm (or rocksdb) or file"
+            )),
+            None => {
+                let legacy_file = state_dir.join("control-state.json");
+                let lsm_dir = state_dir.join("control.lsm");
+                if legacy_file.exists() && !lsm_dir.exists() {
+                    Ok(Self::File)
+                } else {
+                    Ok(Self::Lsm)
+                }
+            }
+        }
+    }
+}
+
+enum DaemonStore {
+    Lsm(LsmStore),
+    File(FileStore),
+}
+
+impl DaemonStore {
+    fn open(state_dir: &Path, kind: DaemonStoreKind) -> Result<Self, StoreError> {
+        match kind {
+            DaemonStoreKind::Lsm => Ok(Self::Lsm(LsmStore::open(state_dir.join("control.lsm"))?)),
+            DaemonStoreKind::File => Ok(Self::File(FileStore::new(
+                state_dir.join("control-state.json"),
+            ))),
+        }
+    }
+
+    const fn kind(&self) -> DaemonStoreKind {
+        match self {
+            Self::Lsm(_) => DaemonStoreKind::Lsm,
+            Self::File(_) => DaemonStoreKind::File,
+        }
+    }
+}
+
+impl ControlStore for DaemonStore {
+    fn load(&self) -> Result<ControlState, StoreError> {
+        match self {
+            Self::Lsm(store) => store.load(),
+            Self::File(store) => store.load(),
+        }
+    }
+
+    fn save(&mut self, state: &ControlState) -> Result<(), StoreError> {
+        match self {
+            Self::Lsm(store) => store.save(state),
+            Self::File(store) => store.save(state),
+        }
+    }
+
+    fn commit(&mut self, before: &ControlState, after: &ControlState) -> Result<(), StoreError> {
+        match self {
+            Self::Lsm(store) => store.commit(before, after),
+            Self::File(store) => store.commit(before, after),
+        }
+    }
+
+    fn get_sandbox(&self, key: &SandboxKey) -> Result<Option<PersistedSandbox>, StoreError> {
+        match self {
+            Self::Lsm(store) => store.get_sandbox(key),
+            Self::File(store) => store.get_sandbox(key),
+        }
+    }
+
+    fn autopause_due(&self, now_unix_ms: u64) -> Result<Vec<PersistedSandbox>, StoreError> {
+        match self {
+            Self::Lsm(store) => store.autopause_due(now_unix_ms),
+            Self::File(store) => store.autopause_due(now_unix_ms),
+        }
+    }
+
+    fn audit_events(&self) -> Result<Vec<AuditEvent>, StoreError> {
+        match self {
+            Self::Lsm(store) => store.audit_events(),
+            Self::File(store) => store.audit_events(),
+        }
+    }
+
+    fn pending_node_commands(
+        &self,
+        node: &NodeId,
+    ) -> Result<Vec<(PersistedOperation, PersistedSandbox)>, StoreError> {
+        match self {
+            Self::Lsm(store) => store.pending_node_commands(node),
+            Self::File(store) => store.pending_node_commands(node),
+        }
+    }
+
+    fn pending_node_execs(
+        &self,
+        node: &NodeId,
+    ) -> Result<Vec<(PersistedOperation, PersistedSandbox, PersistedExecRequest)>, StoreError> {
+        match self {
+            Self::Lsm(store) => store.pending_node_execs(node),
+            Self::File(store) => store.pending_node_execs(node),
+        }
+    }
+
+    fn get_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<(PersistedOperation, Option<PersistedExecResult>)>, StoreError> {
+        match self {
+            Self::Lsm(store) => store.get_operation(operation_id),
+            Self::File(store) => store.get_operation(operation_id),
+        }
+    }
+
+    fn check_ready(&self) -> Result<(), StoreError> {
+        match self {
+            Self::Lsm(store) => store.check_ready(),
+            Self::File(store) => store.check_ready(),
+        }
+    }
+
+    fn try_record_audit(
+        &mut self,
+        tenant: &str,
+        sandbox: &str,
+        action: &str,
+        actor: &str,
+        at_unix_ms: u64,
+        operation_id: Option<&str>,
+        details: &Value,
+    ) -> Result<Option<AuditEvent>, ControlError> {
+        match self {
+            Self::Lsm(store) => store.try_record_audit(
+                tenant,
+                sandbox,
+                action,
+                actor,
+                at_unix_ms,
+                operation_id,
+                details,
+            ),
+            Self::File(store) => store.try_record_audit(
+                tenant,
+                sandbox,
+                action,
+                actor,
+                at_unix_ms,
+                operation_id,
+                details,
+            ),
+        }
+    }
+
+    fn try_create_with_policy(
+        &mut self,
+        request: &CreateRequest,
+        policy: &SandboxPolicy,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        match self {
+            Self::Lsm(store) => store.try_create_with_policy(request, policy),
+            Self::File(store) => store.try_create_with_policy(request, policy),
+        }
+    }
+
+    fn try_heartbeat(
+        &mut self,
+        node: &NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> Result<Option<()>, ControlError> {
+        match self {
+            Self::Lsm(store) => {
+                store.try_heartbeat(node, capacity_cpu, capacity_memory_mib, now_unix_ms)
+            }
+            Self::File(store) => {
+                store.try_heartbeat(node, capacity_cpu, capacity_memory_mib, now_unix_ms)
+            }
+        }
+    }
+
+    fn try_exec(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        request: &ControlExecRequest,
+    ) -> Result<Option<ExecOperationRef>, ControlError> {
+        match self {
+            Self::Lsm(store) => store.try_exec(key, expected_revision, idempotency_key, request),
+            Self::File(store) => store.try_exec(key, expected_revision, idempotency_key, request),
+        }
+    }
+
+    fn try_apply_node_exec_result(
+        &mut self,
+        key: &SandboxKey,
+        result: &NodeExecResult,
+    ) -> Result<Option<ExecRecord>, ControlError> {
+        match self {
+            Self::Lsm(store) => store.try_apply_node_exec_result(key, result),
+            Self::File(store) => store.try_apply_node_exec_result(key, result),
+        }
+    }
+
+    fn try_reconcile_node_restart(&mut self, node: &NodeId) -> Result<Option<u64>, ControlError> {
+        match self {
+            Self::Lsm(store) => store.try_reconcile_node_restart(node),
+            Self::File(store) => store.try_reconcile_node_restart(node),
+        }
+    }
+
+    fn try_assign_node(
+        &mut self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<Option<NodeCommand>, ControlError> {
+        match self {
+            Self::Lsm(store) => {
+                store.try_assign_node(key, node, expected_revision, idempotency_key)
+            }
+            Self::File(store) => {
+                store.try_assign_node(key, node, expected_revision, idempotency_key)
+            }
+        }
+    }
+
+    fn try_apply_node_event(
+        &mut self,
+        key: &SandboxKey,
+        event: &NodeEvent,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        match self {
+            Self::Lsm(store) => store.try_apply_node_event(key, event),
+            Self::File(store) => store.try_apply_node_event(key, event),
+        }
+    }
+
+    fn try_request_node_command(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: &NodeCommandKind,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        match self {
+            Self::Lsm(store) => store.try_request_node_command(
+                key,
+                expected_revision,
+                idempotency_key,
+                kind,
+                desired,
+                command_kind,
+            ),
+            Self::File(store) => store.try_request_node_command(
+                key,
+                expected_revision,
+                idempotency_key,
+                kind,
+                desired,
+                command_kind,
+            ),
+        }
+    }
+
+    fn try_renew_lease(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        match self {
+            Self::Lsm(store) => {
+                store.try_renew_lease(key, expected_revision, extension_ms, now_unix_ms)
+            }
+            Self::File(store) => {
+                store.try_renew_lease(key, expected_revision, extension_ms, now_unix_ms)
+            }
+        }
+    }
+
+    fn try_fork(
+        &mut self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        match self {
+            Self::Lsm(store) => store.try_fork(source, child, idempotency_key, now_unix_ms),
+            Self::File(store) => store.try_fork(source, child, idempotency_key, now_unix_ms),
+        }
+    }
+}
+
 struct Daemon {
-    control: ControlPlane<FileStore>,
+    control: ControlPlane<DaemonStore>,
     node: LoopbackNode<FirecrackerRuntime>,
     node_id: NodeId,
 }
@@ -126,13 +442,17 @@ impl Daemon {
         let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
         let node_id =
             NodeId::new(env::var("MABOX_NODE_ID").unwrap_or_else(|_| "single-node".to_owned()))?;
+        let store_kind =
+            DaemonStoreKind::from_env(env::var("MABOX_DAEMON_STORE").ok().as_deref(), &state_dir)?;
+        let store = DaemonStore::open(&state_dir, store_kind)?;
+        eprintln!("mabox-daemon control store={:?}", store.kind());
         let runtime = FirecrackerRuntime::new(FirecrackerRuntimeConfig::new(
             firecracker_bin,
             kernel_image,
             &state_dir,
         ));
         runtime.cleanup_orphaned_processes()?;
-        let mut control = ControlPlane::new(FileStore::new(state_dir.join("control-state.json")));
+        let mut control = ControlPlane::new(store);
         let _ = control.reconcile_node_restart(&node_id)?;
         Ok(Self {
             control,
@@ -335,7 +655,7 @@ impl Daemon {
         expected_revision: u64,
         idempotency_key: IdempotencyKey,
         request: impl FnOnce(
-            &mut ControlPlane<FileStore>,
+            &mut ControlPlane<DaemonStore>,
             &SandboxKey,
             u64,
             IdempotencyKey,
@@ -496,10 +816,102 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "-h" | "--help" | "help" => {
             println!(
-                "mabox-daemon\n\n  stdio              Run the JSONL native API on stdin/stdout\n  unix [PATH]        Run the same API on a Unix socket\n\nEnvironment\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ID (default single-node)"
+                "mabox-daemon\n\n  stdio              Run the JSONL native API on stdin/stdout\n  unix [PATH]        Run the same API on a Unix socket\n\nEnvironment\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ID (default single-node)\n  MABOX_DAEMON_STORE (default lsm, or file if legacy control-state.json exists; accepts lsm, rocksdb, file)"
             );
             Ok(())
         }
         other => Err(format!("unknown mode {other}").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "mabox-daemon-{prefix}-{}-{seq}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn daemon_store_kind_selects_lsm_by_default_and_preserves_legacy_file_upgrade() {
+        let fresh = TempDir::new("fresh");
+        assert_eq!(
+            DaemonStoreKind::from_env(None, &fresh.0).expect("default lsm"),
+            DaemonStoreKind::Lsm
+        );
+        assert_eq!(
+            DaemonStoreKind::from_env(Some("rocksdb"), &fresh.0).expect("rocksdb alias"),
+            DaemonStoreKind::Lsm
+        );
+        assert_eq!(
+            DaemonStoreKind::from_env(Some("file"), &fresh.0).expect("explicit file"),
+            DaemonStoreKind::File
+        );
+        assert!(DaemonStoreKind::from_env(Some("sqlite"), &fresh.0).is_err());
+
+        // Legacy state directory with control-state.json keeps using FileStore unless overridden.
+        let legacy = TempDir::new("legacy");
+        fs::write(legacy.0.join("control-state.json"), "{}").expect("write legacy file");
+        assert_eq!(
+            DaemonStoreKind::from_env(None, &legacy.0).expect("legacy file"),
+            DaemonStoreKind::File
+        );
+        assert_eq!(
+            DaemonStoreKind::from_env(Some("lsm"), &legacy.0).expect("explicit lsm override"),
+            DaemonStoreKind::Lsm
+        );
+    }
+
+    #[test]
+    fn daemon_store_round_trips_both_lsm_and_file_backends() {
+        for kind in [DaemonStoreKind::Lsm, DaemonStoreKind::File] {
+            let dir = TempDir::new(&format!("rt-{kind:?}"));
+            let store = DaemonStore::open(&dir.0, kind).expect("open store");
+            assert_eq!(store.kind(), kind);
+            let mut plane = ControlPlane::new(store);
+            let sb_key = key("tenant-a", "sb-daemon").expect("key");
+            let created = plane
+                .create(CreateRequest {
+                    key: sb_key.clone(),
+                    spec: SandboxSpec {
+                        image_ref: "/rootfs.ext4".into(),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        hard_ttl: None,
+                        lease_ttl: None,
+                        renewal_window: Duration::from_secs(5),
+                    },
+                    idempotency_key: IdempotencyKey::new("daemon-create-1").expect("idem"),
+                    now_unix_ms: 1_000,
+                })
+                .expect("create");
+            assert!(!created.replayed);
+            drop(plane);
+
+            let reopened = ControlPlane::new(DaemonStore::open(&dir.0, kind).expect("reopen"));
+            assert_eq!(reopened.get(&sb_key).expect("get").revision, 1);
+        }
     }
 }

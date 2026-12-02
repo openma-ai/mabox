@@ -160,4 +160,48 @@ fn main() {
     );
     drop(par_store);
     let _ = fs::remove_dir_all(&par_dir);
+
+    // 5. Lock-free 8-thread parallel LsmStore creates with SyncData group commit.
+    let sync_dir = std::env::temp_dir().join(format!(
+        "mabox-bench-lsm-sync-{}-{stamp}",
+        std::process::id()
+    ));
+    let sync_store =
+        LsmStore::open_with_durability(&sync_dir, LsmDurability::SyncData).expect("open sync lsm");
+    let sync_per_worker = (iterations / (workers * 4)).clamp(10, 64);
+    let sync_total = workers * sync_per_worker;
+    let sync_started = Instant::now();
+    thread::scope(|scope| {
+        for worker in 0..workers {
+            let store = sync_store.clone();
+            let spec = spec.clone();
+            scope.spawn(move || {
+                let policy = SandboxPolicy::default();
+                for idx in 0..sync_per_worker {
+                    let sb = format!("sync-w{worker}-s{idx}");
+                    let key = SandboxKey::new("bench", SandboxId::new(sb.clone()).expect("id"))
+                        .expect("key");
+                    store
+                        .create_with_policy(
+                            &CreateRequest {
+                                key,
+                                spec: spec.clone(),
+                                idempotency_key: IdempotencyKey::new(format!("sync-{sb}"))
+                                    .expect("idem"),
+                                now_unix_ms: 1_000 + (worker * sync_per_worker + idx) as u64,
+                            },
+                            &policy,
+                        )
+                        .expect("sync parallel lsm create");
+                }
+            });
+        }
+    });
+    emit_line(
+        "lsm-control-create-sync-data-8t",
+        sync_total,
+        sync_started.elapsed(),
+    );
+    drop(sync_store);
+    let _ = fs::remove_dir_all(&sync_dir);
 }

@@ -5,6 +5,7 @@
 //! service, so a fresh node can restore a checkpoint without sharing a local
 //! filesystem with the previous node.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -36,6 +37,21 @@ const DEFAULT_MEMORY_DELTA_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 const VERIFIED_CACHE_MIN_BYTES: u64 = 64 * 1024;
 const MAX_REMOTE_IO_WORKERS: usize = 8;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static IO_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0_u8; COPY_BUFFER_BYTES]);
+}
+
+fn with_io_buf<T>(operation: impl FnOnce(&mut [u8]) -> T) -> T {
+    IO_BUF.with(|cell| {
+        if let Ok(mut buffer) = cell.try_borrow_mut() {
+            operation(&mut buffer)
+        } else {
+            let mut fallback = vec![0_u8; COPY_BUFFER_BYTES];
+            operation(&mut fallback)
+        }
+    })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct VerifiedFingerprint {
@@ -1225,21 +1241,22 @@ impl ObjectStore for GcsObjectStore {
         std::thread::scope(|scope| {
             let producer = scope.spawn(move || -> io::Result<u64> {
                 let mut reader = reader;
-                let mut bytes = 0_u64;
-                let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
-                loop {
-                    let read = reader.read(&mut buffer)?;
-                    if read == 0 {
-                        break;
+                with_io_buf(|buffer| {
+                    let mut bytes = 0_u64;
+                    loop {
+                        let read = reader.read(buffer)?;
+                        if read == 0 {
+                            break;
+                        }
+                        sender
+                            .blocking_send(Ok(bytes::Bytes::copy_from_slice(&buffer[..read])))
+                            .map_err(|_| {
+                                io::Error::new(io::ErrorKind::BrokenPipe, "GCS upload closed")
+                            })?;
+                        bytes = bytes.saturating_add(read as u64);
                     }
-                    sender
-                        .blocking_send(Ok(bytes::Bytes::copy_from_slice(&buffer[..read])))
-                        .map_err(|_| {
-                            io::Error::new(io::ErrorKind::BrokenPipe, "GCS upload closed")
-                        })?;
-                    bytes = bytes.saturating_add(read as u64);
-                }
-                Ok(bytes)
+                    Ok(bytes)
+                })
             });
             let client = self.storage.clone();
             let bucket = self.bucket.clone();
@@ -2000,22 +2017,23 @@ impl LayerStore {
         let temp = self.temp_path("blob")?;
         let mut input = File::open(source).map_err(StorageError::Io)?;
         let mut output = File::create(&temp).map_err(StorageError::Io)?;
-        let mut hasher = Sha256::new();
-        let mut bytes = 0_u64;
-        let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
-        loop {
-            let read = input.read(&mut buffer).map_err(StorageError::Io)?;
-            if read == 0 {
-                break;
+        let (digest, bytes) = with_io_buf(|buffer| {
+            let mut hasher = Sha256::new();
+            let mut bytes = 0_u64;
+            loop {
+                let read = input.read(buffer).map_err(StorageError::Io)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                output
+                    .write_all(&buffer[..read])
+                    .map_err(StorageError::Io)?;
+                bytes = bytes.saturating_add(read as u64);
             }
-            hasher.update(&buffer[..read]);
-            output
-                .write_all(&buffer[..read])
-                .map_err(StorageError::Io)?;
-            bytes = bytes.saturating_add(read as u64);
-        }
+            Ok::<_, StorageError>((Digest(hex_encode(&hasher.finalize())), bytes))
+        })?;
         output.sync_all().map_err(StorageError::Io)?;
-        let digest = Digest(hex_encode(&hasher.finalize()));
         let object = self.object_path(&digest);
         Self::commit_object(&temp, &object)?;
         self.promote_hot(&digest)?;
@@ -2074,22 +2092,24 @@ impl LayerStore {
             None
         };
         let mut input = File::open(source).map_err(StorageError::Io)?;
-        let mut hasher = Sha256::new();
-        let mut bytes = 0_u64;
-        let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
-        loop {
-            let read = input.read(&mut buffer).map_err(StorageError::Io)?;
-            if read == 0 {
-                break;
+        let (digest, bytes) = with_io_buf(|buffer| {
+            let mut hasher = Sha256::new();
+            let mut bytes = 0_u64;
+            loop {
+                let read = input.read(buffer).map_err(StorageError::Io)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                if let Some(encoder) = encoder.as_mut() {
+                    encoder
+                        .write_all(&buffer[..read])
+                        .map_err(StorageError::Io)?;
+                }
+                bytes = bytes.saturating_add(read as u64);
             }
-            hasher.update(&buffer[..read]);
-            if let Some(encoder) = encoder.as_mut() {
-                encoder
-                    .write_all(&buffer[..read])
-                    .map_err(StorageError::Io)?;
-            }
-            bytes = bytes.saturating_add(read as u64);
-        }
+            Ok::<_, StorageError>((Digest(hex_encode(&hasher.finalize())), bytes))
+        })?;
         // With a remote artifact backend the remote CAS publication is the
         // durability barrier for this checkpoint. Calling fsync on a freshly
         // written Firecracker memory image here forces the entire guest RAM
@@ -2117,7 +2137,6 @@ impl LayerStore {
         } else {
             None
         };
-        let digest = Digest(hex_encode(&hasher.finalize()));
         let object = self.object_path(&digest);
         if !object.is_file() {
             let parent = object
@@ -2150,6 +2169,7 @@ impl LayerStore {
         let logical_bytes = metadata.len();
         let mut input = File::open(source).map_err(StorageError::Io)?;
         let mut chunks = Vec::new();
+        let mut chunk_buf = Vec::new();
         for (offset, length) in sparse_ranges(&input, logical_bytes)? {
             input
                 .seek(SeekFrom::Start(offset))
@@ -2161,14 +2181,16 @@ impl LayerStore {
                 let chunk_len = usize::try_from(chunk_bytes).map_err(|_| {
                     StorageError::Backend("memory delta chunk exceeds addressable memory".into())
                 })?;
-                let mut bytes = vec![0_u8; chunk_len];
-                input.read_exact(&mut bytes).map_err(StorageError::Io)?;
+                if chunk_buf.len() != chunk_len {
+                    chunk_buf.resize(chunk_len, 0);
+                }
+                input.read_exact(&mut chunk_buf).map_err(StorageError::Io)?;
                 // Remote-backed checkpoint publication is the durability
                 // barrier. Avoid fsyncing each dirty chunk before the remote
                 // upload while retaining fsync for local-only checkpoints, and
                 // defer hot/warm cache eviction scans until the layer completes.
                 let blob = self.put_bytes_unlocked_with_options(
-                    &bytes,
+                    &chunk_buf,
                     false,
                     self.remote.is_none(),
                     false,
@@ -2269,18 +2291,19 @@ impl LayerStore {
             });
         }
         let mut file = File::open(&path).map_err(StorageError::Io)?;
-        let mut hasher = Sha256::new();
-        let mut bytes = 0_u64;
-        let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
-        loop {
-            let read = file.read(&mut buffer).map_err(StorageError::Io)?;
-            if read == 0 {
-                break;
+        let (actual, bytes) = with_io_buf(|buffer| {
+            let mut hasher = Sha256::new();
+            let mut bytes = 0_u64;
+            loop {
+                let read = file.read(buffer).map_err(StorageError::Io)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                bytes = bytes.saturating_add(read as u64);
             }
-            hasher.update(&buffer[..read]);
-            bytes = bytes.saturating_add(read as u64);
-        }
-        let actual = Digest(hex_encode(&hasher.finalize()));
+            Ok::<_, StorageError>((Digest(hex_encode(&hasher.finalize())), bytes))
+        })?;
         if actual != *digest {
             self.invalidate_verified(digest);
             return Err(StorageError::CorruptBlob {
@@ -2978,8 +3001,10 @@ impl LayerStore {
         if let Some(remote) = &self.remote {
             remote.remove_manifest(sandbox_id, checkpoint_id)?;
         }
+        // refs.json is a derived GC index rebuilt by `gc()` and explicit
+        // `rebuild_refs()`, so avoid scanning all manifests/pins on remove.
         match fs::remove_file(self.manifest_path(sandbox_id, checkpoint_id)) {
-            Ok(()) => self.rebuild_refs_unlocked(),
+            Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(StorageError::Io(error)),
         }
@@ -3013,8 +3038,9 @@ impl LayerStore {
         };
         pins.extend(digests.iter().cloned());
         let encoded = serde_json::to_vec(&pins).map_err(StorageError::Json)?;
-        write_atomic(&path, &encoded)?;
-        self.rebuild_refs_unlocked()
+        // Defer rebuilding the derived `refs.json` GC index to `gc()` and
+        // explicit `rebuild_refs()` calls so pin writes stay O(1).
+        write_atomic(&path, &encoded)
     }
 
     /// Removes all pins for one sandbox.
@@ -3028,8 +3054,10 @@ impl LayerStore {
 
     fn unpin_owner_unlocked(&self, owner: &str) -> Result<(), StorageError> {
         validate_component(owner)?;
+        // Defer rebuilding the derived `refs.json` GC index to `gc()` and
+        // explicit `rebuild_refs()` calls so unpin stays O(1).
         match fs::remove_file(self.pin_path(owner)) {
-            Ok(()) => self.rebuild_refs_unlocked(),
+            Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(StorageError::Io(error)),
         }
@@ -3628,21 +3656,20 @@ fn file_blob_ref(source: &Path) -> Result<BlobRef, StorageError> {
         return Err(StorageError::SourceNotRegularFile(source.to_owned()));
     }
     let mut file = File::open(source).map_err(StorageError::Io)?;
-    let mut hasher = Sha256::new();
-    let mut bytes = 0_u64;
-    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
-    loop {
-        let read = file.read(&mut buffer).map_err(StorageError::Io)?;
-        if read == 0 {
-            break;
+    let (digest, bytes) = with_io_buf(|buffer| {
+        let mut hasher = Sha256::new();
+        let mut bytes = 0_u64;
+        loop {
+            let read = file.read(buffer).map_err(StorageError::Io)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            bytes = bytes.saturating_add(read as u64);
         }
-        hasher.update(&buffer[..read]);
-        bytes = bytes.saturating_add(read as u64);
-    }
-    Ok(BlobRef {
-        digest: Digest(hex_encode(&hasher.finalize())),
-        bytes,
-    })
+        Ok::<_, StorageError>((Digest(hex_encode(&hasher.finalize())), bytes))
+    })?;
+    Ok(BlobRef { digest, bytes })
 }
 
 /// Returns allocated data ranges for a sparse file.
@@ -3730,13 +3757,24 @@ fn copy_atomic(source: &Path, destination: &Path) -> Result<(), StorageError> {
         .ok_or_else(|| StorageError::InvalidPath(destination.to_owned()))?;
     fs::create_dir_all(parent).map_err(StorageError::Io)?;
     let temp = temp_sibling(destination);
-    fs::copy(source, &temp).map_err(StorageError::Io)?;
-    File::open(&temp)
-        .map_err(StorageError::Io)?
-        .sync_all()
-        .map_err(StorageError::Io)?;
-    fs::rename(temp, destination).map_err(StorageError::Io)?;
-    sync_parent(destination)
+    match fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(StorageError::Io(error)),
+    }
+    let result = (|| {
+        reflink_copy::reflink_or_copy(source, &temp).map_err(StorageError::Io)?;
+        File::open(&temp)
+            .map_err(StorageError::Io)?
+            .sync_all()
+            .map_err(StorageError::Io)?;
+        fs::rename(&temp, destination).map_err(StorageError::Io)?;
+        sync_parent(destination)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn copy_or_link_atomic(source: &Path, destination: &Path) -> Result<(), StorageError> {
@@ -3783,7 +3821,7 @@ fn temp_sibling(path: &Path) -> PathBuf {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("temp");
-    path.with_file_name(format!(".{name}.{counter}.tmp"))
+    path.with_file_name(format!(".{name}.{}.{counter}.tmp", std::process::id()))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -5095,5 +5133,166 @@ mod tests {
                 });
             }
         });
+    }
+
+    fn mutate_in_place(path: &Path, writes: &[(u64, &[u8])]) {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("open file for in-place mutation");
+        for &(offset, payload) in writes {
+            file.seek(SeekFrom::Start(offset)).expect("seek file");
+            file.write_all(payload).expect("write mutation");
+        }
+        file.sync_all().expect("sync mutated file");
+    }
+
+    fn assert_cas_blob_intact(store: &LayerStore, expected: &BlobRef, expected_bytes: &[u8]) {
+        let object = store.object_path(&expected.digest);
+        assert_eq!(fs::read(&object).expect("read CAS object"), expected_bytes);
+        assert_eq!(
+            file_blob_ref(&object).expect("rehash CAS object"),
+            *expected
+        );
+        assert_eq!(
+            store.verify(&expected.digest).expect("verify CAS object"),
+            *expected
+        );
+    }
+
+    #[test]
+    fn cow_reflink_copy_atomic_isolates_mutations_from_cas_blob() {
+        let directory = TestDirectory::new("cow-reflink-isolation");
+        let store = LayerStore::new(&directory.path);
+        let original_base: Vec<u8> = (0_usize..(256 * 1024))
+            .map(|i| u8::try_from((i.wrapping_mul(31).wrapping_add(7)) % 256).expect("byte"))
+            .collect();
+        let base = store.put_bytes(&original_base).expect("put base blob");
+
+        // Mutate a writable layer in-place (without truncating) to verify CoW
+        // reflink isolation from the immutable CAS object.
+        let writable = store
+            .create_writable_layer("sandbox-a", &base.digest)
+            .expect("create writable layer");
+        mutate_in_place(
+            &writable.path,
+            &[
+                (0, b"MUTATED-ROOTFS-HEAD"),
+                (128 * 1024, b"MUTATED-ROOTFS-MID"),
+            ],
+        );
+        assert_cas_blob_intact(&store, &base, &original_base);
+
+        // Commit a checkpoint with a 256 KiB memory image, restore to a private
+        // memory file via copy_atomic, and mutate both restored files in-place.
+        let staging = directory.path.join("input");
+        fs::create_dir_all(&staging).expect("create staging");
+        let snapshot = staging.join("snapshot");
+        let memory = staging.join("memory");
+        let original_memory: Vec<u8> = (0_usize..(256 * 1024))
+            .map(|i| u8::try_from((i.wrapping_mul(17).wrapping_add(3)) % 256).expect("byte"))
+            .collect();
+        fs::write(&snapshot, b"vm state payload").expect("write snapshot");
+        fs::write(&memory, &original_memory).expect("write memory");
+        let committed_writable = fs::read(&writable.path).expect("read committed writable");
+        let manifest = store
+            .commit_checkpoint(
+                "sandbox-a",
+                "checkpoint-1",
+                &base.digest,
+                &writable.path,
+                &snapshot,
+                &memory,
+            )
+            .expect("commit checkpoint");
+
+        let prepared = store
+            .prepare_checkpoint_as("sandbox-child", "sandbox-a", "checkpoint-1")
+            .expect("prepare checkpoint");
+        let restored_mem = directory.path.join("child-restore").join("restore.mem");
+        let restored = store
+            .finish_prepared_checkpoint_to(prepared, &restored_mem)
+            .expect("finish prepared checkpoint");
+        mutate_in_place(
+            &restored.memory_path,
+            &[(0, b"CHILD-MEM-MUTATION"), (200 * 1024, b"CHILD-MEM-TAIL")],
+        );
+        mutate_in_place(&restored.writable_rootfs, &[(0, b"CHILD-ROOTFS-MUTATION")]);
+
+        assert_cas_blob_intact(&store, &manifest.memory, &original_memory);
+        assert_cas_blob_intact(&store, &manifest.writable_layer, &committed_writable);
+
+        // Verify copy_atomic leaves no temp file behind when source is missing.
+        let err_dir = directory.path.join("copy-err");
+        let err_dest = err_dir.join("out.bin");
+        assert!(copy_atomic(&directory.path.join("missing.bin"), &err_dest).is_err());
+        assert_eq!(
+            fs::read_dir(&err_dir).expect("read err dir").count(),
+            0,
+            "failed copy_atomic must not leave temp files behind"
+        );
+    }
+
+    #[test]
+    fn deferred_refs_rebuild_preserves_gc_pin_protection_and_explicit_rebuild() {
+        let directory = TestDirectory::new("deferred-refs-gc");
+        let store = LayerStore::new(&directory.path);
+        let pinned = store.put_bytes(b"pinned blob").expect("put pinned");
+        let unpinned = store.put_bytes(b"unpinned blob").expect("put unpinned");
+
+        store.pin("owner-1", &pinned.digest).expect("pin blob");
+        assert!(
+            !store.refs_path().exists(),
+            "pin should defer refs.json rebuild to gc() or rebuild_refs()"
+        );
+
+        // GC rebuilds refs.json before sweeping, so the pinned blob is kept and
+        // the unpinned blob is collected.
+        let first_gc = store
+            .gc(SystemTime::now() + Duration::from_secs(301))
+            .expect("first gc");
+        assert_eq!(first_gc.retained_blobs, 1);
+        assert_eq!(first_gc.deleted_blobs, 1);
+        assert_eq!(
+            store.verify(&pinned.digest).expect("pinned retained"),
+            pinned
+        );
+        assert!(matches!(
+            store.verify(&unpinned.digest),
+            Err(StorageError::BlobNotFound(_))
+        ));
+
+        store.unpin_owner("owner-1").expect("unpin owner");
+        // Explicit rebuild_refs refreshes refs.json on demand.
+        store.rebuild_refs().expect("explicit rebuild_refs");
+        let refs: RefIndex =
+            serde_json::from_slice(&fs::read(store.refs_path()).expect("read refs.json"))
+                .expect("parse refs.json");
+        assert!(refs.blobs.is_empty());
+
+        let second_gc = store
+            .gc(SystemTime::now() + Duration::from_secs(301))
+            .expect("second gc");
+        assert_eq!(second_gc.deleted_blobs, 1);
+        assert!(matches!(
+            store.verify(&pinned.digest),
+            Err(StorageError::BlobNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn thread_local_io_buf_handles_nested_reentrancy_without_panicking() {
+        let (outer_len, inner_len) = with_io_buf(|outer| {
+            outer[0] = 0xAA;
+            let inner_len = with_io_buf(|inner| {
+                inner[0] = 0x55;
+                inner.len()
+            });
+            assert_eq!(outer[0], 0xAA);
+            (outer.len(), inner_len)
+        });
+        assert_eq!(outer_len, COPY_BUFFER_BYTES);
+        assert_eq!(inner_len, COPY_BUFFER_BYTES);
     }
 }

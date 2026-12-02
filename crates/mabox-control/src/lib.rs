@@ -78,6 +78,12 @@ impl NodeId {
         }
         Ok(Self(value))
     }
+
+    /// Returns the node identifier as a string slice without allocating.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Display for NodeId {
@@ -104,6 +110,12 @@ impl IdempotencyKey {
             ));
         }
         Ok(Self(value))
+    }
+
+    /// Returns the idempotency key as a string slice without allocating.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 

@@ -73,12 +73,21 @@ cargo test -p mabox-control --test normalized_postgres -- --ignored --nocapture
 
 Offline embedded LSM-tree tests (`crates/mabox-control/tests/lsm_store.rs`) run
 as part of `cargo test` with no external service, covering full lifecycle
-parity, disk reopen crash recovery, 8-thread lock-free concurrency, and
-`LsmDurability::SyncData`. Control-plane local throughput (`MemoryStore`,
-`FileStore`, and `LsmStore` single-thread + 8-thread parallel) is measured with:
+parity, disk reopen crash recovery, 8-thread lock-free concurrency, binary
+`MessagePack` + legacy JSON dual-decoding, and `LsmDurability::SyncData`
+lock-free group commit. Control-plane local throughput (`MemoryStore`,
+`FileStore`, and `LsmStore` single-thread, 8-thread buffered, and 8-thread
+`SyncData` group commit) is measured with:
 
 ```bash
 cargo bench -p mabox-control --bench throughput
+```
+
+Storage checkpoint and CoW reflink restore latency (`local-checkpoint` and
+`local-restore`, 256 MiB memory / 2 MiB dirty) are measured with:
+
+```bash
+cargo bench -p mabox-storage --bench checkpoint
 ```
 
 The real runtime test requires a Linux host with `/dev/kvm`, a Firecracker binary, a guest kernel, and a rootfs that starts the mabox guest agent on vsock port 1024. The preflight also verifies that the state directory is writable and records SHA-256 fingerprints for every runtime artifact.

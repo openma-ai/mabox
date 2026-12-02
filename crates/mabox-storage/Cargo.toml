@@ -13,6 +13,7 @@ google-cloud-storage = "1.22"
 google-cloud-gax = "1.15"
 nix = { version = "0.31", default-features = false, features = ["fs"] }
 papaya = "0.2"
+reflink-copy = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.10", features = ["asm"] }

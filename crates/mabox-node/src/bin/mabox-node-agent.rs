@@ -6,12 +6,12 @@
 
 use std::env;
 use std::fmt;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mabox_control::{
     NodeApplyRequest, NodeEvent, NodeExecResult, NodeWireMessage, SandboxStateWire,
@@ -151,7 +151,7 @@ fn serve_tcp() -> Result<(), Box<dyn std::error::Error>> {
 fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let capabilities = require_firecracker_host()?;
     let control_endpoint = env::var("MABOX_CONTROL_ENDPOINT")?;
-    let control = ControlClient::parse(&control_endpoint)?;
+    let mut control = ControlClient::parse(&control_endpoint)?;
     let cloud_only =
         env::var("MABOX_CLOUD_ONLY").is_ok_and(|value| value.eq_ignore_ascii_case("true"));
     if cloud_only && control.api_token.is_none() {
@@ -205,6 +205,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             registration_token: registration_token.clone(),
             restarted,
         };
+        let mut had_work = false;
         match control.post::<_, NodePollResponse>("/v1/node/poll", &poll) {
             Ok(response) => {
                 if !registered {
@@ -214,6 +215,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                     registered = true;
                 }
                 restarted = false;
+                had_work = !response.commands.is_empty() || !response.execs.is_empty();
                 for dispatch in response.commands {
                     let command = dispatch.request.command.clone();
                     let event = match validated_spec(&dispatch.request) {
@@ -265,7 +267,9 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("mabox-node-agent control poll unavailable: {error}");
             }
         }
-        std::thread::sleep(poll_interval);
+        if !had_work {
+            std::thread::sleep(poll_interval);
+        }
     }
 }
 
@@ -369,22 +373,29 @@ fn unix_now_ms() -> u64 {
         })
 }
 
-#[derive(Clone)]
 struct ControlClient {
     host: String,
     port: u16,
     api_token: Option<String>,
+    connection: Option<BufReader<TcpStream>>,
+    cached_addrs: Vec<SocketAddr>,
+    resolved_at: Option<Instant>,
 }
 
 // A Kubernetes Service can briefly have no endpoints while its backing pod is
 // starting or being replaced. In that state kube-proxy commonly rejects a
-// ClusterIP connection with ECONNREFUSED. Resolve the Service on every
-// connection operation and try every returned address so a rollout does not
-// turn that normal transition into a permanently unhealthy node agent.
+// ClusterIP connection with ECONNREFUSED. Cache DNS results for 30 seconds on
+// healthy paths, and immediately invalidate the cache on connect failure so a
+// rollout does not turn into a permanently unhealthy node agent.
 const CONTROL_CONNECT_ATTEMPTS: usize = 4;
 const CONTROL_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_CONNECT_BACKOFF: Duration = Duration::from_millis(100);
+const CONTROL_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const CONTROL_MAX_HEADER_BYTES: usize = 64 * 1024;
+const CONTROL_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 impl fmt::Debug for ControlClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -393,11 +404,25 @@ impl fmt::Debug for ControlClient {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("api_token", &self.api_token.as_ref().map(|_| "[REDACTED]"))
+            .field("connection", &self.connection.is_some())
+            .field("cached_addrs", &self.cached_addrs)
+            .field("resolved_at", &self.resolved_at)
             .finish()
     }
 }
 
 impl ControlClient {
+    fn new(host: String, port: u16, api_token: Option<String>) -> Self {
+        Self {
+            host,
+            port,
+            api_token,
+            connection: None,
+            cached_addrs: Vec::new(),
+            resolved_at: None,
+        }
+    }
+
     fn parse(endpoint: &str) -> Result<Self, io::Error> {
         let authority = endpoint
             .strip_prefix("http://")
@@ -440,15 +465,11 @@ impl ControlClient {
                 "control API token must not contain newlines",
             ));
         }
-        Ok(Self {
-            host: host.to_owned(),
-            port,
-            api_token,
-        })
+        Ok(Self::new(host.to_owned(), port, api_token))
     }
 
     fn post<T: Serialize, R: for<'de> Deserialize<'de>>(
-        &self,
+        &mut self,
         path: &str,
         body: &T,
     ) -> Result<R, Box<dyn std::error::Error>> {
@@ -457,42 +478,16 @@ impl ControlClient {
     }
 
     fn post_value<T: Serialize>(
-        &self,
+        &mut self,
         path: &str,
         body: &T,
     ) -> Result<Value, Box<dyn std::error::Error>> {
         let body = serde_json::to_vec(body)?;
-        let mut stream = self.connect()?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        write!(
-            stream,
-            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
-            self.host,
-            body.len(),
-            self.api_token
-                .as_deref()
-                .map_or(String::new(), |token| format!(
-                    "Authorization: Bearer {token}\r\n"
-                )),
-        )?;
-        stream.write_all(&body)?;
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response)?;
-        let separator = response
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid control response")
-            })?;
-        let headers = std::str::from_utf8(&response[..separator])?;
-        let status = headers
-            .split_whitespace()
-            .nth(1)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing control status"))?
-            .parse::<u16>()?;
-        let value: Value = serde_json::from_slice(&response[separator + 4..])?;
-        if status / 100 != 2 {
+        let request = render_control_request(&self.host, path, self.api_token.as_deref(), &body);
+
+        let response = self.send_request(&request)?;
+        let value: Value = serde_json::from_slice(&response.body)?;
+        if response.status / 100 != 2 {
             return Err(io::Error::other(
                 value
                     .get("error")
@@ -504,32 +499,99 @@ impl ControlClient {
         Ok(value)
     }
 
-    /// Connects to the control endpoint with DNS refresh and bounded retry.
+    fn send_request(&mut self, request: &[u8]) -> Result<ControlHttpResponse, io::Error> {
+        for attempt in 0..2_u8 {
+            let reused = self.connection.is_some();
+            if self.connection.is_none() {
+                let stream = self.connect()?;
+                self.connection = Some(BufReader::new(stream));
+            }
+            let outcome = {
+                let reader = self
+                    .connection
+                    .as_mut()
+                    .expect("control connection initialized above");
+                if let Err(error) = reader.get_mut().write_all(request) {
+                    Err(ControlTransportError::Write(error))
+                } else {
+                    read_control_http_response(reader).map_err(ControlTransportError::Read)
+                }
+            };
+            match outcome {
+                Ok(response) => {
+                    if !response.keep_alive {
+                        self.connection = None;
+                    }
+                    return Ok(response);
+                }
+                Err(error) => {
+                    self.connection = None;
+                    if reused && attempt == 0 && error.is_retryable_on_reused() {
+                        continue;
+                    }
+                    return Err(error.into_io_error());
+                }
+            }
+        }
+        unreachable!("keep-alive request loop returns on attempt 0 or 1")
+    }
+
+    fn has_fresh_dns_cache(&self) -> bool {
+        !self.cached_addrs.is_empty()
+            && self
+                .resolved_at
+                .is_some_and(|resolved_at| resolved_at.elapsed() < CONTROL_DNS_CACHE_TTL)
+    }
+
+    fn invalidate_dns_cache(&mut self) {
+        self.cached_addrs.clear();
+        self.resolved_at = None;
+    }
+
+    /// Connects to the control endpoint with TTL-cached DNS, invalidation on
+    /// connect failure, and bounded retry.
     ///
     /// Kubernetes Service records and endpoint slices can change while a
-    /// node-agent is running. A single `TcpStream::connect` only observes the
-    /// current resolver result and can fail during that transition. Keeping
-    /// this retry at the transport boundary also covers the first heartbeat,
-    /// before the outer poll loop has had a chance to run again.
-    fn connect(&self) -> Result<TcpStream, io::Error> {
-        let addresses = self.resolve_addresses()?;
-        if addresses.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                format!(
-                    "control endpoint {}:{} resolved to no addresses",
-                    self.host, self.port
-                ),
-            ));
-        }
+    /// node-agent is running. Keeping cached addresses for 30 seconds avoids
+    /// per-request resolver overhead, while invalidating on any connect error
+    /// ensures rollouts immediately observe updated endpoints.
+    fn connect(&mut self) -> Result<TcpStream, io::Error> {
         let mut last_error = None;
-        for attempt in 0..CONTROL_CONNECT_ATTEMPTS {
-            for address in &addresses {
+        if self.has_fresh_dns_cache() {
+            for address in &self.cached_addrs {
                 match TcpStream::connect_timeout(address, CONTROL_CONNECT_TIMEOUT) {
-                    Ok(stream) => return Ok(stream),
+                    Ok(stream) => {
+                        configure_control_stream(&stream)?;
+                        return Ok(stream);
+                    }
                     Err(error) => last_error = Some(error),
                 }
             }
+            self.invalidate_dns_cache();
+        }
+
+        for attempt in 0..CONTROL_CONNECT_ATTEMPTS {
+            let addresses = self.resolve_addresses_fresh()?;
+            if addresses.is_empty() {
+                self.invalidate_dns_cache();
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!(
+                        "control endpoint {}:{} resolved to no addresses",
+                        self.host, self.port
+                    ),
+                ));
+            }
+            for address in &addresses {
+                match TcpStream::connect_timeout(address, CONTROL_CONNECT_TIMEOUT) {
+                    Ok(stream) => {
+                        configure_control_stream(&stream)?;
+                        return Ok(stream);
+                    }
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            self.invalidate_dns_cache();
             if attempt + 1 < CONTROL_CONNECT_ATTEMPTS {
                 let multiplier = 1_u32 << attempt;
                 thread::sleep(CONTROL_CONNECT_BACKOFF.saturating_mul(multiplier));
@@ -544,6 +606,15 @@ impl ControlClient {
                 ),
             )
         }))
+    }
+
+    fn resolve_addresses_fresh(&mut self) -> Result<Vec<SocketAddr>, io::Error> {
+        let addresses = self.resolve_addresses()?;
+        if !addresses.is_empty() {
+            self.cached_addrs.clone_from(&addresses);
+            self.resolved_at = Some(Instant::now());
+        }
+        Ok(addresses)
     }
 
     fn resolve_addresses(&self) -> Result<Vec<SocketAddr>, io::Error> {
@@ -570,6 +641,372 @@ impl ControlClient {
             )),
         }
     }
+}
+
+fn configure_control_stream(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT))?;
+    Ok(())
+}
+
+fn render_control_request(host: &str, path: &str, api_token: Option<&str>, body: &[u8]) -> Vec<u8> {
+    let mut request = Vec::with_capacity(192 + host.len() + path.len() + body.len());
+    let _ = write!(
+        request,
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len(),
+    );
+    if let Some(token) = api_token {
+        let _ = write!(request, "Authorization: Bearer {token}\r\n");
+    }
+    request.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
+    request.extend_from_slice(body);
+    request
+}
+
+struct ControlHttpResponse {
+    status: u16,
+    body: Vec<u8>,
+    keep_alive: bool,
+}
+
+enum ControlBodyFraming {
+    Bodyless,
+    Chunked,
+    ContentLength(usize),
+    ReadToEof,
+}
+
+struct ControlResponseHeaders {
+    status: u16,
+    framing: ControlBodyFraming,
+    keep_alive: bool,
+}
+
+enum ControlHttpReadError {
+    BeforeHeaders(io::Error),
+    AfterHeaders(io::Error),
+    InvalidResponse(&'static str),
+}
+
+enum ControlTransportError {
+    Write(io::Error),
+    Read(ControlHttpReadError),
+}
+
+impl ControlTransportError {
+    fn is_retryable_on_reused(&self) -> bool {
+        match self {
+            Self::Write(_) => true,
+            Self::Read(ControlHttpReadError::BeforeHeaders(error)) => matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            ),
+            Self::Read(
+                ControlHttpReadError::AfterHeaders(_) | ControlHttpReadError::InvalidResponse(_),
+            ) => false,
+        }
+    }
+
+    fn into_io_error(self) -> io::Error {
+        match self {
+            Self::Write(error)
+            | Self::Read(
+                ControlHttpReadError::BeforeHeaders(error)
+                | ControlHttpReadError::AfterHeaders(error),
+            ) => error,
+            Self::Read(ControlHttpReadError::InvalidResponse(message)) => {
+                io::Error::new(io::ErrorKind::InvalidData, message)
+            }
+        }
+    }
+}
+
+fn read_control_http_response<R: BufRead>(
+    reader: &mut R,
+) -> Result<ControlHttpResponse, ControlHttpReadError> {
+    let headers = read_control_http_headers(reader)?;
+    let body = match headers.framing {
+        ControlBodyFraming::Bodyless => Vec::new(),
+        ControlBodyFraming::Chunked => {
+            read_control_chunked_body(reader).map_err(ControlHttpReadError::AfterHeaders)?
+        }
+        ControlBodyFraming::ContentLength(length) => {
+            if length > CONTROL_MAX_BODY_BYTES {
+                return Err(ControlHttpReadError::InvalidResponse(
+                    "control response body exceeds limit",
+                ));
+            }
+            let mut body = vec![0_u8; length];
+            reader
+                .read_exact(&mut body)
+                .map_err(ControlHttpReadError::AfterHeaders)?;
+            body
+        }
+        ControlBodyFraming::ReadToEof => {
+            let mut body = Vec::new();
+            let limit = u64::try_from(CONTROL_MAX_BODY_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+            reader
+                .by_ref()
+                .take(limit)
+                .read_to_end(&mut body)
+                .map_err(ControlHttpReadError::AfterHeaders)?;
+            if body.len() > CONTROL_MAX_BODY_BYTES {
+                return Err(ControlHttpReadError::InvalidResponse(
+                    "control response body exceeds limit",
+                ));
+            }
+            body
+        }
+    };
+
+    Ok(ControlHttpResponse {
+        status: headers.status,
+        body,
+        keep_alive: headers.keep_alive,
+    })
+}
+
+fn read_control_http_headers<R: BufRead>(
+    reader: &mut R,
+) -> Result<ControlResponseHeaders, ControlHttpReadError> {
+    let mut line = Vec::with_capacity(128);
+    let status_bytes = read_control_status_line(reader, &mut line)?;
+    let status_str = std::str::from_utf8(&line)
+        .map_err(|_| ControlHttpReadError::InvalidResponse("invalid control response"))?;
+    let mut parts = status_str.split_whitespace();
+    let version = parts.next().ok_or(ControlHttpReadError::InvalidResponse(
+        "invalid control response",
+    ))?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(ControlHttpReadError::InvalidResponse(
+            "invalid control response",
+        ));
+    }
+    let is_http_1_0 = version == "HTTP/1.0";
+    let status = parts
+        .next()
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or(ControlHttpReadError::InvalidResponse(
+            "missing control status",
+        ))?;
+
+    let mut total_header_bytes = status_bytes;
+    let mut content_length = None;
+    let mut chunked = false;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
+
+    loop {
+        let bytes = read_control_http_line(reader, &mut line, CONTROL_MAX_HEADER_LINE_BYTES)
+            .map_err(ControlHttpReadError::AfterHeaders)?;
+        if bytes == 0 {
+            return Err(ControlHttpReadError::InvalidResponse(
+                "invalid control response",
+            ));
+        }
+        total_header_bytes = total_header_bytes.saturating_add(bytes);
+        if total_header_bytes > CONTROL_MAX_HEADER_BYTES {
+            return Err(ControlHttpReadError::InvalidResponse(
+                "control response headers exceed limit",
+            ));
+        }
+        if line.is_empty() {
+            break;
+        }
+        let header_line = std::str::from_utf8(&line)
+            .map_err(|_| ControlHttpReadError::InvalidResponse("invalid control response"))?;
+        let Some((name, value)) = header_line.split_once(':') else {
+            return Err(ControlHttpReadError::InvalidResponse(
+                "invalid control response",
+            ));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed = value.parse::<usize>().map_err(|_| {
+                ControlHttpReadError::InvalidResponse("invalid Content-Length header")
+            })?;
+            if let Some(existing) = content_length
+                && existing != parsed
+            {
+                return Err(ControlHttpReadError::InvalidResponse(
+                    "conflicting Content-Length headers",
+                ));
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if control_header_contains_token(value, "chunked") {
+                chunked = true;
+            }
+        } else if name.eq_ignore_ascii_case("connection") {
+            if control_header_contains_token(value, "close") {
+                connection_close = true;
+            }
+            if control_header_contains_token(value, "keep-alive") {
+                connection_keep_alive = true;
+            }
+        }
+    }
+
+    let bodyless = (100..200).contains(&status) || status == 204 || status == 304;
+    let framing = if bodyless {
+        ControlBodyFraming::Bodyless
+    } else if chunked {
+        ControlBodyFraming::Chunked
+    } else if let Some(length) = content_length {
+        ControlBodyFraming::ContentLength(length)
+    } else {
+        ControlBodyFraming::ReadToEof
+    };
+    let keep_alive = !matches!(framing, ControlBodyFraming::ReadToEof)
+        && !connection_close
+        && (!is_http_1_0 || connection_keep_alive);
+
+    Ok(ControlResponseHeaders {
+        status,
+        framing,
+        keep_alive,
+    })
+}
+
+fn read_control_status_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<usize, ControlHttpReadError> {
+    buf.clear();
+    let limit = u64::try_from(CONTROL_MAX_HEADER_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let read = match reader.by_ref().take(limit).read_until(b'\n', buf) {
+        Ok(read) => read,
+        Err(error) if buf.is_empty() => return Err(ControlHttpReadError::BeforeHeaders(error)),
+        Err(error) => return Err(ControlHttpReadError::AfterHeaders(error)),
+    };
+    if read == 0 {
+        return Err(ControlHttpReadError::BeforeHeaders(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "control peer closed connection before response headers",
+        )));
+    }
+    if buf.last() != Some(&b'\n') {
+        if buf.len() > CONTROL_MAX_HEADER_LINE_BYTES {
+            return Err(ControlHttpReadError::InvalidResponse(
+                "control status line exceeds limit",
+            ));
+        }
+        return Err(ControlHttpReadError::InvalidResponse(
+            "invalid control response",
+        ));
+    }
+    buf.pop();
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(read)
+}
+
+fn read_control_http_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+) -> io::Result<usize> {
+    buf.clear();
+    let limit = u64::try_from(max_len.saturating_add(1)).unwrap_or(u64::MAX);
+    let read = reader.by_ref().take(limit).read_until(b'\n', buf)?;
+    if read == 0 {
+        return Ok(0);
+    }
+    if buf.last() != Some(&b'\n') {
+        if buf.len() > max_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "control HTTP line exceeds limit",
+            ));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected EOF reading control HTTP line",
+        ));
+    }
+    buf.pop();
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(read)
+}
+
+fn read_control_chunked_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut line = Vec::with_capacity(64);
+    loop {
+        let bytes = read_control_http_line(reader, &mut line, CONTROL_MAX_HEADER_LINE_BYTES)?;
+        if bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading chunk size",
+            ));
+        }
+        let line_str = std::str::from_utf8(&line)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk header"))?;
+        let size_hex = line_str.split(';').next().unwrap_or_default().trim();
+        if size_hex.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing chunk size",
+            ));
+        }
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+        if chunk_size == 0 {
+            let mut trailer_bytes = 0_usize;
+            loop {
+                let read =
+                    read_control_http_line(reader, &mut line, CONTROL_MAX_HEADER_LINE_BYTES)?;
+                if read == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF reading chunk trailers",
+                    ));
+                }
+                if line.is_empty() {
+                    return Ok(body);
+                }
+                trailer_bytes = trailer_bytes.saturating_add(read);
+                if trailer_bytes > CONTROL_MAX_HEADER_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "chunked trailers exceed limit",
+                    ));
+                }
+            }
+        }
+        if body.len().saturating_add(chunk_size) > CONTROL_MAX_BODY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "control response body exceeds limit",
+            ));
+        }
+        let start = body.len();
+        body.resize(start + chunk_size, 0);
+        reader.read_exact(&mut body[start..])?;
+        let mut crlf = [0_u8; 2];
+        reader.read_exact(&mut crlf)?;
+        if &crlf != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing CRLF after chunk payload",
+            ));
+        }
+    }
+}
+
+fn control_header_contains_token(value: &str, token: &str) -> bool {
+    value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
 }
 
 fn required_path(name: &str) -> Result<PathBuf, io::Error> {
@@ -802,7 +1239,58 @@ mod tests {
         ControlClient, FirecrackerRuntimeConfig, runtime_from_storage_backend,
         validate_cloud_image_ref, validate_storage_config,
     };
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+
+    fn read_test_post_request(reader: &mut BufReader<TcpStream>) -> Option<(String, Vec<u8>)> {
+        let mut request_line = String::new();
+        if reader
+            .read_line(&mut request_line)
+            .expect("request line should read")
+            == 0
+        {
+            return None;
+        }
+        let mut content_length = 0_usize;
+        let mut saw_keep_alive = false;
+        loop {
+            let mut line = String::new();
+            let bytes = reader
+                .read_line(&mut line)
+                .expect("header line should read");
+            assert!(bytes > 0, "unexpected EOF in request headers");
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = value
+                        .trim()
+                        .parse()
+                        .expect("content-length should be numeric");
+                } else if name.trim().eq_ignore_ascii_case("connection")
+                    && value.trim().eq_ignore_ascii_case("keep-alive")
+                {
+                    saw_keep_alive = true;
+                }
+            }
+        }
+        assert!(
+            saw_keep_alive,
+            "ControlClient must send Connection: keep-alive"
+        );
+        let mut body = vec![0_u8; content_length];
+        reader
+            .read_exact(&mut body)
+            .expect("request body should read");
+        Some((request_line, body))
+    }
 
     #[test]
     fn control_endpoint_requires_http_host_and_port() {
@@ -815,17 +1303,160 @@ mod tests {
 
     #[test]
     fn control_connect_resolves_and_uses_a_bounded_socket_timeout() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let port = listener.local_addr().expect("listener address").port();
-        let acceptor = std::thread::spawn(move || listener.accept().expect("connection"));
-        let client = ControlClient {
-            host: "localhost".to_owned(),
-            port,
-            api_token: None,
-        };
+        let acceptor = thread::spawn(move || listener.accept().expect("connection"));
+        let mut client = ControlClient::new("localhost".to_owned(), port, None);
 
         let stream = client.connect().expect("control endpoint should connect");
         assert_eq!(stream.peer_addr().expect("peer address").port(), port);
+        assert!(stream.nodelay().expect("nodelay should be readable"));
+        assert!(client.has_fresh_dns_cache());
+        drop(stream);
+        acceptor.join().expect("acceptor should finish");
+    }
+
+    #[test]
+    fn control_client_reuses_keep_alive_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accept_count);
+        let server_requests = Arc::clone(&request_count);
+
+        let server = thread::spawn(move || {
+            while server_requests.load(Ordering::SeqCst) < 3 {
+                let (stream, _) = listener.accept().expect("client should connect");
+                server_accepts.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream);
+                while let Some((request_line, _)) = read_test_post_request(&mut reader) {
+                    assert!(request_line.starts_with("POST /v1/node/poll "));
+                    let seq = server_requests.fetch_add(1, Ordering::SeqCst) + 1;
+                    if seq == 2 {
+                        let body = "{\"seq\":2}";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                            body.len()
+                        );
+                        reader
+                            .get_mut()
+                            .write_all(response.as_bytes())
+                            .expect("chunked response should write");
+                    } else {
+                        let body = format!("{{\"seq\":{seq}}}");
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        );
+                        reader
+                            .get_mut()
+                            .write_all(response.as_bytes())
+                            .expect("content-length response should write");
+                    }
+                    if seq >= 3 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut client = ControlClient::new("127.0.0.1".to_owned(), port, None);
+        for expected in 1..=3_u64 {
+            let reply = client
+                .post_value("/v1/node/poll", &serde_json::json!({ "seq": expected }))
+                .expect("request should succeed");
+            assert_eq!(reply["seq"], expected);
+        }
+
+        drop(client);
+        server.join().expect("server should finish");
+        assert_eq!(request_count.load(Ordering::SeqCst), 3);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn control_client_reconnects_after_server_closes_idle_keep_alive_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accept_count);
+        let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("first connection");
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
+            let _ = read_test_post_request(&mut reader).expect("first request");
+            let body1 = "{\"step\":1}";
+            let response1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body1}",
+                body1.len()
+            );
+            reader
+                .get_mut()
+                .write_all(response1.as_bytes())
+                .expect("first response");
+            drop(reader);
+            closed_tx.send(()).expect("notify socket closed");
+
+            let (stream, _) = listener.accept().expect("second connection");
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
+            let _ = read_test_post_request(&mut reader).expect("second request");
+            let body2 = "{\"step\":2}";
+            let response2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body2}",
+                body2.len()
+            );
+            reader
+                .get_mut()
+                .write_all(response2.as_bytes())
+                .expect("second response");
+        });
+
+        let mut client = ControlClient::new("127.0.0.1".to_owned(), port, None);
+        let first = client
+            .post_value("/v1/node/poll", &serde_json::json!({ "step": 1 }))
+            .expect("first request should succeed");
+        assert_eq!(first["step"], 1);
+        closed_rx.recv().expect("server close signal");
+
+        let second = client
+            .post_value("/v1/node/poll", &serde_json::json!({ "step": 2 }))
+            .expect("second request should reconnect transparently");
+        assert_eq!(second["step"], 2);
+
+        drop(client);
+        server.join().expect("server should finish");
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn control_client_invalidates_stale_dns_cache_on_connect_error() {
+        let dead_listener = TcpListener::bind("127.0.0.1:0").expect("dead listener");
+        let dead_addr: SocketAddr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+
+        let live_listener = TcpListener::bind("127.0.0.1:0").expect("live listener");
+        let live_port = live_listener.local_addr().expect("live addr").port();
+        let acceptor = thread::spawn(move || live_listener.accept().expect("live connection"));
+
+        let mut client = ControlClient::new("localhost".to_owned(), live_port, None);
+        client.cached_addrs = vec![dead_addr];
+        client.resolved_at = Some(Instant::now());
+
+        let stream = client
+            .connect()
+            .expect("stale cached addr should invalidate and re-resolve");
+        assert_eq!(stream.peer_addr().expect("peer addr").port(), live_port);
+        assert!(client.has_fresh_dns_cache());
+        assert!(
+            client
+                .cached_addrs
+                .iter()
+                .all(|addr| addr.port() == live_port)
+        );
         drop(stream);
         acceptor.join().expect("acceptor should finish");
     }

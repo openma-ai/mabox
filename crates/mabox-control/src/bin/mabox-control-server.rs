@@ -36,15 +36,153 @@ use mabox_control::{
     IdempotencyKey, LsmDurability, LsmStore, NodeCommandKind, NodeEvent, NodeExecResult, NodeId,
     NodeSpec, NormalizedPostgresStore, OperationKind, PostgresStore, SandboxKey, SandboxPolicy,
 };
-use mabox_core::SandboxId;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use mabox_core::{SandboxId, SandboxState};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const LEGACY_CHANNEL_CAPACITY: usize = 1024;
+
+const HEALTHZ_OK_JSON: &[u8] = br#"{"status":"ok"}"#;
+const READYZ_OK_JSON: &[u8] = br#"{"status":"ready"}"#;
+const ACCEPTED_JSON: &[u8] = br#"{"accepted":true}"#;
+
+#[derive(Serialize)]
+struct ErrorView<'a> {
+    error: &'a str,
+}
+
+#[derive(Serialize)]
+struct AuditEventsView<'a> {
+    events: &'a [mabox_control::AuditEvent],
+}
+
+#[derive(Serialize)]
+struct PollView<'a> {
+    commands: &'a [mabox_control::NodeDispatch],
+    execs: &'a [mabox_control::NodeExecDispatch],
+}
+
+#[derive(Serialize)]
+struct ExecStatusView<'a> {
+    operation_id: &'a str,
+    phase: mabox_control::OperationPhase,
+    error: Option<&'a str>,
+    result: Option<&'a mabox_control::PersistedExecResult>,
+}
+
+#[derive(Serialize)]
+struct OperationStatusView<'a> {
+    operation: &'a mabox_control::PersistedOperation,
+    result: Option<&'a mabox_control::PersistedExecResult>,
+}
+
+#[derive(Serialize)]
+struct SandboxesView<'a> {
+    sandboxes: Vec<RecordView<'a>>,
+}
+
+#[derive(Serialize)]
+struct OperationsView<'a> {
+    operations: Vec<OperationView<'a>>,
+}
+
+#[derive(Serialize)]
+struct RecordView<'a> {
+    tenant: &'a str,
+    sandbox: &'a str,
+    image_ref: &'a str,
+    desired: &'static str,
+    observed: &'static str,
+    runtime_generation: u64,
+    fence_token: u64,
+    assigned_node: Option<&'a str>,
+    checkpoint: Option<&'a mabox_control::CheckpointRef>,
+    revision: u64,
+    last_activity_unix_ms: u64,
+    lease: &'a mabox_control::LeaseRecord,
+    policy: &'a mabox_control::SandboxPolicy,
+}
+
+impl<'a> RecordView<'a> {
+    fn from_record(record: &'a mabox_control::SandboxRecord) -> Self {
+        Self {
+            tenant: &record.key.tenant,
+            sandbox: record.key.sandbox.as_str(),
+            image_ref: &record.spec.image_ref,
+            desired: desired_state_str(record.desired),
+            observed: sandbox_state_str(record.observed),
+            runtime_generation: record.runtime_generation,
+            fence_token: record.fence_token,
+            assigned_node: record.assigned_node.as_ref().map(NodeId::as_str),
+            checkpoint: record.checkpoint.as_ref(),
+            revision: record.revision,
+            last_activity_unix_ms: record.last_activity_unix_ms,
+            lease: &record.lease,
+            policy: &record.policy,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct OperationView<'a> {
+    operation_id: &'a str,
+    replayed: bool,
+    command: Option<&'a mabox_control::NodeCommand>,
+    sandbox: RecordView<'a>,
+}
+
+impl<'a> OperationView<'a> {
+    fn from_operation(operation: &'a mabox_control::OperationRef) -> Self {
+        Self {
+            operation_id: &operation.operation_id,
+            replayed: operation.replayed,
+            command: operation.command.as_ref(),
+            sandbox: RecordView::from_record(&operation.sandbox),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ExecOperationView<'a> {
+    operation_id: &'a str,
+    replayed: bool,
+    sandbox: RecordView<'a>,
+    request: &'a mabox_control::NodeExecRequest,
+}
+
+impl<'a> ExecOperationView<'a> {
+    fn from_operation(operation: &'a mabox_control::ExecOperationRef) -> Self {
+        Self {
+            operation_id: &operation.operation_id,
+            replayed: operation.replayed,
+            sandbox: RecordView::from_record(&operation.sandbox),
+            request: &operation.request,
+        }
+    }
+}
+
+const fn desired_state_str(state: DesiredState) -> &'static str {
+    match state {
+        DesiredState::Running => "Running",
+        DesiredState::Paused => "Paused",
+        DesiredState::Stopped => "Stopped",
+    }
+}
+
+const fn sandbox_state_str(state: SandboxState) -> &'static str {
+    match state {
+        SandboxState::Creating => "Creating",
+        SandboxState::Running => "Running",
+        SandboxState::Paused => "Paused",
+        SandboxState::Stopping => "Stopping",
+        SandboxState::Stopped => "Stopped",
+        SandboxState::Failed => "Failed",
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -631,7 +769,7 @@ impl ControlServer {
     ) -> HttpResponse {
         // Liveness must never wait for any durable store operation.
         if method == "GET" && path == "/healthz" {
-            return HttpResponse::json(200, json!({"status":"ok"}));
+            return HttpResponse::static_json(200, HEALTHZ_OK_JSON);
         }
         if self.config.require_api_token
             && path != "/readyz"
@@ -664,7 +802,7 @@ impl ControlServer {
         body: &[u8],
     ) -> HttpResponse {
         if method == "GET" && path == "/healthz" {
-            return HttpResponse::json(200, json!({"status":"ok"}));
+            return HttpResponse::static_json(200, HEALTHZ_OK_JSON);
         }
         if self.config.require_api_token
             && path != "/readyz"
@@ -713,15 +851,15 @@ async fn dispatch_normalized_async(
 ) -> HttpResponse {
     match (method, path) {
         ("GET", "/readyz") => match store.check_ready_async().await {
-            Ok(()) => HttpResponse::json(200, json!({"status":"ready"})),
+            Ok(()) => HttpResponse::static_json(200, READYZ_OK_JSON),
             Err(error) => HttpResponse::error(503, error.to_string()),
         },
         ("GET", "/v1/state") => match store.load_async().await {
-            Ok(state) => HttpResponse::json(200, state),
+            Ok(state) => HttpResponse::json(200, &state),
             Err(error) => error_response(ControlError::Store(error)),
         },
         ("GET", "/v1/audit") => match store.audit_events_async().await {
-            Ok(events) => HttpResponse::json(200, json!({"events": events})),
+            Ok(events) => HttpResponse::json(200, AuditEventsView { events: &events }),
             Err(error) => error_response(ControlError::Store(error)),
         },
         ("POST", "/v1/audit") => match serde_json::from_slice::<AuditEventRequest>(body) {
@@ -737,7 +875,7 @@ async fn dispatch_normalized_async(
                 )
                 .await
             {
-                Ok(event) => HttpResponse::json(200, event),
+                Ok(event) => HttpResponse::json(200, &event),
                 Err(error) => error_response(error),
             },
             Err(error) => HttpResponse::error(400, format!("invalid audit event: {error}")),
@@ -747,7 +885,9 @@ async fn dispatch_normalized_async(
                 Ok(req) => match store.autopause_due_records_async(req.now_unix_ms).await {
                     Ok(sandboxes) => HttpResponse::json(
                         200,
-                        json!({"sandboxes": sandboxes.iter().map(record_json).collect::<Vec<_>>()}),
+                        SandboxesView {
+                            sandboxes: sandboxes.iter().map(RecordView::from_record).collect(),
+                        },
                     ),
                     Err(error) => error_response(error),
                 },
@@ -761,7 +901,12 @@ async fn dispatch_normalized_async(
                 Ok(req) => match store.reconcile_autopause_async(req.now_unix_ms).await {
                     Ok(operations) => HttpResponse::json(
                         200,
-                        json!({"operations": operations.iter().map(operation_json).collect::<Vec<_>>()}),
+                        OperationsView {
+                            operations: operations
+                                .iter()
+                                .map(OperationView::from_operation)
+                                .collect(),
+                        },
                     ),
                     Err(error) => error_response(error),
                 },
@@ -773,7 +918,7 @@ async fn dispatch_normalized_async(
         }
         ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
             Ok(command) => match command_normalized_async(store, config, command).await {
-                Ok(value) => HttpResponse::json(200, value),
+                Ok(response) => response,
                 Err(error) => error_response(error),
             },
             Err(error) => HttpResponse::error(400, format!("invalid command: {error}")),
@@ -782,7 +927,7 @@ async fn dispatch_normalized_async(
             Ok(req) => {
                 let command = exec_body_to_command(req);
                 match command_normalized_async(store, config, command).await {
-                    Ok(value) => HttpResponse::json(200, value),
+                    Ok(response) => response,
                     Err(error) => error_response(error),
                 }
             }
@@ -795,7 +940,7 @@ async fn dispatch_normalized_async(
                 }
                 match make_key(&req.tenant, &req.sandbox) {
                     Ok(key) => match store.apply_node_event_async(&key, &req.event).await {
-                        Ok(record) => HttpResponse::json(200, record_json(&record)),
+                        Ok(record) => HttpResponse::json(200, RecordView::from_record(&record)),
                         Err(error) => error_response(error),
                     },
                     Err(error) => error_response(error),
@@ -810,7 +955,7 @@ async fn dispatch_normalized_async(
                 }
                 match make_key(&req.tenant, &req.sandbox) {
                     Ok(key) => match store.apply_node_exec_result_async(&key, &req.result).await {
-                        Ok(record) => HttpResponse::json(200, record),
+                        Ok(record) => HttpResponse::json(200, &record),
                         Err(error) => error_response(error),
                     },
                     Err(error) => error_response(error),
@@ -824,9 +969,13 @@ async fn dispatch_normalized_async(
                     return HttpResponse::error(401, "invalid node registration token");
                 }
                 match poll_normalized_async(store, req).await {
-                    Ok((commands, execs)) => {
-                        HttpResponse::json(200, json!({"commands": commands, "execs": execs}))
-                    }
+                    Ok((commands, execs)) => HttpResponse::json(
+                        200,
+                        PollView {
+                            commands: &commands,
+                            execs: &execs,
+                        },
+                    ),
                     Err(error) => error_response(error),
                 }
             }
@@ -855,7 +1004,7 @@ async fn command_normalized_async(
     store: &NormalizedPostgresStore,
     config: &ServerConfig,
     command: CommandRequest,
-) -> Result<Value, ControlError> {
+) -> Result<HttpResponse, ControlError> {
     match command {
         CommandRequest::Create {
             tenant,
@@ -880,7 +1029,7 @@ async fn command_normalized_async(
             store
                 .create_with_policy_async(&request, &policy)
                 .await
-                .map(|op| operation_json(&op))
+                .map(|op| HttpResponse::json(200, OperationView::from_operation(&op)))
         }
         CommandRequest::Heartbeat {
             node_id,
@@ -895,7 +1044,7 @@ async fn command_normalized_async(
                 now_unix_ms,
             )
             .await
-            .map(|()| json!({"accepted":true})),
+            .map(|()| HttpResponse::static_json(200, ACCEPTED_JSON)),
         CommandRequest::Assign {
             tenant,
             sandbox,
@@ -910,9 +1059,7 @@ async fn command_normalized_async(
                 &IdempotencyKey::new(idempotency_key)?,
             )
             .await
-            .map(|cmd| {
-                serde_json::to_value(cmd).unwrap_or_else(|error| json!({"error":error.to_string()}))
-            }),
+            .map(|cmd| HttpResponse::json(200, &cmd)),
         CommandRequest::Pause {
             tenant,
             sandbox,
@@ -936,7 +1083,7 @@ async fn command_normalized_async(
                 &NodeCommandKind::Snapshot { checkpoint_id },
             )
             .await
-            .map(|op| operation_json(&op)),
+            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
         CommandRequest::Restore {
             tenant,
             sandbox,
@@ -951,9 +1098,7 @@ async fn command_normalized_async(
                 &IdempotencyKey::new(idempotency_key)?,
             )
             .await
-            .map(|cmd| {
-                serde_json::to_value(cmd).unwrap_or_else(|error| json!({"error":error.to_string()}))
-            }),
+            .map(|cmd| HttpResponse::json(200, &cmd)),
         CommandRequest::Resume {
             tenant,
             sandbox,
@@ -969,7 +1114,7 @@ async fn command_normalized_async(
                 &NodeCommandKind::Resume,
             )
             .await
-            .map(|op| operation_json(&op)),
+            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
         CommandRequest::Destroy {
             tenant,
             sandbox,
@@ -985,7 +1130,7 @@ async fn command_normalized_async(
                 &NodeCommandKind::Destroy,
             )
             .await
-            .map(|op| operation_json(&op)),
+            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
         CommandRequest::RenewLease {
             tenant,
             sandbox,
@@ -1000,7 +1145,7 @@ async fn command_normalized_async(
                 now_unix_ms,
             )
             .await
-            .map(|record| record_json(&record)),
+            .map(|record| HttpResponse::json(200, RecordView::from_record(&record))),
         CommandRequest::Fork {
             source_tenant,
             source_sandbox,
@@ -1016,11 +1161,11 @@ async fn command_normalized_async(
                 now_unix_ms,
             )
             .await
-            .map(|op| operation_json(&op)),
+            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
         CommandRequest::Get { tenant, sandbox } => store
             .get_public_sandbox_async(&make_key(&tenant, &sandbox)?)
             .await
-            .map(|record| record_json(&record)),
+            .map(|record| HttpResponse::json(200, RecordView::from_record(&record))),
         CommandRequest::Exec {
             tenant,
             sandbox,
@@ -1043,7 +1188,7 @@ async fn command_normalized_async(
                 },
             )
             .await
-            .map(|op| exec_operation_json(&op)),
+            .map(|op| HttpResponse::json(200, ExecOperationView::from_operation(&op))),
     }
 }
 
@@ -1105,15 +1250,16 @@ fn dispatch_lsm_sync(
 ) -> HttpResponse {
     match (method, path) {
         ("GET", "/readyz") => match store.check_ready() {
-            Ok(()) => HttpResponse::json(200, json!({"status":"ready"})),
+            Ok(()) => HttpResponse::static_json(200, READYZ_OK_JSON),
             Err(error) => HttpResponse::error(503, error.to_string()),
         },
         ("GET", "/v1/state") => match store.load_state() {
-            Ok(state) => HttpResponse::json(200, state),
+            Ok(state) => HttpResponse::json(200, &state),
             Err(error) => error_response(ControlError::Store(error)),
         },
         ("GET", "/v1/audit") => {
-            HttpResponse::json(200, json!({"events": store.audit_events_list()}))
+            let events = store.audit_events_list();
+            HttpResponse::json(200, AuditEventsView { events: &events })
         }
         ("POST", "/v1/audit") => match serde_json::from_slice::<AuditEventRequest>(body) {
             Ok(req) => match store.record_audit(
@@ -1125,7 +1271,7 @@ fn dispatch_lsm_sync(
                 req.operation_id.as_deref(),
                 &req.details,
             ) {
-                Ok(event) => HttpResponse::json(200, event),
+                Ok(event) => HttpResponse::json(200, &event),
                 Err(error) => error_response(error),
             },
             Err(error) => HttpResponse::error(400, format!("invalid audit event: {error}")),
@@ -1135,7 +1281,9 @@ fn dispatch_lsm_sync(
                 Ok(req) => match store.autopause_due_records(req.now_unix_ms) {
                     Ok(sandboxes) => HttpResponse::json(
                         200,
-                        json!({"sandboxes": sandboxes.iter().map(record_json).collect::<Vec<_>>()}),
+                        SandboxesView {
+                            sandboxes: sandboxes.iter().map(RecordView::from_record).collect(),
+                        },
                     ),
                     Err(error) => error_response(error),
                 },
@@ -1149,7 +1297,12 @@ fn dispatch_lsm_sync(
                 Ok(req) => match store.reconcile_autopause(req.now_unix_ms) {
                     Ok(operations) => HttpResponse::json(
                         200,
-                        json!({"operations": operations.iter().map(operation_json).collect::<Vec<_>>()}),
+                        OperationsView {
+                            operations: operations
+                                .iter()
+                                .map(OperationView::from_operation)
+                                .collect(),
+                        },
                     ),
                     Err(error) => error_response(error),
                 },
@@ -1161,14 +1314,14 @@ fn dispatch_lsm_sync(
         }
         ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
             Ok(command) => match command_lsm(store, config, command) {
-                Ok(value) => HttpResponse::json(200, value),
+                Ok(response) => response,
                 Err(error) => error_response(error),
             },
             Err(error) => HttpResponse::error(400, format!("invalid command: {error}")),
         },
         ("POST", "/v1/exec") => match serde_json::from_slice::<ExecRequestBody>(body) {
             Ok(req) => match command_lsm(store, config, exec_body_to_command(req)) {
-                Ok(value) => HttpResponse::json(200, value),
+                Ok(response) => response,
                 Err(error) => error_response(error),
             },
             Err(error) => HttpResponse::error(400, format!("invalid exec request: {error}")),
@@ -1180,7 +1333,7 @@ fn dispatch_lsm_sync(
                 }
                 match make_key(&req.tenant, &req.sandbox) {
                     Ok(key) => match store.apply_node_event(&key, &req.event) {
-                        Ok(record) => HttpResponse::json(200, record_json(&record)),
+                        Ok(record) => HttpResponse::json(200, RecordView::from_record(&record)),
                         Err(error) => error_response(error),
                     },
                     Err(error) => error_response(error),
@@ -1195,7 +1348,7 @@ fn dispatch_lsm_sync(
                 }
                 match make_key(&req.tenant, &req.sandbox) {
                     Ok(key) => match store.apply_node_exec_result(&key, &req.result) {
-                        Ok(record) => HttpResponse::json(200, record),
+                        Ok(record) => HttpResponse::json(200, &record),
                         Err(error) => error_response(error),
                     },
                     Err(error) => error_response(error),
@@ -1222,9 +1375,13 @@ fn dispatch_lsm_sync(
                     store.pending_dispatches(&node)
                 })();
                 match result {
-                    Ok((commands, execs)) => {
-                        HttpResponse::json(200, json!({"commands": commands, "execs": execs}))
-                    }
+                    Ok((commands, execs)) => HttpResponse::json(
+                        200,
+                        PollView {
+                            commands: &commands,
+                            execs: &execs,
+                        },
+                    ),
                     Err(error) => error_response(error),
                 }
             }
@@ -1253,7 +1410,7 @@ fn command_lsm(
     store: &LsmStore,
     config: &ServerConfig,
     command: CommandRequest,
-) -> Result<Value, ControlError> {
+) -> Result<HttpResponse, ControlError> {
     match command {
         CommandRequest::Create {
             tenant,
@@ -1277,7 +1434,7 @@ fn command_lsm(
             };
             store
                 .create_with_policy(&request, &policy)
-                .map(|op| operation_json(&op))
+                .map(|op| HttpResponse::json(200, OperationView::from_operation(&op)))
         }
         CommandRequest::Heartbeat {
             node_id,
@@ -1291,7 +1448,7 @@ fn command_lsm(
                 capacity_memory_mib,
                 now_unix_ms,
             )
-            .map(|()| json!({"accepted":true})),
+            .map(|()| HttpResponse::static_json(200, ACCEPTED_JSON)),
         CommandRequest::Assign {
             tenant,
             sandbox,
@@ -1305,9 +1462,7 @@ fn command_lsm(
                 expected_revision,
                 &IdempotencyKey::new(idempotency_key)?,
             )
-            .map(|cmd| {
-                serde_json::to_value(cmd).unwrap_or_else(|error| json!({"error":error.to_string()}))
-            }),
+            .map(|cmd| HttpResponse::json(200, &cmd)),
         CommandRequest::Pause {
             tenant,
             sandbox,
@@ -1330,7 +1485,7 @@ fn command_lsm(
                 DesiredState::Paused,
                 &NodeCommandKind::Snapshot { checkpoint_id },
             )
-            .map(|op| operation_json(&op)),
+            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
         CommandRequest::Restore {
             tenant,
             sandbox,
@@ -1344,9 +1499,7 @@ fn command_lsm(
                 expected_revision,
                 &IdempotencyKey::new(idempotency_key)?,
             )
-            .map(|cmd| {
-                serde_json::to_value(cmd).unwrap_or_else(|error| json!({"error":error.to_string()}))
-            }),
+            .map(|cmd| HttpResponse::json(200, &cmd)),
         CommandRequest::Resume {
             tenant,
             sandbox,
@@ -1361,7 +1514,7 @@ fn command_lsm(
                 DesiredState::Running,
                 &NodeCommandKind::Resume,
             )
-            .map(|op| operation_json(&op)),
+            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
         CommandRequest::Destroy {
             tenant,
             sandbox,
@@ -1376,7 +1529,7 @@ fn command_lsm(
                 DesiredState::Stopped,
                 &NodeCommandKind::Destroy,
             )
-            .map(|op| operation_json(&op)),
+            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
         CommandRequest::RenewLease {
             tenant,
             sandbox,
@@ -1390,7 +1543,7 @@ fn command_lsm(
                 extension_ms,
                 now_unix_ms,
             )
-            .map(|record| record_json(&record)),
+            .map(|record| HttpResponse::json(200, RecordView::from_record(&record))),
         CommandRequest::Fork {
             source_tenant,
             source_sandbox,
@@ -1405,10 +1558,10 @@ fn command_lsm(
                 &IdempotencyKey::new(idempotency_key)?,
                 now_unix_ms,
             )
-            .map(|op| operation_json(&op)),
+            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
         CommandRequest::Get { tenant, sandbox } => store
             .get_public_sandbox(&make_key(&tenant, &sandbox)?)
-            .map(|record| record_json(&record)),
+            .map(|record| HttpResponse::json(200, RecordView::from_record(&record))),
         CommandRequest::Exec {
             tenant,
             sandbox,
@@ -1430,7 +1583,7 @@ fn command_lsm(
                     cwd,
                 },
             )
-            .map(|op| exec_operation_json(&op)),
+            .map(|op| HttpResponse::json(200, ExecOperationView::from_operation(&op))),
     }
 }
 
@@ -1444,15 +1597,15 @@ impl LegacyWorker {
     fn dispatch_authorized(&mut self, method: &str, path: &str, body: &[u8]) -> HttpResponse {
         match (method, path) {
             ("GET", "/readyz") => match self.plane.check_ready() {
-                Ok(()) => HttpResponse::json(200, json!({"status":"ready"})),
+                Ok(()) => HttpResponse::static_json(200, READYZ_OK_JSON),
                 Err(error) => HttpResponse::error(503, error.to_string()),
             },
             ("GET", "/v1/state") => match self.plane.state() {
-                Ok(state) => HttpResponse::json(200, state),
+                Ok(state) => HttpResponse::json(200, &state),
                 Err(error) => error_response(error),
             },
             ("GET", "/v1/audit") => match self.plane.audit_events() {
-                Ok(events) => HttpResponse::json(200, json!({"events": events})),
+                Ok(events) => HttpResponse::json(200, AuditEventsView { events: &events }),
                 Err(error) => error_response(error),
             },
             ("POST", "/v1/audit") => match serde_json::from_slice::<AuditEventRequest>(body) {
@@ -1465,7 +1618,7 @@ impl LegacyWorker {
                     request.operation_id,
                     request.details,
                 ) {
-                    Ok(event) => HttpResponse::json(200, event),
+                    Ok(event) => HttpResponse::json(200, &event),
                     Err(error) => error_response(error),
                 },
                 Err(error) => HttpResponse::error(400, format!("invalid audit event: {error}")),
@@ -1475,7 +1628,9 @@ impl LegacyWorker {
                     Ok(request) => match self.plane.autopause_due(request.now_unix_ms) {
                         Ok(sandboxes) => HttpResponse::json(
                             200,
-                            json!({"sandboxes": sandboxes.iter().map(record_json).collect::<Vec<_>>()}),
+                            SandboxesView {
+                                sandboxes: sandboxes.iter().map(RecordView::from_record).collect(),
+                            },
                         ),
                         Err(error) => error_response(error),
                     },
@@ -1489,7 +1644,12 @@ impl LegacyWorker {
                     Ok(request) => match self.plane.reconcile_autopause(request.now_unix_ms) {
                         Ok(operations) => HttpResponse::json(
                             200,
-                            json!({"operations": operations.iter().map(operation_json).collect::<Vec<_>>()}),
+                            OperationsView {
+                                operations: operations
+                                    .iter()
+                                    .map(OperationView::from_operation)
+                                    .collect(),
+                            },
                         ),
                         Err(error) => error_response(error),
                     },
@@ -1501,14 +1661,14 @@ impl LegacyWorker {
             }
             ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
                 Ok(command) => match self.command_result(command) {
-                    Ok(value) => HttpResponse::json(200, value),
+                    Ok(response) => response,
                     Err(error) => error_response(error),
                 },
                 Err(error) => HttpResponse::error(400, format!("invalid command: {error}")),
             },
             ("POST", "/v1/exec") => match serde_json::from_slice::<ExecRequestBody>(body) {
                 Ok(request) => match self.command_result(exec_body_to_command(request)) {
-                    Ok(value) => HttpResponse::json(200, value),
+                    Ok(response) => response,
                     Err(error) => error_response(error),
                 },
                 Err(error) => HttpResponse::error(400, format!("invalid exec request: {error}")),
@@ -1524,7 +1684,7 @@ impl LegacyWorker {
                     match make_key(&request.tenant, &request.sandbox)
                         .and_then(|key| self.plane.apply_node_event(&key, request.event))
                     {
-                        Ok(record) => HttpResponse::json(200, record_json(&record)),
+                        Ok(record) => HttpResponse::json(200, RecordView::from_record(&record)),
                         Err(error) => error_response(error),
                     }
                 }
@@ -1541,7 +1701,7 @@ impl LegacyWorker {
                     match make_key(&request.tenant, &request.sandbox)
                         .and_then(|key| self.plane.apply_node_exec_result(&key, request.result))
                     {
-                        Ok(record) => HttpResponse::json(200, record),
+                        Ok(record) => HttpResponse::json(200, &record),
                         Err(error) => error_response(error),
                     }
                 }
@@ -1556,9 +1716,13 @@ impl LegacyWorker {
                         return HttpResponse::error(401, "invalid node registration token");
                     }
                     match self.poll_result(request) {
-                        Ok((commands, execs)) => {
-                            HttpResponse::json(200, json!({"commands": commands, "execs": execs}))
-                        }
+                        Ok((commands, execs)) => HttpResponse::json(
+                            200,
+                            PollView {
+                                commands: &commands,
+                                execs: &execs,
+                            },
+                        ),
                         Err(error) => error_response(error),
                     }
                 }
@@ -1573,12 +1737,12 @@ impl LegacyWorker {
                     Ok(Some((operation, result))) if operation.kind == OperationKind::Exec => {
                         HttpResponse::json(
                             200,
-                            json!({
-                                "operation_id": operation.id,
-                                "phase": operation.phase,
-                                "error": operation.error,
-                                "result": result,
-                            }),
+                            ExecStatusView {
+                                operation_id: &operation.id,
+                                phase: operation.phase,
+                                error: operation.error.as_deref(),
+                                result: result.as_ref(),
+                            },
                         )
                     }
                     Ok(Some(_) | None) => HttpResponse::error(404, "exec operation not found"),
@@ -1591,9 +1755,13 @@ impl LegacyWorker {
                     return HttpResponse::error(400, "operation id must not be empty");
                 }
                 match self.plane.get_operation(op_id) {
-                    Ok(Some((operation, result))) => {
-                        HttpResponse::json(200, json!({"operation": operation, "result": result}))
-                    }
+                    Ok(Some((operation, result))) => HttpResponse::json(
+                        200,
+                        OperationStatusView {
+                            operation: &operation,
+                            result: result.as_ref(),
+                        },
+                    ),
                     Ok(None) => HttpResponse::error(404, "operation not found"),
                     Err(error) => error_response(error),
                 }
@@ -1603,7 +1771,7 @@ impl LegacyWorker {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn command_result(&mut self, command: CommandRequest) -> Result<Value, ControlError> {
+    fn command_result(&mut self, command: CommandRequest) -> Result<HttpResponse, ControlError> {
         match command {
             CommandRequest::Create {
                 tenant,
@@ -1629,7 +1797,9 @@ impl LegacyWorker {
                         },
                         policy,
                     )
-                    .map(|operation| operation_json(&operation))
+                    .map(|operation| {
+                        HttpResponse::json(200, OperationView::from_operation(&operation))
+                    })
             }
             CommandRequest::Heartbeat {
                 node_id,
@@ -1644,7 +1814,7 @@ impl LegacyWorker {
                     capacity_memory_mib,
                     now_unix_ms,
                 )
-                .map(|()| json!({"accepted":true})),
+                .map(|()| HttpResponse::static_json(200, ACCEPTED_JSON)),
             CommandRequest::Assign {
                 tenant,
                 sandbox,
@@ -1659,10 +1829,7 @@ impl LegacyWorker {
                     expected_revision,
                     IdempotencyKey::new(idempotency_key)?,
                 )
-                .map(|command| {
-                    serde_json::to_value(command)
-                        .unwrap_or_else(|error| json!({"error":error.to_string()}))
-                }),
+                .map(|command| HttpResponse::json(200, &command)),
             CommandRequest::Pause {
                 tenant,
                 sandbox,
@@ -1684,7 +1851,9 @@ impl LegacyWorker {
                     IdempotencyKey::new(idempotency_key)?,
                     checkpoint_id,
                 )
-                .map(|operation| operation_json(&operation)),
+                .map(|operation| {
+                    HttpResponse::json(200, OperationView::from_operation(&operation))
+                }),
             CommandRequest::Restore {
                 tenant,
                 sandbox,
@@ -1699,10 +1868,7 @@ impl LegacyWorker {
                     expected_revision,
                     IdempotencyKey::new(idempotency_key)?,
                 )
-                .map(|command| {
-                    serde_json::to_value(command)
-                        .unwrap_or_else(|error| json!({"error":error.to_string()}))
-                }),
+                .map(|command| HttpResponse::json(200, &command)),
             CommandRequest::Resume {
                 tenant,
                 sandbox,
@@ -1715,7 +1881,9 @@ impl LegacyWorker {
                     expected_revision,
                     IdempotencyKey::new(idempotency_key)?,
                 )
-                .map(|operation| operation_json(&operation)),
+                .map(|operation| {
+                    HttpResponse::json(200, OperationView::from_operation(&operation))
+                }),
             CommandRequest::Destroy {
                 tenant,
                 sandbox,
@@ -1728,7 +1896,9 @@ impl LegacyWorker {
                     expected_revision,
                     IdempotencyKey::new(idempotency_key)?,
                 )
-                .map(|operation| operation_json(&operation)),
+                .map(|operation| {
+                    HttpResponse::json(200, OperationView::from_operation(&operation))
+                }),
             CommandRequest::RenewLease {
                 tenant,
                 sandbox,
@@ -1743,7 +1913,7 @@ impl LegacyWorker {
                     extension_ms,
                     now_unix_ms,
                 )
-                .map(|record| record_json(&record)),
+                .map(|record| HttpResponse::json(200, RecordView::from_record(&record))),
             CommandRequest::Fork {
                 source_tenant,
                 source_sandbox,
@@ -1759,11 +1929,13 @@ impl LegacyWorker {
                     IdempotencyKey::new(idempotency_key)?,
                     now_unix_ms,
                 )
-                .map(|operation| operation_json(&operation)),
+                .map(|operation| {
+                    HttpResponse::json(200, OperationView::from_operation(&operation))
+                }),
             CommandRequest::Get { tenant, sandbox } => self
                 .plane
                 .get(&make_key(&tenant, &sandbox)?)
-                .map(|record| record_json(&record)),
+                .map(|record| HttpResponse::json(200, RecordView::from_record(&record))),
             CommandRequest::Exec {
                 tenant,
                 sandbox,
@@ -1786,7 +1958,9 @@ impl LegacyWorker {
                         cwd,
                     },
                 )
-                .map(|operation| exec_operation_json(&operation)),
+                .map(|operation| {
+                    HttpResponse::json(200, ExecOperationView::from_operation(&operation))
+                }),
         }
     }
 
@@ -1843,12 +2017,12 @@ fn exec_status_response(
         Ok(Some((operation, exec_result))) if operation.kind == OperationKind::Exec => {
             HttpResponse::json(
                 200,
-                json!({
-                    "operation_id": operation.id,
-                    "phase": operation.phase,
-                    "error": operation.error,
-                    "result": exec_result,
-                }),
+                ExecStatusView {
+                    operation_id: &operation.id,
+                    phase: operation.phase,
+                    error: operation.error.as_deref(),
+                    result: exec_result.as_ref(),
+                },
             )
         }
         Ok(Some(_) | None) => HttpResponse::error(404, "exec operation not found"),
@@ -1868,10 +2042,10 @@ fn operation_status_response(
     match result {
         Ok(Some((operation, exec_result))) => HttpResponse::json(
             200,
-            json!({
-                "operation": operation,
-                "result": exec_result,
-            }),
+            OperationStatusView {
+                operation: &operation,
+                result: exec_result.as_ref(),
+            },
         ),
         Ok(None) => HttpResponse::error(404, "operation not found"),
         Err(error) => error_response(ControlError::Store(error)),
@@ -1914,18 +2088,36 @@ fn validate_database_dsn(dsn: &str, require_database: bool) -> Result<(), String
 #[derive(Debug)]
 struct HttpResponse {
     status: u16,
-    body: Vec<u8>,
+    body: Bytes,
 }
 
 impl HttpResponse {
-    fn json<T: serde::Serialize>(status: u16, value: T) -> Self {
-        let body = serde_json::to_vec(&value)
-            .unwrap_or_else(|error| json!({"error":error.to_string()}).to_string().into_bytes());
-        Self { status, body }
+    const fn static_json(status: u16, body: &'static [u8]) -> Self {
+        Self {
+            status,
+            body: Bytes::from_static(body),
+        }
     }
 
-    fn error(status: u16, message: impl Into<String>) -> Self {
-        Self::json(status, json!({"error":message.into()}))
+    fn json<T: Serialize>(status: u16, value: T) -> Self {
+        let body = serde_json::to_vec(&value).unwrap_or_else(|error| {
+            let msg = error.to_string();
+            serde_json::to_vec(&ErrorView { error: &msg })
+                .unwrap_or_else(|_| br#"{"error":"serialization failed"}"#.to_vec())
+        });
+        Self {
+            status,
+            body: Bytes::from(body),
+        }
+    }
+
+    fn error(status: u16, message: impl AsRef<str>) -> Self {
+        Self::json(
+            status,
+            ErrorView {
+                error: message.as_ref(),
+            },
+        )
     }
 
     fn into_hyper(self) -> Response<Full<Bytes>> {
@@ -1933,7 +2125,7 @@ impl HttpResponse {
         Response::builder()
             .status(status)
             .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(self.body)))
+            .body(Full::new(self.body))
             .expect("valid HTTP response")
     }
 }
@@ -1962,42 +2154,6 @@ fn make_key(tenant: &str, sandbox: &str) -> Result<SandboxKey, ControlError> {
     )
 }
 
-fn operation_json(operation: &mabox_control::OperationRef) -> Value {
-    json!({
-        "operation_id": operation.operation_id,
-        "replayed": operation.replayed,
-        "command": operation.command,
-        "sandbox": record_json(&operation.sandbox),
-    })
-}
-
-fn exec_operation_json(operation: &mabox_control::ExecOperationRef) -> Value {
-    json!({
-        "operation_id": operation.operation_id,
-        "replayed": operation.replayed,
-        "sandbox": record_json(&operation.sandbox),
-        "request": operation.request,
-    })
-}
-
-fn record_json(record: &mabox_control::SandboxRecord) -> Value {
-    json!({
-        "tenant": record.key.tenant,
-        "sandbox": record.key.sandbox.as_str(),
-        "image_ref": record.spec.image_ref,
-        "desired": format!("{:?}", record.desired),
-        "observed": format!("{:?}", record.observed),
-        "runtime_generation": record.runtime_generation,
-        "fence_token": record.fence_token,
-        "assigned_node": record.assigned_node.as_ref().map(ToString::to_string),
-        "checkpoint": record.checkpoint,
-        "revision": record.revision,
-        "last_activity_unix_ms": record.last_activity_unix_ms,
-        "lease": record.lease,
-        "policy": record.policy,
-    })
-}
-
 async fn handle_hyper_request(
     server: Arc<ControlServer>,
     request: Request<Incoming>,
@@ -2011,7 +2167,7 @@ async fn handle_hyper_request(
         .map(str::to_owned);
 
     if method == "GET" && path == "/healthz" {
-        return Ok(HttpResponse::json(200, json!({"status":"ok"})).into_hyper());
+        return Ok(HttpResponse::static_json(200, HEALTHZ_OK_JSON).into_hyper());
     }
 
     let body = match tokio::time::timeout(

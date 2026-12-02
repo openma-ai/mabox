@@ -152,7 +152,11 @@ impl GuestAgent {
     }
 }
 
-fn truncate_output(stdout: Vec<u8>, stderr: Vec<u8>, max_bytes: usize) -> (Vec<u8>, Vec<u8>) {
+fn truncate_output(
+    mut stdout: Vec<u8>,
+    mut stderr: Vec<u8>,
+    max_bytes: usize,
+) -> (Vec<u8>, Vec<u8>) {
     if max_bytes == 0 {
         return (Vec::new(), Vec::new());
     }
@@ -160,10 +164,9 @@ fn truncate_output(stdout: Vec<u8>, stderr: Vec<u8>, max_bytes: usize) -> (Vec<u
     let stdout_len = stdout.len().min(max_bytes);
     let stderr_budget = max_bytes.saturating_sub(stdout_len);
     let stderr_len = stderr.len().min(stderr_budget);
-    (
-        stdout.into_iter().take(stdout_len).collect(),
-        stderr.into_iter().take(stderr_len).collect(),
-    )
+    stdout.truncate(stdout_len);
+    stderr.truncate(stderr_len);
+    (stdout, stderr)
 }
 
 #[cfg(test)]

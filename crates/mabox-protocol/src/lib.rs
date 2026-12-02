@@ -79,8 +79,11 @@ pub enum OutputStream {
 /// Returns an I/O error when the frame cannot be serialized, exceeds the
 /// configured maximum, or the writer rejects the bytes.
 pub fn write_frame<W: Write>(writer: &mut W, frame: &Frame) -> io::Result<()> {
-    let encoded = serde_json::to_vec(frame).map_err(invalid_data)?;
-    let length = u32::try_from(encoded.len()).map_err(|_| {
+    let mut buffer = Vec::with_capacity(256);
+    buffer.extend_from_slice(&[0_u8; 4]);
+    serde_json::to_writer(&mut buffer, frame).map_err(invalid_data)?;
+    let payload_len = buffer.len() - 4;
+    let length = u32::try_from(payload_len).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "frame exceeds u32 length limit",
@@ -92,8 +95,8 @@ pub fn write_frame<W: Write>(writer: &mut W, frame: &Frame) -> io::Result<()> {
             "frame exceeds configured maximum",
         ));
     }
-    writer.write_all(&length.to_be_bytes())?;
-    writer.write_all(&encoded)
+    buffer[..4].copy_from_slice(&length.to_be_bytes());
+    writer.write_all(&buffer)
 }
 
 /// Reads one frame and validates its size and wire version.
@@ -159,5 +162,35 @@ mod tests {
         write_frame(&mut encoded, &frame).expect("encoding itself is valid");
         let error = read_frame(&mut encoded.as_slice()).expect_err("version must be rejected");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn write_frame_issues_a_single_write_call() {
+        struct CountingWriter {
+            bytes: Vec<u8>,
+            writes: usize,
+        }
+
+        impl std::io::Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let frame = Frame::new(42, Payload::Status);
+        let mut writer = CountingWriter {
+            bytes: Vec::new(),
+            writes: 0,
+        };
+        write_frame(&mut writer, &frame).expect("frame should encode");
+        assert_eq!(writer.writes, 1);
+        let decoded = read_frame(&mut writer.bytes.as_slice()).expect("frame should decode");
+        assert_eq!(decoded, frame);
     }
 }

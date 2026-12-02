@@ -5,12 +5,16 @@
 //! virtual block and vsock paths.
 
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
+
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// A synchronous client for the Firecracker Unix-socket API.
 #[derive(Clone, Debug)]
@@ -34,6 +38,26 @@ impl FirecrackerClient {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Creates a persistent HTTP/1.1 keep-alive session targeting the same socket.
+    #[must_use]
+    pub fn session(&self) -> FirecrackerSession {
+        FirecrackerSession::new(&self.socket_path).with_timeout(self.timeout)
+    }
+
+    /// Creates a persistent HTTP/1.1 keep-alive session seeded with an already
+    /// connected Unix stream (for example, a readiness-probe connection).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError::ConfigureSocket`] when socket timeouts
+    /// cannot be applied.
+    pub fn session_with_stream(
+        &self,
+        stream: UnixStream,
+    ) -> Result<FirecrackerSession, FirecrackerError> {
+        FirecrackerSession::from_stream(&self.socket_path, self.timeout, stream)
     }
 
     /// Configures the guest kernel and boot arguments.
@@ -156,20 +180,230 @@ impl FirecrackerClient {
         value: &T,
     ) -> Result<(), FirecrackerError> {
         let body = serde_json::to_vec(value).map_err(FirecrackerError::Serialize)?;
-        let request = render_json_request(method, path, &body);
-        let mut stream =
-            UnixStream::connect(&self.socket_path).map_err(FirecrackerError::Connect)?;
-        stream
-            .set_read_timeout(Some(self.timeout))
-            .map_err(FirecrackerError::ConfigureSocket)?;
-        stream
-            .set_write_timeout(Some(self.timeout))
-            .map_err(FirecrackerError::ConfigureSocket)?;
-        stream
-            .write_all(request.as_bytes())
+        let request = render_json_request_bytes(method, path, &body, "close");
+        let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .write_all(&request)
             .map_err(FirecrackerError::Write)?;
-        let response = read_http_response(&mut stream).map_err(FirecrackerError::Read)?;
-        parse_response(&response)
+        let response = read_http_response(&mut reader).map_err(HttpReadError::into_client_error)?;
+        check_http_response(&response)
+    }
+}
+
+/// Persistent HTTP/1.1 keep-alive session for the Firecracker Unix-socket API.
+///
+/// Reuses one `UnixStream` across sequential configuration and lifecycle calls
+/// and transparently reconnects once if Firecracker closes an idle connection
+/// before sending response headers.
+#[derive(Debug)]
+pub struct FirecrackerSession {
+    socket_path: PathBuf,
+    timeout: Duration,
+    reader: Option<BufReader<UnixStream>>,
+}
+
+impl FirecrackerSession {
+    /// Creates a keep-alive session that connects lazily on the first request.
+    #[must_use]
+    pub fn new(socket_path: impl AsRef<Path>) -> Self {
+        Self {
+            socket_path: socket_path.as_ref().to_owned(),
+            timeout: Duration::from_secs(5),
+            reader: None,
+        }
+    }
+
+    /// Overrides the connect and read/write timeout.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        if let Some(reader) = self.reader.as_ref() {
+            let _ = reader.get_ref().set_read_timeout(Some(timeout));
+            let _ = reader.get_ref().set_write_timeout(Some(timeout));
+        }
+        self
+    }
+
+    /// Creates a keep-alive session seeded with an existing connected stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError::ConfigureSocket`] when socket timeouts
+    /// cannot be configured.
+    pub fn from_stream(
+        socket_path: impl AsRef<Path>,
+        timeout: Duration,
+        stream: UnixStream,
+    ) -> Result<Self, FirecrackerError> {
+        configure_unix_stream(&stream, timeout)?;
+        Ok(Self {
+            socket_path: socket_path.as_ref().to_owned(),
+            timeout,
+            reader: Some(BufReader::new(stream)),
+        })
+    }
+
+    /// Configures the guest kernel and boot arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the configuration.
+    pub fn put_boot_source(&mut self, source: &BootSource) -> Result<(), FirecrackerError> {
+        self.put_json("/boot-source", source)
+    }
+
+    /// Configures the root or additional guest drive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the configuration.
+    pub fn put_drive(&mut self, drive: &Drive) -> Result<(), FirecrackerError> {
+        self.put_json(&format!("/drives/{}", drive.drive_id), drive)
+    }
+
+    /// Configures vCPUs and guest memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the configuration.
+    pub fn put_machine_config(&mut self, config: &MachineConfig) -> Result<(), FirecrackerError> {
+        self.put_json("/machine-config", config)
+    }
+
+    /// Configures the guest vsock device and its host Unix socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the device configuration.
+    pub fn put_vsock(&mut self, vsock: &Vsock) -> Result<(), FirecrackerError> {
+        self.put_json("/vsock", vsock)
+    }
+
+    /// Starts a configured Firecracker instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the start action.
+    pub fn start(&mut self) -> Result<(), FirecrackerError> {
+        self.put_json(
+            "/actions",
+            &InstanceAction {
+                action_type: "InstanceStart",
+            },
+        )
+    }
+
+    /// Pauses the running microVM so its state can be snapshotted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the state transition.
+    pub fn pause(&mut self) -> Result<(), FirecrackerError> {
+        self.patch_json(
+            "/vm",
+            &VmStateRequest {
+                state: VmState::Paused,
+            },
+        )
+    }
+
+    /// Resumes a paused microVM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the state transition.
+    pub fn resume(&mut self) -> Result<(), FirecrackerError> {
+        self.patch_json(
+            "/vm",
+            &VmStateRequest {
+                state: VmState::Resumed,
+            },
+        )
+    }
+
+    /// Creates a full or diff snapshot from a paused microVM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the snapshot request.
+    pub fn create_snapshot(&mut self, request: &SnapshotCreate) -> Result<(), FirecrackerError> {
+        self.put_json("/snapshot/create", request)
+    }
+
+    /// Loads a snapshot into a fresh Firecracker process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the snapshot request.
+    pub fn load_snapshot(&mut self, request: &SnapshotLoad) -> Result<(), FirecrackerError> {
+        self.put_json("/snapshot/load", request)
+    }
+
+    fn put_json<T: Serialize>(&mut self, path: &str, value: &T) -> Result<(), FirecrackerError> {
+        self.request_json("PUT", path, value)
+    }
+
+    fn patch_json<T: Serialize>(&mut self, path: &str, value: &T) -> Result<(), FirecrackerError> {
+        self.request_json("PATCH", path, value)
+    }
+
+    fn request_json<T: Serialize>(
+        &mut self,
+        method: &str,
+        path: &str,
+        value: &T,
+    ) -> Result<(), FirecrackerError> {
+        let body = serde_json::to_vec(value).map_err(FirecrackerError::Serialize)?;
+        let request = render_json_request_bytes(method, path, &body, "keep-alive");
+
+        for attempt in 0..2_u8 {
+            let reused = self.reader.is_some();
+            if self.reader.is_none() {
+                let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
+                self.reader = Some(BufReader::new(stream));
+            }
+
+            let response_result = {
+                let reader = self
+                    .reader
+                    .as_mut()
+                    .expect("session stream initialized above");
+                if let Err(error) = reader.get_mut().write_all(&request) {
+                    Err(SessionAttemptError::Write(error))
+                } else {
+                    read_http_response(reader).map_err(SessionAttemptError::Read)
+                }
+            };
+
+            match response_result {
+                Ok(response) => {
+                    if !response.keep_alive {
+                        self.reader = None;
+                    }
+                    return check_http_response(&response);
+                }
+                Err(error) => {
+                    self.reader = None;
+                    if reused && attempt == 0 && error.is_retryable_on_reused() {
+                        continue;
+                    }
+                    return Err(error.into_client_error());
+                }
+            }
+        }
+
+        unreachable!("keep-alive request loop returns on attempt 0 or 1")
     }
 }
 
@@ -318,83 +552,463 @@ impl fmt::Display for FirecrackerError {
 
 impl std::error::Error for FirecrackerError {}
 
-fn render_json_request(method: &str, path: &str, body: &[u8]) -> String {
-    let body = String::from_utf8_lossy(body);
-    format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+    keep_alive: bool,
 }
 
-fn read_http_response(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
-    const HEADER_END: &[u8] = b"\r\n\r\n";
-    let mut response = Vec::with_capacity(1024);
-    let mut chunk = [0_u8; 4096];
+enum BodyFraming {
+    Bodyless,
+    Chunked,
+    ContentLength(usize),
+    ReadToEof,
+}
 
-    loop {
-        let bytes_read = stream.read(&mut chunk)?;
-        if bytes_read == 0 {
-            return Ok(response);
+struct ParsedHeaders {
+    status: u16,
+    framing: BodyFraming,
+    keep_alive: bool,
+}
+
+enum HttpReadError {
+    BeforeHeaders(io::Error),
+    AfterHeaders(io::Error),
+    InvalidResponse(String),
+}
+
+impl HttpReadError {
+    fn into_client_error(self) -> FirecrackerError {
+        match self {
+            Self::BeforeHeaders(error) | Self::AfterHeaders(error) => FirecrackerError::Read(error),
+            Self::InvalidResponse(message) => FirecrackerError::InvalidResponse(message),
         }
-        response.extend_from_slice(&chunk[..bytes_read]);
-
-        let Some(header_end) = response
-            .windows(HEADER_END.len())
-            .position(|window| window == HEADER_END)
-        else {
-            continue;
-        };
-        let body_start = header_end + HEADER_END.len();
-        let header = String::from_utf8_lossy(&response[..body_start]);
-        let Some(content_length) = header.lines().find_map(content_length) else {
-            return Ok(response);
-        };
-        let body_bytes = response.len().saturating_sub(body_start);
-        if body_bytes >= content_length {
-            response.truncate(body_start + content_length);
-            return Ok(response);
-        }
-
-        let remaining = content_length - body_bytes;
-        let mut tail = vec![0_u8; remaining];
-        stream.read_exact(&mut tail)?;
-        response.extend_from_slice(&tail);
-        return Ok(response);
     }
 }
 
-fn content_length(line: &str) -> Option<usize> {
-    let (name, value) = line.split_once(':')?;
-    name.trim()
-        .eq_ignore_ascii_case("content-length")
-        .then(|| value.trim().parse().ok())
-        .flatten()
+enum SessionAttemptError {
+    Write(io::Error),
+    Read(HttpReadError),
 }
 
-fn parse_response(response: &[u8]) -> Result<(), FirecrackerError> {
-    let response = String::from_utf8_lossy(response);
-    let (header, body) = response.split_once("\r\n\r\n").ok_or_else(|| {
-        FirecrackerError::InvalidResponse("missing HTTP header separator".to_owned())
-    })?;
-    let status = header
-        .lines()
+impl SessionAttemptError {
+    fn is_retryable_on_reused(&self) -> bool {
+        match self {
+            Self::Write(_) => true,
+            Self::Read(HttpReadError::BeforeHeaders(error)) => matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            ),
+            Self::Read(HttpReadError::AfterHeaders(_) | HttpReadError::InvalidResponse(_)) => false,
+        }
+    }
+
+    fn into_client_error(self) -> FirecrackerError {
+        match self {
+            Self::Write(error) => FirecrackerError::Write(error),
+            Self::Read(error) => error.into_client_error(),
+        }
+    }
+}
+
+fn connect_unix_stream(
+    socket_path: &Path,
+    timeout: Duration,
+) -> Result<UnixStream, FirecrackerError> {
+    let stream = UnixStream::connect(socket_path).map_err(FirecrackerError::Connect)?;
+    configure_unix_stream(&stream, timeout)?;
+    Ok(stream)
+}
+
+fn configure_unix_stream(stream: &UnixStream, timeout: Duration) -> Result<(), FirecrackerError> {
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(FirecrackerError::ConfigureSocket)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(FirecrackerError::ConfigureSocket)?;
+    Ok(())
+}
+
+fn render_json_request_bytes(method: &str, path: &str, body: &[u8], connection: &str) -> Vec<u8> {
+    let mut request = Vec::with_capacity(160 + path.len() + body.len());
+    let _ = write!(
+        request,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
+        body.len(),
+    );
+    request.extend_from_slice(body);
+    request
+}
+
+fn read_http_response<R: BufRead>(reader: &mut R) -> Result<HttpResponse, HttpReadError> {
+    let headers = read_http_headers(reader)?;
+    let body = match headers.framing {
+        BodyFraming::Bodyless => Vec::new(),
+        BodyFraming::Chunked => read_chunked_body(reader).map_err(HttpReadError::AfterHeaders)?,
+        BodyFraming::ContentLength(length) => {
+            if length > MAX_RESPONSE_BODY_BYTES {
+                return Err(HttpReadError::InvalidResponse(
+                    "response body exceeds limit".to_owned(),
+                ));
+            }
+            let mut body = vec![0_u8; length];
+            reader
+                .read_exact(&mut body)
+                .map_err(HttpReadError::AfterHeaders)?;
+            body
+        }
+        BodyFraming::ReadToEof => {
+            let mut body = Vec::new();
+            let limit =
+                u64::try_from(MAX_RESPONSE_BODY_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+            reader
+                .by_ref()
+                .take(limit)
+                .read_to_end(&mut body)
+                .map_err(HttpReadError::AfterHeaders)?;
+            if body.len() > MAX_RESPONSE_BODY_BYTES {
+                return Err(HttpReadError::InvalidResponse(
+                    "response body exceeds limit".to_owned(),
+                ));
+            }
+            body
+        }
+    };
+
+    Ok(HttpResponse {
+        status: headers.status,
+        body,
+        keep_alive: headers.keep_alive,
+    })
+}
+
+fn read_http_headers<R: BufRead>(reader: &mut R) -> Result<ParsedHeaders, HttpReadError> {
+    let mut line = Vec::with_capacity(128);
+    let status_bytes = read_status_line(reader, &mut line)?;
+    let status_str = std::str::from_utf8(&line)
+        .map_err(|_| HttpReadError::InvalidResponse("non-UTF-8 HTTP status line".to_owned()))?;
+    let mut parts = status_str.split_whitespace();
+    let version = parts
         .next()
-        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or_else(|| HttpReadError::InvalidResponse("missing HTTP version".to_owned()))?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(HttpReadError::InvalidResponse(format!(
+            "unsupported HTTP version: {version}"
+        )));
+    }
+    let is_http_1_0 = version == "HTTP/1.0";
+    let status = parts
+        .next()
         .and_then(|value| value.parse::<u16>().ok())
-        .ok_or_else(|| FirecrackerError::InvalidResponse("missing HTTP status".to_owned()))?;
-    if (200..300).contains(&status) {
+        .ok_or_else(|| HttpReadError::InvalidResponse("missing HTTP status".to_owned()))?;
+
+    let mut total_header_bytes = status_bytes;
+    let mut content_length = None;
+    let mut chunked = false;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
+
+    loop {
+        let bytes = read_http_line(reader, &mut line, MAX_HEADER_LINE_BYTES)
+            .map_err(HttpReadError::AfterHeaders)?;
+        if bytes == 0 {
+            return Err(HttpReadError::InvalidResponse(
+                "missing HTTP header separator".to_owned(),
+            ));
+        }
+        total_header_bytes = total_header_bytes.saturating_add(bytes);
+        if total_header_bytes > MAX_HEADER_BYTES {
+            return Err(HttpReadError::InvalidResponse(
+                "HTTP headers exceed limit".to_owned(),
+            ));
+        }
+        if line.is_empty() {
+            break;
+        }
+        let header_line = std::str::from_utf8(&line)
+            .map_err(|_| HttpReadError::InvalidResponse("non-UTF-8 HTTP header".to_owned()))?;
+        let Some((name, value)) = header_line.split_once(':') else {
+            return Err(HttpReadError::InvalidResponse(
+                "malformed HTTP header line".to_owned(),
+            ));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed = value.parse::<usize>().map_err(|_| {
+                HttpReadError::InvalidResponse("invalid Content-Length header".to_owned())
+            })?;
+            if let Some(existing) = content_length
+                && existing != parsed
+            {
+                return Err(HttpReadError::InvalidResponse(
+                    "conflicting Content-Length headers".to_owned(),
+                ));
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if header_contains_token(value, "chunked") {
+                chunked = true;
+            }
+        } else if name.eq_ignore_ascii_case("connection") {
+            if header_contains_token(value, "close") {
+                connection_close = true;
+            }
+            if header_contains_token(value, "keep-alive") {
+                connection_keep_alive = true;
+            }
+        }
+    }
+
+    let bodyless = (100..200).contains(&status) || status == 204 || status == 304;
+    let framing = if bodyless {
+        BodyFraming::Bodyless
+    } else if chunked {
+        BodyFraming::Chunked
+    } else if let Some(length) = content_length {
+        BodyFraming::ContentLength(length)
+    } else {
+        BodyFraming::ReadToEof
+    };
+    let keep_alive = !matches!(framing, BodyFraming::ReadToEof)
+        && !connection_close
+        && (!is_http_1_0 || connection_keep_alive);
+
+    Ok(ParsedHeaders {
+        status,
+        framing,
+        keep_alive,
+    })
+}
+
+fn read_status_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> Result<usize, HttpReadError> {
+    buf.clear();
+    let limit = u64::try_from(MAX_HEADER_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let read = match reader.by_ref().take(limit).read_until(b'\n', buf) {
+        Ok(read) => read,
+        Err(error) if buf.is_empty() => return Err(HttpReadError::BeforeHeaders(error)),
+        Err(error) => return Err(HttpReadError::AfterHeaders(error)),
+    };
+    if read == 0 {
+        return Err(HttpReadError::BeforeHeaders(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "peer closed connection before response headers",
+        )));
+    }
+    if buf.last() != Some(&b'\n') {
+        if buf.len() > MAX_HEADER_LINE_BYTES {
+            return Err(HttpReadError::InvalidResponse(
+                "HTTP status line exceeds limit".to_owned(),
+            ));
+        }
+        return Err(HttpReadError::InvalidResponse(
+            "missing HTTP header separator".to_owned(),
+        ));
+    }
+    buf.pop();
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(read)
+}
+
+fn read_http_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+) -> io::Result<usize> {
+    buf.clear();
+    let limit = u64::try_from(max_len.saturating_add(1)).unwrap_or(u64::MAX);
+    let read = reader.by_ref().take(limit).read_until(b'\n', buf)?;
+    if read == 0 {
+        return Ok(0);
+    }
+    if buf.last() != Some(&b'\n') {
+        if buf.len() > max_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP line exceeds limit",
+            ));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected EOF while reading HTTP line",
+        ));
+    }
+    buf.pop();
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(read)
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut line = Vec::with_capacity(64);
+    loop {
+        let bytes = read_http_line(reader, &mut line, MAX_HEADER_LINE_BYTES)?;
+        if bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading chunk size",
+            ));
+        }
+        let line_str = std::str::from_utf8(&line)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk header"))?;
+        let size_hex = line_str.split(';').next().unwrap_or_default().trim();
+        if size_hex.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing chunk size",
+            ));
+        }
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+        if chunk_size == 0 {
+            let mut trailer_bytes = 0_usize;
+            loop {
+                let read = read_http_line(reader, &mut line, MAX_HEADER_LINE_BYTES)?;
+                if read == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF reading chunk trailers",
+                    ));
+                }
+                if line.is_empty() {
+                    return Ok(body);
+                }
+                trailer_bytes = trailer_bytes.saturating_add(read);
+                if trailer_bytes > MAX_HEADER_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "chunked response trailers exceed limit",
+                    ));
+                }
+            }
+        }
+        if body.len().saturating_add(chunk_size) > MAX_RESPONSE_BODY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunked response body exceeds limit",
+            ));
+        }
+        let start = body.len();
+        body.resize(start + chunk_size, 0);
+        reader.read_exact(&mut body[start..])?;
+        let mut crlf = [0_u8; 2];
+        reader.read_exact(&mut crlf)?;
+        if &crlf != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing CRLF after chunk payload",
+            ));
+        }
+    }
+}
+
+fn header_contains_token(value: &str, token: &str) -> bool {
+    value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
+fn check_http_response(response: &HttpResponse) -> Result<(), FirecrackerError> {
+    if (200..300).contains(&response.status) {
         Ok(())
     } else {
         Err(FirecrackerError::Api {
-            status,
-            body: body.trim().to_owned(),
+            status: response.status,
+            body: String::from_utf8_lossy(&response.body).trim().to_owned(),
         })
     }
 }
 
 #[cfg(test)]
+fn render_json_request(method: &str, path: &str, body: &[u8]) -> String {
+    String::from_utf8_lossy(&render_json_request_bytes(method, path, body, "close")).into_owned()
+}
+
+#[cfg(test)]
+fn parse_response(response: &[u8]) -> Result<(), FirecrackerError> {
+    let mut reader = BufReader::new(io::Cursor::new(response));
+    let parsed = read_http_response(&mut reader).map_err(HttpReadError::into_client_error)?;
+    check_http_response(&parsed)
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{FirecrackerError, parse_response, render_json_request};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::{
+        BootSource, Drive, FirecrackerClient, FirecrackerError, MachineConfig, Vsock,
+        parse_response, render_json_request,
+    };
+
+    fn read_test_http_request(reader: &mut BufReader<UnixStream>) -> Option<(String, Vec<u8>)> {
+        let mut request_line = String::new();
+        if reader
+            .read_line(&mut request_line)
+            .expect("request line should read")
+            == 0
+        {
+            return None;
+        }
+        let mut content_length = 0_usize;
+        let mut saw_keep_alive = false;
+        loop {
+            let mut header = String::new();
+            let bytes = reader
+                .read_line(&mut header)
+                .expect("header line should read");
+            assert!(bytes > 0, "unexpected EOF in request headers");
+            if header == "\r\n" || header == "\n" {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = value
+                        .trim()
+                        .parse()
+                        .expect("content-length should be numeric");
+                } else if name.trim().eq_ignore_ascii_case("connection")
+                    && value.trim().eq_ignore_ascii_case("keep-alive")
+                {
+                    saw_keep_alive = true;
+                }
+            }
+        }
+        assert!(
+            saw_keep_alive,
+            "session must request Connection: keep-alive"
+        );
+        let mut body = vec![0_u8; content_length];
+        reader
+            .read_exact(&mut body)
+            .expect("request body should read");
+        Some((request_line, body))
+    }
+
+    fn unique_socket_path(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock should be after epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "mabox-fc-{label}-{}-{}.sock",
+            std::process::id(),
+            nanos % 1_000_000_000
+        ))
+    }
 
     #[test]
     fn renders_json_put_request() {
@@ -422,5 +1036,184 @@ mod tests {
             error,
             FirecrackerError::Api { status: 400, body } if body == "invalid config"
         ));
+    }
+
+    #[test]
+    fn session_reuses_keep_alive_connection_across_requests() {
+        let socket_path = unique_socket_path("ka");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("socket should bind");
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accept_count);
+        let server_requests = Arc::clone(&request_count);
+
+        let server = thread::spawn(move || {
+            while server_requests.load(Ordering::SeqCst) < 5 {
+                let (stream, _) = listener.accept().expect("client should connect");
+                server_accepts.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream);
+                while let Some((request_line, _)) = read_test_http_request(&mut reader) {
+                    let seq = server_requests.fetch_add(1, Ordering::SeqCst) + 1;
+                    let response: &[u8] = if seq == 2 {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}"
+                    } else if seq == 3 {
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
+                    } else {
+                        assert!(request_line.starts_with("PUT "));
+                        b"HTTP/1.1 204 No Content\r\n\r\n"
+                    };
+                    reader
+                        .get_mut()
+                        .write_all(response)
+                        .expect("response should write");
+                    if seq >= 5 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let client = FirecrackerClient::new(&socket_path).with_timeout(Duration::from_secs(2));
+        let mut session = client.session();
+        session
+            .put_boot_source(&BootSource {
+                kernel_image_path: "/vmlinux".to_owned(),
+                boot_args: "console=ttyS0".to_owned(),
+                initrd_path: None,
+            })
+            .expect("boot source should succeed");
+        session
+            .put_drive(&Drive {
+                drive_id: "rootfs".to_owned(),
+                path_on_host: "/rootfs.ext4".to_owned(),
+                is_root_device: true,
+                is_read_only: false,
+            })
+            .expect("drive should succeed");
+        session
+            .put_machine_config(&MachineConfig {
+                vcpu_count: 1,
+                mem_size_mib: 256,
+                smt: Some(false),
+                track_dirty_pages: Some(true),
+            })
+            .expect("machine config should succeed");
+        session
+            .put_vsock(&Vsock {
+                vsock_id: "vsock0".to_owned(),
+                guest_cid: 3,
+                uds_path: "/tmp/guest.vsock".to_owned(),
+            })
+            .expect("vsock should succeed");
+        session.start().expect("start should succeed");
+
+        drop(session);
+        server.join().expect("server should exit");
+        let _ = std::fs::remove_file(&socket_path);
+
+        assert_eq!(request_count.load(Ordering::SeqCst), 5);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn session_reconnects_after_peer_closes_idle_connection() {
+        let socket_path = unique_socket_path("rc");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("socket should bind");
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accept_count);
+        let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("first connect should arrive");
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
+            let first = read_test_http_request(&mut reader).expect("first request");
+            assert!(first.0.starts_with("PUT /boot-source "));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+                .expect("first response should write");
+            drop(reader);
+            closed_tx.send(()).expect("signal close");
+
+            let (stream, _) = listener.accept().expect("second connect should arrive");
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
+            let second = read_test_http_request(&mut reader).expect("second request");
+            assert!(second.0.starts_with("PUT /actions "));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .expect("second response should write");
+        });
+
+        let client = FirecrackerClient::new(&socket_path).with_timeout(Duration::from_secs(2));
+        let mut session = client.session();
+        session
+            .put_boot_source(&BootSource {
+                kernel_image_path: "/vmlinux".to_owned(),
+                boot_args: "console=ttyS0".to_owned(),
+                initrd_path: None,
+            })
+            .expect("first request should succeed");
+        closed_rx.recv().expect("peer close notification");
+        session
+            .start()
+            .expect("session should transparently reconnect after peer close");
+
+        drop(session);
+        server.join().expect("server should exit");
+        let _ = std::fs::remove_file(&socket_path);
+
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn session_respects_connection_close_and_decodes_chunked_error() {
+        let socket_path = unique_socket_path("cc");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("socket should bind");
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accept_count);
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("first connect should arrive");
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
+            let _ = read_test_http_request(&mut reader).expect("first request");
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .expect("first response should write");
+            drop(reader);
+
+            let (stream, _) = listener.accept().expect("second connect should arrive");
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
+            let _ = read_test_http_request(&mut reader).expect("second request");
+            reader
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n7\r\ninvalid\r\n6\r\n drive\r\n0\r\n\r\n",
+                )
+                .expect("chunked error response should write");
+        });
+
+        let client = FirecrackerClient::new(&socket_path).with_timeout(Duration::from_secs(2));
+        let mut session = client.session();
+        session.pause().expect("first request should succeed");
+        let error = session.resume().expect_err("second request should fail");
+        assert!(matches!(
+            error,
+            FirecrackerError::Api { status: 400, body } if body == "invalid drive"
+        ));
+
+        drop(session);
+        server.join().expect("server should exit");
+        let _ = std::fs::remove_file(&socket_path);
+
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
     }
 }

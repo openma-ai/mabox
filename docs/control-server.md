@@ -109,14 +109,23 @@ implements the same `ControlStore` boundary over eight relational tables
 (`mabox_control_meta`, `mabox_sandboxes`, `mabox_operations`,
 `mabox_idempotency_keys`, `mabox_nodes`, `mabox_exec_requests`,
 `mabox_exec_results`, and `mabox_audit_events`) plus three lock-free sequences
-(`mabox_control_seq`, `mabox_order_seq`, `mabox_revision_seq`), running async
-`deadpool-postgres` prepared statements with row-level optimistic SQL CAS (no
-`FOR UPDATE` or advisory locks) and indexed SQL queries for `get`,
-`autopause_due`, `pending_node_commands`, `pending_node_execs`, `get_operation`,
-`audit_events`, and `/readyz`. `LsmStore` (`MABOX_DATABASE_SCHEMA=lsm|rocksdb`)
-provides a single-node embedded RocksDB-class LSM-tree alternative backed by
-`fjall` v3 keyspaces and `papaya` lock-free concurrent indexes. The Helm chart's
-in-cluster PostgreSQL is intended for an inexpensive validation cluster.
-Production deployments should point `MABOX_DATABASE_DSN` at a managed
-PostgreSQL service or an independently operated HA database.
+(`mabox_control_seq`, `mabox_order_seq`, `mabox_revision_seq`), executing hot
+mutations as single-round-trip (1-RTT) atomic `PostgreSQL` data-modifying CTEs
+over `deadpool-postgres` prepared statements with row-level optimistic SQL CAS
+(no `BEGIN`/`COMMIT` overhead on the fast path, no `FOR UPDATE` or advisory
+locks) and indexed SQL queries for `get`, `autopause_due`,
+`pending_node_commands`, `pending_node_execs`, `get_operation`, `audit_events`,
+and `/readyz`. `LsmStore` (`MABOX_DATABASE_SCHEMA=lsm|rocksdb`) provides a
+single-node embedded RocksDB-class LSM-tree alternative backed by `fjall` v3
+keyspaces (compact `MessagePack` encoding with backward-compatible JSON decode,
+deferred metadata snapshots, and lock-free group commit for `SyncData` /
+`SyncAll`) and `papaya` lock-free concurrent indexes. HTTP JSON responses are
+serialized directly from borrowed view structs without intermediate
+`serde_json::Value` allocations. The single-node `mabox-daemon` binary also
+supports `MABOX_DAEMON_STORE=lsm|rocksdb|file` (defaulting to `lsm` for new
+state directories while preserving `FileStore` for existing
+`control-state.json` upgrades). The Helm chart's in-cluster PostgreSQL is
+intended for an inexpensive validation cluster. Production deployments should
+point `MABOX_DATABASE_DSN` at a managed PostgreSQL service or an independently
+operated HA database.
 

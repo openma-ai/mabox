@@ -1,13 +1,20 @@
-//! Lock-free async `PostgreSQL` transactions for [`crate::NormalizedPostgresStore`].
+//! Lock-free 1-RTT async `PostgreSQL` mutations for [`crate::NormalizedPostgresStore`].
 //!
-//! Every hot control-plane mutation runs as an optimistic MVCC transaction
+//! Every hot control-plane mutation executes as a single atomic `PostgreSQL`
+//! data-modifying CTE (`WITH ... AS MATERIALIZED (...) INSERT/UPDATE ... RETURNING ...`)
 //! using `deadpool-postgres` prepared statements (`prepare_cached`), conditional
 //! SQL compare-and-swap (`WHERE ... AND revision = $expected`), and lock-free
 //! `PostgreSQL` sequences (`mabox_control_seq`, `mabox_order_seq`,
-//! `mabox_revision_seq`). No `FOR UPDATE`, `FOR SHARE`, advisory lock, or global
-//! meta-row write is performed on the hot path.
+//! `mabox_revision_seq`).
+//!
+//! Running each mutation in a single SQL statement eliminates explicit
+//! `BEGIN`/`COMMIT` round-trips and collapses multi-query flows (formerly 4-9
+//! RTTs) to 1 RTT on the happy path while preserving atomic rollback on
+//! constraint violation and exact `MemoryStore` parity. No `FOR UPDATE`,
+//! `FOR SHARE`, advisory lock, or global meta-row write is performed on the
+//! hot path.
 
-use deadpool_postgres::{Client, Transaction};
+use deadpool_postgres::Client;
 use serde_json::{Value, json};
 use tokio_postgres::types::Json;
 
@@ -17,12 +24,12 @@ use crate::normalized_postgres::{
     operation_kind_to_str, operation_phase_to_str, sandbox_state_to_str, u64_to_i64,
 };
 use crate::{
-    AuditEvent, ControlError, CreateRequest, DesiredState, ExecOperationRef, ExecRecord,
-    ExecRequest, IdempotencyKey, LeaseRecord, NodeCommand, NodeCommandKind, NodeEvent,
-    NodeExecRequest, NodeExecResult, NodeId, OperationKind, OperationPhase, OperationRef,
-    PersistedOperation, PersistedSandbox, PersistedSpec, SandboxKey, SandboxPolicy, SandboxRecord,
-    SandboxStateWire, StoreError, command_is_valid_for_state, requested_audit_action,
-    transitioned_audit_action, unix_now_ms,
+    AuditEvent, CheckpointRef, ControlError, CreateRequest, DesiredState, ExecOperationRef,
+    ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeCommand, NodeCommandKind, NodeEvent,
+    NodeExecRequest, NodeExecResult, NodeId, Operation, OperationKind, OperationPhase,
+    OperationRef, PersistedOperation, PersistedSandbox, PersistedSpec, SandboxKey, SandboxPolicy,
+    SandboxRecord, SandboxStateWire, StoreError, command_is_valid_for_state,
+    requested_audit_action, unix_now_ms,
 };
 
 fn is_unique_violation(error: &tokio_postgres::Error, constraint: &str) -> bool {
@@ -36,75 +43,34 @@ fn is_sandbox_unique_violation(error: &tokio_postgres::Error) -> bool {
         || is_unique_violation(error, "mabox_sandboxes_sandbox_id_key")
 }
 
-async fn bump_revision(tx: &Transaction<'_>) -> Result<(), StoreError> {
-    let stmt = tx
+fn is_division_by_zero(error: &tokio_postgres::Error) -> bool {
+    error
+        .as_db_error()
+        .is_some_and(|db| db.code().code() == "22012")
+}
+
+async fn bump_revision(client: &Client) -> Result<(), StoreError> {
+    let stmt = client
         .prepare_cached("SELECT nextval('mabox_revision_seq')")
         .await
         .map_err(backend_err)?;
-    tx.query_one(&stmt, &[]).await.map_err(backend_err)?;
+    client.query_one(&stmt, &[]).await.map_err(backend_err)?;
     Ok(())
 }
 
-async fn next_seq_order_rev(tx: &Transaction<'_>) -> Result<(u64, i64), StoreError> {
-    let stmt = tx
-        .prepare_cached(
-            "SELECT nextval('mabox_control_seq'), \
-                    nextval('mabox_order_seq'), \
-                    nextval('mabox_revision_seq')",
-        )
-        .await
-        .map_err(backend_err)?;
-    let row = tx.query_one(&stmt, &[]).await.map_err(backend_err)?;
-    let seq = u64::try_from(row.try_get::<_, i64>(0).map_err(backend_err)?)
-        .map_err(|_| StoreError::Backend("negative mabox_control_seq value".into()))?;
-    let order: i64 = row.try_get(1).map_err(backend_err)?;
-    Ok((seq, order))
-}
-
-async fn next_two_seqs_order_rev(tx: &Transaction<'_>) -> Result<(u64, u64, i64), StoreError> {
-    let stmt = tx
-        .prepare_cached(
-            "SELECT nextval('mabox_control_seq'), \
-                    nextval('mabox_control_seq'), \
-                    nextval('mabox_order_seq'), \
-                    nextval('mabox_revision_seq')",
-        )
-        .await
-        .map_err(backend_err)?;
-    let row = tx.query_one(&stmt, &[]).await.map_err(backend_err)?;
-    let seq1 = u64::try_from(row.try_get::<_, i64>(0).map_err(backend_err)?)
-        .map_err(|_| StoreError::Backend("negative mabox_control_seq value".into()))?;
-    let seq2 = u64::try_from(row.try_get::<_, i64>(1).map_err(backend_err)?)
-        .map_err(|_| StoreError::Backend("negative mabox_control_seq value".into()))?;
-    let order: i64 = row.try_get(2).map_err(backend_err)?;
-    Ok((seq1, seq2, order))
-}
-
-async fn next_seq_and_order(tx: &Transaction<'_>) -> Result<(u64, i64), StoreError> {
-    let stmt = tx
-        .prepare_cached("SELECT nextval('mabox_control_seq'), nextval('mabox_order_seq')")
-        .await
-        .map_err(backend_err)?;
-    let row = tx.query_one(&stmt, &[]).await.map_err(backend_err)?;
-    let seq = u64::try_from(row.try_get::<_, i64>(0).map_err(backend_err)?)
-        .map_err(|_| StoreError::Backend("negative mabox_control_seq value".into()))?;
-    let order: i64 = row.try_get(1).map_err(backend_err)?;
-    Ok((seq, order))
-}
-
 async fn fetch_idempotency(
-    tx: &Transaction<'_>,
+    client: &Client,
     tenant: &str,
     key: &str,
 ) -> Result<Option<String>, StoreError> {
-    let stmt = tx
+    let stmt = client
         .prepare_cached(
             "SELECT operation_id FROM mabox_idempotency_keys \
              WHERE tenant_id = $1 AND idempotency_key = $2",
         )
         .await
         .map_err(backend_err)?;
-    let row = tx
+    let row = client
         .query_opt(&stmt, &[&tenant, &key])
         .await
         .map_err(backend_err)?;
@@ -113,7 +79,7 @@ async fn fetch_idempotency(
 }
 
 async fn fetch_sandbox(
-    tx: &Transaction<'_>,
+    client: &Client,
     key: &SandboxKey,
 ) -> Result<Option<PersistedSandbox>, StoreError> {
     let tenant = key.tenant.as_str();
@@ -122,8 +88,8 @@ async fn fetch_sandbox(
         "SELECT {SELECT_SANDBOX_COLS} FROM mabox_sandboxes \
          WHERE tenant_id = $1 AND sandbox_id = $2"
     );
-    let stmt = tx.prepare_cached(&sql).await.map_err(backend_err)?;
-    let row = tx
+    let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+    let row = client
         .query_opt(&stmt, &[&tenant, &sandbox])
         .await
         .map_err(backend_err)?;
@@ -131,257 +97,17 @@ async fn fetch_sandbox(
 }
 
 async fn fetch_operation(
-    tx: &Transaction<'_>,
+    client: &Client,
     operation_id: &str,
 ) -> Result<Option<PersistedOperation>, StoreError> {
     let sql =
         format!("SELECT {SELECT_OPERATION_COLS} FROM mabox_operations WHERE operation_id = $1");
-    let stmt = tx.prepare_cached(&sql).await.map_err(backend_err)?;
-    let row = tx
+    let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+    let row = client
         .query_opt(&stmt, &[&operation_id])
         .await
         .map_err(backend_err)?;
     row.as_ref().map(|row| decode_operation(row, 0)).transpose()
-}
-
-async fn current_sandbox_revision(
-    tx: &Transaction<'_>,
-    key: &SandboxKey,
-) -> Result<Option<u64>, StoreError> {
-    let tenant = key.tenant.as_str();
-    let sandbox = key.sandbox.as_str();
-    let stmt = tx
-        .prepare_cached(
-            "SELECT revision FROM mabox_sandboxes WHERE tenant_id = $1 AND sandbox_id = $2",
-        )
-        .await
-        .map_err(backend_err)?;
-    let row = tx
-        .query_opt(&stmt, &[&tenant, &sandbox])
-        .await
-        .map_err(backend_err)?;
-    row.map(|row| {
-        let rev: i64 = row.try_get(0).map_err(backend_err)?;
-        u64::try_from(rev).map_err(|_| StoreError::Backend("negative sandbox revision".into()))
-    })
-    .transpose()
-}
-
-async fn insert_sandbox_raw(
-    tx: &Transaction<'_>,
-    order: i64,
-    sandbox: &PersistedSandbox,
-) -> Result<(), ControlError> {
-    let desired = desired_state_to_str(sandbox.desired);
-    let observed = sandbox_state_to_str(sandbox.observed);
-    let runtime_generation = u64_to_i64(sandbox.runtime_generation, "runtime_generation")?;
-    let fence_token = u64_to_i64(sandbox.fence_token, "fence_token")?;
-    let checkpoint = sandbox.checkpoint.as_ref().map(Json);
-    let lease_expires = sandbox
-        .lease
-        .expires_at_unix_ms
-        .map(|value| u64_to_i64(value, "lease.expires_at_unix_ms"))
-        .transpose()?;
-    let lease_hard = sandbox
-        .lease
-        .hard_deadline_unix_ms
-        .map(|value| u64_to_i64(value, "lease.hard_deadline_unix_ms"))
-        .transpose()?;
-    let lease_renewal = u64_to_i64(sandbox.lease.renewal_window_ms, "lease.renewal_window_ms")?;
-    let revision = u64_to_i64(sandbox.revision, "sandbox.revision")?;
-    let autopause_enabled = sandbox.policy.autopause.enabled;
-    let autopause_idle_ttl = u64_to_i64(
-        sandbox.policy.autopause.idle_ttl_ms,
-        "policy.autopause.idle_ttl_ms",
-    )?;
-    let autopause_grace = u64_to_i64(
-        sandbox.policy.autopause.grace_period_ms,
-        "policy.autopause.grace_period_ms",
-    )?;
-    let autopause_due = autopause_due_at(sandbox);
-    let last_activity = u64_to_i64(sandbox.last_activity_unix_ms, "last_activity_unix_ms")?;
-
-    let stmt = tx
-        .prepare_cached(
-            "INSERT INTO mabox_sandboxes (\
-                 tenant_id, sandbox_id, spec, desired, observed, runtime_generation, \
-                 fence_token, assigned_node, checkpoint, lease_expires_at_unix_ms, \
-                 lease_hard_deadline_unix_ms, lease_renewal_window_ms, revision, \
-                 autopause_enabled, autopause_idle_ttl_ms, autopause_grace_period_ms, \
-                 autopause_due_at_unix_ms, policy, last_activity_unix_ms, insert_order\
-             ) VALUES (\
-                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
-                 $11, $12, $13, $14, $15, $16, $17, $18, $19, $20\
-             )",
-        )
-        .await
-        .map_err(backend_err)?;
-
-    tx.execute(
-        &stmt,
-        &[
-            &sandbox.tenant,
-            &sandbox.sandbox,
-            &Json(&sandbox.spec),
-            &desired,
-            &observed,
-            &runtime_generation,
-            &fence_token,
-            &sandbox.assigned_node,
-            &checkpoint,
-            &lease_expires,
-            &lease_hard,
-            &lease_renewal,
-            &revision,
-            &autopause_enabled,
-            &autopause_idle_ttl,
-            &autopause_grace,
-            &autopause_due,
-            &Json(&sandbox.policy),
-            &last_activity,
-            &order,
-        ],
-    )
-    .await
-    .map_err(|error| {
-        if is_sandbox_unique_violation(&error) {
-            ControlError::AlreadyExists(
-                SandboxKey::new(
-                    sandbox.tenant.clone(),
-                    mabox_core::SandboxId::new(sandbox.sandbox.clone())
-                        .expect("validated sandbox id"),
-                )
-                .expect("validated sandbox key"),
-            )
-        } else {
-            ControlError::Store(backend_err(error))
-        }
-    })?;
-    Ok(())
-}
-
-async fn insert_operation(
-    tx: &Transaction<'_>,
-    order: i64,
-    operation: &PersistedOperation,
-) -> Result<(), StoreError> {
-    let kind = operation_kind_to_str(operation.kind);
-    let phase = operation_phase_to_str(operation.phase);
-    let generation = u64_to_i64(operation.generation, "operation.generation")?;
-    let fence_token = u64_to_i64(operation.fence_token, "operation.fence_token")?;
-    let command = operation.command.as_ref().map(Json);
-    let stmt = tx
-        .prepare_cached(
-            "INSERT INTO mabox_operations (\
-                 operation_id, kind, tenant_id, sandbox_id, phase, \
-                 generation, fence_token, command, error, insert_order\
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-        )
-        .await
-        .map_err(backend_err)?;
-    tx.execute(
-        &stmt,
-        &[
-            &operation.id,
-            &kind,
-            &operation.tenant,
-            &operation.sandbox,
-            &phase,
-            &generation,
-            &fence_token,
-            &command,
-            &operation.error,
-            &order,
-        ],
-    )
-    .await
-    .map_err(backend_err)?;
-    Ok(())
-}
-
-async fn insert_audit_event(
-    tx: &Transaction<'_>,
-    order: i64,
-    event: &AuditEvent,
-) -> Result<(), StoreError> {
-    let at_unix_ms = u64_to_i64(event.at_unix_ms, "audit_event.at_unix_ms")?;
-    let stmt = tx
-        .prepare_cached(
-            "INSERT INTO mabox_audit_events (\
-                 event_id, at_unix_ms, tenant_id, sandbox_id, \
-                 action, actor, operation_id, details, insert_order\
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .await
-        .map_err(backend_err)?;
-    tx.execute(
-        &stmt,
-        &[
-            &event.event_id,
-            &at_unix_ms,
-            &event.tenant,
-            &event.sandbox,
-            &event.action,
-            &event.actor,
-            &event.operation_id,
-            &event.details,
-            &order,
-        ],
-    )
-    .await
-    .map_err(backend_err)?;
-    Ok(())
-}
-
-async fn insert_idempotency(
-    tx: &Transaction<'_>,
-    tenant: &str,
-    key: &str,
-    operation_id: &str,
-    order: i64,
-) -> Result<bool, StoreError> {
-    let stmt = tx
-        .prepare_cached(
-            "INSERT INTO mabox_idempotency_keys (\
-                 tenant_id, idempotency_key, operation_id, insert_order\
-             ) VALUES ($1, $2, $3, $4)",
-        )
-        .await
-        .map_err(backend_err)?;
-    match tx
-        .execute(&stmt, &[&tenant, &key, &operation_id, &order])
-        .await
-    {
-        Ok(_) => Ok(true),
-        Err(error) if is_unique_violation(&error, "mabox_idempotency_keys_pkey") => Ok(false),
-        Err(error) => Err(backend_err(error)),
-    }
-}
-
-fn make_op_requested_audit(seq: u64, operation: &PersistedOperation) -> AuditEvent {
-    AuditEvent {
-        event_id: format!("audit-{seq}"),
-        at_unix_ms: unix_now_ms(),
-        tenant: operation.tenant.clone(),
-        sandbox: operation.sandbox.clone(),
-        action: requested_audit_action(operation.kind),
-        actor: "control-plane".into(),
-        operation_id: Some(operation.id.clone()),
-        details: json!({"phase": operation.phase}),
-    }
-}
-
-fn make_op_transitioned_audit(seq: u64, operation: &PersistedOperation) -> AuditEvent {
-    AuditEvent {
-        event_id: format!("audit-{seq}"),
-        at_unix_ms: unix_now_ms(),
-        tenant: operation.tenant.clone(),
-        sandbox: operation.sandbox.clone(),
-        action: transitioned_audit_action(operation.kind),
-        actor: "control-plane".into(),
-        operation_id: Some(operation.id.clone()),
-        details: json!({"phase": operation.phase, "error": operation.error}),
-    }
 }
 
 fn build_replay_op_ref(
@@ -403,9 +129,18 @@ fn build_replay_op_ref(
     })
 }
 
+fn allowed_observed_states(command: &NodeCommandKind) -> &'static [&'static str] {
+    match command {
+        NodeCommandKind::Pause | NodeCommandKind::Snapshot { .. } => &["Running"],
+        NodeCommandKind::Resume => &["Paused"],
+        NodeCommandKind::Destroy => &["Running", "Paused"],
+        NodeCommandKind::Start | NodeCommandKind::Restore { .. } => &["Creating"],
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn op_record_audit(
-    client: &mut Client,
+    client: &Client,
     tenant: &str,
     sandbox: &str,
     action: &str,
@@ -414,10 +149,44 @@ pub(crate) async fn op_record_audit(
     operation_id: Option<&str>,
     details: &Value,
 ) -> Result<AuditEvent, ControlError> {
-    let tx = client.transaction().await.map_err(backend_err)?;
-    let (seq, order) = next_seq_order_rev(&tx).await?;
-    let event = AuditEvent {
-        event_id: format!("audit-{seq}"),
+    let at_i64 = u64_to_i64(at_unix_ms, "audit_event.at_unix_ms")?;
+    let stmt = client
+        .prepare_cached(
+            "WITH seqs AS MATERIALIZED (\
+                 SELECT nextval('mabox_control_seq') AS seq, \
+                        nextval('mabox_order_seq') AS ord, \
+                        nextval('mabox_revision_seq') AS rev\
+             ), ins AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || seqs.seq::text, $1, $2, $3, $4, $5, $6, $7, seqs.ord \
+                 FROM seqs \
+                 RETURNING event_id\
+             ) \
+             SELECT event_id FROM ins",
+        )
+        .await
+        .map_err(backend_err)?;
+    let row = client
+        .query_one(
+            &stmt,
+            &[
+                &at_i64,
+                &tenant,
+                &sandbox,
+                &action,
+                &actor,
+                &operation_id,
+                &details,
+            ],
+        )
+        .await
+        .map_err(backend_err)?;
+    let event_id: String = row.try_get(0).map_err(backend_err)?;
+    Ok(AuditEvent {
+        event_id,
         at_unix_ms,
         tenant: tenant.to_owned(),
         sandbox: sandbox.to_owned(),
@@ -425,53 +194,106 @@ pub(crate) async fn op_record_audit(
         actor: actor.to_owned(),
         operation_id: operation_id.map(str::to_owned),
         details: details.clone(),
-    };
-    insert_audit_event(&tx, order, &event).await?;
-    tx.commit().await.map_err(backend_err)?;
-    Ok(event)
+    })
 }
 
 pub(crate) async fn op_heartbeat(
-    client: &mut Client,
+    client: &Client,
     node: &NodeId,
     capacity_cpu: u32,
     capacity_memory_mib: u64,
     now_unix_ms: u64,
 ) -> Result<(), ControlError> {
-    let tx = client.transaction().await.map_err(backend_err)?;
     let heartbeat = u64_to_i64(now_unix_ms, "node.last_heartbeat_unix_ms")?;
     let cpu = i64::from(capacity_cpu);
     let mem = u64_to_i64(capacity_memory_mib, "node.capacity_memory_mib")?;
     let node_id = node.0.as_str();
-    let stmt = tx
+    let stmt = client
         .prepare_cached(
-            "INSERT INTO mabox_nodes (\
-                 node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib, insert_order\
-             ) VALUES ($1, $2, $3, $4, nextval('mabox_order_seq')) \
-             ON CONFLICT (node_id) DO UPDATE SET \
-                 last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
-                 capacity_cpu = EXCLUDED.capacity_cpu, \
-                 capacity_memory_mib = EXCLUDED.capacity_memory_mib",
+            "WITH upserted AS (\
+                 INSERT INTO mabox_nodes (\
+                     node_id, last_heartbeat_unix_ms, capacity_cpu, \
+                     capacity_memory_mib, insert_order\
+                 ) VALUES ($1, $2, $3, $4, nextval('mabox_order_seq')) \
+                 ON CONFLICT (node_id) DO UPDATE SET \
+                     last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
+                     capacity_cpu = EXCLUDED.capacity_cpu, \
+                     capacity_memory_mib = EXCLUDED.capacity_memory_mib \
+                 RETURNING 1\
+             ) \
+             SELECT nextval('mabox_revision_seq') FROM upserted",
         )
         .await
         .map_err(backend_err)?;
-    tx.execute(&stmt, &[&node_id, &heartbeat, &cpu, &mem])
+    client
+        .query_one(&stmt, &[&node_id, &heartbeat, &cpu, &mem])
         .await
         .map_err(backend_err)?;
-    bump_revision(&tx).await?;
-    tx.commit().await.map_err(backend_err)?;
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn op_renew_lease(
-    client: &mut Client,
+    client: &Client,
     key: &SandboxKey,
     expected_revision: u64,
     extension_ms: u64,
     now_unix_ms: u64,
 ) -> Result<SandboxRecord, ControlError> {
-    let tx = client.transaction().await.map_err(backend_err)?;
-    let mut sandbox = fetch_sandbox(&tx, key)
+    let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
+    let now_i64 = u64_to_i64(now_unix_ms, "last_activity_unix_ms")?;
+    let tenant = key.tenant.as_str();
+    let sandbox_id = key.sandbox.as_str();
+
+    if let Ok(ext_i64) = i64::try_from(extension_ms) {
+        let sql = format!(
+            "WITH updated AS (\
+                 UPDATE mabox_sandboxes \
+                 SET lease_expires_at_unix_ms = CASE \
+                         WHEN lease_hard_deadline_unix_ms IS NOT NULL THEN \
+                             LEAST(\
+                                 GREATEST(COALESCE(lease_expires_at_unix_ms, $5::bigint), $5::bigint)::numeric + $4::bigint::numeric, \
+                                 lease_hard_deadline_unix_ms::numeric\
+                             )::bigint \
+                         ELSE \
+                             GREATEST(COALESCE(lease_expires_at_unix_ms, $5::bigint), $5::bigint) + $4::bigint \
+                     END, \
+                     last_activity_unix_ms = $5::bigint, \
+                     autopause_due_at_unix_ms = CASE \
+                         WHEN NOT autopause_enabled THEN NULL \
+                         WHEN ($5::bigint::numeric + autopause_idle_ttl_ms::numeric) > 9223372036854775807 THEN NULL \
+                         ELSE $5::bigint + autopause_idle_ttl_ms \
+                     END, \
+                     revision = revision + 1 \
+                 WHERE tenant_id = $1 \
+                   AND sandbox_id = $2 \
+                   AND revision = $3 \
+                   AND (lease_hard_deadline_unix_ms IS NULL OR $5::bigint < lease_hard_deadline_unix_ms) \
+                   AND (\
+                       lease_hard_deadline_unix_ms IS NOT NULL \
+                       OR (GREATEST(COALESCE(lease_expires_at_unix_ms, $5::bigint), $5::bigint)::numeric + $4::bigint::numeric) <= 9223372036854775807\
+                   ) \
+                 RETURNING {SELECT_SANDBOX_COLS}\
+             ) \
+             SELECT {SELECT_SANDBOX_COLS}, nextval('mabox_revision_seq') FROM updated"
+        );
+        let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+        if let Some(row) = client
+            .query_opt(
+                &stmt,
+                &[&tenant, &sandbox_id, &expected_i64, &ext_i64, &now_i64],
+            )
+            .await
+            .map_err(backend_err)?
+        {
+            return decode_sandbox(&row, 0)?.to_public();
+        }
+    }
+
+    // Fallback: classify exact error (NotFound / RevisionConflict /
+    // LeaseHardExpired / BIGINT overflow) or complete extreme u64 extensions
+    // clamped by a hard deadline.
+    let mut sandbox = fetch_sandbox(client, key)
         .await?
         .ok_or_else(|| ControlError::NotFound(key.clone()))?;
     if sandbox.revision != expected_revision {
@@ -490,82 +312,230 @@ pub(crate) async fn op_renew_lease(
         .expires_at_unix_ms
         .map(|value| u64_to_i64(value, "lease.expires_at_unix_ms"))
         .transpose()?;
-    let last_activity = u64_to_i64(sandbox.last_activity_unix_ms, "last_activity_unix_ms")?;
     let autopause_due = autopause_due_at(&sandbox);
-    let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
-    let tenant = key.tenant.as_str();
-    let sandbox_id = key.sandbox.as_str();
-    let stmt = tx
+    let fallback_stmt = client
         .prepare_cached(
-            "UPDATE mabox_sandboxes \
-             SET lease_expires_at_unix_ms = $3, \
-                 last_activity_unix_ms = $4, \
-                 autopause_due_at_unix_ms = $5, \
-                 revision = revision + 1 \
-             WHERE tenant_id = $1 AND sandbox_id = $2 AND revision = $6",
+            "WITH updated AS (\
+                 UPDATE mabox_sandboxes \
+                 SET lease_expires_at_unix_ms = $3, \
+                     last_activity_unix_ms = $4, \
+                     autopause_due_at_unix_ms = $5, \
+                     revision = revision + 1 \
+                 WHERE tenant_id = $1 AND sandbox_id = $2 AND revision = $6 \
+                 RETURNING 1\
+             ) \
+             SELECT nextval('mabox_revision_seq') FROM updated",
         )
         .await
         .map_err(backend_err)?;
-    let updated = tx
-        .execute(
-            &stmt,
+    if client
+        .query_opt(
+            &fallback_stmt,
             &[
                 &tenant,
                 &sandbox_id,
                 &lease_expires,
-                &last_activity,
+                &now_i64,
                 &autopause_due,
                 &expected_i64,
             ],
         )
         .await
-        .map_err(backend_err)?;
-    if updated == 0 {
-        let actual = current_sandbox_revision(&tx, key)
+        .map_err(backend_err)?
+        .is_none()
+    {
+        let actual = fetch_sandbox(client, key)
             .await?
-            .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            .ok_or_else(|| ControlError::NotFound(key.clone()))?
+            .revision;
         return Err(ControlError::RevisionConflict {
             expected: expected_revision,
             actual,
         });
     }
-    bump_revision(&tx).await?;
-    tx.commit().await.map_err(backend_err)?;
     Ok(public)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn op_create_with_policy(
-    client: &mut Client,
+    client: &Client,
     request: &CreateRequest,
     policy: &SandboxPolicy,
 ) -> Result<OperationRef, ControlError> {
+    let tenant = request.key.tenant.as_str();
+    let idem_key = request.idempotency_key.0.as_str();
+    let sandbox_name = request.key.sandbox.as_str();
+
+    let sandbox = PersistedSandbox::new(
+        &request.key,
+        &request.spec,
+        request.now_unix_ms,
+        policy.clone(),
+    );
+    let public_sandbox = sandbox.to_public()?;
+    let desired = desired_state_to_str(sandbox.desired);
+    let observed = sandbox_state_to_str(sandbox.observed);
+    let runtime_generation = u64_to_i64(sandbox.runtime_generation, "runtime_generation")?;
+    let fence_token = u64_to_i64(sandbox.fence_token, "fence_token")?;
+    let lease_expires = sandbox
+        .lease
+        .expires_at_unix_ms
+        .map(|value| u64_to_i64(value, "lease.expires_at_unix_ms"))
+        .transpose()?;
+    let lease_hard = sandbox
+        .lease
+        .hard_deadline_unix_ms
+        .map(|value| u64_to_i64(value, "lease.hard_deadline_unix_ms"))
+        .transpose()?;
+    let lease_renewal = u64_to_i64(sandbox.lease.renewal_window_ms, "lease.renewal_window_ms")?;
+    let revision = u64_to_i64(sandbox.revision, "sandbox.revision")?;
+    let autopause_enabled = sandbox.policy.autopause.enabled;
+    let autopause_idle_ttl = u64_to_i64(
+        sandbox.policy.autopause.idle_ttl_ms,
+        "policy.autopause.idle_ttl_ms",
+    )?;
+    let autopause_grace = u64_to_i64(
+        sandbox.policy.autopause.grace_period_ms,
+        "policy.autopause.grace_period_ms",
+    )?;
+    let autopause_due = autopause_due_at(&sandbox);
+    let last_activity = u64_to_i64(sandbox.last_activity_unix_ms, "last_activity_unix_ms")?;
+    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_action = requested_audit_action(OperationKind::Create);
+    let audit_details = json!({"phase": OperationPhase::Pending});
+
+    let cte_stmt = client
+        .prepare_cached(
+            "WITH seqs AS MATERIALIZED (\
+                 SELECT nextval('mabox_control_seq') AS op_seq, \
+                        nextval('mabox_control_seq') AS audit_seq, \
+                        nextval('mabox_order_seq') AS ord, \
+                        nextval('mabox_revision_seq') AS rev \
+                 WHERE NOT EXISTS (\
+                     SELECT 1 FROM mabox_idempotency_keys \
+                     WHERE tenant_id = $1 AND idempotency_key = $2\
+                 ) \
+                 AND NOT EXISTS (\
+                     SELECT 1 FROM mabox_sandboxes \
+                     WHERE sandbox_id = $3\
+                 )\
+             ), ins_idem AS (\
+                 INSERT INTO mabox_idempotency_keys (\
+                     tenant_id, idempotency_key, operation_id, insert_order\
+                 ) \
+                 SELECT $1, $2, 'op-' || seqs.op_seq::text, seqs.ord \
+                 FROM seqs\
+             ), ins_sb AS (\
+                 INSERT INTO mabox_sandboxes (\
+                     tenant_id, sandbox_id, spec, desired, observed, runtime_generation, \
+                     fence_token, assigned_node, checkpoint, lease_expires_at_unix_ms, \
+                     lease_hard_deadline_unix_ms, lease_renewal_window_ms, revision, \
+                     autopause_enabled, autopause_idle_ttl_ms, autopause_grace_period_ms, \
+                     autopause_due_at_unix_ms, policy, last_activity_unix_ms, insert_order\
+                 ) \
+                 SELECT $1, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, \
+                        $10, $11, $12, $13, $14, $15, $16, $17, $18, seqs.ord \
+                 FROM seqs\
+             ), ins_op AS (\
+                 INSERT INTO mabox_operations (\
+                     operation_id, kind, tenant_id, sandbox_id, phase, \
+                     generation, fence_token, command, error, insert_order\
+                 ) \
+                 SELECT 'op-' || seqs.op_seq::text, 'Create', $1, $3, 'Pending', \
+                        $7, $8, NULL, NULL, seqs.ord \
+                 FROM seqs\
+             ), ins_audit AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || seqs.audit_seq::text, $19, $1, $3, \
+                        $20, 'control-plane', 'op-' || seqs.op_seq::text, $21, seqs.ord \
+                 FROM seqs\
+             ) \
+             SELECT 'op-' || seqs.op_seq::text FROM seqs",
+        )
+        .await
+        .map_err(backend_err)?;
+
     for _attempt in 0..2 {
-        let tx = client.transaction().await.map_err(backend_err)?;
-        if let Some(op_id) =
-            fetch_idempotency(&tx, &request.key.tenant, &request.idempotency_key.0).await?
+        match client
+            .query_opt(
+                &cte_stmt,
+                &[
+                    &tenant,
+                    &idem_key,
+                    &sandbox_name,
+                    &Json(&sandbox.spec),
+                    &desired,
+                    &observed,
+                    &runtime_generation,
+                    &fence_token,
+                    &lease_expires,
+                    &lease_hard,
+                    &lease_renewal,
+                    &revision,
+                    &autopause_enabled,
+                    &autopause_idle_ttl,
+                    &autopause_grace,
+                    &autopause_due,
+                    &Json(&sandbox.policy),
+                    &last_activity,
+                    &audit_at,
+                    &audit_action,
+                    &audit_details,
+                ],
+            )
+            .await
         {
-            let operation = fetch_operation(&tx, &op_id).await?.ok_or_else(|| {
+            Ok(Some(row)) => {
+                let operation_id: String = row.try_get(0).map_err(backend_err)?;
+                let operation = Operation {
+                    id: operation_id.clone(),
+                    kind: OperationKind::Create,
+                    sandbox: request.key.clone(),
+                    phase: OperationPhase::Pending,
+                    generation: sandbox.runtime_generation,
+                    fence_token: sandbox.fence_token,
+                    error: None,
+                };
+                return Ok(OperationRef {
+                    operation_id,
+                    sandbox: public_sandbox,
+                    operation,
+                    command: None,
+                    replayed: false,
+                });
+            }
+            Ok(None) => {}
+            Err(error)
+                if is_sandbox_unique_violation(&error)
+                    || is_unique_violation(&error, "mabox_idempotency_keys_pkey") => {}
+            Err(error) => return Err(ControlError::Store(backend_err(error))),
+        }
+
+        if let Some(op_id) = fetch_idempotency(client, tenant, idem_key).await? {
+            let operation = fetch_operation(client, &op_id).await?.ok_or_else(|| {
                 ControlError::InvalidNodeState("idempotency record has no operation".into())
             })?;
-            let sandbox = fetch_sandbox(&tx, &request.key).await?.ok_or_else(|| {
+            let existing = fetch_sandbox(client, &request.key).await?.ok_or_else(|| {
                 ControlError::InvalidNodeState("idempotency record has no sandbox".into())
             })?;
-            if sandbox.spec != PersistedSpec::from_spec(&request.spec) || sandbox.policy != *policy
+            if existing.spec != PersistedSpec::from_spec(&request.spec)
+                || existing.policy != *policy
             {
                 return Err(ControlError::IdempotencyConflict);
             }
-            let op_ref = build_replay_op_ref(&operation, &sandbox)?;
-            bump_revision(&tx).await?;
-            tx.commit().await.map_err(backend_err)?;
+            let op_ref = build_replay_op_ref(&operation, &existing)?;
+            bump_revision(client).await?;
             return Ok(op_ref);
         }
 
-        let sandbox_name = request.key.sandbox.as_str();
-        let exists_stmt = tx
+        let exists_stmt = client
             .prepare_cached("SELECT 1 FROM mabox_sandboxes WHERE sandbox_id = $1")
             .await
             .map_err(backend_err)?;
-        if tx
+        if client
             .query_opt(&exists_stmt, &[&sandbox_name])
             .await
             .map_err(backend_err)?
@@ -573,69 +543,143 @@ pub(crate) async fn op_create_with_policy(
         {
             return Err(ControlError::AlreadyExists(request.key.clone()));
         }
-
-        let sandbox = PersistedSandbox::new(
-            &request.key,
-            &request.spec,
-            request.now_unix_ms,
-            policy.clone(),
-        );
-        let public_sandbox = sandbox.to_public()?;
-        let (op_seq, audit_seq, order) = next_two_seqs_order_rev(&tx).await?;
-        let operation_id = format!("op-{op_seq}");
-        let operation = PersistedOperation {
-            id: operation_id.clone(),
-            kind: OperationKind::Create,
-            tenant: request.key.tenant.clone(),
-            sandbox: sandbox_name.to_owned(),
-            phase: OperationPhase::Pending,
-            generation: sandbox.runtime_generation,
-            fence_token: sandbox.fence_token,
-            command: None,
-            error: None,
-        };
-        let public_operation = operation.to_public()?;
-        let audit = make_op_requested_audit(audit_seq, &operation);
-
-        if !insert_idempotency(
-            &tx,
-            &request.key.tenant,
-            &request.idempotency_key.0,
-            &operation_id,
-            order,
-        )
-        .await?
-        {
-            drop(tx);
-            continue;
-        }
-        insert_sandbox_raw(&tx, order, &sandbox).await?;
-        insert_operation(&tx, order, &operation).await?;
-        insert_audit_event(&tx, order, &audit).await?;
-        tx.commit().await.map_err(backend_err)?;
-        return Ok(OperationRef {
-            operation_id,
-            sandbox: public_sandbox,
-            operation: public_operation,
-            command: None,
-            replayed: false,
-        });
     }
+
     Err(ControlError::Store(StoreError::Conflict))
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn op_assign_node(
-    client: &mut Client,
+    client: &Client,
     key: &SandboxKey,
     node: &NodeId,
     expected_revision: u64,
     idempotency_key: &IdempotencyKey,
+    require_checkpoint: bool,
 ) -> Result<NodeCommand, ControlError> {
+    let tenant = key.tenant.as_str();
+    let sandbox_id = key.sandbox.as_str();
+    let node_id = node.0.as_str();
+    let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
+    let idem_key = idempotency_key.0.as_str();
+    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+
+    let cte_stmt = client
+        .prepare_cached(
+            "WITH updated_sb AS (\
+                 UPDATE mabox_sandboxes \
+                 SET assigned_node = $3, \
+                     observed = 'Creating', \
+                     fence_token = fence_token + 1, \
+                     revision = revision + 1 \
+                 WHERE tenant_id = $1 \
+                   AND sandbox_id = $2 \
+                   AND revision = $4 \
+                   AND (NOT $7 OR checkpoint IS NOT NULL) \
+                   AND EXISTS (SELECT 1 FROM mabox_nodes WHERE node_id = $3) \
+                   AND NOT EXISTS (\
+                       SELECT 1 FROM mabox_idempotency_keys \
+                       WHERE tenant_id = $1 AND idempotency_key = $5\
+                   ) \
+                 RETURNING runtime_generation, fence_token, checkpoint\
+             ), seqs AS MATERIALIZED (\
+                 SELECT nextval('mabox_control_seq') AS op_seq, \
+                        nextval('mabox_control_seq') AS audit_seq, \
+                        nextval('mabox_order_seq') AS ord, \
+                        nextval('mabox_revision_seq') AS rev, \
+                        u.runtime_generation, \
+                        u.fence_token, \
+                        u.checkpoint \
+                 FROM updated_sb u\
+             ), ins_idem AS (\
+                 INSERT INTO mabox_idempotency_keys (\
+                     tenant_id, idempotency_key, operation_id, insert_order\
+                 ) \
+                 SELECT $1, $5, 'op-' || s.op_seq::text, s.ord \
+                 FROM seqs s\
+             ), ins_op AS (\
+                 INSERT INTO mabox_operations (\
+                     operation_id, kind, tenant_id, sandbox_id, phase, \
+                     generation, fence_token, command, error, insert_order\
+                 ) \
+                 SELECT 'op-' || s.op_seq::text, \
+                        CASE WHEN s.checkpoint IS NULL THEN 'Start' ELSE 'Restore' END, \
+                        $1, $2, 'Running', s.runtime_generation, s.fence_token, \
+                        CASE WHEN s.checkpoint IS NULL THEN to_jsonb('Start'::text) \
+                             ELSE jsonb_build_object('Restore', jsonb_build_object('checkpoint', s.checkpoint)) \
+                        END, \
+                        NULL, s.ord \
+                 FROM seqs s\
+             ), ins_audit AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || s.audit_seq::text, $6, $1, $2, \
+                        CASE WHEN s.checkpoint IS NULL THEN 'operation.start.requested' \
+                             ELSE 'operation.restore.requested' \
+                        END, \
+                        'control-plane', 'op-' || s.op_seq::text, \
+                        '{\"phase\":\"Running\"}'::jsonb, s.ord \
+                 FROM seqs s\
+             ) \
+             SELECT 'op-' || s.op_seq::text, s.runtime_generation, s.fence_token, s.checkpoint \
+             FROM seqs s",
+        )
+        .await
+        .map_err(backend_err)?;
+
     for _attempt in 0..2 {
-        let tx = client.transaction().await.map_err(backend_err)?;
-        if let Some(op_id) = fetch_idempotency(&tx, &key.tenant, &idempotency_key.0).await? {
-            let operation = fetch_operation(&tx, &op_id).await?.ok_or_else(|| {
+        match client
+            .query_opt(
+                &cte_stmt,
+                &[
+                    &tenant,
+                    &sandbox_id,
+                    &node_id,
+                    &expected_i64,
+                    &idem_key,
+                    &audit_at,
+                    &require_checkpoint,
+                ],
+            )
+            .await
+        {
+            Ok(Some(row)) => {
+                let operation_id: String = row.try_get(0).map_err(backend_err)?;
+                let generation = u64::try_from(row.try_get::<_, i64>(1).map_err(backend_err)?)
+                    .map_err(|_| StoreError::Backend("negative runtime_generation".into()))?;
+                let fence_token = u64::try_from(row.try_get::<_, i64>(2).map_err(backend_err)?)
+                    .map_err(|_| StoreError::Backend("negative fence_token".into()))?;
+                let checkpoint: Option<Json<CheckpointRef>> =
+                    row.try_get(3).map_err(backend_err)?;
+                let kind = checkpoint.map_or(NodeCommandKind::Start, |cp| {
+                    NodeCommandKind::Restore { checkpoint: cp.0 }
+                });
+                return Ok(NodeCommand {
+                    operation_id,
+                    sandbox: sandbox_id.to_owned(),
+                    generation,
+                    fence_token,
+                    kind,
+                });
+            }
+            Ok(None) => {}
+            Err(error) if is_unique_violation(&error, "mabox_idempotency_keys_pkey") => {}
+            Err(error) => return Err(ControlError::Store(backend_err(error))),
+        }
+
+        if require_checkpoint {
+            let sandbox = fetch_sandbox(client, key)
+                .await?
+                .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            if sandbox.checkpoint.is_none() {
+                return Err(ControlError::MissingCheckpoint(key.clone()));
+            }
+        }
+
+        if let Some(op_id) = fetch_idempotency(client, tenant, idem_key).await? {
+            let operation = fetch_operation(client, &op_id).await?.ok_or_else(|| {
                 ControlError::InvalidNodeState("idempotency record has no operation".into())
             })?;
             if !matches!(
@@ -647,23 +691,21 @@ pub(crate) async fn op_assign_node(
             let command_kind = operation.command.clone().ok_or_else(|| {
                 ControlError::InvalidNodeState("assignment operation has no command".into())
             })?;
-            bump_revision(&tx).await?;
-            tx.commit().await.map_err(backend_err)?;
+            bump_revision(client).await?;
             return Ok(NodeCommand {
                 operation_id: operation.id,
-                sandbox: key.sandbox.as_str().to_owned(),
+                sandbox: sandbox_id.to_owned(),
                 generation: operation.generation,
                 fence_token: operation.fence_token,
                 kind: command_kind,
             });
         }
 
-        let node_id = node.0.as_str();
-        let node_stmt = tx
+        let node_stmt = client
             .prepare_cached("SELECT 1 FROM mabox_nodes WHERE node_id = $1")
             .await
             .map_err(backend_err)?;
-        if tx
+        if client
             .query_opt(&node_stmt, &[&node_id])
             .await
             .map_err(backend_err)?
@@ -672,7 +714,7 @@ pub(crate) async fn op_assign_node(
             return Err(ControlError::NodeNotFound(node.clone()));
         }
 
-        let mut sandbox = fetch_sandbox(&tx, key)
+        let sandbox = fetch_sandbox(client, key)
             .await?
             .ok_or_else(|| ControlError::NotFound(key.clone()))?;
         if sandbox.revision != expected_revision {
@@ -681,100 +723,14 @@ pub(crate) async fn op_assign_node(
                 actual: sandbox.revision,
             });
         }
-
-        sandbox.assigned_node = Some(node.0.clone());
-        sandbox.observed = SandboxStateWire::Creating;
-        sandbox.fence_token = sandbox.fence_token.saturating_add(1);
-        sandbox.revision = sandbox.revision.saturating_add(1);
-        let (operation_kind, command_kind) = sandbox.checkpoint.as_ref().map_or(
-            (OperationKind::Start, NodeCommandKind::Start),
-            |checkpoint| {
-                (
-                    OperationKind::Restore,
-                    NodeCommandKind::Restore {
-                        checkpoint: checkpoint.clone(),
-                    },
-                )
-            },
-        );
-        let generation = sandbox.runtime_generation;
-        let fence_token = sandbox.fence_token;
-        let (op_seq, audit_seq, order) = next_two_seqs_order_rev(&tx).await?;
-        let operation_id = format!("op-{op_seq}");
-        let operation = PersistedOperation {
-            id: operation_id.clone(),
-            kind: operation_kind,
-            tenant: key.tenant.clone(),
-            sandbox: key.sandbox.as_str().to_owned(),
-            phase: OperationPhase::Running,
-            generation,
-            fence_token,
-            command: Some(command_kind.clone()),
-            error: None,
-        };
-        let audit = make_op_requested_audit(audit_seq, &operation);
-
-        if !insert_idempotency(&tx, &key.tenant, &idempotency_key.0, &operation_id, order).await? {
-            drop(tx);
-            continue;
-        }
-
-        let fence_i64 = u64_to_i64(fence_token, "fence_token")?;
-        let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
-        let observed = sandbox_state_to_str(sandbox.observed);
-        let autopause_due = autopause_due_at(&sandbox);
-        let tenant = key.tenant.as_str();
-        let sandbox_id = key.sandbox.as_str();
-        let update_stmt = tx
-            .prepare_cached(
-                "UPDATE mabox_sandboxes \
-                 SET assigned_node = $3, observed = $4, fence_token = $5, \
-                     revision = revision + 1, autopause_due_at_unix_ms = $6 \
-                 WHERE tenant_id = $1 AND sandbox_id = $2 AND revision = $7",
-            )
-            .await
-            .map_err(backend_err)?;
-        let updated = tx
-            .execute(
-                &update_stmt,
-                &[
-                    &tenant,
-                    &sandbox_id,
-                    &sandbox.assigned_node,
-                    &observed,
-                    &fence_i64,
-                    &autopause_due,
-                    &expected_i64,
-                ],
-            )
-            .await
-            .map_err(backend_err)?;
-        if updated == 0 {
-            let actual = current_sandbox_revision(&tx, key)
-                .await?
-                .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-            return Err(ControlError::RevisionConflict {
-                expected: expected_revision,
-                actual,
-            });
-        }
-        insert_operation(&tx, order, &operation).await?;
-        insert_audit_event(&tx, order, &audit).await?;
-        tx.commit().await.map_err(backend_err)?;
-        return Ok(NodeCommand {
-            operation_id,
-            sandbox: key.sandbox.as_str().to_owned(),
-            generation,
-            fence_token,
-            kind: command_kind,
-        });
     }
+
     Err(ControlError::Store(StoreError::Conflict))
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn op_request_node_command(
-    client: &mut Client,
+    client: &Client,
     key: &SandboxKey,
     expected_revision: u64,
     idempotency_key: &IdempotencyKey,
@@ -782,25 +738,134 @@ pub(crate) async fn op_request_node_command(
     desired: DesiredState,
     command_kind: &NodeCommandKind,
 ) -> Result<OperationRef, ControlError> {
+    let tenant = key.tenant.as_str();
+    let sandbox_id = key.sandbox.as_str();
+    let desired_str = desired_state_to_str(desired);
+    let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
+    let allowed = allowed_observed_states(command_kind);
+    let idem_key = idempotency_key.0.as_str();
+    let kind_str = operation_kind_to_str(kind);
+    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_action = requested_audit_action(kind);
+
+    let sql = format!(
+        "WITH updated_sb AS (\
+             UPDATE mabox_sandboxes \
+             SET desired = $3, revision = revision + 1 \
+             WHERE tenant_id = $1 \
+               AND sandbox_id = $2 \
+               AND revision = $4 \
+               AND assigned_node IS NOT NULL \
+               AND observed = ANY($5) \
+               AND NOT EXISTS (\
+                   SELECT 1 FROM mabox_idempotency_keys \
+                   WHERE tenant_id = $1 AND idempotency_key = $6\
+               ) \
+             RETURNING {SELECT_SANDBOX_COLS}\
+         ), seqs AS MATERIALIZED (\
+             SELECT nextval('mabox_control_seq') AS op_seq, \
+                    nextval('mabox_control_seq') AS audit_seq, \
+                    nextval('mabox_order_seq') AS ord, \
+                    nextval('mabox_revision_seq') AS rev, \
+                    u.* \
+             FROM updated_sb u\
+         ), ins_idem AS (\
+             INSERT INTO mabox_idempotency_keys (\
+                 tenant_id, idempotency_key, operation_id, insert_order\
+             ) \
+             SELECT $1, $6, 'op-' || s.op_seq::text, s.ord \
+             FROM seqs s\
+         ), ins_op AS (\
+             INSERT INTO mabox_operations (\
+                 operation_id, kind, tenant_id, sandbox_id, phase, \
+                 generation, fence_token, command, error, insert_order\
+             ) \
+             SELECT 'op-' || s.op_seq::text, $7, $1, $2, 'Running', \
+                    s.runtime_generation, s.fence_token, $8, NULL, s.ord \
+             FROM seqs s\
+         ), ins_audit AS (\
+             INSERT INTO mabox_audit_events (\
+                 event_id, at_unix_ms, tenant_id, sandbox_id, \
+                 action, actor, operation_id, details, insert_order\
+             ) \
+             SELECT 'audit-' || s.audit_seq::text, $9, $1, $2, \
+                    $10, 'control-plane', 'op-' || s.op_seq::text, \
+                    '{{\"phase\":\"Running\"}}'::jsonb, s.ord \
+             FROM seqs s\
+         ) \
+         SELECT 'op-' || s.op_seq::text, {SELECT_SANDBOX_COLS} FROM seqs s"
+    );
+    let cte_stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+
     for _attempt in 0..2 {
-        let tx = client.transaction().await.map_err(backend_err)?;
-        if let Some(op_id) = fetch_idempotency(&tx, &key.tenant, &idempotency_key.0).await? {
-            let operation = fetch_operation(&tx, &op_id).await?.ok_or_else(|| {
+        match client
+            .query_opt(
+                &cte_stmt,
+                &[
+                    &tenant,
+                    &sandbox_id,
+                    &desired_str,
+                    &expected_i64,
+                    &allowed,
+                    &idem_key,
+                    &kind_str,
+                    &Json(command_kind),
+                    &audit_at,
+                    &audit_action,
+                ],
+            )
+            .await
+        {
+            Ok(Some(row)) => {
+                let operation_id: String = row.try_get(0).map_err(backend_err)?;
+                let sandbox = decode_sandbox(&row, 1)?;
+                let generation = sandbox.runtime_generation;
+                let fence_token = sandbox.fence_token;
+                let public_sandbox = sandbox.to_public()?;
+                let operation = Operation {
+                    id: operation_id.clone(),
+                    kind,
+                    sandbox: key.clone(),
+                    phase: OperationPhase::Running,
+                    generation,
+                    fence_token,
+                    error: None,
+                };
+                return Ok(OperationRef {
+                    operation_id: operation_id.clone(),
+                    sandbox: public_sandbox,
+                    operation,
+                    command: Some(NodeCommand {
+                        operation_id,
+                        sandbox: sandbox_id.to_owned(),
+                        generation,
+                        fence_token,
+                        kind: command_kind.clone(),
+                    }),
+                    replayed: false,
+                });
+            }
+            Ok(None) => {}
+            Err(error) if is_unique_violation(&error, "mabox_idempotency_keys_pkey") => {}
+            Err(error) => return Err(ControlError::Store(backend_err(error))),
+        }
+
+        if let Some(op_id) = fetch_idempotency(client, tenant, idem_key).await? {
+            let operation = fetch_operation(client, &op_id).await?.ok_or_else(|| {
                 ControlError::InvalidNodeState("idempotency record has no operation".into())
             })?;
             if operation.kind != kind {
                 return Err(ControlError::IdempotencyConflict);
             }
-            let sandbox = fetch_sandbox(&tx, key)
+            let sandbox = fetch_sandbox(client, key)
                 .await?
                 .ok_or_else(|| ControlError::NotFound(key.clone()))?;
             let op_ref = build_replay_op_ref(&operation, &sandbox)?;
-            bump_revision(&tx).await?;
-            tx.commit().await.map_err(backend_err)?;
+            bump_revision(client).await?;
             return Ok(op_ref);
         }
 
-        let mut sandbox = fetch_sandbox(&tx, key)
+        let sandbox = fetch_sandbox(client, key)
             .await?
             .ok_or_else(|| ControlError::NotFound(key.clone()))?;
         if sandbox.revision != expected_revision {
@@ -819,83 +884,14 @@ pub(crate) async fn op_request_node_command(
                 "sandbox has not been assigned to a node".into(),
             ));
         }
-        sandbox.desired = desired;
-        sandbox.revision = sandbox.revision.saturating_add(1);
-        let public_sandbox = sandbox.to_public()?;
-        let generation = sandbox.runtime_generation;
-        let fence_token = sandbox.fence_token;
-
-        let (op_seq, audit_seq, order) = next_two_seqs_order_rev(&tx).await?;
-        let operation_id = format!("op-{op_seq}");
-        let operation = PersistedOperation {
-            id: operation_id.clone(),
-            kind,
-            tenant: key.tenant.clone(),
-            sandbox: sandbox.sandbox.clone(),
-            phase: OperationPhase::Running,
-            generation,
-            fence_token,
-            command: Some(command_kind.clone()),
-            error: None,
-        };
-        let public_operation = operation.to_public()?;
-        let audit = make_op_requested_audit(audit_seq, &operation);
-
-        if !insert_idempotency(&tx, &key.tenant, &idempotency_key.0, &operation_id, order).await? {
-            drop(tx);
-            continue;
-        }
-
-        let desired_str = desired_state_to_str(desired);
-        let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
-        let tenant = key.tenant.as_str();
-        let sandbox_id = key.sandbox.as_str();
-        let update_stmt = tx
-            .prepare_cached(
-                "UPDATE mabox_sandboxes SET desired = $3, revision = revision + 1 \
-                 WHERE tenant_id = $1 AND sandbox_id = $2 AND revision = $4",
-            )
-            .await
-            .map_err(backend_err)?;
-        let updated = tx
-            .execute(
-                &update_stmt,
-                &[&tenant, &sandbox_id, &desired_str, &expected_i64],
-            )
-            .await
-            .map_err(backend_err)?;
-        if updated == 0 {
-            let actual = current_sandbox_revision(&tx, key)
-                .await?
-                .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-            return Err(ControlError::RevisionConflict {
-                expected: expected_revision,
-                actual,
-            });
-        }
-        insert_operation(&tx, order, &operation).await?;
-        insert_audit_event(&tx, order, &audit).await?;
-        tx.commit().await.map_err(backend_err)?;
-        return Ok(OperationRef {
-            operation_id: operation_id.clone(),
-            sandbox: public_sandbox,
-            operation: public_operation,
-            command: Some(NodeCommand {
-                operation_id,
-                sandbox: key.sandbox.as_str().to_owned(),
-                generation,
-                fence_token,
-                kind: command_kind.clone(),
-            }),
-            replayed: false,
-        });
     }
+
     Err(ControlError::Store(StoreError::Conflict))
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn op_apply_node_event(
-    client: &mut Client,
+    client: &Client,
     key: &SandboxKey,
     event: &NodeEvent,
 ) -> Result<SandboxRecord, ControlError> {
@@ -904,18 +900,118 @@ pub(crate) async fn op_apply_node_event(
             "node event sandbox does not match the target".into(),
         ));
     }
-    let tx = client.transaction().await.map_err(backend_err)?;
-    let mut operation = fetch_operation(&tx, &event.operation_id)
+
+    let tenant = key.tenant.as_str();
+    let sandbox_id = key.sandbox.as_str();
+    let expected_gen = u64_to_i64(event.generation, "generation")?;
+    let expected_fence = u64_to_i64(event.fence_token, "fence_token")?;
+    let observed_str = sandbox_state_to_str(event.observed);
+    let phase = if event.error.is_some() {
+        OperationPhase::Failed
+    } else {
+        OperationPhase::Succeeded
+    };
+    let phase_str = operation_phase_to_str(phase);
+    let checkpoint_json = event.checkpoint.as_ref().map(Json);
+    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_details = json!({"phase": phase, "error": event.error});
+
+    let cte_stmt = client
+        .prepare_cached(
+            "WITH updated_op AS (\
+                 UPDATE mabox_operations o \
+                 SET phase = $7, error = $8 \
+                 WHERE o.operation_id = $1 \
+                   AND o.tenant_id = $2 \
+                   AND o.sandbox_id = $3 \
+                   AND o.phase NOT IN ('Succeeded', 'Failed') \
+                   AND EXISTS (\
+                       SELECT 1 FROM mabox_sandboxes s \
+                       WHERE s.tenant_id = $2 \
+                         AND s.sandbox_id = $3 \
+                         AND s.runtime_generation = $4 \
+                         AND s.fence_token = $5\
+                   ) \
+                 RETURNING o.kind\
+             ), updated_sb AS (\
+                 UPDATE mabox_sandboxes s \
+                 SET observed = $6, \
+                     checkpoint = COALESCE($9, s.checkpoint), \
+                     assigned_node = CASE \
+                         WHEN $6 = 'Stopped' AND o.kind = 'Destroy' THEN NULL \
+                         ELSE s.assigned_node \
+                     END, \
+                     revision = s.revision + 1 \
+                 FROM updated_op o \
+                 WHERE s.tenant_id = $2 \
+                   AND s.sandbox_id = $3 \
+                   AND s.runtime_generation = $4 \
+                   AND s.fence_token = $5 \
+                 RETURNING \
+                     s.tenant_id, s.sandbox_id, s.spec, s.desired, s.observed, \
+                     s.runtime_generation, s.fence_token, s.assigned_node, s.checkpoint, \
+                     s.lease_expires_at_unix_ms, s.lease_hard_deadline_unix_ms, \
+                     s.lease_renewal_window_ms, s.revision, s.policy, \
+                     s.last_activity_unix_ms, o.kind AS op_kind\
+             ), ins_audit AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                        $10, $2, $3, \
+                        'operation.' || lower(u.op_kind) || '.transitioned', \
+                        'control-plane', $1, $11, nextval('mabox_order_seq') \
+                 FROM updated_sb u\
+             ) \
+             SELECT u.tenant_id, u.sandbox_id, u.spec, u.desired, u.observed, \
+                    u.runtime_generation, u.fence_token, u.assigned_node, u.checkpoint, \
+                    u.lease_expires_at_unix_ms, u.lease_hard_deadline_unix_ms, \
+                    u.lease_renewal_window_ms, u.revision, u.policy, \
+                    u.last_activity_unix_ms, \
+                    CASE WHEN u.tenant_id IS NULL THEN (1::bigint / (CASE WHEN u.tenant_id IS NULL THEN 0::bigint ELSE 1::bigint END)) ELSE nextval('mabox_revision_seq') END \
+             FROM updated_op o \
+             LEFT JOIN updated_sb u ON TRUE",
+        )
+        .await
+        .map_err(backend_err)?;
+
+    match client
+        .query_opt(
+            &cte_stmt,
+            &[
+                &event.operation_id,
+                &tenant,
+                &sandbox_id,
+                &expected_gen,
+                &expected_fence,
+                &observed_str,
+                &phase_str,
+                &event.error,
+                &checkpoint_json,
+                &audit_at,
+                &audit_details,
+            ],
+        )
+        .await
+    {
+        Ok(Some(row)) => return decode_sandbox(&row, 0)?.to_public(),
+        Ok(None) => {}
+        Err(error) if is_division_by_zero(&error) => {}
+        Err(error) => return Err(ControlError::Store(backend_err(error))),
+    }
+
+    let operation = fetch_operation(client, &event.operation_id)
         .await?
         .ok_or_else(|| {
             ControlError::InvalidNodeState("node event references an unknown operation".into())
         })?;
-    if operation.tenant != key.tenant || operation.sandbox != key.sandbox.as_str() {
+    if operation.tenant != key.tenant || operation.sandbox != sandbox_id {
         return Err(ControlError::InvalidNodeState(
             "node event operation does not belong to the target".into(),
         ));
     }
-    let mut sandbox = fetch_sandbox(&tx, key)
+    let sandbox = fetch_sandbox(client, key)
         .await?
         .ok_or_else(|| ControlError::NotFound(key.clone()))?;
     if sandbox.runtime_generation != event.generation || sandbox.fence_token != event.fence_token {
@@ -926,134 +1022,157 @@ pub(crate) async fn op_apply_node_event(
     }
     if operation.phase == OperationPhase::Succeeded || operation.phase == OperationPhase::Failed {
         let public = sandbox.to_public()?;
-        bump_revision(&tx).await?;
-        tx.commit().await.map_err(backend_err)?;
+        bump_revision(client).await?;
         return Ok(public);
     }
 
-    let previous_revision = sandbox.revision;
-    sandbox.observed = event.observed;
-    if event.checkpoint.is_some() {
-        sandbox.checkpoint.clone_from(&event.checkpoint);
-    }
-    if event.observed == SandboxStateWire::Stopped && operation.kind == OperationKind::Destroy {
-        sandbox.assigned_node = None;
-    }
-    sandbox.revision = sandbox.revision.saturating_add(1);
-    let public = sandbox.to_public()?;
-
-    operation.phase = if event.error.is_some() {
-        OperationPhase::Failed
-    } else {
-        OperationPhase::Succeeded
-    };
-    operation.error.clone_from(&event.error);
-
-    let phase_str = operation_phase_to_str(operation.phase);
-    let op_stmt = tx
-        .prepare_cached(
-            "UPDATE mabox_operations SET phase = $2, error = $3 \
-             WHERE operation_id = $1 AND phase NOT IN ('Succeeded', 'Failed')",
-        )
-        .await
-        .map_err(backend_err)?;
-    let op_updated = tx
-        .execute(&op_stmt, &[&operation.id, &phase_str, &operation.error])
-        .await
-        .map_err(backend_err)?;
-    if op_updated == 0 {
-        let latest = fetch_sandbox(&tx, key)
-            .await?
-            .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-        bump_revision(&tx).await?;
-        tx.commit().await.map_err(backend_err)?;
-        return latest.to_public();
-    }
-
-    let observed_str = sandbox_state_to_str(sandbox.observed);
-    let checkpoint_json = sandbox.checkpoint.as_ref().map(Json);
-    let autopause_due = autopause_due_at(&sandbox);
-    let expected_gen = u64_to_i64(event.generation, "generation")?;
-    let expected_fence = u64_to_i64(event.fence_token, "fence_token")?;
-    let expected_rev = u64_to_i64(previous_revision, "revision")?;
-    let tenant = key.tenant.as_str();
-    let sandbox_id = key.sandbox.as_str();
-    let sb_stmt = tx
-        .prepare_cached(
-            "UPDATE mabox_sandboxes \
-             SET observed = $3, checkpoint = $4, assigned_node = $5, \
-                 revision = revision + 1, autopause_due_at_unix_ms = $6 \
-             WHERE tenant_id = $1 AND sandbox_id = $2 \
-               AND runtime_generation = $7 AND fence_token = $8 AND revision = $9",
-        )
-        .await
-        .map_err(backend_err)?;
-    let sb_updated = tx
-        .execute(
-            &sb_stmt,
-            &[
-                &tenant,
-                &sandbox_id,
-                &observed_str,
-                &checkpoint_json,
-                &sandbox.assigned_node,
-                &autopause_due,
-                &expected_gen,
-                &expected_fence,
-                &expected_rev,
-            ],
-        )
-        .await
-        .map_err(backend_err)?;
-    if sb_updated == 0 {
-        let latest = fetch_sandbox(&tx, key)
-            .await?
-            .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-        if latest.runtime_generation != event.generation || latest.fence_token != event.fence_token
-        {
-            return Err(ControlError::StaleFence {
-                expected_generation: latest.runtime_generation,
-                expected_fence: latest.fence_token,
-            });
-        }
-        return Err(ControlError::Store(StoreError::Conflict));
-    }
-
-    let (audit_seq, order) = next_seq_order_rev(&tx).await?;
-    let audit = make_op_transitioned_audit(audit_seq, &operation);
-    insert_audit_event(&tx, order, &audit).await?;
-    tx.commit().await.map_err(backend_err)?;
-    Ok(public)
+    Err(ControlError::Store(StoreError::Conflict))
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn op_exec(
-    client: &mut Client,
+    client: &Client,
     key: &SandboxKey,
     expected_revision: u64,
     idempotency_key: &IdempotencyKey,
     request: &ExecRequest,
 ) -> Result<ExecOperationRef, ControlError> {
+    let tenant = key.tenant.as_str();
+    let sandbox_id = key.sandbox.as_str();
+    let now_i64 = u64_to_i64(unix_now_ms(), "last_activity_unix_ms")?;
+    let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
+    let idem_key = idempotency_key.0.as_str();
+    let audit_at = now_i64;
+
+    let sql = format!(
+        "WITH updated_sb AS (\
+             UPDATE mabox_sandboxes \
+             SET last_activity_unix_ms = $3::bigint, \
+                 autopause_due_at_unix_ms = CASE \
+                     WHEN NOT autopause_enabled THEN NULL \
+                     WHEN ($3::bigint::numeric + autopause_idle_ttl_ms::numeric) > 9223372036854775807 THEN NULL \
+                     ELSE $3::bigint + autopause_idle_ttl_ms \
+                 END, \
+                 revision = revision + 1 \
+             WHERE tenant_id = $1 \
+               AND sandbox_id = $2 \
+               AND revision = $4 \
+               AND observed = 'Running' \
+               AND assigned_node IS NOT NULL \
+               AND NOT EXISTS (\
+                   SELECT 1 FROM mabox_idempotency_keys \
+                   WHERE tenant_id = $1 AND idempotency_key = $5\
+               ) \
+             RETURNING {SELECT_SANDBOX_COLS}\
+         ), seqs AS MATERIALIZED (\
+             SELECT nextval('mabox_control_seq') AS op_seq, \
+                    nextval('mabox_control_seq') AS audit_seq, \
+                    nextval('mabox_order_seq') AS ord, \
+                    nextval('mabox_revision_seq') AS rev, \
+                    u.* \
+             FROM updated_sb u\
+         ), ins_idem AS (\
+             INSERT INTO mabox_idempotency_keys (\
+                 tenant_id, idempotency_key, operation_id, insert_order\
+             ) \
+             SELECT $1, $5, 'op-' || s.op_seq::text, s.ord \
+             FROM seqs s\
+         ), ins_op AS (\
+             INSERT INTO mabox_operations (\
+                 operation_id, kind, tenant_id, sandbox_id, phase, \
+                 generation, fence_token, command, error, insert_order\
+             ) \
+             SELECT 'op-' || s.op_seq::text, 'Exec', $1, $2, 'Running', \
+                    s.runtime_generation, s.fence_token, NULL, NULL, s.ord \
+             FROM seqs s\
+         ), ins_req AS (\
+             INSERT INTO mabox_exec_requests (\
+                 operation_id, tenant_id, sandbox_id, request, insert_order\
+             ) \
+             SELECT 'op-' || s.op_seq::text, $1, $2, $6, s.ord \
+             FROM seqs s\
+         ), ins_audit AS (\
+             INSERT INTO mabox_audit_events (\
+                 event_id, at_unix_ms, tenant_id, sandbox_id, \
+                 action, actor, operation_id, details, insert_order\
+             ) \
+             SELECT 'audit-' || s.audit_seq::text, $7, $1, $2, \
+                    'operation.exec.requested', 'control-plane', \
+                    'op-' || s.op_seq::text, '{{\"phase\":\"Running\"}}'::jsonb, s.ord \
+             FROM seqs s\
+         ) \
+         SELECT 'op-' || s.op_seq::text, {SELECT_SANDBOX_COLS} FROM seqs s"
+    );
+    let cte_stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+
     for _attempt in 0..2 {
-        let tx = client.transaction().await.map_err(backend_err)?;
-        if let Some(op_id) = fetch_idempotency(&tx, &key.tenant, &idempotency_key.0).await? {
-            let operation = fetch_operation(&tx, &op_id).await?.ok_or_else(|| {
+        match client
+            .query_opt(
+                &cte_stmt,
+                &[
+                    &tenant,
+                    &sandbox_id,
+                    &now_i64,
+                    &expected_i64,
+                    &idem_key,
+                    &Json(request),
+                    &audit_at,
+                ],
+            )
+            .await
+        {
+            Ok(Some(row)) => {
+                let operation_id: String = row.try_get(0).map_err(backend_err)?;
+                let sandbox = decode_sandbox(&row, 1)?;
+                let generation = sandbox.runtime_generation;
+                let fence_token = sandbox.fence_token;
+                let public_sandbox = sandbox.to_public()?;
+                let operation = Operation {
+                    id: operation_id.clone(),
+                    kind: OperationKind::Exec,
+                    sandbox: key.clone(),
+                    phase: OperationPhase::Running,
+                    generation,
+                    fence_token,
+                    error: None,
+                };
+                return Ok(ExecOperationRef {
+                    operation_id: operation_id.clone(),
+                    sandbox: public_sandbox,
+                    operation,
+                    request: NodeExecRequest {
+                        operation_id,
+                        sandbox: sandbox_id.to_owned(),
+                        generation,
+                        fence_token,
+                        request: request.clone(),
+                    },
+                    replayed: false,
+                });
+            }
+            Ok(None) => {}
+            Err(error) if is_unique_violation(&error, "mabox_idempotency_keys_pkey") => {}
+            Err(error) => return Err(ControlError::Store(backend_err(error))),
+        }
+
+        if let Some(op_id) = fetch_idempotency(client, tenant, idem_key).await? {
+            let operation = fetch_operation(client, &op_id).await?.ok_or_else(|| {
                 ControlError::InvalidNodeState("exec idempotency record has no operation".into())
             })?;
             if operation.kind != OperationKind::Exec {
                 return Err(ControlError::IdempotencyConflict);
             }
-            let sandbox = fetch_sandbox(&tx, key)
+            let sandbox = fetch_sandbox(client, key)
                 .await?
                 .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-            let req_stmt = tx
+            let req_stmt = client
                 .prepare_cached(
                     "SELECT operation_id, tenant_id, sandbox_id, request \
                      FROM mabox_exec_requests WHERE operation_id = $1",
                 )
                 .await
                 .map_err(backend_err)?;
-            let req_row = tx
+            let req_row = client
                 .query_opt(&req_stmt, &[&operation.id])
                 .await
                 .map_err(backend_err)?
@@ -1074,12 +1193,11 @@ pub(crate) async fn op_exec(
                 },
                 replayed: true,
             };
-            bump_revision(&tx).await?;
-            tx.commit().await.map_err(backend_err)?;
+            bump_revision(client).await?;
             return Ok(exec_ref);
         }
 
-        let mut sandbox = fetch_sandbox(&tx, key)
+        let sandbox = fetch_sandbox(client, key)
             .await?
             .ok_or_else(|| ControlError::NotFound(key.clone()))?;
         if sandbox.revision != expected_revision {
@@ -1098,108 +1216,14 @@ pub(crate) async fn op_exec(
                 "sandbox has not been assigned to a node".into(),
             ));
         }
-
-        let generation = sandbox.runtime_generation;
-        let fence_token = sandbox.fence_token;
-        sandbox.last_activity_unix_ms = unix_now_ms();
-        sandbox.revision = sandbox.revision.saturating_add(1);
-        let public_sandbox = sandbox.to_public()?;
-
-        let (op_seq, audit_seq, order) = next_two_seqs_order_rev(&tx).await?;
-        let operation_id = format!("op-{op_seq}");
-        let operation = PersistedOperation {
-            id: operation_id.clone(),
-            kind: OperationKind::Exec,
-            tenant: key.tenant.clone(),
-            sandbox: key.sandbox.as_str().to_owned(),
-            phase: OperationPhase::Running,
-            generation,
-            fence_token,
-            command: None,
-            error: None,
-        };
-        let public_operation = operation.to_public()?;
-        let audit = make_op_requested_audit(audit_seq, &operation);
-
-        if !insert_idempotency(&tx, &key.tenant, &idempotency_key.0, &operation_id, order).await? {
-            drop(tx);
-            continue;
-        }
-
-        let last_activity = u64_to_i64(sandbox.last_activity_unix_ms, "last_activity_unix_ms")?;
-        let autopause_due = autopause_due_at(&sandbox);
-        let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
-        let tenant = key.tenant.as_str();
-        let sandbox_id = key.sandbox.as_str();
-        let update_stmt = tx
-            .prepare_cached(
-                "UPDATE mabox_sandboxes \
-                 SET last_activity_unix_ms = $3, autopause_due_at_unix_ms = $4, \
-                     revision = revision + 1 \
-                 WHERE tenant_id = $1 AND sandbox_id = $2 \
-                   AND revision = $5 AND observed = 'Running'",
-            )
-            .await
-            .map_err(backend_err)?;
-        let updated = tx
-            .execute(
-                &update_stmt,
-                &[
-                    &tenant,
-                    &sandbox_id,
-                    &last_activity,
-                    &autopause_due,
-                    &expected_i64,
-                ],
-            )
-            .await
-            .map_err(backend_err)?;
-        if updated == 0 {
-            let actual = current_sandbox_revision(&tx, key)
-                .await?
-                .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-            return Err(ControlError::RevisionConflict {
-                expected: expected_revision,
-                actual,
-            });
-        }
-        insert_operation(&tx, order, &operation).await?;
-        let req_stmt = tx
-            .prepare_cached(
-                "INSERT INTO mabox_exec_requests (\
-                     operation_id, tenant_id, sandbox_id, request, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5)",
-            )
-            .await
-            .map_err(backend_err)?;
-        tx.execute(
-            &req_stmt,
-            &[&operation_id, &tenant, &sandbox_id, &Json(request), &order],
-        )
-        .await
-        .map_err(backend_err)?;
-        insert_audit_event(&tx, order, &audit).await?;
-        tx.commit().await.map_err(backend_err)?;
-        return Ok(ExecOperationRef {
-            operation_id: operation_id.clone(),
-            sandbox: public_sandbox,
-            operation: public_operation,
-            request: NodeExecRequest {
-                operation_id,
-                sandbox: key.sandbox.as_str().to_owned(),
-                generation,
-                fence_token,
-                request: request.clone(),
-            },
-            replayed: false,
-        });
     }
+
     Err(ControlError::Store(StoreError::Conflict))
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn op_apply_node_exec_result(
-    client: &mut Client,
+    client: &Client,
     key: &SandboxKey,
     result: &NodeExecResult,
 ) -> Result<ExecRecord, ControlError> {
@@ -1208,15 +1232,111 @@ pub(crate) async fn op_apply_node_exec_result(
             "exec result sandbox does not match the target".into(),
         ));
     }
-    let tx = client.transaction().await.map_err(backend_err)?;
-    let mut operation = fetch_operation(&tx, &result.operation_id)
+
+    let tenant = key.tenant.as_str();
+    let sandbox_id = key.sandbox.as_str();
+    let expected_gen = u64_to_i64(result.generation, "generation")?;
+    let expected_fence = u64_to_i64(result.fence_token, "fence_token")?;
+    let req_id = u64_to_i64(result.request_id, "exec_result.request_id")?;
+    let stdout = result.stdout.as_slice();
+    let stderr = result.stderr.as_slice();
+    let exit_code = if result.error.is_some() {
+        None
+    } else {
+        Some(result.exit_code)
+    };
+    let phase = if result.error.is_some() {
+        OperationPhase::Failed
+    } else {
+        OperationPhase::Succeeded
+    };
+    let phase_str = operation_phase_to_str(phase);
+    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_details = json!({"phase": phase, "error": result.error});
+
+    let cte_stmt = client
+        .prepare_cached(
+            "WITH eligible AS MATERIALIZED (\
+                 SELECT o.operation_id \
+                 FROM mabox_operations o \
+                 WHERE o.operation_id = $1 \
+                   AND o.kind = 'Exec' \
+                   AND o.tenant_id = $2 \
+                   AND o.sandbox_id = $3 \
+                   AND o.generation = $4 \
+                   AND o.fence_token = $5 \
+                   AND NOT EXISTS (\
+                       SELECT 1 FROM mabox_exec_results r WHERE r.operation_id = $1\
+                   )\
+             ), ins_res AS (\
+                 INSERT INTO mabox_exec_results (\
+                     operation_id, request_id, stdout, stderr, exit_code, error, insert_order\
+                 ) \
+                 SELECT e.operation_id, $6, $7, $8, $9, $10, nextval('mabox_order_seq') \
+                 FROM eligible e \
+                 ON CONFLICT (operation_id) DO NOTHING \
+                 RETURNING operation_id, insert_order\
+             ), upd_op AS (\
+                 UPDATE mabox_operations o \
+                 SET phase = $11, error = $10 \
+                 FROM ins_res r \
+                 WHERE o.operation_id = r.operation_id\
+             ), ins_audit AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                        $12, $2, $3, 'operation.exec.transitioned', \
+                        'control-plane', r.operation_id, $13, r.insert_order \
+                 FROM ins_res r\
+             ) \
+             SELECT r.operation_id, nextval('mabox_revision_seq') FROM ins_res r",
+        )
+        .await
+        .map_err(backend_err)?;
+
+    if client
+        .query_opt(
+            &cte_stmt,
+            &[
+                &result.operation_id,
+                &tenant,
+                &sandbox_id,
+                &expected_gen,
+                &expected_fence,
+                &req_id,
+                &stdout,
+                &stderr,
+                &exit_code,
+                &result.error,
+                &phase_str,
+                &audit_at,
+                &audit_details,
+            ],
+        )
+        .await
+        .map_err(backend_err)?
+        .is_some()
+    {
+        return Ok(ExecRecord {
+            operation_id: result.operation_id.clone(),
+            request_id: result.request_id,
+            stdout: result.stdout.clone(),
+            stderr: result.stderr.clone(),
+            exit_code,
+            error: result.error.clone(),
+        });
+    }
+
+    let operation = fetch_operation(client, &result.operation_id)
         .await?
         .ok_or_else(|| {
             ControlError::InvalidNodeState("exec result references an unknown operation".into())
         })?;
     if operation.kind != OperationKind::Exec
         || operation.tenant != key.tenant
-        || operation.sandbox != key.sandbox.as_str()
+        || operation.sandbox != sandbox_id
     {
         return Err(ControlError::InvalidNodeState(
             "exec result operation does not belong to the target".into(),
@@ -1229,21 +1349,20 @@ pub(crate) async fn op_apply_node_exec_result(
         });
     }
 
-    let select_existing_stmt = tx
+    let select_existing_stmt = client
         .prepare_cached(
             "SELECT operation_id, request_id, stdout, stderr, exit_code, error \
              FROM mabox_exec_results WHERE operation_id = $1",
         )
         .await
         .map_err(backend_err)?;
-    if let Some(row) = tx
+    if let Some(row) = client
         .query_opt(&select_existing_stmt, &[&result.operation_id])
         .await
         .map_err(backend_err)?
     {
         let persisted = decode_exec_result(&row, 0)?;
-        bump_revision(&tx).await?;
-        tx.commit().await.map_err(backend_err)?;
+        bump_revision(client).await?;
         return Ok(ExecRecord {
             operation_id: persisted.operation_id,
             request_id: persisted.request_id,
@@ -1254,116 +1373,180 @@ pub(crate) async fn op_apply_node_exec_result(
         });
     }
 
-    let exit_code = if result.error.is_some() {
-        None
-    } else {
-        Some(result.exit_code)
-    };
-    let public = ExecRecord {
-        operation_id: result.operation_id.clone(),
-        request_id: result.request_id,
-        stdout: result.stdout.clone(),
-        stderr: result.stderr.clone(),
-        exit_code,
-        error: result.error.clone(),
-    };
-    operation.phase = if public.error.is_some() {
-        OperationPhase::Failed
-    } else {
-        OperationPhase::Succeeded
-    };
-    operation.error.clone_from(&public.error);
-
-    let (audit_seq, order) = next_seq_order_rev(&tx).await?;
-    let req_id = u64_to_i64(result.request_id, "exec_result.request_id")?;
-    let stdout = result.stdout.as_slice();
-    let stderr = result.stderr.as_slice();
-    let insert_stmt = tx
-        .prepare_cached(
-            "INSERT INTO mabox_exec_results (\
-                 operation_id, request_id, stdout, stderr, exit_code, error, insert_order\
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             ON CONFLICT (operation_id) DO NOTHING",
-        )
-        .await
-        .map_err(backend_err)?;
-    let inserted = tx
-        .execute(
-            &insert_stmt,
-            &[
-                &result.operation_id,
-                &req_id,
-                &stdout,
-                &stderr,
-                &exit_code,
-                &result.error,
-                &order,
-            ],
-        )
-        .await
-        .map_err(backend_err)?;
-    if inserted == 0 {
-        let row = tx
-            .query_one(&select_existing_stmt, &[&result.operation_id])
-            .await
-            .map_err(backend_err)?;
-        let persisted = decode_exec_result(&row, 0)?;
-        tx.commit().await.map_err(backend_err)?;
-        return Ok(ExecRecord {
-            operation_id: persisted.operation_id,
-            request_id: persisted.request_id,
-            stdout: persisted.stdout,
-            stderr: persisted.stderr,
-            exit_code: persisted.exit_code,
-            error: persisted.error,
-        });
-    }
-
-    let phase_str = operation_phase_to_str(operation.phase);
-    let op_stmt = tx
-        .prepare_cached(
-            "UPDATE mabox_operations SET phase = $2, error = $3 WHERE operation_id = $1",
-        )
-        .await
-        .map_err(backend_err)?;
-    tx.execute(&op_stmt, &[&operation.id, &phase_str, &operation.error])
-        .await
-        .map_err(backend_err)?;
-    let audit = make_op_transitioned_audit(audit_seq, &operation);
-    insert_audit_event(&tx, order, &audit).await?;
-    tx.commit().await.map_err(backend_err)?;
-    Ok(public)
+    Err(ControlError::Store(StoreError::Conflict))
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn op_fork(
-    client: &mut Client,
+    client: &Client,
     source: &SandboxKey,
     child: &SandboxKey,
     idempotency_key: &IdempotencyKey,
     now_unix_ms: u64,
 ) -> Result<OperationRef, ControlError> {
+    let src_tenant = source.tenant.as_str();
+    let src_sandbox = source.sandbox.as_str();
+    let child_tenant = child.tenant.as_str();
+    let child_name = child.sandbox.as_str();
+    let idem_key = idempotency_key.0.as_str();
+    let now_i64 = u64_to_i64(now_unix_ms, "last_activity_unix_ms")?;
+    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+
+    let sql = format!(
+        "WITH src AS MATERIALIZED (\
+             SELECT spec, runtime_generation, checkpoint, lease_renewal_window_ms, \
+                    autopause_enabled, autopause_idle_ttl_ms, autopause_grace_period_ms, \
+                    policy, \
+                    CASE WHEN spec->>'hard_ttl_ms' IS NULL THEN NULL \
+                         ELSE ($6::bigint::numeric + (spec->>'hard_ttl_ms')::numeric) END AS hard_num, \
+                    CASE WHEN COALESCE(spec->>'lease_ttl_ms', spec->>'hard_ttl_ms') IS NULL THEN NULL \
+                         ELSE ($6::bigint::numeric + COALESCE(spec->>'lease_ttl_ms', spec->>'hard_ttl_ms')::numeric) END AS exp_num \
+             FROM mabox_sandboxes \
+             WHERE tenant_id = $1 \
+               AND sandbox_id = $2 \
+               AND checkpoint IS NOT NULL \
+               AND NOT EXISTS (\
+                   SELECT 1 FROM mabox_idempotency_keys \
+                   WHERE tenant_id = $3 AND idempotency_key = $5\
+               ) \
+               AND NOT EXISTS (\
+                   SELECT 1 FROM mabox_sandboxes \
+                   WHERE sandbox_id = $4\
+               )\
+         ), seqs AS MATERIALIZED (\
+             SELECT nextval('mabox_control_seq') AS op_seq, \
+                    nextval('mabox_control_seq') AS audit_seq, \
+                    nextval('mabox_order_seq') AS ord, \
+                    nextval('mabox_revision_seq') AS rev, \
+                    s.spec, \
+                    s.runtime_generation + 1 AS child_gen, \
+                    s.checkpoint, \
+                    s.exp_num::bigint AS lease_expires, \
+                    s.hard_num::bigint AS lease_hard, \
+                    s.lease_renewal_window_ms, \
+                    s.autopause_enabled, \
+                    s.autopause_idle_ttl_ms, \
+                    s.autopause_grace_period_ms, \
+                    CASE \
+                        WHEN NOT s.autopause_enabled THEN NULL \
+                        WHEN ($6::bigint::numeric + s.autopause_idle_ttl_ms::numeric) > 9223372036854775807 THEN NULL \
+                        ELSE $6::bigint + s.autopause_idle_ttl_ms \
+                    END AS autopause_due, \
+                    s.policy \
+             FROM src s \
+             WHERE (s.hard_num IS NULL OR s.hard_num <= 9223372036854775807) \
+               AND (s.exp_num IS NULL OR s.exp_num <= 9223372036854775807)\
+         ), ins_idem AS (\
+             INSERT INTO mabox_idempotency_keys (\
+                 tenant_id, idempotency_key, operation_id, insert_order\
+             ) \
+             SELECT $3, $5, 'op-' || s.op_seq::text, s.ord \
+             FROM seqs s\
+         ), ins_sb AS (\
+             INSERT INTO mabox_sandboxes (\
+                 tenant_id, sandbox_id, spec, desired, observed, runtime_generation, \
+                 fence_token, assigned_node, checkpoint, lease_expires_at_unix_ms, \
+                 lease_hard_deadline_unix_ms, lease_renewal_window_ms, revision, \
+                 autopause_enabled, autopause_idle_ttl_ms, autopause_grace_period_ms, \
+                 autopause_due_at_unix_ms, policy, last_activity_unix_ms, insert_order\
+             ) \
+             SELECT $3, $4, s.spec, 'Running', 'Creating', s.child_gen, \
+                    0, NULL, s.checkpoint, s.lease_expires, \
+                    s.lease_hard, s.lease_renewal_window_ms, 1, \
+                    s.autopause_enabled, s.autopause_idle_ttl_ms, s.autopause_grace_period_ms, \
+                    s.autopause_due, s.policy, $6, s.ord \
+             FROM seqs s \
+             RETURNING {SELECT_SANDBOX_COLS}\
+         ), ins_op AS (\
+             INSERT INTO mabox_operations (\
+                 operation_id, kind, tenant_id, sandbox_id, phase, \
+                 generation, fence_token, command, error, insert_order\
+             ) \
+             SELECT 'op-' || s.op_seq::text, 'Fork', $3, $4, 'Succeeded', \
+                    s.child_gen, 0, NULL, NULL, s.ord \
+             FROM seqs s\
+         ), ins_audit AS (\
+             INSERT INTO mabox_audit_events (\
+                 event_id, at_unix_ms, tenant_id, sandbox_id, \
+                 action, actor, operation_id, details, insert_order\
+             ) \
+             SELECT 'audit-' || s.audit_seq::text, $7, $3, $4, \
+                    'operation.fork.requested', 'control-plane', \
+                    'op-' || s.op_seq::text, '{{\"phase\":\"Succeeded\"}}'::jsonb, s.ord \
+             FROM seqs s\
+         ) \
+         SELECT 'op-' || s.op_seq::text, \
+                b.tenant_id, b.sandbox_id, b.spec, b.desired, b.observed, b.runtime_generation, \
+                b.fence_token, b.assigned_node, b.checkpoint, b.lease_expires_at_unix_ms, \
+                b.lease_hard_deadline_unix_ms, b.lease_renewal_window_ms, b.revision, \
+                b.policy, b.last_activity_unix_ms \
+         FROM seqs s \
+         INNER JOIN ins_sb b ON TRUE"
+    );
+    let cte_stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+
     for _attempt in 0..2 {
-        let tx = client.transaction().await.map_err(backend_err)?;
-        if let Some(op_id) = fetch_idempotency(&tx, &child.tenant, &idempotency_key.0).await? {
-            let operation = fetch_operation(&tx, &op_id).await?.ok_or_else(|| {
+        match client
+            .query_opt(
+                &cte_stmt,
+                &[
+                    &src_tenant,
+                    &src_sandbox,
+                    &child_tenant,
+                    &child_name,
+                    &idem_key,
+                    &now_i64,
+                    &audit_at,
+                ],
+            )
+            .await
+        {
+            Ok(Some(row)) => {
+                let operation_id: String = row.try_get(0).map_err(backend_err)?;
+                let child_record = decode_sandbox(&row, 1)?;
+                let generation = child_record.runtime_generation;
+                let public_sandbox = child_record.to_public()?;
+                let operation = Operation {
+                    id: operation_id.clone(),
+                    kind: OperationKind::Fork,
+                    sandbox: child.clone(),
+                    phase: OperationPhase::Succeeded,
+                    generation,
+                    fence_token: 0,
+                    error: None,
+                };
+                return Ok(OperationRef {
+                    operation_id,
+                    sandbox: public_sandbox,
+                    operation,
+                    command: None,
+                    replayed: false,
+                });
+            }
+            Ok(None) => {}
+            Err(error)
+                if is_sandbox_unique_violation(&error)
+                    || is_unique_violation(&error, "mabox_idempotency_keys_pkey") => {}
+            Err(error) => return Err(ControlError::Store(backend_err(error))),
+        }
+
+        if let Some(op_id) = fetch_idempotency(client, child_tenant, idem_key).await? {
+            let operation = fetch_operation(client, &op_id).await?.ok_or_else(|| {
                 ControlError::InvalidNodeState("fork idempotency record has no operation".into())
             })?;
-            let sandbox = fetch_sandbox(&tx, child).await?.ok_or_else(|| {
+            let sandbox = fetch_sandbox(client, child).await?.ok_or_else(|| {
                 ControlError::InvalidNodeState("fork idempotency record has no sandbox".into())
             })?;
             let op_ref = build_replay_op_ref(&operation, &sandbox)?;
-            bump_revision(&tx).await?;
-            tx.commit().await.map_err(backend_err)?;
+            bump_revision(client).await?;
             return Ok(op_ref);
         }
 
-        let child_name = child.sandbox.as_str();
-        let exists_stmt = tx
+        let exists_stmt = client
             .prepare_cached("SELECT 1 FROM mabox_sandboxes WHERE sandbox_id = $1")
             .await
             .map_err(backend_err)?;
-        if tx
+        if client
             .query_opt(&exists_stmt, &[&child_name])
             .await
             .map_err(backend_err)?
@@ -1372,130 +1555,81 @@ pub(crate) async fn op_fork(
             return Err(ControlError::AlreadyExists(child.clone()));
         }
 
-        let source_record = fetch_sandbox(&tx, source)
+        let source_record = fetch_sandbox(client, source)
             .await?
             .ok_or_else(|| ControlError::NotFound(source.clone()))?;
-        let checkpoint = source_record
-            .checkpoint
-            .clone()
-            .ok_or_else(|| ControlError::MissingCheckpoint(source.clone()))?;
-
-        let mut child_record = source_record;
-        child.tenant.clone_into(&mut child_record.tenant);
-        child_name.clone_into(&mut child_record.sandbox);
-        child_record.observed = SandboxStateWire::Creating;
-        child_record.desired = DesiredState::Running;
-        child_record.runtime_generation = child_record.runtime_generation.saturating_add(1);
-        child_record.fence_token = 0;
-        child_record.assigned_node = None;
-        child_record.revision = 1;
-        child_record.checkpoint = Some(checkpoint);
-        child_record.lease = LeaseRecord::from_spec(&child_record.spec.to_spec()?, now_unix_ms);
-        child_record.last_activity_unix_ms = now_unix_ms;
-        let public_sandbox = child_record.to_public()?;
-
-        let (op_seq, audit_seq, order) = next_two_seqs_order_rev(&tx).await?;
-        let operation_id = format!("op-{op_seq}");
-        let operation = PersistedOperation {
-            id: operation_id.clone(),
-            kind: OperationKind::Fork,
-            tenant: child.tenant.clone(),
-            sandbox: child_name.to_owned(),
-            phase: OperationPhase::Succeeded,
-            generation: child_record.runtime_generation,
-            fence_token: 0,
-            command: None,
-            error: None,
-        };
-        let public_operation = operation.to_public()?;
-        let audit = make_op_requested_audit(audit_seq, &operation);
-
-        if !insert_idempotency(&tx, &child.tenant, &idempotency_key.0, &operation_id, order).await?
-        {
-            drop(tx);
-            continue;
+        if source_record.checkpoint.is_none() {
+            return Err(ControlError::MissingCheckpoint(source.clone()));
         }
-        insert_sandbox_raw(&tx, order, &child_record).await?;
-        insert_operation(&tx, order, &operation).await?;
-        insert_audit_event(&tx, order, &audit).await?;
-        tx.commit().await.map_err(backend_err)?;
-        return Ok(OperationRef {
-            operation_id,
-            sandbox: public_sandbox,
-            operation: public_operation,
-            command: None,
-            replayed: false,
-        });
+
+        // Only reachable when source TTL + now overflows PostgreSQL BIGINT;
+        // surface the exact BIGINT validation error.
+        let lease = LeaseRecord::from_spec(&source_record.spec.to_spec()?, now_unix_ms);
+        if let Some(exp) = lease.expires_at_unix_ms {
+            u64_to_i64(exp, "lease.expires_at_unix_ms")?;
+        }
+        if let Some(hard) = lease.hard_deadline_unix_ms {
+            u64_to_i64(hard, "lease.hard_deadline_unix_ms")?;
+        }
     }
+
     Err(ControlError::Store(StoreError::Conflict))
 }
 
 pub(crate) async fn op_reconcile_node_restart(
-    client: &mut Client,
+    client: &Client,
     node: &NodeId,
 ) -> Result<u64, ControlError> {
-    let tx = client.transaction().await.map_err(backend_err)?;
     let node_id = node.0.as_str();
-    let sb_stmt = tx
+    let err_msg = "node agent restarted before runtime reattach";
+    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_details = json!({"phase": OperationPhase::Failed, "error": err_msg});
+    let stmt = client
         .prepare_cached(
-            "UPDATE mabox_sandboxes \
-             SET observed = 'Failed', desired = 'Stopped', assigned_node = NULL, \
-                 runtime_generation = runtime_generation + 1, \
-                 fence_token = fence_token + 1, \
-                 revision = revision + 1, \
-                 autopause_due_at_unix_ms = NULL \
-             WHERE assigned_node = $1 AND observed NOT IN ('Stopped', 'Failed') \
-             RETURNING tenant_id, sandbox_id",
+            "WITH updated_sb AS (\
+                 UPDATE mabox_sandboxes \
+                 SET observed = 'Failed', \
+                     desired = 'Stopped', \
+                     assigned_node = NULL, \
+                     runtime_generation = runtime_generation + 1, \
+                     fence_token = fence_token + 1, \
+                     revision = revision + 1, \
+                     autopause_due_at_unix_ms = NULL \
+                 WHERE assigned_node = $1 \
+                   AND observed NOT IN ('Stopped', 'Failed') \
+                 RETURNING tenant_id, sandbox_id\
+             ), updated_ops AS (\
+                 UPDATE mabox_operations o \
+                 SET phase = 'Failed', error = $2 \
+                 FROM updated_sb s \
+                 WHERE o.tenant_id = s.tenant_id \
+                   AND o.sandbox_id = s.sandbox_id \
+                   AND o.phase IN ('Pending', 'Running') \
+                 RETURNING o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.insert_order\
+             ), ordered_ops AS MATERIALIZED (\
+                 SELECT operation_id, kind, tenant_id, sandbox_id \
+                 FROM updated_ops \
+                 ORDER BY insert_order ASC\
+             ), ins_audits AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                        $3, o.tenant_id, o.sandbox_id, \
+                        'operation.' || lower(o.kind) || '.transitioned', \
+                        'control-plane', o.operation_id, $4, nextval('mabox_order_seq') \
+                 FROM ordered_ops o\
+             ) \
+             SELECT (SELECT count(*)::bigint FROM updated_sb), nextval('mabox_revision_seq')",
         )
         .await
         .map_err(backend_err)?;
-    let affected_rows = tx.query(&sb_stmt, &[&node_id]).await.map_err(backend_err)?;
-    let affected = affected_rows.len() as u64;
-
-    if !affected_rows.is_empty() {
-        let affected_tenants = affected_rows
-            .iter()
-            .map(|row| row.try_get::<_, String>(0).map_err(backend_err))
-            .collect::<Result<Vec<_>, _>>()?;
-        let affected_sandboxes = affected_rows
-            .iter()
-            .map(|row| row.try_get::<_, String>(1).map_err(backend_err))
-            .collect::<Result<Vec<_>, _>>()?;
-        let err_msg = "node agent restarted before runtime reattach";
-        let op_sql = format!(
-            "WITH target_ops AS (\
-                 SELECT o.operation_id, o.insert_order \
-                 FROM mabox_operations o \
-                 INNER JOIN unnest($1::text[], $2::text[]) AS t(tenant_id, sandbox_id) \
-                     ON o.tenant_id = t.tenant_id AND o.sandbox_id = t.sandbox_id \
-                 WHERE o.phase IN ('Pending', 'Running')\
-             ), updated AS (\
-                 UPDATE mabox_operations o \
-                 SET phase = 'Failed', error = $3 \
-                 FROM target_ops t \
-                 WHERE o.operation_id = t.operation_id \
-                 RETURNING o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.phase, \
-                           o.generation, o.fence_token, o.command, o.error, o.insert_order\
-             ) \
-             SELECT {SELECT_OPERATION_COLS} FROM updated ORDER BY insert_order ASC"
-        );
-        let op_stmt = tx.prepare_cached(&op_sql).await.map_err(backend_err)?;
-        let updated_ops = tx
-            .query(
-                &op_stmt,
-                &[&affected_tenants, &affected_sandboxes, &err_msg],
-            )
-            .await
-            .map_err(backend_err)?;
-        for row in &updated_ops {
-            let operation = decode_operation(row, 0)?;
-            let (audit_seq, order) = next_seq_and_order(&tx).await?;
-            let audit = make_op_transitioned_audit(audit_seq, &operation);
-            insert_audit_event(&tx, order, &audit).await?;
-        }
-    }
-
-    bump_revision(&tx).await?;
-    tx.commit().await.map_err(backend_err)?;
-    Ok(affected)
+    let row = client
+        .query_one(&stmt, &[&node_id, &err_msg, &audit_at, &audit_details])
+        .await
+        .map_err(backend_err)?;
+    let affected = row.try_get::<_, i64>(0).map_err(backend_err)?;
+    u64::try_from(affected)
+        .map_err(|_| ControlError::Store(StoreError::Backend("negative reconcile count".into())))
 }

@@ -637,3 +637,45 @@ fn lsm_store_save_and_commit_support_migration_and_sync_durability() {
     store.commit(&exported, &next).expect("valid commit");
     assert_eq!(store.load().expect("after commit"), next);
 }
+
+#[test]
+fn lsm_store_sync_data_group_commit_recovers_all_parallel_writes() {
+    let dir = TempDir::new("group-commit");
+    let store = LsmStore::open_with_durability(&dir.path, LsmDurability::SyncData)
+        .expect("open sync-data lsm");
+    let workers = 8_usize;
+    let per_worker = 12_usize;
+
+    thread::scope(|scope| {
+        for worker in 0..workers {
+            let store = store.clone();
+            scope.spawn(move || {
+                let policy = SandboxPolicy::default();
+                for idx in 0..per_worker {
+                    let name = format!("gc-w{worker}-s{idx}");
+                    let sb = key("tenant-gc", &name);
+                    store
+                        .create_with_policy(
+                            &CreateRequest {
+                                key: sb,
+                                spec: spec_with_leases(None, None),
+                                idempotency_key: IdempotencyKey::new(format!("idem-{name}"))
+                                    .expect("idem"),
+                                now_unix_ms: 10_000 + (worker * per_worker + idx) as u64,
+                            },
+                            &policy,
+                        )
+                        .expect("group-commit create");
+                }
+            });
+        }
+    });
+
+    drop(store);
+    let reopened = LsmStore::open_with_durability(&dir.path, LsmDurability::SyncData)
+        .expect("reopen group-commit lsm");
+    let recovered = reopened.load().expect("load recovered");
+    assert_eq!(recovered.sandboxes.len(), workers * per_worker);
+    assert_eq!(recovered.operations.len(), workers * per_worker);
+    assert_eq!(recovered.audit_events.len(), workers * per_worker);
+}

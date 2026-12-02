@@ -68,6 +68,57 @@ export interface AuditEventView {
   detail: string;
 }
 
+export interface SandboxUsage {
+  tenant: string;
+  sandbox: string;
+  vcpu_count: number;
+  memory_mib: number;
+  active_seconds: number;
+  active_vcpu_seconds: number;
+  active_memory_gib_seconds: number;
+  paused_storage_bytes: number;
+  proxy_egress_bytes: number;
+}
+
+export interface TenantUsage {
+  tenant: string;
+  sandbox_count: number;
+  active_vcpu_seconds: number;
+  active_memory_gib_seconds: number;
+  paused_storage_bytes: number;
+  proxy_egress_bytes: number;
+  sandboxes: SandboxUsage[];
+}
+
+export interface MeteringReport {
+  from_unix_ms: number;
+  to_unix_ms: number;
+  tenants: TenantUsage[];
+  total_active_vcpu_seconds: number;
+  total_active_memory_gib_seconds: number;
+  total_paused_storage_bytes: number;
+  total_proxy_egress_bytes: number;
+}
+
+export interface DefragMigrationPlan {
+  tenant: string;
+  sandbox: string;
+  source_node: string;
+  target_node: string;
+  vcpu_count: number;
+  memory_mib: number;
+  current_revision: number;
+  current_generation: number;
+  current_fence_token: number;
+}
+
+export interface DefragExecutionReport {
+  planned: DefragMigrationPlan[];
+  paused_operations: string[];
+  restored_operations: string[];
+  drained_nodes: string[];
+}
+
 export interface MaboxClientOptions {
   /** Base URL of `mabox-control-server` (e.g. `http://127.0.0.1:8080`). */
   endpoint: string;
@@ -343,6 +394,44 @@ export class MaboxClient {
   async auditEvents(): Promise<AuditEventView[]> {
     const res = await this.request<{ events: AuditEventView[] }>("GET", "/v1/audit");
     return res.events;
+  }
+
+  async meteringUsage(options?: {
+    tenant?: string;
+    fromUnixMs?: number;
+    toUnixMs?: number;
+  }): Promise<MeteringReport> {
+    const params = new URLSearchParams();
+    if (options?.tenant !== undefined) {
+      params.set("tenant", options.tenant);
+    }
+    if (options?.fromUnixMs !== undefined) {
+      params.set("from_unix_ms", String(options.fromUnixMs));
+    }
+    if (options?.toUnixMs !== undefined) {
+      params.set("to_unix_ms", String(options.toUnixMs));
+    }
+    const qs = params.toString();
+    const path = qs.length > 0 ? `/v1/metering/usage?${qs}` : "/v1/metering/usage";
+    return this.request<MeteringReport>("GET", path);
+  }
+
+  async defragNodes(options?: {
+    dryRun?: boolean;
+    maxSourceUtilizationPct?: number;
+    maxMigrations?: number;
+  }): Promise<DefragExecutionReport> {
+    const payload: Record<string, unknown> = {};
+    if (options?.dryRun !== undefined) {
+      payload.dry_run = options.dryRun;
+    }
+    if (options?.maxSourceUtilizationPct !== undefined) {
+      payload.max_source_utilization_pct = options.maxSourceUtilizationPct;
+    }
+    if (options?.maxMigrations !== undefined) {
+      payload.max_migrations = options.maxMigrations;
+    }
+    return this.request<DefragExecutionReport>("POST", "/v1/nodes/defrag", payload);
   }
 }
 

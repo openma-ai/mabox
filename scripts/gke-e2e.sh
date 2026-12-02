@@ -143,7 +143,7 @@ summarize_checkpoints() {
         python3 scripts/summarize-checkpoint-timings.py "$timing_log" \
             >"$evidence_dir/checkpoint-timing-summary${suffix}.json"
     fi
-    grep -h "mabox_checkpoint_storage\|mabox_uffd_stats\|mabox_proxy_stats" "${logs[@]}" \
+    grep -h "mabox_checkpoint_storage\|mabox_uffd_stats\|mabox_proxy_stats\|mabox_disk_clone\|mabox_lazy_memory_stats" "${logs[@]}" \
         >"$evidence_dir/checkpoint-storage${suffix}.log" 2>/dev/null || true
 }
 
@@ -371,26 +371,105 @@ if [[ -n "$node_boot_args" ]]; then
     helm_args+=(--set-string "node.bootArgs=$node_boot_args")
 fi
 # Emit checkpoint phase timings from the worker while preserving the cloud
-# profile's Wave 3/4 cost-efficiency and UFFD env defaults (Helm
-# `--set node.env[0]` replaces the array from values.cloud.yaml).
+# profile's Wave 3/4/5/6 cost-efficiency, strict-1:1, and UFFD env defaults
+# (Helm `--set-json node.env=...` replaces the array atomically).
 evict_on_pause="${MABOX_EVICT_ON_PAUSE:-true}"
 incremental_snapshots="${MABOX_INCREMENTAL_SNAPSHOTS:-true}"
 uffd_lazy_memory="${MABOX_UFFD_LAZY_MEMORY:-true}"
+chunked_lazy_memory="${MABOX_CHUNKED_LAZY_MEMORY:-true}"
+remote_prefetch_chunks="${MABOX_REMOTE_PREFETCH_CHUNKS:-2}"
 e2e_oracle="${MABOX_E2E_ORACLE:-true}"
+golden_bench="${MABOX_E2E_GOLDEN_BENCH:-true}"
+xfs_loopback="${MABOX_GKE_XFS_LOOPBACK:-false}"
+scheduler_strategy="${MABOX_SCHEDULER_STRATEGY:-most_loaded}"
 compression_min_bytes="${MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES:-4096}"
 idle_poll_max_ms="${MABOX_CONTROL_IDLE_POLL_MAX_MS:-5000}"
 long_poll_ms="${MABOX_CONTROL_LONG_POLL_MS:-25000}"
 max_memory_layers="${MABOX_MAX_MEMORY_LAYERS:-8}"
-cpu_overcommit_ratio="${MABOX_CPU_OVERCOMMIT_RATIO:-4.0}"
-memory_overcommit_ratio="${MABOX_MEMORY_OVERCOMMIT_RATIO:-2.0}"
+cpu_overcommit_ratio="${MABOX_CPU_OVERCOMMIT_RATIO:-1.0}"
+memory_overcommit_ratio="${MABOX_MEMORY_OVERCOMMIT_RATIO:-1.0}"
 memory_reserve_mib="${MABOX_MEMORY_RESERVE_MIB:-512}"
 memory_max_util_pct="${MABOX_MEMORY_MAX_UTILIZATION_PCT:-85}"
 balloon_reclaim_pct="${MABOX_BALLOON_RECLAIM_THRESHOLD_PCT:-75}"
+
+if [[ "$xfs_loopback" == true ]]; then
+    # GKE UBUNTU_CONTAINERD root disks default to ext4 (which lacks FICLONE).
+    # Provision a 4 GiB sparse XFS (reflink=1,crc=1) loopback mount on every
+    # KVM worker node at /var/lib/mabox-xfs so FICLONE CoW disk cloning runs on
+    # real Linux XFS during E2E validation without needing 375 GiB Local SSDs.
+    for node_name in "${node_ids[@]}"; do
+        xfs_job="${release}-xfs-init-$(printf '%s' "$node_name" | tr -cd 'a-z0-9' | tail -c 12)"
+        kubectl delete job "$xfs_job" --namespace "$namespace" --ignore-not-found >/dev/null 2>&1 || true
+        kubectl apply --namespace "$namespace" -f - <<EOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${xfs_job}
+  labels:
+    app.kubernetes.io/instance: ${release}
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      nodeName: ${node_name}
+      hostPID: true
+      containers:
+        - name: xfs-setup
+          image: ubuntu:24.04
+          securityContext:
+            privileged: true
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              export DEBIAN_FRONTEND=noninteractive
+              if ! command -v mkfs.xfs >/dev/null 2>&1; then
+                apt-get update -qq && apt-get install -y -qq xfsprogs util-linux >/dev/null
+              fi
+              nsenter -t 1 -m -- mkdir -p /var/lib/mabox-xfs
+              if ! nsenter -t 1 -m -- mountpoint -q /var/lib/mabox-xfs; then
+                nsenter -t 1 -m -- truncate -s 4G /var/lib/mabox-xfs.img
+                mkfs.xfs -f -m reflink=1,crc=1 /host/var/lib/mabox-xfs.img
+                nsenter -t 1 -m -- mount -o loop /var/lib/mabox-xfs.img /var/lib/mabox-xfs
+              fi
+              nsenter -t 1 -m -- df -T /var/lib/mabox-xfs
+          volumeMounts:
+            - name: host-var-lib
+              mountPath: /host/var/lib
+      volumes:
+        - name: host-var-lib
+          hostPath:
+            path: /var/lib
+            type: Directory
+EOF
+        kubectl wait --for=condition=complete job/"$xfs_job" --namespace "$namespace" --timeout=3m
+        kubectl logs job/"$xfs_job" --namespace "$namespace" >"$evidence_dir/xfs-setup-${node_name}.log" 2>&1 || true
+    done
+    helm_args+=(
+        --set node.localStorage.enabled=true
+        --set-string node.localStorage.hostPath=/var/lib/mabox-xfs
+        --set-string node.localStorage.type=DirectoryOrCreate
+    )
+fi
+
+control_env_json="$(python3 - "$scheduler_strategy" <<'PY'
+import json, sys
+print(json.dumps([
+    {"name": "MABOX_HEARTBEAT_WRITE_INTERVAL_MS", "value": "15000"},
+    {"name": "MABOX_REAPER_INTERVAL_MS", "value": "5000"},
+    {"name": "MABOX_SCHEDULER_STRATEGY", "value": sys.argv[1]},
+]))
+PY
+)"
+helm_args+=(--set-json "control.env=${control_env_json}")
+
 node_env_entries=(
     "MABOX_CHECKPOINT_TIMING=1"
     "MABOX_EVICT_ON_PAUSE=${evict_on_pause}"
     "MABOX_INCREMENTAL_SNAPSHOTS=${incremental_snapshots}"
     "MABOX_UFFD_LAZY_MEMORY=${uffd_lazy_memory}"
+    "MABOX_CHUNKED_LAZY_MEMORY=${chunked_lazy_memory}"
+    "MABOX_REMOTE_PREFETCH_CHUNKS=${remote_prefetch_chunks}"
     "MABOX_MAX_MEMORY_LAYERS=${max_memory_layers}"
     "MABOX_CPU_OVERCOMMIT_RATIO=${cpu_overcommit_ratio}"
     "MABOX_MEMORY_OVERCOMMIT_RATIO=${memory_overcommit_ratio}"
@@ -432,7 +511,13 @@ Path("$evidence_dir/benchmark-config.json").write_text(
             "evict_on_pause": "$evict_on_pause" == "true",
             "incremental_snapshots": "$incremental_snapshots" == "true",
             "uffd_lazy_memory": "$uffd_lazy_memory" == "true",
+            "chunked_lazy_memory": "$chunked_lazy_memory" == "true",
+            "xfs_loopback": "$xfs_loopback" == "true",
+            "scheduler_strategy": "$scheduler_strategy",
+            "cpu_overcommit_ratio": float("$cpu_overcommit_ratio"),
+            "memory_overcommit_ratio": float("$memory_overcommit_ratio"),
             "e2e_oracle": "$e2e_oracle" == "true",
+            "golden_bench": "$golden_bench" == "true",
             "compression_min_bytes": int("$compression_min_bytes"),
             "long_poll_ms": int("$long_poll_ms"),
             "precompress_import": "$precompress_import" == "true",
@@ -968,6 +1053,161 @@ PY
     wait_observed "$child" Stopped >"$evidence_dir/stopped-$child.json"
 done
 
+# Wave 6 Live Verification:
+# 1) Verify per-second tenant metering (GET /v1/metering/usage) and defrag dry-run (POST /v1/nodes/defrag)
+# 2) Run `mabox-node-agent bake-golden` live on the worker pod, upgrade profilesJson with the baked default
+#    Golden Snapshot, and benchmark Golden-Snapshot UFFD + FICLONE launch vs cold-boot (plus cold-cache
+#    remote GCS Range-GET lazy UFFD restore!).
+if [[ "$e2e_oracle" == true ]]; then
+    curl --connect-timeout 5 --max-time 15 -fsS "${api_headers[@]}" \
+        "http://127.0.0.1:18080/v1/metering/usage?tenant=${tenant}" \
+        >"$evidence_dir/metering-usage.json"
+    python3 - "$evidence_dir/metering-usage.json" "$tenant" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+tenant = sys.argv[2]
+assert report["total_active_vcpu_seconds"] > 0.0, report
+assert report["total_active_memory_gib_seconds"] > 0.0, report
+tenants = {t["tenant"]: t for t in report["tenants"]}
+assert tenant in tenants and tenants[tenant]["sandbox_count"] >= 2, report
+PY
+    post_json /v1/nodes/defrag '{"dry_run":true}' >"$evidence_dir/defrag-dry-run.json"
+    python3 - "$evidence_dir/defrag-dry-run.json" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "planned" in report and "drained_nodes" in report, report
+PY
+fi
+
+if [[ "$golden_bench" == true ]]; then
+    worker_pod="$(kubectl get pods --namespace "$namespace" \
+        -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=node" \
+        --field-selector "spec.nodeName=$source_node" \
+        -o jsonpath='{.items[0].metadata.name}')"
+    [[ -n "$worker_pod" ]] || { echo "worker pod not found for golden bake" >&2; exit 1; }
+
+    # Capture logs from Phase 1 before rolling node pods with the baked Golden Snapshot profile.
+    kubectl logs "$worker_pod" --namespace "$namespace" -c node --prefix --tail=-1 \
+        >"$evidence_dir/node-logs-phase1.txt" 2>&1 || true
+
+    # Bake default Golden Snapshot live on KVM Firecracker and upload chunked memory to GCS/S3!
+    kubectl exec --namespace "$namespace" "$worker_pod" -c node -- \
+        mabox-node-agent bake-golden \
+        --profile default \
+        --vcpu 1 \
+        --memory-mib 256 \
+        --sandbox-id "golden-default-e2e" \
+        --checkpoint-id "golden-v1-$(date +%s)" \
+        --warmup-cmd "printf mabox-golden-baked > /tmp/mabox-golden-marker" \
+        >"$evidence_dir/golden-bake.json"
+    profiles_json_str="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["cold_boot_ready_ms"] > 0; print(json.dumps(d["profiles_json"]))' "$evidence_dir/golden-bake.json")"
+
+    # Roll out baked default profile to control + node pods.
+    helm "${helm_args[@]}" \
+        --set-string "profilesJson=${profiles_json_str}" \
+        --wait --timeout 10m
+    kubectl rollout status deployment/"$release-control" --namespace "$namespace" --timeout=5m
+    kubectl rollout status daemonset/"$release-node" --namespace "$namespace" --timeout=5m
+
+    # Re-establish port-forward after control rollout.
+    if [[ -n "$port_forward_pid" ]]; then
+        kill "$port_forward_pid" 2>/dev/null || true
+        wait "$port_forward_pid" 2>/dev/null || true
+    fi
+    kubectl port-forward --namespace "$namespace" service/"$release-control" 18080:8080 \
+        >"$evidence_dir/port-forward.log" 2>&1 &
+    port_forward_pid=$!
+    for _ in {1..30}; do
+        if curl --connect-timeout 5 --max-time 15 -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
+            break
+        fi
+        sleep 2
+    done
+    wait_node_registered "$source_node"
+
+    # Benchmark 1: Warm-cache Golden Snapshot launches (3 samples) + Oracle verification of baked marker!
+    for g_idx in 1 2 3; do
+        gsb="golden-warm-${g_idx}-$(date +%s)"
+        g_now_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+        g_create="$(python3 - "$tenant" "$gsb" "$g_now_ms" <<'PY'
+import json, sys
+print(json.dumps({"op":"create", "tenant":sys.argv[1], "sandbox":sys.argv[2],
+    "spec":{"image_ref":"/rootfs.ext4", "vcpu_count":1, "memory_mib":256,
+            "hard_ttl_ms":3600000, "lease_ttl_ms":120000, "renewal_window_ms":30000},
+    "idempotency_key":"create-" + sys.argv[2], "now_unix_ms":int(sys.argv[3])}))
+PY
+)"
+        g_created="$(post_json /v1/command "$g_create")"
+        g_rev="$(printf '%s' "$g_created" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sandbox"]["revision"])')"
+        g_assign="$(python3 - "$tenant" "$gsb" "$g_rev" <<'PY'
+import json, sys
+print(json.dumps({"op":"assign", "tenant":sys.argv[1], "sandbox":sys.argv[2],
+    "node_id":"auto", "expected_revision":int(sys.argv[3]),
+    "idempotency_key":"assign-" + sys.argv[2]}))
+PY
+)"
+        post_json /v1/command "$g_assign" >"$evidence_dir/golden-warm-${g_idx}-assign.json"
+        wait_observed "$gsb" Running >"$evidence_dir/golden-warm-${g_idx}-running.json"
+        g_out="$(run_guest_exec "$gsb" "$oracle_req_id" "golden-verify-${g_idx}-${gsb}" \
+            'cat /tmp/mabox-golden-marker' "$evidence_dir/golden-warm-${g_idx}-exec.json")"
+        oracle_req_id=$((oracle_req_id + 1))
+        [[ "$g_out" == "mabox-golden-baked" ]] || { echo "GOLDEN SNAPSHOT ORACLE FAILED: got '$g_out'" >&2; exit 1; }
+        g_rev="$(state_record "$gsb" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+        g_destroy="$(python3 - "$tenant" "$gsb" "$g_rev" <<'PY'
+import json, sys
+print(json.dumps({"op":"destroy", "tenant":sys.argv[1], "sandbox":sys.argv[2],
+    "expected_revision":int(sys.argv[3]), "idempotency_key":"destroy-" + sys.argv[2]}))
+PY
+)"
+        post_json /v1/command "$g_destroy" >"$evidence_dir/golden-warm-${g_idx}-destroy.json"
+        wait_observed "$gsb" Stopped >"$evidence_dir/golden-warm-${g_idx}-stopped.json"
+    done
+
+    # Benchmark 2: Cold-node GCS HTTP Range-GET Lazy UFFD simulation!
+    # Clear local CAS objects on the worker pod so the next Golden Snapshot launch MUST fetch
+    # base memory lazily via GCS HTTP Range-GET (256 KiB chunks + SHA-256 verification).
+    worker_pod2="$(kubectl get pods --namespace "$namespace" \
+        -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=node" \
+        --field-selector "spec.nodeName=$source_node" \
+        -o jsonpath='{.items[0].metadata.name}')"
+    kubectl exec --namespace "$namespace" "$worker_pod2" -c node -- \
+        /bin/sh -ec 'rm -rf /var/lib/mabox/storage/objects/sha256/* /var/lib/mabox/storage/cache/hot/* /var/lib/mabox/storage/cache/warm/* /var/lib/mabox/storage/manifests/*'
+    csb="golden-cold-range-$(date +%s)"
+    c_now_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+    c_create="$(python3 - "$tenant" "$csb" "$c_now_ms" <<'PY'
+import json, sys
+print(json.dumps({"op":"create", "tenant":sys.argv[1], "sandbox":sys.argv[2],
+    "spec":{"image_ref":"/rootfs.ext4", "vcpu_count":1, "memory_mib":256,
+            "hard_ttl_ms":3600000, "lease_ttl_ms":120000, "renewal_window_ms":30000},
+    "idempotency_key":"create-" + sys.argv[2], "now_unix_ms":int(sys.argv[3])}))
+PY
+)"
+    c_created="$(post_json /v1/command "$c_create")"
+    c_rev="$(printf '%s' "$c_created" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sandbox"]["revision"])')"
+    c_assign="$(python3 - "$tenant" "$csb" "$c_rev" <<'PY'
+import json, sys
+print(json.dumps({"op":"assign", "tenant":sys.argv[1], "sandbox":sys.argv[2],
+    "node_id":"auto", "expected_revision":int(sys.argv[3]),
+    "idempotency_key":"assign-" + sys.argv[2]}))
+PY
+)"
+    post_json /v1/command "$c_assign" >"$evidence_dir/golden-cold-assign.json"
+    wait_observed "$csb" Running >"$evidence_dir/golden-cold-running.json"
+    c_out="$(run_guest_exec "$csb" "$oracle_req_id" "golden-cold-verify-${csb}" \
+        'cat /tmp/mabox-golden-marker' "$evidence_dir/golden-cold-exec.json")"
+    oracle_req_id=$((oracle_req_id + 1))
+    [[ "$c_out" == "mabox-golden-baked" ]] || { echo "COLD-NODE RANGE-GET GOLDEN ORACLE FAILED: got '$c_out'" >&2; exit 1; }
+    c_rev="$(state_record "$csb" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+    c_destroy="$(python3 - "$tenant" "$csb" "$c_rev" <<'PY'
+import json, sys
+print(json.dumps({"op":"destroy", "tenant":sys.argv[1], "sandbox":sys.argv[2],
+    "expected_revision":int(sys.argv[3]), "idempotency_key":"destroy-" + sys.argv[2]}))
+PY
+)"
+    post_json /v1/command "$c_destroy" >"$evidence_dir/golden-cold-destroy.json"
+    wait_observed "$csb" Stopped >"$evidence_dir/golden-cold-stopped.json"
+fi
+
 kubectl logs --namespace "$namespace" \
     -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=control" \
     --all-containers --prefix --tail=-1 \
@@ -976,6 +1216,11 @@ kubectl logs --namespace "$namespace" \
     -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=node" \
     --all-containers --prefix --tail=-1 \
     >"$evidence_dir/node-logs.txt" 2>&1 || true
-summarize_checkpoints "$evidence_dir/node-logs.txt"
+if [[ -f "$evidence_dir/node-logs-phase1.txt" ]]; then
+    cat "$evidence_dir/node-logs-phase1.txt" "$evidence_dir/node-logs.txt" >"$evidence_dir/node-logs-combined.txt"
+    summarize_checkpoints "$evidence_dir/node-logs-combined.txt"
+else
+    summarize_checkpoints "$evidence_dir/node-logs.txt"
+fi
 
 echo "GKE E2E passed. Evidence: $evidence_dir"

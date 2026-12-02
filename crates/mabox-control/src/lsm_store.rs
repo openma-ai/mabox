@@ -29,14 +29,16 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 use crate::{
-    AuditEvent, ControlError, ControlState, ControlStore, CreateRequest, DesiredState,
-    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeApplyRequest,
-    NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
-    NodeExecResult, NodeId, NodeSpec, OperationKind, OperationPhase, OperationRef,
-    PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
-    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, STATE_VERSION, SandboxKey,
-    SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError, command_is_valid_for_state,
-    requested_audit_action, transitioned_audit_action, unix_now_ms,
+    AuditEvent, ControlError, ControlState, ControlStore, CreateRequest,
+    DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
+    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord,
+    METERING_STATE_TRANSITION_ACTION, NodeApplyRequest, NodeCommand, NodeCommandKind, NodeDispatch,
+    NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeId, NodeSpec, OperationKind,
+    OperationPhase, OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency,
+    PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, STATE_VERSION,
+    SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError,
+    command_is_valid_for_state, metering_state_transition_details, requested_audit_action,
+    transitioned_audit_action, unix_now_ms,
 };
 
 const IDEM_PENDING: u8 = 0;
@@ -1312,6 +1314,10 @@ impl LsmStore {
                         });
                     }
                     let mut updated = current.item.clone();
+                    if updated.fence_token > 0 {
+                        updated.runtime_generation = updated.runtime_generation.saturating_add(1);
+                    }
+                    updated.desired = DesiredState::Running;
                     updated.assigned_node = Some(node.0.clone());
                     updated.observed = SandboxStateWire::Creating;
                     updated.fence_token = updated.fence_token.saturating_add(1);
@@ -1638,11 +1644,26 @@ impl LsmStore {
     ///
     /// Returns [`ControlError`] on mismatched sandbox/operation, stale fence,
     /// or persistence failure.
-    #[allow(clippy::too_many_lines)]
     pub fn apply_node_event(
         &self,
         key: &SandboxKey,
         event: &NodeEvent,
+    ) -> Result<SandboxRecord, ControlError> {
+        self.apply_node_event_at(key, event, unix_now_ms())
+    }
+
+    /// Lock-free `apply_node_event` with an explicit audit timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on mismatched sandbox/operation, stale fence,
+    /// or persistence failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_node_event_at(
+        &self,
+        key: &SandboxKey,
+        event: &NodeEvent,
+        at_unix_ms: u64,
     ) -> Result<SandboxRecord, ControlError> {
         if event.sandbox != key.sandbox.as_str() {
             return Err(ControlError::InvalidNodeState(
@@ -1762,7 +1783,24 @@ impl LsmStore {
         let public = new_sb.item.to_public()?;
         let audit_seq = self.inner.alloc_seq();
         let order = self.inner.alloc_order();
-        let audit = make_op_transitioned_audit(audit_seq, &new_op.item);
+        let audit = make_op_transitioned_audit_at(audit_seq, &new_op.item, at_unix_ms);
+        let metering_audit = (old_sb.item.observed != new_sb.item.observed).then(|| {
+            let m_seq = self.inner.alloc_seq();
+            let m_order = self.inner.alloc_order();
+            let m_event = make_metering_state_transition_audit(
+                m_seq,
+                &new_op.item.tenant,
+                &new_op.item.sandbox,
+                Some(new_op.item.id.clone()),
+                new_sb.item.observed,
+                new_sb.item.spec.vcpu_count,
+                new_sb.item.spec.memory_mib,
+                new_sb.item.runtime_generation,
+                new_sb.item.fence_token,
+                at_unix_ms,
+            );
+            (m_order, m_event)
+        });
         let _ = self.inner.bump_store_revision();
 
         let mut batch = self.inner.new_batch();
@@ -1782,6 +1820,13 @@ impl LsmStore {
                 format_order_key(order),
                 encode_lsm_record(&audit)?,
             );
+            if let Some((m_order, ref m_event)) = metering_audit {
+                batch.insert(
+                    &self.inner.ks_audit_events,
+                    format_order_key(m_order),
+                    encode_lsm_record(m_event)?,
+                );
+            }
             self.inner.commit_batch(batch)
         })();
         if let Err(error) = persist_result {
@@ -1792,7 +1837,11 @@ impl LsmStore {
 
         self.inner.sync_autopause_index(key, &new_sb.item);
         self.inner.sync_running_op_index(&new_op.item);
-        self.inner.audit_events.pin().insert(order, Arc::new(audit));
+        let aud_g = self.inner.audit_events.pin();
+        aud_g.insert(order, Arc::new(audit));
+        if let Some((m_order, m_event)) = metering_audit {
+            aud_g.insert(m_order, Arc::new(m_event));
+        }
         Ok(public)
     }
 
@@ -2356,9 +2405,22 @@ impl LsmStore {
     /// # Errors
     ///
     /// Returns [`ControlError`] when LSM persistence fails.
-    #[allow(clippy::too_many_lines)]
     pub fn reconcile_node_restart(&self, node: &NodeId) -> Result<u64, ControlError> {
-        let candidate_keys: Vec<SandboxKey> = self
+        self.reconcile_node_restart_at(node, unix_now_ms())
+    }
+
+    /// Lock-free `reconcile_node_restart` with an explicit audit timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when LSM persistence fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn reconcile_node_restart_at(
+        &self,
+        node: &NodeId,
+        at_unix_ms: u64,
+    ) -> Result<u64, ControlError> {
+        let mut candidate_keys: Vec<(u64, SandboxKey)> = self
             .inner
             .sandboxes
             .pin()
@@ -2370,13 +2432,15 @@ impl LsmStore {
                         SandboxStateWire::Stopped | SandboxStateWire::Failed
                     )
             })
-            .map(|(k, _)| k.clone())
+            .map(|(k, entry)| (entry.order, k.clone()))
             .collect();
+        candidate_keys.sort_by_key(|(order, _)| *order);
 
         let mut affected = HashSet::new();
+        let mut metering_transitions = Vec::new();
         let mut batch = self.inner.new_batch();
         let sb_g = self.inner.sandboxes.pin();
-        for key in candidate_keys {
+        for (_, key) in candidate_keys {
             let compute = sb_g.compute(key.clone(), |entry| match entry {
                 Some((_, current))
                     if current.item.assigned_node.as_deref() == Some(node.0.as_str())
@@ -2404,6 +2468,14 @@ impl LsmStore {
                 let bytes = encode_lsm_record(new.1.as_ref())?;
                 batch.insert(&self.inner.ks_sandboxes, sandbox_storage_key(&key), bytes);
                 affected.insert((key.tenant.clone(), key.sandbox.as_str().to_owned()));
+                metering_transitions.push((
+                    new.1.item.tenant.clone(),
+                    new.1.item.sandbox.clone(),
+                    new.1.item.spec.vcpu_count,
+                    new.1.item.spec.memory_mib,
+                    new.1.item.runtime_generation,
+                    new.1.item.fence_token,
+                ));
             }
         }
         drop(sb_g);
@@ -2450,7 +2522,7 @@ impl LsmStore {
                     batch.insert(&self.inner.ks_operations, op_id.as_bytes(), op_bytes);
                     let audit_seq = self.inner.alloc_seq();
                     let audit_order = self.inner.alloc_order();
-                    let audit = make_op_transitioned_audit(audit_seq, &new.1.item);
+                    let audit = make_op_transitioned_audit_at(audit_seq, &new.1.item, at_unix_ms);
                     let aud_bytes = encode_lsm_record(&audit)?;
                     batch.insert(
                         &self.inner.ks_audit_events,
@@ -2460,11 +2532,150 @@ impl LsmStore {
                     aud_g.insert(audit_order, Arc::new(audit));
                 }
             }
+            for (tenant, sandbox, vcpu_count, memory_mib, generation, fence_token) in
+                metering_transitions
+            {
+                let audit_seq = self.inner.alloc_seq();
+                let audit_order = self.inner.alloc_order();
+                let audit = make_metering_state_transition_audit(
+                    audit_seq,
+                    &tenant,
+                    &sandbox,
+                    None,
+                    SandboxStateWire::Failed,
+                    vcpu_count,
+                    memory_mib,
+                    generation,
+                    fence_token,
+                    at_unix_ms,
+                );
+                let aud_bytes = encode_lsm_record(&audit)?;
+                batch.insert(
+                    &self.inner.ks_audit_events,
+                    format_order_key(audit_order),
+                    aud_bytes,
+                );
+                aud_g.insert(audit_order, Arc::new(audit));
+            }
         }
 
         let _ = self.inner.bump_store_revision();
         self.inner.commit_batch(batch)?;
         Ok(affected.len() as u64)
+    }
+
+    /// Lock-free `execute_defrag_step`: advances pending fenced defragmentation restores
+    /// and initiates pauses for newly planned low-utilization node migrations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when metadata cannot be read or committed.
+    #[allow(clippy::too_many_lines)]
+    pub fn execute_defrag_step(
+        &self,
+        config: &DefragConfig,
+        dry_run: bool,
+    ) -> Result<DefragExecutionReport, ControlError> {
+        let mut restored_operations = Vec::new();
+        let mut paused_operations = Vec::new();
+        let audit_at = if config.now_unix_ms > 0 {
+            config.now_unix_ms
+        } else {
+            unix_now_ms()
+        };
+
+        if !dry_run {
+            let state = self.load_state()?;
+            for pending in state.pending_defrag_restores()? {
+                if restored_operations.len() >= config.max_migrations {
+                    break;
+                }
+                match self.restore(
+                    &pending.key,
+                    &pending.target_node,
+                    pending.expected_revision,
+                    &pending.idempotency_key,
+                ) {
+                    Ok(cmd) => restored_operations.push(cmd.operation_id),
+                    Err(
+                        ControlError::RevisionConflict { .. }
+                        | ControlError::MissingCheckpoint(_)
+                        | ControlError::NodeNotFound(_)
+                        | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        let plan_state = self.load_state()?;
+        let remaining_budget = if dry_run {
+            config.max_migrations
+        } else {
+            config
+                .max_migrations
+                .saturating_sub(restored_operations.len())
+        };
+        let plan_cfg = DefragConfig {
+            max_migrations: remaining_budget,
+            ..*config
+        };
+        let planned = plan_state.plan_defrag(&plan_cfg);
+
+        if !dry_run {
+            for plan in &planned {
+                let key = SandboxKey::new(
+                    plan.tenant.clone(),
+                    mabox_core::SandboxId::new(plan.sandbox.clone())
+                        .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
+                )?;
+                let idem = IdempotencyKey::new(format!(
+                    "defrag-pause-{}-g{}",
+                    plan.sandbox, plan.current_generation
+                ))?;
+                let checkpoint_id =
+                    format!("defrag-g{}-{}", plan.current_generation, plan.target_node);
+                match self.request_node_command(
+                    &key,
+                    plan.current_revision,
+                    &idem,
+                    OperationKind::Snapshot,
+                    DesiredState::Paused,
+                    &NodeCommandKind::Snapshot { checkpoint_id },
+                ) {
+                    Ok(op) => {
+                        let op_id = op.operation_id.clone();
+                        self.record_audit(
+                            &plan.tenant,
+                            &plan.sandbox,
+                            DEFRAG_MIGRATION_PLANNED_ACTION,
+                            "control-plane",
+                            audit_at,
+                            Some(op_id.as_str()),
+                            &json!({
+                                "source_node": plan.source_node,
+                                "target_node": plan.target_node,
+                                "source_generation": plan.current_generation,
+                                "fence_token": plan.current_fence_token,
+                            }),
+                        )?;
+                        paused_operations.push(op_id);
+                    }
+                    Err(
+                        ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        let drained_nodes = self.load_state()?.drained_node_ids();
+        Ok(DefragExecutionReport {
+            planned,
+            paused_operations,
+            restored_operations,
+            drained_nodes,
+        })
     }
 
     /// Lock-free `reconcile_autopause`.
@@ -3273,6 +3484,14 @@ impl ControlStore for LsmStore {
         Self::reconcile_node_restart(self, node).map(Some)
     }
 
+    fn try_reconcile_node_restart_at(
+        &mut self,
+        node: &NodeId,
+        at_unix_ms: u64,
+    ) -> Result<Option<u64>, ControlError> {
+        Self::reconcile_node_restart_at(self, node, at_unix_ms).map(Some)
+    }
+
     fn try_assign_node(
         &mut self,
         key: &SandboxKey,
@@ -3289,6 +3508,15 @@ impl ControlStore for LsmStore {
         event: &NodeEvent,
     ) -> Result<Option<SandboxRecord>, ControlError> {
         Self::apply_node_event(self, key, event).map(Some)
+    }
+
+    fn try_apply_node_event_at(
+        &mut self,
+        key: &SandboxKey,
+        event: &NodeEvent,
+        at_unix_ms: u64,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        Self::apply_node_event_at(self, key, event, at_unix_ms).map(Some)
     }
 
     fn try_request_node_command(
@@ -3415,15 +3643,54 @@ fn make_op_requested_audit(seq: u64, operation: &PersistedOperation) -> AuditEve
 }
 
 fn make_op_transitioned_audit(seq: u64, operation: &PersistedOperation) -> AuditEvent {
+    make_op_transitioned_audit_at(seq, operation, unix_now_ms())
+}
+
+fn make_op_transitioned_audit_at(
+    seq: u64,
+    operation: &PersistedOperation,
+    at_unix_ms: u64,
+) -> AuditEvent {
     AuditEvent {
         event_id: format!("audit-{seq}"),
-        at_unix_ms: unix_now_ms(),
+        at_unix_ms,
         tenant: operation.tenant.clone(),
         sandbox: operation.sandbox.clone(),
         action: transitioned_audit_action(operation.kind),
         actor: "control-plane".into(),
         operation_id: Some(operation.id.clone()),
         details: json!({"phase": operation.phase, "error": operation.error}),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_metering_state_transition_audit(
+    seq: u64,
+    tenant: &str,
+    sandbox: &str,
+    operation_id: Option<String>,
+    observed: SandboxStateWire,
+    vcpu_count: u8,
+    memory_mib: u32,
+    generation: u64,
+    fence_token: u64,
+    at_unix_ms: u64,
+) -> AuditEvent {
+    AuditEvent {
+        event_id: format!("audit-{seq}"),
+        at_unix_ms,
+        tenant: tenant.to_owned(),
+        sandbox: sandbox.to_owned(),
+        action: METERING_STATE_TRANSITION_ACTION.to_owned(),
+        actor: "control-plane".into(),
+        operation_id,
+        details: metering_state_transition_details(
+            observed,
+            vcpu_count,
+            memory_mib,
+            generation,
+            fence_token,
+        ),
     }
 }
 

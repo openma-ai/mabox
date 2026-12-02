@@ -1,0 +1,256 @@
+# K8s-Free `0→N` Serverless Deployment Kit
+
+Deploy `mabox` on Google Cloud Platform with **zero Kubernetes control-plane overhead** and true pay-per-use compute economics. When no sandboxes are active, the control plane scales to zero on Cloud Run and the KVM worker fleet can scale down to `0` (Tier A) or `1` Spot seed host (Tier B).
+
+## Architecture Overview
+
+```text
+                       HTTPS / Internal Gateway
+                                  │
+                                  ▼
+           ┌────────────────────────────────────────────┐
+           │   Cloud Run: mabox-control-server          │
+           │   minScale: 0  maxScale: 10  (HTTP/1.1)    │
+           │   MABOX_DATABASE_SCHEMA=normalized         │
+           │   MABOX_SCHEDULER_STRATEGY=most_loaded     │
+           └───────────┬────────────────────┬───────────┘
+                       │                    │
+                       ▼                    ▼
+     ┌─────────────────────────┐  ┌──────────────────────────────────┐
+     │ Serverless PostgreSQL 17│  │ mabox-autoscaler (0→N loop)      │
+     │ Neon / Supabase /       │  │ MIN_NODES=0 (Tier A) or 1 (TierB)│
+     │ Cloud SQL / AlloyDB     │  │ Bin-packing + /v1/nodes/defrag   │
+     └─────────────────────────┘  └─────────────────┬────────────────┘
+                                                    │ GCE API (Spot / On-Demand)
+                                                    ▼
+           ┌────────────────────────────────────────────────────────┐
+           │ GCE KVM Worker Fleet (0→N)                             │
+           │ n4-highcpu-8 / c3-highcpu-8 (--enable-nested-virt)     │
+           │ or c3-standard-192-metal (native bare-metal KVM)       │
+           │ • Strict 1:1 non-overcommit (CPU=1.0, Memory=1.0)      │
+           │ • XFS reflink=1 (/var/lib/mabox) for FICLONE CoW       │
+           │ • Chunked Range-GET Lazy UFFD + SIGTERM 60s Spot drain │
+           └───────────────────────────┬────────────────────────────┘
+                                       │ Same-Region DirectPath / PGA ($0 egress)
+                                       ▼
+           ┌────────────────────────────────────────────────────────┐
+           │ Same-Region Google Cloud Storage (us-central1)         │
+           │ CAS blobs, Golden Snapshots, incremental checkpoints   │
+           │ Lifecycle: deploy/storage-lifecycle/gcs-lifecycle.json │
+           └────────────────────────────────────────────────────────┘
+```
+
+### Components
+
+1. **Control Plane ([`cloud-run-control.yaml`](./cloud-run-control.yaml))**:
+   Runs `mabox-control-server` on **Cloud Run** with `autoscaling.knative.dev/minScale: "0"` and `maxScale: "10"`. Because `mabox-control-server` is a stateless, lock-free `tokio` + `hyper` HTTP/1.1 server, multiple revisions/instances scale horizontally behind Cloud Run with `MABOX_DATABASE_SCHEMA=normalized` and `MABOX_SCHEDULER_STRATEGY=most_loaded` (bin-packing).
+2. **Metadata Database**:
+   Serverless **PostgreSQL 17** — [Neon](https://neon.tech), [Supabase](https://supabase.com), Cloud SQL (scale-to-zero / small shared-core instance), or AlloyDB. All control state, sandbox leases, operation queues, and per-second metering records live in normalized relational tables (`MABOX_DATABASE_SCHEMA=normalized`).
+3. **Object Storage**:
+   A **same-region Google Cloud Storage bucket** (e.g., `us-central1`) storing content-addressed memory/disk blobs, Golden Snapshots, and incremental checkpoints. Keeping the bucket in the exact same single region as the GCE worker fleet eliminates intra-region network egress fees. Enable **Private Google Access** (and DirectPath) on the worker subnet to avoid Cloud NAT data-processing fees, and apply [`deploy/storage-lifecycle/gcs-lifecycle.json`](../storage-lifecycle/gcs-lifecycle.json) to expire orphaned staging leases and tier cold CAS blobs.
+4. **KVM Worker Fleet (`0→N`) ([`gce-worker-startup.sh`](./gce-worker-startup.sh))**:
+   Native GCE VMs running `mabox-node-agent serve-control` under systemd (`TimeoutStopSec=60` for graceful Spot preemption checkpointing):
+   - **Machine types**: Intel nested-virtualization shapes **`n4-highcpu-8`** or **`c3-highcpu-8`** (Spot or On-Demand, `--enable-nested-virtualization`, 1:2 vCPU:GiB RAM ratio matching strict 1:1 non-overcommit cleanly), or bare-metal **`c3-standard-192-metal`** (native KVM, zero nested-virt overhead).
+   - **Important**: AMD **`c3d`** and **`n2d`** instances do **not** support nested virtualization on GCP and cannot run Firecracker KVM workers. See [`docs/deployment.md`](../../docs/deployment.md) for the full GCP machine-selection matrix.
+   - **Strict 1:1 Non-Overcommit**: `MABOX_CPU_OVERCOMMIT_RATIO=1.0`, `MABOX_MEMORY_OVERCOMMIT_RATIO=1.0`, plus `MABOX_UFFD_LAZY_MEMORY=true`, `MABOX_CHUNKED_LAZY_MEMORY=true`, `MABOX_INCREMENTAL_SNAPSHOTS=true`, `MABOX_EVICT_ON_PAUSE=true`, and `MABOX_MAX_MEMORY_LAYERS=8`.
+   - **XFS `reflink=1` Storage**: Formats an attached NVMe Local SSD (`/dev/disk/by-id/google-local-nvme-ssd-0`) with `mkfs.xfs -f -m reflink=1,crc=1` mounted at `/var/lib/mabox`, or automatically provisions a sparse XFS `reflink=1` loopback image fallback (e.g., on `n4-highcpu-8` Hyperdisk nodes) so Linux `FICLONE` CoW disk cloning always remains active.
+
+## Operating Tiers: Tier A vs. Tier B
+
+| Dimension | Tier A — Pure Scale-to-Zero (`MIN_NODES=0`) | Tier B — 1 Warm Seed Node (`MIN_NODES=1`) |
+| --- | --- | --- |
+| **Autoscaler env file** | [`autoscaler-scale-to-zero.env`](./autoscaler-scale-to-zero.env) | [`autoscaler-warm-seed.env`](./autoscaler-warm-seed.env) |
+| **Idle compute cost** | **Near `$0/mo`** (only GCS checkpoint storage + serverless PG) | **1 Spot seed VM** (`n4-highcpu-8` / `c3-highcpu-8` Spot, 24/7) |
+| **First-request latency after full idle** | **~35–50s** cold GCE worker boot + **~30–50ms** Golden Snapshot launch | **~30–50ms** immediate Golden Snapshot launch (zero worker wait) |
+| **Warm / burst launch latency** | **~30–50ms** on active workers; bursts to `MAX_NODES` under load | **~30–50ms** on seed node; bursts to `MAX_NODES` under load |
+| **Scale-in & consolidation** | `most_loaded` bin-packing + defrag drains fleet back to `0` after `IDLE_COOLDOWN_SECS=300` | `most_loaded` bin-packing + defrag consolidates back to `1` warm seed after `IDLE_COOLDOWN_SECS=300` |
+| **Best fit** | Dev/staging, batch agents, intermittent CI/PR sandboxes, bursty low-traffic apps | Interactive user-facing AI agents, latency-sensitive coding/tool sandboxes |
+
+## Files in This Directory
+
+- [`cloud-run-control.yaml`](./cloud-run-control.yaml) — Cloud Run v1 `Service` manifest for `mabox-control-server` (`minScale: 0`, Secret Manager bindings, `/readyz` + `/healthz` probes).
+- [`gce-worker-startup.sh`](./gce-worker-startup.sh) — GCE startup script verifying KVM devices, mounting XFS `reflink=1` at `/var/lib/mabox`, writing strict 1:1 non-overcommit env config, and enabling `mabox-node-agent.service`.
+- [`autoscaler-scale-to-zero.env`](./autoscaler-scale-to-zero.env) — `mabox-autoscaler` preset for Tier A (`MABOX_AUTOSCALER_MIN_NODES=0`).
+- [`autoscaler-warm-seed.env`](./autoscaler-warm-seed.env) — `mabox-autoscaler` preset for Tier B (`MABOX_AUTOSCALER_MIN_NODES=1`).
+
+## Step-by-Step Deployment
+
+### 1. Provision Same-Region GCS Bucket & VPC Private Google Access
+
+```bash
+export PROJECT_ID="your-gcp-project"
+export REGION="us-central1"
+export ZONE="us-central1-a"
+export BUCKET="mabox-checkpoints-${PROJECT_ID}"
+
+# Create a single-region bucket in the same region as your GCE workers ($0 intra-region egress).
+gcloud storage buckets create "gs://${BUCKET}" \
+  --project="${PROJECT_ID}" \
+  --location="${REGION}" \
+  --uniform-bucket-level-access
+
+# Apply lifecycle rules to expire orphaned staging/checkpoints/ leases and tier cold CAS blobs.
+gcloud storage buckets update "gs://${BUCKET}" \
+  --lifecycle-file=deploy/storage-lifecycle/gcs-lifecycle.json
+
+# Enable Private Google Access so workers reach GCS via Google's internal network (no NAT egress cost).
+gcloud compute networks subnets update default \
+  --project="${PROJECT_ID}" \
+  --region="${REGION}" \
+  --enable-private-ip-google-access
+```
+
+See [`deploy/storage-lifecycle/README.md`](../storage-lifecycle/README.md) for GCS Autoclass alternatives.
+
+### 2. Create Service Accounts & Secret Manager Secrets
+
+```bash
+# Control plane service account (Cloud Run)
+gcloud iam service-accounts create mabox-control --project="${PROJECT_ID}"
+# Worker service account (GCE KVM hosts)
+gcloud iam service-accounts create mabox-worker --project="${PROJECT_ID}"
+
+# Grant worker access to the GCS checkpoint bucket
+gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
+  --member="serviceAccount:mabox-worker@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --role="roles/storage.objectAdmin"
+
+# Store database DSN and shared tokens in Secret Manager
+printf '%s' "postgresql://mabox:STRONG_PASS@ep-example.us-central1.aws.neon.tech/mabox?sslmode=require" \
+  | gcloud secrets create mabox-database-dsn --data-file=- --project="${PROJECT_ID}"
+
+openssl rand -hex 32 \
+  | gcloud secrets create mabox-control-api-token --data-file=- --project="${PROJECT_ID}"
+
+openssl rand -hex 32 \
+  | gcloud secrets create mabox-node-registration-token --data-file=- --project="${PROJECT_ID}"
+
+# Grant secretAccessor to control and worker service accounts as needed
+for secret in mabox-database-dsn mabox-control-api-token mabox-node-registration-token; do
+  gcloud secrets add-iam-policy-binding "${secret}" \
+    --project="${PROJECT_ID}" \
+    --member="serviceAccount:mabox-control@${PROJECT_ID}.iam.gserviceaccount.com" \
+    --role="roles/secretmanager.secretAccessor"
+done
+
+for secret in mabox-control-api-token mabox-node-registration-token; do
+  gcloud secrets add-iam-policy-binding "${secret}" \
+    --project="${PROJECT_ID}" \
+    --member="serviceAccount:mabox-worker@${PROJECT_ID}.iam.gserviceaccount.com" \
+    --role="roles/secretmanager.secretAccessor"
+done
+```
+
+### 3. Deploy `mabox-control-server` to Cloud Run (`minScale: 0`)
+
+Build and push the control server image (using `deploy/images/Dockerfile.control-server`), replace the `REPLACE_ME_*` placeholders in [`cloud-run-control.yaml`](./cloud-run-control.yaml), and apply:
+
+```bash
+gcloud run services replace deploy/serverless/cloud-run-control.yaml \
+  --project="${PROJECT_ID}" \
+  --region="${REGION}"
+
+export CONTROL_URL="$(gcloud run services describe mabox-control-server \
+  --project="${PROJECT_ID}" \
+  --region="${REGION}" \
+  --format='value(status.url)')"
+echo "Control plane URL: ${CONTROL_URL}"
+```
+
+### 4. Stage Runtime Artifacts & Boot a KVM Worker (or Bake a Worker Image)
+
+Upload `mabox-node-agent`, `firecracker`, `vmlinux`, and `rootfs.ext4` to `gs://${BUCKET}/artifacts/v0.1.0/` (or pre-bake them into a custom GCE image family `mabox-kvm-worker` for faster cold wakes):
+
+```bash
+gcloud storage cp \
+  target/release/mabox-node-agent \
+  /path/to/artifacts/firecracker \
+  /path/to/artifacts/vmlinux \
+  /path/to/artifacts/rootfs.ext4 \
+  "gs://${BUCKET}/artifacts/v0.1.0/"
+```
+
+To verify a single Spot KVM worker manually (for example on `n4-highcpu-8` or `c3-highcpu-8` with `--enable-nested-virtualization`):
+
+```bash
+gcloud compute instances create mabox-worker-seed-1 \
+  --project="${PROJECT_ID}" \
+  --zone="${ZONE}" \
+  --machine-type=n4-highcpu-8 \
+  --provisioning-model=SPOT \
+  --instance-termination-action=DELETE \
+  --enable-nested-virtualization \
+  --image-family=debian-12 \
+  --image-project=debian-cloud \
+  --service-account="mabox-worker@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --scopes=cloud-platform \
+  --metadata="mabox-control-endpoint=${CONTROL_URL},mabox-gcs-bucket=${BUCKET},mabox-artifacts-gcs-prefix=gs://${BUCKET}/artifacts/v0.1.0" \
+  --metadata-from-file="startup-script=deploy/serverless/gce-worker-startup.sh"
+```
+
+> **Local SSD tip**: On `c3-highcpu-8-lssd` or `n2-highcpu-8 --local-ssd=interface=NVME`, [`gce-worker-startup.sh`](./gce-worker-startup.sh) formats `/dev/disk/by-id/google-local-nvme-ssd-0` directly with `mkfs.xfs -f -m reflink=1,crc=1`. On Hyperdisk-only instances like `n4-highcpu-8`, it automatically creates a sparse XFS `reflink=1` loopback filesystem at `/var/lib/mabox` so Linux `FICLONE` CoW always works.
+
+### 5. Bake a Golden Snapshot for ~30–50ms Sandbox Launches
+
+On a warm KVM worker (with `/etc/mabox/node-agent.env` loaded), boot the base image once, warm the guest runtime, and commit an immutable Golden Snapshot directly to your GCS bucket:
+
+```bash
+sudo bash -c 'set -a; source /etc/mabox/node-agent.env; set +a; \
+  mabox-node-agent bake-golden \
+    --source-sandbox golden-default \
+    --checkpoint-id v1 \
+    --rootfs /rootfs.ext4 \
+    --vcpu 1 \
+    --memory-mib 512'
+```
+
+Reference the resulting `{ "source_sandbox": "golden-default", "checkpoint_id": "v1" }` in `MABOX_PROFILES_JSON` on both `mabox-control-server` (Cloud Run) and GCE workers (`mabox-profiles-json` instance metadata). New sandboxes using that profile skip kernel cold boot and clone in ~30–50ms using XFS `FICLONE` + chunked lazy UFFD.
+
+### 6. Run `mabox-autoscaler` (`0→N` or `1→N`)
+
+Choose either **Tier A** ([`autoscaler-scale-to-zero.env`](./autoscaler-scale-to-zero.env), `MIN_NODES=0`) or **Tier B** ([`autoscaler-warm-seed.env`](./autoscaler-warm-seed.env), `MIN_NODES=1`), fill in the `REPLACE_ME_*` placeholders, and start `mabox-autoscaler` (on Cloud Run as a small always-on 0.25 vCPU sidecar/job, an `e2-micro` controller VM, or any host with GCE compute admin permissions):
+
+```bash
+# Tier A — pure scale-to-zero (MIN_NODES=0)
+set -a
+source deploy/serverless/autoscaler-scale-to-zero.env
+set +a
+mabox-autoscaler
+
+# Or Tier B — 1 warm Spot seed node (MIN_NODES=1)
+set -a
+source deploy/serverless/autoscaler-warm-seed.env
+set +a
+mabox-autoscaler
+```
+
+You can also trigger fleet consolidation on demand at any time:
+
+```bash
+curl -fsS -X POST \
+  -H "Authorization: Bearer ${MABOX_CONTROL_API_TOKEN}" \
+  -H "Content-Type: application/json" \
+  "${CONTROL_URL}/v1/nodes/defrag" \
+  -d '{}'
+```
+
+### 7. Query Per-Second Tenant Metering (`GET /v1/metering/usage`)
+
+`mabox-control-server` tracks per-second active compute (vCPU-seconds, memory-MiB-seconds) and storage/checkpoint usage per tenant:
+
+```bash
+export MABOX_CONTROL_API_TOKEN="$(gcloud secrets versions access latest \
+  --secret=mabox-control-api-token --project="${PROJECT_ID}")"
+
+# Aggregate usage across all tenants or filter by tenant and RFC3339 / Unix time window
+curl -fsS \
+  -H "Authorization: Bearer ${MABOX_CONTROL_API_TOKEN}" \
+  "${CONTROL_URL}/v1/metering/usage?tenant=acme"
+```
+
+## Related Documentation
+
+- [Kubernetes deployment, GCP machine selection, XFS CoW & GCS best practices](../../docs/deployment.md)
+- [Strict 1:1 non-overcommit Helm overlay](../helm/mabox/values.cloud-strict-1to1.yaml)
+- [Native control server API & environment reference](../../docs/control-server.md)
+- [GCS / S3 object-store lifecycle templates](../storage-lifecycle/README.md)

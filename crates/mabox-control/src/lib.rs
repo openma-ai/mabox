@@ -19,11 +19,16 @@ use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+pub mod autoscaler;
 mod lsm_store;
 mod normalized_ops;
 mod normalized_postgres;
 pub use lsm_store::{LsmDurability, LsmStore};
 pub use normalized_postgres::NormalizedPostgresStore;
+
+pub const METERING_STATE_TRANSITION_ACTION: &str = "metering.state_transition";
+pub const METERING_TELEMETRY_ACTION: &str = "metering.telemetry";
+pub const DEFRAG_MIGRATION_PLANNED_ACTION: &str = "defrag.migration.planned";
 
 const STATE_VERSION: u32 = 1;
 
@@ -1652,6 +1657,19 @@ pub trait ControlStore {
         Ok(None)
     }
 
+    /// Optional backend-native fast path for [`ControlPlane::reconcile_node_restart_at`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_reconcile_node_restart_at(
+        &mut self,
+        _node: &NodeId,
+        _at_unix_ms: u64,
+    ) -> Result<Option<u64>, ControlError> {
+        Ok(None)
+    }
+
     /// Optional backend-native fast path for [`ControlPlane::assign_node`].
     ///
     /// # Errors
@@ -1676,6 +1694,20 @@ pub trait ControlStore {
         &mut self,
         _key: &SandboxKey,
         _event: &NodeEvent,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::apply_node_event_at`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_apply_node_event_at(
+        &mut self,
+        _key: &SandboxKey,
+        _event: &NodeEvent,
+        _at_unix_ms: u64,
     ) -> Result<Option<SandboxRecord>, ControlError> {
         Ok(None)
     }
@@ -2591,6 +2623,51 @@ impl ControlState {
             .collect()
     }
 
+    /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
+    /// the requested [`SchedulerStrategy`].
+    ///
+    /// Soft-cordoned nodes (`capacity == 0`, e.g., under host physical RAM pressure)
+    /// and nodes whose last heartbeat is older than `max_heartbeat_age_ms` (when non-zero)
+    /// are excluded.
+    #[must_use]
+    pub fn select_node_for_spec_with_strategy(
+        &self,
+        vcpu_count: u32,
+        memory_mib: u64,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+    ) -> Option<NodeCapacityView> {
+        let candidates = self.node_capacities().into_iter().filter(|node| {
+            if !node.schedulable {
+                return false;
+            }
+            if max_heartbeat_age_ms > 0
+                && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms) > max_heartbeat_age_ms
+            {
+                return false;
+            }
+            node.available_cpu >= vcpu_count && node.available_memory_mib >= memory_mib
+        });
+        match strategy {
+            SchedulerStrategy::LeastLoaded => candidates.max_by(|left, right| {
+                left.available_memory_mib
+                    .cmp(&right.available_memory_mib)
+                    .then_with(|| left.available_cpu.cmp(&right.available_cpu))
+                    .then_with(|| right.id.cmp(&left.id))
+            }),
+            SchedulerStrategy::MostLoaded => candidates.max_by(|left, right| {
+                let left_active = left.active_sandboxes > 0;
+                let right_active = right.active_sandboxes > 0;
+                left_active
+                    .cmp(&right_active)
+                    .then_with(|| right.available_memory_mib.cmp(&left.available_memory_mib))
+                    .then_with(|| right.available_cpu.cmp(&left.available_cpu))
+                    .then_with(|| right.id.cmp(&left.id))
+            }),
+        }
+    }
+
     /// Selects the least-loaded schedulable node able to fit `(vcpu_count, memory_mib)`.
     ///
     /// Soft-cordoned nodes (`capacity == 0`, e.g., under host physical RAM pressure)
@@ -2604,27 +2681,720 @@ impl ControlState {
         now_unix_ms: u64,
         max_heartbeat_age_ms: u64,
     ) -> Option<NodeCapacityView> {
-        self.node_capacities()
+        self.select_node_for_spec_with_strategy(
+            vcpu_count,
+            memory_mib,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            SchedulerStrategy::LeastLoaded,
+        )
+    }
+
+    /// Plans deterministic bin-packing migrations from low-utilization worker nodes
+    /// onto denser nodes without ever oversubscribing a target node.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn plan_defrag(&self, config: &DefragConfig) -> Vec<DefragMigrationPlan> {
+        if config.max_migrations == 0 {
+            return Vec::new();
+        }
+        let fresh_nodes: Vec<NodeCapacityView> = self
+            .node_capacities()
             .into_iter()
             .filter(|node| {
                 if !node.schedulable {
                     return false;
                 }
-                if max_heartbeat_age_ms > 0
-                    && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
-                        > max_heartbeat_age_ms
+                if config.max_heartbeat_age_ms > 0
+                    && config
+                        .now_unix_ms
+                        .saturating_sub(node.last_heartbeat_unix_ms)
+                        > config.max_heartbeat_age_ms
                 {
                     return false;
                 }
-                node.available_cpu >= vcpu_count && node.available_memory_mib >= memory_mib
+                true
             })
-            .max_by(|left, right| {
-                left.available_memory_mib
-                    .cmp(&right.available_memory_mib)
-                    .then_with(|| left.available_cpu.cmp(&right.available_cpu))
-                    .then_with(|| right.id.cmp(&left.id))
+            .collect();
+        if fresh_nodes.len() < 2 {
+            return Vec::new();
+        }
+
+        let mut source_nodes: Vec<&NodeCapacityView> = fresh_nodes
+            .iter()
+            .filter(|node| {
+                node.active_sandboxes > 0
+                    && node_utilization_pct(
+                        node.allocated_cpu,
+                        node.capacity_cpu,
+                        node.allocated_memory_mib,
+                        node.capacity_memory_mib,
+                    ) <= config.max_source_utilization_pct
             })
+            .collect();
+        source_nodes.sort_by(|left, right| {
+            let left_util = node_utilization_pct(
+                left.allocated_cpu,
+                left.capacity_cpu,
+                left.allocated_memory_mib,
+                left.capacity_memory_mib,
+            );
+            let right_util = node_utilization_pct(
+                right.allocated_cpu,
+                right.capacity_cpu,
+                right.allocated_memory_mib,
+                right.capacity_memory_mib,
+            );
+            left.active_sandboxes
+                .cmp(&right.active_sandboxes)
+                .then_with(|| left_util.cmp(&right_util))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+
+        // Simulated capacity state for every fresh schedulable node so target nodes
+        // are never oversubscribed across multiple planned migrations.
+        let mut sim_nodes: BTreeMap<String, NodeCapacityView> = fresh_nodes
+            .iter()
+            .map(|node| (node.id.clone(), node.clone()))
+            .collect();
+        let mut chosen_sources: HashSet<String> = HashSet::new();
+        let mut chosen_targets: HashSet<String> = HashSet::new();
+        let mut plans = Vec::new();
+
+        for source in source_nodes {
+            if plans.len() >= config.max_migrations {
+                break;
+            }
+            if chosen_targets.contains(&source.id) {
+                continue;
+            }
+            let mut running_sandboxes: Vec<&PersistedSandbox> = self
+                .sandboxes
+                .iter()
+                .filter(|sandbox| {
+                    sandbox.assigned_node.as_deref() == Some(source.id.as_str())
+                        && sandbox.observed == SandboxStateWire::Running
+                        && sandbox.desired == DesiredState::Running
+                })
+                .collect();
+            running_sandboxes.sort_by(|left, right| {
+                left.tenant
+                    .cmp(&right.tenant)
+                    .then_with(|| left.sandbox.cmp(&right.sandbox))
+            });
+
+            for sandbox in running_sandboxes {
+                if plans.len() >= config.max_migrations {
+                    break;
+                }
+                let need_cpu = u32::from(sandbox.spec.vcpu_count);
+                let need_mem = u64::from(sandbox.spec.memory_mib);
+
+                let best_target_id = sim_nodes
+                    .values()
+                    .filter(|candidate| {
+                        candidate.id != source.id
+                            && !chosen_sources.contains(&candidate.id)
+                            && candidate.active_sandboxes > 0
+                            && candidate.available_cpu >= need_cpu
+                            && candidate.available_memory_mib >= need_mem
+                    })
+                    .max_by(|left, right| {
+                        let left_util = node_utilization_pct(
+                            left.allocated_cpu,
+                            left.capacity_cpu,
+                            left.allocated_memory_mib,
+                            left.capacity_memory_mib,
+                        );
+                        let right_util = node_utilization_pct(
+                            right.allocated_cpu,
+                            right.capacity_cpu,
+                            right.allocated_memory_mib,
+                            right.capacity_memory_mib,
+                        );
+                        left_util
+                            .cmp(&right_util)
+                            .then_with(|| {
+                                left.allocated_memory_mib.cmp(&right.allocated_memory_mib)
+                            })
+                            .then_with(|| right.id.cmp(&left.id))
+                    })
+                    .map(|node| node.id.clone());
+
+                if let Some(target_id) = best_target_id {
+                    if let Some(target_sim) = sim_nodes.get_mut(&target_id) {
+                        target_sim.allocated_cpu =
+                            target_sim.allocated_cpu.saturating_add(need_cpu);
+                        target_sim.allocated_memory_mib =
+                            target_sim.allocated_memory_mib.saturating_add(need_mem);
+                        target_sim.available_cpu =
+                            target_sim.available_cpu.saturating_sub(need_cpu);
+                        target_sim.available_memory_mib =
+                            target_sim.available_memory_mib.saturating_sub(need_mem);
+                        target_sim.active_sandboxes = target_sim.active_sandboxes.saturating_add(1);
+                    }
+                    chosen_sources.insert(source.id.clone());
+                    chosen_targets.insert(target_id.clone());
+                    plans.push(DefragMigrationPlan {
+                        tenant: sandbox.tenant.clone(),
+                        sandbox: sandbox.sandbox.clone(),
+                        source_node: source.id.clone(),
+                        target_node: target_id,
+                        vcpu_count: sandbox.spec.vcpu_count,
+                        memory_mib: sandbox.spec.memory_mib,
+                        current_revision: sandbox.revision,
+                        current_generation: sandbox.runtime_generation,
+                        current_fence_token: sandbox.fence_token,
+                    });
+                }
+            }
+        }
+
+        plans
     }
+
+    pub(crate) fn pending_defrag_restores(
+        &self,
+    ) -> Result<Vec<PendingDefragRestore>, ControlError> {
+        let mut latest_planned: HashMap<(&str, &str), &AuditEvent> = HashMap::new();
+        for event in &self.audit_events {
+            if event.action == DEFRAG_MIGRATION_PLANNED_ACTION {
+                latest_planned.insert((event.tenant.as_str(), event.sandbox.as_str()), event);
+            }
+        }
+        let schedulable_nodes: HashSet<&str> = self
+            .nodes
+            .iter()
+            .filter(|node| node.capacity_cpu > 0 && node.capacity_memory_mib > 0)
+            .map(|node| node.id.as_str())
+            .collect();
+
+        let mut sandboxes: Vec<&PersistedSandbox> = self.sandboxes.iter().collect();
+        sandboxes.sort_by(|left, right| {
+            left.tenant
+                .cmp(&right.tenant)
+                .then_with(|| left.sandbox.cmp(&right.sandbox))
+        });
+
+        let mut restores = Vec::new();
+        for sandbox in sandboxes {
+            if sandbox.observed != SandboxStateWire::Paused || sandbox.checkpoint.is_none() {
+                continue;
+            }
+            let Some(plan_event) =
+                latest_planned.get(&(sandbox.tenant.as_str(), sandbox.sandbox.as_str()))
+            else {
+                continue;
+            };
+            let Some(target_node) = plan_event
+                .details
+                .get("target_node")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let Some(source_generation) = plan_event
+                .details
+                .get("source_generation")
+                .and_then(serde_json::Value::as_u64)
+            else {
+                continue;
+            };
+            if source_generation != sandbox.runtime_generation {
+                continue;
+            }
+            if let Some(planned_fence) = plan_event
+                .details
+                .get("fence_token")
+                .and_then(serde_json::Value::as_u64)
+                && planned_fence != sandbox.fence_token
+            {
+                continue;
+            }
+            if !schedulable_nodes.contains(target_node) {
+                continue;
+            }
+            let key = SandboxKey::new(
+                sandbox.tenant.clone(),
+                SandboxId::new(sandbox.sandbox.clone())
+                    .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
+            )?;
+            let target_node_id = NodeId::new(target_node.to_owned())?;
+            let idempotency_key = IdempotencyKey::new(format!(
+                "defrag-restore-{}-{}-g{}",
+                sandbox.sandbox, target_node, sandbox.runtime_generation
+            ))?;
+            restores.push(PendingDefragRestore {
+                key,
+                target_node: target_node_id,
+                expected_revision: sandbox.revision,
+                idempotency_key,
+            });
+        }
+        Ok(restores)
+    }
+
+    pub(crate) fn drained_node_ids(&self) -> Vec<String> {
+        let mut drained: Vec<String> = self
+            .node_capacities()
+            .into_iter()
+            .filter(|node| node.active_sandboxes == 0)
+            .map(|node| node.id)
+            .collect();
+        drained.sort();
+        drained
+    }
+
+    /// Computes per-second billable compute, paused storage, and proxy egress usage
+    /// across tenants over `[from_unix_ms, to_unix_ms]`.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn compute_metering(
+        &self,
+        tenant_filter: Option<&str>,
+        from_unix_ms: u64,
+        to_unix_ms: u64,
+    ) -> MeteringReport {
+        if to_unix_ms <= from_unix_ms {
+            return MeteringReport {
+                from_unix_ms,
+                to_unix_ms,
+                tenants: Vec::new(),
+                total_active_vcpu_seconds: 0.0,
+                total_active_memory_gib_seconds: 0.0,
+                total_paused_storage_bytes: 0,
+                total_proxy_egress_bytes: 0,
+            };
+        }
+
+        let mut sandboxes_by_key: BTreeMap<(String, String), Option<&PersistedSandbox>> =
+            BTreeMap::new();
+        for sandbox in &self.sandboxes {
+            if tenant_filter.is_some_and(|filter| sandbox.tenant != filter) {
+                continue;
+            }
+            sandboxes_by_key.insert(
+                (sandbox.tenant.clone(), sandbox.sandbox.clone()),
+                Some(sandbox),
+            );
+        }
+
+        let mut transitions_by_key: HashMap<(String, String), Vec<&AuditEvent>> = HashMap::new();
+        let mut telemetry_by_key: HashMap<(String, String), Vec<&AuditEvent>> = HashMap::new();
+        for event in &self.audit_events {
+            if tenant_filter.is_some_and(|filter| event.tenant != filter) {
+                continue;
+            }
+            if event.action == METERING_STATE_TRANSITION_ACTION {
+                let key = (event.tenant.clone(), event.sandbox.clone());
+                sandboxes_by_key.entry(key.clone()).or_insert(None);
+                transitions_by_key.entry(key).or_default().push(event);
+            } else if event.action == METERING_TELEMETRY_ACTION {
+                let key = (event.tenant.clone(), event.sandbox.clone());
+                sandboxes_by_key.entry(key.clone()).or_insert(None);
+                telemetry_by_key.entry(key).or_default().push(event);
+            }
+        }
+
+        let mut tenants_map: BTreeMap<String, Vec<SandboxUsage>> = BTreeMap::new();
+
+        for ((tenant, sandbox_name), persisted_opt) in sandboxes_by_key {
+            let key = (tenant.clone(), sandbox_name.clone());
+            let mut transitions = transitions_by_key.remove(&key).unwrap_or_default();
+            transitions.sort_by(|left, right| {
+                audit_event_sort_key(left).cmp(&audit_event_sort_key(right))
+            });
+
+            let mut vcpu_count: u8 = persisted_opt.map_or(0, |sb| sb.spec.vcpu_count);
+            let mut memory_mib: u32 = persisted_opt.map_or(0, |sb| sb.spec.memory_mib);
+
+            let mut seen_transitions: HashSet<(Option<&str>, &str, u64, u64)> = HashSet::new();
+            let mut active_ms: u64 = 0;
+            let mut running_since: Option<u64> = None;
+            let mut last_observed_at_or_before_to: Option<&str> = None;
+            let mut valid_transition_count: usize = 0;
+
+            for event in transitions {
+                let Some(observed) = event
+                    .details
+                    .get("observed")
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                let generation = event
+                    .details
+                    .get("generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let fence_token = event
+                    .details
+                    .get("fence_token")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                if !seen_transitions.insert((
+                    event.operation_id.as_deref(),
+                    observed,
+                    generation,
+                    fence_token,
+                )) {
+                    continue;
+                }
+                valid_transition_count += 1;
+
+                if vcpu_count == 0
+                    && let Some(vcpu) = event
+                        .details
+                        .get("vcpu_count")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|value| u8::try_from(value).ok())
+                {
+                    vcpu_count = vcpu;
+                }
+                if memory_mib == 0
+                    && let Some(mem) = event
+                        .details
+                        .get("memory_mib")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|value| u32::try_from(value).ok())
+                {
+                    memory_mib = mem;
+                }
+
+                if event.at_unix_ms <= to_unix_ms {
+                    last_observed_at_or_before_to = Some(observed);
+                }
+
+                match observed {
+                    "Running" => {
+                        if running_since.is_none() {
+                            running_since = Some(event.at_unix_ms);
+                        }
+                    }
+                    "Paused" | "Stopped" | "Failed" => {
+                        if let Some(start) = running_since.take() {
+                            active_ms = active_ms.saturating_add(clip_overlap_ms(
+                                start,
+                                event.at_unix_ms,
+                                from_unix_ms,
+                                to_unix_ms,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(start) = running_since.take() {
+                active_ms = active_ms.saturating_add(clip_overlap_ms(
+                    start,
+                    to_unix_ms,
+                    from_unix_ms,
+                    to_unix_ms,
+                ));
+            } else if valid_transition_count == 0
+                && let Some(sb) = persisted_opt
+                && sb.observed == SandboxStateWire::Running
+            {
+                let created_at = sb
+                    .lease
+                    .hard_deadline_unix_ms
+                    .zip(sb.spec.hard_ttl_ms)
+                    .map_or(sb.last_activity_unix_ms, |(deadline, ttl)| {
+                        deadline.saturating_sub(ttl)
+                    });
+                active_ms = active_ms.saturating_add(clip_overlap_ms(
+                    created_at,
+                    to_unix_ms,
+                    from_unix_ms,
+                    to_unix_ms,
+                ));
+            }
+
+            let mut telemetry = telemetry_by_key.remove(&key).unwrap_or_default();
+            telemetry.sort_by(|left, right| {
+                audit_event_sort_key(left).cmp(&audit_event_sort_key(right))
+            });
+            let mut seen_telemetry: HashSet<(&str, u64, u64)> = HashSet::new();
+            let mut proxy_egress_bytes: u64 = 0;
+            let mut paused_storage_bytes: u64 = 0;
+
+            for event in telemetry {
+                let generation = event
+                    .details
+                    .get("generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let fence_token = event
+                    .details
+                    .get("fence_token")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                if let Some(op_id) = event.operation_id.as_deref()
+                    && !seen_telemetry.insert((op_id, generation, fence_token))
+                {
+                    continue;
+                }
+                if event.at_unix_ms >= from_unix_ms
+                    && event.at_unix_ms <= to_unix_ms
+                    && let Some(egress) = event
+                        .details
+                        .get("proxy_egress_bytes")
+                        .and_then(serde_json::Value::as_u64)
+                {
+                    proxy_egress_bytes = proxy_egress_bytes.saturating_add(egress);
+                }
+                if event.at_unix_ms <= to_unix_ms
+                    && let Some(storage) = event
+                        .details
+                        .get("paused_storage_bytes")
+                        .and_then(serde_json::Value::as_u64)
+                {
+                    paused_storage_bytes = storage;
+                }
+            }
+
+            let is_stopped_at_end = last_observed_at_or_before_to == Some("Stopped")
+                || (valid_transition_count == 0
+                    && persisted_opt.is_some_and(|sb| sb.observed == SandboxStateWire::Stopped));
+            if is_stopped_at_end {
+                paused_storage_bytes = 0;
+            }
+
+            let active_seconds = ms_to_seconds(active_ms);
+            let active_vcpu_seconds = active_seconds * f64::from(vcpu_count);
+            let active_memory_gib_seconds = active_seconds * (f64::from(memory_mib) / 1024.0);
+
+            tenants_map
+                .entry(tenant.clone())
+                .or_default()
+                .push(SandboxUsage {
+                    tenant,
+                    sandbox: sandbox_name,
+                    vcpu_count,
+                    memory_mib,
+                    active_seconds,
+                    active_vcpu_seconds,
+                    active_memory_gib_seconds,
+                    paused_storage_bytes,
+                    proxy_egress_bytes,
+                });
+        }
+
+        let mut tenants = Vec::with_capacity(tenants_map.len());
+        let mut total_active_vcpu_seconds = 0.0;
+        let mut total_active_memory_gib_seconds = 0.0;
+        let mut total_paused_storage_bytes = 0_u64;
+        let mut total_proxy_egress_bytes = 0_u64;
+
+        for (tenant, sandboxes) in tenants_map {
+            let mut tenant_vcpu_sec = 0.0;
+            let mut tenant_mem_gib_sec = 0.0;
+            let mut tenant_storage = 0_u64;
+            let mut tenant_egress = 0_u64;
+            for usage in &sandboxes {
+                tenant_vcpu_sec += usage.active_vcpu_seconds;
+                tenant_mem_gib_sec += usage.active_memory_gib_seconds;
+                tenant_storage = tenant_storage.saturating_add(usage.paused_storage_bytes);
+                tenant_egress = tenant_egress.saturating_add(usage.proxy_egress_bytes);
+            }
+            total_active_vcpu_seconds += tenant_vcpu_sec;
+            total_active_memory_gib_seconds += tenant_mem_gib_sec;
+            total_paused_storage_bytes = total_paused_storage_bytes.saturating_add(tenant_storage);
+            total_proxy_egress_bytes = total_proxy_egress_bytes.saturating_add(tenant_egress);
+            tenants.push(TenantUsage {
+                tenant,
+                sandbox_count: sandboxes.len(),
+                active_vcpu_seconds: tenant_vcpu_sec,
+                active_memory_gib_seconds: tenant_mem_gib_sec,
+                paused_storage_bytes: tenant_storage,
+                proxy_egress_bytes: tenant_egress,
+                sandboxes,
+            });
+        }
+
+        MeteringReport {
+            from_unix_ms,
+            to_unix_ms,
+            tenants,
+            total_active_vcpu_seconds,
+            total_active_memory_gib_seconds,
+            total_paused_storage_bytes,
+            total_proxy_egress_bytes,
+        }
+    }
+}
+
+/// Placement strategy used when scheduling sandboxes across worker nodes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchedulerStrategy {
+    /// Spread workloads across the emptiest nodes (max remaining RAM, then CPU).
+    #[default]
+    LeastLoaded,
+    /// Bin-pack workloads onto already-active nodes with tightest remaining headroom
+    /// so idle empty nodes remain empty for scale-to-zero.
+    MostLoaded,
+}
+
+impl SchedulerStrategy {
+    /// Parses a scheduler strategy from configuration or API input.
+    ///
+    /// Accepts `"least_loaded"`, `"most_loaded"`, `"bin_pack"`, and `"binpack"`
+    /// (case-insensitive). Empty or omitted input defaults to [`Self::LeastLoaded`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error for unrecognized strategy names.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::LeastLoaded);
+        };
+        if value.eq_ignore_ascii_case("least_loaded") {
+            Ok(Self::LeastLoaded)
+        } else if value.eq_ignore_ascii_case("most_loaded")
+            || value.eq_ignore_ascii_case("bin_pack")
+            || value.eq_ignore_ascii_case("binpack")
+        {
+            Ok(Self::MostLoaded)
+        } else {
+            Err(format!(
+                "unsupported scheduler strategy {value:?}; use least_loaded, most_loaded, bin_pack, or binpack"
+            ))
+        }
+    }
+}
+
+/// Configuration for low-utilization worker node defragmentation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DefragConfig {
+    /// Maximum source-node utilization percentage (`0..=100`) eligible for draining.
+    pub max_source_utilization_pct: u8,
+    /// Maximum number of sandbox migrations to initiate in one defrag step.
+    pub max_migrations: usize,
+    /// Maximum node heartbeat age in milliseconds (`0` disables staleness filtering).
+    pub max_heartbeat_age_ms: u64,
+    /// Reference Unix timestamp in milliseconds (`0` skips staleness filtering).
+    pub now_unix_ms: u64,
+}
+
+impl Default for DefragConfig {
+    fn default() -> Self {
+        Self {
+            max_source_utilization_pct: 35,
+            max_migrations: 8,
+            max_heartbeat_age_ms: 60_000,
+            now_unix_ms: 0,
+        }
+    }
+}
+
+/// One planned fenced migration of a running sandbox from an underutilized source
+/// node to a denser target node.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DefragMigrationPlan {
+    pub tenant: String,
+    pub sandbox: String,
+    pub source_node: String,
+    pub target_node: String,
+    pub vcpu_count: u8,
+    pub memory_mib: u32,
+    pub current_revision: u64,
+    pub current_generation: u64,
+    pub current_fence_token: u64,
+}
+
+/// Summary returned by one defragmentation planning/execution step.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DefragExecutionReport {
+    pub planned: Vec<DefragMigrationPlan>,
+    pub paused_operations: Vec<String>,
+    pub restored_operations: Vec<String>,
+    pub drained_nodes: Vec<String>,
+}
+
+/// Per-sandbox billable compute, storage, and egress metering totals.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SandboxUsage {
+    pub tenant: String,
+    pub sandbox: String,
+    pub vcpu_count: u8,
+    pub memory_mib: u32,
+    pub active_seconds: f64,
+    pub active_vcpu_seconds: f64,
+    pub active_memory_gib_seconds: f64,
+    pub paused_storage_bytes: u64,
+    pub proxy_egress_bytes: u64,
+}
+
+/// Aggregated metering totals for one tenant across its sandboxes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TenantUsage {
+    pub tenant: String,
+    pub sandbox_count: usize,
+    pub active_vcpu_seconds: f64,
+    pub active_memory_gib_seconds: f64,
+    pub paused_storage_bytes: u64,
+    pub proxy_egress_bytes: u64,
+    pub sandboxes: Vec<SandboxUsage>,
+}
+
+/// Metering usage report over `[from_unix_ms, to_unix_ms]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeteringReport {
+    pub from_unix_ms: u64,
+    pub to_unix_ms: u64,
+    pub tenants: Vec<TenantUsage>,
+    pub total_active_vcpu_seconds: f64,
+    pub total_active_memory_gib_seconds: f64,
+    pub total_paused_storage_bytes: u64,
+    pub total_proxy_egress_bytes: u64,
+}
+
+pub(crate) struct PendingDefragRestore {
+    pub key: SandboxKey,
+    pub target_node: NodeId,
+    pub expected_revision: u64,
+    pub idempotency_key: IdempotencyKey,
+}
+
+fn node_utilization_pct(
+    allocated_cpu: u32,
+    capacity_cpu: u32,
+    allocated_mem: u64,
+    capacity_mem: u64,
+) -> u8 {
+    let cpu_pct = if capacity_cpu == 0 {
+        100
+    } else {
+        (u128::from(allocated_cpu) * 100) / u128::from(capacity_cpu)
+    };
+    let mem_pct = if capacity_mem == 0 {
+        100
+    } else {
+        (u128::from(allocated_mem) * 100) / u128::from(capacity_mem)
+    };
+    u8::try_from(cpu_pct.max(mem_pct).min(100)).unwrap_or(100)
+}
+
+fn clip_overlap_ms(start: u64, end: u64, from_unix_ms: u64, to_unix_ms: u64) -> u64 {
+    let clipped_start = start.max(from_unix_ms);
+    let clipped_end = end.min(to_unix_ms);
+    clipped_end.saturating_sub(clipped_start)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn ms_to_seconds(ms: u64) -> f64 {
+    (ms as f64) / 1000.0
+}
+
+fn audit_event_sort_key(event: &AuditEvent) -> (u64, u64, &str) {
+    let numeric_seq = event
+        .event_id
+        .strip_prefix("audit-")
+        .and_then(|rest| rest.parse::<u64>().ok())
+        .unwrap_or(u64::MAX);
+    (event.at_unix_ms, numeric_seq, event.event_id.as_str())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -3310,12 +4080,26 @@ impl<S: ControlStore> ControlPlane<S> {
     ///
     /// Returns a store error when the reconciliation cannot be committed.
     pub fn reconcile_node_restart(&mut self, node: &NodeId) -> Result<u64, ControlError> {
-        if let Some(affected) = self.store.try_reconcile_node_restart(node)? {
+        self.reconcile_node_restart_at(node, unix_now_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::reconcile_node_restart`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the reconciliation cannot be committed.
+    pub fn reconcile_node_restart_at(
+        &mut self,
+        node: &NodeId,
+        at_unix_ms: u64,
+    ) -> Result<u64, ControlError> {
+        if let Some(affected) = self.store.try_reconcile_node_restart_at(node, at_unix_ms)? {
             return Ok(affected);
         }
         self.mutate(|state| {
             let mut affected = 0_u64;
             let mut affected_keys = HashSet::new();
+            let mut metering_transitions = Vec::new();
             for sandbox in &mut state.sandboxes {
                 if sandbox.assigned_node.as_deref() != Some(node.0.as_str())
                     || matches!(
@@ -3332,6 +4116,14 @@ impl<S: ControlStore> ControlPlane<S> {
                 sandbox.runtime_generation = sandbox.runtime_generation.saturating_add(1);
                 sandbox.fence_token = sandbox.fence_token.saturating_add(1);
                 sandbox.revision = sandbox.revision.saturating_add(1);
+                metering_transitions.push((
+                    sandbox.tenant.clone(),
+                    sandbox.sandbox.clone(),
+                    sandbox.spec.vcpu_count,
+                    sandbox.spec.memory_mib,
+                    sandbox.runtime_generation,
+                    sandbox.fence_token,
+                ));
                 affected = affected.saturating_add(1);
             }
             if !affected_keys.is_empty() {
@@ -3350,11 +4142,40 @@ impl<S: ControlStore> ControlPlane<S> {
                     }
                 }
                 for operation in &transitioned {
-                    push_operation_transitioned_audit(state, operation);
+                    push_operation_transitioned_audit_at(state, operation, at_unix_ms);
+                }
+                for (tenant, sandbox, vcpu_count, memory_mib, generation, fence_token) in
+                    metering_transitions
+                {
+                    push_metering_state_transition_audit(
+                        state,
+                        &tenant,
+                        &sandbox,
+                        None,
+                        SandboxStateWire::Failed,
+                        vcpu_count,
+                        memory_mib,
+                        generation,
+                        fence_token,
+                        at_unix_ms,
+                    );
                 }
             }
             Ok(affected)
         })
+    }
+
+    /// Alias for [`Self::reconcile_node_restart_at`] for deterministic metering tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the reconciliation cannot be committed.
+    pub fn mark_node_restarted_at(
+        &mut self,
+        node: &NodeId,
+        at_unix_ms: u64,
+    ) -> Result<u64, ControlError> {
+        self.reconcile_node_restart_at(node, at_unix_ms)
     }
 
     /// Assigns a sandbox to a registered node and advances its fencing token.
@@ -3425,6 +4246,10 @@ impl<S: ControlStore> ControlPlane<S> {
             }
             let (generation, fence_token, operation_kind, command_kind) = {
                 let sandbox = &mut state.sandboxes[sandbox_index];
+                if sandbox.fence_token > 0 {
+                    sandbox.runtime_generation = sandbox.runtime_generation.saturating_add(1);
+                }
+                sandbox.desired = DesiredState::Running;
                 sandbox.assigned_node = Some(node.0.clone());
                 // Re-assignment is also the recovery transition after a
                 // failed node or restore. Keep the public state honest while
@@ -3581,7 +4406,26 @@ impl<S: ControlStore> ControlPlane<S> {
         key: &SandboxKey,
         event: NodeEvent,
     ) -> Result<SandboxRecord, ControlError> {
-        if let Some(record) = self.store.try_apply_node_event(key, &event)? {
+        self.apply_node_event_at(key, event, unix_now_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::apply_node_event`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is unknown, the fence is stale, or
+    /// metadata cannot be committed.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_node_event_at(
+        &mut self,
+        key: &SandboxKey,
+        event: NodeEvent,
+        at_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        if let Some(record) = self
+            .store
+            .try_apply_node_event_at(key, &event, at_unix_ms)?
+        {
             return Ok(record);
         }
         self.mutate(|state| {
@@ -3634,6 +4478,7 @@ impl<S: ControlStore> ControlPlane<S> {
             {
                 return sandbox.to_public();
             }
+            let prev_observed = sandbox.observed;
             let mut updated_sandbox = sandbox.clone();
             updated_sandbox.observed = observed;
             if checkpoint.is_some() {
@@ -3643,6 +4488,10 @@ impl<S: ControlStore> ControlPlane<S> {
                 updated_sandbox.assigned_node = None;
             }
             updated_sandbox.revision = updated_sandbox.revision.saturating_add(1);
+            let vcpu_count = updated_sandbox.spec.vcpu_count;
+            let memory_mib = updated_sandbox.spec.memory_mib;
+            let sb_generation = updated_sandbox.runtime_generation;
+            let sb_fence_token = updated_sandbox.fence_token;
             let public = updated_sandbox.to_public()?;
             state.sandboxes[sandbox_index] = updated_sandbox;
             let operation = &mut state.operations[operation_index];
@@ -3653,7 +4502,21 @@ impl<S: ControlStore> ControlPlane<S> {
             };
             operation.error = error;
             let updated_op = operation.clone();
-            push_operation_transitioned_audit(state, &updated_op);
+            push_operation_transitioned_audit_at(state, &updated_op, at_unix_ms);
+            if prev_observed != observed {
+                push_metering_state_transition_audit(
+                    state,
+                    &updated_op.tenant,
+                    &updated_op.sandbox,
+                    Some(updated_op.id.clone()),
+                    observed,
+                    vcpu_count,
+                    memory_mib,
+                    sb_generation,
+                    sb_fence_token,
+                    at_unix_ms,
+                );
+            }
             Ok(public)
         })
     }
@@ -4076,6 +4939,117 @@ impl<S: ControlStore> ControlPlane<S> {
         Ok(operations)
     }
 
+    /// Advances pending fenced defragmentation restores and initiates pauses for
+    /// newly planned low-utilization node migrations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when metadata cannot be read or committed.
+    #[allow(clippy::too_many_lines)]
+    pub fn execute_defrag_step(
+        &mut self,
+        config: &DefragConfig,
+        dry_run: bool,
+    ) -> Result<DefragExecutionReport, ControlError> {
+        let mut restored_operations = Vec::new();
+        let mut paused_operations = Vec::new();
+        let audit_at = if config.now_unix_ms > 0 {
+            config.now_unix_ms
+        } else {
+            unix_now_ms()
+        };
+
+        // Step 1: Advance pending defrag restores for paused sandboxes whose
+        // latest defrag plan matches their current generation & fence token.
+        if !dry_run {
+            let state = self.state()?;
+            for pending in state.pending_defrag_restores()? {
+                if restored_operations.len() >= config.max_migrations {
+                    break;
+                }
+                match self.restore(
+                    &pending.key,
+                    &pending.target_node,
+                    pending.expected_revision,
+                    pending.idempotency_key,
+                ) {
+                    Ok(cmd) => restored_operations.push(cmd.operation_id),
+                    Err(
+                        ControlError::RevisionConflict { .. }
+                        | ControlError::MissingCheckpoint(_)
+                        | ControlError::NodeNotFound(_)
+                        | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        // Step 2: Plan and (unless dry_run) initiate fenced pauses for newly
+        // planned migrations within the remaining budget.
+        let plan_state = self.state()?;
+        let remaining_budget = if dry_run {
+            config.max_migrations
+        } else {
+            config
+                .max_migrations
+                .saturating_sub(restored_operations.len())
+        };
+        let plan_cfg = DefragConfig {
+            max_migrations: remaining_budget,
+            ..*config
+        };
+        let planned = plan_state.plan_defrag(&plan_cfg);
+
+        if !dry_run {
+            for plan in &planned {
+                let key = SandboxKey::new(
+                    plan.tenant.clone(),
+                    SandboxId::new(plan.sandbox.clone())
+                        .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
+                )?;
+                let idem = IdempotencyKey::new(format!(
+                    "defrag-pause-{}-g{}",
+                    plan.sandbox, plan.current_generation
+                ))?;
+                let checkpoint_id =
+                    format!("defrag-g{}-{}", plan.current_generation, plan.target_node);
+                match self.pause(&key, plan.current_revision, idem, checkpoint_id) {
+                    Ok(op) => {
+                        let op_id = op.operation_id.clone();
+                        self.record_audit(
+                            plan.tenant.clone(),
+                            plan.sandbox.clone(),
+                            DEFRAG_MIGRATION_PLANNED_ACTION,
+                            "control-plane",
+                            audit_at,
+                            Some(op_id.clone()),
+                            json!({
+                                "source_node": plan.source_node,
+                                "target_node": plan.target_node,
+                                "source_generation": plan.current_generation,
+                                "fence_token": plan.current_fence_token,
+                            }),
+                        )?;
+                        paused_operations.push(op_id);
+                    }
+                    Err(
+                        ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        let drained_nodes = self.state()?.drained_node_ids();
+        Ok(DefragExecutionReport {
+            planned,
+            paused_operations,
+            restored_operations,
+            drained_nodes,
+        })
+    }
+
     /// Counts non-terminal (`observed` not `Stopped` or `Failed`) sandboxes
     /// belonging to `tenant`.
     ///
@@ -4218,17 +5192,84 @@ fn push_operation_requested_audit(state: &mut ControlState, operation: &Persiste
     });
 }
 
+pub(crate) const fn sandbox_state_wire_str(state: SandboxStateWire) -> &'static str {
+    match state {
+        SandboxStateWire::Creating => "Creating",
+        SandboxStateWire::Running => "Running",
+        SandboxStateWire::Paused => "Paused",
+        SandboxStateWire::Stopping => "Stopping",
+        SandboxStateWire::Stopped => "Stopped",
+        SandboxStateWire::Failed => "Failed",
+    }
+}
+
+pub(crate) fn metering_state_transition_details(
+    observed: SandboxStateWire,
+    vcpu_count: u8,
+    memory_mib: u32,
+    generation: u64,
+    fence_token: u64,
+) -> serde_json::Value {
+    json!({
+        "observed": sandbox_state_wire_str(observed),
+        "vcpu_count": vcpu_count,
+        "memory_mib": memory_mib,
+        "generation": generation,
+        "fence_token": fence_token,
+    })
+}
+
 fn push_operation_transitioned_audit(state: &mut ControlState, operation: &PersistedOperation) {
+    push_operation_transitioned_audit_at(state, operation, unix_now_ms());
+}
+
+fn push_operation_transitioned_audit_at(
+    state: &mut ControlState,
+    operation: &PersistedOperation,
+    at_unix_ms: u64,
+) {
     state.next_sequence = state.next_sequence.saturating_add(1);
     state.audit_events.push(AuditEvent {
         event_id: format!("audit-{}", state.next_sequence),
-        at_unix_ms: unix_now_ms(),
+        at_unix_ms,
         tenant: operation.tenant.clone(),
         sandbox: operation.sandbox.clone(),
         action: transitioned_audit_action(operation.kind),
         actor: "control-plane".into(),
         operation_id: Some(operation.id.clone()),
         details: json!({"phase": operation.phase, "error": operation.error}),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_metering_state_transition_audit(
+    state: &mut ControlState,
+    tenant: &str,
+    sandbox: &str,
+    operation_id: Option<String>,
+    observed: SandboxStateWire,
+    vcpu_count: u8,
+    memory_mib: u32,
+    generation: u64,
+    fence_token: u64,
+    at_unix_ms: u64,
+) {
+    state.next_sequence = state.next_sequence.saturating_add(1);
+    state.audit_events.push(AuditEvent {
+        event_id: format!("audit-{}", state.next_sequence),
+        at_unix_ms,
+        tenant: tenant.to_owned(),
+        sandbox: sandbox.to_owned(),
+        action: METERING_STATE_TRANSITION_ACTION.to_owned(),
+        actor: "control-plane".into(),
+        operation_id,
+        details: metering_state_transition_details(
+            observed,
+            vcpu_count,
+            memory_mib,
+            generation,
+            fence_token,
+        ),
     });
 }
 
@@ -5665,5 +6706,548 @@ mod tests {
 
         // Soft-cordoned node-c is never picked even for tiny workloads when other nodes are full.
         assert!(state.select_node_for_spec(1, 5000, 1000, 60_000).is_none());
+    }
+
+    #[test]
+    fn bin_packing_most_loaded_strategy_prefers_active_tightest_fit() {
+        assert_eq!(
+            SchedulerStrategy::parse(None).expect("default"),
+            SchedulerStrategy::LeastLoaded
+        );
+        assert_eq!(
+            SchedulerStrategy::parse(Some("least_loaded")).expect("least"),
+            SchedulerStrategy::LeastLoaded
+        );
+        for alias in [
+            "most_loaded",
+            "bin_pack",
+            "binpack",
+            "BIN_PACK",
+            "Most_Loaded",
+        ] {
+            assert_eq!(
+                SchedulerStrategy::parse(Some(alias)).expect("alias"),
+                SchedulerStrategy::MostLoaded
+            );
+        }
+        assert!(SchedulerStrategy::parse(Some("random")).is_err());
+
+        let mut control = ControlPlane::new(MemoryStore::default());
+        let node_empty = NodeId::new("node-a-empty").expect("node");
+        let node_light = NodeId::new("node-b-light").expect("node");
+        let node_busy = NodeId::new("node-c-busy").expect("node");
+        for node in [&node_empty, &node_light, &node_busy] {
+            control.heartbeat(node.clone(), 8, 8192, 1_000).expect("hb");
+        }
+
+        // Put 1 small sandbox on node_light (2048 MiB used -> 6144 free),
+        // and 1 larger sandbox on node_busy (6144 MiB used -> 2048 free).
+        // node_empty stays empty (0 active -> 8192 free).
+        for (name, node, vcpu, mem) in [
+            ("sb-light", &node_light, 1_u8, 2048_u32),
+            ("sb-busy", &node_busy, 4_u8, 6144_u32),
+        ] {
+            let k = key("t1", name);
+            let created = control
+                .create(CreateRequest {
+                    key: k.clone(),
+                    spec: SandboxSpec {
+                        image_ref: "/rootfs.ext4".into(),
+                        vcpu_count: vcpu,
+                        memory_mib: mem,
+                        hard_ttl: None,
+                        lease_ttl: None,
+                        renewal_window: Duration::from_secs(30),
+                    },
+                    idempotency_key: IdempotencyKey::new(format!("c-{name}")).expect("idem"),
+                    now_unix_ms: 1_000,
+                })
+                .expect("create");
+            control
+                .assign_node(
+                    &k,
+                    node,
+                    created.sandbox.revision,
+                    IdempotencyKey::new(format!("a-{name}")).expect("idem"),
+                )
+                .expect("assign");
+        }
+
+        let state = control.state().expect("state");
+        // LeastLoaded picks the completely empty node (max available memory = 8192).
+        let least = state
+            .select_node_for_spec_with_strategy(
+                1,
+                1024,
+                1_000,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+            )
+            .expect("least");
+        assert_eq!(least.id, "node-a-empty");
+
+        // MostLoaded packs onto node_busy (active, tightest fit: 2048 free >= 1024).
+        let tightest = state
+            .select_node_for_spec_with_strategy(
+                1,
+                1024,
+                1_000,
+                60_000,
+                SchedulerStrategy::MostLoaded,
+            )
+            .expect("tightest");
+        assert_eq!(tightest.id, "node-c-busy");
+
+        // Request needing 4096 MiB doesn't fit on node_busy (2048 free), so MostLoaded
+        // prefers already-active node_light (6144 free) over empty node_empty (8192 free)!
+        let active_over_empty = state
+            .select_node_for_spec_with_strategy(
+                2,
+                4096,
+                1_000,
+                60_000,
+                SchedulerStrategy::MostLoaded,
+            )
+            .expect("active over empty");
+        assert_eq!(active_over_empty.id, "node-b-light");
+
+        // Request needing 7000 MiB only fits on node_empty -> falls back to empty node.
+        let fallback_empty = state
+            .select_node_for_spec_with_strategy(
+                2,
+                7000,
+                1_000,
+                60_000,
+                SchedulerStrategy::MostLoaded,
+            )
+            .expect("fallback empty");
+        assert_eq!(fallback_empty.id, "node-a-empty");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn defrag_plans_and_executes_fenced_two_phase_hot_migration() {
+        let mut control = ControlPlane::new(MemoryStore::default());
+        let node_dense = NodeId::new("node-dense").expect("node");
+        let node_sparse = NodeId::new("node-sparse").expect("node");
+        let node_empty = NodeId::new("node-empty").expect("node");
+        for node in [&node_dense, &node_sparse, &node_empty] {
+            control.heartbeat(node.clone(), 8, 8192, 1_000).expect("hb");
+        }
+
+        // node-dense: 4 vCPU, 4096 MiB (50% utilized -> target).
+        // node-sparse: 1 vCPU, 1024 MiB (12% utilized -> source <= 35%).
+        // node-empty: 0 active (already drained -> must NOT be chosen as migration target!).
+        let mut cmds = HashMap::new();
+        for (name, node, vcpu, mem) in [
+            ("sb-dense", &node_dense, 4_u8, 4096_u32),
+            ("sb-sparse", &node_sparse, 1_u8, 1024_u32),
+        ] {
+            let k = key("t1", name);
+            let created = control
+                .create(CreateRequest {
+                    key: k.clone(),
+                    spec: SandboxSpec {
+                        image_ref: "/rootfs.ext4".into(),
+                        vcpu_count: vcpu,
+                        memory_mib: mem,
+                        hard_ttl: None,
+                        lease_ttl: None,
+                        renewal_window: Duration::from_secs(30),
+                    },
+                    idempotency_key: IdempotencyKey::new(format!("c-{name}")).expect("idem"),
+                    now_unix_ms: 1_000,
+                })
+                .expect("create");
+            let cmd = control
+                .assign_node(
+                    &k,
+                    node,
+                    created.sandbox.revision,
+                    IdempotencyKey::new(format!("a-{name}")).expect("idem"),
+                )
+                .expect("assign");
+            control
+                .apply_node_event_at(
+                    &k,
+                    NodeEvent {
+                        operation_id: cmd.operation_id.clone(),
+                        sandbox: name.to_owned(),
+                        generation: cmd.generation,
+                        fence_token: cmd.fence_token,
+                        observed: SandboxStateWire::Running,
+                        checkpoint: None,
+                        error: None,
+                    },
+                    1_500,
+                )
+                .expect("running");
+            cmds.insert(name, cmd);
+        }
+
+        let cfg = DefragConfig {
+            max_source_utilization_pct: 35,
+            max_migrations: 8,
+            max_heartbeat_age_ms: 60_000,
+            now_unix_ms: 2_000,
+        };
+
+        // Dry run plans the migration without mutating state.
+        let dry = control
+            .execute_defrag_step(&cfg, true)
+            .expect("dry run defrag");
+        assert_eq!(dry.planned.len(), 1);
+        assert_eq!(dry.planned[0].sandbox, "sb-sparse");
+        assert_eq!(dry.planned[0].source_node, "node-sparse");
+        assert_eq!(dry.planned[0].target_node, "node-dense");
+        assert_eq!(dry.paused_operations.len(), 0);
+        assert_eq!(dry.restored_operations.len(), 0);
+        assert_eq!(dry.drained_nodes, vec!["node-empty".to_owned()]);
+
+        // Phase 1: live defrag issues fenced pause on node-sparse + audit plan.
+        let phase1 = control
+            .execute_defrag_step(&cfg, false)
+            .expect("phase 1 defrag");
+        assert_eq!(phase1.planned.len(), 1);
+        assert_eq!(phase1.paused_operations.len(), 1);
+        assert_eq!(phase1.restored_operations.len(), 0);
+
+        let sb_sparse_key = key("t1", "sb-sparse");
+        let pending_sparse = control
+            .pending_node_commands(&node_sparse)
+            .expect("pending sparse");
+        assert_eq!(pending_sparse.len(), 1);
+        let pause_cmd = &pending_sparse[0].request.command;
+        let old_gen = pause_cmd.generation;
+        let old_fence = pause_cmd.fence_token;
+
+        // Source node finishes checkpoint & reports Paused.
+        control
+            .apply_node_event_at(
+                &sb_sparse_key,
+                NodeEvent {
+                    operation_id: pause_cmd.operation_id.clone(),
+                    sandbox: "sb-sparse".to_owned(),
+                    generation: old_gen,
+                    fence_token: old_fence,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "sb-sparse".to_owned(),
+                        checkpoint_id: format!("defrag-g{old_gen}-node-dense"),
+                    }),
+                    error: None,
+                },
+                3_000,
+            )
+            .expect("paused");
+
+        // Phase 2: live defrag advances pending restore onto node-dense with bumped gen & fence!
+        let phase2 = control
+            .execute_defrag_step(&cfg, false)
+            .expect("phase 2 defrag");
+        assert_eq!(phase2.restored_operations.len(), 1);
+        assert_eq!(phase2.paused_operations.len(), 0);
+        assert_eq!(
+            phase2.drained_nodes,
+            vec!["node-empty".to_owned(), "node-sparse".to_owned()]
+        );
+
+        let pending_dense = control
+            .pending_node_commands(&node_dense)
+            .expect("pending dense");
+        assert_eq!(pending_dense.len(), 1);
+        let restore_cmd = &pending_dense[0].request.command;
+        assert!(restore_cmd.generation > old_gen);
+        assert!(restore_cmd.fence_token > old_fence);
+        assert!(matches!(restore_cmd.kind, NodeCommandKind::Restore { .. }));
+
+        // Late event from the old source node with stale (old_gen, old_fence) MUST be rejected!
+        let stale_err = control
+            .apply_node_event_at(
+                &sb_sparse_key,
+                NodeEvent {
+                    operation_id: restore_cmd.operation_id.clone(),
+                    sandbox: "sb-sparse".to_owned(),
+                    generation: old_gen,
+                    fence_token: old_fence,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                3_500,
+            )
+            .expect_err("stale source-node event must be rejected");
+        assert!(matches!(stale_err, ControlError::StaleFence { .. }));
+
+        // Target node completes restore -> Running on node-dense!
+        let migrated = control
+            .apply_node_event_at(
+                &sb_sparse_key,
+                NodeEvent {
+                    operation_id: restore_cmd.operation_id.clone(),
+                    sandbox: "sb-sparse".to_owned(),
+                    generation: restore_cmd.generation,
+                    fence_token: restore_cmd.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                4_000,
+            )
+            .expect("migrated running");
+        assert_eq!(migrated.observed, SandboxState::Running);
+        assert_eq!(migrated.desired, DesiredState::Running);
+        assert_eq!(migrated.assigned_node, Some(node_dense));
+        assert_eq!(
+            control.state().expect("state").drained_node_ids(),
+            vec!["node-empty".to_owned(), "node-sparse".to_owned()]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn compute_metering_tracks_active_window_pause_restart_egress_storage_and_dedup() {
+        let mut control = ControlPlane::new(MemoryStore::default());
+        let node = NodeId::new("node-m1").expect("node");
+        control
+            .heartbeat(node.clone(), 16, 16_384, 1_000)
+            .expect("hb");
+
+        // Tenant alpha: 2 vCPU, 1024 MiB (1 GiB).
+        // Runs [1_000, 6_000] (5s), pauses [6_000, 10_000], resumes [10_000, 15_000] (5s),
+        // then node restarts at t=15_000 -> Failed (stops billing!).
+        let k_alpha = key("tenant-alpha", "sb-alpha");
+        let c_alpha = control
+            .create(CreateRequest {
+                key: k_alpha.clone(),
+                spec: SandboxSpec {
+                    image_ref: "/rootfs.ext4".into(),
+                    vcpu_count: 2,
+                    memory_mib: 1024,
+                    hard_ttl: None,
+                    lease_ttl: None,
+                    renewal_window: Duration::from_secs(30),
+                },
+                idempotency_key: IdempotencyKey::new("c-alpha").expect("idem"),
+                now_unix_ms: 500,
+            })
+            .expect("create alpha");
+        let a_alpha = control
+            .assign_node(
+                &k_alpha,
+                &node,
+                c_alpha.sandbox.revision,
+                IdempotencyKey::new("a-alpha").expect("idem"),
+            )
+            .expect("assign alpha");
+        let run_ev = NodeEvent {
+            operation_id: a_alpha.operation_id.clone(),
+            sandbox: "sb-alpha".into(),
+            generation: a_alpha.generation,
+            fence_token: a_alpha.fence_token,
+            observed: SandboxStateWire::Running,
+            checkpoint: None,
+            error: None,
+        };
+        let running = control
+            .apply_node_event_at(&k_alpha, run_ev.clone(), 1_000)
+            .expect("start alpha");
+        // Idempotent replay of the same node event must not double-count.
+        let _ = control
+            .apply_node_event_at(&k_alpha, run_ev, 2_000)
+            .expect("replay start alpha");
+
+        // Pause at t=6_000 + telemetry (egress=1000, storage=50_000_000).
+        let pause_op = control
+            .pause(
+                &k_alpha,
+                running.revision,
+                IdempotencyKey::new("p-alpha").expect("idem"),
+                "cp-1",
+            )
+            .expect("pause");
+        let paused = control
+            .apply_node_event_at(
+                &k_alpha,
+                NodeEvent {
+                    operation_id: pause_op.operation_id.clone(),
+                    sandbox: "sb-alpha".into(),
+                    generation: pause_op.operation.generation,
+                    fence_token: pause_op.operation.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "sb-alpha".into(),
+                        checkpoint_id: "cp-1".into(),
+                    }),
+                    error: None,
+                },
+                6_000,
+            )
+            .expect("paused");
+        // Record telemetry twice with the same operation_id/gen/fence -> deduplicated!
+        for ts in [6_000_u64, 6_100] {
+            control
+                .record_audit(
+                    "tenant-alpha",
+                    "sb-alpha",
+                    METERING_TELEMETRY_ACTION,
+                    "node-agent",
+                    ts,
+                    Some(pause_op.operation_id.clone()),
+                    json!({
+                        "proxy_egress_bytes": 1_000,
+                        "paused_storage_bytes": 50_000_000,
+                        "generation": pause_op.operation.generation,
+                        "fence_token": pause_op.operation.fence_token,
+                    }),
+                )
+                .expect("telemetry");
+        }
+        // Additional proxy audit telemetry with no operation_id at t=11_000 -> summed.
+        control
+            .record_audit(
+                "tenant-alpha",
+                "sb-alpha",
+                METERING_TELEMETRY_ACTION,
+                "proxy",
+                11_000,
+                None,
+                json!({ "proxy_egress_bytes": 2_500 }),
+            )
+            .expect("proxy egress");
+
+        // Resume at t=10_000.
+        let resume_op = control
+            .resume(
+                &k_alpha,
+                paused.revision,
+                IdempotencyKey::new("r-alpha").expect("idem"),
+            )
+            .expect("resume");
+        control
+            .apply_node_event_at(
+                &k_alpha,
+                NodeEvent {
+                    operation_id: resume_op.operation_id,
+                    sandbox: "sb-alpha".into(),
+                    generation: resume_op.operation.generation,
+                    fence_token: resume_op.operation.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                10_000,
+            )
+            .expect("resumed");
+
+        // Node restart at t=15_000 transitions alpha -> Failed, halting active billing!
+        assert_eq!(
+            control
+                .mark_node_restarted_at(&node, 15_000)
+                .expect("restart"),
+            1
+        );
+
+        // Tenant beta: 1 vCPU, 512 MiB (0.5 GiB), runs [2_000, 12_000] then Stopped at 12_000.
+        let k_beta = key("tenant-beta", "sb-beta");
+        let c_beta = control
+            .create(CreateRequest {
+                key: k_beta.clone(),
+                spec: SandboxSpec {
+                    image_ref: "/rootfs.ext4".into(),
+                    vcpu_count: 1,
+                    memory_mib: 512,
+                    hard_ttl: None,
+                    lease_ttl: None,
+                    renewal_window: Duration::from_secs(30),
+                },
+                idempotency_key: IdempotencyKey::new("c-beta").expect("idem"),
+                now_unix_ms: 1_500,
+            })
+            .expect("create beta");
+        let a_beta = control
+            .assign_node(
+                &k_beta,
+                &node,
+                c_beta.sandbox.revision,
+                IdempotencyKey::new("a-beta").expect("idem"),
+            )
+            .expect("assign beta");
+        let beta_running = control
+            .apply_node_event_at(
+                &k_beta,
+                NodeEvent {
+                    operation_id: a_beta.operation_id,
+                    sandbox: "sb-beta".into(),
+                    generation: a_beta.generation,
+                    fence_token: a_beta.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                2_000,
+            )
+            .expect("beta run");
+        control
+            .record_audit(
+                "tenant-beta",
+                "sb-beta",
+                METERING_TELEMETRY_ACTION,
+                "node-agent",
+                8_000,
+                None,
+                json!({ "paused_storage_bytes": 12_345_678 }),
+            )
+            .expect("beta storage");
+        let destroy_beta = control
+            .destroy(
+                &k_beta,
+                beta_running.revision,
+                IdempotencyKey::new("d-beta").expect("idem"),
+            )
+            .expect("destroy beta");
+        control
+            .apply_node_event_at(
+                &k_beta,
+                NodeEvent {
+                    operation_id: destroy_beta.operation_id,
+                    sandbox: "sb-beta".into(),
+                    generation: destroy_beta.operation.generation,
+                    fence_token: destroy_beta.operation.fence_token,
+                    observed: SandboxStateWire::Stopped,
+                    checkpoint: None,
+                    error: None,
+                },
+                12_000,
+            )
+            .expect("beta stopped");
+
+        let state = control.state().expect("state");
+
+        // Full window [0, 20_000]:
+        // alpha: 5s + 5s = 10s * 2 vCPU = 20 vCPU-s, 10s * 1 GiB = 10 GiB-s, storage=50_000_000, egress=3_500.
+        // beta: 10s * 1 vCPU = 10 vCPU-s, 10s * 0.5 GiB = 5 GiB-s, storage=0 (Stopped at 12_000!), egress=0.
+        let full = state.compute_metering(None, 0, 20_000);
+        assert_eq!(full.tenants.len(), 2);
+        assert!((full.total_active_vcpu_seconds - 30.0).abs() < 1e-6);
+        assert!((full.total_active_memory_gib_seconds - 15.0).abs() < 1e-6);
+        assert_eq!(full.total_paused_storage_bytes, 50_000_000);
+        assert_eq!(full.total_proxy_egress_bytes, 3_500);
+
+        // Tenant-filtered window clipping [4_000, 12_000] for tenant-alpha:
+        // [1_000, 6_000] clipped -> [4_000, 6_000] (2s)
+        // [10_000, 15_000] clipped -> [10_000, 12_000] (2s)
+        // Total = 4s -> 8 vCPU-s, 4 GiB-s, egress = 1_000 + 2_500 = 3_500.
+        let clipped = state.compute_metering(Some("tenant-alpha"), 4_000, 12_000);
+        assert_eq!(clipped.tenants.len(), 1);
+        assert_eq!(clipped.tenants[0].tenant, "tenant-alpha");
+        assert!((clipped.tenants[0].active_vcpu_seconds - 8.0).abs() < 1e-6);
+        assert!((clipped.tenants[0].active_memory_gib_seconds - 4.0).abs() < 1e-6);
+        assert_eq!(clipped.tenants[0].proxy_egress_bytes, 3_500);
+
+        // Inverted window returns zeroed empty report.
+        let empty = state.compute_metering(None, 10_000, 10_000);
+        assert_eq!(empty.tenants.len(), 0);
+        assert_eq!(empty.total_proxy_egress_bytes, 0);
     }
 }

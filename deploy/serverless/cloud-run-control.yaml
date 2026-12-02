@@ -1,0 +1,126 @@
+# Cloud Run v1 Service manifest for stateless, scale-to-zero mabox-control-server.
+#
+# Deploy with:
+#   gcloud run services replace deploy/serverless/cloud-run-control.yaml \
+#     --region us-central1
+#
+# Replace all REPLACE_ME_* placeholders before applying:
+#   - REPLACE_ME_PROJECT_ID   : GCP project ID
+#   - REPLACE_ME_MABOX_BUCKET : Same-region GCS checkpoint/CAS bucket name
+#
+# Required Secret Manager secrets (grant roles/secretmanager.secretAccessor to
+# the Cloud Run service account):
+#   - mabox-database-dsn            : postgresql://...?sslmode=require
+#   - mabox-control-api-token       : >=16-char bearer token for control API callers
+#   - mabox-node-registration-token : >=16-char bootstrap token for KVM workers
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: mabox-control-server
+  labels:
+    cloud.googleapis.com/location: us-central1
+    app.kubernetes.io/name: mabox
+    app.kubernetes.io/component: control
+  annotations:
+    # Restrict ingress to VPC/internal callers (GCE workers, autoscaler, API
+    # gateway). Switch to internal-and-cloud-load-balancing when terminating
+    # TLS through an external HTTPS Load Balancer / IAP gateway.
+    run.googleapis.com/ingress: internal
+spec:
+  template:
+    metadata:
+      annotations:
+        # Scale to zero when idle; burst up to 10 stateless HTTP/1.1 replicas.
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "10"
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/startup-cpu-boost: "true"
+        # Keep CPU allocated while an instance is warm so the background
+        # autopause/lease reaper runs cleanly during worker long-polls; Cloud
+        # Run still scales the service down to minScale: 0 when idle.
+        # Set to "true" for pure request-only billing if driving reconciliation
+        # externally via Cloud Scheduler.
+        run.googleapis.com/cpu-throttling: "false"
+        # Uncomment for Direct VPC Egress (required to reach private Cloud SQL /
+        # AlloyDB or internal VPC endpoints without a Serverless VPC connector):
+        # run.googleapis.com/network-interfaces: '[{"network":"default","subnetwork":"default"}]'
+        # run.googleapis.com/vpc-access-egress: private-ranges-only
+    spec:
+      containerConcurrency: 80
+      # Must exceed worker MABOX_CONTROL_LONG_POLL_MS (25000 ms) with margin.
+      timeoutSeconds: 300
+      serviceAccountName: mabox-control@REPLACE_ME_PROJECT_ID.iam.gserviceaccount.com
+      containers:
+        - name: mabox-control-server
+          image: us-central1-docker.pkg.dev/REPLACE_ME_PROJECT_ID/mabox/mabox-control-server:0.1.0
+          ports:
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          env:
+            - name: MABOX_CONTROL_ADDR
+              value: "0.0.0.0:8080"
+            - name: MABOX_CONTROL_PROFILE
+              value: "cloud"
+            - name: MABOX_PROFILE
+              value: "cloud"
+            - name: MABOX_CLOUD_ONLY
+              value: "true"
+            - name: MABOX_REQUIRE_DATABASE
+              value: "true"
+            - name: MABOX_DATABASE_SCHEMA
+              value: "normalized"
+            - name: MABOX_SCHEDULER_STRATEGY
+              value: "most_loaded"
+            - name: MABOX_ARTIFACT_ROOTFS
+              value: "/rootfs.ext4"
+            - name: MABOX_REAPER_INTERVAL_MS
+              value: "5000"
+            - name: MABOX_HEARTBEAT_WRITE_INTERVAL_MS
+              value: "15000"
+            - name: MABOX_STORAGE_BACKEND
+              value: "object"
+            - name: MABOX_OBJECT_STORE_PROVIDER
+              value: "gcs"
+            - name: MABOX_OBJECT_STORE_ENDPOINT
+              value: "https://storage.googleapis.com"
+            - name: MABOX_OBJECT_STORE_BUCKET
+              value: "REPLACE_ME_MABOX_BUCKET"
+            - name: MABOX_OBJECT_STORE_REGION
+              value: "us-central1"
+            - name: MABOX_DATABASE_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: mabox-database-dsn
+                  key: latest
+            - name: MABOX_CONTROL_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: mabox-control-api-token
+                  key: latest
+            - name: MABOX_NODE_REGISTRATION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: mabox-node-registration-token
+                  key: latest
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+  traffic:
+    - percent: 100
+      latestRevision: true

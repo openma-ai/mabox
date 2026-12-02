@@ -36,6 +36,14 @@ Use a managed PostgreSQL endpoint for a multi-replica control deployment. The
 in-cluster PostgreSQL manifest is a low-cost validation dependency, not the
 recommended production database topology.
 
+`values.cloud-strict-1to1.yaml` is an optional overlay layered on top of
+`values.cloud.yaml` (`-f deploy/helm/mabox/values.cloud.yaml -f deploy/helm/mabox/values.cloud-strict-1to1.yaml`)
+for dedicated 1:1 physical vCPU and memory allocation (`MABOX_CPU_OVERCOMMIT_RATIO=1.0`,
+`MABOX_MEMORY_OVERCOMMIT_RATIO=1.0`), bin-packing scheduling
+(`MABOX_SCHEDULER_STRATEGY=most_loaded`), chunked lazy UFFD memory restore
+(`MABOX_CHUNKED_LAZY_MEMORY=true`), and XFS `reflink=1` Local SSD node storage
+at `/mnt/disks/ssd0/mabox`.
+
 ## Install
 
 ```bash
@@ -160,6 +168,160 @@ deployed separately and can evolve without changing the control-plane API.
   or `deploy/storage-lifecycle/s3-lifecycle.json` to your artifact bucket (see
   `deploy/storage-lifecycle/README.md`) to expire interrupted multipart uploads
   and `staging/checkpoints/` prefixes and tier cold blobs automatically.
+
+## GCP Machine Selection, Strict 1:1 Non-Overcommit, XFS CoW & GCS Best Practices
+
+### GCP Machine Selection for Firecracker KVM Workers
+
+Firecracker requires Linux `/dev/kvm` inside every worker node. On Google Cloud
+Platform, choose an Intel machine family that supports nested virtualization
+(with `--enable-nested-virtualization` on GCE / GKE node pools) or a bare-metal
+Intel host:
+
+| Machine Family | CPU Platform | vCPU : GiB RAM | KVM Mode | Recommended Role |
+| --- | --- | --- | --- | --- |
+| **`n4-highcpu`** (e.g. `n4-highcpu-8`) | Intel Emerald Rapids | **1 : 2** | Nested KVM | Default strict 1:1 worker; 1:2 ratio matches typical 1 vCPU / 1–2 GiB microVMs without paying for stranded RAM |
+| **`c3-highcpu`** / **`c3-highcpu-*-lssd`** | Intel Sapphire Rapids | **1 : 2** | Nested KVM | High-IPC strict 1:1 worker; `-lssd` variants pair native Titanium NVMe Local SSD with XFS `reflink=1` |
+| **`n2`** / **`n2-highcpu`** | Intel Cascade / Ice Lake | 1 : 4 / **1 : 2** | Nested KVM | Broad regional availability with optional attachable NVMe Local SSDs |
+| **`c3-standard-192-metal`** | Intel Sapphire Rapids (Bare Metal) | 1 : 4 | **Native KVM** | Zero nested-virtualization overhead, maximum microVM density, and lowest p99 VM-exit / resume latency |
+
+> **Warning — Do NOT use AMD `c3d` or `n2d` on GCP**: AMD `c3d` and `n2d`
+> machine families do **not** support nested virtualization on Google Cloud.
+> Attempting to run Firecracker workers on `c3d` or `n2d` will fail
+> `kvm-preflight` because `/dev/kvm` is unavailable.
+
+### Strict 1:1 Non-Overcommit Helm Overlay
+
+By default, `values.cloud.yaml` sets `MABOX_CPU_OVERCOMMIT_RATIO=4.0` and
+`MABOX_MEMORY_OVERCOMMIT_RATIO=2.0` for maximum burst density on oversubscribed
+nodes. For latency-sensitive or compute-bound workloads that require deterministic
+1:1 vCPU and physical RAM isolation without noisy-neighbor CPU steal or balloon
+reclamation, layer [`values.cloud-strict-1to1.yaml`](../deploy/helm/mabox/values.cloud-strict-1to1.yaml)
+on top of `values.cloud.yaml`:
+
+```bash
+helm upgrade --install mabox deploy/helm/mabox \
+  --namespace mabox --create-namespace \
+  -f deploy/helm/mabox/values.cloud.yaml \
+  -f deploy/helm/mabox/values.cloud-strict-1to1.yaml \
+  --set postgresql.enabled=false \
+  --set storage.objectStore.provider=gcs \
+  --set storage.objectStore.endpoint=https://storage.googleapis.com \
+  --set storage.objectStore.bucket=my-mabox-bucket \
+  --set storage.objectStore.region=us-central1 \
+  --set-string storage.existingSecret=mabox-control-credentials
+```
+
+Pairing strict 1:1 non-overcommit (`MABOX_CPU_OVERCOMMIT_RATIO=1.0`,
+`MABOX_MEMORY_OVERCOMMIT_RATIO=1.0`) with 1:2 `highcpu` shapes (`n4-highcpu` or
+`c3-highcpu`) eliminates paying for unused host RAM while keeping 512 MiB
+reserved (`MABOX_MEMORY_RESERVE_MIB=512`) for the host kernel, kubelet, and
+`mabox-node-agent`.
+
+### XFS `reflink=1` (`FICLONE`) on Local SSD
+
+`mabox-storage` clones immutable CAS rootfs and memory base layers into
+per-sandbox writable files via Linux `FICLONE` (`reflink_copy::reflink_or_copy`).
+To avoid falling back to full byte-for-byte file copies on `ext4` (which adds
+tens to hundreds of milliseconds per launch and saturates disk write bandwidth),
+format each worker's Local SSD (`/dev/nvme0n1` or
+`/dev/disk/by-id/google-local-nvme-ssd-0`) as **XFS with `reflink=1`** and mount
+it under the node state directory (`/mnt/disks/ssd0/mabox` in
+`values.cloud-strict-1to1.yaml`, or `/var/lib/mabox` on standalone GCE workers):
+
+```bash
+mkfs.xfs -f -m reflink=1,crc=1 /dev/nvme0n1
+mkdir -p /mnt/disks/ssd0/mabox
+mount -t xfs -o defaults,noatime,discard /dev/nvme0n1 /mnt/disks/ssd0
+xfs_info /mnt/disks/ssd0 | grep 'reflink=1'
+```
+
+- **XFS `reflink=1`**: single-digit millisecond O(1) extent-sharing CoW clone;
+  only dirty blocks written by the guest allocate new SSD sectors.
+- **`ext4` fallback**: lacks `FICLONE` support and copies the entire rootfs
+  image on every launch/restore.
+- **No Local SSD attached (e.g. `n4-highcpu` Hyperdisk)**: back the state
+  directory with a sparse XFS `reflink=1` loopback image (automated by
+  [`deploy/serverless/gce-worker-startup.sh`](../deploy/serverless/gce-worker-startup.sh))
+  so `FICLONE` CoW remains active.
+
+### Same-Region GCS, DirectPath / Private Google Access & Chunked Lazy UFFD
+
+- **Same-region bucket**: Create the GCS artifact/checkpoint bucket as a
+  single-region bucket in the **exact same region** as your KVM worker pool
+  (for example `us-central1`). Intra-region GCE/GKE ↔ GCS traffic incurs **$0
+  network egress fees** and achieves lowest round-trip latency.
+- **DirectPath & Private Google Access**: Enable **Private Google Access** on
+  worker subnets (`--enable-private-ip-google-access`) and allow DirectPath to
+  `storage.googleapis.com` so worker nodes fetch and upload CAS blobs directly
+  over Google's private backbone without routing through Cloud NAT (eliminating
+  NAT per-GiB processing charges and NAT port exhaustion).
+- **Chunked Range-GET Lazy UFFD (`MABOX_CHUNKED_LAZY_MEMORY=true`)**: Combined
+  with `MABOX_UFFD_LAZY_MEMORY=true`, restoring a paused sandbox or cloning a
+  Golden Snapshot fetches only the faulted guest-memory chunks from GCS via HTTP
+  byte-range `GET` requests instead of downloading the full RAM image before VM
+  resume. This cuts restore latency and trims redundant GCS reads on short-lived
+  sandboxes.
+- **Lifecycle policy**: Apply
+  [`deploy/storage-lifecycle/gcs-lifecycle.json`](../deploy/storage-lifecycle/gcs-lifecycle.json)
+  to expire orphaned `staging/checkpoints/` leases and incomplete multipart
+  uploads after 1 day while tiering cold `blobs/sha256/` objects to Nearline and
+  Coldline.
+
+### Golden Snapshot Baking (`mabox-node-agent bake-golden`)
+
+To launch fresh sandboxes in ~30–50ms instead of cold-booting a guest kernel,
+pre-warm a template microVM and commit an immutable Golden Snapshot into the
+shared GCS bucket:
+
+```bash
+mabox-node-agent bake-golden \
+  --source-sandbox golden-default \
+  --checkpoint-id v1 \
+  --rootfs /rootfs.ext4 \
+  --vcpu 1 \
+  --memory-mib 512
+```
+
+Bind the committed snapshot (`"golden_snapshot": { "source_sandbox": "golden-default", "checkpoint_id": "v1" }`)
+to a named profile in `MABOX_PROFILES_JSON` (`profilesJson` in Helm values). All
+subsequent launches using that profile fast-clone via Firecracker snapshot load
++ XFS `FICLONE` + chunked lazy UFFD, falling back cleanly to cold boot if a
+snapshot reference is missing.
+
+### Bin-Packing & Fleet Defragmentation
+
+- **`MABOX_SCHEDULER_STRATEGY=most_loaded`**: Configures `mabox-control-server`
+  to bin-pack incoming sandboxes onto the most loaded schedulable worker that
+  still satisfies CPU/memory headroom, rather than spreading sandboxes evenly.
+  Packing leaves underutilized hosts empty sooner so node autoscalers can scale
+  them in.
+- **`POST /v1/nodes/defrag`**: Triggers controlled fleet consolidation across
+  underutilized workers (checkpointing and migrating/re-packing sandboxes onto
+  denser hosts) so fragmented clusters drain idle nodes cleanly for scale-down.
+
+### Per-Second Tenant Metering (`GET /v1/metering/usage`)
+
+Query `GET /v1/metering/usage` on `mabox-control-server` (authenticated with
+`Authorization: Bearer <MABOX_CONTROL_API_TOKEN>`) to inspect per-second active
+compute (vCPU-seconds, memory-MiB-seconds) and durable checkpoint/storage usage
+broken down by tenant and optional time window:
+
+```bash
+curl -fsS \
+  -H "Authorization: Bearer ${MABOX_CONTROL_API_TOKEN}" \
+  "http://${CONTROL_HOST}:8080/v1/metering/usage?tenant=acme"
+```
+
+### K8s-Free `0→N` Serverless Pay-Per-Use Deployments
+
+If you want true pay-per-use infrastructure without operating a Kubernetes
+cluster or paying for idle GKE control-plane and node-pool overhead, use the
+K8s-free deployment kit in
+[`deploy/serverless/README.md`](../deploy/serverless/README.md). It pairs
+`mabox-control-server` on Cloud Run (`minScale: 0`) and serverless PostgreSQL 17
+with a `0→N` (or `1→N` warm-seed) GCE KVM worker fleet managed by
+`mabox-autoscaler`.
 
 ## Validation
 

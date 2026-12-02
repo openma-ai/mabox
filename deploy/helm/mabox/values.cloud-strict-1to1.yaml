@@ -1,0 +1,66 @@
+# Strict 1:1 non-overcommit cloud overlay for mabox.
+#
+# Layer this file on top of values.cloud.yaml:
+#   helm upgrade --install mabox deploy/helm/mabox \
+#     --namespace mabox --create-namespace \
+#     -f deploy/helm/mabox/values.cloud.yaml \
+#     -f deploy/helm/mabox/values.cloud-strict-1to1.yaml \
+#     --set postgresql.enabled=false \
+#     --set storage.objectStore.bucket=my-mabox-bucket \
+#     --set storage.objectStore.region=us-central1 \
+#     --set-string storage.existingSecret=mabox-control-credentials
+#
+# Designed for Intel KVM nodes with a 1:2 vCPU:GiB RAM shape (GCP n4-highcpu,
+# c3-highcpu, c3-highcpu-*-lssd, n2-highcpu, or bare-metal c3-standard-192-metal)
+# where every microVM receives dedicated 1:1 physical vCPU and physical RAM
+# without oversubscription steal or balloon throttling.
+#
+# Note: Helm replaces YAML list fields when merging value files, so control.env
+# and node.env below carry forward the required cloud tuning entries from
+# values.cloud.yaml alongside strict 1:1 and bin-packing overrides.
+
+control:
+  env:
+    - name: MABOX_REAPER_INTERVAL_MS
+      value: "5000"
+    - name: MABOX_HEARTBEAT_WRITE_INTERVAL_MS
+      value: "15000"
+    # Bin-pack sandboxes onto the most utilized schedulable node so idle nodes
+    # drain completely for autoscaler scale-in and POST /v1/nodes/defrag.
+    - name: MABOX_SCHEDULER_STRATEGY
+      value: "most_loaded"
+
+node:
+  # Mount an XFS (reflink=1,crc=1) NVMe Local SSD prepared on each worker node
+  # at /mnt/disks/ssd0 (for example via a GKE Local SSD node-init DaemonSet:
+  #   mkfs.xfs -f -m reflink=1,crc=1 /dev/nvme0n1
+  #   mount -t xfs -o defaults,noatime,discard /dev/nvme0n1 /mnt/disks/ssd0
+  # ). XFS reflink=1 enables single-digit millisecond Linux FICLONE CoW cloning
+  # for writable rootfs and memory layers instead of full byte copies on ext4.
+  localStorage:
+    enabled: true
+    hostPath: /mnt/disks/ssd0/mabox
+    type: DirectoryOrCreate
+  env:
+    - name: MABOX_CPU_OVERCOMMIT_RATIO
+      value: "1.0"
+    - name: MABOX_MEMORY_OVERCOMMIT_RATIO
+      value: "1.0"
+    - name: MABOX_MEMORY_RESERVE_MIB
+      value: "512"
+    - name: MABOX_UFFD_LAZY_MEMORY
+      value: "true"
+    - name: MABOX_CHUNKED_LAZY_MEMORY
+      value: "true"
+    - name: MABOX_INCREMENTAL_SNAPSHOTS
+      value: "true"
+    - name: MABOX_EVICT_ON_PAUSE
+      value: "true"
+    - name: MABOX_MAX_MEMORY_LAYERS
+      value: "8"
+    - name: MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES
+      value: "4096"
+    - name: MABOX_CONTROL_IDLE_POLL_MAX_MS
+      value: "5000"
+    - name: MABOX_CONTROL_LONG_POLL_MS
+      value: "25000"

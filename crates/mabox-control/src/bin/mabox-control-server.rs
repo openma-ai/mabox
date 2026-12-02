@@ -33,10 +33,11 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use mabox_control::{
-    ControlError, ControlPlane, ControlStore, CreateRequest, DesiredState, ExecRequest, FileStore,
-    IdempotencyKey, LsmDurability, LsmStore, NetworkPolicy, NodeCommandKind, NodeEvent,
-    NodeExecResult, NodeId, NodeSpec, NormalizedPostgresStore, OperationKind, OperationPhase,
-    PostgresStore, ProfileCatalog, PruneStats, RuntimeProfile, SandboxKey, SandboxPolicy,
+    ControlError, ControlPlane, ControlStore, CreateRequest, DefragConfig, DefragExecutionReport,
+    DesiredState, ExecRequest, FileStore, IdempotencyKey, LsmDurability, LsmStore,
+    METERING_TELEMETRY_ACTION, NetworkPolicy, NodeCommandKind, NodeEvent, NodeExecResult, NodeId,
+    NodeSpec, NormalizedPostgresStore, OperationKind, OperationPhase, PostgresStore,
+    ProfileCatalog, PruneStats, RuntimeProfile, SandboxKey, SandboxPolicy, SchedulerStrategy,
 };
 use mabox_core::{SandboxId, SandboxState};
 use papaya::HashMap as LockFreeMap;
@@ -352,6 +353,42 @@ struct EventRequest {
     sandbox: String,
     event: NodeEvent,
     registration_token: Option<String>,
+    #[serde(default)]
+    proxy_egress_bytes: Option<u64>,
+    #[serde(default)]
+    paused_storage_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScheduleRequest {
+    vcpu_count: u32,
+    memory_mib: u64,
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default)]
+    max_heartbeat_age_ms: Option<u64>,
+    #[serde(default)]
+    now_unix_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ScheduleResponse {
+    strategy: SchedulerStrategy,
+    node: Option<mabox_control::NodeCapacityView>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DefragRequest {
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    max_source_utilization_pct: Option<u8>,
+    #[serde(default)]
+    max_migrations: Option<usize>,
+    #[serde(default)]
+    max_heartbeat_age_ms: Option<u64>,
+    #[serde(default)]
+    now_unix_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -745,6 +782,7 @@ struct ServerConfig {
     reaper_interval_ms: u64,
     retention_audit_ms: Option<u64>,
     retention_ops_ms: Option<u64>,
+    scheduler_strategy: SchedulerStrategy,
     profiles: ProfileCatalog,
 }
 
@@ -794,6 +832,7 @@ impl ServerConfig {
             reaper_interval_ms: 0,
             retention_audit_ms: None,
             retention_ops_ms: None,
+            scheduler_strategy: SchedulerStrategy::LeastLoaded,
             profiles: ProfileCatalog::builtin(),
         }
     }
@@ -813,6 +852,9 @@ impl ServerConfig {
             env_u64("MABOX_REAPER_INTERVAL_MS").unwrap_or(DEFAULT_REAPER_INTERVAL_MS);
         self.retention_audit_ms = env_u64("MABOX_RETENTION_AUDIT_MS").filter(|&v| v > 0);
         self.retention_ops_ms = env_u64("MABOX_RETENTION_OPS_MS").filter(|&v| v > 0);
+        let strategy_raw = env::var("MABOX_SCHEDULER_STRATEGY").ok();
+        self.scheduler_strategy =
+            SchedulerStrategy::parse(strategy_raw.as_deref()).map_err(ControlError::InvalidSpec)?;
         self.profiles = ProfileCatalog::from_env()?;
         Ok(())
     }
@@ -1531,19 +1573,24 @@ impl ControlServer {
                     &self.runtime,
                     method,
                     route_path,
+                    query,
                     body,
                 )
                 .await
             }
             ServerBackend::Lsm(store) => {
-                dispatch_lsm_async(store, &self.config, &self.runtime, method, route_path, body)
-                    .await
+                dispatch_lsm_async(
+                    store,
+                    &self.config,
+                    &self.runtime,
+                    method,
+                    route_path,
+                    query,
+                    body,
+                )
+                .await
             }
-            ServerBackend::Legacy(actor) => {
-                actor
-                    .dispatch_async(method, route_path, body.to_vec())
-                    .await
-            }
+            ServerBackend::Legacy(actor) => actor.dispatch_async(method, path, body.to_vec()).await,
         }
     }
 
@@ -1560,7 +1607,7 @@ impl ControlServer {
         authorization: Option<&str>,
         body: &[u8],
     ) -> HttpResponse {
-        let (route_path, _query) = split_path_and_query(path);
+        let (route_path, query) = split_path_and_query(path);
         if method == "GET" && route_path == "/healthz" {
             return HttpResponse::static_json(200, HEALTHZ_OK_JSON);
         }
@@ -1579,18 +1626,23 @@ impl ControlServer {
             );
         }
         match &self.backend {
-            ServerBackend::Lsm(store) => {
-                dispatch_lsm_sync(store, &self.config, &self.runtime, method, route_path, body)
-            }
-            ServerBackend::Legacy(actor) => {
-                actor.dispatch_blocking(method, route_path, body.to_vec())
-            }
+            ServerBackend::Lsm(store) => dispatch_lsm_sync(
+                store,
+                &self.config,
+                &self.runtime,
+                method,
+                route_path,
+                query,
+                body,
+            ),
+            ServerBackend::Legacy(actor) => actor.dispatch_blocking(method, path, body.to_vec()),
             ServerBackend::NormalizedPostgres(store) => {
                 let store = store.clone();
                 let config = self.config.clone();
                 let runtime = Arc::clone(&self.runtime);
                 let method = method.to_owned();
                 let route_path = route_path.to_owned();
+                let query_owned = query.map(str::to_owned);
                 let body = body.to_vec();
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -1602,6 +1654,7 @@ impl ControlServer {
                         &runtime,
                         &method,
                         &route_path,
+                        query_owned.as_deref(),
                         &body,
                     )),
                     Err(error) => {
@@ -1616,6 +1669,216 @@ impl ControlServer {
 fn split_path_and_query(path: &str) -> (&str, Option<&str>) {
     path.split_once('?')
         .map_or((path, None), |(route, query)| (route, Some(query)))
+}
+
+fn percent_decode_query_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'+' {
+            out.push(b' ');
+            idx += 1;
+        } else if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
+        {
+            out.push((hi << 4) | lo);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_metering_query(query: Option<&str>) -> Result<(Option<String>, u64, u64), String> {
+    let mut tenant: Option<String> = None;
+    let mut from_unix_ms: u64 = 0;
+    let mut to_unix_ms: Option<u64> = None;
+    if let Some(raw_query) = query {
+        for pair in raw_query.split('&').filter(|part| !part.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match key {
+                "tenant" => {
+                    let decoded = percent_decode_query_value(value);
+                    let trimmed = decoded.trim();
+                    if !trimmed.is_empty() {
+                        tenant = Some(trimmed.to_owned());
+                    }
+                }
+                "from_unix_ms" => {
+                    from_unix_ms = value
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|error| format!("invalid from_unix_ms query param: {error}"))?;
+                }
+                "to_unix_ms" => {
+                    to_unix_ms = Some(
+                        value
+                            .trim()
+                            .parse::<u64>()
+                            .map_err(|error| format!("invalid to_unix_ms query param: {error}"))?,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((tenant, from_unix_ms, to_unix_ms.unwrap_or_else(unix_now_ms)))
+}
+
+fn parse_defrag_request(body: &[u8]) -> Result<(DefragConfig, bool), String> {
+    let req = if body.iter().all(u8::is_ascii_whitespace) {
+        DefragRequest::default()
+    } else {
+        serde_json::from_slice::<DefragRequest>(body)
+            .map_err(|error| format!("invalid defrag request: {error}"))?
+    };
+    let defaults = DefragConfig::default();
+    let cfg = DefragConfig {
+        max_source_utilization_pct: req
+            .max_source_utilization_pct
+            .unwrap_or(defaults.max_source_utilization_pct),
+        max_migrations: req.max_migrations.unwrap_or(defaults.max_migrations),
+        max_heartbeat_age_ms: req
+            .max_heartbeat_age_ms
+            .unwrap_or(defaults.max_heartbeat_age_ms),
+        now_unix_ms: req.now_unix_ms.unwrap_or_else(unix_now_ms),
+    };
+    Ok((cfg, req.dry_run))
+}
+
+fn handle_schedule_on_state(
+    state: &mabox_control::ControlState,
+    config: &ServerConfig,
+    body: &[u8],
+) -> HttpResponse {
+    let req = match serde_json::from_slice::<ScheduleRequest>(body) {
+        Ok(req) => req,
+        Err(error) => {
+            return HttpResponse::error(400, format!("invalid schedule request: {error}"));
+        }
+    };
+    let strategy = match req.strategy.as_deref() {
+        Some(raw) => match SchedulerStrategy::parse(Some(raw)) {
+            Ok(strategy) => strategy,
+            Err(error) => return HttpResponse::error(400, error),
+        },
+        None => config.scheduler_strategy,
+    };
+    let now = req.now_unix_ms.unwrap_or_else(unix_now_ms);
+    let max_age = req.max_heartbeat_age_ms.unwrap_or(60_000);
+    let node = state.select_node_for_spec_with_strategy(
+        req.vcpu_count,
+        req.memory_mib,
+        now,
+        max_age,
+        strategy,
+    );
+    HttpResponse::json(200, ScheduleResponse { strategy, node })
+}
+
+fn handle_metering_on_state(
+    state: &mabox_control::ControlState,
+    query: Option<&str>,
+) -> HttpResponse {
+    match parse_metering_query(query) {
+        Ok((tenant, from_unix_ms, to_unix_ms)) => {
+            let report = state.compute_metering(tenant.as_deref(), from_unix_ms, to_unix_ms);
+            HttpResponse::json(200, report)
+        }
+        Err(error) => HttpResponse::error(400, error),
+    }
+}
+
+fn resolve_auto_node(
+    state: &mabox_control::ControlState,
+    key: &SandboxKey,
+    idempotency_key: &str,
+    strategy: SchedulerStrategy,
+) -> Result<NodeId, HttpResponse> {
+    let Some(sandbox) = state
+        .sandboxes
+        .iter()
+        .find(|sb| sb.tenant == key.tenant && sb.sandbox == key.sandbox.as_str())
+    else {
+        return Err(error_response(ControlError::NotFound(key.clone())));
+    };
+    if let Some(node) = state.select_node_for_spec_with_strategy(
+        u32::from(sandbox.spec.vcpu_count),
+        u64::from(sandbox.spec.memory_mib),
+        unix_now_ms(),
+        60_000,
+        strategy,
+    ) {
+        return NodeId::new(node.id).map_err(error_response);
+    }
+    if state
+        .idempotency
+        .iter()
+        .any(|entry| entry.tenant == key.tenant && entry.key == idempotency_key)
+        && let Some(existing_node) = sandbox.assigned_node.as_deref()
+    {
+        return NodeId::new(existing_node.to_owned()).map_err(error_response);
+    }
+    Err(HttpResponse::error(
+        409,
+        format!(
+            "no schedulable node available for {} vCPU / {} MiB (strategy {strategy:?})",
+            sandbox.spec.vcpu_count, sandbox.spec.memory_mib
+        ),
+    ))
+}
+
+fn build_telemetry_details(req: &EventRequest) -> Option<Value> {
+    if req.proxy_egress_bytes.is_none() && req.paused_storage_bytes.is_none() {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    if let Some(egress) = req.proxy_egress_bytes {
+        map.insert("proxy_egress_bytes".to_owned(), Value::from(egress));
+    }
+    if let Some(storage) = req.paused_storage_bytes {
+        map.insert("paused_storage_bytes".to_owned(), Value::from(storage));
+    }
+    map.insert("generation".to_owned(), Value::from(req.event.generation));
+    map.insert("fence_token".to_owned(), Value::from(req.event.fence_token));
+    Some(Value::Object(map))
+}
+
+fn notify_defrag_nodes(
+    runtime: &ServerRuntime,
+    report: &DefragExecutionReport,
+    state: &mabox_control::ControlState,
+) {
+    for plan in &report.planned {
+        runtime.notify_node(&plan.source_node);
+        runtime.notify_node(&plan.target_node);
+    }
+    if !report.restored_operations.is_empty() {
+        for op_id in &report.restored_operations {
+            if let Some(op) = state.operations.iter().find(|op| op.id == *op_id)
+                && let Some(sb) = state
+                    .sandboxes
+                    .iter()
+                    .find(|sb| sb.tenant == op.tenant && sb.sandbox == op.sandbox)
+                && let Some(node) = sb.assigned_node.as_deref()
+            {
+                runtime.notify_node(node);
+            }
+        }
+    }
 }
 
 fn parse_wait_ms_opt(query: Option<&str>) -> Option<u64> {
@@ -1695,6 +1958,7 @@ async fn dispatch_normalized_async(
     runtime: &ServerRuntime,
     method: &str,
     path: &str,
+    query: Option<&str>,
     body: &[u8],
 ) -> HttpResponse {
     match (method, path) {
@@ -1713,6 +1977,32 @@ async fn dispatch_normalized_async(
                     nodes: state.node_capacities(),
                 },
             ),
+            Err(error) => error_response(ControlError::Store(error)),
+        },
+        ("POST", "/v1/schedule") => match store.load_async().await {
+            Ok(state) => handle_schedule_on_state(&state, config, body),
+            Err(error) => error_response(ControlError::Store(error)),
+        },
+        ("POST", "/v1/nodes/defrag") => match parse_defrag_request(body) {
+            Ok((defrag_cfg, dry_run)) => {
+                match store.execute_defrag_step_async(&defrag_cfg, dry_run).await {
+                    Ok(report) => {
+                        if !dry_run
+                            && (!report.paused_operations.is_empty()
+                                || !report.restored_operations.is_empty())
+                            && let Ok(state) = store.load_async().await
+                        {
+                            notify_defrag_nodes(runtime, &report, &state);
+                        }
+                        HttpResponse::json(200, report)
+                    }
+                    Err(error) => error_response(error),
+                }
+            }
+            Err(error) => HttpResponse::error(400, error),
+        },
+        ("GET", "/v1/metering/usage") => match store.load_async().await {
+            Ok(state) => handle_metering_on_state(&state, query),
             Err(error) => error_response(ControlError::Store(error)),
         },
         ("GET", "/v1/audit") => match store.audit_events_async().await {
@@ -1837,6 +2127,21 @@ async fn dispatch_normalized_async(
                 match make_key(&req.tenant, &req.sandbox) {
                     Ok(key) => match store.apply_node_event_async(&key, &req.event).await {
                         Ok(record) => {
+                            if let Some(telemetry_details) = build_telemetry_details(&req)
+                                && let Err(error) = store
+                                    .record_audit_async(
+                                        &req.tenant,
+                                        &req.sandbox,
+                                        METERING_TELEMETRY_ACTION,
+                                        "node-agent",
+                                        unix_now_ms(),
+                                        Some(req.event.operation_id.as_str()),
+                                        &telemetry_details,
+                                    )
+                                    .await
+                            {
+                                return error_response(error);
+                            }
                             runtime.notify_operation(&req.event.operation_id);
                             HttpResponse::json(200, RecordView::from_record(&record))
                         }
@@ -1961,10 +2266,19 @@ async fn command_normalized_async(
             expected_revision,
             idempotency_key,
         } => {
-            let node = NodeId::new(node_id)?;
+            let key = make_key(&tenant, &sandbox)?;
+            let node = if node_id == "auto" {
+                let state = store.load_async().await?;
+                match resolve_auto_node(&state, &key, &idempotency_key, config.scheduler_strategy) {
+                    Ok(node) => node,
+                    Err(response) => return Ok(response),
+                }
+            } else {
+                NodeId::new(node_id)?
+            };
             let cmd = store
                 .assign_node_async(
-                    &make_key(&tenant, &sandbox)?,
+                    &key,
                     &node,
                     expected_revision,
                     &IdempotencyKey::new(idempotency_key)?,
@@ -2009,10 +2323,19 @@ async fn command_normalized_async(
             expected_revision,
             idempotency_key,
         } => {
-            let node = NodeId::new(node_id)?;
+            let key = make_key(&tenant, &sandbox)?;
+            let node = if node_id == "auto" {
+                let state = store.load_async().await?;
+                match resolve_auto_node(&state, &key, &idempotency_key, config.scheduler_strategy) {
+                    Ok(node) => node,
+                    Err(response) => return Ok(response),
+                }
+            } else {
+                NodeId::new(node_id)?
+            };
             let cmd = store
                 .restore_async(
-                    &make_key(&tenant, &sandbox)?,
+                    &key,
                     &node,
                     expected_revision,
                     &IdempotencyKey::new(idempotency_key)?,
@@ -2200,6 +2523,7 @@ async fn dispatch_lsm_async(
     runtime: &Arc<ServerRuntime>,
     method: &str,
     path: &str,
+    query: Option<&str>,
     body: &[u8],
 ) -> HttpResponse {
     if method == "POST" && path == "/v1/node/poll" {
@@ -2209,16 +2533,25 @@ async fn dispatch_lsm_async(
     // directly inline in microseconds; fsync-heavy durability modes offload to
     // Tokio's blocking pool so reactor worker threads stay responsive.
     if method == "GET" || store.durability() == LsmDurability::Buffered {
-        return dispatch_lsm_sync(store, config, runtime, method, path, body);
+        return dispatch_lsm_sync(store, config, runtime, method, path, query, body);
     }
     let store = store.clone();
     let config = config.clone();
     let runtime = Arc::clone(runtime);
     let method = method.to_owned();
     let path = path.to_owned();
+    let query_owned = query.map(str::to_owned);
     let body = body.to_vec();
     tokio::task::spawn_blocking(move || {
-        dispatch_lsm_sync(&store, &config, &runtime, &method, &path, &body)
+        dispatch_lsm_sync(
+            &store,
+            &config,
+            &runtime,
+            &method,
+            &path,
+            query_owned.as_deref(),
+            &body,
+        )
     })
     .await
     .unwrap_or_else(|error| HttpResponse::error(500, format!("LSM task failed: {error}")))
@@ -2304,6 +2637,7 @@ fn dispatch_lsm_sync(
     runtime: &ServerRuntime,
     method: &str,
     path: &str,
+    query: Option<&str>,
     body: &[u8],
 ) -> HttpResponse {
     match (method, path) {
@@ -2322,6 +2656,30 @@ fn dispatch_lsm_sync(
                     nodes: state.node_capacities(),
                 },
             ),
+            Err(error) => error_response(ControlError::Store(error)),
+        },
+        ("POST", "/v1/schedule") => match store.load_state() {
+            Ok(state) => handle_schedule_on_state(&state, config, body),
+            Err(error) => error_response(ControlError::Store(error)),
+        },
+        ("POST", "/v1/nodes/defrag") => match parse_defrag_request(body) {
+            Ok((defrag_cfg, dry_run)) => match store.execute_defrag_step(&defrag_cfg, dry_run) {
+                Ok(report) => {
+                    if !dry_run
+                        && (!report.paused_operations.is_empty()
+                            || !report.restored_operations.is_empty())
+                        && let Ok(state) = store.load_state()
+                    {
+                        notify_defrag_nodes(runtime, &report, &state);
+                    }
+                    HttpResponse::json(200, report)
+                }
+                Err(error) => error_response(error),
+            },
+            Err(error) => HttpResponse::error(400, error),
+        },
+        ("GET", "/v1/metering/usage") => match store.load_state() {
+            Ok(state) => handle_metering_on_state(&state, query),
             Err(error) => error_response(ControlError::Store(error)),
         },
         ("GET", "/v1/audit") => {
@@ -2437,6 +2795,19 @@ fn dispatch_lsm_sync(
                 match make_key(&req.tenant, &req.sandbox) {
                     Ok(key) => match store.apply_node_event(&key, &req.event) {
                         Ok(record) => {
+                            if let Some(telemetry_details) = build_telemetry_details(&req)
+                                && let Err(error) = store.record_audit(
+                                    &req.tenant,
+                                    &req.sandbox,
+                                    METERING_TELEMETRY_ACTION,
+                                    "node-agent",
+                                    unix_now_ms(),
+                                    Some(req.event.operation_id.as_str()),
+                                    &telemetry_details,
+                                )
+                            {
+                                return error_response(error);
+                            }
                             runtime.notify_operation(&req.event.operation_id);
                             HttpResponse::json(200, RecordView::from_record(&record))
                         }
@@ -2591,9 +2962,18 @@ fn command_lsm(
             expected_revision,
             idempotency_key,
         } => {
-            let node = NodeId::new(node_id)?;
+            let key = make_key(&tenant, &sandbox)?;
+            let node = if node_id == "auto" {
+                let state = store.load_state()?;
+                match resolve_auto_node(&state, &key, &idempotency_key, config.scheduler_strategy) {
+                    Ok(node) => node,
+                    Err(response) => return Ok(response),
+                }
+            } else {
+                NodeId::new(node_id)?
+            };
             let cmd = store.assign_node(
-                &make_key(&tenant, &sandbox)?,
+                &key,
                 &node,
                 expected_revision,
                 &IdempotencyKey::new(idempotency_key)?,
@@ -2635,9 +3015,18 @@ fn command_lsm(
             expected_revision,
             idempotency_key,
         } => {
-            let node = NodeId::new(node_id)?;
+            let key = make_key(&tenant, &sandbox)?;
+            let node = if node_id == "auto" {
+                let state = store.load_state()?;
+                match resolve_auto_node(&state, &key, &idempotency_key, config.scheduler_strategy) {
+                    Ok(node) => node,
+                    Err(response) => return Ok(response),
+                }
+            } else {
+                NodeId::new(node_id)?
+            };
             let cmd = store.restore(
-                &make_key(&tenant, &sandbox)?,
+                &key,
                 &node,
                 expected_revision,
                 &IdempotencyKey::new(idempotency_key)?,
@@ -2784,7 +3173,8 @@ impl LegacyWorker {
     }
     #[allow(clippy::too_many_lines)]
     fn dispatch_authorized(&mut self, method: &str, path: &str, body: &[u8]) -> HttpResponse {
-        match (method, path) {
+        let (route_path, query) = split_path_and_query(path);
+        match (method, route_path) {
             ("GET", "/readyz") => match self.plane.check_ready() {
                 Ok(()) => HttpResponse::static_json(200, READYZ_OK_JSON),
                 Err(error) => HttpResponse::error(503, error.to_string()),
@@ -2800,6 +3190,32 @@ impl LegacyWorker {
                         nodes: state.node_capacities(),
                     },
                 ),
+                Err(error) => error_response(error),
+            },
+            ("POST", "/v1/schedule") => match self.plane.state() {
+                Ok(state) => handle_schedule_on_state(&state, &self.config, body),
+                Err(error) => error_response(error),
+            },
+            ("POST", "/v1/nodes/defrag") => match parse_defrag_request(body) {
+                Ok((defrag_cfg, dry_run)) => {
+                    match self.plane.execute_defrag_step(&defrag_cfg, dry_run) {
+                        Ok(report) => {
+                            if !dry_run
+                                && (!report.paused_operations.is_empty()
+                                    || !report.restored_operations.is_empty())
+                                && let Ok(state) = self.plane.state()
+                            {
+                                notify_defrag_nodes(&self.runtime, &report, &state);
+                            }
+                            HttpResponse::json(200, report)
+                        }
+                        Err(error) => error_response(error),
+                    }
+                }
+                Err(error) => HttpResponse::error(400, error),
+            },
+            ("GET", "/v1/metering/usage") => match self.plane.state() {
+                Ok(state) => handle_metering_on_state(&state, query),
                 Err(error) => error_response(error),
             },
             ("GET", "/v1/audit") => match self.plane.audit_events() {
@@ -2905,10 +3321,26 @@ impl LegacyWorker {
                         return HttpResponse::error(401, "invalid node registration token");
                     }
                     let op_id = request.event.operation_id.clone();
+                    let telemetry_details = build_telemetry_details(&request);
+                    let tenant = request.tenant.clone();
+                    let sandbox = request.sandbox.clone();
                     match make_key(&request.tenant, &request.sandbox)
                         .and_then(|key| self.plane.apply_node_event(&key, request.event))
                     {
                         Ok(record) => {
+                            if let Some(details) = telemetry_details
+                                && let Err(error) = self.plane.record_audit(
+                                    tenant,
+                                    sandbox,
+                                    METERING_TELEMETRY_ACTION,
+                                    "node-agent",
+                                    unix_now_ms(),
+                                    Some(op_id.clone()),
+                                    details,
+                                )
+                            {
+                                return error_response(error);
+                            }
                             self.runtime.notify_operation(&op_id);
                             HttpResponse::json(200, RecordView::from_record(&record))
                         }
@@ -3057,15 +3489,31 @@ impl LegacyWorker {
                 node_id,
                 expected_revision,
                 idempotency_key,
-            } => self
-                .plane
-                .assign_node(
-                    &make_key(&tenant, &sandbox)?,
-                    &NodeId::new(node_id)?,
+            } => {
+                let key = make_key(&tenant, &sandbox)?;
+                let node = if node_id == "auto" {
+                    let state = self.plane.state()?;
+                    match resolve_auto_node(
+                        &state,
+                        &key,
+                        &idempotency_key,
+                        self.config.scheduler_strategy,
+                    ) {
+                        Ok(node) => node,
+                        Err(response) => return Ok(response),
+                    }
+                } else {
+                    NodeId::new(node_id)?
+                };
+                let command = self.plane.assign_node(
+                    &key,
+                    &node,
                     expected_revision,
                     IdempotencyKey::new(idempotency_key)?,
-                )
-                .map(|command| HttpResponse::json(200, &command)),
+                )?;
+                self.runtime.notify_node(node.as_str());
+                Ok(HttpResponse::json(200, &command))
+            }
             CommandRequest::Pause {
                 tenant,
                 sandbox,
@@ -3096,15 +3544,31 @@ impl LegacyWorker {
                 node_id,
                 expected_revision,
                 idempotency_key,
-            } => self
-                .plane
-                .restore(
-                    &make_key(&tenant, &sandbox)?,
-                    &NodeId::new(node_id)?,
+            } => {
+                let key = make_key(&tenant, &sandbox)?;
+                let node = if node_id == "auto" {
+                    let state = self.plane.state()?;
+                    match resolve_auto_node(
+                        &state,
+                        &key,
+                        &idempotency_key,
+                        self.config.scheduler_strategy,
+                    ) {
+                        Ok(node) => node,
+                        Err(response) => return Ok(response),
+                    }
+                } else {
+                    NodeId::new(node_id)?
+                };
+                let command = self.plane.restore(
+                    &key,
+                    &node,
                     expected_revision,
                     IdempotencyKey::new(idempotency_key)?,
-                )
-                .map(|command| HttpResponse::json(200, &command)),
+                )?;
+                self.runtime.notify_node(node.as_str());
+                Ok(HttpResponse::json(200, &command))
+            }
             CommandRequest::Resume {
                 tenant,
                 sandbox,
@@ -4719,5 +5183,465 @@ mod tests {
         server_task.abort();
         drop(server);
         let _ = std::fs::remove_dir_all(&lsm_dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn schedule_auto_assign_defrag_and_metering_work_across_lsm_and_legacy_backends() {
+        let now_ms = super::unix_now_ms();
+        for schema in [DatabaseSchema::Lsm, DatabaseSchema::Jsonb] {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!("mabox-w6-{schema:?}-{unique}"));
+            let mut config = super::ServerConfig::from_mode(false, None);
+            config.scheduler_strategy = mabox_control::SchedulerStrategy::MostLoaded;
+            let server = ControlServer::build_with_config(
+                base.with_extension("json"),
+                Some(base.clone()),
+                None,
+                schema,
+                false,
+                config,
+            )
+            .expect("build server");
+
+            // Register two fresh nodes: node-1 and node-2 (8 vCPU, 8192 MiB each).
+            for node_id in ["node-1", "node-2"] {
+                let hb = serde_json::to_vec(&serde_json::json!({
+                    "op": "heartbeat",
+                    "node_id": node_id,
+                    "capacity_cpu": 8,
+                    "capacity_memory_mib": 8192,
+                    "now_unix_ms": now_ms
+                }))
+                .expect("json");
+                assert_eq!(
+                    server
+                        .dispatch_async("POST", "/v1/command", None, &hb)
+                        .await
+                        .status,
+                    200
+                );
+            }
+
+            // Create and explicitly place sb-seed on node-2 (4 vCPU, 4096 MiB -> 50% util).
+            let create_seed = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "t-pack",
+                "sandbox": "sb-seed",
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 4,
+                    "memory_mib": 4096,
+                    "renewal_window_ms": 30_000
+                },
+                "idempotency_key": "create-seed",
+                "now_unix_ms": now_ms
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &create_seed)
+                    .await
+                    .status,
+                200
+            );
+            let assign_seed = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "t-pack",
+                "sandbox": "sb-seed",
+                "node_id": "node-2",
+                "expected_revision": 1,
+                "idempotency_key": "assign-seed"
+            }))
+            .expect("json");
+            let seed_cmd: serde_json::Value = serde_json::from_slice(
+                &server
+                    .dispatch_async("POST", "/v1/command", None, &assign_seed)
+                    .await
+                    .body,
+            )
+            .expect("seed cmd");
+
+            // POST /v1/schedule with default MostLoaded must bin-pack onto active node-2!
+            let sched_most = serde_json::to_vec(&serde_json::json!({
+                "vcpu_count": 1,
+                "memory_mib": 1024
+            }))
+            .expect("json");
+            let sched_most_resp = server
+                .dispatch_async("POST", "/v1/schedule", None, &sched_most)
+                .await;
+            assert_eq!(sched_most_resp.status, 200);
+            let sched_most_json: serde_json::Value =
+                serde_json::from_slice(&sched_most_resp.body).expect("json");
+            assert_eq!(sched_most_json["strategy"], "most_loaded");
+            assert_eq!(sched_most_json["node"]["id"], "node-2");
+
+            // POST /v1/schedule overriding strategy="least_loaded" picks empty node-1!
+            let sched_least = serde_json::to_vec(&serde_json::json!({
+                "vcpu_count": 1,
+                "memory_mib": 1024,
+                "strategy": "least_loaded"
+            }))
+            .expect("json");
+            let sched_least_json: serde_json::Value = serde_json::from_slice(
+                &server
+                    .dispatch_async("POST", "/v1/schedule", None, &sched_least)
+                    .await
+                    .body,
+            )
+            .expect("json");
+            assert_eq!(sched_least_json["strategy"], "least_loaded");
+            assert_eq!(sched_least_json["node"]["id"], "node-1");
+
+            // op="assign" with node_id="auto" must pick node-2 under MostLoaded!
+            let create_auto = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "t-pack",
+                "sandbox": "sb-auto",
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 1,
+                    "memory_mib": 1024,
+                    "renewal_window_ms": 30_000
+                },
+                "idempotency_key": "create-auto",
+                "now_unix_ms": now_ms
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &create_auto)
+                    .await
+                    .status,
+                200
+            );
+            let assign_auto = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "t-pack",
+                "sandbox": "sb-auto",
+                "node_id": "auto",
+                "expected_revision": 1,
+                "idempotency_key": "assign-auto"
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &assign_auto)
+                    .await
+                    .status,
+                200
+            );
+            let get_auto: serde_json::Value = serde_json::from_slice(
+                &server
+                    .dispatch_async(
+                        "POST",
+                        "/v1/command",
+                        None,
+                        br#"{"op":"get","tenant":"t-pack","sandbox":"sb-auto"}"#,
+                    )
+                    .await
+                    .body,
+            )
+            .expect("get auto");
+            assert_eq!(get_auto["assigned_node"], "node-2");
+
+            // Oversized sandbox with node_id="auto" returns HTTP 409!
+            let create_huge = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "t-pack",
+                "sandbox": "sb-huge",
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 32,
+                    "memory_mib": 65_536,
+                    "renewal_window_ms": 30_000
+                },
+                "idempotency_key": "create-huge",
+                "now_unix_ms": now_ms
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &create_huge)
+                    .await
+                    .status,
+                200
+            );
+            let assign_huge = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "t-pack",
+                "sandbox": "sb-huge",
+                "node_id": "auto",
+                "expected_revision": 1,
+                "idempotency_key": "assign-huge"
+            }))
+            .expect("json");
+            let huge_resp = server
+                .dispatch_async("POST", "/v1/command", None, &assign_huge)
+                .await;
+            assert_eq!(huge_resp.status, 409);
+
+            // Bring sb-seed Running via POST /v1/event WITH telemetry fields!
+            let seed_run = serde_json::to_vec(&serde_json::json!({
+                "tenant": "t-pack",
+                "sandbox": "sb-seed",
+                "event": {
+                    "operation_id": seed_cmd["operation_id"],
+                    "sandbox": "sb-seed",
+                    "generation": seed_cmd["generation"],
+                    "fence_token": seed_cmd["fence_token"],
+                    "observed": "Running",
+                    "checkpoint": null,
+                    "error": null
+                },
+                "proxy_egress_bytes": 4096,
+                "paused_storage_bytes": 8_388_608
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/event", None, &seed_run)
+                    .await
+                    .status,
+                200
+            );
+
+            // Place a sparse sandbox on node-1 and mark it Running so POST /v1/nodes/defrag plans it!
+            let create_sparse = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "t-pack",
+                "sandbox": "sb-sparse",
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 1,
+                    "memory_mib": 1024,
+                    "renewal_window_ms": 30_000
+                },
+                "idempotency_key": "create-sparse",
+                "now_unix_ms": now_ms
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &create_sparse)
+                    .await
+                    .status,
+                200
+            );
+            let assign_sparse = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "t-pack",
+                "sandbox": "sb-sparse",
+                "node_id": "node-1",
+                "expected_revision": 1,
+                "idempotency_key": "assign-sparse"
+            }))
+            .expect("json");
+            let sparse_cmd: serde_json::Value = serde_json::from_slice(
+                &server
+                    .dispatch_async("POST", "/v1/command", None, &assign_sparse)
+                    .await
+                    .body,
+            )
+            .expect("sparse cmd");
+            let sparse_run = serde_json::to_vec(&serde_json::json!({
+                "tenant": "t-pack",
+                "sandbox": "sb-sparse",
+                "event": {
+                    "operation_id": sparse_cmd["operation_id"],
+                    "sandbox": "sb-sparse",
+                    "generation": sparse_cmd["generation"],
+                    "fence_token": sparse_cmd["fence_token"],
+                    "observed": "Running",
+                    "checkpoint": null,
+                    "error": null
+                }
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/event", None, &sparse_run)
+                    .await
+                    .status,
+                200
+            );
+
+            // POST /v1/nodes/defrag dry_run plans moving sb-sparse from node-1 -> node-2!
+            let defrag_dry = server
+                .dispatch_async(
+                    "POST",
+                    "/v1/nodes/defrag",
+                    None,
+                    br#"{"dry_run":true,"max_source_utilization_pct":35}"#,
+                )
+                .await;
+            assert_eq!(defrag_dry.status, 200);
+            let defrag_dry_json: serde_json::Value =
+                serde_json::from_slice(&defrag_dry.body).expect("defrag dry json");
+            assert_eq!(defrag_dry_json["planned"].as_array().map(Vec::len), Some(1));
+            assert_eq!(defrag_dry_json["planned"][0]["sandbox"], "sb-sparse");
+            assert_eq!(defrag_dry_json["planned"][0]["source_node"], "node-1");
+            assert_eq!(defrag_dry_json["planned"][0]["target_node"], "node-2");
+            assert_eq!(
+                defrag_dry_json["paused_operations"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(0)
+            );
+
+            // POST /v1/nodes/defrag live issues pause operation!
+            let defrag_live = server
+                .dispatch_async("POST", "/v1/nodes/defrag", None, b"")
+                .await;
+            assert_eq!(defrag_live.status, 200);
+            let defrag_live_json: serde_json::Value =
+                serde_json::from_slice(&defrag_live.body).expect("defrag live json");
+            let pause_ops = defrag_live_json["paused_operations"]
+                .as_array()
+                .expect("paused_operations");
+            assert_eq!(pause_ops.len(), 1);
+            let pause_op_id = pause_ops[0].as_str().expect("pause op id");
+
+            // Complete source-node pause with checkpoint, then trigger Phase-2 defrag restore!
+            let sparse_paused = serde_json::to_vec(&serde_json::json!({
+                "tenant": "t-pack",
+                "sandbox": "sb-sparse",
+                "event": {
+                    "operation_id": pause_op_id,
+                    "sandbox": "sb-sparse",
+                    "generation": sparse_cmd["generation"],
+                    "fence_token": sparse_cmd["fence_token"],
+                    "observed": "Paused",
+                    "checkpoint": {
+                        "source_sandbox": "sb-sparse",
+                        "checkpoint_id": "defrag-g1-node-2"
+                    },
+                    "error": null
+                }
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/event", None, &sparse_paused)
+                    .await
+                    .status,
+                200
+            );
+            let defrag_phase2 = server
+                .dispatch_async("POST", "/v1/nodes/defrag", None, b"{}")
+                .await;
+            assert_eq!(defrag_phase2.status, 200);
+            let defrag_phase2_json: serde_json::Value =
+                serde_json::from_slice(&defrag_phase2.body).expect("defrag phase2 json");
+            assert_eq!(
+                defrag_phase2_json["restored_operations"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(1)
+            );
+            assert_eq!(
+                defrag_phase2_json["drained_nodes"],
+                serde_json::json!(["node-1"])
+            );
+
+            // Also verify op="restore" with node_id="auto" places a paused checkpointed sandbox!
+            let pause_seed = serde_json::to_vec(&serde_json::json!({
+                "op": "pause",
+                "tenant": "t-pack",
+                "sandbox": "sb-seed",
+                "expected_revision": 3,
+                "idempotency_key": "pause-seed-for-auto-restore",
+                "checkpoint_id": "cp-seed"
+            }))
+            .expect("json");
+            let pause_seed_json: serde_json::Value = serde_json::from_slice(
+                &server
+                    .dispatch_async("POST", "/v1/command", None, &pause_seed)
+                    .await
+                    .body,
+            )
+            .expect("pause seed json");
+            let seed_paused_ev = serde_json::to_vec(&serde_json::json!({
+                "tenant": "t-pack",
+                "sandbox": "sb-seed",
+                "event": {
+                    "operation_id": pause_seed_json["operation_id"],
+                    "sandbox": "sb-seed",
+                    "generation": seed_cmd["generation"],
+                    "fence_token": seed_cmd["fence_token"],
+                    "observed": "Paused",
+                    "checkpoint": {
+                        "source_sandbox": "sb-seed",
+                        "checkpoint_id": "cp-seed"
+                    },
+                    "error": null
+                }
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/event", None, &seed_paused_ev)
+                    .await
+                    .status,
+                200
+            );
+            let restore_auto = serde_json::to_vec(&serde_json::json!({
+                "op": "restore",
+                "tenant": "t-pack",
+                "sandbox": "sb-seed",
+                "node_id": "auto",
+                "expected_revision": 5,
+                "idempotency_key": "restore-seed-auto"
+            }))
+            .expect("json");
+            let restore_auto_resp = server
+                .dispatch_async("POST", "/v1/command", None, &restore_auto)
+                .await;
+            assert_eq!(restore_auto_resp.status, 200);
+            let restore_auto_cmd: serde_json::Value =
+                serde_json::from_slice(&restore_auto_resp.body).expect("restore auto json");
+            assert!(
+                restore_auto_cmd["generation"].as_u64().unwrap_or(0)
+                    > seed_cmd["generation"].as_u64().unwrap_or(0)
+            );
+            assert!(
+                restore_auto_cmd["fence_token"].as_u64().unwrap_or(0)
+                    > seed_cmd["fence_token"].as_u64().unwrap_or(0)
+            );
+
+            // GET /v1/metering/usage?tenant=t-pack returns telemetry egress + paused storage + active time!
+            let query_to = super::unix_now_ms().saturating_add(5_000);
+            let metering_resp = server
+                .dispatch_async(
+                    "GET",
+                    &format!(
+                        "/v1/metering/usage?tenant=t-pack&from_unix_ms=0&to_unix_ms={query_to}"
+                    ),
+                    None,
+                    &[],
+                )
+                .await;
+            assert_eq!(metering_resp.status, 200);
+            let metering_json: serde_json::Value =
+                serde_json::from_slice(&metering_resp.body).expect("metering json");
+            assert_eq!(metering_json["tenants"].as_array().map(Vec::len), Some(1));
+            assert_eq!(metering_json["tenants"][0]["tenant"], "t-pack");
+            assert_eq!(metering_json["total_proxy_egress_bytes"], 4096);
+            assert_eq!(metering_json["total_paused_storage_bytes"], 8_388_608);
+            assert!(
+                metering_json["total_active_vcpu_seconds"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    > 0.0
+            );
+
+            drop(server);
+            let _ = std::fs::remove_dir_all(&base);
+            let _ = std::fs::remove_file(base.with_extension("json"));
+        }
     }
 }

@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import {
+  MaboxClient,
   Mount,
   Sandbox,
   Secret,
@@ -121,6 +122,74 @@ async function startMockControlServer() {
             detail: "created",
           },
         ],
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/metering/usage") {
+      const tenant = urlObj.searchParams.get("tenant") ?? "acme";
+      const fromUnixMs = Number(urlObj.searchParams.get("from_unix_ms") ?? 0);
+      const toUnixMs = Number(urlObj.searchParams.get("to_unix_ms") ?? 10_000);
+      recordedRequests.push({
+        method,
+        url: req.url ?? pathname,
+        body: { tenant, from_unix_ms: fromUnixMs, to_unix_ms: toUnixMs },
+      });
+      sendJson(res, 200, {
+        from_unix_ms: fromUnixMs,
+        to_unix_ms: toUnixMs,
+        tenants: [
+          {
+            tenant,
+            sandbox_count: 1,
+            active_vcpu_seconds: 20,
+            active_memory_gib_seconds: 5,
+            paused_storage_bytes: 16_777_216,
+            proxy_egress_bytes: 4096,
+            sandboxes: [
+              {
+                tenant,
+                sandbox: "sb-1",
+                vcpu_count: 2,
+                memory_mib: 512,
+                active_seconds: 10,
+                active_vcpu_seconds: 20,
+                active_memory_gib_seconds: 5,
+                paused_storage_bytes: 16_777_216,
+                proxy_egress_bytes: 4096,
+              },
+            ],
+          },
+        ],
+        total_active_vcpu_seconds: 20,
+        total_active_memory_gib_seconds: 5,
+        total_paused_storage_bytes: 16_777_216,
+        total_proxy_egress_bytes: 4096,
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/nodes/defrag") {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      const dryRun = Boolean(body.dry_run);
+      sendJson(res, 200, {
+        planned: [
+          {
+            tenant: "acme",
+            sandbox: "sb-1",
+            source_node: "node-2",
+            target_node: "node-1",
+            vcpu_count: 1,
+            memory_mib: 256,
+            current_revision: 3,
+            current_generation: 1,
+            current_fence_token: 1,
+          },
+        ],
+        paused_operations: dryRun ? [] : ["op-defrag-pause-1"],
+        restored_operations: [],
+        drained_nodes: dryRun ? [] : ["node-3"],
       });
       return;
     }
@@ -487,6 +556,65 @@ test("Sandbox lifecycle, await using, ExecProcess streaming, fs, checkpoint/fork
 
     // `await using` must have destroyed `sb-1` automatically on block exit!
     assert.equal(mock.sandboxes.get(`acme/${createdId}`)?.observed, "Stopped");
+  } finally {
+    await mock.close();
+  }
+});
+
+test("MaboxClient.meteringUsage and MaboxClient.defragNodes query control plane endpoints", async () => {
+  const mock = await startMockControlServer();
+  try {
+    const client = new MaboxClient({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+
+    const usage = await client.meteringUsage({
+      tenant: "tenant-billing",
+      fromUnixMs: 1_000,
+      toUnixMs: 11_000,
+    });
+    assert.equal(usage.from_unix_ms, 1_000);
+    assert.equal(usage.to_unix_ms, 11_000);
+    assert.equal(usage.tenants.length, 1);
+    assert.equal(usage.tenants[0]?.tenant, "tenant-billing");
+    assert.equal(usage.tenants[0]?.sandbox_count, 1);
+    assert.equal(usage.total_active_vcpu_seconds, 20);
+    assert.equal(usage.total_active_memory_gib_seconds, 5);
+    assert.equal(usage.total_paused_storage_bytes, 16_777_216);
+    assert.equal(usage.total_proxy_egress_bytes, 4096);
+
+    const meteringReq = mock.recordedRequests.find((r) =>
+      r.url.startsWith("/v1/metering/usage"),
+    );
+    assert.equal(
+      meteringReq?.url,
+      "/v1/metering/usage?tenant=tenant-billing&from_unix_ms=1000&to_unix_ms=11000",
+    );
+
+    const dryReport = await client.defragNodes({
+      dryRun: true,
+      maxSourceUtilizationPct: 30,
+      maxMigrations: 4,
+    });
+    assert.equal(dryReport.planned.length, 1);
+    assert.equal(dryReport.planned[0]?.source_node, "node-2");
+    assert.equal(dryReport.planned[0]?.target_node, "node-1");
+    assert.deepEqual(dryReport.paused_operations, []);
+
+    const liveReport = await client.defragNodes({ dryRun: false });
+    assert.deepEqual(liveReport.paused_operations, ["op-defrag-pause-1"]);
+    assert.deepEqual(liveReport.drained_nodes, ["node-3"]);
+
+    const defragReqs = mock.recordedRequests.filter((r) => r.url === "/v1/nodes/defrag");
+    assert.equal(defragReqs.length, 2);
+    assert.deepEqual(defragReqs[0]?.body, {
+      dry_run: true,
+      max_source_utilization_pct: 30,
+      max_migrations: 4,
+    });
+    assert.deepEqual(defragReqs[1]?.body, { dry_run: false });
   } finally {
     await mock.close();
   }

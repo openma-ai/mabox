@@ -16,19 +16,20 @@ use std::time::Duration;
 use deadpool_postgres::{
     Client, Manager, ManagerConfig, Pool, RecyclingMethod, Runtime, Transaction,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_postgres::types::Json;
 use tokio_postgres::{Config, IsolationLevel, Row};
 
 use crate::normalized_ops;
 use crate::{
     AuditEvent, CheckpointRef, ControlError, ControlState, ControlStore, CreateRequest,
-    DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord,
-    NodeApplyRequest, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch,
-    NodeExecRequest, NodeExecResult, NodeId, NodeSpec, OperationKind, OperationPhase, OperationRef,
+    DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
+    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeApplyRequest,
+    NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
+    NodeExecResult, NodeId, NodeSpec, OperationKind, OperationPhase, OperationRef,
     PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
     PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, STATE_VERSION, SandboxKey,
-    SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError, build_postgres_tls,
+    SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError, build_postgres_tls, unix_now_ms,
 };
 
 const DEFAULT_MAX_POOL_CONNECTIONS: usize = 32;
@@ -801,8 +802,22 @@ impl NormalizedPostgresStore {
     ///
     /// Returns [`ControlError`] on backend failure.
     pub async fn reconcile_node_restart_async(&self, node: &NodeId) -> Result<u64, ControlError> {
+        self.reconcile_node_restart_at_async(node, unix_now_ms())
+            .await
+    }
+
+    /// Async lock-free `reconcile_node_restart` with an explicit audit timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on backend failure.
+    pub async fn reconcile_node_restart_at_async(
+        &self,
+        node: &NodeId,
+        at_unix_ms: u64,
+    ) -> Result<u64, ControlError> {
         let client = self.get_client().await?;
-        normalized_ops::op_reconcile_node_restart(&client, node).await
+        normalized_ops::op_reconcile_node_restart_at(&client, node, at_unix_ms).await
     }
 
     /// Async lock-free `assign_node`.
@@ -856,8 +871,144 @@ impl NormalizedPostgresStore {
         key: &SandboxKey,
         event: &NodeEvent,
     ) -> Result<SandboxRecord, ControlError> {
+        self.apply_node_event_at_async(key, event, unix_now_ms())
+            .await
+    }
+
+    /// Async lock-free `apply_node_event` with an explicit audit timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on stale fence or backend failure.
+    pub async fn apply_node_event_at_async(
+        &self,
+        key: &SandboxKey,
+        event: &NodeEvent,
+        at_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
         let client = self.get_client().await?;
-        normalized_ops::op_apply_node_event(&client, key, event).await
+        normalized_ops::op_apply_node_event_at(&client, key, event, at_unix_ms).await
+    }
+
+    /// Async lock-free `execute_defrag_step`: advances pending fenced defragmentation
+    /// restores and initiates pauses for newly planned low-utilization node migrations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when metadata cannot be read or committed.
+    #[allow(clippy::too_many_lines)]
+    pub async fn execute_defrag_step_async(
+        &self,
+        config: &DefragConfig,
+        dry_run: bool,
+    ) -> Result<DefragExecutionReport, ControlError> {
+        let mut restored_operations = Vec::new();
+        let mut paused_operations = Vec::new();
+        let audit_at = if config.now_unix_ms > 0 {
+            config.now_unix_ms
+        } else {
+            unix_now_ms()
+        };
+
+        if !dry_run {
+            let state = self.load_async().await?;
+            for pending in state.pending_defrag_restores()? {
+                if restored_operations.len() >= config.max_migrations {
+                    break;
+                }
+                match self
+                    .restore_async(
+                        &pending.key,
+                        &pending.target_node,
+                        pending.expected_revision,
+                        &pending.idempotency_key,
+                    )
+                    .await
+                {
+                    Ok(cmd) => restored_operations.push(cmd.operation_id),
+                    Err(
+                        ControlError::RevisionConflict { .. }
+                        | ControlError::MissingCheckpoint(_)
+                        | ControlError::NodeNotFound(_)
+                        | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        let plan_state = self.load_async().await?;
+        let remaining_budget = if dry_run {
+            config.max_migrations
+        } else {
+            config
+                .max_migrations
+                .saturating_sub(restored_operations.len())
+        };
+        let plan_cfg = DefragConfig {
+            max_migrations: remaining_budget,
+            ..*config
+        };
+        let planned = plan_state.plan_defrag(&plan_cfg);
+
+        if !dry_run {
+            for plan in &planned {
+                let key = SandboxKey::new(
+                    plan.tenant.clone(),
+                    mabox_core::SandboxId::new(plan.sandbox.clone())
+                        .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
+                )?;
+                let idem = IdempotencyKey::new(format!(
+                    "defrag-pause-{}-g{}",
+                    plan.sandbox, plan.current_generation
+                ))?;
+                let checkpoint_id =
+                    format!("defrag-g{}-{}", plan.current_generation, plan.target_node);
+                match self
+                    .request_node_command_async(
+                        &key,
+                        plan.current_revision,
+                        &idem,
+                        OperationKind::Snapshot,
+                        DesiredState::Paused,
+                        &NodeCommandKind::Snapshot { checkpoint_id },
+                    )
+                    .await
+                {
+                    Ok(op) => {
+                        let op_id = op.operation_id.clone();
+                        self.record_audit_async(
+                            &plan.tenant,
+                            &plan.sandbox,
+                            DEFRAG_MIGRATION_PLANNED_ACTION,
+                            "control-plane",
+                            audit_at,
+                            Some(op_id.as_str()),
+                            &json!({
+                                "source_node": plan.source_node,
+                                "target_node": plan.target_node,
+                                "source_generation": plan.current_generation,
+                                "fence_token": plan.current_fence_token,
+                            }),
+                        )
+                        .await?;
+                        paused_operations.push(op_id);
+                    }
+                    Err(
+                        ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        let drained_nodes = self.load_async().await?.drained_node_ids();
+        Ok(DefragExecutionReport {
+            planned,
+            paused_operations,
+            restored_operations,
+            drained_nodes,
+        })
     }
 
     /// Async lock-free lifecycle command (`pause`, `resume`, `destroy`).
@@ -1306,6 +1457,15 @@ impl ControlStore for NormalizedPostgresStore {
             .map(Some)
     }
 
+    fn try_reconcile_node_restart_at(
+        &mut self,
+        node: &NodeId,
+        at_unix_ms: u64,
+    ) -> Result<Option<u64>, ControlError> {
+        self.block_on_control(self.reconcile_node_restart_at_async(node, at_unix_ms))
+            .map(Some)
+    }
+
     fn try_assign_node(
         &mut self,
         key: &SandboxKey,
@@ -1323,6 +1483,16 @@ impl ControlStore for NormalizedPostgresStore {
         event: &NodeEvent,
     ) -> Result<Option<SandboxRecord>, ControlError> {
         self.block_on_control(self.apply_node_event_async(key, event))
+            .map(Some)
+    }
+
+    fn try_apply_node_event_at(
+        &mut self,
+        key: &SandboxKey,
+        event: &NodeEvent,
+        at_unix_ms: u64,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        self.block_on_control(self.apply_node_event_at_async(key, event, at_unix_ms))
             .map(Some)
     }
 

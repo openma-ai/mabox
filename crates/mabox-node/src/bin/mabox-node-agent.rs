@@ -15,18 +15,18 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use mabox_control::{
-    NodeApplyRequest, NodeEvent, NodeExecResult, NodeWireMessage, ProfileCatalog, SandboxStateWire,
-    read_node_frame, write_node_frame,
+    NodeApplyRequest, NodeEvent, NodeExecResult, NodeWireMessage, ProfileCatalog, SandboxPolicy,
+    SandboxStateWire, read_node_frame, write_node_frame,
 };
-use mabox_core::{SandboxSpec, SandboxState};
+use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_node::{
-    BalloonConfig, CheckpointRef, FirecrackerRuntime, FirecrackerRuntimeConfig, HostMemoryInfo,
-    LoopbackNode, OvercommitConfig, RuntimeControl, detect_host_memory,
+    BalloonConfig, CheckpointRef, FirecrackerRuntime, FirecrackerRuntimeConfig, GoldenBakeRequest,
+    HostMemoryInfo, LoopbackNode, OvercommitConfig, RuntimeControl, detect_host_memory,
     probe_lazy_memory_capabilities, require_firecracker_host,
 };
 use mabox_storage::{
-    CompressedObjectStore, DEFAULT_MAX_MEMORY_LAYERS, FilesystemObjectStore, GcsObjectStore,
-    ObjectArtifactBackend, S3ObjectStore,
+    CompressedObjectStore, DEFAULT_MAX_MEMORY_LAYERS, DEFAULT_REMOTE_PREFETCH_CHUNKS,
+    FilesystemObjectStore, GcsObjectStore, ObjectArtifactBackend, S3ObjectStore,
 };
 use mabox_uffd::{DEFAULT_PREFETCH_PAGES, is_supported as uffd_is_supported};
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "serve-framed-stdio" => serve_framed_stdio()?,
         "serve-tcp" => serve_tcp()?,
         "serve-control" => serve_control()?,
+        "bake-golden" => bake_golden()?,
         "-h" | "--help" | "help" => print_help(),
         other => {
             eprintln!("unknown command: {other}");
@@ -290,7 +291,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     }
     let profiles = config.profiles.clone();
     eprintln!(
-        "mabox-node-agent control transport ready node_id={node_id} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={initial_memory_mib} overcommit_cpu={:.2}x overcommit_mem={:.2}x max_host_mem_pct={} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} max_memory_layers={:?} profiles={}",
+        "mabox-node-agent control transport ready node_id={node_id} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={initial_memory_mib} overcommit_cpu={:.2}x overcommit_mem={:.2}x max_host_mem_pct={} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} chunked_lazy_memory={} remote_prefetch_chunks={} max_memory_layers={:?} profiles={}",
         overcommit.cpu_ratio,
         overcommit.memory_ratio,
         overcommit.max_host_memory_utilization_pct,
@@ -299,6 +300,8 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         capabilities.tun,
         uffd_is_supported(),
         config.uffd_lazy_memory,
+        config.chunked_lazy_memory,
+        config.remote_prefetch_chunks,
         config.max_memory_layers,
         profiles.list().len()
     );
@@ -373,11 +376,17 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                         },
                         Err(error) => failed_event(&command, error.clone()),
                     };
+                    let telemetry = SandboxId::new(command.sandbox.clone())
+                        .ok()
+                        .and_then(|id| node.agent_mut().runtime_mut().take_last_telemetry(&id))
+                        .unwrap_or_default();
                     let request = NodeEventRequest {
                         tenant: dispatch.tenant,
                         sandbox: command.sandbox.clone(),
                         event,
                         registration_token: registration_token.clone(),
+                        proxy_egress_bytes: telemetry.proxy_egress_bytes,
+                        paused_storage_bytes: telemetry.paused_storage_bytes,
                     };
                     if let Err(error) = control.post_value("/v1/event", &request) {
                         eprintln!("mabox-node-agent event delivery failed: {error}");
@@ -647,6 +656,10 @@ struct NodeEventRequest {
     event: NodeEvent,
     #[serde(skip_serializing_if = "Option::is_none")]
     registration_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_egress_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paused_storage_bytes: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1450,6 +1463,12 @@ fn runtime_config(
         parse_bool_env_default(env::var("MABOX_UFFD_LAZY_MEMORY").ok().as_deref(), true);
     config.uffd_prefetch_pages =
         parse_uffd_prefetch_pages(env::var("MABOX_UFFD_PREFETCH_PAGES").ok().as_deref());
+    config.chunked_lazy_memory =
+        parse_bool_env_default(env::var("MABOX_CHUNKED_LAZY_MEMORY").ok().as_deref(), true);
+    config.remote_prefetch_chunks = env::var("MABOX_REMOTE_PREFETCH_CHUNKS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_REMOTE_PREFETCH_CHUNKS);
     config.max_memory_layers =
         parse_max_memory_layers(env::var("MABOX_MAX_MEMORY_LAYERS").ok().as_deref());
     config.overcommit = parse_overcommit_config(
@@ -1705,9 +1724,182 @@ fn remote_precompression_enabled() -> bool {
         .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BakeGoldenCliArgs {
+    profile: String,
+    rootfs: String,
+    vcpu: u8,
+    memory_mib: u32,
+    sandbox_id: String,
+    checkpoint_id: String,
+    warmup_cmd: Option<String>,
+    ready_timeout_secs: u64,
+    out_profiles_json: Option<PathBuf>,
+}
+
+fn parse_bake_golden_args(
+    args: &[String],
+    default_rootfs: &str,
+    now_unix_ms: u64,
+) -> Result<BakeGoldenCliArgs, String> {
+    let mut profile = "default".to_owned();
+    let mut rootfs = default_rootfs.to_owned();
+    let mut vcpu = 1_u8;
+    let mut memory_mib = 256_u32;
+    let mut sandbox_id: Option<String> = None;
+    let mut checkpoint_id: Option<String> = None;
+    let mut warmup_cmd: Option<String> = None;
+    let mut ready_timeout_secs = 30_u64;
+    let mut out_profiles_json: Option<PathBuf> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}"))
+        };
+        match flag {
+            "--profile" => profile = next_val(&mut idx, "--profile")?,
+            "--rootfs" => rootfs = next_val(&mut idx, "--rootfs")?,
+            "--vcpu" => {
+                let raw = next_val(&mut idx, "--vcpu")?;
+                vcpu = raw
+                    .parse::<u8>()
+                    .map_err(|e| format!("invalid --vcpu {raw:?}: {e}"))?;
+            }
+            "--memory-mib" => {
+                let raw = next_val(&mut idx, "--memory-mib")?;
+                memory_mib = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --memory-mib {raw:?}: {e}"))?;
+            }
+            "--sandbox-id" => sandbox_id = Some(next_val(&mut idx, "--sandbox-id")?),
+            "--checkpoint-id" => checkpoint_id = Some(next_val(&mut idx, "--checkpoint-id")?),
+            "--warmup-cmd" => warmup_cmd = Some(next_val(&mut idx, "--warmup-cmd")?),
+            "--ready-timeout-secs" => {
+                let raw = next_val(&mut idx, "--ready-timeout-secs")?;
+                ready_timeout_secs = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --ready-timeout-secs {raw:?}: {e}"))?;
+            }
+            "--out-profiles-json" => {
+                out_profiles_json = Some(PathBuf::from(next_val(&mut idx, "--out-profiles-json")?));
+            }
+            "-h" | "--help" => {
+                return Err(
+                    "usage: mabox-node-agent bake-golden [--profile default] [--rootfs /rootfs.ext4] [--vcpu 1] [--memory-mib 256] [--sandbox-id golden-default] [--checkpoint-id golden-<ts>] [--warmup-cmd <sh>] [--ready-timeout-secs 30] [--out-profiles-json <path>]".to_owned()
+                );
+            }
+            other => return Err(format!("unknown bake-golden flag: {other}")),
+        }
+        idx += 1;
+    }
+
+    if profile.trim().is_empty() {
+        return Err("--profile must not be empty".to_owned());
+    }
+    if vcpu == 0 {
+        return Err("--vcpu must be at least 1".to_owned());
+    }
+    if memory_mib == 0 {
+        return Err("--memory-mib must be at least 1".to_owned());
+    }
+    if ready_timeout_secs == 0 {
+        return Err("--ready-timeout-secs must be at least 1".to_owned());
+    }
+    let sandbox_id = sandbox_id.unwrap_or_else(|| format!("golden-{profile}"));
+    let checkpoint_id = checkpoint_id.unwrap_or_else(|| format!("golden-{now_unix_ms}"));
+    Ok(BakeGoldenCliArgs {
+        profile,
+        rootfs,
+        vcpu,
+        memory_mib,
+        sandbox_id,
+        checkpoint_id,
+        warmup_cmd,
+        ready_timeout_secs,
+        out_profiles_json,
+    })
+}
+
+fn bake_golden() -> Result<(), Box<dyn std::error::Error>> {
+    let cli_args: Vec<String> = env::args().skip(2).collect();
+    let default_rootfs =
+        env::var("MABOX_ARTIFACT_ROOTFS").unwrap_or_else(|_| "/rootfs.ext4".to_owned());
+    let parsed = parse_bake_golden_args(&cli_args, &default_rootfs, unix_now_ms())
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+
+    let _capabilities = require_firecracker_host()?;
+    let firecracker_bin = required_path("MABOX_FIRECRACKER_BIN")?;
+    let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
+    let state_dir = env::var_os("MABOX_STATE_DIR")
+        .map_or_else(|| PathBuf::from("/var/lib/mabox"), PathBuf::from);
+    let mut config = runtime_config(firecracker_bin, kernel_image, state_dir)?;
+    // Ensure dirty tracking and chunked lazy UFFD indexing are enabled on baked
+    // golden snapshots so cloned sandboxes support incremental checkpoints and
+    // cross-node Range-GET UFFD out of the box.
+    config.incremental_snapshots = true;
+    config.chunked_lazy_memory = true;
+    let mut runtime = runtime_from_env(config)?;
+
+    let spec = SandboxSpec {
+        image_ref: parsed.rootfs,
+        vcpu_count: parsed.vcpu,
+        memory_mib: parsed.memory_mib,
+        hard_ttl: Some(Duration::from_secs(3600)),
+        lease_ttl: Some(Duration::from_secs(600)),
+        renewal_window: Duration::from_secs(30),
+    };
+
+    let warmup_command = parsed
+        .warmup_cmd
+        .map(|cmd| ("/bin/sh".to_owned(), vec!["-c".to_owned(), cmd]));
+    let request = GoldenBakeRequest {
+        profile_name: parsed.profile,
+        sandbox_id: parsed.sandbox_id,
+        checkpoint_id: parsed.checkpoint_id,
+        spec,
+        policy: SandboxPolicy::default(),
+        warmup_command,
+        ready_timeout: Duration::from_secs(parsed.ready_timeout_secs),
+    };
+    let baked = runtime.bake_golden_snapshot(&request)?;
+    let profiles_overlay = vec![baked.profile.clone()];
+    if let Some(out_path) = &parsed.out_profiles_json {
+        let encoded = serde_json::to_vec_pretty(&profiles_overlay)?;
+        std::fs::write(out_path, encoded)?;
+    }
+    let chunk_count = baked
+        .manifest
+        .memory_chunk_index
+        .as_ref()
+        .map_or(0, |idx| idx.chunks.len());
+    let chunked_blob_bytes = baked
+        .manifest
+        .memory_chunk_index
+        .as_ref()
+        .map_or(0, |idx| idx.chunked_blob.bytes);
+    let output = serde_json::json!({
+        "profile_name": baked.profile_name,
+        "golden_snapshot": baked.golden_snapshot,
+        "cold_boot_ready_ms": baked.cold_boot_ready_ms,
+        "pause_commit_ms": baked.pause_commit_ms,
+        "bake_total_ms": baked.bake_total_ms,
+        "memory_bytes": baked.manifest.memory.bytes,
+        "memory_chunk_count": chunk_count,
+        "memory_chunked_blob_bytes": chunked_blob_bytes,
+        "profiles_json": profiles_overlay,
+    });
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
 fn print_help() {
     println!(
-        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n\nEnvironment for serve modes\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
+        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_REMOTE_PREFETCH_CHUNKS (adjacent chunks coalesced per cold-node Range-GET miss, default 2)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
     );
 }
 
@@ -2176,6 +2368,64 @@ MemAvailable:   12000000 kB
         assert!(
             rustls::crypto::CryptoProvider::get_default().is_some(),
             "rustls default CryptoProvider must be installed at node-agent startup"
+        );
+    }
+
+    #[test]
+    fn parse_bake_golden_args_defaults_and_overrides() {
+        let defaults = super::parse_bake_golden_args(&[], "/rootfs.ext4", 1_700_000_000_000)
+            .expect("defaults should parse");
+        assert_eq!(defaults.profile, "default");
+        assert_eq!(defaults.rootfs, "/rootfs.ext4");
+        assert_eq!(defaults.vcpu, 1);
+        assert_eq!(defaults.memory_mib, 256);
+        assert_eq!(defaults.sandbox_id, "golden-default");
+        assert_eq!(defaults.checkpoint_id, "golden-1700000000000");
+        assert_eq!(defaults.warmup_cmd, None);
+
+        let args: Vec<String> = [
+            "--profile",
+            "coding-agent",
+            "--rootfs",
+            "/custom/rootfs.ext4",
+            "--vcpu",
+            "2",
+            "--memory-mib",
+            "512",
+            "--checkpoint-id",
+            "v2",
+            "--warmup-cmd",
+            "python3 -c 'import sys'",
+            "--ready-timeout-secs",
+            "45",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let custom = super::parse_bake_golden_args(&args, "/rootfs.ext4", 99)
+            .expect("custom args should parse");
+        assert_eq!(custom.profile, "coding-agent");
+        assert_eq!(custom.rootfs, "/custom/rootfs.ext4");
+        assert_eq!(custom.vcpu, 2);
+        assert_eq!(custom.memory_mib, 512);
+        assert_eq!(custom.sandbox_id, "golden-coding-agent");
+        assert_eq!(custom.checkpoint_id, "v2");
+        assert_eq!(
+            custom.warmup_cmd.as_deref(),
+            Some("python3 -c 'import sys'")
+        );
+        assert_eq!(custom.ready_timeout_secs, 45);
+
+        assert!(
+            super::parse_bake_golden_args(
+                &["--vcpu".to_owned(), "0".to_owned()],
+                "/rootfs.ext4",
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            super::parse_bake_golden_args(&["--unknown".to_owned()], "/rootfs.ext4", 1).is_err()
         );
     }
 }

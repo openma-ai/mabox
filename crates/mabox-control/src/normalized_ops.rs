@@ -569,7 +569,12 @@ pub(crate) async fn op_assign_node(
             "WITH updated_sb AS (\
                  UPDATE mabox_sandboxes \
                  SET assigned_node = $3, \
+                     desired = 'Running', \
                      observed = 'Creating', \
+                     runtime_generation = CASE \
+                         WHEN fence_token > 0 THEN runtime_generation + 1 \
+                         ELSE runtime_generation \
+                     END, \
                      fence_token = fence_token + 1, \
                      revision = revision + 1 \
                  WHERE tenant_id = $1 \
@@ -890,10 +895,11 @@ pub(crate) async fn op_request_node_command(
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) async fn op_apply_node_event(
+pub(crate) async fn op_apply_node_event_at(
     client: &Client,
     key: &SandboxKey,
     event: &NodeEvent,
+    at_unix_ms: u64,
 ) -> Result<SandboxRecord, ControlError> {
     if event.sandbox != key.sandbox.as_str() {
         return Err(ControlError::InvalidNodeState(
@@ -913,26 +919,27 @@ pub(crate) async fn op_apply_node_event(
     };
     let phase_str = operation_phase_to_str(phase);
     let checkpoint_json = event.checkpoint.as_ref().map(Json);
-    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_at = u64_to_i64(at_unix_ms, "audit_event.at_unix_ms")?;
     let audit_details = json!({"phase": phase, "error": event.error});
 
     let cte_stmt = client
         .prepare_cached(
-            "WITH updated_op AS (\
+            "WITH prev_sb AS (\
+                 SELECT observed AS prev_observed \
+                 FROM mabox_sandboxes \
+                 WHERE tenant_id = $2 \
+                   AND sandbox_id = $3 \
+                   AND runtime_generation = $4 \
+                   AND fence_token = $5\
+             ), updated_op AS (\
                  UPDATE mabox_operations o \
                  SET phase = $7, error = $8 \
+                 FROM prev_sb p \
                  WHERE o.operation_id = $1 \
                    AND o.tenant_id = $2 \
                    AND o.sandbox_id = $3 \
                    AND o.phase NOT IN ('Succeeded', 'Failed') \
-                   AND EXISTS (\
-                       SELECT 1 FROM mabox_sandboxes s \
-                       WHERE s.tenant_id = $2 \
-                         AND s.sandbox_id = $3 \
-                         AND s.runtime_generation = $4 \
-                         AND s.fence_token = $5\
-                   ) \
-                 RETURNING o.kind\
+                 RETURNING o.kind, p.prev_observed\
              ), updated_sb AS (\
                  UPDATE mabox_sandboxes s \
                  SET observed = $6, \
@@ -952,7 +959,7 @@ pub(crate) async fn op_apply_node_event(
                      s.runtime_generation, s.fence_token, s.assigned_node, s.checkpoint, \
                      s.lease_expires_at_unix_ms, s.lease_hard_deadline_unix_ms, \
                      s.lease_renewal_window_ms, s.revision, s.policy, \
-                     s.last_activity_unix_ms, o.kind AS op_kind\
+                     s.last_activity_unix_ms, o.kind AS op_kind, o.prev_observed\
              ), ins_audit AS (\
                  INSERT INTO mabox_audit_events (\
                      event_id, at_unix_ms, tenant_id, sandbox_id, \
@@ -962,7 +969,28 @@ pub(crate) async fn op_apply_node_event(
                         $10, $2, $3, \
                         'operation.' || lower(u.op_kind) || '.transitioned', \
                         'control-plane', $1, $11, nextval('mabox_order_seq') \
-                 FROM updated_sb u\
+                 FROM updated_sb u \
+                 RETURNING event_id\
+             ), ins_metering_audit AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                        $10, $2, $3, \
+                        'metering.state_transition', \
+                        'control-plane', $1, \
+                        jsonb_build_object(\
+                            'observed', u.observed, \
+                            'vcpu_count', u.spec->'vcpu_count', \
+                            'memory_mib', u.spec->'memory_mib', \
+                            'generation', u.runtime_generation, \
+                            'fence_token', u.fence_token\
+                        ), \
+                        nextval('mabox_order_seq') \
+                 FROM updated_sb u \
+                 CROSS JOIN ins_audit \
+                 WHERE u.prev_observed <> u.observed\
              ) \
              SELECT u.tenant_id, u.sandbox_id, u.spec, u.desired, u.observed, \
                     u.runtime_generation, u.fence_token, u.assigned_node, u.checkpoint, \
@@ -1576,13 +1604,14 @@ pub(crate) async fn op_fork(
     Err(ControlError::Store(StoreError::Conflict))
 }
 
-pub(crate) async fn op_reconcile_node_restart(
+pub(crate) async fn op_reconcile_node_restart_at(
     client: &Client,
     node: &NodeId,
+    at_unix_ms: u64,
 ) -> Result<u64, ControlError> {
     let node_id = node.0.as_str();
     let err_msg = "node agent restarted before runtime reattach";
-    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_at = u64_to_i64(at_unix_ms, "audit_event.at_unix_ms")?;
     let audit_details = json!({"phase": OperationPhase::Failed, "error": err_msg});
     let stmt = client
         .prepare_cached(
@@ -1597,7 +1626,11 @@ pub(crate) async fn op_reconcile_node_restart(
                      autopause_due_at_unix_ms = NULL \
                  WHERE assigned_node = $1 \
                    AND observed NOT IN ('Stopped', 'Failed') \
-                 RETURNING tenant_id, sandbox_id\
+                 RETURNING tenant_id, sandbox_id, spec, runtime_generation, fence_token, insert_order\
+             ), ordered_sb AS MATERIALIZED (\
+                 SELECT tenant_id, sandbox_id, spec, runtime_generation, fence_token \
+                 FROM updated_sb \
+                 ORDER BY insert_order ASC\
              ), updated_ops AS (\
                  UPDATE mabox_operations o \
                  SET phase = 'Failed', error = $2 \
@@ -1619,7 +1652,27 @@ pub(crate) async fn op_reconcile_node_restart(
                         $3, o.tenant_id, o.sandbox_id, \
                         'operation.' || lower(o.kind) || '.transitioned', \
                         'control-plane', o.operation_id, $4, nextval('mabox_order_seq') \
-                 FROM ordered_ops o\
+                 FROM ordered_ops o \
+                 RETURNING event_id\
+             ), ins_metering_audits AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                        $3, s.tenant_id, s.sandbox_id, \
+                        'metering.state_transition', \
+                        'control-plane', NULL, \
+                        jsonb_build_object(\
+                            'observed', 'Failed', \
+                            'vcpu_count', s.spec->'vcpu_count', \
+                            'memory_mib', s.spec->'memory_mib', \
+                            'generation', s.runtime_generation, \
+                            'fence_token', s.fence_token\
+                        ), \
+                        nextval('mabox_order_seq') \
+                 FROM ordered_sb s \
+                 CROSS JOIN (SELECT count(*) FROM ins_audits) AS _after_ops\
              ) \
              SELECT (SELECT count(*)::bigint FROM updated_sb), nextval('mabox_revision_seq')",
         )

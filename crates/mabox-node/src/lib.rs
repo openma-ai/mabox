@@ -14,7 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
     CheckpointRef as ControlCheckpointRef, GoldenSnapshotRef, NodeCommand, NodeCommandKind,
-    NodeEvent, NodeExecRequest, NodeExecResult, ProfileCatalog, SandboxPolicy, SandboxStateWire,
+    NodeEvent, NodeExecRequest, NodeExecResult, ProfileCatalog, RuntimeProfile, SandboxPolicy,
+    SandboxStateWire,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
@@ -29,8 +30,9 @@ use mabox_proxy::{
     ProxyServerHandle, ProxyStatsSnapshot,
 };
 use mabox_storage::{
-    ArtifactBackend, BlobRef, CheckpointManifest, DEFAULT_MAX_MEMORY_LAYERS, Digest, LayerStore,
-    MemoryReadKind, MemorySnapshotView, StorageError, disk_delta_stats,
+    ArtifactBackend, BlobRef, CheckpointManifest, DEFAULT_MAX_MEMORY_LAYERS,
+    DEFAULT_REMOTE_PREFETCH_CHUNKS, Digest, LayerStore, LazyMemoryStatsSnapshot, MemoryReadKind,
+    MemorySnapshotView, StorageError, disk_delta_stats,
 };
 use mabox_uffd::{
     DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer, UffdServerConfig,
@@ -1038,6 +1040,7 @@ impl OvercommitConfig {
 
 /// Host configuration for the Firecracker runtime backend.
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct FirecrackerRuntimeConfig {
     pub firecracker_bin: PathBuf,
     pub kernel_image: PathBuf,
@@ -1067,6 +1070,13 @@ pub struct FirecrackerRuntimeConfig {
     pub uffd_lazy_memory: bool,
     /// Contiguous page prefetch batch size for `mabox-uffd` (`1..=64`).
     pub uffd_prefetch_pages: usize,
+    /// Publishes seekable per-chunk compressed base memory blobs (`MemoryChunkIndex`)
+    /// so cold nodes restore via on-demand HTTP Range-GET UFFD without blocking
+    /// on a full base memory download.
+    pub chunked_lazy_memory: bool,
+    /// Number of contiguous remote chunks to coalesce and prefetch ahead on a
+    /// cold-node lazy UFFD Range-GET miss.
+    pub remote_prefetch_chunks: usize,
     /// Maximum incremental memory layers retained before automatic compaction
     /// (`None` disables automatic compaction; defaults to `Some(8)`).
     pub max_memory_layers: Option<usize>,
@@ -1100,6 +1110,8 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("lazy_memory_timeout", &self.lazy_memory_timeout)
             .field("uffd_lazy_memory", &self.uffd_lazy_memory)
             .field("uffd_prefetch_pages", &self.uffd_prefetch_pages)
+            .field("chunked_lazy_memory", &self.chunked_lazy_memory)
+            .field("remote_prefetch_chunks", &self.remote_prefetch_chunks)
             .field("max_memory_layers", &self.max_memory_layers)
             .field(
                 "secret_overrides",
@@ -1137,6 +1149,8 @@ impl FirecrackerRuntimeConfig {
             lazy_memory_timeout: Duration::from_secs(1),
             uffd_lazy_memory: false,
             uffd_prefetch_pages: DEFAULT_PREFETCH_PAGES,
+            chunked_lazy_memory: false,
+            remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
             max_memory_layers: Some(DEFAULT_MAX_MEMORY_LAYERS),
             secret_overrides: BTreeMap::new(),
             proxy_extra_upstream_ca_pem: None,
@@ -1176,6 +1190,46 @@ struct EffectiveVmSettings {
     golden_snapshot: Option<GoldenSnapshotRef>,
 }
 
+/// Per-sandbox metering telemetry captured during lifecycle transitions (`pause` / `destroy`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SandboxTelemetrySnapshot {
+    /// Total bytes transferred (`tx + rx`) through the sandbox's built-in `mabox-proxy`.
+    pub proxy_egress_bytes: Option<u64>,
+    /// Durable checkpoint storage bytes retained when paused (`Some(0)` after destroy).
+    pub paused_storage_bytes: Option<u64>,
+}
+
+/// Request parameters for automated Golden Snapshot baking.
+#[derive(Clone, Debug)]
+pub struct GoldenBakeRequest {
+    /// Target `RuntimeProfile` name (e.g. `"default"`, `"coding-agent"`).
+    pub profile_name: String,
+    /// Immutable source sandbox identifier stored in the baked checkpoint manifest.
+    pub sandbox_id: String,
+    /// Immutable checkpoint identifier stored in the baked checkpoint manifest.
+    pub checkpoint_id: String,
+    /// `MicroVM` hardware and rootfs spec used to cold-boot the baseline VM.
+    pub spec: SandboxSpec,
+    /// Sandbox policy applied during baking (its `profile` field is cleared to force cold-boot).
+    pub policy: SandboxPolicy,
+    /// Optional warm-up `(program, args)` command run inside the guest after `guest-agent` is ready.
+    pub warmup_command: Option<(String, Vec<String>)>,
+    /// Maximum wall-clock wait for guest-agent readiness after cold boot.
+    pub ready_timeout: Duration,
+}
+
+/// Output of [`FirecrackerRuntime::bake_golden_snapshot`].
+#[derive(Clone, Debug)]
+pub struct GoldenBakeResult {
+    pub profile_name: String,
+    pub golden_snapshot: GoldenSnapshotRef,
+    pub manifest: CheckpointManifest,
+    pub profile: RuntimeProfile,
+    pub cold_boot_ready_ms: f64,
+    pub pause_commit_ms: f64,
+    pub bake_total_ms: f64,
+}
+
 #[derive(Debug)]
 struct FirecrackerRecord {
     child: Child,
@@ -1187,6 +1241,7 @@ struct FirecrackerRecord {
     memory_file: Option<PathBuf>,
     owns_memory_file: bool,
     uffd_server: Option<UffdServerHandle>,
+    lazy_memory_view: Option<MemorySnapshotView>,
     egress_proxy: Option<ProxyServerHandle>,
     proxy_env: BTreeMap<String, String>,
     balloon_enabled: bool,
@@ -1260,6 +1315,7 @@ pub struct FirecrackerRuntime {
     storage: LayerStore,
     sandboxes: HashMap<SandboxId, FirecrackerRecord>,
     evicted_paused: HashMap<SandboxId, EvictedPausedRecord>,
+    last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     rootfs_cache: LockFreeMap<RootfsFingerprint, BlobRef>,
 }
 
@@ -1268,12 +1324,15 @@ impl FirecrackerRuntime {
     #[must_use]
     pub fn new(config: FirecrackerRuntimeConfig) -> Self {
         let storage = LayerStore::new(config.state_dir.join("storage"))
-            .with_max_memory_layers(config.max_memory_layers);
+            .with_max_memory_layers(config.max_memory_layers)
+            .with_chunked_lazy_memory(config.chunked_lazy_memory)
+            .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
         Self {
             storage,
             config,
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
+            last_telemetry: HashMap::new(),
             rootfs_cache: LockFreeMap::new(),
         }
     }
@@ -1292,14 +1351,195 @@ impl FirecrackerRuntime {
             mabox_storage::LayerStoreConfig::default(),
             backend,
         )
-        .with_max_memory_layers(config.max_memory_layers);
+        .with_max_memory_layers(config.max_memory_layers)
+        .with_chunked_lazy_memory(config.chunked_lazy_memory)
+        .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
         Self {
             storage,
             config,
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
+            last_telemetry: HashMap::new(),
             rootfs_cache: LockFreeMap::new(),
         }
+    }
+
+    /// Takes and clears the most recent lifecycle metering telemetry recorded
+    /// for `id` (populated on `pause` and `destroy`).
+    pub fn take_last_telemetry(&mut self, id: &SandboxId) -> Option<SandboxTelemetrySnapshot> {
+        self.last_telemetry.remove(id)
+    }
+
+    /// Cold-boots a baseline Firecracker microVM, waits for `guest-agent`
+    /// readiness (and optional warm-up command), commits a durable read-only
+    /// Golden Snapshot to local CAS and remote object storage, destroys the
+    /// baking VM with zero leaked resources, and returns a ready-to-use
+    /// [`RuntimeProfile`] pointing at the baked snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation, VM launch, guest-agent readiness wait,
+    /// optional warm-up command, snapshot commit, or cleanup fails. Any spawned
+    /// baking VM is destroyed before returning an error.
+    #[allow(clippy::too_many_lines)]
+    pub fn bake_golden_snapshot(
+        &mut self,
+        request: &GoldenBakeRequest,
+    ) -> Result<GoldenBakeResult, FirecrackerRuntimeError> {
+        validate_path_component(&request.sandbox_id)?;
+        validate_path_component(&request.checkpoint_id)?;
+        if request.profile_name.trim().is_empty() {
+            return Err(FirecrackerRuntimeError::Policy(
+                "golden bake profile_name must not be empty".to_owned(),
+            ));
+        }
+        let sandbox_id = SandboxId::new(request.sandbox_id.clone())
+            .map_err(|error| FirecrackerRuntimeError::Policy(error.to_string()))?;
+        let checkpoint_ref = CheckpointRef::new(request.checkpoint_id.clone());
+
+        let bake_started = Instant::now();
+        let mut bake_policy = request.policy.clone();
+        // Force a true cold boot even if the configured profile already points
+        // at a previous golden snapshot.
+        bake_policy.profile = None;
+        let saved_default_golden = self
+            .config
+            .profiles
+            .get("default")
+            .and_then(|profile| profile.golden_snapshot.clone());
+        if saved_default_golden.is_some()
+            && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
+        {
+            default_profile.golden_snapshot = None;
+            let _ = self.config.profiles.upsert(default_profile);
+        }
+
+        let launch_res = self.launch_with_policy(&sandbox_id, &request.spec, &bake_policy);
+
+        if let Some(golden) = saved_default_golden
+            && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
+        {
+            default_profile.golden_snapshot = Some(golden);
+            let _ = self.config.profiles.upsert(default_profile);
+        }
+        launch_res?;
+
+        let ready_result: Result<(f64, f64, CheckpointManifest), FirecrackerRuntimeError> =
+            (|| {
+                let ready_deadline = Instant::now() + request.ready_timeout;
+                let mut next_req_id = 1_u64;
+                loop {
+                    let probe = ExecRequest {
+                        request_id: next_req_id,
+                        program: "/bin/true".to_owned(),
+                        args: Vec::new(),
+                        cwd: None,
+                        env: BTreeMap::new(),
+                        timeout_ms: Some(2_000),
+                    };
+                    next_req_id = next_req_id.saturating_add(1);
+                    let last_error = match self.exec(&sandbox_id, &probe) {
+                        Ok(result) if result.exit_code == 0 => break,
+                        Ok(result) => FirecrackerRuntimeError::Policy(format!(
+                            "golden bake readiness probe exited with code {}",
+                            result.exit_code
+                        )),
+                        Err(error) => error,
+                    };
+                    if Instant::now() >= ready_deadline {
+                        return Err(last_error);
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                let cold_boot_ready_ms = bake_started.elapsed().as_secs_f64() * 1000.0;
+
+                if let Some((program, args)) = &request.warmup_command {
+                    let warmup = ExecRequest {
+                        request_id: next_req_id,
+                        program: program.clone(),
+                        args: args.clone(),
+                        cwd: None,
+                        env: BTreeMap::new(),
+                        timeout_ms: Some(
+                            u64::try_from(request.ready_timeout.as_millis()).unwrap_or(30_000),
+                        ),
+                    };
+                    let result = self.exec(&sandbox_id, &warmup)?;
+                    if result.exit_code != 0 {
+                        let stderr = String::from_utf8_lossy(&result.stderr);
+                        return Err(FirecrackerRuntimeError::Policy(format!(
+                            "golden bake warmup command failed with exit {}: {}",
+                            result.exit_code,
+                            stderr.trim()
+                        )));
+                    }
+                }
+
+                let pause_started = Instant::now();
+                self.pause(&sandbox_id)?;
+                self.snapshot(&sandbox_id, &checkpoint_ref)?;
+                let pause_commit_ms = pause_started.elapsed().as_secs_f64() * 1000.0;
+                let manifest = self
+                    .storage
+                    .load_checkpoint(&request.sandbox_id, &request.checkpoint_id)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+                Ok((cold_boot_ready_ms, pause_commit_ms, manifest))
+            })();
+
+        let destroy_res = self.destroy(&sandbox_id);
+        let (cold_boot_ready_ms, pause_commit_ms, manifest) = ready_result?;
+        destroy_res?;
+
+        let golden_snapshot = GoldenSnapshotRef {
+            source_sandbox: request.sandbox_id.clone(),
+            checkpoint_id: request.checkpoint_id.clone(),
+        };
+        let mut profile = self
+            .config
+            .profiles
+            .get(&request.profile_name)
+            .cloned()
+            .or_else(|| {
+                self.config.profiles.get("default").cloned().map(|mut p| {
+                    p.name.clone_from(&request.profile_name);
+                    p
+                })
+            })
+            .unwrap_or_else(|| RuntimeProfile {
+                name: request.profile_name.clone(),
+                description: format!("Golden-baked profile {}", request.profile_name),
+                rootfs_ref: None,
+                kernel_ref: None,
+                golden_snapshot: None,
+                boot_args: None,
+                default_vcpu_count: request.spec.vcpu_count,
+                default_memory_mib: request.spec.memory_mib,
+                max_vcpu_count: Some(request.spec.vcpu_count.max(8)),
+                max_memory_mib: Some(request.spec.memory_mib.max(8192)),
+                default_hard_ttl_ms: None,
+                default_autopause_idle_ttl_ms: None,
+                track_dirty_pages: true,
+                evict_on_pause: true,
+                prefer_uffd: true,
+                balloon_mib: None,
+                free_page_reporting: true,
+                default_network_egress: None,
+                required_capabilities: Vec::new(),
+            });
+        profile.default_vcpu_count = request.spec.vcpu_count;
+        profile.default_memory_mib = request.spec.memory_mib;
+        profile.prefer_uffd = true;
+        profile.golden_snapshot = Some(golden_snapshot.clone());
+
+        Ok(GoldenBakeResult {
+            profile_name: request.profile_name.clone(),
+            golden_snapshot,
+            manifest,
+            profile,
+            cold_boot_ready_ms,
+            pause_commit_ms,
+            bake_total_ms: bake_started.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 
     /// Returns the underlying node-local layer store for cache inspection and GC.
@@ -1573,8 +1813,22 @@ impl FirecrackerRuntime {
             .map_err(FirecrackerRuntimeError::Guest)
     }
 
-    fn resolve_vm_settings(&self, policy: &SandboxPolicy) -> EffectiveVmSettings {
+    fn resolve_vm_settings_for_spec(
+        &self,
+        policy: &SandboxPolicy,
+        spec: Option<&SandboxSpec>,
+    ) -> EffectiveVmSettings {
         let Some(profile_name) = policy.profile.as_deref() else {
+            let default_golden = self.config.profiles.get("default").and_then(|profile| {
+                let golden = profile.golden_snapshot.as_ref()?;
+                if let Some(spec) = spec
+                    && (spec.vcpu_count != profile.default_vcpu_count
+                        || spec.memory_mib != profile.default_memory_mib)
+                {
+                    return None;
+                }
+                Some(golden.clone())
+            });
             return EffectiveVmSettings {
                 kernel_image: self.config.kernel_image.clone(),
                 boot_args: self.config.boot_args.clone(),
@@ -1582,7 +1836,7 @@ impl FirecrackerRuntime {
                 evict_on_pause: self.config.evict_on_pause,
                 prefer_uffd: self.config.uffd_lazy_memory,
                 balloon: self.config.balloon.clone(),
-                golden_snapshot: None,
+                golden_snapshot: default_golden,
             };
         };
         let Some(profile) = self.config.profiles.get(profile_name) else {
@@ -1625,6 +1879,10 @@ impl FirecrackerRuntime {
             balloon,
             golden_snapshot: profile.golden_snapshot.clone(),
         }
+    }
+
+    fn resolve_vm_settings(&self, policy: &SandboxPolicy) -> EffectiveVmSettings {
+        self.resolve_vm_settings_for_spec(policy, None)
     }
 
     /// Terminates Firecracker processes left by a previous node-agent process.
@@ -1721,6 +1979,14 @@ impl FirecrackerRuntime {
         if let Some(mut uffd) = record.uffd_server.take() {
             emit_uffd_stats(id.as_str(), "evict_on_pause", uffd.stats());
             uffd.shutdown();
+        }
+        if let Some(view) = record.lazy_memory_view.take() {
+            emit_lazy_memory_stats(
+                id.as_str(),
+                "evict_on_pause",
+                view.is_lazy_remote(),
+                view.lazy_stats(),
+            );
         }
         if let Some(mut proxy) = record.egress_proxy.take() {
             emit_proxy_stats(id.as_str(), "evict_on_pause", proxy.stats());
@@ -2119,7 +2385,7 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
         }
         self.check_overcommit_admission(Some(spec), detect_host_memory())?;
-        let settings = self.resolve_vm_settings(policy);
+        let settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
         if let Some(golden) = &settings.golden_snapshot {
             let golden_ref = CheckpointRef::from_source(
                 golden.source_sandbox.clone(),
@@ -2268,6 +2534,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 memory_file: None,
                 owns_memory_file: false,
                 uffd_server: None,
+                lazy_memory_view: None,
                 egress_proxy,
                 proxy_env,
                 balloon_enabled,
@@ -2425,6 +2692,22 @@ impl RuntimeControl for FirecrackerRuntime {
                     commit_started_at.elapsed(),
                 );
                 emit_checkpoint_storage(id.as_str(), checkpoint.id.as_str(), &manifest);
+                let paused_storage_bytes = manifest_storage_bytes(&manifest);
+                let proxy_egress_bytes = self
+                    .sandboxes
+                    .get(id)
+                    .and_then(|record| record.egress_proxy.as_ref())
+                    .map(|proxy| {
+                        let stats = proxy.stats();
+                        stats.bytes_tx.saturating_add(stats.bytes_rx)
+                    });
+                self.last_telemetry.insert(
+                    id.clone(),
+                    SandboxTelemetrySnapshot {
+                        proxy_egress_bytes,
+                        paused_storage_bytes: Some(paused_storage_bytes),
+                    },
+                );
                 if let Some(record) = self.sandboxes.get_mut(id) {
                     record.last_checkpoint = Some(checkpoint.clone());
                 }
@@ -2460,16 +2743,25 @@ impl RuntimeControl for FirecrackerRuntime {
             .get(id)
             .and_then(|record| record.spec.clone());
         self.check_overcommit_admission(evicted_spec.as_ref(), detect_host_memory())?;
+        let mut normalized_policy = policy.clone();
+        normalized_policy.ensure_secret_placeholders();
+        let settings = self.resolve_vm_settings(&normalized_policy);
         let source_sandbox = checkpoint
             .source_sandbox
             .as_deref()
             .unwrap_or_else(|| id.as_str());
         let restore_storage_started_at = Instant::now();
-        let prepared = match self.storage.prepare_checkpoint_as(
-            id.as_str(),
-            source_sandbox,
-            checkpoint.id.as_str(),
-        ) {
+        let prepare_res = if settings.prefer_uffd && mabox_uffd::is_supported() {
+            self.storage.prepare_checkpoint_for_lazy_uffd(
+                id.as_str(),
+                source_sandbox,
+                checkpoint.id.as_str(),
+            )
+        } else {
+            self.storage
+                .prepare_checkpoint_as(id.as_str(), source_sandbox, checkpoint.id.as_str())
+        };
+        let prepared = match prepare_res {
             Ok(prepared) => prepared,
             Err(error) => {
                 eprintln!(
@@ -2495,8 +2787,6 @@ impl RuntimeControl for FirecrackerRuntime {
             let _ = self.storage.abort_prepared_checkpoint(&prepared);
             return Err(FirecrackerRuntimeError::Io(error));
         }
-        let mut normalized_policy = policy.clone();
-        normalized_policy.ensure_secret_placeholders();
         if let Err(error) =
             Self::apply_policy_hooks(id, &sandbox_dir, &writable_rootfs, &normalized_policy)
         {
@@ -2513,10 +2803,10 @@ impl RuntimeControl for FirecrackerRuntime {
                     return Err(error);
                 }
             };
-        let settings = self.resolve_vm_settings(&normalized_policy);
         let mut lazy_memory_provider = None;
         let mut lazy_memory_lease = None;
         let mut uffd_server: Option<UffdServerHandle> = None;
+        let mut lazy_memory_view: Option<MemorySnapshotView> = None;
         let mut mem_file_path: Option<PathBuf> = None;
         let mut owns_memory_file = false;
         let mut memory_backend_type = MemoryBackendType::File;
@@ -2589,6 +2879,8 @@ impl RuntimeControl for FirecrackerRuntime {
             };
             let layer_count = view.layer_count();
             let extent_count = view.extent_count();
+            let is_lazy_remote = view.is_lazy_remote();
+            let view_for_stats = view.clone();
             match UffdMemoryServer::spawn(
                 &uffd_socket,
                 Arc::new(SnapshotPageSource { view }),
@@ -2596,17 +2888,19 @@ impl RuntimeControl for FirecrackerRuntime {
             ) {
                 Ok(handle) => {
                     eprintln!(
-                        "mabox uffd active sandbox_id={} checkpoint_id={} socket={} layers={} extents={} prefetch_pages={}",
+                        "mabox uffd active sandbox_id={} checkpoint_id={} socket={} layers={} extents={} prefetch_pages={} lazy_remote={}",
                         id.as_str(),
                         checkpoint.id.as_str(),
                         handle.socket_path().display(),
                         layer_count,
                         extent_count,
-                        uffd_config.clamped_prefetch_pages()
+                        uffd_config.clamped_prefetch_pages(),
+                        is_lazy_remote
                     );
                     memory_backend_path = Some(handle.socket_path().to_path_buf());
                     memory_backend_type = MemoryBackendType::Uffd;
                     uffd_server = Some(handle);
+                    lazy_memory_view = Some(view_for_stats);
                     remaining_prepared = None;
                 }
                 Err(error) => {
@@ -2783,6 +3077,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 memory_file: mem_file_path,
                 owns_memory_file,
                 uffd_server,
+                lazy_memory_view,
                 egress_proxy,
                 proxy_env,
                 balloon_enabled,
@@ -2848,11 +3143,19 @@ impl RuntimeControl for FirecrackerRuntime {
                 .unpin_owner(id.as_str())
                 .map_err(FirecrackerRuntimeError::Storage)?;
             self.evicted_paused.remove(id);
+            self.last_telemetry.insert(
+                id.clone(),
+                SandboxTelemetrySnapshot {
+                    proxy_egress_bytes: None,
+                    paused_storage_bytes: Some(0),
+                },
+            );
             let writable_rootfs = self.storage.writable_rootfs_path(id.as_str());
             self.cleanup_writable_rootfs(&writable_rootfs);
             let _ = remove_dir_all_if_exists(&self.sandbox_dir(id));
             return Ok(());
         }
+        let mut destroy_proxy_egress: Option<u64> = None;
         {
             let record = self
                 .sandboxes
@@ -2871,11 +3174,28 @@ impl RuntimeControl for FirecrackerRuntime {
                 emit_uffd_stats(id.as_str(), "destroy", uffd.stats());
                 uffd.shutdown();
             }
+            if let Some(view) = record.lazy_memory_view.take() {
+                emit_lazy_memory_stats(
+                    id.as_str(),
+                    "destroy",
+                    view.is_lazy_remote(),
+                    view.lazy_stats(),
+                );
+            }
             if let Some(mut proxy) = record.egress_proxy.take() {
-                emit_proxy_stats(id.as_str(), "destroy", proxy.stats());
+                let stats = proxy.stats();
+                destroy_proxy_egress = Some(stats.bytes_tx.saturating_add(stats.bytes_rx));
+                emit_proxy_stats(id.as_str(), "destroy", stats);
                 proxy.shutdown();
             }
         }
+        self.last_telemetry.insert(
+            id.clone(),
+            SandboxTelemetrySnapshot {
+                proxy_egress_bytes: destroy_proxy_egress,
+                paused_storage_bytes: Some(0),
+            },
+        );
         if let Some(record) = self.sandboxes.get(id)
             && let (Some(provider), Some(lease)) = (
                 record.lazy_memory_provider.as_ref(),
@@ -2935,6 +3255,48 @@ fn emit_checkpoint_storage(sandbox_id: &str, checkpoint_id: &str, manifest: &Che
             logical_bytes,
             delta_extents,
             manifest.memory_layers.len()
+        );
+    }
+}
+
+fn manifest_storage_bytes(manifest: &CheckpointManifest) -> u64 {
+    let mut total = manifest.vm_state.bytes;
+    let writable_bytes = match &manifest.writable_delta {
+        Some(delta) => delta.packed_blob.as_ref().map_or(0, |blob| blob.bytes),
+        None => manifest.writable_layer.bytes,
+    };
+    total = total.saturating_add(writable_bytes);
+    let base_memory_bytes = manifest
+        .memory_chunk_index
+        .as_ref()
+        .map_or(manifest.memory.bytes, |idx| idx.chunked_blob.bytes);
+    total = total.saturating_add(base_memory_bytes);
+    for layer in &manifest.memory_layers {
+        if let Some(packed) = &layer.packed_blob {
+            total = total.saturating_add(packed.bytes);
+        } else {
+            for chunk in &layer.chunks {
+                total = total.saturating_add(chunk.blob.bytes);
+            }
+        }
+    }
+    total
+}
+
+fn emit_lazy_memory_stats(
+    sandbox_id: &str,
+    phase: &str,
+    is_lazy_remote: bool,
+    stats: LazyMemoryStatsSnapshot,
+) {
+    if std::env::var_os("MABOX_CHECKPOINT_TIMING").is_some() {
+        eprintln!(
+            "mabox_lazy_memory_stats sandbox_id={sandbox_id} phase={phase} lazy_remote={is_lazy_remote} remote_range_fetches={} remote_bytes_fetched={} cache_hits={} zero_chunk_hits={} prefetch_chunks_loaded={}",
+            stats.remote_range_fetches,
+            stats.remote_bytes_fetched,
+            stats.cache_hits,
+            stats.zero_chunk_hits,
+            stats.prefetch_chunks_loaded
         );
     }
 }
@@ -4298,6 +4660,7 @@ mod tests {
             writable_delta: None,
             vm_state: blob.clone(),
             memory: blob,
+            memory_chunk_index: None,
             memory_layers: Vec::new(),
             created_at_unix_ms: 1,
         };
@@ -4346,6 +4709,7 @@ mod tests {
             writable_delta: None,
             vm_state: blob.clone(),
             memory: blob,
+            memory_chunk_index: None,
             memory_layers: Vec::new(),
             created_at_unix_ms: 1,
         };
@@ -5300,6 +5664,7 @@ mod tests {
                 memory_file: Some(memory_file.clone()),
                 owns_memory_file: true,
                 uffd_server: None,
+                lazy_memory_view: None,
                 egress_proxy: None,
                 proxy_env: std::collections::BTreeMap::new(),
                 balloon_enabled: false,
@@ -5444,6 +5809,7 @@ mod tests {
                 memory_file: None,
                 owns_memory_file: false,
                 uffd_server: None,
+                lazy_memory_view: None,
                 egress_proxy: None,
                 proxy_env: std::collections::BTreeMap::new(),
                 balloon_enabled: false,

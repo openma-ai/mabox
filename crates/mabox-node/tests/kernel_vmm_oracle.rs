@@ -1899,3 +1899,1010 @@ fn overcommit_admission_balloon_reclaim_and_oom_guard_oracle() {
     assert_eq!(runtime.allocated_capacity(), (0, 0));
     fs::remove_dir_all(&root).expect("cleanup temp dir");
 }
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn ficlone_cow_disk_isolation_and_golden_bake_oracle() {
+    use mabox_node::GoldenBakeRequest;
+    use mabox_protocol::{Frame, Payload, read_frame, write_frame};
+    use mabox_storage::{
+        CompressedObjectStore, Digest, FilesystemObjectStore, LayerStoreConfig,
+        ObjectArtifactBackend,
+    };
+    use std::sync::Arc;
+
+    let root = unique_temp_dir("wave6-ficlone-golden");
+    let remote_dir = root.join("remote-cas");
+    let backend = Arc::new(
+        ObjectArtifactBackend::new(CompressedObjectStore::with_defaults(
+            FilesystemObjectStore::new(&remote_dir),
+        ))
+        .with_positive_existence_cache(),
+    );
+
+    // Part A: Strict FICLONE / CoW writable disk isolation + zero-fsync clone stats.
+    let store = LayerStore::with_backend(
+        root.join("store"),
+        LayerStoreConfig::default(),
+        backend.clone(),
+    )
+    .with_chunked_lazy_memory(true);
+    let mut base_bytes = vec![0_u8; 256 * 1024];
+    for (idx, chunk) in base_bytes.chunks_mut(PAGE).enumerate() {
+        chunk.copy_from_slice(&make_page(0xC000, idx));
+    }
+    let base_file = root.join("base-disk.ext4");
+    fs::write(&base_file, &base_bytes).expect("write base disk");
+    let base_blob = store.put_file(&base_file).expect("import base disk");
+    let expected_base_digest = Digest::from_bytes(&base_bytes);
+    assert_eq!(base_blob.digest, expected_base_digest);
+
+    let writable = store
+        .create_writable_layer("cow-child-a", &base_blob.digest)
+        .expect("create writable layer via CoW clone");
+    let stats_after_create = store.disk_clone_stats();
+    assert_eq!(
+        stats_after_create.reflink_hits + stats_after_create.copy_fallbacks,
+        1,
+        "exactly one CoW clone must be recorded"
+    );
+    assert_eq!(
+        stats_after_create.reflink_bytes + stats_after_create.copy_bytes,
+        256 * 1024
+    );
+
+    // Heavily mutate the cloned writable file (including overwriting page 0 and page 31).
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&writable.path)
+            .expect("open cloned writable disk");
+        f.seek(SeekFrom::Start(0)).expect("seek 0");
+        f.write_all(&vec![0xAA_u8; PAGE]).expect("mutate page 0");
+        f.seek(SeekFrom::Start(u64::try_from(31 * PAGE).expect("fits u64")))
+            .expect("seek 31");
+        f.write_all(&vec![0x55_u8; PAGE]).expect("mutate page 31");
+    }
+
+    // Immutable CAS base blob MUST remain 100% bit-identical after mutating CoW clone!
+    let base_cas_path = store.resolve(&base_blob.digest).expect("resolve base CAS");
+    let base_after = fs::read(&base_cas_path).expect("read base CAS");
+    assert_eq!(
+        Digest::from_bytes(&base_after),
+        expected_base_digest,
+        "FICLONE CoW clone mutation MUST NEVER corrupt immutable base CAS blob"
+    );
+    assert_eq!(base_after, base_bytes);
+
+    // Commit checkpoint with writable_delta + restore to second child via CoW clone.
+    let vmstate = root.join("vmstate.bin");
+    fs::write(&vmstate, b"golden-vmstate").expect("write vmstate");
+    let mem = root.join("mem.bin");
+    fs::write(&mem, vec![0_u8; 512 * 1024]).expect("write mem");
+    let manifest = store
+        .commit_checkpoint(
+            "cow-child-a",
+            "cp-cow-1",
+            &base_blob.digest,
+            &writable.path,
+            &vmstate,
+            &mem,
+        )
+        .expect("commit checkpoint");
+    assert!(manifest.writable_delta.is_some());
+    assert!(manifest.memory_chunk_index.is_some());
+
+    let prepared = store
+        .prepare_checkpoint_for_lazy_uffd("cow-child-b", "cow-child-a", "cp-cow-1")
+        .expect("prepare checkpoint via CoW clone");
+    let restored_disk = fs::read(&prepared.writable_rootfs).expect("read child-b disk");
+    assert_eq!(&restored_disk[0..PAGE], &vec![0xAA_u8; PAGE][..]);
+    assert_eq!(
+        &restored_disk[31 * PAGE..32 * PAGE],
+        &vec![0x55_u8; PAGE][..]
+    );
+    assert_eq!(&restored_disk[PAGE..2 * PAGE], &base_bytes[PAGE..2 * PAGE]);
+    let stats_after_restore = store.disk_clone_stats();
+    assert_eq!(
+        stats_after_restore.reflink_hits + stats_after_restore.copy_fallbacks,
+        2
+    );
+
+    // Part B: Automated Golden Snapshot baking + default profile auto-clone.
+    let fake_fc = write_fake_firecracker(&root);
+    let state_dir = root.join("node-state");
+    let mut cfg = FirecrackerRuntimeConfig::new(&fake_fc, "/vmlinux", &state_dir);
+    cfg.chunked_lazy_memory = true;
+    cfg.incremental_snapshots = true;
+    let mut runtime = FirecrackerRuntime::new_with_backend(cfg, backend);
+
+    let bake_sandbox_dir = state_dir.join("sandboxes").join("golden-default");
+    let bake_sock = bake_sandbox_dir.join("firecracker.sock");
+    let bake_pid = bake_sandbox_dir.join("firecracker.pid");
+    let bake_pid_for_vsock = bake_pid.clone();
+    let guest_vsock_path = bake_sandbox_dir.join("guest.vsock");
+
+    // Mock Firecracker server handling boot -> pause -> snapshot/create (writing real files!).
+    let fc_bake_srv = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !bake_pid.is_file() {
+            assert!(Instant::now() < deadline, "timed out waiting for bake pid");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let listener = UnixListener::bind(&bake_sock).expect("bind bake fc socket");
+        let (stream, _) = listener.accept().expect("accept bake fc");
+        let mut reader = BufReader::new(stream);
+        while let Some((req_line, body)) = read_http_request(&mut reader) {
+            if req_line.starts_with("PUT /snapshot/create ") {
+                let payload: serde_json::Value =
+                    serde_json::from_slice(&body).expect("snapshot json");
+                let snap = payload["snapshot_path"].as_str().expect("snapshot_path");
+                let mem_path = payload["mem_file_path"].as_str().expect("mem_file_path");
+                fs::write(snap, b"baked-golden-vmstate").expect("write snap");
+                let mut baked_mem = vec![0_u8; 512 * 1024];
+                baked_mem[0..PAGE].copy_from_slice(&make_page(0x601D, 0));
+                fs::write(mem_path, &baked_mem).expect("write baked mem");
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .expect("write 204");
+            if req_line.starts_with("PUT /snapshot/create ") {
+                break;
+            }
+        }
+    });
+
+    // Mock guest-agent over Firecracker vsock handling readiness probe (/bin/true) + warmup cmd.
+    let vsock_srv = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !bake_pid_for_vsock.is_file() {
+            assert!(Instant::now() < deadline, "timed out waiting for bake pid");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let listener = UnixListener::bind(&guest_vsock_path).expect("bind bake vsock");
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept vsock");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone vsock"));
+            let mut connect_line = String::new();
+            reader
+                .read_line(&mut connect_line)
+                .expect("read CONNECT line");
+            assert!(connect_line.starts_with("CONNECT 1024"));
+            stream.write_all(b"OK 1024\n").expect("write vsock OK");
+            let frame = read_frame(&mut reader).expect("read guest exec frame");
+            let req_id = frame.request_id;
+            assert!(matches!(frame.payload, Payload::Exec { .. }));
+            write_frame(
+                &mut stream,
+                &Frame::new(req_id, Payload::ExecFinished { exit_code: 0 }),
+            )
+            .expect("write ExecFinished");
+        }
+    });
+
+    let spec = SandboxSpec {
+        image_ref: base_file.display().to_string(),
+        vcpu_count: 1,
+        memory_mib: 256,
+        hard_ttl: Some(Duration::from_secs(3600)),
+        lease_ttl: Some(Duration::from_secs(600)),
+        renewal_window: Duration::from_secs(30),
+    };
+    let baked = runtime
+        .bake_golden_snapshot(&GoldenBakeRequest {
+            profile_name: "default".to_owned(),
+            sandbox_id: "golden-default".to_owned(),
+            checkpoint_id: "v1".to_owned(),
+            spec: spec.clone(),
+            policy: SandboxPolicy::default(),
+            warmup_command: Some((
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), "echo warm".to_owned()],
+            )),
+            ready_timeout: Duration::from_secs(5),
+        })
+        .expect("bake_golden_snapshot should succeed");
+    fc_bake_srv.join().expect("fc bake mock joined");
+    vsock_srv.join().expect("vsock mock joined");
+
+    assert_eq!(baked.profile_name, "default");
+    assert_eq!(baked.golden_snapshot.source_sandbox, "golden-default");
+    assert_eq!(baked.golden_snapshot.checkpoint_id, "v1");
+    assert!(
+        baked.manifest.memory_chunk_index.is_some(),
+        "baked golden snapshot must carry MemoryChunkIndex for cross-node lazy UFFD"
+    );
+    assert!(
+        !state_dir.join("sandboxes").join("golden-default").exists(),
+        "baking VM sandbox dir must be completely cleaned up"
+    );
+
+    // Now install baked profile into a fresh runtime and launch a default sandbox
+    // WITHOUT setting policy.profile: it must automatically clone the golden snapshot!
+    let mut cfg2 = FirecrackerRuntimeConfig::new(&fake_fc, "/vmlinux", &state_dir);
+    let mut catalog = ProfileCatalog::builtin();
+    catalog
+        .upsert(baked.profile.clone())
+        .expect("upsert baked default profile");
+    cfg2.profiles = catalog;
+    let mut runtime2 = FirecrackerRuntime::new(cfg2);
+    let cloned_id = SandboxId::new("auto-golden-sb").expect("valid id");
+    let clone_dir = state_dir.join("sandboxes").join("auto-golden-sb");
+    let (clone_srv, clone_rx) = spawn_mock_fc_server(
+        clone_dir.join("firecracker.sock"),
+        clone_dir.join("firecracker.pid"),
+        "PATCH /vm ",
+    );
+    runtime2
+        .launch_with_policy(&cloned_id, &spec, &SandboxPolicy::default())
+        .expect("default sandbox launch should transparently clone baked golden snapshot");
+    clone_srv.join().expect("clone fc mock joined");
+    let clone_reqs = clone_rx.recv().expect("captured clone requests");
+    assert!(
+        clone_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /snapshot/load ")),
+        "default launch with baked default profile must use PUT /snapshot/load, got: {clone_reqs:?}"
+    );
+    assert!(
+        !clone_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /boot-source ")),
+        "golden-cloned launch must skip kernel boot-source"
+    );
+    runtime2.destroy(&cloned_id).expect("destroy cloned vm");
+    fs::remove_dir_all(&root).expect("cleanup temp dir");
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn remote_chunked_range_get_uffd_lazy_and_corrupt_fail_closed_oracle() {
+    use mabox_storage::{
+        CompressedObjectStore, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
+    };
+    use std::sync::Arc;
+
+    let root = unique_temp_dir("wave6-lazy-range-uffd");
+    let remote_dir = root.join("remote-gcs-sim");
+    let backend = Arc::new(
+        ObjectArtifactBackend::new(CompressedObjectStore::with_defaults(
+            FilesystemObjectStore::new(&remote_dir),
+        ))
+        .with_positive_existence_cache(),
+    );
+
+    // Node A commits a 2 MiB (8 x 256 KiB chunks) VM checkpoint with chunked lazy memory enabled.
+    let node_a = LayerStore::with_backend(
+        root.join("node-a"),
+        LayerStoreConfig::default(),
+        backend.clone(),
+    )
+    .with_chunked_lazy_memory(true)
+    .with_remote_prefetch_chunks(1);
+
+    let total_pages = 512_usize; // 2 MiB
+    let total_bytes = total_pages * PAGE;
+    let mut oracle_ram = vec![0_u8; total_bytes];
+    // Chunks 0, 2, 5, 7 have PRNG data; chunks 1, 3, 4, 6 are all-zero (0 network bytes!).
+    for chunk_idx in [0_usize, 2, 5, 7] {
+        let start_page = chunk_idx * 64; // 64 * 4 KiB = 256 KiB
+        for p in start_page..start_page + 64 {
+            oracle_ram[p * PAGE..(p + 1) * PAGE].copy_from_slice(&make_page(0x7700, p));
+        }
+    }
+    let rootfs_file = root.join("base.ext4");
+    fs::write(&rootfs_file, b"lazy-uffd-rootfs").expect("write rootfs");
+    let base_blob = node_a.put_file(&rootfs_file).expect("put base");
+    let writable = node_a
+        .create_writable_layer("sb-cold", &base_blob.digest)
+        .expect("writable");
+    let vmstate_file = root.join("vmstate.bin");
+    fs::write(&vmstate_file, b"lazy-uffd-vmstate").expect("vmstate");
+    let mem_file = root.join("mem.bin");
+    fs::write(&mem_file, &oracle_ram).expect("write 2 MiB mem");
+
+    let manifest = node_a
+        .commit_checkpoint(
+            "sb-cold",
+            "cp-lazy-1",
+            &base_blob.digest,
+            &writable.path,
+            &vmstate_file,
+            &mem_file,
+        )
+        .expect("commit chunked lazy checkpoint");
+    let chunk_index = manifest
+        .memory_chunk_index
+        .as_ref()
+        .expect("manifest must carry memory_chunk_index");
+    assert_eq!(chunk_index.chunks.len(), 8);
+    for zero_chunk in [1_usize, 3, 4, 6] {
+        assert_eq!(
+            chunk_index.chunks[zero_chunk].blob_len, 0,
+            "zero chunk {zero_chunk} must occupy 0 bytes in chunked_blob"
+        );
+    }
+
+    // Node B has a completely EMPTY local CAS (cold node!).
+    let node_b = LayerStore::with_backend(
+        root.join("node-b"),
+        LayerStoreConfig::default(),
+        backend.clone(),
+    )
+    .with_remote_prefetch_chunks(1);
+    let prepared = node_b
+        .prepare_checkpoint_for_lazy_uffd("sb-cold-b", "sb-cold", "cp-lazy-1")
+        .expect("cold node lazy prepare should succeed without downloading full memory");
+    let view = node_b
+        .open_memory_snapshot_view(&prepared.manifest)
+        .expect("cold node lazy view should open immediately");
+    assert!(
+        view.is_lazy_remote(),
+        "cold node must open MemorySnapshotView in LazyRemote Range-GET mode"
+    );
+
+    let regions = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+        base_host_virt_addr: REGION_A_BASE,
+        size: total_bytes,
+        offset: 0,
+        page_size: Some(PAGE),
+    }])
+    .expect("valid region map");
+    let bitmaps = vec![RegionBitmap::new(total_pages)];
+    let removed = vec![RegionBitmap::new(total_pages)];
+    let mut guest_ram = SimulatedGuestRam::new(regions.clone(), total_bytes);
+    let stats = UffdStats::default();
+    let source = ViewPageSource { view: view.clone() };
+
+    // 1) Fault inside all-zero chunk 3 (page 192): must resolve via UFFDIO_ZEROPAGE with 0 remote fetches!
+    let zero_fault_va = REGION_A_BASE + u64::try_from(192 * PAGE).expect("fits u64");
+    resolve_fault_with_removed_ops(
+        &regions,
+        &bitmaps,
+        &removed,
+        &source,
+        &mut guest_ram,
+        &stats,
+        zero_fault_va,
+        4,
+    )
+    .expect("zero chunk fault should succeed");
+    let stats_after_zero = view.lazy_stats();
+    assert_eq!(stats_after_zero.remote_range_fetches, 0);
+    assert!(stats_after_zero.zero_chunk_hits >= 1);
+    assert_eq!(guest_ram.zero_calls, 1);
+
+    // 2) Fault inside non-zero chunk 2 (page 128): must fetch ONLY chunk 2 (and never download chunks 0, 5, 7!).
+    let chunk2_page0_va = REGION_A_BASE + u64::try_from(128 * PAGE).expect("fits u64");
+    resolve_fault_with_removed_ops(
+        &regions,
+        &bitmaps,
+        &removed,
+        &source,
+        &mut guest_ram,
+        &stats,
+        chunk2_page0_va,
+        4,
+    )
+    .expect("chunk 2 fault should succeed");
+    let stats_after_first = view.lazy_stats();
+    assert_eq!(stats_after_first.remote_range_fetches, 1);
+    assert!(
+        stats_after_first.remote_bytes_fetched < chunk_index.chunked_blob.bytes / 2,
+        "lazy range-GET must fetch only touched chunk(s), not full blob: fetched={} total={}",
+        stats_after_first.remote_bytes_fetched,
+        chunk_index.chunked_blob.bytes
+    );
+    assert_eq!(
+        &guest_ram.ram[128 * PAGE..132 * PAGE],
+        &oracle_ram[128 * PAGE..132 * PAGE]
+    );
+
+    // 3) Second fault inside the SAME chunk 2 (page 160): must hit local write-through cache (0 new remote fetches!).
+    let chunk2_page32_va = REGION_A_BASE + u64::try_from(160 * PAGE).expect("fits u64");
+    resolve_fault_with_removed_ops(
+        &regions,
+        &bitmaps,
+        &removed,
+        &source,
+        &mut guest_ram,
+        &stats,
+        chunk2_page32_va,
+        4,
+    )
+    .expect("chunk 2 cached fault should succeed");
+    let stats_after_cached = view.lazy_stats();
+    assert_eq!(
+        stats_after_cached.remote_range_fetches, 1,
+        "repeated fault in same chunk must hit local write-through cache without remote fetch"
+    );
+    assert!(stats_after_cached.cache_hits >= 1);
+    assert_eq!(
+        &guest_ram.ram[160 * PAGE..164 * PAGE],
+        &oracle_ram[160 * PAGE..164 * PAGE]
+    );
+
+    // 4) Chaos Fail-Closed Integrity Oracle: flip 1 byte inside chunk 5 of remote chunked_blob!
+    let chunked_digest = &chunk_index.chunked_blob.digest;
+    let remote_blob_path = remote_dir
+        .join("blobs/sha256")
+        .join(&chunked_digest.as_str()[..2])
+        .join(&chunked_digest.as_str()[2..]);
+    let mut remote_bytes = fs::read(&remote_blob_path).expect("read remote chunked_blob");
+    let c5 = &chunk_index.chunks[5];
+    let corrupt_pos = usize::try_from(c5.blob_offset).expect("fits usize")
+        + usize::try_from(c5.blob_len / 2).expect("fits usize");
+    remote_bytes[corrupt_pos] ^= 0xFF;
+    fs::write(&remote_blob_path, &remote_bytes).expect("write corrupted remote chunked_blob");
+
+    let node_c =
+        LayerStore::with_backend(root.join("node-c"), LayerStoreConfig::default(), backend)
+            .with_remote_prefetch_chunks(0);
+    let prepared_c = node_c
+        .prepare_checkpoint_for_lazy_uffd("sb-cold-c", "sb-cold", "cp-lazy-1")
+        .expect("prepare on node C");
+    let view_c = node_c
+        .open_memory_snapshot_view(&prepared_c.manifest)
+        .expect("open lazy view on node C");
+    let mut buf = vec![0_u8; PAGE];
+    let chunk5_offset = u64::try_from(5 * 64 * PAGE).expect("fits u64");
+    let corrupt_err = view_c
+        .read_at(chunk5_offset, &mut buf)
+        .expect_err("corrupted remote chunk MUST fail closed");
+    assert!(
+        matches!(
+            corrupt_err,
+            StorageError::CorruptBlob { .. } | StorageError::Backend(_)
+        ),
+        "expected fail-closed CorruptBlob or decompression error, got {corrupt_err:?}"
+    );
+    fs::remove_dir_all(&root).expect("cleanup temp dir");
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
+    use mabox_control::autoscaler::{
+        AutoscalerPolicy, AutoscalerState, CloudWorkerInstance, GceWorkerConfig, GceWorkerDriver,
+    };
+    use mabox_control::{
+        ControlError, ControlPlane, CreateRequest, DefragConfig, IdempotencyKey, MemoryStore,
+        NodeEvent, NodeId, SandboxKey, SandboxStateWire, SchedulerStrategy,
+    };
+    use std::collections::BTreeMap;
+
+    let mut plane = ControlPlane::new(MemoryStore::default());
+    for node_name in ["node-a", "node-b", "node-c"] {
+        plane
+            .heartbeat(NodeId::new(node_name).expect("node"), 4, 8192, 10_000)
+            .expect("heartbeat");
+    }
+
+    let make_create =
+        |tenant: &str, sb: &str, vcpu: u8, mem: u32, key: &str, now: u64| CreateRequest {
+            key: SandboxKey::new(tenant, SandboxId::new(sb).expect("sb")).expect("key"),
+            spec: SandboxSpec {
+                image_ref: "/rootfs.ext4".to_owned(),
+                vcpu_count: vcpu,
+                memory_mib: mem,
+                hard_ttl: Some(Duration::from_secs(3600)),
+                lease_ttl: Some(Duration::from_secs(600)),
+                renewal_window: Duration::from_secs(30),
+            },
+            idempotency_key: IdempotencyKey::new(key).expect("idem"),
+            now_unix_ms: now,
+        };
+
+    // 1) Bin-Packing (MostLoaded): pack 4 x (1 vCPU, 1024 MiB) onto node-a, leaving node-b & node-c empty!
+    for i in 1..=4 {
+        let sb = format!("pack-{i}");
+        let created = plane
+            .create(make_create(
+                "t-pack",
+                &sb,
+                1,
+                1024,
+                &format!("c-{sb}"),
+                10_000,
+            ))
+            .expect("create");
+        let chosen = plane
+            .state()
+            .expect("state")
+            .select_node_for_spec_with_strategy(
+                1,
+                1024,
+                10_000,
+                60_000,
+                SchedulerStrategy::MostLoaded,
+            )
+            .expect("select node");
+        assert_eq!(
+            chosen.id, "node-a",
+            "MostLoaded bin-packing must fill node-a before waking empty nodes (iteration {i})"
+        );
+        let assigned = plane
+            .assign_node(
+                &created.sandbox.key,
+                &NodeId::new(chosen.id).expect("node"),
+                created.sandbox.revision,
+                IdempotencyKey::new(format!("a-{sb}")).expect("idem"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event_at(
+                &created.sandbox.key,
+                NodeEvent {
+                    operation_id: assigned.operation_id,
+                    sandbox: sb,
+                    generation: assigned.generation,
+                    fence_token: assigned.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                10_000,
+            )
+            .expect("running");
+    }
+    let caps = plane.state().expect("state").node_capacities();
+    assert_eq!(
+        caps.iter()
+            .find(|n| n.id == "node-a")
+            .unwrap()
+            .active_sandboxes,
+        4
+    );
+    assert_eq!(
+        caps.iter()
+            .find(|n| n.id == "node-b")
+            .unwrap()
+            .active_sandboxes,
+        0
+    );
+    assert_eq!(
+        caps.iter()
+            .find(|n| n.id == "node-c")
+            .unwrap()
+            .active_sandboxes,
+        0
+    );
+
+    // 2) Defragmentation + Anti-Split-Brain Fencing on fresh ControlPlane.
+    let mut defrag_plane = ControlPlane::new(MemoryStore::default());
+    defrag_plane
+        .heartbeat(NodeId::new("node-busy").expect("node"), 4, 8192, 10_000)
+        .expect("hb");
+    defrag_plane
+        .heartbeat(NodeId::new("node-sparse").expect("node"), 4, 8192, 10_000)
+        .expect("hb");
+
+    // Place 2 sandboxes on node-busy (50%) and 1 on node-sparse (25%).
+    for (sb, node_name) in [
+        ("busy-1", "node-busy"),
+        ("busy-2", "node-busy"),
+        ("mig-1", "node-sparse"),
+    ] {
+        let cr = defrag_plane
+            .create(make_create(
+                "t-defrag",
+                sb,
+                1,
+                1024,
+                &format!("cr-{sb}"),
+                10_000,
+            ))
+            .expect("create");
+        let asgn = defrag_plane
+            .assign_node(
+                &cr.sandbox.key,
+                &NodeId::new(node_name).expect("node"),
+                cr.sandbox.revision,
+                IdempotencyKey::new(format!("as-{sb}")).expect("idem"),
+            )
+            .expect("assign");
+        defrag_plane
+            .apply_node_event_at(
+                &cr.sandbox.key,
+                NodeEvent {
+                    operation_id: asgn.operation_id,
+                    sandbox: sb.to_owned(),
+                    generation: asgn.generation,
+                    fence_token: asgn.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                10_000,
+            )
+            .expect("running");
+    }
+
+    let defrag_cfg = DefragConfig {
+        max_source_utilization_pct: 35,
+        max_migrations: 4,
+        max_heartbeat_age_ms: 60_000,
+        now_unix_ms: 20_000,
+    };
+    // Step 1: initiates Pause on mig-1.
+    let step1 = defrag_plane
+        .execute_defrag_step(&defrag_cfg, false)
+        .expect("defrag step 1");
+    assert_eq!(step1.planned.len(), 1);
+    assert_eq!(step1.planned[0].sandbox, "mig-1");
+    assert_eq!(step1.planned[0].source_node, "node-sparse");
+    assert_eq!(step1.planned[0].target_node, "node-busy");
+    assert_eq!(step1.paused_operations.len(), 1);
+
+    let mig_key = SandboxKey::new("t-defrag", SandboxId::new("mig-1").expect("sb")).expect("key");
+    let before_pause = defrag_plane
+        .state()
+        .expect("state")
+        .sandboxes
+        .into_iter()
+        .find(|s| s.sandbox == "mig-1")
+        .expect("mig-1");
+    let old_gen = before_pause.runtime_generation;
+    let old_fence = before_pause.fence_token;
+
+    // Source node completes Pause & commits checkpoint.
+    defrag_plane
+        .apply_node_event_at(
+            &mig_key,
+            NodeEvent {
+                operation_id: step1.paused_operations[0].clone(),
+                sandbox: "mig-1".to_owned(),
+                generation: old_gen,
+                fence_token: old_fence,
+                observed: SandboxStateWire::Paused,
+                checkpoint: Some(mabox_control::CheckpointRef {
+                    checkpoint_id: format!("defrag-g{old_gen}-node-busy"),
+                    source_sandbox: "mig-1".to_owned(),
+                }),
+                error: None,
+            },
+            25_000,
+        )
+        .expect("paused");
+
+    // Step 2: restores mig-1 onto node-busy with strictly higher generation & fence_token!
+    let step2 = defrag_plane
+        .execute_defrag_step(&defrag_cfg, false)
+        .expect("defrag step 2");
+    assert_eq!(step2.restored_operations.len(), 1);
+    let migrated = defrag_plane
+        .state()
+        .expect("state")
+        .sandboxes
+        .into_iter()
+        .find(|s| s.sandbox == "mig-1")
+        .expect("mig-1");
+    assert_eq!(migrated.assigned_node.as_deref(), Some("node-busy"));
+    assert!(
+        migrated.runtime_generation > old_gen && migrated.fence_token > old_fence,
+        "migrated sandbox must strictly increment generation & fence_token"
+    );
+
+    // Anti-Split-Brain Fence Oracle: stale Running event from old source node MUST be rejected!
+    let stale_err = defrag_plane
+        .apply_node_event_at(
+            &mig_key,
+            NodeEvent {
+                operation_id: step2.restored_operations[0].clone(),
+                sandbox: "mig-1".to_owned(),
+                generation: old_gen,
+                fence_token: old_fence,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+            26_000,
+        )
+        .expect_err("stale source-node fence token MUST be rejected");
+    assert!(matches!(stale_err, ControlError::StaleFence { .. }));
+
+    // Target node completes restore with new fence token.
+    defrag_plane
+        .apply_node_event_at(
+            &mig_key,
+            NodeEvent {
+                operation_id: step2.restored_operations[0].clone(),
+                sandbox: "mig-1".to_owned(),
+                generation: migrated.runtime_generation,
+                fence_token: migrated.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+            30_000,
+        )
+        .expect("target restore running");
+    let final_caps = defrag_plane.state().expect("state").node_capacities();
+    assert_eq!(
+        final_caps
+            .iter()
+            .find(|n| n.id == "node-sparse")
+            .unwrap()
+            .active_sandboxes,
+        0,
+        "sparse source node must be completely drained (0 active sandboxes)"
+    );
+    assert_eq!(
+        final_caps
+            .iter()
+            .find(|n| n.id == "node-busy")
+            .unwrap()
+            .active_sandboxes,
+        3
+    );
+
+    // 3) Per-Second Tenant Metering Exactness across Running -> Pause -> Resume -> Crash -> Restore -> Stop.
+    let mut meter_plane = ControlPlane::new(MemoryStore::default());
+    meter_plane
+        .heartbeat(NodeId::new("n1").expect("node"), 8, 16_384, 1_000)
+        .expect("hb");
+    let m_cr = meter_plane
+        .create(make_create("acme", "meter-sb", 2, 512, "m-cr", 1_000))
+        .expect("create");
+    let m_key = m_cr.sandbox.key.clone();
+    let m_asgn = meter_plane
+        .assign_node(
+            &m_key,
+            &NodeId::new("n1").expect("node"),
+            m_cr.sandbox.revision,
+            IdempotencyKey::new("m-asgn").expect("idem"),
+        )
+        .expect("assign");
+    // [10s .. 25s] = 15.0s Running
+    let run1 = NodeEvent {
+        operation_id: m_asgn.operation_id,
+        sandbox: "meter-sb".to_owned(),
+        generation: m_asgn.generation,
+        fence_token: m_asgn.fence_token,
+        observed: SandboxStateWire::Running,
+        checkpoint: None,
+        error: None,
+    };
+    meter_plane
+        .apply_node_event_at(&m_key, run1.clone(), 10_000)
+        .expect("run1");
+    // Idempotent replay of run1 must NOT double-count!
+    meter_plane
+        .apply_node_event_at(&m_key, run1, 12_000)
+        .expect("run1 replay");
+
+    let rev = meter_plane.state().unwrap().sandboxes[0].revision;
+    let m_pause = meter_plane
+        .pause(
+            &m_key,
+            rev,
+            IdempotencyKey::new("m-pause").expect("idem"),
+            "cp-m1",
+        )
+        .expect("pause");
+    meter_plane
+        .apply_node_event_at(
+            &m_key,
+            NodeEvent {
+                operation_id: m_pause.operation_id.clone(),
+                sandbox: "meter-sb".to_owned(),
+                generation: m_pause.sandbox.runtime_generation,
+                fence_token: m_pause.sandbox.fence_token,
+                observed: SandboxStateWire::Paused,
+                checkpoint: Some(mabox_control::CheckpointRef {
+                    checkpoint_id: "cp-m1".to_owned(),
+                    source_sandbox: "meter-sb".to_owned(),
+                }),
+                error: None,
+            },
+            25_000,
+        )
+        .expect("paused");
+    meter_plane
+        .record_audit(
+            "acme",
+            "meter-sb",
+            "metering.telemetry",
+            "node-agent",
+            25_000,
+            Some(m_pause.operation_id),
+            serde_json::json!({
+                "proxy_egress_bytes": 123_456_u64,
+                "paused_storage_bytes": 67_108_864_u64,
+                "generation": m_pause.sandbox.runtime_generation,
+                "fence_token": m_pause.sandbox.fence_token,
+            }),
+        )
+        .expect("telemetry 1");
+
+    // [40s .. 50s] = 10.0s Running, then Node Restart Crash at 50s!
+    let rev = meter_plane.state().unwrap().sandboxes[0].revision;
+    let m_res = meter_plane
+        .resume(&m_key, rev, IdempotencyKey::new("m-res").expect("idem"))
+        .expect("resume");
+    meter_plane
+        .apply_node_event_at(
+            &m_key,
+            NodeEvent {
+                operation_id: m_res.operation_id,
+                sandbox: "meter-sb".to_owned(),
+                generation: m_res.sandbox.runtime_generation,
+                fence_token: m_res.sandbox.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+            40_000,
+        )
+        .expect("resumed");
+    meter_plane
+        .mark_node_restarted_at(&NodeId::new("n1").expect("node"), 50_000)
+        .expect("node crash/restart at 50s");
+
+    // [55s .. 65s] = 10.0s Running after crash recovery, then Destroyed at 65s!
+    let rev = meter_plane.state().unwrap().sandboxes[0].revision;
+    let recover_cmd = meter_plane
+        .assign_node(
+            &m_key,
+            &NodeId::new("n1").expect("node"),
+            rev,
+            IdempotencyKey::new("m-rec").expect("idem"),
+        )
+        .expect("recover assign");
+    meter_plane
+        .apply_node_event_at(
+            &m_key,
+            NodeEvent {
+                operation_id: recover_cmd.operation_id,
+                sandbox: "meter-sb".to_owned(),
+                generation: recover_cmd.generation,
+                fence_token: recover_cmd.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+            55_000,
+        )
+        .expect("recovered running");
+    let rev = meter_plane.state().unwrap().sandboxes[0].revision;
+    let m_dest = meter_plane
+        .destroy(&m_key, rev, IdempotencyKey::new("m-dest").expect("idem"))
+        .expect("destroy");
+    meter_plane
+        .apply_node_event_at(
+            &m_key,
+            NodeEvent {
+                operation_id: m_dest.operation_id.clone(),
+                sandbox: "meter-sb".to_owned(),
+                generation: m_dest.sandbox.runtime_generation,
+                fence_token: m_dest.sandbox.fence_token,
+                observed: SandboxStateWire::Stopped,
+                checkpoint: None,
+                error: None,
+            },
+            65_000,
+        )
+        .expect("stopped");
+    meter_plane
+        .record_audit(
+            "acme",
+            "meter-sb",
+            "metering.telemetry",
+            "node-agent",
+            65_000,
+            Some(m_dest.operation_id),
+            serde_json::json!({
+                "proxy_egress_bytes": 654_321_u64,
+                "paused_storage_bytes": 0_u64,
+                "generation": m_dest.sandbox.runtime_generation,
+                "fence_token": m_dest.sandbox.fence_token,
+            }),
+        )
+        .expect("telemetry 2");
+
+    let full_report = meter_plane
+        .state()
+        .expect("state")
+        .compute_metering(Some("acme"), 0, 70_000);
+    assert!((full_report.total_active_vcpu_seconds - 70.0).abs() < 1e-6); // 35s * 2 vCPU = 70.0
+    assert!((full_report.total_active_memory_gib_seconds - 17.5).abs() < 1e-6); // 35s * 0.5 GiB = 17.5
+    assert_eq!(full_report.total_proxy_egress_bytes, 777_777);
+    assert_eq!(
+        full_report.total_paused_storage_bytes, 0,
+        "stopped sandbox must report 0 paused storage bytes"
+    );
+
+    // Sub-window while paused [20s .. 45s]: [20..25] (5s) + [40..45] (5s) = 10s, and paused_storage_bytes = 64 MiB at t=30s!
+    let mid_paused =
+        meter_plane
+            .state()
+            .expect("state")
+            .compute_metering(Some("acme"), 20_000, 30_000);
+    assert!((mid_paused.total_active_vcpu_seconds - 10.0).abs() < 1e-6); // 5s * 2 vCPU
+    assert_eq!(mid_paused.total_paused_storage_bytes, 67_108_864);
+    let partial =
+        meter_plane
+            .state()
+            .expect("state")
+            .compute_metering(Some("acme"), 20_000, 45_000);
+    assert!((partial.total_active_vcpu_seconds - 20.0).abs() < 1e-6); // 10s * 2 vCPU
+
+    // 4) Serverless 0->N Autoscaler (Scale-to-Zero vs Warm Seed + Intel-only GCE guardrail).
+    let mut scale_plane = ControlPlane::new(MemoryStore::default());
+    scale_plane
+        .create(make_create("t-auto", "pending-1", 1, 256, "auto-c1", 1_000))
+        .expect("pending sandbox");
+    let mut auto_state = AutoscalerState::default();
+    let policy_zero = AutoscalerPolicy {
+        min_nodes: 0,
+        max_nodes: 4,
+        node_vcpu: 8,
+        node_memory_mib: 16_384,
+        idle_cooldown_ms: 300_000,
+        headroom_vcpu: 0,
+        headroom_memory_mib: 0,
+        enable_defrag: true,
+    };
+    let d_up = auto_state.reconcile(&policy_zero, &scale_plane.state().unwrap(), &[], 1_000);
+    assert_eq!(
+        d_up.scale_up_count, 1,
+        "pending sandbox at 0 nodes must scale up 0 -> 1"
+    );
+
+    // Idle node scales back to 0 after cooldown when min_nodes == 0, but stays at 1 when min_nodes == 1.
+    let empty_plane = ControlPlane::new(MemoryStore::default());
+    let inst = vec![CloudWorkerInstance {
+        name: "mabox-worker-1".to_owned(),
+        zone: "us-central1-a".to_owned(),
+        machine_type: "n4-highcpu-8".to_owned(),
+        spot: true,
+        created_unix_ms: 1_000,
+    }];
+    let d_before_cd =
+        auto_state.reconcile(&policy_zero, &empty_plane.state().unwrap(), &inst, 10_000);
+    assert_eq!(d_before_cd.scale_down_nodes, Vec::<String>::new());
+    let d_after_cd =
+        auto_state.reconcile(&policy_zero, &empty_plane.state().unwrap(), &inst, 320_000);
+    assert_eq!(
+        d_after_cd.scale_down_nodes,
+        vec!["mabox-worker-1".to_owned()]
+    );
+
+    let policy_warm = AutoscalerPolicy {
+        min_nodes: 1,
+        ..policy_zero
+    };
+    let d_warm = auto_state.reconcile(&policy_warm, &empty_plane.state().unwrap(), &inst, 600_000);
+    assert_eq!(
+        d_warm.scale_down_nodes,
+        Vec::<String>::new(),
+        "warm seed mode (min_nodes=1) must retain the 1 seed node"
+    );
+
+    // Intel KVM nested-virt guardrail rejects AMD c3d / n2d and accepts n4-highcpu / c3-highcpu / c3-standard-192-metal.
+    let make_gce = |machine_type: &str| {
+        GceWorkerDriver::new(GceWorkerConfig {
+            project: "proj".to_owned(),
+            zone: "us-central1-a".to_owned(),
+            machine_type: machine_type.to_owned(),
+            spot: true,
+            startup_script_path: None,
+            instance_prefix: "mabox-w".to_owned(),
+            labels: BTreeMap::new(),
+            local_ssd_count: 1,
+        })
+    };
+    assert!(make_gce("n4-highcpu-8").is_ok());
+    assert!(make_gce("c3-highcpu-8").is_ok());
+    assert!(make_gce("c3-standard-192-metal").is_ok());
+    assert!(
+        make_gce("c3d-highcpu-8").is_err(),
+        "AMD c3d lacks nested KVM on GCP"
+    );
+    assert!(
+        make_gce("n2d-standard-8").is_err(),
+        "AMD n2d lacks nested KVM on GCP"
+    );
+}

@@ -1869,15 +1869,12 @@ mod linux {
             let timeout = PollTimeout::try_from(wait).unwrap_or(PollTimeout::MAX);
             let mut pollfds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
             match poll(&mut pollfds, timeout) {
-                Ok(0) | Err(Errno::EINTR) => continue,
+                Ok(0) | Err(Errno::EINTR) => {}
                 Ok(_) => match listener.accept() {
                     Ok((stream, _)) => return HandshakeStep::Ready(stream),
                     Err(err)
                         if err.kind() == io::ErrorKind::WouldBlock
-                            || err.kind() == io::ErrorKind::Interrupted =>
-                    {
-                        continue;
-                    }
+                            || err.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => return HandshakeStep::Failed,
                 },
                 Err(_) => return HandshakeStep::Failed,
@@ -1903,7 +1900,7 @@ mod linux {
             let timeout = PollTimeout::try_from(wait).unwrap_or(PollTimeout::MAX);
             let mut pollfds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
             match poll(&mut pollfds, timeout) {
-                Ok(0) | Err(Errno::EINTR) => continue,
+                Ok(0) | Err(Errno::EINTR) => {}
                 Ok(_) => {
                     let revents = pollfds[0].revents().unwrap_or(PollFlags::empty());
                     if revents.contains(PollFlags::POLLIN) {
@@ -1951,10 +1948,9 @@ mod linux {
                     }
                     break (msg.bytes, fds);
                 }
-                Err(Errno::EINTR) => continue,
+                Err(Errno::EINTR) => {}
                 Err(Errno::EAGAIN) if Instant::now() < deadline => {
                     thread::yield_now();
-                    continue;
                 }
                 Err(_) => return HandshakeStep::Failed,
             }

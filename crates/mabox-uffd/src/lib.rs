@@ -105,8 +105,22 @@ const _: () = {
     assert!(size_of::<UffdioZeropage>() == 32);
 };
 
+/// Wire representation accepting Firecracker payloads that emit `page_size`,
+/// legacy `page_size_kib`, or BOTH simultaneously (Firecracker v1.18+).
+#[derive(Deserialize)]
+struct GuestRegionUffdMappingWire {
+    base_host_virt_addr: u64,
+    size: usize,
+    offset: u64,
+    #[serde(default)]
+    page_size: Option<usize>,
+    #[serde(default)]
+    page_size_kib: Option<usize>,
+}
+
 /// One guest memory region sent by Firecracker over the UFFD Unix domain socket.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "GuestRegionUffdMappingWire")]
 pub struct GuestRegionUffdMapping {
     /// Base host virtual address of this guest memory slot inside Firecracker.
     pub base_host_virt_addr: u64,
@@ -115,8 +129,19 @@ pub struct GuestRegionUffdMapping {
     /// Logical byte offset of this region within the snapshot memory file.
     pub offset: u64,
     /// Page size reported by Firecracker (bytes in newer builds or KiB in legacy builds).
-    #[serde(default, alias = "page_size_kib")]
+    #[serde(default)]
     pub page_size: Option<usize>,
+}
+
+impl From<GuestRegionUffdMappingWire> for GuestRegionUffdMapping {
+    fn from(wire: GuestRegionUffdMappingWire) -> Self {
+        Self {
+            base_host_virt_addr: wire.base_host_virt_addr,
+            size: wire.size,
+            offset: wire.offset,
+            page_size: wire.page_size.or(wire.page_size_kib),
+        }
+    }
 }
 
 impl GuestRegionUffdMapping {
@@ -1957,13 +1982,22 @@ mod linux {
         };
 
         if bytes_read == 0 {
+            eprintln!("mabox-uffd handshake failed: peer closed before sending mappings");
             return HandshakeStep::Failed;
         }
         let Some(uffd_fd) = received_fds.into_iter().next() else {
+            eprintln!("mabox-uffd handshake failed: missing SCM_RIGHTS userfaultfd descriptor");
             return HandshakeStep::Failed;
         };
-        let Ok(region_map) = UffdRegionMap::parse_mappings_json(&payload[..bytes_read]) else {
-            return HandshakeStep::Failed;
+        let region_map = match UffdRegionMap::parse_mappings_json(&payload[..bytes_read]) {
+            Ok(map) => map,
+            Err(err) => {
+                eprintln!(
+                    "mabox-uffd handshake failed: invalid mappings JSON ({err}) payload={}",
+                    String::from_utf8_lossy(&payload[..bytes_read])
+                );
+                return HandshakeStep::Failed;
+            }
         };
         HandshakeStep::Ready((region_map, uffd_fd))
     }
@@ -1973,17 +2007,19 @@ mod linux {
 mod tests {
     use std::io;
     use std::mem::size_of;
+    #[cfg(not(target_os = "linux"))]
     use std::sync::Arc;
     use std::time::Duration;
 
+    #[cfg(not(target_os = "linux"))]
+    use super::UffdMemoryServer;
     use super::{
         DEFAULT_PAGE_SIZE, FaultContext, FaultResolution, GuestRegionUffdMapping,
         MAX_PREFETCH_PAGES, PageContent, PageSource, RegionBitmap, ResolvedFault,
         UFFD_EVENT_PAGEFAULT, UFFD_EVENT_REMOVE, UFFD_EVENT_UNMAP, UFFDIO_COPY_RAW,
-        UFFDIO_WAKE_RAW, UFFDIO_ZEROPAGE_RAW, UffdError, UffdMemoryServer, UffdMsg, UffdOpError,
-        UffdOps, UffdRegionMap, UffdServerConfig, UffdStats, UffdioCopy, UffdioRange,
-        UffdioZeropage, clear_range, dispatch_uffd_msg, is_supported, plan_fault_batch,
-        resolve_fault_with_ops,
+        UFFDIO_WAKE_RAW, UFFDIO_ZEROPAGE_RAW, UffdError, UffdMsg, UffdOpError, UffdOps,
+        UffdRegionMap, UffdServerConfig, UffdStats, UffdioCopy, UffdioRange, UffdioZeropage,
+        clear_range, dispatch_uffd_msg, is_supported, plan_fault_batch, resolve_fault_with_ops,
     };
 
     const BASE_A: u64 = 0x7000_0000_0000;
@@ -2179,6 +2215,15 @@ mod tests {
         )
         .expect("2 MiB bytes JSON should parse");
         assert_eq!(huge_bytes.effective_page_size_bytes(), 2 * 1024 * 1024);
+
+        // 6) Firecracker v1.18+ emits BOTH `page_size` and `page_size_kib` together
+        let fc_1_18 = UffdRegionMap::parse_mappings_json(
+            br#"[{"base_host_virt_addr":138315336515584,"size":268435456,"offset":0,"page_size":4096,"page_size_kib":4096}]"#,
+        )
+        .expect("Firecracker v1.18 dual page_size + page_size_kib JSON must parse");
+        assert_eq!(fc_1_18.len(), 1);
+        assert_eq!(fc_1_18.regions()[0].page_size, 4096);
+        assert_eq!(fc_1_18.regions()[0].size, 268_435_456);
 
         // 6) Non-power-of-two / zero fallback to 4096
         let non_pow2 = GuestRegionUffdMapping {

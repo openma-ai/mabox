@@ -25,6 +25,9 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "mabox.serviceAccountName" . }}
+      {{- if not (kindIs "invalid" .Values.node.terminationGracePeriodSeconds) }}
+      terminationGracePeriodSeconds: {{ .Values.node.terminationGracePeriodSeconds }}
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -92,6 +95,10 @@ spec:
           securityContext:
             privileged: true
             allowPrivilegeEscalation: true
+          {{- with .Values.node.preflight.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             - name: dev-kvm
               mountPath: /dev/kvm
@@ -282,11 +289,43 @@ spec:
           {{- end }}
       nodeSelector:
         {{- toYaml .Values.node.nodeSelector | nindent 8 }}
-      {{- with .Values.node.tolerations }}
+      {{- if or .Values.node.spot.enabled .Values.node.tolerations }}
       tolerations:
+        {{- if .Values.node.spot.enabled }}
+        - key: cloud.google.com/gke-spot
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+        - key: cloud.google.com/gke-preemptible
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+        - key: karpenter.sh/capacity-type
+          operator: Equal
+          value: spot
+          effect: NoSchedule
+        - key: eks.amazonaws.com/capacityType
+          operator: Equal
+          value: SPOT
+          effect: NoSchedule
+        {{- end }}
+        {{- with .Values.node.tolerations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
-      {{- with .Values.node.affinity }}
+      {{- $spotPreferences := list
+        (dict "weight" 100 "preference" (dict "matchExpressions" (list (dict "key" "cloud.google.com/gke-spot" "operator" "In" "values" (list "true")))))
+        (dict "weight" 100 "preference" (dict "matchExpressions" (list (dict "key" "karpenter.sh/capacity-type" "operator" "In" "values" (list "spot")))))
+        (dict "weight" 100 "preference" (dict "matchExpressions" (list (dict "key" "eks.amazonaws.com/capacityType" "operator" "In" "values" (list "SPOT")))))
+      -}}
+      {{- $affinity := deepCopy (.Values.node.affinity | default dict) -}}
+      {{- if .Values.node.spot.enabled -}}
+        {{- $nodeAffinity := deepCopy (index $affinity "nodeAffinity" | default dict) -}}
+        {{- $existingPreferred := index $nodeAffinity "preferredDuringSchedulingIgnoredDuringExecution" | default list -}}
+        {{- $_ := set $nodeAffinity "preferredDuringSchedulingIgnoredDuringExecution" (concat $spotPreferences $existingPreferred) -}}
+        {{- $_ := set $affinity "nodeAffinity" $nodeAffinity -}}
+      {{- end -}}
+      {{- with $affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}

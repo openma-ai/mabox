@@ -1,0 +1,33 @@
+{{- if and .Values.control.enabled .Values.control.autoscaling.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "mabox.controlName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "mabox.controlName" . }}
+  minReplicas: {{ .Values.control.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.control.autoscaling.maxReplicas }}
+  metrics:
+    {{- if .Values.control.autoscaling.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.control.autoscaling.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if .Values.control.autoscaling.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.control.autoscaling.targetMemoryUtilizationPercentage }}
+    {{- end }}
+{{- end }}

@@ -13,6 +13,14 @@ serviceAccount:
 control:
   enabled: true
   replicas: 1
+  autoscaling:
+    # Opt-in HPA for the stateless lock-free mabox-control-server. Requires
+    # control.resources.requests.cpu (set by default below) and PostgreSQL
+    # storage rather than a ReadWriteOnce control PVC.
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
   image:
     repository: ghcr.io/mabox-project/mabox-daemon
     tag: 0.1.0
@@ -37,7 +45,13 @@ control:
     type: ClusterIP
     annotations: {}
   env: []
-  resources: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
   podAnnotations: {}
   podSecurityContext: {}
   securityContext: {}
@@ -87,6 +101,13 @@ node:
     requireKvm: true
     requireVsock: false
     requireTun: false
+    resources:
+      requests:
+        cpu: 50m
+        memory: 32Mi
+      limits:
+        cpu: 100m
+        memory: 64Mi
   # Optional node-local ublk provider. The chart only wires the socket and
   # control device. A separate privileged provider daemon must own the
   # device lifecycle and implement the mabox lazy-memory protocol.
@@ -98,11 +119,20 @@ node:
     timeoutMs: 1000
   privileged: true
   allowPrivilegeEscalation: true
+  terminationGracePeriodSeconds: 60
+  # Optional Spot/Preemptible node preset. When enabled, adds standard GKE Spot
+  # and AWS Spot/Karpenter tolerations and preferred nodeAffinity on the node
+  # DaemonSet.
+  spot:
+    enabled: false
   nodeSelector:
     mabox.io/kvm: "true"
   tolerations: []
   affinity: {}
-  resources: {}
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
   podAnnotations: {}
   podSecurityContext: {}
   securityContext: {}
@@ -135,7 +165,13 @@ artifacts:
     sourcePath: /artifacts
     command: ["/bin/sh", "-ec"]
     args: []
-    resources: {}
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
     env: []
 
 storage:
@@ -158,10 +194,10 @@ storage:
     sessionTokenKey: session-token
   existingSecret: ""
   databaseDsn: ""
-  # PostgreSQL control-plane schema: "jsonb" (single-row optimistic document,
-  # default) or "normalized" (relational tables with delta commits and indexed
-  # autopause/dispatch queries; see ADR-009).
-  databaseSchema: jsonb
+  # PostgreSQL control-plane schema: "normalized" (default; relational tables
+  # with delta commits and indexed autopause/dispatch queries; see ADR-009) or
+  # "jsonb" (legacy single-row optimistic document, kept for compatibility).
+  databaseSchema: normalized
   # Optional Secret holding a PEM CA bundle for external PostgreSQL TLS
   # verification (sslmode=verify-ca or verify-full).
   databaseCaSecret: ""
@@ -188,7 +224,13 @@ postgresql:
   storage:
     size: 8Gi
     className: ""
-  resources: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 2000m
+      memory: 2Gi
 
 objectStore:
   # Optional in-cluster MinIO is retained as a development fixture. It does

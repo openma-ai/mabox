@@ -27,8 +27,8 @@ use crate::{
     NodeApplyRequest, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch,
     NodeExecRequest, NodeExecResult, NodeId, NodeSpec, OperationKind, OperationPhase, OperationRef,
     PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
-    PersistedOperation, PersistedSandbox, PersistedSpec, STATE_VERSION, SandboxKey, SandboxPolicy,
-    SandboxRecord, SandboxStateWire, StoreError, build_postgres_tls,
+    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, STATE_VERSION, SandboxKey,
+    SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError, build_postgres_tls,
 };
 
 const DEFAULT_MAX_POOL_CONNECTIONS: usize = 32;
@@ -47,13 +47,13 @@ CREATE TABLE IF NOT EXISTS mabox_control_meta (\
 CREATE TABLE IF NOT EXISTS mabox_sandboxes (\
     tenant_id TEXT NOT NULL,\
     sandbox_id TEXT NOT NULL,\
-    spec JSONB NOT NULL,\
+    spec JSONB COMPRESSION lz4 NOT NULL,\
     desired TEXT NOT NULL,\
     observed TEXT NOT NULL,\
     runtime_generation BIGINT NOT NULL,\
     fence_token BIGINT NOT NULL,\
     assigned_node TEXT,\
-    checkpoint JSONB,\
+    checkpoint JSONB COMPRESSION lz4,\
     lease_expires_at_unix_ms BIGINT,\
     lease_hard_deadline_unix_ms BIGINT,\
     lease_renewal_window_ms BIGINT NOT NULL,\
@@ -62,12 +62,12 @@ CREATE TABLE IF NOT EXISTS mabox_sandboxes (\
     autopause_idle_ttl_ms BIGINT NOT NULL,\
     autopause_grace_period_ms BIGINT NOT NULL,\
     autopause_due_at_unix_ms BIGINT,\
-    policy JSONB NOT NULL,\
+    policy JSONB COMPRESSION lz4 NOT NULL,\
     last_activity_unix_ms BIGINT NOT NULL,\
     insert_order BIGINT NOT NULL,\
     PRIMARY KEY (tenant_id, sandbox_id),\
     UNIQUE (sandbox_id)\
-);\
+) WITH (fillfactor = 70);\
 CREATE INDEX IF NOT EXISTS idx_mabox_sandboxes_assigned_node \
     ON mabox_sandboxes (assigned_node) \
     WHERE assigned_node IS NOT NULL;\
@@ -101,25 +101,25 @@ CREATE TABLE IF NOT EXISTS mabox_idempotency_keys (\
     insert_order BIGINT NOT NULL,\
     PRIMARY KEY (tenant_id, idempotency_key)\
 );\
-CREATE TABLE IF NOT EXISTS mabox_nodes (\
+CREATE UNLOGGED TABLE IF NOT EXISTS mabox_nodes (\
     node_id TEXT PRIMARY KEY,\
     last_heartbeat_unix_ms BIGINT NOT NULL,\
     capacity_cpu BIGINT NOT NULL,\
     capacity_memory_mib BIGINT NOT NULL,\
     insert_order BIGINT NOT NULL\
-);\
+) WITH (fillfactor = 50);\
 CREATE TABLE IF NOT EXISTS mabox_exec_requests (\
     operation_id TEXT PRIMARY KEY,\
     tenant_id TEXT NOT NULL,\
     sandbox_id TEXT NOT NULL,\
-    request JSONB NOT NULL,\
+    request JSONB COMPRESSION lz4 NOT NULL,\
     insert_order BIGINT NOT NULL\
 );\
 CREATE TABLE IF NOT EXISTS mabox_exec_results (\
     operation_id TEXT PRIMARY KEY,\
     request_id BIGINT NOT NULL,\
-    stdout BYTEA NOT NULL,\
-    stderr BYTEA NOT NULL,\
+    stdout BYTEA COMPRESSION lz4 NOT NULL,\
+    stderr BYTEA COMPRESSION lz4 NOT NULL,\
     exit_code INTEGER,\
     error TEXT,\
     insert_order BIGINT NOT NULL\
@@ -132,7 +132,7 @@ CREATE TABLE IF NOT EXISTS mabox_audit_events (\
     action TEXT NOT NULL,\
     actor TEXT NOT NULL,\
     operation_id TEXT,\
-    details JSONB NOT NULL,\
+    details JSONB COMPRESSION lz4 NOT NULL,\
     insert_order BIGINT NOT NULL\
 );\
 CREATE INDEX IF NOT EXISTS idx_mabox_audit_events_sandbox_time \
@@ -438,6 +438,48 @@ impl NormalizedPostgresStore {
             .await
             .map_err(backend_err)?;
         row.as_ref().map(|row| decode_sandbox(row, 0)).transpose()
+    }
+
+    /// Loads active sandboxes whose hard lease deadline has elapsed using the
+    /// partial `idx_mabox_sandboxes_lease_deadline` index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried.
+    pub async fn expired_leases_due_async(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<PersistedSandbox>, StoreError> {
+        let Ok(now_i64) = i64::try_from(now_unix_ms) else {
+            return Ok(self
+                .load_async()
+                .await?
+                .normalized()
+                .sandboxes
+                .into_iter()
+                .filter(|sandbox| {
+                    !matches!(
+                        sandbox.observed,
+                        SandboxStateWire::Stopped | SandboxStateWire::Failed
+                    ) && sandbox.lease.is_hard_expired_at(now_unix_ms)
+                })
+                .collect());
+        };
+        let client = self.get_client().await?;
+        let sql = format!(
+            "SELECT {SELECT_SANDBOX_COLS} \
+             FROM mabox_sandboxes \
+             WHERE lease_hard_deadline_unix_ms IS NOT NULL \
+               AND lease_hard_deadline_unix_ms <= $1 \
+               AND observed NOT IN ('Stopped', 'Failed') \
+             ORDER BY insert_order ASC"
+        );
+        let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+        let rows = client
+            .query(&stmt, &[&now_i64])
+            .await
+            .map_err(backend_err)?;
+        rows.iter().map(|row| decode_sandbox(row, 0)).collect()
     }
 
     /// Loads running sandboxes due for autopause using the partial index.
@@ -935,8 +977,8 @@ impl NormalizedPostgresStore {
                 "autopause-{}-{}",
                 sandbox.key.sandbox, sandbox.last_activity_unix_ms
             ))?;
-            operations.push(
-                self.request_node_command_async(
+            match self
+                .request_node_command_async(
                     &sandbox.key,
                     sandbox.revision,
                     &idempotency_key,
@@ -944,10 +986,134 @@ impl NormalizedPostgresStore {
                     DesiredState::Paused,
                     &NodeCommandKind::Snapshot { checkpoint_id },
                 )
-                .await?,
-            );
+                .await
+            {
+                Ok(op) => operations.push(op),
+                Err(ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(operations)
+    }
+
+    /// Async lock-free `expired_leases_due` returning public [`SandboxRecord`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on backend or decoding failure.
+    pub async fn expired_leases_due_records_async(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<SandboxRecord>, ControlError> {
+        self.expired_leases_due_async(now_unix_ms)
+            .await?
+            .iter()
+            .map(PersistedSandbox::to_public)
+            .collect()
+    }
+
+    /// Async lock-free hard-TTL lease reclamation.
+    ///
+    /// Assigned running/paused sandboxes are converted into idempotent
+    /// `Destroy` commands; unassigned sandboxes are stopped directly in 1 RTT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on persistence failure.
+    pub async fn reconcile_expired_leases_async(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<OperationRef>, ControlError> {
+        let candidates = self.expired_leases_due_records_async(now_unix_ms).await?;
+        let mut operations = Vec::new();
+        for sandbox in candidates {
+            let idempotency_key = IdempotencyKey::new(format!(
+                "lease-expire-{}-{}",
+                sandbox.key.sandbox, sandbox.revision
+            ))?;
+            if sandbox.assigned_node.is_some()
+                && matches!(
+                    sandbox.observed,
+                    mabox_core::SandboxState::Running | mabox_core::SandboxState::Paused
+                )
+            {
+                match self
+                    .request_node_command_async(
+                        &sandbox.key,
+                        sandbox.revision,
+                        &idempotency_key,
+                        OperationKind::Destroy,
+                        DesiredState::Stopped,
+                        &NodeCommandKind::Destroy,
+                    )
+                    .await
+                {
+                    Ok(op) => operations.push(op),
+                    Err(
+                        ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            } else {
+                let client = self.get_client().await?;
+                if let Some(op) = normalized_ops::op_expire_unassigned_sandbox(
+                    &client,
+                    &sandbox.key,
+                    sandbox.revision,
+                    &idempotency_key,
+                )
+                .await?
+                {
+                    operations.push(op);
+                }
+            }
+        }
+        Ok(operations)
+    }
+
+    /// Counts non-terminal sandboxes belonging to `tenant` for quota admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried.
+    pub async fn active_sandbox_count_async(&self, tenant: &str) -> Result<u64, StoreError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT count(*)::bigint FROM mabox_sandboxes \
+                 WHERE tenant_id = $1 AND observed NOT IN ('Stopped', 'Failed')",
+            )
+            .await
+            .map_err(backend_err)?;
+        let count: i64 = client
+            .query_one(&stmt, &[&tenant])
+            .await
+            .map_err(backend_err)?
+            .try_get(0)
+            .map_err(backend_err)?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Reclaims up to `max_rows` aged historical operations and audit events
+    /// in bounded lock-free CTE batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot execute the prune batch.
+    pub async fn prune_history_async(
+        &self,
+        audit_before_unix_ms: Option<u64>,
+        ops_before_unix_ms: Option<u64>,
+        max_rows: u64,
+    ) -> Result<PruneStats, StoreError> {
+        let client = self.get_client().await?;
+        normalized_ops::op_prune_history(
+            &client,
+            audit_before_unix_ms,
+            ops_before_unix_ms,
+            max_rows,
+        )
+        .await
     }
 
     /// Async lock-free node poll returning pending commands and execs.
@@ -1020,6 +1186,10 @@ impl ControlStore for NormalizedPostgresStore {
 
     fn get_sandbox(&self, key: &SandboxKey) -> Result<Option<PersistedSandbox>, StoreError> {
         self.block_on(self.get_sandbox_async(key))
+    }
+
+    fn expired_leases_due(&self, now_unix_ms: u64) -> Result<Vec<PersistedSandbox>, StoreError> {
+        self.block_on(self.expired_leases_due_async(now_unix_ms))
     }
 
     fn autopause_due(&self, now_unix_ms: u64) -> Result<Vec<PersistedSandbox>, StoreError> {

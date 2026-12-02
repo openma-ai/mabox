@@ -125,6 +125,33 @@ The MVP supplies this enforcement boundary and transport contract. Concrete
 Pingora or eBPF networking, Vault provider, and POSIX/OSS mount adapters are
 deployed separately and can evolve without changing the control-plane API.
 
+## Cost-efficiency defaults and cloud presets
+
+- **Normalized PostgreSQL default**: `storage.databaseSchema` defaults to
+  `normalized` (`values.control-only.yaml` explicitly keeps `jsonb` for
+  FileStore-only setups), and `values.cloud.yaml` disables the unused control
+  PVC (`control.persistence.enabled: false`).
+- **Right-sized pods, HPA, and Spot workers**: `values.yaml` sets explicit CPU
+  and memory requests/limits for all containers, renders the control
+  `PodDisruptionBudget` only when `replicas > 1` (or HPA `minReplicas > 1`),
+  supports opt-in `control.autoscaling` (`autoscaling/v2`), and provides
+  `node.spot.enabled: true` (preemptible/Spot tolerations and preferred
+  affinity) paired with `node.terminationGracePeriodSeconds: 60` so
+  `mabox-node-agent` catches `SIGTERM` and checkpoints active VMs before exit.
+- **Node compute, storage, and polling efficiency**: `values.cloud.yaml` enables
+  `MABOX_EVICT_ON_PAUSE=true`, `MABOX_INCREMENTAL_SNAPSHOTS=true`,
+  `MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES=4096`,
+  `MABOX_CONTROL_IDLE_POLL_MAX_MS=5000`, and
+  `MABOX_CONTROL_LONG_POLL_MS=25000`. Optional node env vars also tune zstd
+  compression level (`MABOX_OBJECT_STORE_COMPRESSION_LEVEL`, default `3`),
+  periodic local CAS GC (`MABOX_LOCAL_GC_INTERVAL_SECS`, default `600`), and
+  Firecracker `virtio-balloon` memory reclamation (`MABOX_BALLOON_MIB`,
+  `MABOX_FREE_PAGE_REPORTING`).
+- **Bucket lifecycle templates**: Apply `deploy/storage-lifecycle/gcs-lifecycle.json`
+  or `deploy/storage-lifecycle/s3-lifecycle.json` to your artifact bucket (see
+  `deploy/storage-lifecycle/README.md`) to expire interrupted multipart uploads
+  and `staging/checkpoints/` prefixes and tier cold blobs automatically.
+
 ## Validation
 
 ```bash

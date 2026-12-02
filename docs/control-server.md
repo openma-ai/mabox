@@ -56,6 +56,12 @@ The initial HTTP surface has the following routes.
 - `POST /v1/autopause/reconcile` with `{ "now_unix_ms": ... }` to turn
   candidates whose grace period has elapsed into normal idempotent pause
   operations.
+- `POST /v1/leases/reconcile` with `{ "now_unix_ms": ... }` to reclaim
+  sandboxes whose hard lease deadline has elapsed (emitting `Destroy` commands
+  for assigned sandboxes and stopping unassigned sandboxes immediately).
+- `POST /v1/maintenance/prune` with `{ "audit_older_than_unix_ms": ..., "ops_older_than_unix_ms": ..., "limit": ... }`
+  to prune aged audit events and terminal operations/exec records in bounded
+  batches without locks.
 - `POST /v1/command` with `create`, `heartbeat`, `assign`, `pause`, `snapshot`,
   `restore`, `resume`, `destroy`, `renew_lease`, `fork`, `get`, or `exec`
 - `POST /v1/exec` with tenant, sandbox, expected revision, idempotency key,
@@ -65,7 +71,24 @@ The initial HTTP surface has the following routes.
   execution result
 - `POST /v1/event` with a tenant, sandbox, and native `NodeEvent`
 - `POST /v1/exec/event` for a fenced `NodeExecResult`
-- `POST /v1/node/poll` for node heartbeat plus durable command polling
+- `POST /v1/node/poll` for node heartbeat plus durable command polling (accepts
+  optional `wait_ms` up to `30000` for lock-free HTTP long-polling via per-node
+  `tokio::sync::Notify` wakeups)
+
+### Background reaper, heartbeat throttling, and cost guardrails
+
+`mabox-control-server` runs a lock-free background Tokio task (interval
+`MABOX_REAPER_INTERVAL_MS`, default `5000`, `0` disables) that automatically
+reconciles autopause candidates, reclaims hard-TTL expired leases, and prunes
+aged audit/operation history (`MABOX_RETENTION_AUDIT_MS`, default 30 days;
+`MABOX_RETENTION_OPS_MS`, default 7 days). Heartbeat writes from
+`/v1/node/poll` are throttled in a lock-free `papaya` cache
+(`MABOX_HEARTBEAT_WRITE_INTERVAL_MS`, default `15000`, `0` writes every poll)
+while capacity changes and node restarts persist immediately. Optional admission
+guardrails enforce spec ceilings, default lease/autopause TTLs, and active
+per-tenant quotas (`MABOX_MAX_VCPU`, `MABOX_MAX_MEMORY_MIB`,
+`MABOX_MAX_HARD_TTL_MS`, `MABOX_DEFAULT_HARD_TTL_MS`,
+`MABOX_DEFAULT_AUTOPAUSE_IDLE_TTL_MS`, `MABOX_MAX_SANDBOXES_PER_TENANT`).
 
 `restore` requires a persisted checkpoint and a target node. `assign` remains
 the scheduler-facing form and automatically emits `start` for a fresh sandbox
@@ -102,30 +125,33 @@ When `MABOX_NODE_REGISTRATION_TOKEN` is configured, node poll and event
 requests must include the same token. This is a lightweight bootstrap check
 and does not replace TLS or workload identity.
 
-`PostgresStore` (`MABOX_DATABASE_SCHEMA=jsonb`, the default) persists the
+`PostgresStore` (`MABOX_DATABASE_SCHEMA=jsonb`) persists the
 complete control state as one JSONB document with an optimistic BIGINT
-revision. `NormalizedPostgresStore` (`MABOX_DATABASE_SCHEMA=normalized`)
-implements the same `ControlStore` boundary over eight relational tables
-(`mabox_control_meta`, `mabox_sandboxes`, `mabox_operations`,
+revision. `NormalizedPostgresStore` (`MABOX_DATABASE_SCHEMA=normalized`, the
+Helm default) implements the same `ControlStore` boundary over eight relational
+tables (`mabox_control_meta`, `mabox_sandboxes`, `mabox_operations`,
 `mabox_idempotency_keys`, `mabox_nodes`, `mabox_exec_requests`,
 `mabox_exec_results`, and `mabox_audit_events`) plus three lock-free sequences
 (`mabox_control_seq`, `mabox_order_seq`, `mabox_revision_seq`), executing hot
 mutations as single-round-trip (1-RTT) atomic `PostgreSQL` data-modifying CTEs
 over `deadpool-postgres` prepared statements with row-level optimistic SQL CAS
 (no `BEGIN`/`COMMIT` overhead on the fast path, no `FOR UPDATE` or advisory
-locks) and indexed SQL queries for `get`, `autopause_due`,
-`pending_node_commands`, `pending_node_execs`, `get_operation`, `audit_events`,
-and `/readyz`. `LsmStore` (`MABOX_DATABASE_SCHEMA=lsm|rocksdb`) provides a
+locks), `UNLOGGED` heartbeats (`mabox_nodes`, `fillfactor=50`), HOT-friendly
+`mabox_sandboxes` (`fillfactor=70`), LZ4 TOAST compression on wide JSONB/text
+columns, bounded lock-free CTE history pruning, and indexed SQL queries for
+`get`, `autopause_due`, `expired_leases_due`, `pending_node_commands`,
+`pending_node_execs`, `get_operation`, `audit_events`, and `/readyz`.
+`LsmStore` (`MABOX_DATABASE_SCHEMA=lsm|rocksdb`) provides a
 single-node embedded RocksDB-class LSM-tree alternative backed by `fjall` v3
 keyspaces (compact `MessagePack` encoding with backward-compatible JSON decode,
-deferred metadata snapshots, and lock-free group commit for `SyncData` /
-`SyncAll`) and `papaya` lock-free concurrent indexes. HTTP JSON responses are
-serialized directly from borrowed view structs without intermediate
-`serde_json::Value` allocations. The single-node `mabox-daemon` binary also
-supports `MABOX_DAEMON_STORE=lsm|rocksdb|file` (defaulting to `lsm` for new
-state directories while preserving `FileStore` for existing
-`control-state.json` upgrades). The Helm chart's in-cluster PostgreSQL is
-intended for an inexpensive validation cluster. Production deployments should
+deferred metadata snapshots, bounded RAM+disk history pruning, and lock-free
+group commit for `SyncData` / `SyncAll`) and `papaya` lock-free concurrent
+indexes. HTTP JSON responses are serialized directly from borrowed view structs
+without intermediate `serde_json::Value` allocations. The single-node
+`mabox-daemon` binary also supports `MABOX_DAEMON_STORE=lsm|rocksdb|file`
+(defaulting to `lsm` for new state directories while preserving `FileStore` for
+existing `control-state.json` upgrades). The Helm chart's in-cluster PostgreSQL
+is intended for an inexpensive validation cluster. Production deployments should
 point `MABOX_DATABASE_DSN` at a managed PostgreSQL service or an independently
 operated HA database.
 

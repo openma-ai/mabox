@@ -1729,8 +1729,11 @@ dependencies = [
  "mabox-firecracker",
  "mabox-protocol",
  "mabox-storage",
+ "nix",
+ "papaya",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

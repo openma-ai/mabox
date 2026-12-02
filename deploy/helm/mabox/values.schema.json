@@ -12,6 +12,16 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "replicas": {"type": "integer", "minimum": 1},
+        "autoscaling": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "minReplicas": {"type": "integer", "minimum": 1},
+            "maxReplicas": {"type": "integer", "minimum": 1},
+            "targetCPUUtilizationPercentage": {"type": ["integer", "null"], "minimum": 1, "maximum": 100},
+            "targetMemoryUtilizationPercentage": {"type": ["integer", "null"], "minimum": 1, "maximum": 100}
+          }
+        },
         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
         "address": {"type": "string", "minLength": 1},
         "service": {
@@ -47,6 +57,13 @@
         "enabled": {"type": "boolean"},
         "cloudOnly": {"type": "boolean"},
         "privileged": {"type": "boolean"},
+        "terminationGracePeriodSeconds": {"type": ["integer", "null"], "minimum": 0},
+        "spot": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"}
+          }
+        },
         "stateDir": {"type": "string", "minLength": 1},
         "hostStatePath": {"type": "string", "minLength": 1},
         "address": {"type": "string", "minLength": 1},

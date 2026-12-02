@@ -5,8 +5,9 @@ RUN cargo build --release --locked -p mabox-control --bin mabox-control-server
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /tmp/* /var/tmp/*
 COPY --from=build /src/target/release/mabox-control-server /usr/local/bin/mabox-control-server
 USER 65532:65532
 EXPOSE 8080

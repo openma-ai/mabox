@@ -62,9 +62,10 @@ creates reporting throughput, p50/p95 latency, and optimistic conflict count).
 
 To verify full lifecycle parity, 8-thread zero-conflict parallel creates,
 same-sandbox CAS races, concurrent idempotent replay races, MVCC tuple-level
-delta writes, partial autopause index usage, and JSONB-to-normalized migration
-against a disposable PostgreSQL instance (each test creates an isolated schema
-automatically):
+delta writes, partial autopause index usage, `UNLOGGED` heartbeats, hard-TTL
+lease reclamation, bounded zero-lock CTE history pruning, and
+JSONB-to-normalized migration against a disposable PostgreSQL instance (each
+test creates an isolated schema automatically):
 
 ```bash
 MABOX_DATABASE_URL='postgresql://localhost/mabox?sslmode=disable' \
@@ -74,10 +75,11 @@ cargo test -p mabox-control --test normalized_postgres -- --ignored --nocapture
 Offline embedded LSM-tree tests (`crates/mabox-control/tests/lsm_store.rs`) run
 as part of `cargo test` with no external service, covering full lifecycle
 parity, disk reopen crash recovery, 8-thread lock-free concurrency, binary
-`MessagePack` + legacy JSON dual-decoding, and `LsmDurability::SyncData`
-lock-free group commit. Control-plane local throughput (`MemoryStore`,
-`FileStore`, and `LsmStore` single-thread, 8-thread buffered, and 8-thread
-`SyncData` group commit) is measured with:
+`MessagePack` + legacy JSON dual-decoding, hard-TTL lease reclamation, bounded
+RAM+disk history pruning, and `LsmDurability::SyncData` lock-free group commit.
+Control-plane local throughput (`MemoryStore`, `FileStore`, and `LsmStore`
+single-thread, 8-thread buffered, and 8-thread `SyncData` group commit) is
+measured with:
 
 ```bash
 cargo bench -p mabox-control --bench throughput

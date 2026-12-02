@@ -26,3 +26,8 @@ postgresql:
 
 objectStore:
   enabled: false
+
+storage:
+  # FileStore mode without PostgreSQL falls back to the legacy jsonb schema;
+  # override to normalized when supplying storage.databaseDsn.
+  databaseSchema: jsonb

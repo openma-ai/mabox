@@ -121,19 +121,29 @@ helm_chart() {
         echo "object backend without endpoint unexpectedly rendered" >&2
         exit 1
     fi
+    helm template mabox-cloud-jsonb deploy/helm/mabox \
+        -f deploy/helm/mabox/values.cloud.yaml \
+        --set storage.objectStore.endpoint=https://object.example.invalid \
+        --set-string postgresql.password=ci-render-only-password \
+        --set-string storage.nodeRegistrationToken=ci-node-registration-token \
+        --set-string storage.controlApiToken=ci-control-api-token \
+        --set-string storage.databaseSchema=jsonb \
+        > target/helm/cloud-jsonb.yaml
     scripts/helm-preflight.sh target/helm/cloud.yaml
     scripts/helm-preflight.sh target/helm/cloud-external-pg.yaml
     grep -Fq 'value: "object"' target/helm/object.yaml
     grep -Fq 'value: "https://object.example.invalid"' target/helm/object.yaml
     grep -Fq 'name: MABOX_DATABASE_SCHEMA' target/helm/cloud.yaml
-    grep -Fq 'value: "jsonb"' target/helm/cloud.yaml
+    grep -Fq 'value: "normalized"' target/helm/cloud.yaml
+    grep -Fq 'value: "jsonb"' target/helm/cloud-jsonb.yaml
     grep -Fq 'name: mabox-control-credentials' target/helm/cloud-external-pg.yaml
     grep -Fq 'value: "normalized"' target/helm/cloud-external-pg.yaml
     grep -Fq 'name: MABOX_DATABASE_CA_FILE' target/helm/cloud-external-pg.yaml
     grep -Fq 'secretName: mabox-database-ca' target/helm/cloud-external-pg.yaml
     if command -v kubeconform >/dev/null 2>&1; then
         kubeconform -strict -summary -kubernetes-version 1.37.1 \
-            target/helm/single-node.yaml target/helm/cloud.yaml target/helm/cloud-external-pg.yaml \
+            target/helm/single-node.yaml target/helm/cloud.yaml target/helm/cloud-jsonb.yaml \
+            target/helm/cloud-external-pg.yaml \
             target/helm/control-only.yaml \
             target/helm/object.yaml
     else

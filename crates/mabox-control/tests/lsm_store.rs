@@ -679,3 +679,108 @@ fn lsm_store_sync_data_group_commit_recovers_all_parallel_writes() {
     assert_eq!(recovered.operations.len(), workers * per_worker);
     assert_eq!(recovered.audit_events.len(), workers * per_worker);
 }
+
+#[test]
+fn lsm_store_reconciles_hard_expired_leases_and_prunes_aged_history() {
+    let dir = TempDir::new("reap-prune");
+    let store = LsmStore::open(&dir.path).expect("open lsm");
+    let node_a = NodeId::new("node-a").expect("node");
+    store.heartbeat(&node_a, 8, 16_384, 1_000).expect("hb");
+
+    // 1. Assigned running sandbox with hard deadline = 1_000 + 5_000 = 6_000.
+    let sb_assigned = key("t-reap", "sb-assigned");
+    store
+        .create_with_policy(
+            &CreateRequest {
+                key: sb_assigned.clone(),
+                spec: spec_with_leases(Some(5_000), Some(5_000)),
+                idempotency_key: IdempotencyKey::new("reap-create-1").expect("idem"),
+                now_unix_ms: 1_000,
+            },
+            &SandboxPolicy::default(),
+        )
+        .expect("create assigned");
+    let cmd = store
+        .assign_node(
+            &sb_assigned,
+            &node_a,
+            1,
+            &IdempotencyKey::new("reap-assign-1").expect("idem"),
+        )
+        .expect("assign");
+    store
+        .apply_node_event(
+            &sb_assigned,
+            &NodeEvent {
+                operation_id: cmd.operation_id,
+                sandbox: "sb-assigned".into(),
+                generation: cmd.generation,
+                fence_token: cmd.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+        )
+        .expect("running");
+
+    // 2. Unassigned sandbox with hard deadline = 6_000.
+    let sb_unassigned = key("t-reap", "sb-unassigned");
+    store
+        .create_with_policy(
+            &CreateRequest {
+                key: sb_unassigned.clone(),
+                spec: spec_with_leases(Some(5_000), Some(5_000)),
+                idempotency_key: IdempotencyKey::new("reap-create-2").expect("idem"),
+                now_unix_ms: 1_000,
+            },
+            &SandboxPolicy::default(),
+        )
+        .expect("create unassigned");
+
+    assert_eq!(store.active_sandbox_count("t-reap"), 2);
+    assert_eq!(store.expired_leases_due_items(5_999).len(), 0);
+    assert_eq!(store.expired_leases_due_items(6_000).len(), 2);
+
+    let reaped = store.reconcile_expired_leases(6_000).expect("reconcile");
+    assert_eq!(reaped.len(), 2);
+    // Assigned sandbox gets a Destroy command; unassigned sandbox is stopped immediately.
+    assert_eq!(
+        store
+            .get_public_sandbox(&sb_assigned)
+            .expect("assigned")
+            .desired,
+        DesiredState::Stopped
+    );
+    assert_eq!(
+        store
+            .get_public_sandbox(&sb_unassigned)
+            .expect("unassigned")
+            .observed,
+        SandboxState::Stopped
+    );
+    assert_eq!(store.active_sandbox_count("t-reap"), 1);
+
+    // Record an aged audit event and verify bounded history pruning clears aged rows from RAM + disk.
+    store
+        .record_audit(
+            "t-reap",
+            "sb-unassigned",
+            "custom.old",
+            "tester",
+            500,
+            None,
+            &json!({"aged": true}),
+        )
+        .expect("old audit");
+    let before_audits = store.audit_events_list().len();
+    let pruned = store
+        .prune_history(Some(1_000), Some(u64::MAX), 100)
+        .expect("prune");
+    assert_eq!(pruned.audit_events_deleted, 1);
+    assert!(pruned.operations_deleted >= 2);
+    assert_eq!(store.audit_events_list().len(), before_audits - 1);
+
+    drop(store);
+    let reopened = LsmStore::open(&dir.path).expect("reopen pruned");
+    assert_eq!(reopened.audit_events_list().len(), before_audits - 1);
+}

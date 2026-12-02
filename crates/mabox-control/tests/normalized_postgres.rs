@@ -967,3 +967,117 @@ fn normalized_store_direct_save_migrates_from_jsonb_and_supports_deletes() {
 
     reset_tables(&dsn);
 }
+
+#[test]
+#[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
+fn normalized_store_reclaims_expired_leases_and_prunes_aged_history() {
+    let schema = TestSchema::new("reap_prune");
+    let dsn = schema.dsn().to_owned();
+    reset_tables(&dsn);
+
+    let store = NormalizedPostgresStore::new(dsn.clone());
+    let mut plane = ControlPlane::new(store.clone());
+    let node_a = NodeId::new("node-a").expect("node-a");
+    plane
+        .heartbeat(node_a.clone(), 8, 16_384, 1_000)
+        .expect("hb");
+
+    // Verify PG17 schema cost optimizations (UNLOGGED mabox_nodes, fillfactor=70 on mabox_sandboxes).
+    let mut raw = PostgresStore::connect_dsn(&dsn).expect("raw pg");
+    let node_persistence: String = raw
+        .query_one(
+            "SELECT relpersistence::text FROM pg_class WHERE relname = 'mabox_nodes' \
+             AND relnamespace = current_schema()::regnamespace",
+            &[],
+        )
+        .expect("nodes catalog")
+        .get(0);
+    assert_eq!(node_persistence, "u");
+
+    let sb_assigned = key("t-reap", "sb-pg-assigned");
+    plane
+        .create(CreateRequest {
+            key: sb_assigned.clone(),
+            spec: spec_with_leases(Some(5_000), Some(5_000)),
+            idempotency_key: IdempotencyKey::new("pg-reap-1").expect("idem"),
+            now_unix_ms: 1_000,
+        })
+        .expect("create assigned");
+    let cmd = plane
+        .assign_node(
+            &sb_assigned,
+            &node_a,
+            1,
+            IdempotencyKey::new("pg-reap-assign-1").expect("idem"),
+        )
+        .expect("assign");
+    plane
+        .apply_node_event(
+            &sb_assigned,
+            NodeEvent {
+                operation_id: cmd.operation_id,
+                sandbox: "sb-pg-assigned".into(),
+                generation: cmd.generation,
+                fence_token: cmd.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+        )
+        .expect("running");
+
+    let sb_unassigned = key("t-reap", "sb-pg-unassigned");
+    plane
+        .create(CreateRequest {
+            key: sb_unassigned.clone(),
+            spec: spec_with_leases(Some(5_000), Some(5_000)),
+            idempotency_key: IdempotencyKey::new("pg-reap-2").expect("idem"),
+            now_unix_ms: 1_000,
+        })
+        .expect("create unassigned");
+
+    assert_eq!(plane.expired_leases_due(5_999).expect("not due").len(), 0);
+    assert_eq!(plane.expired_leases_due(6_000).expect("due").len(), 2);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let reaped = rt
+        .block_on(store.reconcile_expired_leases_async(6_000))
+        .expect("pg reconcile expired");
+    assert_eq!(reaped.len(), 2);
+    assert_eq!(
+        plane.get(&sb_assigned).expect("assigned").desired,
+        DesiredState::Stopped
+    );
+    assert_eq!(
+        plane.get(&sb_unassigned).expect("unassigned").observed,
+        SandboxState::Stopped
+    );
+    assert_eq!(
+        rt.block_on(store.active_sandbox_count_async("t-reap"))
+            .expect("count"),
+        1
+    );
+
+    // Record aged audit event and verify bounded CTE prune.
+    plane
+        .record_audit(
+            "t-reap",
+            "sb-pg-unassigned",
+            "custom.aged",
+            "tester",
+            500,
+            None,
+            json!({"aged": true}),
+        )
+        .expect("old audit");
+    let pruned = rt
+        .block_on(store.prune_history_async(Some(1_000), Some(i64::MAX as u64), 100))
+        .expect("pg prune");
+    assert_eq!(pruned.audit_events_deleted, 1);
+    assert!(pruned.operations_deleted >= 2);
+
+    reset_tables(&dsn);
+}

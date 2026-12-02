@@ -9,8 +9,23 @@ control:
   args: []
   address: "0.0.0.0:8080"
   persistence:
-    enabled: true
+    # Cloud mode requires PostgreSQL (MABOX_REQUIRE_DATABASE=true) and never
+    # writes local control-state.json; disable the PVC to avoid an unused 8 GiB
+    # persistent disk and allow multi-replica horizontal scaling.
+    enabled: false
     size: 8Gi
+  env:
+    - name: MABOX_REAPER_INTERVAL_MS
+      value: "5000"
+    - name: MABOX_HEARTBEAT_WRITE_INTERVAL_MS
+      value: "15000"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
   podSecurityContext:
     runAsUser: 65532
     runAsGroup: 65532
@@ -36,6 +51,24 @@ node:
     requireKvm: true
     requireVsock: true
     requireTun: false
+  terminationGracePeriodSeconds: 60
+  spot:
+    enabled: false
+  env:
+    - name: MABOX_EVICT_ON_PAUSE
+      value: "true"
+    - name: MABOX_INCREMENTAL_SNAPSHOTS
+      value: "true"
+    - name: MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES
+      value: "4096"
+    - name: MABOX_CONTROL_IDLE_POLL_MAX_MS
+      value: "5000"
+    - name: MABOX_CONTROL_LONG_POLL_MS
+      value: "25000"
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
   nodeSelector:
     mabox.io/kvm: "true"
   controlEndpoint: ""
@@ -48,6 +81,13 @@ postgresql:
   # The sentinel deliberately fails Helm validation until CI or a validation
   # operator supplies a temporary value.
   password: REPLACE_ME
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 2000m
+      memory: 2Gi
 
 storage:
   backend: object
@@ -90,3 +130,11 @@ artifacts:
     # under /artifacts. Pin image.digest for production rollouts.
     repository: ghcr.io/mabox-project/mabox-artifacts
     tag: 0.1.0
+  loader:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi

@@ -1,0 +1,37 @@
+{
+  "Rules": [
+    {
+      "ID": "expire-orphaned-staging-checkpoints",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "staging/checkpoints/"
+      },
+      "Expiration": {
+        "Days": 1
+      }
+    },
+    {
+      "ID": "abort-incomplete-multipart-uploads",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": ""
+      },
+      "AbortIncompleteMultipartUpload": {
+        "DaysAfterInitiation": 1
+      }
+    },
+    {
+      "ID": "transition-cas-blobs-to-intelligent-tiering",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "blobs/sha256/"
+      },
+      "Transitions": [
+        {
+          "Days": 0,
+          "StorageClass": "INTELLIGENT_TIERING"
+        }
+      ]
+    }
+  ]
+}

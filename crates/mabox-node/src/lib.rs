@@ -1,6 +1,6 @@
 //! Node-side lifecycle coordination for the first mabox vertical slice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::fs::OpenOptions;
@@ -22,7 +22,13 @@ use mabox_firecracker::{
     VsockOverride,
 };
 use mabox_protocol::{Frame, Payload, read_frame, write_frame};
-use mabox_storage::{ArtifactBackend, CheckpointManifest, Digest, LayerStore, StorageError};
+use mabox_storage::{
+    ArtifactBackend, BlobRef, CheckpointManifest, Digest, LayerStore, StorageError,
+};
+use nix::errno::Errno;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use papaya::HashMap as LockFreeMap;
 
 mod gvisor;
 mod local;
@@ -32,6 +38,7 @@ pub use local::{
     ChaosAction, ChaosReport, InMemoryRuntime, InMemoryRuntimeConfig, InMemoryRuntimeError,
     LocalScaleHarness, LocalScaleReport,
 };
+pub use mabox_firecracker::{BalloonConfig, BalloonUpdate};
 
 const LAZY_MEMORY_PROVIDER_PROTOCOL_VERSION: u64 = 1;
 const LAZY_MEMORY_PROVIDER_MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -39,6 +46,8 @@ const LAZY_MEMORY_PROVIDER_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const POLL_BACKOFF_INITIAL: Duration = Duration::from_millis(1);
 const POLL_BACKOFF_MAX: Duration = Duration::from_millis(16);
 const TERMINATE_GRACE_PERIOD: Duration = Duration::from_millis(500);
+const MAX_COMPLETED_RECORDS: usize = 1024;
+const MAX_ROOTFS_CACHE_ENTRIES: usize = 1024;
 
 /// Default guest-agent vsock port used by the first runtime milestone.
 pub const GUEST_AGENT_PORT: u32 = 1024;
@@ -821,7 +830,9 @@ where
     agent: NodeAgent<R>,
     fences: HashMap<SandboxId, (u64, u64)>,
     completed: HashMap<String, NodeEvent>,
+    completed_order: VecDeque<String>,
     completed_execs: HashMap<String, NodeExecResult>,
+    completed_exec_order: VecDeque<String>,
 }
 
 /// Host configuration for the Firecracker runtime backend.
@@ -836,6 +847,12 @@ pub struct FirecrackerRuntimeConfig {
     /// The storage layer keeps a full fallback for hosts/filesystems where
     /// sparse ranges cannot be represented safely.
     pub incremental_snapshots: bool,
+    /// Terminates the paused Firecracker process and deletes local memory and
+    /// writable rootfs files after a durable checkpoint commit so paused
+    /// sandboxes hold zero host RAM or local `NVMe`.
+    pub evict_on_pause: bool,
+    /// Optional virtio-balloon device configuration applied during VM boot.
+    pub balloon: Option<BalloonConfig>,
     /// Optional node-local service that exposes shared read-only memory
     /// backends through ublk. The runtime falls back to materialized memory
     /// when this socket is unset or the provider cannot acquire a lease.
@@ -859,6 +876,8 @@ impl FirecrackerRuntimeConfig {
             boot_args: "console=ttyS0 reboot=k panic=1 pci=off".to_owned(),
             startup_timeout: Duration::from_secs(5),
             incremental_snapshots: false,
+            evict_on_pause: false,
+            balloon: None,
             lazy_memory_socket: None,
             lazy_memory_timeout: Duration::from_secs(1),
         }
@@ -878,6 +897,62 @@ struct FirecrackerRecord {
     lazy_memory_lease: Option<LazyMemoryLease>,
     pid_path: PathBuf,
     last_checkpoint: Option<CheckpointRef>,
+    spec: Option<SandboxSpec>,
+    policy: SandboxPolicy,
+}
+
+#[derive(Clone, Debug)]
+struct EvictedPausedRecord {
+    checkpoint: CheckpointRef,
+    spec: Option<SandboxSpec>,
+    policy: SandboxPolicy,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RootfsFingerprint {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    size: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(not(unix))]
+    modified_ns: u128,
+}
+
+impl RootfsFingerprint {
+    fn from_path(path: &Path) -> io::Result<Self> {
+        let metadata = fs::metadata(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                path: path.to_owned(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                size: metadata.len(),
+                mtime_sec: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let modified_ns = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_nanos());
+            Ok(Self {
+                path: path.to_owned(),
+                size: metadata.len(),
+                modified_ns,
+            })
+        }
+    }
 }
 
 /// `RuntimeControl` implementation that launches one Firecracker process per sandbox.
@@ -886,6 +961,8 @@ pub struct FirecrackerRuntime {
     config: FirecrackerRuntimeConfig,
     storage: LayerStore,
     sandboxes: HashMap<SandboxId, FirecrackerRecord>,
+    evicted_paused: HashMap<SandboxId, EvictedPausedRecord>,
+    rootfs_cache: LockFreeMap<RootfsFingerprint, BlobRef>,
 }
 
 impl FirecrackerRuntime {
@@ -896,6 +973,8 @@ impl FirecrackerRuntime {
             storage: LayerStore::new(config.state_dir.join("storage")),
             config,
             sandboxes: HashMap::new(),
+            evicted_paused: HashMap::new(),
+            rootfs_cache: LockFreeMap::new(),
         }
     }
 
@@ -916,7 +995,15 @@ impl FirecrackerRuntime {
             ),
             config,
             sandboxes: HashMap::new(),
+            evicted_paused: HashMap::new(),
+            rootfs_cache: LockFreeMap::new(),
         }
+    }
+
+    /// Returns the underlying node-local layer store for cache inspection and GC.
+    #[must_use]
+    pub fn storage(&self) -> &LayerStore {
+        &self.storage
     }
 
     /// Terminates Firecracker processes left by a previous node-agent process.
@@ -955,6 +1042,90 @@ impl FirecrackerRuntime {
 
     fn sandbox_dir(&self, id: &SandboxId) -> PathBuf {
         self.config.state_dir.join("sandboxes").join(id.as_str())
+    }
+
+    fn resolve_or_import_base_rootfs(
+        &self,
+        rootfs: &Path,
+    ) -> Result<BlobRef, FirecrackerRuntimeError> {
+        let fingerprint =
+            RootfsFingerprint::from_path(rootfs).map_err(FirecrackerRuntimeError::Io)?;
+        let guard = self.rootfs_cache.pin();
+        if let Some(cached) = guard.get(&fingerprint) {
+            if self.storage.resolve(&cached.digest).is_ok() {
+                return Ok(cached.clone());
+            }
+            guard.remove(&fingerprint);
+        }
+        let blob = self
+            .storage
+            .put_file(rootfs)
+            .map_err(FirecrackerRuntimeError::Storage)?;
+        if guard.len() >= MAX_ROOTFS_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(fingerprint, blob.clone());
+        Ok(blob)
+    }
+
+    fn cleanup_writable_rootfs(&self, writable_rootfs: &Path) {
+        let _ = remove_file_if_exists(writable_rootfs);
+        let writable_root = self.storage.root().join("writable");
+        if let Some(parent) = writable_rootfs.parent()
+            && parent != writable_root
+            && parent.starts_with(&writable_root)
+        {
+            let _ = remove_dir_all_if_exists(parent);
+        }
+    }
+
+    fn evict_paused_sandbox(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        let mut record = self
+            .sandboxes
+            .remove(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        if record
+            .child
+            .try_wait()
+            .map_err(FirecrackerRuntimeError::Io)?
+            .is_none()
+        {
+            let _ = record.child.kill();
+            let _ = record.child.wait();
+        }
+        if let (Some(provider), Some(lease)) = (
+            record.lazy_memory_provider.as_ref(),
+            record.lazy_memory_lease.as_ref(),
+        ) && let Err(error) = provider.release(lease)
+        {
+            eprintln!(
+                "mabox evict_on_pause failed to release lazy memory lease sandbox_id={} error={error}",
+                id.as_str()
+            );
+        }
+        let _ = self.storage.unpin_owner(id.as_str());
+        let sandbox_dir = self.sandbox_dir(id);
+        let _ = remove_file_if_exists(&record.socket_path);
+        let _ = remove_file_if_exists(&sandbox_dir.join("guest.vsock"));
+        if let Some(memory_file) = &record.memory_file {
+            let _ = remove_file_if_exists(memory_file);
+        }
+        let _ = remove_file_if_exists(&record.pid_path);
+        self.cleanup_writable_rootfs(&record.writable_rootfs);
+        let _ = remove_dir_all_if_exists(&sandbox_dir);
+        self.evicted_paused.insert(
+            id.clone(),
+            EvictedPausedRecord {
+                checkpoint: checkpoint.clone(),
+                spec: record.spec,
+                policy: record.policy,
+            },
+        );
+        Ok(())
     }
 
     fn wait_for_socket(
@@ -1088,7 +1259,7 @@ impl FirecrackerRuntime {
                 vcpu_count: spec.vcpu_count,
                 mem_size_mib: spec.memory_mib,
                 smt: Some(false),
-                track_dirty_pages: Some(true),
+                track_dirty_pages: Some(self.config.incremental_snapshots),
             })
             .map_err(FirecrackerRuntimeError::Api)?;
         session
@@ -1098,6 +1269,11 @@ impl FirecrackerRuntime {
                 uds_path: vsock_path.display().to_string(),
             })
             .map_err(FirecrackerRuntimeError::Api)?;
+        if let Some(balloon) = &self.config.balloon {
+            session
+                .put_balloon(balloon)
+                .map_err(FirecrackerRuntimeError::Api)?;
+        }
         session.start().map_err(FirecrackerRuntimeError::Api)?;
         Ok(session)
     }
@@ -1117,7 +1293,7 @@ impl RuntimeControl for FirecrackerRuntime {
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
         validate_path_component(id.as_str())?;
-        if self.sandboxes.contains_key(id) {
+        if self.sandboxes.contains_key(id) || self.evicted_paused.contains_key(id) {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
         }
         let rootfs = Path::new(&spec.image_ref);
@@ -1129,10 +1305,7 @@ impl RuntimeControl for FirecrackerRuntime {
         if !rootfs.is_file() {
             return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
         }
-        let base_blob = self
-            .storage
-            .put_file(rootfs)
-            .map_err(FirecrackerRuntimeError::Storage)?;
+        let base_blob = self.resolve_or_import_base_rootfs(rootfs)?;
         let writable = self
             .storage
             .create_writable_layer(id.as_str(), &base_blob.digest)
@@ -1141,12 +1314,14 @@ impl RuntimeControl for FirecrackerRuntime {
         let sandbox_dir = self.sandbox_dir(id);
         if let Err(error) = fs::create_dir_all(&sandbox_dir) {
             let _ = self.storage.unpin_owner(id.as_str());
+            self.cleanup_writable_rootfs(&writable.path);
             return Err(FirecrackerRuntimeError::Io(error));
         }
         let writable_rootfs = writable.path;
         if let Err(error) = Self::apply_policy_hooks(id, &sandbox_dir, &writable_rootfs, policy) {
             let _ = self.storage.unpin_owner(id.as_str());
             let _ = fs::remove_file(sandbox_dir.join("policy.json"));
+            self.cleanup_writable_rootfs(&writable_rootfs);
             return Err(error);
         }
         let socket_path = sandbox_dir.join("firecracker.sock");
@@ -1166,12 +1341,14 @@ impl RuntimeControl for FirecrackerRuntime {
             Ok(child) => child,
             Err(error) => {
                 let _ = self.storage.unpin_owner(id.as_str());
+                self.cleanup_writable_rootfs(&writable_rootfs);
                 return Err(FirecrackerRuntimeError::Io(error));
             }
         };
         if let Err(error) = fs::write(&pid_path, child.id().to_string()) {
             Self::cleanup_failed_child(&mut child, &socket_path);
             let _ = self.storage.unpin_owner(id.as_str());
+            self.cleanup_writable_rootfs(&writable_rootfs);
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
@@ -1182,6 +1359,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 Self::cleanup_failed_child(&mut child, &socket_path);
                 let _ = self.storage.unpin_owner(id.as_str());
                 let _ = fs::remove_file(&pid_path);
+                self.cleanup_writable_rootfs(&writable_rootfs);
                 return Err(error);
             }
         };
@@ -1200,6 +1378,8 @@ impl RuntimeControl for FirecrackerRuntime {
                 lazy_memory_lease: None,
                 pid_path,
                 last_checkpoint: None,
+                spec: Some(spec.clone()),
+                policy: policy.clone(),
             },
         );
         Ok(())
@@ -1335,7 +1515,11 @@ impl RuntimeControl for FirecrackerRuntime {
             .map_err(FirecrackerRuntimeError::Storage);
         let _ = fs::remove_file(&snapshot_path);
         let _ = fs::remove_file(&mem_file_path);
-        snapshot_result
+        snapshot_result?;
+        if self.config.evict_on_pause {
+            self.evict_paused_sandbox(id, checkpoint)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1513,7 +1697,7 @@ impl RuntimeControl for FirecrackerRuntime {
                         backend_path: memory_backend_path.display().to_string(),
                         backend_type: MemoryBackendType::File,
                     },
-                    track_dirty_pages: Some(true),
+                    track_dirty_pages: Some(self.config.incremental_snapshots),
                     resume_vm: Some(false),
                     vsock_override: Some(VsockOverride {
                         uds_path: vsock_path.display().to_string(),
@@ -1549,10 +1733,12 @@ impl RuntimeControl for FirecrackerRuntime {
                     let _ = fs::remove_file(memory_file);
                 }
                 let _ = fs::remove_file(&pid_path);
+                self.cleanup_writable_rootfs(&writable_rootfs);
                 return Err(error);
             }
         };
 
+        self.evicted_paused.remove(id);
         self.sandboxes.insert(
             id.clone(),
             FirecrackerRecord {
@@ -1567,6 +1753,8 @@ impl RuntimeControl for FirecrackerRuntime {
                 lazy_memory_lease,
                 pid_path,
                 last_checkpoint: Some(checkpoint.clone()),
+                spec: None,
+                policy: policy.clone(),
             },
         );
         Ok(())
@@ -1601,6 +1789,13 @@ impl RuntimeControl for FirecrackerRuntime {
     }
 
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        if let Some(evicted) = self.evicted_paused.get(id).cloned() {
+            self.restore_with_policy(id, &evicted.checkpoint, &evicted.policy)?;
+            if let Some(record) = self.sandboxes.get_mut(id) {
+                record.spec = evicted.spec;
+            }
+            return Ok(());
+        }
         self.sandboxes
             .get_mut(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
@@ -1610,6 +1805,16 @@ impl RuntimeControl for FirecrackerRuntime {
     }
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        if self.evicted_paused.contains_key(id) {
+            self.storage
+                .unpin_owner(id.as_str())
+                .map_err(FirecrackerRuntimeError::Storage)?;
+            self.evicted_paused.remove(id);
+            let writable_rootfs = self.storage.writable_rootfs_path(id.as_str());
+            self.cleanup_writable_rootfs(&writable_rootfs);
+            let _ = remove_dir_all_if_exists(&self.sandbox_dir(id));
+            return Ok(());
+        }
         {
             let record = self
                 .sandboxes
@@ -1642,20 +1847,15 @@ impl RuntimeControl for FirecrackerRuntime {
             .sandboxes
             .remove(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
-        fs::remove_file(record.socket_path)
-            .or_else(|error| {
-                if error.kind() == io::ErrorKind::NotFound {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            })
-            .map_err(FirecrackerRuntimeError::Io)?;
-        let _ = fs::remove_file(self.sandbox_dir(id).join("guest.vsock"));
+        remove_file_if_exists(&record.socket_path).map_err(FirecrackerRuntimeError::Io)?;
+        let sandbox_dir = self.sandbox_dir(id);
+        let _ = remove_file_if_exists(&sandbox_dir.join("guest.vsock"));
         if let Some(memory_file) = record.memory_file {
-            let _ = fs::remove_file(memory_file);
+            let _ = remove_file_if_exists(&memory_file);
         }
-        let _ = fs::remove_file(record.pid_path);
+        let _ = remove_file_if_exists(&record.pid_path);
+        self.cleanup_writable_rootfs(&record.writable_rootfs);
+        let _ = remove_dir_all_if_exists(&sandbox_dir);
         Ok(())
     }
 }
@@ -1741,16 +1941,72 @@ fn validate_path_component(component: &str) -> Result<(), FirecrackerRuntimeErro
     Ok(())
 }
 
-fn process_is_firecracker(pid: u32) -> bool {
-    let output = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output();
-    output.is_ok_and(|output| {
-        output.status.success()
-            && String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .any(|line| line.trim().ends_with("firecracker"))
+fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_dir_all_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn raw_pid(pid: u32) -> Option<Pid> {
+    i32::try_from(pid)
+        .ok()
+        .filter(|raw| *raw > 0)
+        .map(Pid::from_raw)
+}
+
+fn process_alive(pid: u32) -> bool {
+    let Some(pid) = raw_pid(pid) else {
+        return false;
+    };
+    match kill(pid, None) {
+        Ok(()) | Err(Errno::EPERM) => true,
+        Err(_) => false,
+    }
+}
+
+fn comm_or_cmdline_is_firecracker(comm: Option<&str>, cmdline: Option<&[u8]>) -> bool {
+    if comm.is_some_and(|value| value.trim().ends_with("firecracker")) {
+        return true;
+    }
+    cmdline.is_some_and(|bytes| {
+        bytes
+            .split(|byte| *byte == 0)
+            .next()
+            .and_then(|argv0| std::str::from_utf8(argv0).ok())
+            .is_some_and(|argv0| {
+                Path::new(argv0)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with("firecracker"))
+            })
     })
+}
+
+fn process_is_firecracker(pid: u32) -> bool {
+    if !process_alive(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok();
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok();
+        comm_or_cmdline_is_firecracker(comm.as_deref(), cmdline.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = comm_or_cmdline_is_firecracker;
+        false
+    }
 }
 
 fn next_backoff(current: Duration, remaining: Duration) -> (Duration, Duration) {
@@ -1772,19 +2028,33 @@ fn sleep_with_backoff(backoff: &mut Duration, deadline: Instant) -> bool {
 }
 
 fn terminate_process(pid: u32) {
-    let pid_arg = pid.to_string();
-    let _ = Command::new("kill").args(["-TERM", &pid_arg]).status();
+    let Some(nix_pid) = raw_pid(pid) else {
+        return;
+    };
+    let _ = kill(nix_pid, Some(Signal::SIGTERM));
     let deadline = Instant::now() + TERMINATE_GRACE_PERIOD;
     let mut backoff = POLL_BACKOFF_INITIAL;
+    let still_target = |target_pid: u32| {
+        #[cfg(target_os = "linux")]
+        {
+            process_is_firecracker(target_pid)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            process_alive(target_pid)
+        }
+    };
     loop {
-        if !process_is_firecracker(pid) {
+        if !still_target(pid) {
             return;
         }
         if !sleep_with_backoff(&mut backoff, deadline) {
             break;
         }
     }
-    let _ = Command::new("kill").args(["-KILL", &pid_arg]).status();
+    if still_target(pid) {
+        let _ = kill(nix_pid, Some(Signal::SIGKILL));
+    }
 }
 
 fn unix_now_ms() -> u64 {
@@ -1961,6 +2231,30 @@ where
             runtime,
             sandboxes: HashMap::new(),
         }
+    }
+
+    /// Returns a shared reference to the underlying runtime implementation.
+    #[must_use]
+    pub fn runtime(&self) -> &R {
+        &self.runtime
+    }
+
+    /// Returns a mutable reference to the underlying runtime implementation.
+    #[must_use]
+    pub fn runtime_mut(&mut self) -> &mut R {
+        &mut self.runtime
+    }
+
+    /// Returns identifiers of sandboxes currently in a running or paused state.
+    #[must_use]
+    pub fn active_sandbox_ids(&self) -> Vec<SandboxId> {
+        self.sandboxes
+            .iter()
+            .filter(|(_, record)| {
+                matches!(record.state, SandboxState::Running | SandboxState::Paused)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Launches a sandbox and records it as running after the runtime is ready.
@@ -2309,10 +2603,18 @@ where
         }
 
         self.runtime.destroy(id).map_err(NodeError::Runtime)?;
-        let record = self.record_mut(id)?;
-        record.state = SandboxState::Stopped;
-        record.generation = record.generation.saturating_add(1);
-        self.status_or_not_found(id)
+        let now_unix_ms = unix_now_ms();
+        let record = self
+            .sandboxes
+            .remove(id)
+            .ok_or_else(|| NodeError::NotFound(id.clone()))?;
+        Ok(SandboxStatus {
+            id: id.clone(),
+            state: SandboxState::Stopped,
+            generation: record.generation.saturating_add(1),
+            checkpoint: record.checkpoint,
+            lease: record.lease.status_at(now_unix_ms),
+        })
     }
 
     /// Returns a point-in-time status for a known sandbox.
@@ -2363,7 +2665,9 @@ where
             agent,
             fences: HashMap::new(),
             completed: HashMap::new(),
+            completed_order: VecDeque::new(),
             completed_execs: HashMap::new(),
+            completed_exec_order: VecDeque::new(),
         }
     }
 
@@ -2456,8 +2760,13 @@ where
             checkpoint,
             error: None,
         };
-        self.completed
-            .insert(command.operation_id.clone(), event.clone());
+        insert_bounded(
+            &mut self.completed,
+            &mut self.completed_order,
+            command.operation_id.clone(),
+            event.clone(),
+            MAX_COMPLETED_RECORDS,
+        );
         Ok(event)
     }
 
@@ -2509,8 +2818,13 @@ where
             exit_code: output.exit_code,
             error: None,
         };
-        self.completed_execs
-            .insert(request.operation_id.clone(), result.clone());
+        insert_bounded(
+            &mut self.completed_execs,
+            &mut self.completed_exec_order,
+            request.operation_id.clone(),
+            result.clone(),
+            MAX_COMPLETED_RECORDS,
+        );
         Ok(result)
     }
 
@@ -2524,6 +2838,27 @@ where
     pub fn agent_mut(&mut self) -> &mut NodeAgent<R> {
         &mut self.agent
     }
+}
+
+fn insert_bounded<V>(
+    map: &mut HashMap<String, V>,
+    order: &mut VecDeque<String>,
+    key: String,
+    value: V,
+    cap: usize,
+) {
+    if let Some(existing) = map.get_mut(&key) {
+        *existing = value;
+        return;
+    }
+    while map.len() >= cap {
+        let Some(evicted) = order.pop_front() else {
+            break;
+        };
+        map.remove(&evicted);
+    }
+    order.push_back(key.clone());
+    map.insert(key, value);
 }
 
 fn ensure_lease_allows_work<E>(id: &SandboxId, record: &SandboxRecord) -> Result<(), NodeError<E>> {
@@ -3342,5 +3677,542 @@ mod tests {
 
         assert_eq!(request_count.load(Ordering::SeqCst), 5);
         assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn loopback_node_bounds_completed_command_and_exec_caches() {
+        let mut loopback = LoopbackNode::new(NodeAgent::new(FakeRuntime::default()));
+        let total = super::MAX_COMPLETED_RECORDS + 32;
+        for index in 0..total {
+            let sandbox = format!("bounded-sb-{index}");
+            let start = NodeCommand {
+                operation_id: format!("op-start-{index}"),
+                sandbox: sandbox.clone(),
+                generation: 1,
+                fence_token: 1,
+                kind: NodeCommandKind::Start,
+            };
+            loopback
+                .apply(&start, &spec())
+                .expect("start command should succeed");
+            let exec_req = NodeExecRequest {
+                operation_id: format!("op-exec-{index}"),
+                sandbox: sandbox.clone(),
+                generation: 1,
+                fence_token: 1,
+                request: mabox_control::ExecRequest {
+                    request_id: u64::try_from(index).unwrap_or(u64::MAX),
+                    program: "/bin/echo".to_owned(),
+                    args: vec!["hi".to_owned()],
+                    cwd: None,
+                },
+            };
+            loopback
+                .exec(&exec_req)
+                .expect("exec command should succeed");
+        }
+
+        assert_eq!(loopback.completed.len(), super::MAX_COMPLETED_RECORDS);
+        assert_eq!(loopback.completed_order.len(), super::MAX_COMPLETED_RECORDS);
+        assert_eq!(loopback.completed_execs.len(), super::MAX_COMPLETED_RECORDS);
+        assert_eq!(
+            loopback.completed_exec_order.len(),
+            super::MAX_COMPLETED_RECORDS
+        );
+        assert!(!loopback.completed.contains_key("op-start-0"));
+        assert!(!loopback.completed_execs.contains_key("op-exec-0"));
+        assert!(
+            loopback
+                .completed
+                .contains_key(&format!("op-start-{}", total - 1))
+        );
+        assert!(
+            loopback
+                .completed_execs
+                .contains_key(&format!("op-exec-{}", total - 1))
+        );
+    }
+
+    #[test]
+    fn node_agent_destroy_removes_stopped_sandbox_and_allows_recreate() {
+        let mut agent = NodeAgent::new(FakeRuntime::default());
+        let id = SandboxId::new("ephemeral-sb").expect("valid id");
+        agent.create(&id, &spec()).expect("create should succeed");
+        assert_eq!(agent.active_sandbox_ids(), vec![id.clone()]);
+
+        let stopped = agent.destroy(&id).expect("destroy should succeed");
+        assert_eq!(stopped.state, SandboxState::Stopped);
+        assert_eq!(stopped.generation, 1);
+        assert!(agent.status(&id).is_none());
+        assert_eq!(agent.active_sandbox_ids(), Vec::<SandboxId>::new());
+
+        let recreated = agent
+            .create(&id, &spec())
+            .expect("recreate after destroy should succeed");
+        assert_eq!(recreated.state, SandboxState::Running);
+        assert_eq!(recreated.generation, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configure_new_vm_sends_balloon_and_respects_incremental_dirty_tracking() {
+        use std::io::Read;
+        use std::sync::mpsc;
+
+        for incremental in [false, true] {
+            let socket_path = std::env::temp_dir().join(format!(
+                "mabox-balloon-cfg-{incremental}-{}-{}.sock",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+                    % 1_000_000_000
+            ));
+            let _ = std::fs::remove_file(&socket_path);
+            let listener = UnixListener::bind(&socket_path).expect("mock firecracker socket");
+            let (tx, rx) = mpsc::channel();
+
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("boot client should connect");
+                let mut reader = BufReader::new(stream);
+                for _ in 0..6_usize {
+                    let mut req_line = String::new();
+                    let read = reader.read_line(&mut req_line).expect("request line");
+                    assert!(read > 0);
+                    let mut content_length = 0_usize;
+                    loop {
+                        let mut line = String::new();
+                        let bytes = reader.read_line(&mut line).expect("header line");
+                        assert!(bytes > 0);
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse().expect("content-length");
+                        }
+                    }
+                    let mut body = vec![0_u8; content_length];
+                    reader.read_exact(&mut body).expect("body");
+                    tx.send((req_line, body)).expect("record request");
+                    reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .expect("response");
+                }
+            });
+
+            let mut config = super::FirecrackerRuntimeConfig::new(
+                "/firecracker",
+                "/vmlinux",
+                "/tmp/mabox-balloon-cfg-state",
+            );
+            config.incremental_snapshots = incremental;
+            config.balloon = Some(super::BalloonConfig {
+                amount_mib: 64,
+                deflate_on_oom: true,
+                stats_polling_interval_s: 0,
+                free_page_reporting: Some(true),
+            });
+            let runtime = FirecrackerRuntime::new(config);
+            let session = runtime
+                .configure_new_vm(
+                    &socket_path,
+                    &PathBuf::from("/tmp/rootfs.ext4"),
+                    &PathBuf::from("/tmp/guest.vsock"),
+                    &spec(),
+                )
+                .expect("configure_new_vm with balloon should succeed");
+            drop(session);
+            server.join().expect("server should exit");
+            let _ = std::fs::remove_file(&socket_path);
+
+            let recorded: Vec<(String, Vec<u8>)> = rx.try_iter().collect();
+            assert_eq!(recorded.len(), 6);
+            assert!(recorded[2].0.starts_with("PUT /machine-config "));
+            let machine_json: serde_json::Value =
+                serde_json::from_slice(&recorded[2].1).expect("machine-config JSON");
+            assert_eq!(machine_json["track_dirty_pages"], incremental);
+            assert!(recorded[4].0.starts_with("PUT /balloon "));
+            let balloon_json: serde_json::Value =
+                serde_json::from_slice(&recorded[4].1).expect("balloon JSON");
+            assert_eq!(
+                balloon_json,
+                serde_json::json!({
+                    "amount_mib": 64,
+                    "deflate_on_oom": true,
+                    "stats_polling_interval_s": 0,
+                    "free_page_reporting": true
+                })
+            );
+            assert!(recorded[5].0.starts_with("PUT /actions "));
+        }
+    }
+
+    #[test]
+    fn rootfs_fingerprint_cache_reuses_blob_and_reimports_on_eviction_or_change() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-rootfs-cache-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let rootfs = root.join("rootfs.ext4");
+        std::fs::write(&rootfs, b"base-rootfs-v1").expect("write rootfs v1");
+
+        let runtime = FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(
+            "/firecracker",
+            "/vmlinux",
+            root.join("state"),
+        ));
+        let first = runtime
+            .resolve_or_import_base_rootfs(&rootfs)
+            .expect("first import should succeed");
+        assert_eq!(runtime.rootfs_cache.pin().len(), 1);
+
+        let second = runtime
+            .resolve_or_import_base_rootfs(&rootfs)
+            .expect("cached lookup should succeed");
+        assert_eq!(first, second);
+
+        // Simulate local GC deleting the CAS object: lookup must revalidate and re-import.
+        let object_path = runtime
+            .storage
+            .resolve(&first.digest)
+            .expect("object should exist");
+        std::fs::remove_file(&object_path).expect("remove CAS object");
+        let reimported = runtime
+            .resolve_or_import_base_rootfs(&rootfs)
+            .expect("missing CAS blob should re-import");
+        assert_eq!(reimported, first);
+        assert!(runtime.storage.resolve(&reimported.digest).is_ok());
+
+        // Modifying the rootfs changes size/mtime -> new digest imported.
+        std::fs::write(&rootfs, b"base-rootfs-v2-updated").expect("write rootfs v2");
+        let updated = runtime
+            .resolve_or_import_base_rootfs(&rootfs)
+            .expect("modified rootfs should import new digest");
+        assert_ne!(updated.digest, first.digest);
+
+        std::fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn firecracker_destroy_removes_writable_rootfs_and_sandbox_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-fc-destroy-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let base_rootfs = root.join("base-rootfs.ext4");
+        std::fs::write(&base_rootfs, b"base-image-bytes").expect("write base rootfs");
+
+        let mut runtime = FirecrackerRuntime::new(super::FirecrackerRuntimeConfig::new(
+            "/bin/sleep",
+            "/vmlinux",
+            root.join("state"),
+        ));
+        let id = SandboxId::new("destroy-cleanup-sb").expect("valid id");
+        let base_blob = runtime
+            .storage
+            .put_file(&base_rootfs)
+            .expect("import base rootfs");
+        let writable = runtime
+            .storage
+            .create_writable_layer(id.as_str(), &base_blob.digest)
+            .expect("create writable layer");
+        let writable_parent = writable
+            .path
+            .parent()
+            .expect("writable parent")
+            .to_path_buf();
+
+        let sandbox_dir = runtime.sandbox_dir(&id);
+        std::fs::create_dir_all(sandbox_dir.join("staging")).expect("create sandbox dir");
+        let socket_path = sandbox_dir.join("firecracker.sock");
+        let vsock_path = sandbox_dir.join("guest.vsock");
+        let pid_path = sandbox_dir.join("firecracker.pid");
+        let memory_file = sandbox_dir.join("restore.mem");
+        std::fs::write(&socket_path, b"sock").expect("write mock sock");
+        std::fs::write(&vsock_path, b"vsock").expect("write mock vsock");
+        std::fs::write(&memory_file, b"mem").expect("write mock mem");
+        std::fs::write(sandbox_dir.join("policy.json"), b"{}").expect("write policy");
+
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn dummy child");
+        std::fs::write(&pid_path, child.id().to_string()).expect("write pid");
+
+        runtime.sandboxes.insert(
+            id.clone(),
+            super::FirecrackerRecord {
+                child,
+                session: mabox_firecracker::FirecrackerSession::new(&socket_path),
+                guest_agent: GuestAgentClient::new(&vsock_path, super::GUEST_AGENT_PORT),
+                socket_path,
+                base_layer: base_blob.digest,
+                writable_rootfs: writable.path.clone(),
+                memory_file: Some(memory_file.clone()),
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                pid_path,
+                last_checkpoint: None,
+                spec: Some(spec()),
+                policy: SandboxPolicy::default(),
+            },
+        );
+
+        runtime.destroy(&id).expect("destroy should succeed");
+        assert!(!writable.path.exists(), "writable rootfs must be deleted");
+        assert!(
+            !writable_parent.exists(),
+            "writable sandbox directory must be deleted"
+        );
+        assert!(
+            !sandbox_dir.exists(),
+            "sandbox runtime directory must be deleted"
+        );
+        assert!(!memory_file.exists(), "memory file must be deleted");
+
+        std::fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[cfg(unix)]
+    fn read_mock_fc_request(
+        reader: &mut BufReader<std::os::unix::net::UnixStream>,
+    ) -> (String, Vec<u8>) {
+        use std::io::Read;
+
+        let mut req_line = String::new();
+        let read = reader.read_line(&mut req_line).expect("request line");
+        assert!(read > 0);
+        let mut content_length = 0_usize;
+        loop {
+            let mut line = String::new();
+            let bytes = reader.read_line(&mut line).expect("header");
+            assert!(bytes > 0);
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().expect("content-length");
+            }
+        }
+        let mut body = vec![0_u8; content_length];
+        reader.read_exact(&mut body).expect("body");
+        (req_line, body)
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn evict_on_pause_releases_process_and_disk_and_resume_restores_transparently() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "mabox-evict-pause-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let base_rootfs = root.join("base-rootfs.ext4");
+        std::fs::write(&base_rootfs, b"evict-base-rootfs").expect("write base rootfs");
+
+        // Tiny POSIX shell script pretending to be Firecracker: ignores flags and sleeps.
+        let fake_fc = root.join("fake-firecracker.sh");
+        std::fs::write(&fake_fc, "#!/bin/sh\nsleep 30\n").expect("write fake firecracker");
+        let mut perms = std::fs::metadata(&fake_fc)
+            .expect("stat script")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_fc, perms).expect("chmod script");
+
+        let mut config =
+            super::FirecrackerRuntimeConfig::new(&fake_fc, "/vmlinux", root.join("state"));
+        config.evict_on_pause = true;
+        let mut runtime = FirecrackerRuntime::new(config);
+        let id = SandboxId::new("evict-sb").expect("valid id");
+        let base_blob = runtime
+            .storage
+            .put_file(&base_rootfs)
+            .expect("import base rootfs");
+        let writable = runtime
+            .storage
+            .create_writable_layer(id.as_str(), &base_blob.digest)
+            .expect("create writable layer");
+        let writable_parent = writable
+            .path
+            .parent()
+            .expect("writable parent")
+            .to_path_buf();
+
+        let sandbox_dir = runtime.sandbox_dir(&id);
+        std::fs::create_dir_all(&sandbox_dir).expect("create sandbox dir");
+        let socket_path = sandbox_dir.join("firecracker.sock");
+        let vsock_path = sandbox_dir.join("guest.vsock");
+        let pid_path = sandbox_dir.join("firecracker.pid");
+
+        let snapshot_listener =
+            UnixListener::bind(&socket_path).expect("bind snapshot mock socket");
+        let snapshot_server = thread::spawn(move || {
+            let (stream, _) = snapshot_listener.accept().expect("snapshot client connect");
+            let mut reader = BufReader::new(stream);
+            let (req_line, body) = read_mock_fc_request(&mut reader);
+            assert!(req_line.starts_with("PUT /snapshot/create "));
+            let payload: serde_json::Value =
+                serde_json::from_slice(&body).expect("snapshot create JSON");
+            let snap_file = payload["snapshot_path"].as_str().expect("snapshot_path");
+            let mem_file = payload["mem_file_path"].as_str().expect("mem_file_path");
+            std::fs::write(snap_file, b"vmstate-bytes").expect("write vmstate");
+            std::fs::write(mem_file, b"memory-bytes").expect("write memory");
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .expect("write response");
+        });
+
+        let child = std::process::Command::new(&fake_fc)
+            .spawn()
+            .expect("spawn initial fake firecracker");
+        let initial_pid = child.id();
+        std::fs::write(&pid_path, initial_pid.to_string()).expect("write pid");
+        runtime.sandboxes.insert(
+            id.clone(),
+            super::FirecrackerRecord {
+                child,
+                session: mabox_firecracker::FirecrackerSession::new(&socket_path),
+                guest_agent: GuestAgentClient::new(&vsock_path, super::GUEST_AGENT_PORT),
+                socket_path: socket_path.clone(),
+                base_layer: base_blob.digest,
+                writable_rootfs: writable.path.clone(),
+                memory_file: None,
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                pid_path: pid_path.clone(),
+                last_checkpoint: None,
+                spec: Some(spec()),
+                policy: SandboxPolicy::default(),
+            },
+        );
+
+        let checkpoint = CheckpointRef::new("cp-evict-1");
+        runtime
+            .snapshot(&id, &checkpoint)
+            .expect("snapshot with evict_on_pause should succeed");
+        snapshot_server.join().expect("snapshot server should exit");
+
+        assert!(!runtime.sandboxes.contains_key(&id));
+        assert!(runtime.evicted_paused.contains_key(&id));
+        assert!(!super::process_alive(initial_pid));
+        assert!(!writable.path.exists());
+        assert!(!writable_parent.exists());
+        assert!(!sandbox_dir.exists());
+        assert!(
+            runtime
+                .storage
+                .load_checkpoint(id.as_str(), "cp-evict-1")
+                .is_ok()
+        );
+
+        // Now transparently resume the evicted-paused sandbox: spawn a helper thread that
+        // binds firecracker.sock once restore_with_policy spawns the replacement process.
+        let restore_socket = socket_path.clone();
+        let restore_pid = pid_path.clone();
+        let restore_server = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !restore_pid.is_file() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for replacement firecracker.pid"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            let listener =
+                UnixListener::bind(&restore_socket).expect("bind replacement firecracker socket");
+            let (stream, _) = listener.accept().expect("restore client connect");
+            let mut reader = BufReader::new(stream);
+            for expected_prefix in ["PUT /snapshot/load ", "PATCH /vm "] {
+                let (req_line, _) = read_mock_fc_request(&mut reader);
+                assert!(req_line.starts_with(expected_prefix));
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .expect("response");
+            }
+        });
+
+        runtime
+            .resume(&id)
+            .expect("resume should transparently restore evicted-paused sandbox");
+        restore_server.join().expect("restore server should exit");
+        assert!(runtime.sandboxes.contains_key(&id));
+        assert!(!runtime.evicted_paused.contains_key(&id));
+
+        runtime
+            .destroy(&id)
+            .expect("destroy restored sandbox should succeed");
+        assert!(!sandbox_dir.exists());
+        assert!(!writable_parent.exists());
+
+        // Also verify destroying an evicted-paused sandbox directly works cleanly.
+        runtime.evicted_paused.insert(
+            id.clone(),
+            super::EvictedPausedRecord {
+                checkpoint,
+                spec: Some(spec()),
+                policy: SandboxPolicy::default(),
+            },
+        );
+        runtime
+            .destroy(&id)
+            .expect("destroy on evicted-paused sandbox should succeed");
+        assert!(!runtime.evicted_paused.contains_key(&id));
+
+        std::fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn native_process_liveness_and_firecracker_name_matching() {
+        assert!(super::comm_or_cmdline_is_firecracker(
+            Some("firecracker\n"),
+            None
+        ));
+        assert!(super::comm_or_cmdline_is_firecracker(
+            Some("other\n"),
+            Some(b"/usr/local/bin/firecracker\0--api-sock\0/tmp/fc.sock\0")
+        ));
+        assert!(!super::comm_or_cmdline_is_firecracker(
+            Some("systemd\n"),
+            Some(b"/sbin/init\0")
+        ));
+        assert!(!super::process_alive(0));
+        assert!(super::process_alive(std::process::id()));
+
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        assert!(super::process_alive(pid));
+        super::terminate_process(pid);
+        let status = child.wait().expect("reap terminated sleep child");
+        assert!(!status.success());
+        assert!(!super::process_alive(pid));
     }
 }

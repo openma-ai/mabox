@@ -27,8 +27,8 @@ use crate::{
     AuditEvent, CheckpointRef, ControlError, CreateRequest, DesiredState, ExecOperationRef,
     ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeCommand, NodeCommandKind, NodeEvent,
     NodeExecRequest, NodeExecResult, NodeId, Operation, OperationKind, OperationPhase,
-    OperationRef, PersistedOperation, PersistedSandbox, PersistedSpec, SandboxKey, SandboxPolicy,
-    SandboxRecord, SandboxStateWire, StoreError, command_is_valid_for_state,
+    OperationRef, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, SandboxKey,
+    SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError, command_is_valid_for_state,
     requested_audit_action, unix_now_ms,
 };
 
@@ -1632,4 +1632,200 @@ pub(crate) async fn op_reconcile_node_restart(
     let affected = row.try_get::<_, i64>(0).map_err(backend_err)?;
     u64::try_from(affected)
         .map_err(|_| ControlError::Store(StoreError::Backend("negative reconcile count".into())))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn op_expire_unassigned_sandbox(
+    client: &Client,
+    key: &SandboxKey,
+    expected_revision: u64,
+    idempotency_key: &IdempotencyKey,
+) -> Result<Option<OperationRef>, ControlError> {
+    let tenant = key.tenant.as_str();
+    let sandbox_id = key.sandbox.as_str();
+    let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
+    let idem_key = idempotency_key.0.as_str();
+    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+
+    let sql = format!(
+        "WITH updated_sb AS (\
+             UPDATE mabox_sandboxes \
+             SET desired = 'Stopped', \
+                 observed = 'Stopped', \
+                 assigned_node = NULL, \
+                 autopause_due_at_unix_ms = NULL, \
+                 revision = revision + 1 \
+             WHERE tenant_id = $1 \
+               AND sandbox_id = $2 \
+               AND revision = $3 \
+               AND observed NOT IN ('Stopped', 'Failed') \
+               AND NOT EXISTS (\
+                   SELECT 1 FROM mabox_idempotency_keys \
+                   WHERE tenant_id = $1 AND idempotency_key = $4\
+               ) \
+             RETURNING {SELECT_SANDBOX_COLS}\
+         ), seqs AS MATERIALIZED (\
+             SELECT nextval('mabox_control_seq') AS op_seq, \
+                    nextval('mabox_control_seq') AS audit_seq, \
+                    nextval('mabox_order_seq') AS ord, \
+                    nextval('mabox_revision_seq') AS rev, \
+                    u.* \
+             FROM updated_sb u\
+         ), ins_idem AS (\
+             INSERT INTO mabox_idempotency_keys (\
+                 tenant_id, idempotency_key, operation_id, insert_order\
+             ) \
+             SELECT $1, $4, 'op-' || s.op_seq::text, s.ord \
+             FROM seqs s\
+         ), ins_op AS (\
+             INSERT INTO mabox_operations (\
+                 operation_id, kind, tenant_id, sandbox_id, phase, \
+                 generation, fence_token, command, error, insert_order\
+             ) \
+             SELECT 'op-' || s.op_seq::text, 'Destroy', $1, $2, 'Succeeded', \
+                    s.runtime_generation, s.fence_token, NULL, NULL, s.ord \
+             FROM seqs s\
+         ), ins_audit AS (\
+             INSERT INTO mabox_audit_events (\
+                 event_id, at_unix_ms, tenant_id, sandbox_id, \
+                 action, actor, operation_id, details, insert_order\
+             ) \
+             SELECT 'audit-' || s.audit_seq::text, $5, $1, $2, \
+                    'operation.destroy.requested', 'control-plane', \
+                    'op-' || s.op_seq::text, '{{\"phase\":\"Succeeded\"}}'::jsonb, s.ord \
+             FROM seqs s\
+         ) \
+         SELECT 'op-' || s.op_seq::text, {SELECT_SANDBOX_COLS} FROM seqs s"
+    );
+    let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+    match client
+        .query_opt(
+            &stmt,
+            &[&tenant, &sandbox_id, &expected_i64, &idem_key, &audit_at],
+        )
+        .await
+    {
+        Ok(Some(row)) => {
+            let operation_id: String = row.try_get(0).map_err(backend_err)?;
+            let sandbox = decode_sandbox(&row, 1)?;
+            let generation = sandbox.runtime_generation;
+            let fence_token = sandbox.fence_token;
+            let public_sandbox = sandbox.to_public()?;
+            let operation = Operation {
+                id: operation_id.clone(),
+                kind: OperationKind::Destroy,
+                sandbox: key.clone(),
+                phase: OperationPhase::Succeeded,
+                generation,
+                fence_token,
+                error: None,
+            };
+            Ok(Some(OperationRef {
+                operation_id,
+                sandbox: public_sandbox,
+                operation,
+                command: None,
+                replayed: false,
+            }))
+        }
+        Ok(None) => Ok(None),
+        Err(error) if is_unique_violation(&error, "mabox_idempotency_keys_pkey") => Ok(None),
+        Err(error) => Err(ControlError::Store(backend_err(error))),
+    }
+}
+
+pub(crate) async fn op_prune_history(
+    client: &Client,
+    audit_before_unix_ms: Option<u64>,
+    ops_before_unix_ms: Option<u64>,
+    max_rows: u64,
+) -> Result<PruneStats, StoreError> {
+    let limit = u64_to_i64(max_rows.clamp(1, 50_000), "prune.max_rows")?;
+    let mut stats = PruneStats::default();
+
+    // Prune aged terminal operations and their dependent exec/idempotency rows
+    // BEFORE sweeping audit events so per-operation timestamps remain visible.
+    if let Some(ops_cutoff) = ops_before_unix_ms {
+        let cutoff_i64 = u64_to_i64(ops_cutoff, "prune.ops_before_unix_ms")?;
+        let ops_stmt = client
+            .prepare_cached(
+                "WITH aged_ops AS MATERIALIZED (\
+                     SELECT o.operation_id \
+                     FROM mabox_operations o \
+                     INNER JOIN (\
+                         SELECT operation_id, max(at_unix_ms) AS last_at \
+                         FROM mabox_audit_events \
+                         WHERE operation_id IS NOT NULL \
+                         GROUP BY operation_id\
+                     ) a ON a.operation_id = o.operation_id \
+                     WHERE o.phase IN ('Succeeded', 'Failed') \
+                       AND a.last_at < $1 \
+                     ORDER BY o.insert_order ASC \
+                     LIMIT $2\
+                 ), del_req AS (\
+                     DELETE FROM mabox_exec_requests \
+                     WHERE operation_id IN (SELECT operation_id FROM aged_ops) \
+                     RETURNING 1\
+                 ), del_res AS (\
+                     DELETE FROM mabox_exec_results \
+                     WHERE operation_id IN (SELECT operation_id FROM aged_ops) \
+                     RETURNING 1\
+                 ), del_idem AS (\
+                     DELETE FROM mabox_idempotency_keys \
+                     WHERE operation_id IN (SELECT operation_id FROM aged_ops) \
+                     RETURNING 1\
+                 ), del_ops AS (\
+                     DELETE FROM mabox_operations \
+                     WHERE operation_id IN (SELECT operation_id FROM aged_ops) \
+                     RETURNING 1\
+                 ) \
+                 SELECT (SELECT count(*)::bigint FROM del_ops), \
+                        (SELECT count(*)::bigint FROM del_req), \
+                        (SELECT count(*)::bigint FROM del_res), \
+                        (SELECT count(*)::bigint FROM del_idem)",
+            )
+            .await
+            .map_err(backend_err)?;
+        let row = client
+            .query_one(&ops_stmt, &[&cutoff_i64, &limit])
+            .await
+            .map_err(backend_err)?;
+        stats.operations_deleted =
+            u64::try_from(row.try_get::<_, i64>(0).map_err(backend_err)?).unwrap_or(0);
+        stats.exec_requests_deleted =
+            u64::try_from(row.try_get::<_, i64>(1).map_err(backend_err)?).unwrap_or(0);
+        stats.exec_results_deleted =
+            u64::try_from(row.try_get::<_, i64>(2).map_err(backend_err)?).unwrap_or(0);
+        stats.idempotency_keys_deleted =
+            u64::try_from(row.try_get::<_, i64>(3).map_err(backend_err)?).unwrap_or(0);
+    }
+
+    if let Some(audit_cutoff) = audit_before_unix_ms {
+        let cutoff_i64 = u64_to_i64(audit_cutoff, "prune.audit_before_unix_ms")?;
+        let audit_stmt = client
+            .prepare_cached(
+                "WITH aged AS (\
+                     SELECT event_id \
+                     FROM mabox_audit_events \
+                     WHERE at_unix_ms < $1 \
+                     ORDER BY insert_order ASC \
+                     LIMIT $2\
+                 ), del AS (\
+                     DELETE FROM mabox_audit_events \
+                     WHERE event_id IN (SELECT event_id FROM aged) \
+                     RETURNING 1\
+                 ) \
+                 SELECT count(*)::bigint FROM del",
+            )
+            .await
+            .map_err(backend_err)?;
+        let row = client
+            .query_one(&audit_stmt, &[&cutoff_i64, &limit])
+            .await
+            .map_err(backend_err)?;
+        stats.audit_events_deleted =
+            u64::try_from(row.try_get::<_, i64>(0).map_err(backend_err)?).unwrap_or(0);
+    }
+
+    Ok(stats)
 }

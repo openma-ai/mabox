@@ -21,7 +21,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -34,17 +34,23 @@ use hyper_util::rt::TokioIo;
 use mabox_control::{
     ControlError, ControlPlane, ControlStore, CreateRequest, DesiredState, ExecRequest, FileStore,
     IdempotencyKey, LsmDurability, LsmStore, NodeCommandKind, NodeEvent, NodeExecResult, NodeId,
-    NodeSpec, NormalizedPostgresStore, OperationKind, PostgresStore, SandboxKey, SandboxPolicy,
+    NodeSpec, NormalizedPostgresStore, OperationKind, PostgresStore, PruneStats, SandboxKey,
+    SandboxPolicy,
 };
 use mabox_core::{SandboxId, SandboxState};
+use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const LEGACY_CHANNEL_CAPACITY: usize = 1024;
+const MAX_LONG_POLL_WAIT_MS: u64 = 30_000;
+const DEFAULT_HEARTBEAT_WRITE_INTERVAL_MS: u64 = 15_000;
+const DEFAULT_REAPER_INTERVAL_MS: u64 = 5_000;
+const DEFAULT_PRUNE_BATCH_ROWS: u64 = 1_000;
 
 const HEALTHZ_OK_JSON: &[u8] = br#"{"status":"ok"}"#;
 const READYZ_OK_JSON: &[u8] = br#"{"status":"ready"}"#;
@@ -312,11 +318,23 @@ struct NodePollRequest {
     registration_token: Option<String>,
     #[serde(default)]
     restarted: bool,
+    #[serde(default)]
+    wait_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct AutopauseDueRequest {
     now_unix_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct PruneRequest {
+    #[serde(default)]
+    audit_before_unix_ms: Option<u64>,
+    #[serde(default)]
+    ops_before_unix_ms: Option<u64>,
+    #[serde(default)]
+    max_rows: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -469,6 +487,84 @@ impl LegacyActor {
     }
 }
 
+#[derive(Default)]
+struct ServerRuntime {
+    heartbeat_cache: LockFreeMap<String, (u64, u32, u64)>,
+    node_notifiers: LockFreeMap<String, Arc<Notify>>,
+}
+
+impl ServerRuntime {
+    fn should_persist_heartbeat(
+        &self,
+        node_id: &str,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+        restarted: bool,
+        min_interval_ms: u64,
+    ) -> bool {
+        let guard = self.heartbeat_cache.pin();
+        if !restarted
+            && min_interval_ms > 0
+            && let Some(&(last_ms, last_cpu, last_mem)) = guard.get(node_id)
+            && last_cpu == capacity_cpu
+            && last_mem == capacity_memory_mib
+            && now_unix_ms.saturating_sub(last_ms) < min_interval_ms
+        {
+            return false;
+        }
+        guard.insert(
+            node_id.to_owned(),
+            (now_unix_ms, capacity_cpu, capacity_memory_mib),
+        );
+        true
+    }
+
+    fn node_notifier(&self, node_id: &str) -> Arc<Notify> {
+        let guard = self.node_notifiers.pin();
+        if let Some(existing) = guard.get(node_id) {
+            return Arc::clone(existing);
+        }
+        let fresh = Arc::new(Notify::new());
+        match guard.try_insert(node_id.to_owned(), Arc::clone(&fresh)) {
+            Ok(_) => fresh,
+            Err(occupied) => Arc::clone(occupied.current),
+        }
+    }
+
+    fn notify_node(&self, node_id: &str) {
+        if let Some(notify) = self.node_notifiers.pin().get(node_id) {
+            notify.notify_waiters();
+        }
+    }
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+fn env_u32(name: &str) -> Option<u32> {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+}
+
+fn env_u8(name: &str) -> Option<u8> {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u8>().ok())
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 #[derive(Clone)]
 struct ServerConfig {
     api_token: Option<String>,
@@ -477,6 +573,16 @@ struct ServerConfig {
     require_node_registration_token: bool,
     cloud_only: bool,
     artifact_rootfs: PathBuf,
+    max_vcpu: Option<u8>,
+    max_memory_mib: Option<u32>,
+    max_hard_ttl_ms: Option<u64>,
+    default_hard_ttl_ms: Option<u64>,
+    default_autopause_idle_ttl_ms: Option<u64>,
+    max_sandboxes_per_tenant: Option<u64>,
+    heartbeat_write_interval_ms: u64,
+    reaper_interval_ms: u64,
+    retention_audit_ms: Option<u64>,
+    retention_ops_ms: Option<u64>,
 }
 
 impl ServerConfig {
@@ -494,17 +600,100 @@ impl ServerConfig {
             artifact_rootfs: artifact_rootfs
                 .or_else(|| env::var_os("MABOX_ARTIFACT_ROOTFS").map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("/rootfs.ext4")),
+            max_vcpu: None,
+            max_memory_mib: None,
+            max_hard_ttl_ms: None,
+            default_hard_ttl_ms: None,
+            default_autopause_idle_ttl_ms: None,
+            max_sandboxes_per_tenant: None,
+            heartbeat_write_interval_ms: 0,
+            reaper_interval_ms: 0,
+            retention_audit_ms: None,
+            retention_ops_ms: None,
         }
     }
 
-    fn validate_create_spec(&self, spec: &NodeSpec) -> Result<(), ControlError> {
-        if !self.cloud_only {
-            return Ok(());
+    fn apply_env_cost_controls(&mut self) {
+        self.max_vcpu = env_u8("MABOX_MAX_VCPU").filter(|&v| v > 0);
+        self.max_memory_mib = env_u32("MABOX_MAX_MEMORY_MIB").filter(|&v| v > 0);
+        self.max_hard_ttl_ms = env_u64("MABOX_MAX_HARD_TTL_MS").filter(|&v| v > 0);
+        self.default_hard_ttl_ms = env_u64("MABOX_DEFAULT_HARD_TTL_MS").filter(|&v| v > 0);
+        self.default_autopause_idle_ttl_ms =
+            env_u64("MABOX_DEFAULT_AUTOPAUSE_IDLE_TTL_MS").filter(|&v| v > 0);
+        self.max_sandboxes_per_tenant =
+            env_u64("MABOX_MAX_SANDBOXES_PER_TENANT").filter(|&v| v > 0);
+        self.heartbeat_write_interval_ms = env_u64("MABOX_HEARTBEAT_WRITE_INTERVAL_MS")
+            .unwrap_or(DEFAULT_HEARTBEAT_WRITE_INTERVAL_MS);
+        self.reaper_interval_ms =
+            env_u64("MABOX_REAPER_INTERVAL_MS").unwrap_or(DEFAULT_REAPER_INTERVAL_MS);
+        self.retention_audit_ms = env_u64("MABOX_RETENTION_AUDIT_MS").filter(|&v| v > 0);
+        self.retention_ops_ms = env_u64("MABOX_RETENTION_OPS_MS").filter(|&v| v > 0);
+    }
+
+    fn apply_defaults_and_validate_create(
+        &self,
+        spec: &mut NodeSpec,
+        policy: &mut SandboxPolicy,
+    ) -> Result<(), ControlError> {
+        if self.cloud_only {
+            let expected = self.artifact_rootfs.to_string_lossy();
+            if spec.image_ref != expected {
+                return Err(ControlError::InvalidSpec(format!(
+                    "cloud profile only accepts the controlled artifact rootfs {expected}"
+                )));
+            }
         }
-        let expected = self.artifact_rootfs.to_string_lossy();
-        if spec.image_ref != expected {
+        if spec.hard_ttl_ms.is_none()
+            && let Some(default_hard_ttl_ms) = self.default_hard_ttl_ms
+        {
+            spec.hard_ttl_ms = Some(default_hard_ttl_ms);
+        }
+        if !policy.autopause.enabled
+            && let Some(default_idle_ms) = self.default_autopause_idle_ttl_ms
+        {
+            policy.autopause.enabled = true;
+            policy.autopause.idle_ttl_ms = default_idle_ms;
+        }
+        if let Some(max_vcpu) = self.max_vcpu
+            && spec.vcpu_count > max_vcpu
+        {
             return Err(ControlError::InvalidSpec(format!(
-                "cloud profile only accepts the controlled artifact rootfs {expected}"
+                "requested vcpu_count {} exceeds configured ceiling {max_vcpu}",
+                spec.vcpu_count
+            )));
+        }
+        if let Some(max_mem) = self.max_memory_mib
+            && spec.memory_mib > max_mem
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "requested memory_mib {} exceeds configured ceiling {max_mem}",
+                spec.memory_mib
+            )));
+        }
+        if let Some(max_ttl) = self.max_hard_ttl_ms {
+            match spec.hard_ttl_ms {
+                Some(ttl) if ttl > max_ttl => {
+                    return Err(ControlError::InvalidSpec(format!(
+                        "requested hard_ttl_ms {ttl} exceeds configured ceiling {max_ttl}"
+                    )));
+                }
+                None => {
+                    return Err(ControlError::InvalidSpec(format!(
+                        "hard_ttl_ms is required when MABOX_MAX_HARD_TTL_MS ({max_ttl}) is configured"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_tenant_quota(&self, tenant: &str, active_count: u64) -> Result<(), ControlError> {
+        if let Some(limit) = self.max_sandboxes_per_tenant
+            && active_count >= limit
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "tenant {tenant} reached active sandbox quota ({limit})"
             )));
         }
         Ok(())
@@ -544,6 +733,7 @@ enum ServerBackend {
 struct ControlServer {
     backend: ServerBackend,
     config: ServerConfig,
+    runtime: Arc<ServerRuntime>,
 }
 
 impl fmt::Debug for ControlServer {
@@ -570,7 +760,7 @@ impl fmt::Debug for ControlServer {
             )
             .field("cloud_only", &self.config.cloud_only)
             .field("artifact_rootfs", &self.config.artifact_rootfs)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -586,6 +776,7 @@ impl ControlServer {
         Self {
             backend: ServerBackend::Legacy(actor),
             config,
+            runtime: Arc::new(ServerRuntime::default()),
         }
     }
 
@@ -634,6 +825,7 @@ impl ControlServer {
         config.require_api_token = require_database;
         config.node_registration_token = node_registration_token;
         config.require_node_registration_token = require_database;
+        config.apply_env_cost_controls();
 
         let lsm_dir = env::var_os("MABOX_LSM_DIR").map(PathBuf::from);
         Self::build_with_config(
@@ -700,6 +892,7 @@ impl ControlServer {
         require_database: bool,
         config: ServerConfig,
     ) -> Result<Self, String> {
+        let runtime = Arc::new(ServerRuntime::default());
         match (database_schema, database_dsn) {
             (DatabaseSchema::Lsm, Some(_)) => Err(
                 "MABOX_DATABASE_SCHEMA=lsm is an embedded local database and cannot be combined with MABOX_DATABASE_DSN"
@@ -714,6 +907,7 @@ impl ControlServer {
                 Ok(Self {
                     backend: ServerBackend::Lsm(store),
                     config,
+                    runtime,
                 })
             }
             (DatabaseSchema::Normalized, Some(dsn)) => {
@@ -721,6 +915,7 @@ impl ControlServer {
                 Ok(Self {
                     backend: ServerBackend::NormalizedPostgres(NormalizedPostgresStore::new(dsn)),
                     config,
+                    runtime,
                 })
             }
             (DatabaseSchema::Jsonb, Some(dsn)) => {
@@ -730,6 +925,7 @@ impl ControlServer {
                 Ok(Self {
                     backend: ServerBackend::Legacy(actor),
                     config,
+                    runtime,
                 })
             }
             (_, None) if require_database => {
@@ -755,7 +951,74 @@ impl ControlServer {
                 Ok(Self {
                     backend: ServerBackend::Legacy(actor),
                     config,
+                    runtime,
                 })
+            }
+        }
+    }
+
+    async fn run_reaper_tick(&self, now_unix_ms: u64) {
+        let audit_cutoff = self
+            .config
+            .retention_audit_ms
+            .map(|window| now_unix_ms.saturating_sub(window));
+        let ops_cutoff = self
+            .config
+            .retention_ops_ms
+            .map(|window| now_unix_ms.saturating_sub(window));
+        match &self.backend {
+            ServerBackend::NormalizedPostgres(store) => {
+                match store.reconcile_autopause_async(now_unix_ms).await {
+                    Ok(ops) => notify_operations(&self.runtime, &ops),
+                    Err(error) => {
+                        eprintln!("mabox-control-server autopause reaper error: {error}");
+                    }
+                }
+                match store.reconcile_expired_leases_async(now_unix_ms).await {
+                    Ok(ops) => notify_operations(&self.runtime, &ops),
+                    Err(error) => {
+                        eprintln!("mabox-control-server lease reaper error: {error}");
+                    }
+                }
+                if (audit_cutoff.is_some() || ops_cutoff.is_some())
+                    && let Err(error) = store
+                        .prune_history_async(audit_cutoff, ops_cutoff, DEFAULT_PRUNE_BATCH_ROWS)
+                        .await
+                {
+                    eprintln!("mabox-control-server retention pruner error: {error}");
+                }
+            }
+            ServerBackend::Lsm(store) => {
+                match store.reconcile_autopause(now_unix_ms) {
+                    Ok(ops) => notify_operations(&self.runtime, &ops),
+                    Err(error) => {
+                        eprintln!("mabox-control-server autopause reaper error: {error}");
+                    }
+                }
+                match store.reconcile_expired_leases(now_unix_ms) {
+                    Ok(ops) => notify_operations(&self.runtime, &ops),
+                    Err(error) => {
+                        eprintln!("mabox-control-server lease reaper error: {error}");
+                    }
+                }
+                if (audit_cutoff.is_some() || ops_cutoff.is_some())
+                    && let Err(error) = store.prune_history(
+                        audit_cutoff,
+                        ops_cutoff,
+                        usize::try_from(DEFAULT_PRUNE_BATCH_ROWS).unwrap_or(1_000),
+                    )
+                {
+                    eprintln!("mabox-control-server retention pruner error: {error}");
+                }
+            }
+            ServerBackend::Legacy(actor) => {
+                let body = format!("{{\"now_unix_ms\":{now_unix_ms}}}").into_bytes();
+                let _ = actor
+                    .dispatch_async("POST", "/v1/autopause/reconcile", body.clone())
+                    .await;
+                let _ = actor
+                    .dispatch_async("POST", "/v1/leases/reconcile", body)
+                    .await;
             }
         }
     }
@@ -779,10 +1042,11 @@ impl ControlServer {
         }
         match &self.backend {
             ServerBackend::NormalizedPostgres(store) => {
-                dispatch_normalized_async(store, &self.config, method, path, body).await
+                dispatch_normalized_async(store, &self.config, &self.runtime, method, path, body)
+                    .await
             }
             ServerBackend::Lsm(store) => {
-                dispatch_lsm_async(store, &self.config, method, path, body).await
+                dispatch_lsm_async(store, &self.config, &self.runtime, method, path, body).await
             }
             ServerBackend::Legacy(actor) => actor.dispatch_async(method, path, body.to_vec()).await,
         }
@@ -811,11 +1075,14 @@ impl ControlServer {
             return HttpResponse::error(401, "invalid control API token");
         }
         match &self.backend {
-            ServerBackend::Lsm(store) => dispatch_lsm_sync(store, &self.config, method, path, body),
+            ServerBackend::Lsm(store) => {
+                dispatch_lsm_sync(store, &self.config, &self.runtime, method, path, body)
+            }
             ServerBackend::Legacy(actor) => actor.dispatch_blocking(method, path, body.to_vec()),
             ServerBackend::NormalizedPostgres(store) => {
                 let store = store.clone();
                 let config = self.config.clone();
+                let runtime = Arc::clone(&self.runtime);
                 let method = method.to_owned();
                 let path = path.to_owned();
                 let body = body.to_vec();
@@ -824,13 +1091,21 @@ impl ControlServer {
                     .build()
                 {
                     Ok(rt) => rt.block_on(dispatch_normalized_async(
-                        &store, &config, &method, &path, &body,
+                        &store, &config, &runtime, &method, &path, &body,
                     )),
                     Err(error) => {
                         HttpResponse::error(500, format!("failed to build runtime: {error}"))
                     }
                 }
             }
+        }
+    }
+}
+
+fn notify_operations(runtime: &ServerRuntime, operations: &[mabox_control::OperationRef]) {
+    for op in operations {
+        if let Some(node) = &op.sandbox.assigned_node {
+            runtime.notify_node(node.as_str());
         }
     }
 }
@@ -845,6 +1120,7 @@ fn derive_lsm_dir(state_path: &Path) -> PathBuf {
 async fn dispatch_normalized_async(
     store: &NormalizedPostgresStore,
     config: &ServerConfig,
+    runtime: &ServerRuntime,
     method: &str,
     path: &str,
     body: &[u8],
@@ -899,15 +1175,18 @@ async fn dispatch_normalized_async(
         ("POST", "/v1/autopause/reconcile") => {
             match serde_json::from_slice::<AutopauseDueRequest>(body) {
                 Ok(req) => match store.reconcile_autopause_async(req.now_unix_ms).await {
-                    Ok(operations) => HttpResponse::json(
-                        200,
-                        OperationsView {
-                            operations: operations
-                                .iter()
-                                .map(OperationView::from_operation)
-                                .collect(),
-                        },
-                    ),
+                    Ok(operations) => {
+                        notify_operations(runtime, &operations);
+                        HttpResponse::json(
+                            200,
+                            OperationsView {
+                                operations: operations
+                                    .iter()
+                                    .map(OperationView::from_operation)
+                                    .collect(),
+                            },
+                        )
+                    }
                     Err(error) => error_response(error),
                 },
                 Err(error) => HttpResponse::error(
@@ -916,8 +1195,44 @@ async fn dispatch_normalized_async(
                 ),
             }
         }
+        ("POST", "/v1/leases/reconcile") => {
+            match serde_json::from_slice::<AutopauseDueRequest>(body) {
+                Ok(req) => match store.reconcile_expired_leases_async(req.now_unix_ms).await {
+                    Ok(operations) => {
+                        notify_operations(runtime, &operations);
+                        HttpResponse::json(
+                            200,
+                            OperationsView {
+                                operations: operations
+                                    .iter()
+                                    .map(OperationView::from_operation)
+                                    .collect(),
+                            },
+                        )
+                    }
+                    Err(error) => error_response(error),
+                },
+                Err(error) => {
+                    HttpResponse::error(400, format!("invalid lease reconcile request: {error}"))
+                }
+            }
+        }
+        ("POST", "/v1/maintenance/prune") => match serde_json::from_slice::<PruneRequest>(body) {
+            Ok(req) => match store
+                .prune_history_async(
+                    req.audit_before_unix_ms,
+                    req.ops_before_unix_ms,
+                    req.max_rows.unwrap_or(DEFAULT_PRUNE_BATCH_ROWS),
+                )
+                .await
+            {
+                Ok(stats) => HttpResponse::json(200, stats),
+                Err(error) => error_response(ControlError::Store(error)),
+            },
+            Err(error) => HttpResponse::error(400, format!("invalid prune request: {error}")),
+        },
         ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
-            Ok(command) => match command_normalized_async(store, config, command).await {
+            Ok(command) => match command_normalized_async(store, config, runtime, command).await {
                 Ok(response) => response,
                 Err(error) => error_response(error),
             },
@@ -926,7 +1241,7 @@ async fn dispatch_normalized_async(
         ("POST", "/v1/exec") => match serde_json::from_slice::<ExecRequestBody>(body) {
             Ok(req) => {
                 let command = exec_body_to_command(req);
-                match command_normalized_async(store, config, command).await {
+                match command_normalized_async(store, config, runtime, command).await {
                     Ok(response) => response,
                     Err(error) => error_response(error),
                 }
@@ -968,7 +1283,7 @@ async fn dispatch_normalized_async(
                 if !config.node_token_valid(req.registration_token.as_deref()) {
                     return HttpResponse::error(401, "invalid node registration token");
                 }
-                match poll_normalized_async(store, req).await {
+                match poll_normalized_async(store, config, runtime, req).await {
                     Ok((commands, execs)) => HttpResponse::json(
                         200,
                         PollView {
@@ -1003,23 +1318,28 @@ async fn dispatch_normalized_async(
 async fn command_normalized_async(
     store: &NormalizedPostgresStore,
     config: &ServerConfig,
+    runtime: &ServerRuntime,
     command: CommandRequest,
 ) -> Result<HttpResponse, ControlError> {
     match command {
         CommandRequest::Create {
             tenant,
             sandbox,
-            spec,
+            mut spec,
             policy,
             idempotency_key,
             now_unix_ms,
         } => {
-            config.validate_create_spec(&spec)?;
-            let policy = if policy == SandboxPolicy::default() {
+            let mut policy = if policy == SandboxPolicy::default() {
                 spec.policy.clone()
             } else {
                 policy
             };
+            config.apply_defaults_and_validate_create(&mut spec, &mut policy)?;
+            if config.max_sandboxes_per_tenant.is_some() {
+                let active = store.active_sandbox_count_async(&tenant).await?;
+                config.check_tenant_quota(&tenant, active)?;
+            }
             let request = CreateRequest {
                 key: make_key(&tenant, &sandbox)?,
                 spec: spec.to_spec()?,
@@ -1051,15 +1371,19 @@ async fn command_normalized_async(
             node_id,
             expected_revision,
             idempotency_key,
-        } => store
-            .assign_node_async(
-                &make_key(&tenant, &sandbox)?,
-                &NodeId::new(node_id)?,
-                expected_revision,
-                &IdempotencyKey::new(idempotency_key)?,
-            )
-            .await
-            .map(|cmd| HttpResponse::json(200, &cmd)),
+        } => {
+            let node = NodeId::new(node_id)?;
+            let cmd = store
+                .assign_node_async(
+                    &make_key(&tenant, &sandbox)?,
+                    &node,
+                    expected_revision,
+                    &IdempotencyKey::new(idempotency_key)?,
+                )
+                .await?;
+            runtime.notify_node(node.as_str());
+            Ok(HttpResponse::json(200, &cmd))
+        }
         CommandRequest::Pause {
             tenant,
             sandbox,
@@ -1073,64 +1397,83 @@ async fn command_normalized_async(
             expected_revision,
             idempotency_key,
             checkpoint_id,
-        } => store
-            .request_node_command_async(
-                &make_key(&tenant, &sandbox)?,
-                expected_revision,
-                &IdempotencyKey::new(idempotency_key)?,
-                OperationKind::Snapshot,
-                DesiredState::Paused,
-                &NodeCommandKind::Snapshot { checkpoint_id },
-            )
-            .await
-            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
+        } => {
+            let op = store
+                .request_node_command_async(
+                    &make_key(&tenant, &sandbox)?,
+                    expected_revision,
+                    &IdempotencyKey::new(idempotency_key)?,
+                    OperationKind::Snapshot,
+                    DesiredState::Paused,
+                    &NodeCommandKind::Snapshot { checkpoint_id },
+                )
+                .await?;
+            if let Some(node) = &op.sandbox.assigned_node {
+                runtime.notify_node(node.as_str());
+            }
+            Ok(HttpResponse::json(200, OperationView::from_operation(&op)))
+        }
         CommandRequest::Restore {
             tenant,
             sandbox,
             node_id,
             expected_revision,
             idempotency_key,
-        } => store
-            .restore_async(
-                &make_key(&tenant, &sandbox)?,
-                &NodeId::new(node_id)?,
-                expected_revision,
-                &IdempotencyKey::new(idempotency_key)?,
-            )
-            .await
-            .map(|cmd| HttpResponse::json(200, &cmd)),
+        } => {
+            let node = NodeId::new(node_id)?;
+            let cmd = store
+                .restore_async(
+                    &make_key(&tenant, &sandbox)?,
+                    &node,
+                    expected_revision,
+                    &IdempotencyKey::new(idempotency_key)?,
+                )
+                .await?;
+            runtime.notify_node(node.as_str());
+            Ok(HttpResponse::json(200, &cmd))
+        }
         CommandRequest::Resume {
             tenant,
             sandbox,
             expected_revision,
             idempotency_key,
-        } => store
-            .request_node_command_async(
-                &make_key(&tenant, &sandbox)?,
-                expected_revision,
-                &IdempotencyKey::new(idempotency_key)?,
-                OperationKind::Resume,
-                DesiredState::Running,
-                &NodeCommandKind::Resume,
-            )
-            .await
-            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
+        } => {
+            let op = store
+                .request_node_command_async(
+                    &make_key(&tenant, &sandbox)?,
+                    expected_revision,
+                    &IdempotencyKey::new(idempotency_key)?,
+                    OperationKind::Resume,
+                    DesiredState::Running,
+                    &NodeCommandKind::Resume,
+                )
+                .await?;
+            if let Some(node) = &op.sandbox.assigned_node {
+                runtime.notify_node(node.as_str());
+            }
+            Ok(HttpResponse::json(200, OperationView::from_operation(&op)))
+        }
         CommandRequest::Destroy {
             tenant,
             sandbox,
             expected_revision,
             idempotency_key,
-        } => store
-            .request_node_command_async(
-                &make_key(&tenant, &sandbox)?,
-                expected_revision,
-                &IdempotencyKey::new(idempotency_key)?,
-                OperationKind::Destroy,
-                DesiredState::Stopped,
-                &NodeCommandKind::Destroy,
-            )
-            .await
-            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
+        } => {
+            let op = store
+                .request_node_command_async(
+                    &make_key(&tenant, &sandbox)?,
+                    expected_revision,
+                    &IdempotencyKey::new(idempotency_key)?,
+                    OperationKind::Destroy,
+                    DesiredState::Stopped,
+                    &NodeCommandKind::Destroy,
+                )
+                .await?;
+            if let Some(node) = &op.sandbox.assigned_node {
+                runtime.notify_node(node.as_str());
+            }
+            Ok(HttpResponse::json(200, OperationView::from_operation(&op)))
+        }
         CommandRequest::RenewLease {
             tenant,
             sandbox,
@@ -1153,15 +1496,21 @@ async fn command_normalized_async(
             child_sandbox,
             idempotency_key,
             now_unix_ms,
-        } => store
-            .fork_async(
-                &make_key(&source_tenant, &source_sandbox)?,
-                &make_key(&child_tenant, &child_sandbox)?,
-                &IdempotencyKey::new(idempotency_key)?,
-                now_unix_ms,
-            )
-            .await
-            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
+        } => {
+            if config.max_sandboxes_per_tenant.is_some() {
+                let active = store.active_sandbox_count_async(&child_tenant).await?;
+                config.check_tenant_quota(&child_tenant, active)?;
+            }
+            store
+                .fork_async(
+                    &make_key(&source_tenant, &source_sandbox)?,
+                    &make_key(&child_tenant, &child_sandbox)?,
+                    &IdempotencyKey::new(idempotency_key)?,
+                    now_unix_ms,
+                )
+                .await
+                .map(|op| HttpResponse::json(200, OperationView::from_operation(&op)))
+        }
         CommandRequest::Get { tenant, sandbox } => store
             .get_public_sandbox_async(&make_key(&tenant, &sandbox)?)
             .await
@@ -1175,25 +1524,35 @@ async fn command_normalized_async(
             program,
             args,
             cwd,
-        } => store
-            .exec_async(
-                &make_key(&tenant, &sandbox)?,
-                expected_revision,
-                &IdempotencyKey::new(idempotency_key)?,
-                &ExecRequest {
-                    request_id,
-                    program,
-                    args,
-                    cwd,
-                },
-            )
-            .await
-            .map(|op| HttpResponse::json(200, ExecOperationView::from_operation(&op))),
+        } => {
+            let op = store
+                .exec_async(
+                    &make_key(&tenant, &sandbox)?,
+                    expected_revision,
+                    &IdempotencyKey::new(idempotency_key)?,
+                    &ExecRequest {
+                        request_id,
+                        program,
+                        args,
+                        cwd,
+                    },
+                )
+                .await?;
+            if let Some(node) = &op.sandbox.assigned_node {
+                runtime.notify_node(node.as_str());
+            }
+            Ok(HttpResponse::json(
+                200,
+                ExecOperationView::from_operation(&op),
+            ))
+        }
     }
 }
 
 async fn poll_normalized_async(
     store: &NormalizedPostgresStore,
+    config: &ServerConfig,
+    runtime: &ServerRuntime,
     req: NodePollRequest,
 ) -> Result<
     (
@@ -1203,16 +1562,41 @@ async fn poll_normalized_async(
     ControlError,
 > {
     let node = NodeId::new(req.node_id)?;
-    store
-        .heartbeat_async(
-            &node,
-            req.capacity_cpu,
-            req.capacity_memory_mib,
-            req.now_unix_ms,
-        )
-        .await?;
+    if runtime.should_persist_heartbeat(
+        node.as_str(),
+        req.capacity_cpu,
+        req.capacity_memory_mib,
+        req.now_unix_ms,
+        req.restarted,
+        config.heartbeat_write_interval_ms,
+    ) {
+        store
+            .heartbeat_async(
+                &node,
+                req.capacity_cpu,
+                req.capacity_memory_mib,
+                req.now_unix_ms,
+            )
+            .await?;
+    }
     if req.restarted {
         store.reconcile_node_restart_async(&node).await?;
+    }
+    let wait_ms = req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS);
+    if wait_ms == 0 {
+        return store.pending_dispatches_async(&node).await;
+    }
+    let notify = runtime.node_notifier(node.as_str());
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    let (commands, execs) = store.pending_dispatches_async(&node).await?;
+    if !commands.is_empty() || !execs.is_empty() {
+        return Ok((commands, execs));
+    }
+    tokio::select! {
+        () = notified => {}
+        () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
     }
     store.pending_dispatches_async(&node).await
 }
@@ -1220,30 +1604,109 @@ async fn poll_normalized_async(
 async fn dispatch_lsm_async(
     store: &LsmStore,
     config: &ServerConfig,
+    runtime: &Arc<ServerRuntime>,
     method: &str,
     path: &str,
     body: &[u8],
 ) -> HttpResponse {
+    if method == "POST" && path == "/v1/node/poll" {
+        return poll_lsm_async(store, config, runtime, body).await;
+    }
     // Pure in-memory wait-free papaya reads and buffered WAL writes execute
     // directly inline in microseconds; fsync-heavy durability modes offload to
     // Tokio's blocking pool so reactor worker threads stay responsive.
     if method == "GET" || store.durability() == LsmDurability::Buffered {
-        return dispatch_lsm_sync(store, config, method, path, body);
+        return dispatch_lsm_sync(store, config, runtime, method, path, body);
     }
     let store = store.clone();
     let config = config.clone();
+    let runtime = Arc::clone(runtime);
     let method = method.to_owned();
     let path = path.to_owned();
     let body = body.to_vec();
-    tokio::task::spawn_blocking(move || dispatch_lsm_sync(&store, &config, &method, &path, &body))
-        .await
-        .unwrap_or_else(|error| HttpResponse::error(500, format!("LSM task failed: {error}")))
+    tokio::task::spawn_blocking(move || {
+        dispatch_lsm_sync(&store, &config, &runtime, &method, &path, &body)
+    })
+    .await
+    .unwrap_or_else(|error| HttpResponse::error(500, format!("LSM task failed: {error}")))
+}
+
+async fn poll_lsm_async(
+    store: &LsmStore,
+    config: &ServerConfig,
+    runtime: &ServerRuntime,
+    body: &[u8],
+) -> HttpResponse {
+    let req = match serde_json::from_slice::<NodePollRequest>(body) {
+        Ok(req) => req,
+        Err(error) => return HttpResponse::error(400, format!("invalid node poll: {error}")),
+    };
+    if !config.node_token_valid(req.registration_token.as_deref()) {
+        return HttpResponse::error(401, "invalid node registration token");
+    }
+    let node = match NodeId::new(req.node_id) {
+        Ok(node) => node,
+        Err(error) => return error_response(error),
+    };
+    if runtime.should_persist_heartbeat(
+        node.as_str(),
+        req.capacity_cpu,
+        req.capacity_memory_mib,
+        req.now_unix_ms,
+        req.restarted,
+        config.heartbeat_write_interval_ms,
+    ) && let Err(error) = store.heartbeat(
+        &node,
+        req.capacity_cpu,
+        req.capacity_memory_mib,
+        req.now_unix_ms,
+    ) {
+        return error_response(error);
+    }
+    if req.restarted
+        && let Err(error) = store.reconcile_node_restart(&node)
+    {
+        return error_response(error);
+    }
+    let wait_ms = req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS);
+    let result = if wait_ms == 0 {
+        store.pending_dispatches(&node)
+    } else {
+        let notify = runtime.node_notifier(node.as_str());
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        match store.pending_dispatches(&node) {
+            Ok((commands, execs)) if !commands.is_empty() || !execs.is_empty() => {
+                Ok((commands, execs))
+            }
+            Ok(_) => {
+                tokio::select! {
+                    () = notified => {}
+                    () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                }
+                store.pending_dispatches(&node)
+            }
+            Err(error) => Err(error),
+        }
+    };
+    match result {
+        Ok((commands, execs)) => HttpResponse::json(
+            200,
+            PollView {
+                commands: &commands,
+                execs: &execs,
+            },
+        ),
+        Err(error) => error_response(error),
+    }
 }
 
 #[allow(clippy::too_many_lines)]
 fn dispatch_lsm_sync(
     store: &LsmStore,
     config: &ServerConfig,
+    runtime: &ServerRuntime,
     method: &str,
     path: &str,
     body: &[u8],
@@ -1295,15 +1758,18 @@ fn dispatch_lsm_sync(
         ("POST", "/v1/autopause/reconcile") => {
             match serde_json::from_slice::<AutopauseDueRequest>(body) {
                 Ok(req) => match store.reconcile_autopause(req.now_unix_ms) {
-                    Ok(operations) => HttpResponse::json(
-                        200,
-                        OperationsView {
-                            operations: operations
-                                .iter()
-                                .map(OperationView::from_operation)
-                                .collect(),
-                        },
-                    ),
+                    Ok(operations) => {
+                        notify_operations(runtime, &operations);
+                        HttpResponse::json(
+                            200,
+                            OperationsView {
+                                operations: operations
+                                    .iter()
+                                    .map(OperationView::from_operation)
+                                    .collect(),
+                            },
+                        )
+                    }
                     Err(error) => error_response(error),
                 },
                 Err(error) => HttpResponse::error(
@@ -1312,15 +1778,48 @@ fn dispatch_lsm_sync(
                 ),
             }
         }
+        ("POST", "/v1/leases/reconcile") => {
+            match serde_json::from_slice::<AutopauseDueRequest>(body) {
+                Ok(req) => match store.reconcile_expired_leases(req.now_unix_ms) {
+                    Ok(operations) => {
+                        notify_operations(runtime, &operations);
+                        HttpResponse::json(
+                            200,
+                            OperationsView {
+                                operations: operations
+                                    .iter()
+                                    .map(OperationView::from_operation)
+                                    .collect(),
+                            },
+                        )
+                    }
+                    Err(error) => error_response(error),
+                },
+                Err(error) => {
+                    HttpResponse::error(400, format!("invalid lease reconcile request: {error}"))
+                }
+            }
+        }
+        ("POST", "/v1/maintenance/prune") => match serde_json::from_slice::<PruneRequest>(body) {
+            Ok(req) => match store.prune_history(
+                req.audit_before_unix_ms,
+                req.ops_before_unix_ms,
+                usize::try_from(req.max_rows.unwrap_or(DEFAULT_PRUNE_BATCH_ROWS)).unwrap_or(1_000),
+            ) {
+                Ok(stats) => HttpResponse::json(200, stats),
+                Err(error) => error_response(ControlError::Store(error)),
+            },
+            Err(error) => HttpResponse::error(400, format!("invalid prune request: {error}")),
+        },
         ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
-            Ok(command) => match command_lsm(store, config, command) {
+            Ok(command) => match command_lsm(store, config, runtime, command) {
                 Ok(response) => response,
                 Err(error) => error_response(error),
             },
             Err(error) => HttpResponse::error(400, format!("invalid command: {error}")),
         },
         ("POST", "/v1/exec") => match serde_json::from_slice::<ExecRequestBody>(body) {
-            Ok(req) => match command_lsm(store, config, exec_body_to_command(req)) {
+            Ok(req) => match command_lsm(store, config, runtime, exec_body_to_command(req)) {
                 Ok(response) => response,
                 Err(error) => error_response(error),
             },
@@ -1363,12 +1862,21 @@ fn dispatch_lsm_sync(
                 }
                 let result = (|| -> Result<_, ControlError> {
                     let node = NodeId::new(req.node_id)?;
-                    store.heartbeat(
-                        &node,
+                    if runtime.should_persist_heartbeat(
+                        node.as_str(),
                         req.capacity_cpu,
                         req.capacity_memory_mib,
                         req.now_unix_ms,
-                    )?;
+                        req.restarted,
+                        config.heartbeat_write_interval_ms,
+                    ) {
+                        store.heartbeat(
+                            &node,
+                            req.capacity_cpu,
+                            req.capacity_memory_mib,
+                            req.now_unix_ms,
+                        )?;
+                    }
                     if req.restarted {
                         store.reconcile_node_restart(&node)?;
                     }
@@ -1409,23 +1917,27 @@ fn dispatch_lsm_sync(
 fn command_lsm(
     store: &LsmStore,
     config: &ServerConfig,
+    runtime: &ServerRuntime,
     command: CommandRequest,
 ) -> Result<HttpResponse, ControlError> {
     match command {
         CommandRequest::Create {
             tenant,
             sandbox,
-            spec,
+            mut spec,
             policy,
             idempotency_key,
             now_unix_ms,
         } => {
-            config.validate_create_spec(&spec)?;
-            let policy = if policy == SandboxPolicy::default() {
+            let mut policy = if policy == SandboxPolicy::default() {
                 spec.policy.clone()
             } else {
                 policy
             };
+            config.apply_defaults_and_validate_create(&mut spec, &mut policy)?;
+            if config.max_sandboxes_per_tenant.is_some() {
+                config.check_tenant_quota(&tenant, store.active_sandbox_count(&tenant))?;
+            }
             let request = CreateRequest {
                 key: make_key(&tenant, &sandbox)?,
                 spec: spec.to_spec()?,
@@ -1455,14 +1967,17 @@ fn command_lsm(
             node_id,
             expected_revision,
             idempotency_key,
-        } => store
-            .assign_node(
+        } => {
+            let node = NodeId::new(node_id)?;
+            let cmd = store.assign_node(
                 &make_key(&tenant, &sandbox)?,
-                &NodeId::new(node_id)?,
+                &node,
                 expected_revision,
                 &IdempotencyKey::new(idempotency_key)?,
-            )
-            .map(|cmd| HttpResponse::json(200, &cmd)),
+            )?;
+            runtime.notify_node(node.as_str());
+            Ok(HttpResponse::json(200, &cmd))
+        }
         CommandRequest::Pause {
             tenant,
             sandbox,
@@ -1476,60 +1991,75 @@ fn command_lsm(
             expected_revision,
             idempotency_key,
             checkpoint_id,
-        } => store
-            .request_node_command(
+        } => {
+            let op = store.request_node_command(
                 &make_key(&tenant, &sandbox)?,
                 expected_revision,
                 &IdempotencyKey::new(idempotency_key)?,
                 OperationKind::Snapshot,
                 DesiredState::Paused,
                 &NodeCommandKind::Snapshot { checkpoint_id },
-            )
-            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
+            )?;
+            if let Some(node) = &op.sandbox.assigned_node {
+                runtime.notify_node(node.as_str());
+            }
+            Ok(HttpResponse::json(200, OperationView::from_operation(&op)))
+        }
         CommandRequest::Restore {
             tenant,
             sandbox,
             node_id,
             expected_revision,
             idempotency_key,
-        } => store
-            .restore(
+        } => {
+            let node = NodeId::new(node_id)?;
+            let cmd = store.restore(
                 &make_key(&tenant, &sandbox)?,
-                &NodeId::new(node_id)?,
+                &node,
                 expected_revision,
                 &IdempotencyKey::new(idempotency_key)?,
-            )
-            .map(|cmd| HttpResponse::json(200, &cmd)),
+            )?;
+            runtime.notify_node(node.as_str());
+            Ok(HttpResponse::json(200, &cmd))
+        }
         CommandRequest::Resume {
             tenant,
             sandbox,
             expected_revision,
             idempotency_key,
-        } => store
-            .request_node_command(
+        } => {
+            let op = store.request_node_command(
                 &make_key(&tenant, &sandbox)?,
                 expected_revision,
                 &IdempotencyKey::new(idempotency_key)?,
                 OperationKind::Resume,
                 DesiredState::Running,
                 &NodeCommandKind::Resume,
-            )
-            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
+            )?;
+            if let Some(node) = &op.sandbox.assigned_node {
+                runtime.notify_node(node.as_str());
+            }
+            Ok(HttpResponse::json(200, OperationView::from_operation(&op)))
+        }
         CommandRequest::Destroy {
             tenant,
             sandbox,
             expected_revision,
             idempotency_key,
-        } => store
-            .request_node_command(
+        } => {
+            let op = store.request_node_command(
                 &make_key(&tenant, &sandbox)?,
                 expected_revision,
                 &IdempotencyKey::new(idempotency_key)?,
                 OperationKind::Destroy,
                 DesiredState::Stopped,
                 &NodeCommandKind::Destroy,
-            )
-            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
+            )?;
+            if let Some(node) = &op.sandbox.assigned_node {
+                runtime.notify_node(node.as_str());
+            }
+            Ok(HttpResponse::json(200, OperationView::from_operation(&op)))
+        }
         CommandRequest::RenewLease {
             tenant,
             sandbox,
@@ -1551,14 +2081,20 @@ fn command_lsm(
             child_sandbox,
             idempotency_key,
             now_unix_ms,
-        } => store
-            .fork(
-                &make_key(&source_tenant, &source_sandbox)?,
-                &make_key(&child_tenant, &child_sandbox)?,
-                &IdempotencyKey::new(idempotency_key)?,
-                now_unix_ms,
-            )
-            .map(|op| HttpResponse::json(200, OperationView::from_operation(&op))),
+        } => {
+            if config.max_sandboxes_per_tenant.is_some() {
+                config
+                    .check_tenant_quota(&child_tenant, store.active_sandbox_count(&child_tenant))?;
+            }
+            store
+                .fork(
+                    &make_key(&source_tenant, &source_sandbox)?,
+                    &make_key(&child_tenant, &child_sandbox)?,
+                    &IdempotencyKey::new(idempotency_key)?,
+                    now_unix_ms,
+                )
+                .map(|op| HttpResponse::json(200, OperationView::from_operation(&op)))
+        }
         CommandRequest::Get { tenant, sandbox } => store
             .get_public_sandbox(&make_key(&tenant, &sandbox)?)
             .map(|record| HttpResponse::json(200, RecordView::from_record(&record))),
@@ -1571,8 +2107,8 @@ fn command_lsm(
             program,
             args,
             cwd,
-        } => store
-            .exec(
+        } => {
+            let op = store.exec(
                 &make_key(&tenant, &sandbox)?,
                 expected_revision,
                 &IdempotencyKey::new(idempotency_key)?,
@@ -1582,8 +2118,15 @@ fn command_lsm(
                     args,
                     cwd,
                 },
-            )
-            .map(|op| HttpResponse::json(200, ExecOperationView::from_operation(&op))),
+            )?;
+            if let Some(node) = &op.sandbox.assigned_node {
+                runtime.notify_node(node.as_str());
+            }
+            Ok(HttpResponse::json(
+                200,
+                ExecOperationView::from_operation(&op),
+            ))
+        }
     }
 }
 
@@ -1659,6 +2202,31 @@ impl LegacyWorker {
                     ),
                 }
             }
+            ("POST", "/v1/leases/reconcile") => {
+                match serde_json::from_slice::<AutopauseDueRequest>(body) {
+                    Ok(request) => match self.plane.reconcile_expired_leases(request.now_unix_ms) {
+                        Ok(operations) => HttpResponse::json(
+                            200,
+                            OperationsView {
+                                operations: operations
+                                    .iter()
+                                    .map(OperationView::from_operation)
+                                    .collect(),
+                            },
+                        ),
+                        Err(error) => error_response(error),
+                    },
+                    Err(error) => HttpResponse::error(
+                        400,
+                        format!("invalid lease reconcile request: {error}"),
+                    ),
+                }
+            }
+            ("POST", "/v1/maintenance/prune") => match serde_json::from_slice::<PruneRequest>(body)
+            {
+                Ok(_) => HttpResponse::json(200, PruneStats::default()),
+                Err(error) => HttpResponse::error(400, format!("invalid prune request: {error}")),
+            },
             ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
                 Ok(command) => match self.command_result(command) {
                     Ok(response) => response,
@@ -1776,17 +2344,22 @@ impl LegacyWorker {
             CommandRequest::Create {
                 tenant,
                 sandbox,
-                spec,
+                mut spec,
                 policy,
                 idempotency_key,
                 now_unix_ms,
             } => {
-                self.config.validate_create_spec(&spec)?;
-                let policy = if policy == SandboxPolicy::default() {
+                let mut policy = if policy == SandboxPolicy::default() {
                     spec.policy.clone()
                 } else {
                     policy
                 };
+                self.config
+                    .apply_defaults_and_validate_create(&mut spec, &mut policy)?;
+                if self.config.max_sandboxes_per_tenant.is_some() {
+                    let active = self.plane.active_sandbox_count(&tenant)?;
+                    self.config.check_tenant_quota(&tenant, active)?;
+                }
                 self.plane
                     .create_with_policy(
                         CreateRequest {
@@ -1921,17 +2494,22 @@ impl LegacyWorker {
                 child_sandbox,
                 idempotency_key,
                 now_unix_ms,
-            } => self
-                .plane
-                .fork(
-                    &make_key(&source_tenant, &source_sandbox)?,
-                    make_key(&child_tenant, &child_sandbox)?,
-                    IdempotencyKey::new(idempotency_key)?,
-                    now_unix_ms,
-                )
-                .map(|operation| {
-                    HttpResponse::json(200, OperationView::from_operation(&operation))
-                }),
+            } => {
+                if self.config.max_sandboxes_per_tenant.is_some() {
+                    let active = self.plane.active_sandbox_count(&child_tenant)?;
+                    self.config.check_tenant_quota(&child_tenant, active)?;
+                }
+                self.plane
+                    .fork(
+                        &make_key(&source_tenant, &source_sandbox)?,
+                        make_key(&child_tenant, &child_sandbox)?,
+                        IdempotencyKey::new(idempotency_key)?,
+                        now_unix_ms,
+                    )
+                    .map(|operation| {
+                        HttpResponse::json(200, OperationView::from_operation(&operation))
+                    })
+            }
             CommandRequest::Get { tenant, sandbox } => self
                 .plane
                 .get(&make_key(&tenant, &sandbox)?)
@@ -2195,6 +2773,19 @@ async fn handle_hyper_request(
 }
 
 async fn serve_on_listener(server: Arc<ControlServer>, listener: TcpListener) -> io::Result<()> {
+    if server.config.reaper_interval_ms > 0 {
+        let reaper_server = Arc::clone(&server);
+        let interval_ms = server.config.reaper_interval_ms;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                reaper_server.run_reaper_tick(unix_now_ms()).await;
+            }
+        });
+    }
     loop {
         let (stream, _) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
@@ -2667,5 +3258,260 @@ mod tests {
             buf.extend_from_slice(&chunk[..n]);
         }
         (status, buf[header_end..header_end + content_len].to_vec())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn cost_guardrails_enforce_ceilings_defaults_and_tenant_quotas() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let state_path = std::env::temp_dir().join(format!(
+            "mabox-quota-lsm-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let lsm_dir = super::derive_lsm_dir(&state_path);
+        let mut config = super::ServerConfig::from_mode(false, None);
+        config.max_vcpu = Some(2);
+        config.max_memory_mib = Some(512);
+        config.max_hard_ttl_ms = Some(60_000);
+        config.default_hard_ttl_ms = Some(30_000);
+        config.default_autopause_idle_ttl_ms = Some(10_000);
+        config.max_sandboxes_per_tenant = Some(1);
+        let server = ControlServer::build_with_config(
+            state_path,
+            Some(lsm_dir.clone()),
+            None,
+            DatabaseSchema::Lsm,
+            false,
+            config,
+        )
+        .expect("lsm quota server");
+
+        // Reject excessive vCPU.
+        let too_big_cpu = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-quota",
+            "sandbox": "sb-big-cpu",
+            "spec": NodeSpec {
+                image_ref: "/rootfs.ext4".into(),
+                vcpu_count: 4,
+                memory_mib: 256,
+                hard_ttl_ms: None,
+                lease_ttl_ms: None,
+                renewal_window_ms: 1_000,
+                policy: SandboxPolicy::default(),
+            },
+            "idempotency_key": "idem-big-cpu",
+            "now_unix_ms": 1_000,
+        }))
+        .expect("json");
+        let resp = server
+            .dispatch_async("POST", "/v1/command", None, &too_big_cpu)
+            .await;
+        assert_eq!(resp.status, 400);
+
+        // First valid create gets default hard TTL and default autopause policy injected.
+        let create_1 = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-quota",
+            "sandbox": "sb-1",
+            "spec": NodeSpec {
+                image_ref: "/rootfs.ext4".into(),
+                vcpu_count: 2,
+                memory_mib: 512,
+                hard_ttl_ms: None,
+                lease_ttl_ms: None,
+                renewal_window_ms: 1_000,
+                policy: SandboxPolicy::default(),
+            },
+            "idempotency_key": "idem-1",
+            "now_unix_ms": 1_000,
+        }))
+        .expect("json");
+        let resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_1)
+            .await;
+        assert_eq!(resp.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json");
+        assert_eq!(body["sandbox"]["lease"]["hard_deadline_unix_ms"], 31_000);
+        assert_eq!(body["sandbox"]["policy"]["autopause"]["enabled"], true);
+        assert_eq!(
+            body["sandbox"]["policy"]["autopause"]["idle_ttl_ms"],
+            10_000
+        );
+
+        // Second sandbox for same tenant hits quota = 1.
+        let create_2 = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-quota",
+            "sandbox": "sb-2",
+            "spec": NodeSpec {
+                image_ref: "/rootfs.ext4".into(),
+                vcpu_count: 1,
+                memory_mib: 256,
+                hard_ttl_ms: Some(15_000),
+                lease_ttl_ms: None,
+                renewal_window_ms: 1_000,
+                policy: SandboxPolicy::default(),
+            },
+            "idempotency_key": "idem-2",
+            "now_unix_ms": 1_000,
+        }))
+        .expect("json");
+        let resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_2)
+            .await;
+        assert_eq!(resp.status, 400);
+        assert!(String::from_utf8_lossy(&resp.body).contains("quota"));
+
+        // Hard-TTL reaper stops sb-1 at t=31_000, freeing the tenant's quota slot!
+        server.run_reaper_tick(31_000).await;
+        let resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_2)
+            .await;
+        assert_eq!(resp.status, 200);
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&lsm_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn long_poll_wakes_immediately_on_assign_and_throttles_heartbeats() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let state_path = std::env::temp_dir().join(format!(
+            "mabox-longpoll-lsm-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let lsm_dir = super::derive_lsm_dir(&state_path);
+        let mut config = super::ServerConfig::from_mode(false, None);
+        config.heartbeat_write_interval_ms = 60_000;
+        let server = Arc::new(
+            ControlServer::build_with_config(
+                state_path,
+                Some(lsm_dir.clone()),
+                None,
+                DatabaseSchema::Lsm,
+                false,
+                config,
+            )
+            .expect("lsm long-poll server"),
+        );
+
+        // Initial poll registers node-lp and persists heartbeat.
+        let poll_initial = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-lp",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": 10_000,
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_initial)
+                .await
+                .status,
+            200
+        );
+
+        // Second poll within throttle window (t=11_000) does NOT rewrite heartbeat timestamp.
+        let poll_throttled = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-lp",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": 11_000,
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_throttled)
+                .await
+                .status,
+            200
+        );
+        let state_resp = server.dispatch_async("GET", "/v1/state", None, &[]).await;
+        let state_json: serde_json::Value =
+            serde_json::from_slice(&state_resp.body).expect("state json");
+        assert_eq!(state_json["nodes"][0]["last_heartbeat_unix_ms"], 10_000);
+
+        // Create sandbox to assign.
+        let create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-lp",
+            "sandbox": "sb-lp",
+            "spec": NodeSpec {
+                image_ref: "/rootfs.ext4".into(),
+                vcpu_count: 1,
+                memory_mib: 256,
+                hard_ttl_ms: None,
+                lease_ttl_ms: None,
+                renewal_window_ms: 1_000,
+                policy: SandboxPolicy::default(),
+            },
+            "idempotency_key": "idem-lp-create",
+            "now_unix_ms": 11_000,
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &create)
+                .await
+                .status,
+            200
+        );
+
+        // Start a 5-second long-poll, then assign after 30 ms and verify instant wakeup!
+        let poll_server = Arc::clone(&server);
+        let started = std::time::Instant::now();
+        let poll_task = tokio::spawn(async move {
+            let long_poll = serde_json::to_vec(&serde_json::json!({
+                "node_id": "node-lp",
+                "capacity_cpu": 4,
+                "capacity_memory_mib": 4096,
+                "now_unix_ms": 12_000,
+                "wait_ms": 5_000,
+            }))
+            .expect("json");
+            poll_server
+                .dispatch_async("POST", "/v1/node/poll", None, &long_poll)
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-lp",
+            "sandbox": "sb-lp",
+            "node_id": "node-lp",
+            "expected_revision": 1,
+            "idempotency_key": "idem-lp-assign",
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &assign)
+                .await
+                .status,
+            200
+        );
+
+        let poll_resp = poll_task.await.expect("poll task");
+        let elapsed = started.elapsed();
+        assert_eq!(poll_resp.status, 200);
+        let poll_json: serde_json::Value =
+            serde_json::from_slice(&poll_resp.body).expect("poll json");
+        assert_eq!(poll_json["commands"].as_array().expect("cmds").len(), 1);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "long-poll should wake immediately on assign, took {elapsed:?}"
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&lsm_dir);
     }
 }

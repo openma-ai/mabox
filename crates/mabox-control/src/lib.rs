@@ -723,6 +723,16 @@ pub struct CreateRequest {
     pub now_unix_ms: u64,
 }
 
+/// Summary of aged historical rows reclaimed by a bounded retention prune pass.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PruneStats {
+    pub audit_events_deleted: u64,
+    pub operations_deleted: u64,
+    pub exec_requests_deleted: u64,
+    pub exec_results_deleted: u64,
+    pub idempotency_keys_deleted: u64,
+}
+
 /// Durable metadata store boundary.
 pub trait ControlStore {
     /// Loads the latest committed state.
@@ -767,6 +777,26 @@ pub trait ControlStore {
             .find(|sandbox| {
                 sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str()
             }))
+    }
+
+    /// Loads active sandboxes whose hard lease deadline has elapsed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when metadata cannot be read.
+    fn expired_leases_due(&self, now_unix_ms: u64) -> Result<Vec<PersistedSandbox>, StoreError> {
+        Ok(self
+            .load()?
+            .normalized()
+            .sandboxes
+            .into_iter()
+            .filter(|sandbox| {
+                !matches!(
+                    sandbox.observed,
+                    SandboxStateWire::Stopped | SandboxStateWire::Failed
+                ) && sandbox.lease.is_hard_expired_at(now_unix_ms)
+            })
+            .collect())
     }
 
     /// Loads running sandboxes whose autopause idle deadline has elapsed and
@@ -3252,6 +3282,161 @@ impl<S: ControlStore> ControlPlane<S> {
             )?);
         }
         Ok(operations)
+    }
+
+    /// Returns active sandboxes whose hard lease deadline has elapsed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store or serialization error when metadata cannot be read.
+    pub fn expired_leases_due(&self, now_unix_ms: u64) -> Result<Vec<SandboxRecord>, ControlError> {
+        self.store
+            .expired_leases_due(now_unix_ms)?
+            .iter()
+            .map(PersistedSandbox::to_public)
+            .collect()
+    }
+
+    /// Reclaims sandboxes whose hard lease deadline has elapsed.
+    ///
+    /// Assigned running/paused sandboxes are converted into idempotent
+    /// `Destroy` commands; unassigned sandboxes are stopped directly so they
+    /// immediately release tenant quotas.
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or persistence error when reclamation fails.
+    pub fn reconcile_expired_leases(
+        &mut self,
+        now_unix_ms: u64,
+    ) -> Result<Vec<OperationRef>, ControlError> {
+        let candidates = self.expired_leases_due(now_unix_ms)?;
+        let mut operations = Vec::new();
+        for sandbox in candidates {
+            let idem_raw = format!("lease-expire-{}-{}", sandbox.key.sandbox, sandbox.revision);
+            let idempotency_key = IdempotencyKey::new(idem_raw)?;
+            if sandbox.assigned_node.is_some()
+                && matches!(
+                    sandbox.observed,
+                    SandboxState::Running | SandboxState::Paused
+                )
+            {
+                match self.destroy(&sandbox.key, sandbox.revision, idempotency_key) {
+                    Ok(op) => operations.push(op),
+                    Err(
+                        ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_),
+                    ) => {}
+                    Err(error) => return Err(error),
+                }
+            } else {
+                let expired = self.expire_unassigned_sandbox(
+                    &sandbox.key,
+                    sandbox.revision,
+                    idempotency_key,
+                )?;
+                if let Some(op) = expired {
+                    operations.push(op);
+                }
+            }
+        }
+        Ok(operations)
+    }
+
+    /// Counts non-terminal (`observed` not `Stopped` or `Failed`) sandboxes
+    /// belonging to `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when metadata cannot be read.
+    pub fn active_sandbox_count(&self, tenant: &str) -> Result<u64, ControlError> {
+        let state = self.store.load()?.normalized();
+        let count = state
+            .sandboxes
+            .iter()
+            .filter(|sandbox| {
+                sandbox.tenant == tenant
+                    && !matches!(
+                        sandbox.observed,
+                        SandboxStateWire::Stopped | SandboxStateWire::Failed
+                    )
+            })
+            .count() as u64;
+        Ok(count)
+    }
+
+    fn expire_unassigned_sandbox(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        self.mutate(|state| {
+            if let Some(existing) = state
+                .idempotency
+                .iter()
+                .find(|entry| entry.tenant == key.tenant && entry.key == idempotency_key.0)
+            {
+                let operation = state
+                    .operations
+                    .iter()
+                    .find(|operation| operation.id == existing.operation_id)
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState("idempotency record has no operation".into())
+                    })?;
+                let sandbox = find_sandbox(state, key)?;
+                return Ok(Some(OperationRef {
+                    operation_id: operation.id.clone(),
+                    sandbox: sandbox.to_public()?,
+                    operation: operation.to_public()?,
+                    command: None,
+                    replayed: true,
+                }));
+            }
+            let sandbox = find_sandbox_mut(state, key)?;
+            if sandbox.revision != expected_revision
+                || matches!(
+                    sandbox.observed,
+                    SandboxStateWire::Stopped | SandboxStateWire::Failed
+                )
+            {
+                return Ok(None);
+            }
+            sandbox.desired = DesiredState::Stopped;
+            sandbox.observed = SandboxStateWire::Stopped;
+            sandbox.assigned_node = None;
+            sandbox.revision = sandbox.revision.saturating_add(1);
+            let generation = sandbox.runtime_generation;
+            let fence_token = sandbox.fence_token;
+            let public_sandbox = sandbox.to_public()?;
+
+            let operation_id = state.next_operation_id();
+            let operation = PersistedOperation {
+                id: operation_id.clone(),
+                kind: OperationKind::Destroy,
+                tenant: key.tenant.clone(),
+                sandbox: key.sandbox.as_str().to_owned(),
+                phase: OperationPhase::Succeeded,
+                generation,
+                fence_token,
+                command: None,
+                error: None,
+            };
+            let public_operation = operation.to_public()?;
+            push_operation_requested_audit(state, &operation);
+            state.operations.push(operation);
+            state.idempotency.push(PersistedIdempotency {
+                tenant: key.tenant.clone(),
+                key: idempotency_key.0,
+                operation_id: operation_id.clone(),
+            });
+            Ok(Some(OperationRef {
+                operation_id,
+                sandbox: public_sandbox,
+                operation: public_operation,
+                command: None,
+                replayed: false,
+            }))
+        })
     }
 
     fn mutate<T>(

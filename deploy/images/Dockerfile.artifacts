@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim
+FROM busybox:1.36-musl
 
 # Build this image from a directory containing the three immutable runtime
 # artifacts. The Helm chart copies them into a node-local emptyDir before the

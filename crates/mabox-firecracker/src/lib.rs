@@ -100,6 +100,26 @@ impl FirecrackerClient {
         self.put_json("/vsock", vsock)
     }
 
+    /// Configures the guest virtio-balloon device before boot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the balloon configuration.
+    pub fn put_balloon(&self, balloon: &BalloonConfig) -> Result<(), FirecrackerError> {
+        self.put_json("/balloon", balloon)
+    }
+
+    /// Updates the target balloon size of a running microVM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the balloon update.
+    pub fn patch_balloon(&self, update: &BalloonUpdate) -> Result<(), FirecrackerError> {
+        self.patch_json("/balloon", update)
+    }
+
     /// Starts a configured Firecracker instance.
     ///
     /// # Errors
@@ -285,6 +305,26 @@ impl FirecrackerSession {
         self.put_json("/vsock", vsock)
     }
 
+    /// Configures the guest virtio-balloon device before boot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the balloon configuration.
+    pub fn put_balloon(&mut self, balloon: &BalloonConfig) -> Result<(), FirecrackerError> {
+        self.put_json("/balloon", balloon)
+    }
+
+    /// Updates the target balloon size of a running microVM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the balloon update.
+    pub fn patch_balloon(&mut self, update: &BalloonUpdate) -> Result<(), FirecrackerError> {
+        self.patch_json("/balloon", update)
+    }
+
     /// Starts a configured Firecracker instance.
     ///
     /// # Errors
@@ -442,6 +482,22 @@ pub struct Vsock {
     pub vsock_id: String,
     pub guest_cid: u32,
     pub uds_path: String,
+}
+
+/// Firecracker virtio-balloon device configuration.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BalloonConfig {
+    pub amount_mib: u32,
+    pub deflate_on_oom: bool,
+    pub stats_polling_interval_s: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_page_reporting: Option<bool>,
+}
+
+/// Runtime target size update for a Firecracker virtio-balloon device.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BalloonUpdate {
+    pub amount_mib: u32,
 }
 
 /// Desired state for the Firecracker microVM.
@@ -950,8 +1006,8 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::{
-        BootSource, Drive, FirecrackerClient, FirecrackerError, MachineConfig, Vsock,
-        parse_response, render_json_request,
+        BalloonConfig, BalloonUpdate, BootSource, Drive, FirecrackerClient, FirecrackerError,
+        MachineConfig, Vsock, parse_response, render_json_request,
     };
 
     fn read_test_http_request(reader: &mut BufReader<UnixStream>) -> Option<(String, Vec<u8>)> {
@@ -1215,5 +1271,145 @@ mod tests {
         let _ = std::fs::remove_file(&socket_path);
 
         assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn serializes_balloon_config_and_update() {
+        let without_fpr = BalloonConfig {
+            amount_mib: 64,
+            deflate_on_oom: true,
+            stats_polling_interval_s: 5,
+            free_page_reporting: None,
+        };
+        let encoded = serde_json::to_value(&without_fpr).expect("balloon config should serialize");
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "amount_mib": 64,
+                "deflate_on_oom": true,
+                "stats_polling_interval_s": 5
+            })
+        );
+        assert!(encoded.get("free_page_reporting").is_none());
+
+        let with_fpr = BalloonConfig {
+            amount_mib: 0,
+            deflate_on_oom: true,
+            stats_polling_interval_s: 0,
+            free_page_reporting: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_value(&with_fpr).expect("balloon config with fpr should serialize"),
+            serde_json::json!({
+                "amount_mib": 0,
+                "deflate_on_oom": true,
+                "stats_polling_interval_s": 0,
+                "free_page_reporting": true
+            })
+        );
+
+        let update = BalloonUpdate { amount_mib: 128 };
+        assert_eq!(
+            serde_json::to_value(&update).expect("balloon update should serialize"),
+            serde_json::json!({ "amount_mib": 128 })
+        );
+    }
+
+    #[test]
+    fn client_and_session_send_put_and_patch_balloon_over_uds() {
+        let socket_path = unique_socket_path("balloon");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("socket should bind");
+        let (tx, rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            // 1) FirecrackerClient::put_balloon (Connection: close)
+            // 2) FirecrackerClient::patch_balloon (Connection: close)
+            // 3) FirecrackerSession::put_balloon + patch_balloon (keep-alive on 1 connection)
+            for expected_requests in [1_usize, 1, 2] {
+                let (stream, _) = listener.accept().expect("client should connect");
+                let mut reader = BufReader::new(stream);
+                for _ in 0..expected_requests {
+                    let mut request_line = String::new();
+                    let read = reader
+                        .read_line(&mut request_line)
+                        .expect("request line should read");
+                    assert!(read > 0);
+                    let mut content_length = 0_usize;
+                    loop {
+                        let mut header = String::new();
+                        let bytes = reader
+                            .read_line(&mut header)
+                            .expect("header line should read");
+                        assert!(bytes > 0);
+                        if header == "\r\n" || header == "\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = header.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value
+                                .trim()
+                                .parse()
+                                .expect("content-length should be numeric");
+                        }
+                    }
+                    let mut body = vec![0_u8; content_length];
+                    reader
+                        .read_exact(&mut body)
+                        .expect("request body should read");
+                    tx.send((request_line, body))
+                        .expect("recorded request should send");
+                    reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .expect("response should write");
+                }
+            }
+        });
+
+        let balloon = BalloonConfig {
+            amount_mib: 64,
+            deflate_on_oom: true,
+            stats_polling_interval_s: 1,
+            free_page_reporting: Some(true),
+        };
+        let update = BalloonUpdate { amount_mib: 32 };
+        let client = FirecrackerClient::new(&socket_path).with_timeout(Duration::from_secs(2));
+        client
+            .put_balloon(&balloon)
+            .expect("client put_balloon should succeed");
+        client
+            .patch_balloon(&update)
+            .expect("client patch_balloon should succeed");
+
+        let mut session = client.session();
+        session
+            .put_balloon(&balloon)
+            .expect("session put_balloon should succeed");
+        session
+            .patch_balloon(&update)
+            .expect("session patch_balloon should succeed");
+        drop(session);
+
+        server.join().expect("server should exit");
+        let _ = std::fs::remove_file(&socket_path);
+
+        let recorded: Vec<(String, Vec<u8>)> = rx.try_iter().collect();
+        assert_eq!(recorded.len(), 4);
+        let expected_put = serde_json::to_value(&balloon).expect("balloon JSON");
+        let expected_patch = serde_json::to_value(&update).expect("update JSON");
+        for idx in [0_usize, 2] {
+            assert!(recorded[idx].0.starts_with("PUT /balloon HTTP/1.1"));
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&recorded[idx].1).expect("put body JSON");
+            assert_eq!(parsed, expected_put);
+        }
+        for idx in [1_usize, 3] {
+            assert!(recorded[idx].0.starts_with("PATCH /balloon HTTP/1.1"));
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&recorded[idx].1).expect("patch body JSON");
+            assert_eq!(parsed, expected_patch);
+        }
     }
 }

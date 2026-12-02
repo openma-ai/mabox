@@ -9,7 +9,9 @@ metadata:
     {{- include "mabox.labels" . | nindent 4 }}
     app.kubernetes.io/component: control
 spec:
+  {{- if not .Values.control.autoscaling.enabled }}
   replicas: {{ .Values.control.replicas }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "mabox.selectorLabels" . | nindent 6 }}

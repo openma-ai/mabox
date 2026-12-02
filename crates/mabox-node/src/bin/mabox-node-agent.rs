@@ -9,18 +9,19 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use mabox_control::{
     NodeApplyRequest, NodeEvent, NodeExecResult, NodeWireMessage, SandboxStateWire,
     read_node_frame, write_node_frame,
 };
-use mabox_core::SandboxSpec;
+use mabox_core::{SandboxSpec, SandboxState};
 use mabox_node::{
-    FirecrackerRuntime, FirecrackerRuntimeConfig, LoopbackNode, probe_lazy_memory_capabilities,
-    require_firecracker_host,
+    BalloonConfig, CheckpointRef, FirecrackerRuntime, FirecrackerRuntimeConfig, LoopbackNode,
+    RuntimeControl, probe_lazy_memory_capabilities, require_firecracker_host,
 };
 use mabox_storage::{
     CompressedObjectStore, FilesystemObjectStore, GcsObjectStore, ObjectArtifactBackend,
@@ -28,6 +29,62 @@ use mabox_storage::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+const DEFAULT_COMPRESSION_MIN_BYTES: u64 = 4 * 1024;
+const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
+const DEFAULT_IDLE_POLL_MAX_MS: u64 = 5_000;
+const DEFAULT_LOCAL_GC_INTERVAL_SECS: u64 = 600;
+const SHUTDOWN_SLEEP_SLICE: Duration = Duration::from_millis(100);
+
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::Acquire)
+}
+
+fn request_shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_shutdown_signal_handler() {
+    let _ = thread::Builder::new()
+        .name("mabox-node-signals".to_owned())
+        .spawn(|| {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async {
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                let mut sigint =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+                match (sigterm.as_mut(), sigint.as_mut()) {
+                    (Some(term), Some(int)) => {
+                        tokio::select! {
+                            _ = term.recv() => {}
+                            _ = int.recv() => {}
+                        }
+                    }
+                    (Some(term), None) => {
+                        let _ = term.recv().await;
+                    }
+                    (None, Some(int)) => {
+                        let _ = int.recv().await;
+                    }
+                    (None, None) => return,
+                }
+                eprintln!("mabox-node-agent received shutdown signal; draining active sandboxes");
+                request_shutdown();
+            });
+        });
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_signal_handler() {}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let command = env::args().nth(1).unwrap_or_else(|| "preflight".to_owned());
@@ -176,15 +233,35 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let capacity_memory_mib = env::var("MABOX_CAPACITY_MEMORY_MIB")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or_else(detect_host_memory_mib);
     let poll_interval = Duration::from_millis(
         env::var("MABOX_CONTROL_POLL_MS")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(500),
     );
+    let idle_poll_max = Duration::from_millis(
+        env::var("MABOX_CONTROL_IDLE_POLL_MAX_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_IDLE_POLL_MAX_MS),
+    );
+    let long_poll_ms = env::var("MABOX_CONTROL_LONG_POLL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0);
+    if let Some(wait_ms) = long_poll_ms {
+        control.read_timeout = CONTROL_IO_TIMEOUT
+            .max(Duration::from_millis(wait_ms).saturating_add(CONTROL_IO_TIMEOUT));
+    }
+    let local_gc_interval_secs = env::var("MABOX_LOCAL_GC_INTERVAL_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_LOCAL_GC_INTERVAL_SECS);
+    let local_gc_interval =
+        (local_gc_interval_secs > 0).then(|| Duration::from_secs(local_gc_interval_secs));
     eprintln!(
-        "mabox-node-agent control transport ready node_id={node_id} endpoint={control_endpoint} kvm={} vsock={} tun={}",
+        "mabox-node-agent control transport ready node_id={node_id} endpoint={control_endpoint} capacity_cpu={capacity_cpu} capacity_memory_mib={capacity_memory_mib} kvm={} vsock={} tun={}",
         capabilities.kvm, capabilities.vsock, capabilities.tun
     );
     let firecracker_bin = required_path("MABOX_FIRECRACKER_BIN")?;
@@ -196,7 +273,10 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let mut node = LoopbackNode::new(mabox_node::NodeAgent::new(runtime));
     let mut restarted = true;
     let mut registered = false;
-    loop {
+    let mut idle_backoff = IdleBackoff::new(poll_interval, idle_poll_max);
+    let mut last_local_gc = Instant::now();
+    install_shutdown_signal_handler();
+    while !is_shutting_down() {
         let poll = NodePollRequest {
             node_id: node_id.clone(),
             capacity_cpu,
@@ -204,6 +284,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             now_unix_ms: unix_now_ms(),
             registration_token: registration_token.clone(),
             restarted,
+            wait_ms: long_poll_ms,
         };
         let mut had_work = false;
         match control.post::<_, NodePollResponse>("/v1/node/poll", &poll) {
@@ -215,8 +296,14 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                     registered = true;
                 }
                 restarted = false;
+                if is_shutting_down() {
+                    break;
+                }
                 had_work = !response.commands.is_empty() || !response.execs.is_empty();
                 for dispatch in response.commands {
+                    if is_shutting_down() {
+                        break;
+                    }
                     let command = dispatch.request.command.clone();
                     let event = match validated_spec(&dispatch.request) {
                         Ok(spec) => match node.apply_with_policy(
@@ -240,6 +327,9 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 for dispatch in response.execs {
+                    if is_shutting_down() {
+                        break;
+                    }
                     let request = dispatch.request;
                     let sandbox = request.sandbox.clone();
                     let result = match node.exec(&request) {
@@ -267,10 +357,35 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("mabox-node-agent control poll unavailable: {error}");
             }
         }
-        if !had_work {
-            std::thread::sleep(poll_interval);
+        if let Some(interval) = local_gc_interval
+            && last_local_gc.elapsed() >= interval
+        {
+            last_local_gc = Instant::now();
+            match node.agent().runtime().storage().gc(SystemTime::now()) {
+                Ok(report) => {
+                    eprintln!(
+                        "mabox-node-agent local gc completed scanned={} deleted={} retained={}",
+                        report.scanned_blobs, report.deleted_blobs, report.retained_blobs
+                    );
+                }
+                Err(error) => {
+                    eprintln!("mabox-node-agent local gc failed: {error}");
+                }
+            }
+        }
+        if had_work {
+            let _ = idle_backoff.on_work();
+        } else {
+            let sleep = idle_backoff.on_idle();
+            sleep_interruptible(sleep, &SHUTTING_DOWN);
         }
     }
+    let report = drain_active_sandboxes(&mut node);
+    eprintln!(
+        "mabox-node-agent shutdown drain completed checkpointed={} destroyed={} failed={}",
+        report.checkpointed, report.destroyed, report.failed
+    );
+    Ok(())
 }
 
 fn serve_framed_connection<R: Read, W: Write>(
@@ -303,6 +418,132 @@ fn serve_framed_connection<R: Read, W: Write>(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct IdleBackoff {
+    base: Duration,
+    max: Duration,
+    current: Duration,
+}
+
+impl IdleBackoff {
+    fn new(base: Duration, max: Duration) -> Self {
+        let max = max.max(base);
+        Self {
+            base,
+            max,
+            current: base,
+        }
+    }
+
+    fn on_work(&mut self) -> Duration {
+        self.current = self.base;
+        Duration::ZERO
+    }
+
+    fn on_idle(&mut self) -> Duration {
+        let sleep = self.current;
+        self.current = self.current.saturating_mul(2).min(self.max);
+        sleep
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct DrainReport {
+    checkpointed: usize,
+    destroyed: usize,
+    failed: usize,
+}
+
+fn drain_active_sandboxes<R>(node: &mut LoopbackNode<R>) -> DrainReport
+where
+    R: RuntimeControl,
+    R::Error: fmt::Display,
+{
+    let mut report = DrainReport::default();
+    let active_ids = node.agent().active_sandbox_ids();
+    let timestamp = unix_now_ms();
+    for (index, id) in active_ids.into_iter().enumerate() {
+        let Some(status) = node.agent().status(&id) else {
+            continue;
+        };
+        if status.state == SandboxState::Running {
+            let checkpoint = CheckpointRef::new(format!("preempt-{timestamp}-{index}"));
+            match node.agent_mut().pause(&id, checkpoint) {
+                Ok(_) => report.checkpointed += 1,
+                Err(error) => {
+                    eprintln!(
+                        "mabox-node-agent preemption checkpoint failed sandbox_id={} error={error}",
+                        id.as_str()
+                    );
+                    report.failed += 1;
+                }
+            }
+        }
+        if node
+            .agent()
+            .status(&id)
+            .is_some_and(|s| matches!(s.state, SandboxState::Running | SandboxState::Paused))
+        {
+            match node.agent_mut().destroy(&id) {
+                Ok(_) => report.destroyed += 1,
+                Err(error) => {
+                    eprintln!(
+                        "mabox-node-agent preemption destroy failed sandbox_id={} error={error}",
+                        id.as_str()
+                    );
+                    report.failed += 1;
+                }
+            }
+        }
+    }
+    report
+}
+
+fn sleep_interruptible(duration: Duration, shutting_down: &AtomicBool) {
+    if duration.is_zero() || shutting_down.load(Ordering::Acquire) {
+        return;
+    }
+    let deadline = Instant::now() + duration;
+    loop {
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(SHUTDOWN_SLEEP_SLICE);
+        thread::sleep(slice);
+    }
+}
+
+fn parse_meminfo_total_mib(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let value = parts.next()?.parse::<u64>().ok()?;
+        let unit = parts.next().unwrap_or("kB");
+        return match unit {
+            "mB" | "MB" | "MiB" => Some(value),
+            "gB" | "GB" | "GiB" => Some(value.saturating_mul(1024)),
+            "B" => Some(value / (1024 * 1024)),
+            _ => Some(value / 1024),
+        };
+    }
+    None
+}
+
+fn detect_host_memory_mib() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|contents| parse_meminfo_total_mib(&contents))
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Deserialize)]
 struct NodePollResponse {
     commands: Vec<mabox_control::NodeDispatch>,
@@ -319,6 +560,8 @@ struct NodePollRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     registration_token: Option<String>,
     restarted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -377,6 +620,7 @@ struct ControlClient {
     host: String,
     port: u16,
     api_token: Option<String>,
+    read_timeout: Duration,
     connection: Option<BufReader<TcpStream>>,
     cached_addrs: Vec<SocketAddr>,
     resolved_at: Option<Instant>,
@@ -404,6 +648,7 @@ impl fmt::Debug for ControlClient {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("api_token", &self.api_token.as_ref().map(|_| "[REDACTED]"))
+            .field("read_timeout", &self.read_timeout)
             .field("connection", &self.connection.is_some())
             .field("cached_addrs", &self.cached_addrs)
             .field("resolved_at", &self.resolved_at)
@@ -417,6 +662,7 @@ impl ControlClient {
             host,
             port,
             api_token,
+            read_timeout: CONTROL_IO_TIMEOUT,
             connection: None,
             cached_addrs: Vec::new(),
             resolved_at: None,
@@ -561,7 +807,7 @@ impl ControlClient {
             for address in &self.cached_addrs {
                 match TcpStream::connect_timeout(address, CONTROL_CONNECT_TIMEOUT) {
                     Ok(stream) => {
-                        configure_control_stream(&stream)?;
+                        configure_control_stream(&stream, self.read_timeout)?;
                         return Ok(stream);
                     }
                     Err(error) => last_error = Some(error),
@@ -585,7 +831,7 @@ impl ControlClient {
             for address in &addresses {
                 match TcpStream::connect_timeout(address, CONTROL_CONNECT_TIMEOUT) {
                     Ok(stream) => {
-                        configure_control_stream(&stream)?;
+                        configure_control_stream(&stream, self.read_timeout)?;
                         return Ok(stream);
                     }
                     Err(error) => last_error = Some(error),
@@ -643,9 +889,9 @@ impl ControlClient {
     }
 }
 
-fn configure_control_stream(stream: &TcpStream) -> io::Result<()> {
+fn configure_control_stream(stream: &TcpStream, read_timeout: Duration) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT))?;
+    stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT))?;
     Ok(())
 }
@@ -1018,6 +1264,40 @@ fn required_path(name: &str) -> Result<PathBuf, io::Error> {
     })
 }
 
+fn parse_bool_env_default(value: Option<&str>, default: bool) -> bool {
+    match value.map(str::trim) {
+        Some(raw) if raw.eq_ignore_ascii_case("true") || raw == "1" => true,
+        Some(raw) if raw.eq_ignore_ascii_case("false") || raw == "0" => false,
+        _ => default,
+    }
+}
+
+fn parse_balloon_config(
+    balloon_mib: Option<&str>,
+    free_page_reporting: Option<&str>,
+) -> Option<BalloonConfig> {
+    let amount_mib = balloon_mib.and_then(|value| value.trim().parse::<u32>().ok());
+    let free_page_reporting = free_page_reporting.and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+            Some(true)
+        } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    if amount_mib.is_none() && free_page_reporting != Some(true) {
+        return None;
+    }
+    Some(BalloonConfig {
+        amount_mib: amount_mib.unwrap_or(0),
+        deflate_on_oom: true,
+        stats_polling_interval_s: 0,
+        free_page_reporting,
+    })
+}
+
 fn runtime_config(
     firecracker_bin: PathBuf,
     kernel_image: PathBuf,
@@ -1027,8 +1307,16 @@ fn runtime_config(
     if let Ok(boot_args) = env::var("MABOX_BOOT_ARGS") {
         config.boot_args = boot_args;
     }
-    config.incremental_snapshots = env::var("MABOX_INCREMENTAL_SNAPSHOTS")
-        .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+    config.incremental_snapshots = parse_bool_env_default(
+        env::var("MABOX_INCREMENTAL_SNAPSHOTS").ok().as_deref(),
+        true,
+    );
+    config.evict_on_pause =
+        parse_bool_env_default(env::var("MABOX_EVICT_ON_PAUSE").ok().as_deref(), false);
+    config.balloon = parse_balloon_config(
+        env::var("MABOX_BALLOON_MIB").ok().as_deref(),
+        env::var("MABOX_FREE_PAGE_REPORTING").ok().as_deref(),
+    );
     config.lazy_memory_socket = env::var_os("MABOX_LAZY_MEMORY_SOCKET")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
@@ -1156,8 +1444,11 @@ fn runtime_from_storage_backend(
                 if provider == "gcs" {
                     let store = GcsObjectStore::new(endpoint, &bucket)?;
                     if remote_compression_enabled() {
-                        let store =
-                            CompressedObjectStore::new(store, remote_compression_minimum_bytes());
+                        let store = CompressedObjectStore::with_min_bytes_and_level(
+                            store,
+                            remote_compression_minimum_bytes(),
+                            remote_compression_level(),
+                        );
                         let store = if remote_precompression_enabled() {
                             store.with_prepared_transport()
                         } else {
@@ -1184,8 +1475,11 @@ fn runtime_from_storage_backend(
                         session_token.as_deref(),
                     )?;
                     if remote_compression_enabled() {
-                        let store =
-                            CompressedObjectStore::new(store, remote_compression_minimum_bytes());
+                        let store = CompressedObjectStore::with_min_bytes_and_level(
+                            store,
+                            remote_compression_minimum_bytes(),
+                            remote_compression_level(),
+                        );
                         let store = if remote_precompression_enabled() {
                             store.with_prepared_transport()
                         } else {
@@ -1215,11 +1509,32 @@ fn remote_compression_enabled() -> bool {
     })
 }
 
+fn parse_compression_minimum_bytes(value: Option<&str>) -> u64 {
+    value
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(DEFAULT_COMPRESSION_MIN_BYTES)
+}
+
 fn remote_compression_minimum_bytes() -> u64 {
-    env::var("MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(8 * 1024 * 1024)
+    parse_compression_minimum_bytes(
+        env::var("MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_compression_level(value: Option<&str>) -> i32 {
+    value
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(DEFAULT_COMPRESSION_LEVEL)
+}
+
+fn remote_compression_level() -> i32 {
+    parse_compression_level(
+        env::var("MABOX_OBJECT_STORE_COMPRESSION_LEVEL")
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn remote_precompression_enabled() -> bool {
@@ -1229,24 +1544,31 @@ fn remote_precompression_enabled() -> bool {
 
 fn print_help() {
     println!(
-        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n\nEnvironment for serve modes\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CONTROL_POLL_MS (serve-control default 500)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 8388608)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (opt in to Firecracker diff snapshots after the first full snapshot)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
+        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n\nEnvironment for serve modes\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ControlClient, FirecrackerRuntimeConfig, runtime_from_storage_backend,
-        validate_cloud_image_ref, validate_storage_config,
+        BalloonConfig, ControlClient, DrainReport, FirecrackerRuntimeConfig, IdleBackoff,
+        NodePollRequest, drain_active_sandboxes, parse_balloon_config, parse_bool_env_default,
+        parse_compression_level, parse_compression_minimum_bytes, parse_meminfo_total_mib,
+        runtime_from_storage_backend, sleep_interruptible, validate_cloud_image_ref,
+        validate_storage_config,
+    };
+    use mabox_core::{SandboxId, SandboxSpec};
+    use mabox_node::{
+        CheckpointRef, InMemoryRuntime, InMemoryRuntimeConfig, LoopbackNode, NodeAgent,
     };
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     fn read_test_post_request(reader: &mut BufReader<TcpStream>) -> Option<(String, Vec<u8>)> {
         let mut request_line = String::new();
@@ -1495,5 +1817,142 @@ mod tests {
         );
         assert!(validate_cloud_image_ref("/etc/passwd", true).is_err());
         assert!(validate_cloud_image_ref("/rootfs.ext4", true).is_ok());
+    }
+
+    #[test]
+    fn parse_meminfo_extracts_total_mib() {
+        let sample = "\
+MemTotal:       16384000 kB
+MemFree:         8192000 kB
+MemAvailable:   12000000 kB
+";
+        assert_eq!(parse_meminfo_total_mib(sample), Some(16_000));
+        assert_eq!(parse_meminfo_total_mib("MemTotal: 4096 MiB\n"), Some(4096));
+        assert_eq!(parse_meminfo_total_mib("MemTotal: 16 GiB\n"), Some(16_384));
+        assert_eq!(parse_meminfo_total_mib("MemFree: 1024 kB\n"), None);
+        assert_eq!(parse_meminfo_total_mib("MemTotal: invalid kB\n"), None);
+    }
+
+    #[test]
+    fn idle_backoff_doubles_to_max_and_resets_on_work() {
+        let mut backoff = IdleBackoff::new(Duration::from_millis(500), Duration::from_millis(5000));
+        let sleeps = [
+            backoff.on_idle(),
+            backoff.on_idle(),
+            backoff.on_idle(),
+            backoff.on_idle(),
+            backoff.on_idle(),
+        ];
+        assert_eq!(
+            sleeps,
+            [
+                Duration::from_millis(500),
+                Duration::from_millis(1000),
+                Duration::from_millis(2000),
+                Duration::from_millis(4000),
+                Duration::from_millis(5000),
+            ]
+        );
+        assert_eq!(backoff.on_idle(), Duration::from_millis(5000));
+        assert_eq!(backoff.on_work(), Duration::ZERO);
+        assert_eq!(backoff.on_idle(), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn node_poll_request_omits_wait_ms_by_default_and_serializes_when_set() {
+        let short_poll = NodePollRequest {
+            node_id: "node-1".to_owned(),
+            capacity_cpu: 4,
+            capacity_memory_mib: 8192,
+            now_unix_ms: 1000,
+            registration_token: None,
+            restarted: false,
+            wait_ms: None,
+        };
+        let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
+        assert!(short_json.get("wait_ms").is_none());
+
+        let long_poll = NodePollRequest {
+            wait_ms: Some(25_000),
+            ..short_poll
+        };
+        let long_json = serde_json::to_value(&long_poll).expect("long poll JSON");
+        assert_eq!(long_json["wait_ms"], 25_000);
+    }
+
+    #[test]
+    fn compression_and_runtime_env_parsers_match_wave3_defaults() {
+        assert_eq!(parse_compression_minimum_bytes(None), 4 * 1024);
+        assert_eq!(parse_compression_minimum_bytes(Some("16384")), 16_384);
+        assert_eq!(parse_compression_level(None), 3);
+        assert_eq!(parse_compression_level(Some("5")), 5);
+        assert!(parse_bool_env_default(None, true));
+        assert!(!parse_bool_env_default(Some("false"), true));
+        assert!(!parse_bool_env_default(Some("0"), true));
+        assert!(!parse_bool_env_default(None, false));
+        assert!(parse_bool_env_default(Some("true"), false));
+
+        assert_eq!(parse_balloon_config(None, None), None);
+        assert_eq!(parse_balloon_config(None, Some("false")), None);
+        assert_eq!(
+            parse_balloon_config(Some("128"), None),
+            Some(BalloonConfig {
+                amount_mib: 128,
+                deflate_on_oom: true,
+                stats_polling_interval_s: 0,
+                free_page_reporting: None,
+            })
+        );
+        assert_eq!(
+            parse_balloon_config(None, Some("true")),
+            Some(BalloonConfig {
+                amount_mib: 0,
+                deflate_on_oom: true,
+                stats_polling_interval_s: 0,
+                free_page_reporting: Some(true),
+            })
+        );
+    }
+
+    #[test]
+    fn drain_active_sandboxes_checkpoints_running_and_destroys_all() {
+        let runtime = InMemoryRuntime::new(InMemoryRuntimeConfig::default());
+        let mut node = LoopbackNode::new(NodeAgent::new(runtime));
+        let spec = SandboxSpec {
+            image_ref: "memory://local".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 64,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let running_id = SandboxId::new("spot-running").expect("valid id");
+        let paused_id = SandboxId::new("spot-paused").expect("valid id");
+        node.agent_mut()
+            .create(&running_id, &spec)
+            .expect("create running");
+        node.agent_mut()
+            .create(&paused_id, &spec)
+            .expect("create paused");
+        node.agent_mut()
+            .pause(&paused_id, CheckpointRef::new("already-paused"))
+            .expect("pause paused_id");
+
+        let report = drain_active_sandboxes(&mut node);
+        assert_eq!(
+            report,
+            DrainReport {
+                checkpointed: 1,
+                destroyed: 2,
+                failed: 0,
+            }
+        );
+        assert_eq!(node.agent().active_sandbox_ids(), Vec::<SandboxId>::new());
+
+        // Verify interruptible sleep returns immediately when shutting_down is set.
+        let flag = AtomicBool::new(true);
+        let started = Instant::now();
+        sleep_interruptible(Duration::from_secs(5), &flag);
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 }

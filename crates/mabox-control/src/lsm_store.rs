@@ -28,6 +28,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+use crate::sqlite_store::{
+    SqliteDriver, SqliteDurability, SqliteOp, make_put_audit_event_op, make_put_exec_request_op,
+    make_put_exec_result_op, make_put_node_op, make_put_operation_op, make_put_sandbox_op,
+};
 use crate::{
     AuditEvent, ControlError, ControlState, ControlStore, CreateRequest,
     DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
@@ -104,17 +108,17 @@ impl LsmDurability {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Ordered<T> {
-    order: u64,
-    item: T,
+pub(crate) struct Ordered<T> {
+    pub(crate) order: u64,
+    pub(crate) item: T,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct LsmMeta {
-    version: u32,
-    store_revision: u64,
-    next_sequence: u64,
-    order_seq: u64,
+pub(crate) struct LsmMeta {
+    pub(crate) version: u32,
+    pub(crate) store_revision: u64,
+    pub(crate) next_sequence: u64,
+    pub(crate) order_seq: u64,
 }
 
 struct IdemSlot {
@@ -186,9 +190,7 @@ impl SyncWaiter {
     }
 }
 
-struct LsmBackend {
-    path: PathBuf,
-    durability: LsmDurability,
+struct FjallDriver {
     db: Database,
     ks_meta: Keyspace,
     ks_sandboxes: Keyspace,
@@ -200,6 +202,285 @@ struct LsmBackend {
     ks_audit_events: Keyspace,
     sync_tx: Option<UnboundedSender<Arc<SyncWaiter>>>,
     sync_thread: Option<JoinHandle<()>>,
+}
+
+enum PersistenceDriver {
+    Fjall(Box<FjallDriver>),
+    Sqlite(SqliteDriver),
+}
+
+enum PersistenceBatch<'a> {
+    Fjall {
+        driver: &'a FjallDriver,
+        batch: fjall::OwnedWriteBatch,
+    },
+    Sqlite {
+        ops: Vec<SqliteOp>,
+    },
+}
+
+impl PersistenceBatch<'_> {
+    fn put_sandbox(
+        &mut self,
+        key: &SandboxKey,
+        record: &Ordered<PersistedSandbox>,
+    ) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_sandboxes,
+                    sandbox_storage_key(key),
+                    encode_lsm_record(record)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                ops.push(make_put_sandbox_op(record)?);
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_sandbox(&mut self, key: &SandboxKey) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(&driver.ks_sandboxes, sandbox_storage_key(key));
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteSandbox {
+                    tenant: key.tenant.clone(),
+                    sandbox: key.sandbox.as_str().to_owned(),
+                });
+            }
+        }
+    }
+
+    fn put_operation(
+        &mut self,
+        op_id: &str,
+        record: &Ordered<PersistedOperation>,
+    ) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_operations,
+                    op_id.as_bytes(),
+                    encode_lsm_record(record)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                ops.push(make_put_operation_op(record)?);
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_operation(&mut self, op_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(&driver.ks_operations, op_id.as_bytes());
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteOperation {
+                    id: op_id.to_owned(),
+                });
+            }
+        }
+    }
+
+    fn put_idempotency(
+        &mut self,
+        record: &Ordered<PersistedIdempotency>,
+    ) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_idempotency,
+                    idem_storage_key(&record.item.tenant, &record.item.key),
+                    encode_lsm_record(record)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::PutIdempotency {
+                    tenant: record.item.tenant.clone(),
+                    key: record.item.key.clone(),
+                    order: record.order,
+                    operation_id: record.item.operation_id.clone(),
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_idempotency(&mut self, tenant: &str, key: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(&driver.ks_idempotency, idem_storage_key(tenant, key));
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteIdempotency {
+                    tenant: tenant.to_owned(),
+                    key: key.to_owned(),
+                });
+            }
+        }
+    }
+
+    fn put_node(
+        &mut self,
+        node_id: &str,
+        record: &Ordered<PersistedNode>,
+    ) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_nodes,
+                    node_id.as_bytes(),
+                    encode_lsm_record(record)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                ops.push(make_put_node_op(record)?);
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_node(&mut self, node_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(&driver.ks_nodes, node_id.as_bytes());
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteNode {
+                    id: node_id.to_owned(),
+                });
+            }
+        }
+    }
+
+    fn put_exec_request(
+        &mut self,
+        op_id: &str,
+        record: &Ordered<PersistedExecRequest>,
+    ) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_exec_requests,
+                    op_id.as_bytes(),
+                    encode_lsm_record(record)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                ops.push(make_put_exec_request_op(record)?);
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_exec_request(&mut self, op_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(&driver.ks_exec_requests, op_id.as_bytes());
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteExecRequest {
+                    operation_id: op_id.to_owned(),
+                });
+            }
+        }
+    }
+
+    fn put_exec_result(
+        &mut self,
+        op_id: &str,
+        record: &Ordered<PersistedExecResult>,
+    ) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_exec_results,
+                    op_id.as_bytes(),
+                    encode_lsm_record(record)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                ops.push(make_put_exec_result_op(record));
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_exec_result(&mut self, op_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(&driver.ks_exec_results, op_id.as_bytes());
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteExecResult {
+                    operation_id: op_id.to_owned(),
+                });
+            }
+        }
+    }
+
+    fn put_audit_event(&mut self, order: u64, event: &AuditEvent) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_audit_events,
+                    format_order_key(order),
+                    encode_lsm_record(event)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                ops.push(make_put_audit_event_op(order, event)?);
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_audit_event(&mut self, order: u64) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(&driver.ks_audit_events, format_order_key(order));
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteAuditEvent { order });
+            }
+        }
+    }
+
+    fn put_autoscaler_state(
+        &mut self,
+        state: &crate::autoscaler::PersistedAutoscalerState,
+    ) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(&driver.ks_meta, AUTOSCALER_KEY, encode_lsm_record(state)?);
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                let payload_json =
+                    serde_json::to_string(state).map_err(StoreError::Serialization)?;
+                ops.push(SqliteOp::PutAutoscalerState { payload_json });
+                Ok(())
+            }
+        }
+    }
+}
+
+struct LsmBackend {
+    path: PathBuf,
+    durability: LsmDurability,
+    driver: PersistenceDriver,
     version: AtomicU64,
     store_revision: AtomicU64,
     next_sequence: AtomicU64,
@@ -219,23 +500,38 @@ struct LsmBackend {
 
 impl Drop for LsmBackend {
     fn drop(&mut self) {
-        // Close the group-commit channel first so the flusher thread drains
-        // any pending waiters and exits cleanly before final shutdown sync.
-        let _ = self.sync_tx.take();
-        if let Some(handle) = self.sync_thread.take() {
-            let _ = handle.join();
+        let meta = self.current_meta();
+        match &mut self.driver {
+            PersistenceDriver::Fjall(fjall) => {
+                // Close the group-commit channel first so the flusher thread drains
+                // any pending waiters and exits cleanly before final shutdown sync.
+                let _ = fjall.sync_tx.take();
+                if let Some(handle) = fjall.sync_thread.take() {
+                    let _ = handle.join();
+                }
+                if let Ok(bytes) = encode_lsm_record(&meta) {
+                    let _ = fjall.ks_meta.insert(META_KEY, bytes);
+                }
+                let _ = fjall.db.persist(PersistMode::SyncAll);
+            }
+            PersistenceDriver::Sqlite(sqlite) => {
+                sqlite.shutdown(meta);
+            }
         }
-        let _ = self.write_meta_snapshot();
-        let _ = self.db.persist(PersistMode::SyncAll);
     }
 }
 
 impl LsmBackend {
-    fn write_meta_snapshot(&self) -> Result<(), StoreError> {
+    fn flush_all(&self) -> Result<(), StoreError> {
         let meta = self.current_meta();
-        let bytes = encode_lsm_record(&meta)?;
-        self.ks_meta.insert(META_KEY, bytes).map_err(lsm_err)?;
-        Ok(())
+        match &self.driver {
+            PersistenceDriver::Fjall(fjall) => {
+                let bytes = encode_lsm_record(&meta)?;
+                fjall.ks_meta.insert(META_KEY, bytes).map_err(lsm_err)?;
+                fjall.db.persist(PersistMode::SyncAll).map_err(lsm_err)
+            }
+            PersistenceDriver::Sqlite(sqlite) => sqlite.flush_meta(meta),
+        }
     }
 
     fn current_meta(&self) -> LsmMeta {
@@ -278,13 +574,13 @@ impl LsmBackend {
         }
     }
 
-    fn await_durability(&self) -> Result<(), StoreError> {
-        let Some(tx) = self.sync_tx.as_ref() else {
+    fn await_fjall_durability(&self, fjall: &FjallDriver) -> Result<(), StoreError> {
+        let Some(tx) = fjall.sync_tx.as_ref() else {
             return Ok(());
         };
         let waiter = Arc::new(SyncWaiter::new());
         if tx.send(Arc::clone(&waiter)).is_err() {
-            return self
+            return fjall
                 .db
                 .persist(self.durability.persist_mode())
                 .map_err(lsm_err);
@@ -293,38 +589,65 @@ impl LsmBackend {
             Ok(())
         } else {
             // Re-run persist directly to surface the exact storage error.
-            self.db
+            fjall
+                .db
                 .persist(self.durability.persist_mode())
                 .map_err(lsm_err)
         }
     }
 
-    /// Commits a hot-path `WriteBatch` without touching the global `META_KEY`.
+    /// Commits a hot-path batch without touching the global `META_KEY`.
     ///
     /// Order and sequence counters are recovered from persisted records on
-    /// reopen; `META_KEY` is written on `flush()`, `save()`, `commit()`, and
-    /// `Drop`. Under `SyncData` / `SyncAll`, concurrent callers share a single
-    /// lock-free group-commit `db.persist()` barrier.
-    fn commit_batch(&self, batch: fjall::OwnedWriteBatch) -> Result<(), StoreError> {
-        batch.commit().map_err(lsm_err)?;
-        self.await_durability()
+    /// reopen; metadata is written on `flush()`, `save()`, `commit()`, and
+    /// `Drop`. Under `SyncData` / `SyncAll` (and always for SQLite),
+    /// concurrent callers share a single lock-free group-commit barrier.
+    fn commit_batch(&self, batch: PersistenceBatch<'_>) -> Result<(), StoreError> {
+        match (&self.driver, batch) {
+            (PersistenceDriver::Fjall(fjall), PersistenceBatch::Fjall { batch, .. }) => {
+                batch.commit().map_err(lsm_err)?;
+                self.await_fjall_durability(fjall)
+            }
+            (PersistenceDriver::Sqlite(sqlite), PersistenceBatch::Sqlite { ops }) => {
+                sqlite.commit_ops(ops)
+            }
+            _ => Err(StoreError::Backend(
+                "mismatched persistence batch for embedded store driver".into(),
+            )),
+        }
     }
 
     /// Commits a full-state replacement batch together with an explicit
-    /// `META_KEY` snapshot (`save` / `commit`).
-    fn commit_batch_with_meta(&self, mut batch: fjall::OwnedWriteBatch) -> Result<(), StoreError> {
+    /// metadata snapshot (`save` / `commit`).
+    fn commit_batch_with_meta(&self, batch: PersistenceBatch<'_>) -> Result<(), StoreError> {
         let meta = self.current_meta();
-        let meta_bytes = encode_lsm_record(&meta)?;
-        batch.insert(&self.ks_meta, META_KEY, meta_bytes);
-        batch.commit().map_err(lsm_err)?;
-        self.await_durability()
+        match (&self.driver, batch) {
+            (PersistenceDriver::Fjall(fjall), PersistenceBatch::Fjall { mut batch, .. }) => {
+                let meta_bytes = encode_lsm_record(&meta)?;
+                batch.insert(&fjall.ks_meta, META_KEY, meta_bytes);
+                batch.commit().map_err(lsm_err)?;
+                self.await_fjall_durability(fjall)
+            }
+            (PersistenceDriver::Sqlite(sqlite), PersistenceBatch::Sqlite { mut ops }) => {
+                ops.push(SqliteOp::PutMeta(meta));
+                sqlite.commit_ops(ops)
+            }
+            _ => Err(StoreError::Backend(
+                "mismatched persistence batch for embedded store driver".into(),
+            )),
+        }
     }
 
-    fn new_batch(&self) -> fjall::OwnedWriteBatch {
-        // Always buffer the WAL append inside `batch.commit()`; `SyncData` /
-        // `SyncAll` durability is enforced by the lock-free group-commit
-        // barrier in `await_durability()`.
-        self.db.batch().durability(Some(PersistMode::Buffer))
+    fn new_batch(&self) -> PersistenceBatch<'_> {
+        match &self.driver {
+            PersistenceDriver::Fjall(fjall) => PersistenceBatch::Fjall {
+                driver: fjall,
+                batch: fjall.db.batch().durability(Some(PersistMode::Buffer)),
+            },
+            PersistenceDriver::Sqlite(_) => PersistenceBatch::Sqlite {
+                ops: Vec::with_capacity(6),
+            },
+        }
     }
 }
 
@@ -567,17 +890,19 @@ impl LsmStore {
             inner: Arc::new(LsmBackend {
                 path,
                 durability,
-                db,
-                ks_meta,
-                ks_sandboxes,
-                ks_operations,
-                ks_idempotency,
-                ks_nodes,
-                ks_exec_requests,
-                ks_exec_results,
-                ks_audit_events,
-                sync_tx,
-                sync_thread,
+                driver: PersistenceDriver::Fjall(Box::new(FjallDriver {
+                    db,
+                    ks_meta,
+                    ks_sandboxes,
+                    ks_operations,
+                    ks_idempotency,
+                    ks_nodes,
+                    ks_exec_requests,
+                    ks_exec_results,
+                    ks_audit_events,
+                    sync_tx,
+                    sync_thread,
+                })),
                 version: AtomicU64::new(u64::from(effective_version)),
                 store_revision: AtomicU64::new(meta.store_revision.max(sandbox_rev_sum)),
                 next_sequence: AtomicU64::new(max_seq),
@@ -597,7 +922,136 @@ impl LsmStore {
         })
     }
 
-    /// Returns the filesystem directory backing this LSM store.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn open_sqlite_with_durability(
+        path: PathBuf,
+        durability: SqliteDurability,
+    ) -> Result<Self, StoreError> {
+        let (driver, loaded) = SqliteDriver::open(&path, durability)?;
+
+        let sandboxes = LockFreeMap::new();
+        let sandbox_ids = LockFreeMap::new();
+        let autopause_candidates = LockFreeMap::new();
+        let operations = LockFreeMap::new();
+        let running_ops = LockFreeMap::new();
+        let idempotency = LockFreeMap::new();
+        let nodes = LockFreeMap::new();
+        let exec_requests = LockFreeMap::new();
+        let exec_results = LockFreeMap::new();
+        let audit_events = LockFreeMap::new();
+        let autoscaler_state: LockFreeMap<u8, Arc<crate::autoscaler::PersistedAutoscalerState>> =
+            LockFreeMap::new();
+        if let Some(loaded_as) = loaded.autoscaler {
+            autoscaler_state.pin().insert(0, Arc::new(loaded_as));
+        }
+
+        let mut max_order = loaded.meta.order_seq;
+        let mut max_seq = loaded.meta.next_sequence;
+        let mut sandbox_rev_sum = 0_u64;
+
+        {
+            let sb_g = sandboxes.pin();
+            let id_g = sandbox_ids.pin();
+            let ap_g = autopause_candidates.pin();
+            for ordered in loaded.sandboxes {
+                max_order = max_order.max(ordered.order);
+                sandbox_rev_sum = sandbox_rev_sum.saturating_add(ordered.item.revision);
+                let sb_key = persisted_sandbox_key(&ordered.item)?;
+                if ordered.item.policy.autopause.enabled
+                    && ordered.item.observed == SandboxStateWire::Running
+                {
+                    ap_g.insert(sb_key.clone(), ());
+                }
+                id_g.insert(ordered.item.sandbox.clone(), sb_key.clone());
+                sb_g.insert(sb_key, Arc::new(ordered));
+            }
+        }
+        {
+            let op_g = operations.pin();
+            let run_g = running_ops.pin();
+            for ordered in loaded.operations {
+                max_order = max_order.max(ordered.order);
+                max_seq = max_seq.max(parse_seq_suffix(&ordered.item.id, "op-"));
+                if ordered.item.phase == OperationPhase::Running {
+                    run_g.insert(ordered.item.id.clone(), ());
+                }
+                op_g.insert(ordered.item.id.clone(), Arc::new(ordered));
+            }
+        }
+        {
+            let idem_g = idempotency.pin();
+            for ordered in loaded.idempotency {
+                max_order = max_order.max(ordered.order);
+                idem_g.insert(
+                    (ordered.item.tenant.clone(), ordered.item.key.clone()),
+                    Arc::new(IdemSlot::committed(
+                        ordered.order,
+                        ordered.item.operation_id,
+                    )),
+                );
+            }
+        }
+        {
+            let node_g = nodes.pin();
+            for ordered in loaded.nodes {
+                max_order = max_order.max(ordered.order);
+                node_g.insert(ordered.item.id.clone(), Arc::new(ordered));
+            }
+        }
+        {
+            let req_g = exec_requests.pin();
+            for ordered in loaded.exec_requests {
+                max_order = max_order.max(ordered.order);
+                req_g.insert(ordered.item.operation_id.clone(), Arc::new(ordered));
+            }
+        }
+        {
+            let res_g = exec_results.pin();
+            for ordered in loaded.exec_results {
+                max_order = max_order.max(ordered.order);
+                res_g.insert(ordered.item.operation_id.clone(), Arc::new(ordered));
+            }
+        }
+        {
+            let aud_g = audit_events.pin();
+            for (order, event) in loaded.audit_events {
+                max_order = max_order.max(order);
+                max_seq = max_seq.max(parse_seq_suffix(&event.event_id, "audit-"));
+                aud_g.insert(order, Arc::new(event));
+            }
+        }
+
+        let effective_version = if loaded.meta.version == 0 {
+            STATE_VERSION
+        } else {
+            loaded.meta.version
+        };
+
+        Ok(Self {
+            inner: Arc::new(LsmBackend {
+                path,
+                durability: durability.to_lsm_durability(),
+                driver: PersistenceDriver::Sqlite(driver),
+                version: AtomicU64::new(u64::from(effective_version)),
+                store_revision: AtomicU64::new(loaded.meta.store_revision.max(sandbox_rev_sum)),
+                next_sequence: AtomicU64::new(max_seq),
+                order_seq: AtomicU64::new(max_order),
+                sandboxes,
+                sandbox_ids,
+                operations,
+                running_ops,
+                autopause_candidates,
+                idempotency,
+                nodes,
+                exec_requests,
+                exec_results,
+                audit_events,
+                autoscaler_state,
+            }),
+        })
+    }
+
+    /// Returns the filesystem directory or database file backing this store.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.inner.path
@@ -609,14 +1063,13 @@ impl LsmStore {
         self.inner.durability
     }
 
-    /// Flushes metadata and fsyncs the LSM write-ahead journal to disk.
+    /// Flushes metadata and fsyncs/checkpoints the write-ahead journal to disk.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] when the journal cannot be synced.
     pub fn flush(&self) -> Result<(), StoreError> {
-        self.inner.write_meta_snapshot()?;
-        self.inner.db.persist(PersistMode::SyncAll).map_err(lsm_err)
+        self.inner.flush_all()
     }
 
     /// Loads a snapshot of the complete control-plane state from the lock-free
@@ -955,8 +1408,7 @@ impl LsmStore {
             details: details.clone(),
         };
         let mut batch = self.inner.new_batch();
-        let bytes = encode_lsm_record(&event)?;
-        batch.insert(&self.inner.ks_audit_events, format_order_key(order), bytes);
+        batch.put_audit_event(order, &event)?;
         self.inner.commit_batch(batch)?;
         self.inner
             .audit_events
@@ -1021,8 +1473,7 @@ impl LsmStore {
         });
         let _ = self.inner.bump_store_revision();
         let mut batch = self.inner.new_batch();
-        let bytes = encode_lsm_record(persisted.as_ref())?;
-        batch.insert(&self.inner.ks_nodes, node.0.as_bytes(), bytes);
+        batch.put_node(&node.0, persisted.as_ref())?;
         self.inner.commit_batch(batch)?;
         node_g.insert(node.0.clone(), persisted);
         Ok(())
@@ -1168,26 +1619,10 @@ impl LsmStore {
             let _ = self.inner.bump_store_revision();
             let mut batch = self.inner.new_batch();
             let persist_result = (|| -> Result<(), StoreError> {
-                batch.insert(
-                    &self.inner.ks_sandboxes,
-                    sandbox_storage_key(&request.key),
-                    encode_lsm_record(ordered_sb.as_ref())?,
-                );
-                batch.insert(
-                    &self.inner.ks_operations,
-                    op_id.as_bytes(),
-                    encode_lsm_record(ordered_op.as_ref())?,
-                );
-                batch.insert(
-                    &self.inner.ks_idempotency,
-                    idem_storage_key(&request.key.tenant, &request.idempotency_key.0),
-                    encode_lsm_record(&ordered_idem)?,
-                );
-                batch.insert(
-                    &self.inner.ks_audit_events,
-                    format_order_key(order),
-                    encode_lsm_record(&audit)?,
-                );
+                batch.put_sandbox(&request.key, ordered_sb.as_ref())?;
+                batch.put_operation(&op_id, ordered_op.as_ref())?;
+                batch.put_idempotency(&ordered_idem)?;
+                batch.put_audit_event(order, &audit)?;
                 self.inner.commit_batch(batch)
             })();
             if let Err(error) = persist_result {
@@ -1273,8 +1708,7 @@ impl LsmStore {
         let public = new_arc.item.to_public()?;
         let _ = self.inner.bump_store_revision();
         let mut batch = self.inner.new_batch();
-        let bytes = encode_lsm_record(new_arc.as_ref())?;
-        batch.insert(&self.inner.ks_sandboxes, sandbox_storage_key(key), bytes);
+        batch.put_sandbox(key, new_arc.as_ref())?;
         if let Err(error) = self.inner.commit_batch(batch) {
             self.revert_sandbox(key, &new_arc, &old_arc);
             return Err(ControlError::Store(error));
@@ -1447,26 +1881,10 @@ impl LsmStore {
             let _ = self.inner.bump_store_revision();
             let mut batch = self.inner.new_batch();
             let persist_result = (|| -> Result<(), StoreError> {
-                batch.insert(
-                    &self.inner.ks_sandboxes,
-                    sandbox_storage_key(key),
-                    encode_lsm_record(new_arc.as_ref())?,
-                );
-                batch.insert(
-                    &self.inner.ks_operations,
-                    op_id.as_bytes(),
-                    encode_lsm_record(ordered_op.as_ref())?,
-                );
-                batch.insert(
-                    &self.inner.ks_idempotency,
-                    idem_storage_key(&key.tenant, &idempotency_key.0),
-                    encode_lsm_record(&ordered_idem)?,
-                );
-                batch.insert(
-                    &self.inner.ks_audit_events,
-                    format_order_key(order),
-                    encode_lsm_record(&audit)?,
-                );
+                batch.put_sandbox(key, new_arc.as_ref())?;
+                batch.put_operation(&op_id, ordered_op.as_ref())?;
+                batch.put_idempotency(&ordered_idem)?;
+                batch.put_audit_event(order, &audit)?;
                 self.inner.commit_batch(batch)
             })();
             if let Err(error) = persist_result {
@@ -1648,26 +2066,10 @@ impl LsmStore {
             let _ = self.inner.bump_store_revision();
             let mut batch = self.inner.new_batch();
             let persist_result = (|| -> Result<(), StoreError> {
-                batch.insert(
-                    &self.inner.ks_sandboxes,
-                    sandbox_storage_key(key),
-                    encode_lsm_record(new_arc.as_ref())?,
-                );
-                batch.insert(
-                    &self.inner.ks_operations,
-                    op_id.as_bytes(),
-                    encode_lsm_record(ordered_op.as_ref())?,
-                );
-                batch.insert(
-                    &self.inner.ks_idempotency,
-                    idem_storage_key(&key.tenant, &idempotency_key.0),
-                    encode_lsm_record(&ordered_idem)?,
-                );
-                batch.insert(
-                    &self.inner.ks_audit_events,
-                    format_order_key(order),
-                    encode_lsm_record(&audit)?,
-                );
+                batch.put_sandbox(key, new_arc.as_ref())?;
+                batch.put_operation(&op_id, ordered_op.as_ref())?;
+                batch.put_idempotency(&ordered_idem)?;
+                batch.put_audit_event(order, &audit)?;
                 self.inner.commit_batch(batch)
             })();
             if let Err(error) = persist_result {
@@ -1867,27 +2269,11 @@ impl LsmStore {
 
         let mut batch = self.inner.new_batch();
         let persist_result = (|| -> Result<(), StoreError> {
-            batch.insert(
-                &self.inner.ks_operations,
-                new_op.item.id.as_bytes(),
-                encode_lsm_record(new_op.as_ref())?,
-            );
-            batch.insert(
-                &self.inner.ks_sandboxes,
-                sandbox_storage_key(key),
-                encode_lsm_record(new_sb.as_ref())?,
-            );
-            batch.insert(
-                &self.inner.ks_audit_events,
-                format_order_key(order),
-                encode_lsm_record(&audit)?,
-            );
+            batch.put_operation(&new_op.item.id, new_op.as_ref())?;
+            batch.put_sandbox(key, new_sb.as_ref())?;
+            batch.put_audit_event(order, &audit)?;
             if let Some((m_order, ref m_event)) = metering_audit {
-                batch.insert(
-                    &self.inner.ks_audit_events,
-                    format_order_key(m_order),
-                    encode_lsm_record(m_event)?,
-                );
+                batch.put_audit_event(m_order, m_event)?;
             }
             self.inner.commit_batch(batch)
         })();
@@ -2077,31 +2463,11 @@ impl LsmStore {
             let _ = self.inner.bump_store_revision();
             let mut batch = self.inner.new_batch();
             let persist_result = (|| -> Result<(), StoreError> {
-                batch.insert(
-                    &self.inner.ks_sandboxes,
-                    sandbox_storage_key(key),
-                    encode_lsm_record(new_arc.as_ref())?,
-                );
-                batch.insert(
-                    &self.inner.ks_operations,
-                    op_id.as_bytes(),
-                    encode_lsm_record(ordered_op.as_ref())?,
-                );
-                batch.insert(
-                    &self.inner.ks_exec_requests,
-                    op_id.as_bytes(),
-                    encode_lsm_record(ordered_req.as_ref())?,
-                );
-                batch.insert(
-                    &self.inner.ks_idempotency,
-                    idem_storage_key(&key.tenant, &idempotency_key.0),
-                    encode_lsm_record(&ordered_idem)?,
-                );
-                batch.insert(
-                    &self.inner.ks_audit_events,
-                    format_order_key(order),
-                    encode_lsm_record(&audit)?,
-                );
+                batch.put_sandbox(key, new_arc.as_ref())?;
+                batch.put_operation(&op_id, ordered_op.as_ref())?;
+                batch.put_exec_request(&op_id, ordered_req.as_ref())?;
+                batch.put_idempotency(&ordered_idem)?;
+                batch.put_audit_event(order, &audit)?;
                 self.inner.commit_batch(batch)
             })();
             if let Err(error) = persist_result {
@@ -2235,21 +2601,9 @@ impl LsmStore {
 
         let mut batch = self.inner.new_batch();
         let persist_result = (|| -> Result<(), StoreError> {
-            batch.insert(
-                &self.inner.ks_exec_results,
-                result.operation_id.as_bytes(),
-                encode_lsm_record(persisted_res.as_ref())?,
-            );
-            batch.insert(
-                &self.inner.ks_operations,
-                new_op.item.id.as_bytes(),
-                encode_lsm_record(new_op.as_ref())?,
-            );
-            batch.insert(
-                &self.inner.ks_audit_events,
-                format_order_key(order),
-                encode_lsm_record(&audit)?,
-            );
+            batch.put_exec_result(&result.operation_id, persisted_res.as_ref())?;
+            batch.put_operation(&new_op.item.id, new_op.as_ref())?;
+            batch.put_audit_event(order, &audit)?;
             self.inner.commit_batch(batch)
         })();
         if let Err(error) = persist_result {
@@ -2411,26 +2765,10 @@ impl LsmStore {
             let _ = self.inner.bump_store_revision();
             let mut batch = self.inner.new_batch();
             let persist_result = (|| -> Result<(), StoreError> {
-                batch.insert(
-                    &self.inner.ks_sandboxes,
-                    sandbox_storage_key(child),
-                    encode_lsm_record(ordered_sb.as_ref())?,
-                );
-                batch.insert(
-                    &self.inner.ks_operations,
-                    op_id.as_bytes(),
-                    encode_lsm_record(ordered_op.as_ref())?,
-                );
-                batch.insert(
-                    &self.inner.ks_idempotency,
-                    idem_storage_key(&child.tenant, &idempotency_key.0),
-                    encode_lsm_record(&ordered_idem)?,
-                );
-                batch.insert(
-                    &self.inner.ks_audit_events,
-                    format_order_key(order),
-                    encode_lsm_record(&audit)?,
-                );
+                batch.put_sandbox(child, ordered_sb.as_ref())?;
+                batch.put_operation(&op_id, ordered_op.as_ref())?;
+                batch.put_idempotency(&ordered_idem)?;
+                batch.put_audit_event(order, &audit)?;
                 self.inner.commit_batch(batch)
             })();
             if let Err(error) = persist_result {
@@ -2527,8 +2865,7 @@ impl LsmStore {
             });
             if let Compute::Updated { new, .. } = compute {
                 self.inner.sync_autopause_index(&key, &new.1.item);
-                let bytes = encode_lsm_record(new.1.as_ref())?;
-                batch.insert(&self.inner.ks_sandboxes, sandbox_storage_key(&key), bytes);
+                batch.put_sandbox(&key, new.1.as_ref())?;
                 affected.insert((key.tenant.clone(), key.sandbox.as_str().to_owned()));
                 metering_transitions.push((
                     new.1.item.tenant.clone(),
@@ -2580,17 +2917,11 @@ impl LsmStore {
                 });
                 if let Compute::Updated { new, .. } = compute {
                     self.inner.sync_running_op_index(&new.1.item);
-                    let op_bytes = encode_lsm_record(new.1.as_ref())?;
-                    batch.insert(&self.inner.ks_operations, op_id.as_bytes(), op_bytes);
+                    batch.put_operation(&op_id, new.1.as_ref())?;
                     let audit_seq = self.inner.alloc_seq();
                     let audit_order = self.inner.alloc_order();
                     let audit = make_op_transitioned_audit_at(audit_seq, &new.1.item, at_unix_ms);
-                    let aud_bytes = encode_lsm_record(&audit)?;
-                    batch.insert(
-                        &self.inner.ks_audit_events,
-                        format_order_key(audit_order),
-                        aud_bytes,
-                    );
+                    batch.put_audit_event(audit_order, &audit)?;
                     aud_g.insert(audit_order, Arc::new(audit));
                 }
             }
@@ -2611,12 +2942,7 @@ impl LsmStore {
                     fence_token,
                     at_unix_ms,
                 );
-                let aud_bytes = encode_lsm_record(&audit)?;
-                batch.insert(
-                    &self.inner.ks_audit_events,
-                    format_order_key(audit_order),
-                    aud_bytes,
-                );
+                batch.put_audit_event(audit_order, &audit)?;
                 aud_g.insert(audit_order, Arc::new(audit));
             }
         }
@@ -2923,8 +3249,7 @@ impl LsmStore {
         let rev = new_arc.item.revision;
         let _ = self.inner.bump_store_revision();
         let mut batch = self.inner.new_batch();
-        let bytes = encode_lsm_record(new_arc.as_ref())?;
-        batch.insert(&self.inner.ks_sandboxes, sandbox_storage_key(key), bytes);
+        batch.put_sandbox(key, new_arc.as_ref())?;
         if let Err(error) = self.inner.commit_batch(batch) {
             self.revert_sandbox(key, &new_arc, &old_arc);
             return Err(ControlError::Store(error));
@@ -3034,9 +3359,8 @@ impl LsmStore {
         else {
             return Ok(None);
         };
-        let bytes = encode_lsm_record(updated.as_ref())?;
         let mut batch = self.inner.new_batch();
-        batch.insert(&self.inner.ks_meta, AUTOSCALER_KEY, bytes);
+        batch.put_autoscaler_state(updated.as_ref())?;
         self.inner.commit_batch(batch)?;
         Ok(Some(updated.idle_since_ms.clone()))
     }
@@ -3075,9 +3399,8 @@ impl LsmStore {
             new: (_, updated), ..
         } = outcome
         {
-            let bytes = encode_lsm_record(updated.as_ref())?;
             let mut batch = self.inner.new_batch();
-            batch.insert(&self.inner.ks_meta, AUTOSCALER_KEY, bytes);
+            batch.put_autoscaler_state(updated.as_ref())?;
             self.inner.commit_batch(batch)?;
         }
         Ok(())
@@ -3344,26 +3667,10 @@ impl LsmStore {
         let _ = self.inner.bump_store_revision();
         let mut batch = self.inner.new_batch();
         let persist_result = (|| -> Result<(), StoreError> {
-            batch.insert(
-                &self.inner.ks_sandboxes,
-                sandbox_storage_key(key),
-                encode_lsm_record(new_arc.as_ref())?,
-            );
-            batch.insert(
-                &self.inner.ks_operations,
-                op_id.as_bytes(),
-                encode_lsm_record(ordered_op.as_ref())?,
-            );
-            batch.insert(
-                &self.inner.ks_idempotency,
-                idem_storage_key(&key.tenant, &idempotency_key.0),
-                encode_lsm_record(&ordered_idem)?,
-            );
-            batch.insert(
-                &self.inner.ks_audit_events,
-                format_order_key(order),
-                encode_lsm_record(&audit)?,
-            );
+            batch.put_sandbox(key, new_arc.as_ref())?;
+            batch.put_operation(&op_id, ordered_op.as_ref())?;
+            batch.put_idempotency(&ordered_idem)?;
+            batch.put_audit_event(order, &audit)?;
             self.inner.commit_batch(batch)
         })();
         if let Err(error) = persist_result {
@@ -3444,17 +3751,17 @@ impl LsmStore {
                 let exec_result_g = self.inner.exec_results.pin();
                 for op_id in &op_set {
                     if op_g.remove(op_id).is_some() {
-                        batch.remove(&self.inner.ks_operations, op_id.as_bytes());
+                        batch.remove_operation(op_id);
                         stats.operations_deleted += 1;
                         dirty = true;
                     }
                     if req_g.remove(op_id).is_some() {
-                        batch.remove(&self.inner.ks_exec_requests, op_id.as_bytes());
+                        batch.remove_exec_request(op_id);
                         stats.exec_requests_deleted += 1;
                         dirty = true;
                     }
                     if exec_result_g.remove(op_id).is_some() {
-                        batch.remove(&self.inner.ks_exec_results, op_id.as_bytes());
+                        batch.remove_exec_result(op_id);
                         stats.exec_results_deleted += 1;
                         dirty = true;
                     }
@@ -3470,7 +3777,7 @@ impl LsmStore {
                     .collect();
                 for (tenant, key) in aged_idem {
                     if idem_g.remove(&(tenant.clone(), key.clone())).is_some() {
-                        batch.remove(&self.inner.ks_idempotency, idem_storage_key(&tenant, &key));
+                        batch.remove_idempotency(&tenant, &key);
                         stats.idempotency_keys_deleted += 1;
                         dirty = true;
                     }
@@ -3489,7 +3796,7 @@ impl LsmStore {
             aged_orders.truncate(limit);
             for order in aged_orders {
                 if aud_g.remove(&order).is_some() {
-                    batch.remove(&self.inner.ks_audit_events, format_order_key(order));
+                    batch.remove_audit_event(order);
                     stats.audit_events_deleted += 1;
                     dirty = true;
                 }
@@ -3583,7 +3890,7 @@ impl LsmStore {
 
         let mut batch = self.inner.new_batch();
 
-        // Clear removed keys from each keyspace and rebuild memory tables atomically.
+        // Clear removed keys from each keyspace/table and rebuild memory tables atomically.
         let mut next_sb_keys = HashSet::with_capacity(state.sandboxes.len());
         let sb_g = self.inner.sandboxes.pin();
         let id_g = self.inner.sandbox_ids.pin();
@@ -3596,8 +3903,7 @@ impl LsmStore {
                 order,
                 item: sb.clone(),
             });
-            let bytes = encode_lsm_record(ordered.as_ref())?;
-            batch.insert(&self.inner.ks_sandboxes, sandbox_storage_key(&key), bytes);
+            batch.put_sandbox(&key, ordered.as_ref())?;
             sb_g.insert(key.clone(), ordered);
             id_g.insert(sb.sandbox.clone(), key.clone());
             if sb.policy.autopause.enabled && sb.observed == SandboxStateWire::Running {
@@ -3612,7 +3918,7 @@ impl LsmStore {
             .cloned()
             .collect();
         for stale in stale_sb_keys {
-            batch.remove(&self.inner.ks_sandboxes, sandbox_storage_key(&stale));
+            batch.remove_sandbox(&stale);
             sb_g.remove(&stale);
             id_g.remove(stale.sandbox.as_str());
             ap_g.remove(&stale);
@@ -3628,8 +3934,7 @@ impl LsmStore {
                 order,
                 item: op.clone(),
             });
-            let bytes = encode_lsm_record(ordered.as_ref())?;
-            batch.insert(&self.inner.ks_operations, op.id.as_bytes(), bytes);
+            batch.put_operation(&op.id, ordered.as_ref())?;
             op_g.insert(op.id.clone(), ordered);
             if op.phase == OperationPhase::Running {
                 run_g.insert(op.id.clone(), ());
@@ -3643,7 +3948,7 @@ impl LsmStore {
             .cloned()
             .collect();
         for stale in stale_ops {
-            batch.remove(&self.inner.ks_operations, stale.as_bytes());
+            batch.remove_operation(&stale);
             op_g.remove(&stale);
             run_g.remove(&stale);
         }
@@ -3658,12 +3963,7 @@ impl LsmStore {
                 order,
                 item: idem.clone(),
             };
-            let bytes = encode_lsm_record(&ordered)?;
-            batch.insert(
-                &self.inner.ks_idempotency,
-                idem_storage_key(&idem.tenant, &idem.key),
-                bytes,
-            );
+            batch.put_idempotency(&ordered)?;
             idem_g.insert(
                 k,
                 Arc::new(IdemSlot::committed(order, idem.operation_id.clone())),
@@ -3675,7 +3975,7 @@ impl LsmStore {
             .cloned()
             .collect();
         for (tenant, key) in stale_idem {
-            batch.remove(&self.inner.ks_idempotency, idem_storage_key(&tenant, &key));
+            batch.remove_idempotency(&tenant, &key);
             idem_g.remove(&(tenant, key));
         }
 
@@ -3688,8 +3988,7 @@ impl LsmStore {
                 order,
                 item: node.clone(),
             });
-            let bytes = encode_lsm_record(ordered.as_ref())?;
-            batch.insert(&self.inner.ks_nodes, node.id.as_bytes(), bytes);
+            batch.put_node(&node.id, ordered.as_ref())?;
             node_g.insert(node.id.clone(), ordered);
         }
         let stale_nodes: Vec<String> = node_g
@@ -3698,7 +3997,7 @@ impl LsmStore {
             .cloned()
             .collect();
         for stale in stale_nodes {
-            batch.remove(&self.inner.ks_nodes, stale.as_bytes());
+            batch.remove_node(&stale);
             node_g.remove(&stale);
         }
 
@@ -3711,12 +4010,7 @@ impl LsmStore {
                 order,
                 item: req.clone(),
             });
-            let bytes = encode_lsm_record(ordered.as_ref())?;
-            batch.insert(
-                &self.inner.ks_exec_requests,
-                req.operation_id.as_bytes(),
-                bytes,
-            );
+            batch.put_exec_request(&req.operation_id, ordered.as_ref())?;
             req_g.insert(req.operation_id.clone(), ordered);
         }
         let stale_reqs: Vec<String> = req_g
@@ -3725,7 +4019,7 @@ impl LsmStore {
             .cloned()
             .collect();
         for stale in stale_reqs {
-            batch.remove(&self.inner.ks_exec_requests, stale.as_bytes());
+            batch.remove_exec_request(&stale);
             req_g.remove(&stale);
         }
 
@@ -3738,12 +4032,7 @@ impl LsmStore {
                 order,
                 item: res.clone(),
             });
-            let bytes = encode_lsm_record(ordered.as_ref())?;
-            batch.insert(
-                &self.inner.ks_exec_results,
-                res.operation_id.as_bytes(),
-                bytes,
-            );
+            batch.put_exec_result(&res.operation_id, ordered.as_ref())?;
             exec_result_guard.insert(res.operation_id.clone(), ordered);
         }
         let stale_exec_results: Vec<String> = exec_result_guard
@@ -3752,7 +4041,7 @@ impl LsmStore {
             .cloned()
             .collect();
         for stale in stale_exec_results {
-            batch.remove(&self.inner.ks_exec_results, stale.as_bytes());
+            batch.remove_exec_result(&stale);
             exec_result_guard.remove(&stale);
         }
 
@@ -3762,13 +4051,12 @@ impl LsmStore {
         for (idx, event) in state.audit_events.iter().enumerate() {
             let order = (idx as u64) + 1;
             next_audit_orders.insert(order);
-            let bytes = encode_lsm_record(event)?;
-            batch.insert(&self.inner.ks_audit_events, format_order_key(order), bytes);
+            batch.put_audit_event(order, event)?;
             aud_g.insert(order, Arc::new(event.clone()));
         }
         for stale in existing_audit_orders {
             if !next_audit_orders.contains(&stale) {
-                batch.remove(&self.inner.ks_audit_events, format_order_key(stale));
+                batch.remove_audit_event(stale);
                 aud_g.remove(&stale);
             }
         }
@@ -3841,8 +4129,13 @@ impl ControlStore for LsmStore {
     }
 
     fn check_ready(&self) -> Result<(), StoreError> {
-        let _ = self.inner.ks_meta.get(META_KEY).map_err(lsm_err)?;
-        Ok(())
+        match &self.inner.driver {
+            PersistenceDriver::Fjall(fjall) => {
+                let _ = fjall.ks_meta.get(META_KEY).map_err(lsm_err)?;
+                Ok(())
+            }
+            PersistenceDriver::Sqlite(_) => Ok(()),
+        }
     }
 
     fn try_record_audit(

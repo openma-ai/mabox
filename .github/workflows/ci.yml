@@ -131,3 +131,44 @@ jobs:
             | tar -xz -C "$RUNNER_TEMP" kubeconform
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - run: scripts/ci.sh helm
+
+  macos-arm64:
+    name: macOS ARM64 parity & Swift VZ helper
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify Apple Virtualization.framework Swift helper compiles
+        run: |
+          tmpdir=$(mktemp -d)
+          swiftc -O -framework Virtualization crates/mabox-node/src/vz_helper.swift -o "$tmpdir/mabox-vz-helper"
+          rm -rf "$tmpdir"
+      - name: Run workspace tests and dual-architecture TCK suites
+        run: |
+          cargo test --workspace --locked --test repository_tck --test runtime_tck
+          cargo test -p mabox-cli -p mabox-node -p mabox-protocol -p mabox-guest-agent --locked
+
+  windows-x64:
+    name: Windows x86_64 compilation & unit tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify full workspace compiles on Windows
+        run: cargo check --workspace --all-targets --locked
+      - name: Run core, control, protocol, and CLI tests on Windows
+        run: cargo test -p mabox-core -p mabox-protocol -p mabox-control -p mabox-cli --locked
+
+  typescript-sdk:
+    name: TypeScript SDK tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run @mabox/sdk test suite
+        working-directory: sdk/ts
+        run: npm test

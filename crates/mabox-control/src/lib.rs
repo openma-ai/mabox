@@ -21,11 +21,18 @@ use serde_json::json;
 
 pub mod autoscaler;
 pub mod http_client;
+pub mod http_server;
 mod lsm_store;
 mod normalized_ops;
 mod normalized_postgres;
+pub mod repository;
+mod sqlite_store;
 pub use lsm_store::{LsmDurability, LsmStore};
 pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
+pub use repository::{
+    ControlRepository, ControlStoreRepository, OperationLookup, PendingNodeDispatches, RepoFuture,
+};
+pub use sqlite_store::{SqliteDurability, SqliteStore};
 
 pub const METERING_STATE_TRANSITION_ACTION: &str = "metering.state_transition";
 pub const METERING_TELEMETRY_ACTION: &str = "metering.telemetry";
@@ -4217,6 +4224,102 @@ impl<S: ControlStore> ControlPlane<S> {
         operation_id: &str,
     ) -> Result<Option<(PersistedOperation, Option<PersistedExecResult>)>, ControlError> {
         Ok(self.store.get_operation(operation_id)?)
+    }
+
+    /// Prunes aged terminal operations and audit events from the backing
+    /// [`ControlStore`], matching [`LsmStore::prune_history`] and
+    /// [`SqliteStore::prune_history`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when loading or saving metadata fails.
+    pub fn prune_history(
+        &mut self,
+        audit_before_unix_ms: Option<u64>,
+        ops_before_unix_ms: Option<u64>,
+        max_rows: usize,
+    ) -> Result<PruneStats, StoreError> {
+        let limit = max_rows.clamp(1, 50_000);
+        let mut state = self.store.load()?.normalized();
+        let mut report = PruneStats::default();
+        let mut dirty = false;
+
+        if let Some(ops_cutoff) = ops_before_unix_ms {
+            let mut latest_audit_by_op: HashMap<String, u64> = HashMap::new();
+            for event in &state.audit_events {
+                if let Some(op_id) = &event.operation_id {
+                    latest_audit_by_op
+                        .entry(op_id.clone())
+                        .and_modify(|ts| *ts = (*ts).max(event.at_unix_ms))
+                        .or_insert(event.at_unix_ms);
+                }
+            }
+            let aged_ops: std::collections::HashSet<String> = state
+                .operations
+                .iter()
+                .filter(|op| {
+                    matches!(op.phase, OperationPhase::Succeeded | OperationPhase::Failed)
+                        && latest_audit_by_op
+                            .get(&op.id)
+                            .is_some_and(|&ts| ts < ops_cutoff)
+                })
+                .take(limit)
+                .map(|op| op.id.clone())
+                .collect();
+            if !aged_ops.is_empty() {
+                let before_ops = state.operations.len();
+                state.operations.retain(|op| !aged_ops.contains(&op.id));
+                report.operations_deleted =
+                    u64::try_from(before_ops - state.operations.len()).unwrap_or(u64::MAX);
+
+                let before_exec_requests = state.exec_requests.len();
+                state
+                    .exec_requests
+                    .retain(|req| !aged_ops.contains(&req.operation_id));
+                report.exec_requests_deleted =
+                    u64::try_from(before_exec_requests - state.exec_requests.len())
+                        .unwrap_or(u64::MAX);
+
+                let before_exec_results = state.exec_results.len();
+                state
+                    .exec_results
+                    .retain(|res| !aged_ops.contains(&res.operation_id));
+                report.exec_results_deleted =
+                    u64::try_from(before_exec_results - state.exec_results.len())
+                        .unwrap_or(u64::MAX);
+
+                let before_idem = state.idempotency.len();
+                state
+                    .idempotency
+                    .retain(|entry| !aged_ops.contains(&entry.operation_id));
+                report.idempotency_keys_deleted =
+                    u64::try_from(before_idem - state.idempotency.len()).unwrap_or(u64::MAX);
+                dirty = true;
+            }
+        }
+
+        if let Some(audit_cutoff) = audit_before_unix_ms {
+            let mut remaining = limit;
+            let mut deleted = 0_u64;
+            state.audit_events.retain(|event| {
+                if remaining > 0 && event.at_unix_ms < audit_cutoff {
+                    remaining -= 1;
+                    deleted += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            if deleted > 0 {
+                report.audit_events_deleted = deleted;
+                dirty = true;
+            }
+        }
+
+        if dirty {
+            self.store.save(&state)?;
+        }
+        Ok(report)
     }
 
     /// Returns durable audit records in append order.

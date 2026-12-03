@@ -1,0 +1,2375 @@
+//! Dependency-inverted persistence boundary hiding PostgreSQL, SQLite, LSM,
+//! and legacy stores behind one async [`ControlRepository`] contract.
+//!
+//! High-level components ([`crate::http_server::ControlServer`], HTTP routes,
+//! background lease/autopause reapers, long-polling notifiers, and local dev
+//! servers) depend **only** on [`ControlRepository`]. Concrete database
+//! engines sit below this trait and are interchangeable without altering a
+//! single line of control-plane or HTTP state-machine logic:
+//!
+//! - [`NormalizedPostgresStore`]: cloud PostgreSQL 17 (1-RTT atomic CTEs via
+//!   `deadpool-postgres`).
+//! - [`SqliteStore`]: local single-file SQLite (WAL + 8 normalized tables +
+//!   wait-free `papaya` reads + lock-free group commit).
+//! - [`LsmStore`]: local embedded `fjall` v3 LSM-tree + `papaya`.
+//! - [`ControlStoreRepository`]: bounded MPSC actor adapter for any synchronous
+//!   [`ControlStore`] (`FileStore`, JSONB `PostgresStore`, `MemoryStore`).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::thread;
+
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{
+    AuditEvent, ControlError, ControlPlane, ControlState, ControlStore, CreateRequest,
+    DefragConfig, DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest,
+    IdempotencyKey, LsmDurability, LsmStore, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
+    NodeExecDispatch, NodeExecResult, NodeHeartbeatMetrics, NodeId, NormalizedPostgresStore,
+    OperationKind, OperationRef, PersistedEdge, PersistedExecResult, PersistedOperation,
+    PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport, SandboxKey,
+    SandboxPolicy, SandboxRecord, SchedulerStrategy, SqliteDurability, SqliteStore, StoreError,
+};
+
+const LEGACY_REPO_CHANNEL_CAPACITY: usize = 1024;
+
+/// Boxed `Send` future returned by object-safe [`ControlRepository`] methods.
+pub type RepoFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Result type for operation + optional exec result lookups.
+pub type OperationLookup = Option<(PersistedOperation, Option<PersistedExecResult>)>;
+
+/// Pending node dispatches returned to a polling worker.
+pub type PendingNodeDispatches = (Vec<NodeDispatch>, Vec<NodeExecDispatch>);
+
+/// Dependency-inverted asynchronous repository abstraction for the mabox
+/// control plane.
+///
+/// Every database engine (cloud PostgreSQL, embedded SQLite, embedded LSM, or
+/// custom `ControlStore`) implements this trait so upper layers remain
+/// completely agnostic of SQL dialects, connection pooling, or file layouts.
+pub trait ControlRepository: Send + Sync + fmt::Debug {
+    /// Short identifier of the concrete persistence engine (e.g. `"sqlite"`,
+    /// `"postgres-normalized"`, `"lsm"`).
+    fn backend_name(&self) -> &'static str;
+
+    /// Verifies that the backing database is reachable and healthy.
+    fn check_ready(&self) -> RepoFuture<'_, Result<(), StoreError>>;
+
+    /// Loads a full consistent snapshot of control-plane state.
+    fn load_state(&self) -> RepoFuture<'_, Result<ControlState, StoreError>>;
+
+    /// Looks up one public sandbox record by tenant-scoped key.
+    fn get_public_sandbox<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>>;
+
+    /// Looks up one operation and its optional exec result.
+    fn get_operation<'a>(
+        &'a self,
+        op_id: &'a str,
+    ) -> RepoFuture<'a, Result<OperationLookup, ControlError>>;
+
+    /// Loads durable audit events in append order.
+    fn audit_events(&self) -> RepoFuture<'_, Result<Vec<AuditEvent>, StoreError>>;
+
+    /// Lists running sandboxes eligible for autopause at `now_unix_ms`.
+    fn autopause_due_records(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<SandboxRecord>, ControlError>>;
+
+    /// Counts active (non-terminal) sandboxes owned by `tenant`.
+    fn active_sandbox_count<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> RepoFuture<'a, Result<u64, StoreError>>;
+
+    /// Returns all pending lifecycle commands and guest exec dispatches for `node`.
+    fn pending_dispatches<'a>(
+        &'a self,
+        node: &'a NodeId,
+    ) -> RepoFuture<'a, Result<PendingNodeDispatches, ControlError>>;
+
+    /// Creates a sandbox with an explicit policy under an idempotency key.
+    fn create_with_policy<'a>(
+        &'a self,
+        request: &'a CreateRequest,
+        policy: &'a SandboxPolicy,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>>;
+
+    /// Persists a node heartbeat and capacity update.
+    fn heartbeat<'a>(
+        &'a self,
+        node: &'a NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(), ControlError>>;
+
+    /// Assigns a sandbox to `node` and returns the fenced launch/restore command.
+    fn assign_node<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>>;
+
+    /// Schedules a restore of a checkpointed sandbox onto `node`.
+    fn restore<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>>;
+
+    /// Queues a fenced lifecycle command (`pause`/`snapshot`/`resume`/`destroy`).
+    #[allow(clippy::too_many_arguments)]
+    fn request_node_command<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: &'a NodeCommandKind,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>>;
+
+    /// Applies a fenced node lifecycle observation event.
+    fn apply_node_event<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        event: &'a NodeEvent,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>>;
+
+    /// Durably enqueues a fenced guest command execution request.
+    fn exec<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        request: &'a ExecRequest,
+    ) -> RepoFuture<'a, Result<ExecOperationRef, ControlError>>;
+
+    /// Applies a fenced guest execution result reported by the node agent.
+    fn apply_node_exec_result<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        result: &'a NodeExecResult,
+    ) -> RepoFuture<'a, Result<ExecRecord, ControlError>>;
+
+    /// Forks a new child sandbox from `source`'s latest durable checkpoint.
+    fn fork<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>>;
+
+    /// Renews a sandbox's lease window.
+    fn renew_lease<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>>;
+
+    /// Appends one durable audit event.
+    #[allow(clippy::too_many_arguments)]
+    fn record_audit<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        action: &'a str,
+        actor: &'a str,
+        at_unix_ms: u64,
+        operation_id: Option<&'a str>,
+        details: &'a Value,
+    ) -> RepoFuture<'a, Result<AuditEvent, ControlError>>;
+
+    /// Fails closed all non-terminal sandboxes and operations previously held by
+    /// a restarted node.
+    fn reconcile_node_restart<'a>(
+        &'a self,
+        node: &'a NodeId,
+    ) -> RepoFuture<'a, Result<u64, ControlError>>;
+
+    /// Reconciles idle sandboxes eligible for autopause.
+    fn reconcile_autopause(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<OperationRef>, ControlError>>;
+
+    /// Reconciles sandboxes whose hard lease deadline has elapsed.
+    fn reconcile_expired_leases(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<OperationRef>, ControlError>>;
+
+    /// Runs one defragmentation planning/migration step.
+    fn execute_defrag_step<'a>(
+        &'a self,
+        config: &'a DefragConfig,
+        dry_run: bool,
+    ) -> RepoFuture<'a, Result<DefragExecutionReport, ControlError>>;
+
+    /// Prunes aged terminal operations and audit records.
+    fn prune_history(
+        &self,
+        audit_before_unix_ms: Option<u64>,
+        ops_before_unix_ms: Option<u64>,
+        max_rows: u64,
+    ) -> RepoFuture<'_, Result<PruneStats, StoreError>>;
+
+    /// Persists a Wave 7/8 node heartbeat including pool, physical headroom,
+    /// preemption status, and active ingress sandboxes.
+    fn heartbeat_with_metrics<'a>(
+        &'a self,
+        node: &'a NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(), ControlError>>;
+
+    /// Runs one Wave 7 idle-first smooth rebalance planning/migration step.
+    fn execute_rebalance_step<'a>(
+        &'a self,
+        config: &'a RebalanceConfig,
+        dry_run: bool,
+    ) -> RepoFuture<'a, Result<RebalanceExecutionReport, ControlError>>;
+
+    /// Durably queues an unassigned `Creating` sandbox for auto-claim when the
+    /// fleet is scaling from zero.
+    fn queue_pending_assignment<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+    ) -> RepoFuture<'a, Result<u64, ControlError>>;
+
+    /// Auto-claims queued unassigned `Creating` sandboxes onto available nodes.
+    fn claim_pending_assignments(
+        &self,
+        strategy: SchedulerStrategy,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<(NodeId, NodeCommand)>, ControlError>>;
+
+    /// Atomically acquires or renews the distributed embedded autoscaler lease.
+    fn try_acquire_autoscaler_lease<'a>(
+        &'a self,
+        holder: &'a str,
+        now_unix_ms: u64,
+        lease_ttl_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<BTreeMap<String, u64>>, ControlError>>;
+
+    /// Commits updated autoscaler idle timestamps and optionally releases the lease.
+    fn commit_autoscaler_state<'a>(
+        &'a self,
+        holder: &'a str,
+        idle_since_ms: &'a BTreeMap<String, u64>,
+        release_lease: bool,
+    ) -> RepoFuture<'a, Result<(), ControlError>>;
+
+    /// Looks up a persisted sandbox by globally unique `sandbox_id` (ingress routing).
+    fn find_sandbox_by_id<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>>;
+
+    /// Persists or updates a dynamic edge-proxy heartbeat when backed by a
+    /// shared multi-replica database (PostgreSQL).
+    fn upsert_edge<'a>(
+        &'a self,
+        _edge: &'a PersistedEdge,
+    ) -> RepoFuture<'a, Result<(), StoreError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Removes a dynamic edge-proxy record by `edge_id` when durably persisted.
+    fn delete_edge<'a>(&'a self, _edge_id: &'a str) -> RepoFuture<'a, Result<bool, StoreError>> {
+        Box::pin(std::future::ready(Ok(false)))
+    }
+
+    /// Lists healthy dynamic edge-proxy records from a shared durable store, or
+    /// returns `Ok(None)` when the backend delegates to in-process `ServerRuntime`.
+    fn list_healthy_edges<'a>(
+        &'a self,
+        _pool: Option<&'a str>,
+        _min_heartbeat_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<Vec<PersistedEdge>>, StoreError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Cloud PostgreSQL implementation (`NormalizedPostgresStore`)
+// ---------------------------------------------------------------------------
+
+impl ControlRepository for NormalizedPostgresStore {
+    fn backend_name(&self) -> &'static str {
+        "postgres-normalized"
+    }
+
+    fn check_ready(&self) -> RepoFuture<'_, Result<(), StoreError>> {
+        Box::pin(self.check_ready_async())
+    }
+
+    fn load_state(&self) -> RepoFuture<'_, Result<ControlState, StoreError>> {
+        Box::pin(self.load_async())
+    }
+
+    fn get_public_sandbox<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        Box::pin(self.get_public_sandbox_async(key))
+    }
+
+    fn get_operation<'a>(
+        &'a self,
+        op_id: &'a str,
+    ) -> RepoFuture<'a, Result<OperationLookup, ControlError>> {
+        Box::pin(async move {
+            self.get_operation_async(op_id)
+                .await
+                .map_err(ControlError::Store)
+        })
+    }
+
+    fn audit_events(&self) -> RepoFuture<'_, Result<Vec<AuditEvent>, StoreError>> {
+        Box::pin(self.audit_events_async())
+    }
+
+    fn autopause_due_records(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<SandboxRecord>, ControlError>> {
+        Box::pin(self.autopause_due_records_async(now_unix_ms))
+    }
+
+    fn active_sandbox_count<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> RepoFuture<'a, Result<u64, StoreError>> {
+        Box::pin(self.active_sandbox_count_async(tenant))
+    }
+
+    fn pending_dispatches<'a>(
+        &'a self,
+        node: &'a NodeId,
+    ) -> RepoFuture<'a, Result<PendingNodeDispatches, ControlError>> {
+        Box::pin(self.pending_dispatches_async(node))
+    }
+
+    fn create_with_policy<'a>(
+        &'a self,
+        request: &'a CreateRequest,
+        policy: &'a SandboxPolicy,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        Box::pin(self.create_with_policy_async(request, policy))
+    }
+
+    fn heartbeat<'a>(
+        &'a self,
+        node: &'a NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        Box::pin(self.heartbeat_async(node, capacity_cpu, capacity_memory_mib, now_unix_ms))
+    }
+
+    fn assign_node<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        Box::pin(self.assign_node_async(key, node, expected_revision, idempotency_key))
+    }
+
+    fn restore<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        Box::pin(self.restore_async(key, node, expected_revision, idempotency_key))
+    }
+
+    fn request_node_command<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: &'a NodeCommandKind,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        Box::pin(self.request_node_command_async(
+            key,
+            expected_revision,
+            idempotency_key,
+            kind,
+            desired,
+            command_kind,
+        ))
+    }
+
+    fn apply_node_event<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        event: &'a NodeEvent,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        Box::pin(self.apply_node_event_async(key, event))
+    }
+
+    fn exec<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        request: &'a ExecRequest,
+    ) -> RepoFuture<'a, Result<ExecOperationRef, ControlError>> {
+        Box::pin(self.exec_async(key, expected_revision, idempotency_key, request))
+    }
+
+    fn apply_node_exec_result<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        result: &'a NodeExecResult,
+    ) -> RepoFuture<'a, Result<ExecRecord, ControlError>> {
+        Box::pin(self.apply_node_exec_result_async(key, result))
+    }
+
+    fn fork<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        Box::pin(self.fork_async(source, child, idempotency_key, now_unix_ms))
+    }
+
+    fn renew_lease<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        Box::pin(self.renew_lease_async(key, expected_revision, extension_ms, now_unix_ms))
+    }
+
+    fn record_audit<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        action: &'a str,
+        actor: &'a str,
+        at_unix_ms: u64,
+        operation_id: Option<&'a str>,
+        details: &'a Value,
+    ) -> RepoFuture<'a, Result<AuditEvent, ControlError>> {
+        Box::pin(self.record_audit_async(
+            tenant,
+            sandbox,
+            action,
+            actor,
+            at_unix_ms,
+            operation_id,
+            details,
+        ))
+    }
+
+    fn reconcile_node_restart<'a>(
+        &'a self,
+        node: &'a NodeId,
+    ) -> RepoFuture<'a, Result<u64, ControlError>> {
+        Box::pin(self.reconcile_node_restart_async(node))
+    }
+
+    fn reconcile_autopause(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<OperationRef>, ControlError>> {
+        Box::pin(self.reconcile_autopause_async(now_unix_ms))
+    }
+
+    fn reconcile_expired_leases(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<OperationRef>, ControlError>> {
+        Box::pin(self.reconcile_expired_leases_async(now_unix_ms))
+    }
+
+    fn execute_defrag_step<'a>(
+        &'a self,
+        config: &'a DefragConfig,
+        dry_run: bool,
+    ) -> RepoFuture<'a, Result<DefragExecutionReport, ControlError>> {
+        Box::pin(self.execute_defrag_step_async(config, dry_run))
+    }
+
+    fn prune_history(
+        &self,
+        audit_before_unix_ms: Option<u64>,
+        ops_before_unix_ms: Option<u64>,
+        max_rows: u64,
+    ) -> RepoFuture<'_, Result<PruneStats, StoreError>> {
+        Box::pin(self.prune_history_async(audit_before_unix_ms, ops_before_unix_ms, max_rows))
+    }
+
+    fn heartbeat_with_metrics<'a>(
+        &'a self,
+        node: &'a NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        Box::pin(self.heartbeat_with_metrics_async(node, metrics, now_unix_ms))
+    }
+
+    fn execute_rebalance_step<'a>(
+        &'a self,
+        config: &'a RebalanceConfig,
+        dry_run: bool,
+    ) -> RepoFuture<'a, Result<RebalanceExecutionReport, ControlError>> {
+        Box::pin(self.execute_rebalance_step_async(config, dry_run))
+    }
+
+    fn queue_pending_assignment<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+    ) -> RepoFuture<'a, Result<u64, ControlError>> {
+        Box::pin(self.queue_pending_assignment_async(key, expected_revision))
+    }
+
+    fn claim_pending_assignments(
+        &self,
+        strategy: SchedulerStrategy,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<(NodeId, NodeCommand)>, ControlError>> {
+        Box::pin(self.claim_pending_assignments_async(strategy, now_unix_ms, max_heartbeat_age_ms))
+    }
+
+    fn try_acquire_autoscaler_lease<'a>(
+        &'a self,
+        holder: &'a str,
+        now_unix_ms: u64,
+        lease_ttl_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<BTreeMap<String, u64>>, ControlError>> {
+        Box::pin(self.try_acquire_autoscaler_lease_async(holder, now_unix_ms, lease_ttl_ms))
+    }
+
+    fn commit_autoscaler_state<'a>(
+        &'a self,
+        holder: &'a str,
+        idle_since_ms: &'a BTreeMap<String, u64>,
+        release_lease: bool,
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        Box::pin(self.commit_autoscaler_state_async(holder, idle_since_ms, release_lease))
+    }
+
+    fn find_sandbox_by_id<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
+        Box::pin(self.find_sandbox_by_id_async(sandbox_id))
+    }
+
+    fn upsert_edge<'a>(
+        &'a self,
+        edge: &'a PersistedEdge,
+    ) -> RepoFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.upsert_edge_async(edge))
+    }
+
+    fn delete_edge<'a>(&'a self, edge_id: &'a str) -> RepoFuture<'a, Result<bool, StoreError>> {
+        Box::pin(self.delete_edge_async(edge_id))
+    }
+
+    fn list_healthy_edges<'a>(
+        &'a self,
+        pool: Option<&'a str>,
+        min_heartbeat_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<Vec<PersistedEdge>>, StoreError>> {
+        Box::pin(async move {
+            self.list_healthy_edges_async(pool, min_heartbeat_unix_ms)
+                .await
+                .map(Some)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Embedded lock-free helpers shared by `LsmStore` and `SqliteStore`
+// ---------------------------------------------------------------------------
+
+async fn run_embedded_write<T, F>(buffered: bool, op: F) -> Result<T, ControlError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ControlError> + Send + 'static,
+{
+    if buffered {
+        op()
+    } else {
+        tokio::task::spawn_blocking(op).await.map_err(|error| {
+            ControlError::Store(StoreError::Backend(format!(
+                "embedded store write task failed: {error}"
+            )))
+        })?
+    }
+}
+
+async fn run_embedded_store_write<T, F>(buffered: bool, op: F) -> Result<T, StoreError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, StoreError> + Send + 'static,
+{
+    if buffered {
+        op()
+    } else {
+        tokio::task::spawn_blocking(op).await.map_err(|error| {
+            StoreError::Backend(format!("embedded store write task failed: {error}"))
+        })?
+    }
+}
+
+impl ControlRepository for LsmStore {
+    fn backend_name(&self) -> &'static str {
+        "lsm"
+    }
+
+    fn check_ready(&self) -> RepoFuture<'_, Result<(), StoreError>> {
+        let result = ControlStore::check_ready(self);
+        Box::pin(std::future::ready(result))
+    }
+
+    fn load_state(&self) -> RepoFuture<'_, Result<ControlState, StoreError>> {
+        let result = self.load_state();
+        Box::pin(std::future::ready(result))
+    }
+
+    fn get_public_sandbox<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        let result = self.get_public_sandbox(key);
+        Box::pin(std::future::ready(result))
+    }
+
+    fn get_operation<'a>(
+        &'a self,
+        op_id: &'a str,
+    ) -> RepoFuture<'a, Result<OperationLookup, ControlError>> {
+        let result = Ok(self.get_operation_ref(op_id));
+        Box::pin(std::future::ready(result))
+    }
+
+    fn audit_events(&self) -> RepoFuture<'_, Result<Vec<AuditEvent>, StoreError>> {
+        let result = Ok(self.audit_events_list());
+        Box::pin(std::future::ready(result))
+    }
+
+    fn autopause_due_records(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<SandboxRecord>, ControlError>> {
+        let result = self.autopause_due_records(now_unix_ms);
+        Box::pin(std::future::ready(result))
+    }
+
+    fn active_sandbox_count<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> RepoFuture<'a, Result<u64, StoreError>> {
+        let result = Ok(self.active_sandbox_count(tenant));
+        Box::pin(std::future::ready(result))
+    }
+
+    fn pending_dispatches<'a>(
+        &'a self,
+        node: &'a NodeId,
+    ) -> RepoFuture<'a, Result<PendingNodeDispatches, ControlError>> {
+        let result = self.pending_dispatches(node);
+        Box::pin(std::future::ready(result))
+    }
+
+    fn create_with_policy<'a>(
+        &'a self,
+        request: &'a CreateRequest,
+        policy: &'a SandboxPolicy,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.create_with_policy(request, policy);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let request = request.clone();
+        let policy = policy.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_with_policy(&request, &policy)
+        }))
+    }
+
+    fn heartbeat<'a>(
+        &'a self,
+        node: &'a NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.heartbeat(node, capacity_cpu, capacity_memory_mib, now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.heartbeat(&node, capacity_cpu, capacity_memory_mib, now_unix_ms)
+        }))
+    }
+
+    fn assign_node<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.assign_node(key, node, expected_revision, idempotency_key);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let node = node.clone();
+        let idem = idempotency_key.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.assign_node(&key, &node, expected_revision, &idem)
+        }))
+    }
+
+    fn restore<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.restore(key, node, expected_revision, idempotency_key);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let node = node.clone();
+        let idem = idempotency_key.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.restore(&key, &node, expected_revision, &idem)
+        }))
+    }
+
+    fn request_node_command<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: &'a NodeCommandKind,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.request_node_command(
+                key,
+                expected_revision,
+                idempotency_key,
+                kind,
+                desired,
+                command_kind,
+            );
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let idem = idempotency_key.clone();
+        let command_kind = command_kind.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.request_node_command(&key, expected_revision, &idem, kind, desired, &command_kind)
+        }))
+    }
+
+    fn apply_node_event<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        event: &'a NodeEvent,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.apply_node_event(key, event);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_node_event(&key, &event)
+        }))
+    }
+
+    fn exec<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        request: &'a ExecRequest,
+    ) -> RepoFuture<'a, Result<ExecOperationRef, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.exec(key, expected_revision, idempotency_key, request);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let idem = idempotency_key.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.exec(&key, expected_revision, &idem, &request)
+        }))
+    }
+
+    fn apply_node_exec_result<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        result: &'a NodeExecResult,
+    ) -> RepoFuture<'a, Result<ExecRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let res = self.apply_node_exec_result(key, result);
+            return Box::pin(std::future::ready(res));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let result = result.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_node_exec_result(&key, &result)
+        }))
+    }
+
+    fn fork<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.fork(source, child, idempotency_key, now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let source = source.clone();
+        let child = child.clone();
+        let idem = idempotency_key.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.fork(&source, &child, &idem, now_unix_ms)
+        }))
+    }
+
+    fn renew_lease<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.renew_lease(key, expected_revision, extension_ms, now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.renew_lease(&key, expected_revision, extension_ms, now_unix_ms)
+        }))
+    }
+
+    fn record_audit<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        action: &'a str,
+        actor: &'a str,
+        at_unix_ms: u64,
+        operation_id: Option<&'a str>,
+        details: &'a Value,
+    ) -> RepoFuture<'a, Result<AuditEvent, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.record_audit(
+                tenant,
+                sandbox,
+                action,
+                actor,
+                at_unix_ms,
+                operation_id,
+                details,
+            );
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let sandbox = sandbox.to_owned();
+        let action = action.to_owned();
+        let actor = actor.to_owned();
+        let operation_id = operation_id.map(str::to_owned);
+        let details = details.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.record_audit(
+                &tenant,
+                &sandbox,
+                &action,
+                &actor,
+                at_unix_ms,
+                operation_id.as_deref(),
+                &details,
+            )
+        }))
+    }
+
+    fn reconcile_node_restart<'a>(
+        &'a self,
+        node: &'a NodeId,
+    ) -> RepoFuture<'a, Result<u64, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.reconcile_node_restart(node);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.reconcile_node_restart(&node)
+        }))
+    }
+
+    fn reconcile_autopause(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<OperationRef>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.reconcile_autopause(now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.reconcile_autopause(now_unix_ms)
+        }))
+    }
+
+    fn reconcile_expired_leases(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<OperationRef>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.reconcile_expired_leases(now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.reconcile_expired_leases(now_unix_ms)
+        }))
+    }
+
+    fn execute_defrag_step<'a>(
+        &'a self,
+        config: &'a DefragConfig,
+        dry_run: bool,
+    ) -> RepoFuture<'a, Result<DefragExecutionReport, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.execute_defrag_step(config, dry_run);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let config = *config;
+        Box::pin(run_embedded_write(false, move || {
+            store.execute_defrag_step(&config, dry_run)
+        }))
+    }
+
+    fn prune_history(
+        &self,
+        audit_before_unix_ms: Option<u64>,
+        ops_before_unix_ms: Option<u64>,
+        max_rows: u64,
+    ) -> RepoFuture<'_, Result<PruneStats, StoreError>> {
+        let max_rows = usize::try_from(max_rows).unwrap_or(1_000);
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.prune_history(audit_before_unix_ms, ops_before_unix_ms, max_rows);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        Box::pin(run_embedded_store_write(false, move || {
+            store.prune_history(audit_before_unix_ms, ops_before_unix_ms, max_rows)
+        }))
+    }
+
+    fn heartbeat_with_metrics<'a>(
+        &'a self,
+        node: &'a NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.heartbeat_with_metrics(node, metrics, now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.heartbeat_with_metrics(&node, metrics, now_unix_ms)
+        }))
+    }
+
+    fn execute_rebalance_step<'a>(
+        &'a self,
+        config: &'a RebalanceConfig,
+        dry_run: bool,
+    ) -> RepoFuture<'a, Result<RebalanceExecutionReport, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.execute_rebalance_step(config, dry_run);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let config = *config;
+        Box::pin(run_embedded_write(false, move || {
+            store.execute_rebalance_step(&config, dry_run)
+        }))
+    }
+
+    fn queue_pending_assignment<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+    ) -> RepoFuture<'a, Result<u64, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.queue_pending_assignment(key, expected_revision);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.queue_pending_assignment(&key, expected_revision)
+        }))
+    }
+
+    fn claim_pending_assignments(
+        &self,
+        strategy: SchedulerStrategy,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<(NodeId, NodeCommand)>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result =
+                self.claim_pending_assignments(strategy, now_unix_ms, max_heartbeat_age_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.claim_pending_assignments(strategy, now_unix_ms, max_heartbeat_age_ms)
+        }))
+    }
+
+    fn try_acquire_autoscaler_lease<'a>(
+        &'a self,
+        holder: &'a str,
+        now_unix_ms: u64,
+        lease_ttl_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<BTreeMap<String, u64>>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.try_acquire_autoscaler_lease(holder, now_unix_ms, lease_ttl_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let holder = holder.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.try_acquire_autoscaler_lease(&holder, now_unix_ms, lease_ttl_ms)
+        }))
+    }
+
+    fn commit_autoscaler_state<'a>(
+        &'a self,
+        holder: &'a str,
+        idle_since_ms: &'a BTreeMap<String, u64>,
+        release_lease: bool,
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.commit_autoscaler_state(holder, idle_since_ms, release_lease);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let holder = holder.to_owned();
+        let idle = idle_since_ms.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.commit_autoscaler_state(&holder, &idle, release_lease)
+        }))
+    }
+
+    fn find_sandbox_by_id<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.find_sandbox_by_id(sandbox_id))))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Embedded SQLite implementation (`SqliteStore`)
+// ---------------------------------------------------------------------------
+
+impl ControlRepository for SqliteStore {
+    fn backend_name(&self) -> &'static str {
+        "sqlite"
+    }
+
+    fn check_ready(&self) -> RepoFuture<'_, Result<(), StoreError>> {
+        let result = ControlStore::check_ready(self);
+        Box::pin(std::future::ready(result))
+    }
+
+    fn load_state(&self) -> RepoFuture<'_, Result<ControlState, StoreError>> {
+        let result = self.load_state();
+        Box::pin(std::future::ready(result))
+    }
+
+    fn get_public_sandbox<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        let result = self.as_embedded().get_public_sandbox(key);
+        Box::pin(std::future::ready(result))
+    }
+
+    fn get_operation<'a>(
+        &'a self,
+        op_id: &'a str,
+    ) -> RepoFuture<'a, Result<OperationLookup, ControlError>> {
+        let result = Ok(self.get_operation_ref(op_id));
+        Box::pin(std::future::ready(result))
+    }
+
+    fn audit_events(&self) -> RepoFuture<'_, Result<Vec<AuditEvent>, StoreError>> {
+        let result = Ok(self.as_embedded().audit_events_list());
+        Box::pin(std::future::ready(result))
+    }
+
+    fn autopause_due_records(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<SandboxRecord>, ControlError>> {
+        let result = self.as_embedded().autopause_due_records(now_unix_ms);
+        Box::pin(std::future::ready(result))
+    }
+
+    fn active_sandbox_count<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> RepoFuture<'a, Result<u64, StoreError>> {
+        let result = Ok(self.active_sandbox_count(tenant));
+        Box::pin(std::future::ready(result))
+    }
+
+    fn pending_dispatches<'a>(
+        &'a self,
+        node: &'a NodeId,
+    ) -> RepoFuture<'a, Result<PendingNodeDispatches, ControlError>> {
+        let result = self.as_embedded().pending_dispatches(node);
+        Box::pin(std::future::ready(result))
+    }
+
+    fn create_with_policy<'a>(
+        &'a self,
+        request: &'a CreateRequest,
+        policy: &'a SandboxPolicy,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.create_with_policy(request, policy);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let request = request.clone();
+        let policy = policy.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_with_policy(&request, &policy)
+        }))
+    }
+
+    fn heartbeat<'a>(
+        &'a self,
+        node: &'a NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.heartbeat(node, capacity_cpu, capacity_memory_mib, now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.heartbeat(&node, capacity_cpu, capacity_memory_mib, now_unix_ms)
+        }))
+    }
+
+    fn assign_node<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.assign_node(key, node, expected_revision, idempotency_key);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let node = node.clone();
+        let idem = idempotency_key.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.assign_node(&key, &node, expected_revision, &idem)
+        }))
+    }
+
+    fn restore<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self
+                .as_embedded()
+                .restore(key, node, expected_revision, idempotency_key);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.as_embedded().clone();
+        let key = key.clone();
+        let node = node.clone();
+        let idem = idempotency_key.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.restore(&key, &node, expected_revision, &idem)
+        }))
+    }
+
+    fn request_node_command<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: &'a NodeCommandKind,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.request_node_command(
+                key,
+                expected_revision,
+                idempotency_key,
+                kind,
+                desired,
+                command_kind,
+            );
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let idem = idempotency_key.clone();
+        let command_kind = command_kind.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.request_node_command(&key, expected_revision, &idem, kind, desired, &command_kind)
+        }))
+    }
+
+    fn apply_node_event<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        event: &'a NodeEvent,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.apply_node_event(key, event);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_node_event(&key, &event)
+        }))
+    }
+
+    fn exec<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        request: &'a ExecRequest,
+    ) -> RepoFuture<'a, Result<ExecOperationRef, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.exec(key, expected_revision, idempotency_key, request);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let idem = idempotency_key.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.exec(&key, expected_revision, &idem, &request)
+        }))
+    }
+
+    fn apply_node_exec_result<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        result: &'a NodeExecResult,
+    ) -> RepoFuture<'a, Result<ExecRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let res = self.apply_node_exec_result(key, result);
+            return Box::pin(std::future::ready(res));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let result = result.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_node_exec_result(&key, &result)
+        }))
+    }
+
+    fn fork<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.fork(source, child, idempotency_key, now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let source = source.clone();
+        let child = child.clone();
+        let idem = idempotency_key.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.fork(&source, &child, &idem, now_unix_ms)
+        }))
+    }
+
+    fn renew_lease<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.renew_lease(key, expected_revision, extension_ms, now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.renew_lease(&key, expected_revision, extension_ms, now_unix_ms)
+        }))
+    }
+
+    fn record_audit<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        action: &'a str,
+        actor: &'a str,
+        at_unix_ms: u64,
+        operation_id: Option<&'a str>,
+        details: &'a Value,
+    ) -> RepoFuture<'a, Result<AuditEvent, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.record_audit(
+                tenant,
+                sandbox,
+                action,
+                actor,
+                at_unix_ms,
+                operation_id,
+                details,
+            );
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let sandbox = sandbox.to_owned();
+        let action = action.to_owned();
+        let actor = actor.to_owned();
+        let operation_id = operation_id.map(str::to_owned);
+        let details = details.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.record_audit(
+                &tenant,
+                &sandbox,
+                &action,
+                &actor,
+                at_unix_ms,
+                operation_id.as_deref(),
+                &details,
+            )
+        }))
+    }
+
+    fn reconcile_node_restart<'a>(
+        &'a self,
+        node: &'a NodeId,
+    ) -> RepoFuture<'a, Result<u64, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.reconcile_node_restart(node);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.reconcile_node_restart(&node)
+        }))
+    }
+
+    fn reconcile_autopause(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<OperationRef>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.as_embedded().reconcile_autopause(now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.as_embedded().clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.reconcile_autopause(now_unix_ms)
+        }))
+    }
+
+    fn reconcile_expired_leases(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<OperationRef>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.as_embedded().reconcile_expired_leases(now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.as_embedded().clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.reconcile_expired_leases(now_unix_ms)
+        }))
+    }
+
+    fn execute_defrag_step<'a>(
+        &'a self,
+        config: &'a DefragConfig,
+        dry_run: bool,
+    ) -> RepoFuture<'a, Result<DefragExecutionReport, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.execute_defrag_step(config, dry_run);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let config = *config;
+        Box::pin(run_embedded_write(false, move || {
+            store.execute_defrag_step(&config, dry_run)
+        }))
+    }
+
+    fn prune_history(
+        &self,
+        audit_before_unix_ms: Option<u64>,
+        ops_before_unix_ms: Option<u64>,
+        max_rows: u64,
+    ) -> RepoFuture<'_, Result<PruneStats, StoreError>> {
+        let max_rows = usize::try_from(max_rows).unwrap_or(1_000);
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.prune_history(audit_before_unix_ms, ops_before_unix_ms, max_rows);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        Box::pin(run_embedded_store_write(false, move || {
+            store.prune_history(audit_before_unix_ms, ops_before_unix_ms, max_rows)
+        }))
+    }
+
+    fn heartbeat_with_metrics<'a>(
+        &'a self,
+        node: &'a NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.heartbeat_with_metrics(node, metrics, now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.heartbeat_with_metrics(&node, metrics, now_unix_ms)
+        }))
+    }
+
+    fn execute_rebalance_step<'a>(
+        &'a self,
+        config: &'a RebalanceConfig,
+        dry_run: bool,
+    ) -> RepoFuture<'a, Result<RebalanceExecutionReport, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.execute_rebalance_step(config, dry_run);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let config = *config;
+        Box::pin(run_embedded_write(false, move || {
+            store.execute_rebalance_step(&config, dry_run)
+        }))
+    }
+
+    fn queue_pending_assignment<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+    ) -> RepoFuture<'a, Result<u64, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.queue_pending_assignment(key, expected_revision);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.queue_pending_assignment(&key, expected_revision)
+        }))
+    }
+
+    fn claim_pending_assignments(
+        &self,
+        strategy: SchedulerStrategy,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<(NodeId, NodeCommand)>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result =
+                self.claim_pending_assignments(strategy, now_unix_ms, max_heartbeat_age_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.claim_pending_assignments(strategy, now_unix_ms, max_heartbeat_age_ms)
+        }))
+    }
+
+    fn try_acquire_autoscaler_lease<'a>(
+        &'a self,
+        holder: &'a str,
+        now_unix_ms: u64,
+        lease_ttl_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<BTreeMap<String, u64>>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.try_acquire_autoscaler_lease(holder, now_unix_ms, lease_ttl_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let holder = holder.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.try_acquire_autoscaler_lease(&holder, now_unix_ms, lease_ttl_ms)
+        }))
+    }
+
+    fn commit_autoscaler_state<'a>(
+        &'a self,
+        holder: &'a str,
+        idle_since_ms: &'a BTreeMap<String, u64>,
+        release_lease: bool,
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.commit_autoscaler_state(holder, idle_since_ms, release_lease);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let holder = holder.to_owned();
+        let idle = idle_since_ms.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.commit_autoscaler_state(&holder, &idle, release_lease)
+        }))
+    }
+
+    fn find_sandbox_by_id<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.find_sandbox_by_id(sandbox_id))))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Generic actor adapter for any synchronous `ControlStore` (FileStore,
+//    JSONB PostgresStore, MemoryStore, or custom store).
+// ---------------------------------------------------------------------------
+
+enum ActorRequest {
+    CheckReady(oneshot::Sender<Result<(), StoreError>>),
+    LoadState(oneshot::Sender<Result<ControlState, StoreError>>),
+    GetPublicSandbox(
+        SandboxKey,
+        oneshot::Sender<Result<SandboxRecord, ControlError>>,
+    ),
+    GetOperation(
+        String,
+        oneshot::Sender<Result<OperationLookup, ControlError>>,
+    ),
+    AuditEvents(oneshot::Sender<Result<Vec<AuditEvent>, StoreError>>),
+    AutopauseDue(
+        u64,
+        oneshot::Sender<Result<Vec<SandboxRecord>, ControlError>>,
+    ),
+    ActiveCount(String, oneshot::Sender<Result<u64, StoreError>>),
+    PendingDispatches(
+        NodeId,
+        oneshot::Sender<Result<PendingNodeDispatches, ControlError>>,
+    ),
+    CreateWithPolicy(
+        Box<CreateRequest>,
+        Box<SandboxPolicy>,
+        oneshot::Sender<Result<OperationRef, ControlError>>,
+    ),
+    Heartbeat(
+        NodeId,
+        u32,
+        u64,
+        u64,
+        oneshot::Sender<Result<(), ControlError>>,
+    ),
+    AssignNode(
+        SandboxKey,
+        NodeId,
+        u64,
+        IdempotencyKey,
+        oneshot::Sender<Result<NodeCommand, ControlError>>,
+    ),
+    Restore(
+        SandboxKey,
+        NodeId,
+        u64,
+        IdempotencyKey,
+        oneshot::Sender<Result<NodeCommand, ControlError>>,
+    ),
+    RequestNodeCommand {
+        key: SandboxKey,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: NodeCommandKind,
+        reply: oneshot::Sender<Result<OperationRef, ControlError>>,
+    },
+    ApplyNodeEvent(
+        SandboxKey,
+        NodeEvent,
+        oneshot::Sender<Result<SandboxRecord, ControlError>>,
+    ),
+    Exec(
+        SandboxKey,
+        u64,
+        IdempotencyKey,
+        ExecRequest,
+        oneshot::Sender<Result<ExecOperationRef, ControlError>>,
+    ),
+    ApplyNodeExecResult(
+        SandboxKey,
+        NodeExecResult,
+        oneshot::Sender<Result<ExecRecord, ControlError>>,
+    ),
+    Fork(
+        SandboxKey,
+        SandboxKey,
+        IdempotencyKey,
+        u64,
+        oneshot::Sender<Result<OperationRef, ControlError>>,
+    ),
+    RenewLease(
+        SandboxKey,
+        u64,
+        u64,
+        u64,
+        oneshot::Sender<Result<SandboxRecord, ControlError>>,
+    ),
+    RecordAudit {
+        tenant: String,
+        sandbox: String,
+        action: String,
+        actor: String,
+        at_unix_ms: u64,
+        operation_id: Option<String>,
+        details: Value,
+        reply: oneshot::Sender<Result<AuditEvent, ControlError>>,
+    },
+    ReconcileNodeRestart(NodeId, oneshot::Sender<Result<u64, ControlError>>),
+    ReconcileAutopause(
+        u64,
+        oneshot::Sender<Result<Vec<OperationRef>, ControlError>>,
+    ),
+    ReconcileExpiredLeases(
+        u64,
+        oneshot::Sender<Result<Vec<OperationRef>, ControlError>>,
+    ),
+    ExecuteDefragStep(
+        DefragConfig,
+        bool,
+        oneshot::Sender<Result<DefragExecutionReport, ControlError>>,
+    ),
+    PruneHistory(
+        Option<u64>,
+        Option<u64>,
+        u64,
+        oneshot::Sender<Result<PruneStats, StoreError>>,
+    ),
+    HeartbeatWithMetrics(
+        NodeId,
+        Box<NodeHeartbeatMetrics>,
+        u64,
+        oneshot::Sender<Result<(), ControlError>>,
+    ),
+    ExecuteRebalanceStep(
+        RebalanceConfig,
+        bool,
+        oneshot::Sender<Result<RebalanceExecutionReport, ControlError>>,
+    ),
+    QueuePendingAssignment(SandboxKey, u64, oneshot::Sender<Result<u64, ControlError>>),
+    ClaimPendingAssignments(
+        SchedulerStrategy,
+        u64,
+        u64,
+        oneshot::Sender<Result<Vec<(NodeId, NodeCommand)>, ControlError>>,
+    ),
+    TryAcquireAutoscalerLease(
+        String,
+        u64,
+        u64,
+        oneshot::Sender<Result<Option<BTreeMap<String, u64>>, ControlError>>,
+    ),
+    CommitAutoscalerState(
+        String,
+        BTreeMap<String, u64>,
+        bool,
+        oneshot::Sender<Result<(), ControlError>>,
+    ),
+    FindSandboxById(
+        String,
+        oneshot::Sender<Result<Option<PersistedSandbox>, StoreError>>,
+    ),
+}
+
+/// Lock-free MPSC actor adapter exposing any synchronous [`ControlStore`]
+/// (`FileStore`, JSONB `PostgresStore`, `MemoryStore`, or custom store) as an
+/// asynchronous [`ControlRepository`].
+#[derive(Clone)]
+pub struct ControlStoreRepository {
+    name: &'static str,
+    tx: mpsc::Sender<ActorRequest>,
+}
+
+impl fmt::Debug for ControlStoreRepository {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ControlStoreRepository")
+            .field("backend", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ControlStoreRepository {
+    /// Spawns a dedicated worker thread owning `ControlPlane<S>` behind a
+    /// bounded lock-free MPSC channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the worker thread cannot be spawned.
+    pub fn spawn<S>(name: &'static str, store: S) -> Result<Self, String>
+    where
+        S: ControlStore + Send + 'static,
+    {
+        let (tx, mut rx) = mpsc::channel::<ActorRequest>(LEGACY_REPO_CHANNEL_CAPACITY);
+        thread::Builder::new()
+            .name(format!("mabox-repo-{name}"))
+            .spawn(move || {
+                let mut plane = ControlPlane::new(store);
+                while let Some(req) = rx.blocking_recv() {
+                    dispatch_actor_request(&mut plane, req);
+                }
+            })
+            .map_err(|error| format!("failed to spawn repository worker ({name}): {error}"))?;
+        Ok(Self { name, tx })
+    }
+
+    async fn call_ctrl<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T, ControlError>>) -> ActorRequest,
+    ) -> Result<T, ControlError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx.send(build(reply_tx)).await.map_err(|_| {
+            ControlError::Store(StoreError::Backend("repository worker unavailable".into()))
+        })?;
+        reply_rx.await.map_err(|_| {
+            ControlError::Store(StoreError::Backend("repository worker terminated".into()))
+        })?
+    }
+
+    async fn call_store<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> ActorRequest,
+    ) -> Result<T, StoreError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(build(reply_tx))
+            .await
+            .map_err(|_| StoreError::Backend("repository worker unavailable".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| StoreError::Backend("repository worker terminated".into()))?
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: ActorRequest) {
+    match req {
+        ActorRequest::CheckReady(reply) => {
+            let _ = reply.send(plane.store.check_ready());
+        }
+        ActorRequest::LoadState(reply) => {
+            let _ = reply.send(plane.store.load().map(ControlState::normalized));
+        }
+        ActorRequest::GetPublicSandbox(key, reply) => {
+            let _ = reply.send(plane.get(&key));
+        }
+        ActorRequest::GetOperation(op_id, reply) => {
+            let _ = reply.send(plane.get_operation(&op_id));
+        }
+        ActorRequest::AuditEvents(reply) => {
+            let _ = reply.send(plane.store.audit_events());
+        }
+        ActorRequest::AutopauseDue(now_unix_ms, reply) => {
+            let _ = reply.send(plane.autopause_due(now_unix_ms));
+        }
+        ActorRequest::ActiveCount(tenant, reply) => {
+            let res = plane.store.load().map(|state| {
+                state
+                    .sandboxes
+                    .iter()
+                    .filter(|sb| {
+                        sb.tenant == tenant
+                            && !matches!(
+                                sb.observed,
+                                crate::SandboxStateWire::Stopped | crate::SandboxStateWire::Failed
+                            )
+                    })
+                    .count() as u64
+            });
+            let _ = reply.send(res);
+        }
+        ActorRequest::PendingDispatches(node, reply) => {
+            let res = (|| {
+                let commands = plane.pending_node_commands(&node)?;
+                let execs = plane.pending_node_execs(&node)?;
+                Ok((commands, execs))
+            })();
+            let _ = reply.send(res);
+        }
+        ActorRequest::CreateWithPolicy(request, policy, reply) => {
+            let _ = reply.send(plane.create_with_policy(*request, *policy));
+        }
+        ActorRequest::Heartbeat(node, cpu, mem, now, reply) => {
+            let _ = reply.send(plane.heartbeat(node, cpu, mem, now));
+        }
+        ActorRequest::AssignNode(key, node, rev, idem, reply) => {
+            let _ = reply.send(plane.assign_node(&key, &node, rev, idem));
+        }
+        ActorRequest::Restore(key, node, rev, idem, reply) => {
+            let _ = reply.send(plane.restore(&key, &node, rev, idem));
+        }
+        ActorRequest::RequestNodeCommand {
+            key,
+            expected_revision,
+            idempotency_key,
+            kind,
+            desired,
+            command_kind,
+            reply,
+        } => {
+            let res = match (kind, desired, command_kind) {
+                (
+                    OperationKind::Snapshot | OperationKind::Pause,
+                    DesiredState::Paused,
+                    NodeCommandKind::Snapshot { checkpoint_id },
+                ) => plane.pause(&key, expected_revision, idempotency_key, checkpoint_id),
+                (OperationKind::Resume, DesiredState::Running, NodeCommandKind::Resume) => {
+                    plane.resume(&key, expected_revision, idempotency_key)
+                }
+                (OperationKind::Destroy, DesiredState::Stopped, NodeCommandKind::Destroy) => {
+                    plane.destroy(&key, expected_revision, idempotency_key)
+                }
+                _ => Err(ControlError::InvalidNodeState(
+                    "unsupported lifecycle command for generic ControlStore".into(),
+                )),
+            };
+            let _ = reply.send(res);
+        }
+        ActorRequest::ApplyNodeEvent(key, event, reply) => {
+            let _ = reply.send(plane.apply_node_event(&key, event));
+        }
+        ActorRequest::Exec(key, rev, idem, request, reply) => {
+            let _ = reply.send(plane.exec(&key, rev, idem, request));
+        }
+        ActorRequest::ApplyNodeExecResult(key, result, reply) => {
+            let _ = reply.send(plane.apply_node_exec_result(&key, result));
+        }
+        ActorRequest::Fork(source, child, idem, now, reply) => {
+            let _ = reply.send(plane.fork(&source, child, idem, now));
+        }
+        ActorRequest::RenewLease(key, rev, ext, now, reply) => {
+            let _ = reply.send(plane.renew_lease(&key, rev, ext, now));
+        }
+        ActorRequest::RecordAudit {
+            tenant,
+            sandbox,
+            action,
+            actor,
+            at_unix_ms,
+            operation_id,
+            details,
+            reply,
+        } => {
+            let _ = reply.send(plane.record_audit(
+                &tenant,
+                &sandbox,
+                &action,
+                &actor,
+                at_unix_ms,
+                operation_id,
+                details,
+            ));
+        }
+        ActorRequest::ReconcileNodeRestart(node, reply) => {
+            let _ = reply.send(plane.reconcile_node_restart(&node));
+        }
+        ActorRequest::ReconcileAutopause(now, reply) => {
+            let _ = reply.send(plane.reconcile_autopause(now));
+        }
+        ActorRequest::ReconcileExpiredLeases(now, reply) => {
+            let _ = reply.send(plane.reconcile_expired_leases(now));
+        }
+        ActorRequest::ExecuteDefragStep(config, dry_run, reply) => {
+            let _ = reply.send(plane.execute_defrag_step(&config, dry_run));
+        }
+        ActorRequest::PruneHistory(audit_before, ops_before, max_rows, reply) => {
+            let limit = usize::try_from(max_rows).unwrap_or(1_000);
+            let _ = reply.send(plane.prune_history(audit_before, ops_before, limit));
+        }
+        ActorRequest::HeartbeatWithMetrics(node, metrics, now_unix_ms, reply) => {
+            let _ = reply.send(plane.heartbeat_with_metrics(node, *metrics, now_unix_ms));
+        }
+        ActorRequest::ExecuteRebalanceStep(config, dry_run, reply) => {
+            let _ = reply.send(plane.execute_rebalance_step(&config, dry_run));
+        }
+        ActorRequest::QueuePendingAssignment(key, expected_revision, reply) => {
+            let _ = reply.send(plane.queue_pending_assignment(&key, expected_revision));
+        }
+        ActorRequest::ClaimPendingAssignments(strategy, now_unix_ms, max_age_ms, reply) => {
+            let _ = reply.send(plane.claim_pending_assignments(strategy, now_unix_ms, max_age_ms));
+        }
+        ActorRequest::TryAcquireAutoscalerLease(holder, now_unix_ms, lease_ttl_ms, reply) => {
+            let _ =
+                reply.send(plane.try_acquire_autoscaler_lease(&holder, now_unix_ms, lease_ttl_ms));
+        }
+        ActorRequest::CommitAutoscalerState(holder, idle_since_ms, release_lease, reply) => {
+            let _ =
+                reply.send(plane.commit_autoscaler_state(&holder, &idle_since_ms, release_lease));
+        }
+        ActorRequest::FindSandboxById(sandbox_id, reply) => {
+            let res = plane.store.load().map(|state| {
+                state
+                    .normalized()
+                    .sandboxes
+                    .into_iter()
+                    .find(|sb| sb.sandbox == sandbox_id)
+            });
+            let _ = reply.send(res);
+        }
+    }
+}
+
+impl ControlRepository for ControlStoreRepository {
+    fn backend_name(&self) -> &'static str {
+        self.name
+    }
+
+    fn check_ready(&self) -> RepoFuture<'_, Result<(), StoreError>> {
+        Box::pin(self.call_store(ActorRequest::CheckReady))
+    }
+
+    fn load_state(&self) -> RepoFuture<'_, Result<ControlState, StoreError>> {
+        Box::pin(self.call_store(ActorRequest::LoadState))
+    }
+
+    fn get_public_sandbox<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        let key = key.clone();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetPublicSandbox(key, reply)))
+    }
+
+    fn get_operation<'a>(
+        &'a self,
+        op_id: &'a str,
+    ) -> RepoFuture<'a, Result<OperationLookup, ControlError>> {
+        let op_id = op_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetOperation(op_id, reply)))
+    }
+
+    fn audit_events(&self) -> RepoFuture<'_, Result<Vec<AuditEvent>, StoreError>> {
+        Box::pin(self.call_store(ActorRequest::AuditEvents))
+    }
+
+    fn autopause_due_records(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<SandboxRecord>, ControlError>> {
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::AutopauseDue(now_unix_ms, reply)))
+    }
+
+    fn active_sandbox_count<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> RepoFuture<'a, Result<u64, StoreError>> {
+        let tenant = tenant.to_owned();
+        Box::pin(self.call_store(move |reply| ActorRequest::ActiveCount(tenant, reply)))
+    }
+
+    fn pending_dispatches<'a>(
+        &'a self,
+        node: &'a NodeId,
+    ) -> RepoFuture<'a, Result<PendingNodeDispatches, ControlError>> {
+        let node = node.clone();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::PendingDispatches(node, reply)))
+    }
+
+    fn create_with_policy<'a>(
+        &'a self,
+        request: &'a CreateRequest,
+        policy: &'a SandboxPolicy,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        let request = Box::new(request.clone());
+        let policy = Box::new(policy.clone());
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::CreateWithPolicy(request, policy, reply)),
+        )
+    }
+
+    fn heartbeat<'a>(
+        &'a self,
+        node: &'a NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        let node = node.clone();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::Heartbeat(node, capacity_cpu, capacity_memory_mib, now_unix_ms, reply)
+        }))
+    }
+
+    fn assign_node<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        let key = key.clone();
+        let node = node.clone();
+        let idem = idempotency_key.clone();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::AssignNode(key, node, expected_revision, idem, reply)
+        }))
+    }
+
+    fn restore<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        let key = key.clone();
+        let node = node.clone();
+        let idem = idempotency_key.clone();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::Restore(key, node, expected_revision, idem, reply)
+        }))
+    }
+
+    fn request_node_command<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: &'a NodeCommandKind,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        let key = key.clone();
+        let idem = idempotency_key.clone();
+        let command_kind = command_kind.clone();
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::RequestNodeCommand {
+                key,
+                expected_revision,
+                idempotency_key: idem,
+                kind,
+                desired,
+                command_kind,
+                reply,
+            }),
+        )
+    }
+
+    fn apply_node_event<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        event: &'a NodeEvent,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        let key = key.clone();
+        let event = event.clone();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ApplyNodeEvent(key, event, reply)))
+    }
+
+    fn exec<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        request: &'a ExecRequest,
+    ) -> RepoFuture<'a, Result<ExecOperationRef, ControlError>> {
+        let key = key.clone();
+        let idem = idempotency_key.clone();
+        let request = request.clone();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::Exec(key, expected_revision, idem, request, reply)
+        }))
+    }
+
+    fn apply_node_exec_result<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        result: &'a NodeExecResult,
+    ) -> RepoFuture<'a, Result<ExecRecord, ControlError>> {
+        let key = key.clone();
+        let result = result.clone();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ApplyNodeExecResult(key, result, reply)))
+    }
+
+    fn fork<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        let source = source.clone();
+        let child = child.clone();
+        let idem = idempotency_key.clone();
+        Box::pin(
+            self.call_ctrl(move |reply| {
+                ActorRequest::Fork(source, child, idem, now_unix_ms, reply)
+            }),
+        )
+    }
+
+    fn renew_lease<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        let key = key.clone();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::RenewLease(key, expected_revision, extension_ms, now_unix_ms, reply)
+        }))
+    }
+
+    fn record_audit<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        action: &'a str,
+        actor: &'a str,
+        at_unix_ms: u64,
+        operation_id: Option<&'a str>,
+        details: &'a Value,
+    ) -> RepoFuture<'a, Result<AuditEvent, ControlError>> {
+        let tenant = tenant.to_owned();
+        let sandbox = sandbox.to_owned();
+        let action = action.to_owned();
+        let actor = actor.to_owned();
+        let operation_id = operation_id.map(str::to_owned);
+        let details = details.clone();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::RecordAudit {
+            tenant,
+            sandbox,
+            action,
+            actor,
+            at_unix_ms,
+            operation_id,
+            details,
+            reply,
+        }))
+    }
+
+    fn reconcile_node_restart<'a>(
+        &'a self,
+        node: &'a NodeId,
+    ) -> RepoFuture<'a, Result<u64, ControlError>> {
+        let node = node.clone();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ReconcileNodeRestart(node, reply)))
+    }
+
+    fn reconcile_autopause(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<OperationRef>, ControlError>> {
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ReconcileAutopause(now_unix_ms, reply)))
+    }
+
+    fn reconcile_expired_leases(
+        &self,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<OperationRef>, ControlError>> {
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::ReconcileExpiredLeases(now_unix_ms, reply)),
+        )
+    }
+
+    fn execute_defrag_step<'a>(
+        &'a self,
+        config: &'a DefragConfig,
+        dry_run: bool,
+    ) -> RepoFuture<'a, Result<DefragExecutionReport, ControlError>> {
+        let config = *config;
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::ExecuteDefragStep(config, dry_run, reply)),
+        )
+    }
+
+    fn prune_history(
+        &self,
+        audit_before_unix_ms: Option<u64>,
+        ops_before_unix_ms: Option<u64>,
+        max_rows: u64,
+    ) -> RepoFuture<'_, Result<PruneStats, StoreError>> {
+        Box::pin(self.call_store(move |reply| {
+            ActorRequest::PruneHistory(audit_before_unix_ms, ops_before_unix_ms, max_rows, reply)
+        }))
+    }
+
+    fn heartbeat_with_metrics<'a>(
+        &'a self,
+        node: &'a NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        let node = node.clone();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::HeartbeatWithMetrics(node, Box::new(metrics), now_unix_ms, reply)
+        }))
+    }
+
+    fn execute_rebalance_step<'a>(
+        &'a self,
+        config: &'a RebalanceConfig,
+        dry_run: bool,
+    ) -> RepoFuture<'a, Result<RebalanceExecutionReport, ControlError>> {
+        let config = *config;
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::ExecuteRebalanceStep(config, dry_run, reply)),
+        )
+    }
+
+    fn queue_pending_assignment<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        expected_revision: u64,
+    ) -> RepoFuture<'a, Result<u64, ControlError>> {
+        let key = key.clone();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::QueuePendingAssignment(key, expected_revision, reply)
+        }))
+    }
+
+    fn claim_pending_assignments(
+        &self,
+        strategy: SchedulerStrategy,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'_, Result<Vec<(NodeId, NodeCommand)>, ControlError>> {
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::ClaimPendingAssignments(
+                strategy,
+                now_unix_ms,
+                max_heartbeat_age_ms,
+                reply,
+            )
+        }))
+    }
+
+    fn try_acquire_autoscaler_lease<'a>(
+        &'a self,
+        holder: &'a str,
+        now_unix_ms: u64,
+        lease_ttl_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<BTreeMap<String, u64>>, ControlError>> {
+        let holder = holder.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::TryAcquireAutoscalerLease(holder, now_unix_ms, lease_ttl_ms, reply)
+        }))
+    }
+
+    fn commit_autoscaler_state<'a>(
+        &'a self,
+        holder: &'a str,
+        idle_since_ms: &'a BTreeMap<String, u64>,
+        release_lease: bool,
+    ) -> RepoFuture<'a, Result<(), ControlError>> {
+        let holder = holder.to_owned();
+        let idle = idle_since_ms.clone();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::CommitAutoscalerState(holder, idle, release_lease, reply)
+        }))
+    }
+
+    fn find_sandbox_by_id<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
+        let sandbox_id = sandbox_id.to_owned();
+        Box::pin(self.call_store(move |reply| ActorRequest::FindSandboxById(sandbox_id, reply)))
+    }
+}

@@ -11,7 +11,6 @@ license.workspace = true
 bytes = "1"
 google-cloud-storage = "1.22"
 google-cloud-gax = "1.15"
-nix = { version = "0.31", default-features = false, features = ["fs"] }
 papaya = "0.2"
 reflink-copy = "0.1"
 serde = { version = "1", features = ["derive"] }
@@ -20,6 +19,9 @@ sha2 = { version = "0.10", features = ["asm"] }
 zstd = "0.13"
 s3 = { package = "rust-s3", version = "0.38", default-features = false, features = ["sync-rustls-tls", "http-credentials"] }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["fs"] }
 
 [lints]
 workspace = true

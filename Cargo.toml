@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/mabox-cli",
     "crates/mabox-core",
     "crates/mabox-control",
     "crates/mabox-daemon",

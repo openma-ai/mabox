@@ -10,23 +10,30 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex as StdMutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use mabox_control::{
     NodeApplyRequest, NodeEvent, NodeExecResult, NodeWireMessage, ProfileCatalog, SandboxPolicy,
-    SandboxStateWire, normalize_pool_id, read_node_frame, write_node_frame,
+    normalize_pool_id, read_node_frame, write_node_frame,
 };
-use mabox_core::{SandboxId, SandboxSpec, SandboxState};
+use mabox_core::SandboxSpec;
+#[cfg(test)]
+use mabox_core::SandboxState;
 use mabox_node::{
-    BalloonConfig, CheckpointRef, FirecrackerRuntime, FirecrackerRuntimeConfig, GoldenBakeRequest,
-    HostMemoryInfo, LoopbackNode, OvercommitConfig, RuntimeControl, detect_host_memory,
-    probe_lazy_memory_capabilities, require_firecracker_host,
+    AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig, ContainerRuntime, ContainerRuntimeConfig,
+    ControlTransport, DEFAULT_WORKER_SHARDS, FirecrackerRuntime, FirecrackerRuntimeConfig,
+    GoldenBakeRequest, HostMemoryInfo, InMemoryRuntime, InMemoryRuntimeConfig,
+    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeShard,
+    OvercommitConfig, RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot,
+    ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
+    detect_host_memory, detect_local_host_memory_mib, probe_host_runtime_report,
+    probe_lazy_memory_capabilities, require_firecracker_host, run_sharded_worker,
 };
-use mabox_proxy::ingress_tunnel::{
-    SandboxIngressTarget, WorkerIngressRegistry, WorkerTunnelPoolHandle,
-};
+#[cfg(test)]
+use mabox_node::{CheckpointRef, RuntimeControl};
+use mabox_proxy::ingress_tunnel::{WorkerIngressRegistry, WorkerTunnelPoolHandle};
 use mabox_storage::{
     CompressedObjectStore, DEFAULT_MAX_MEMORY_LAYERS, DEFAULT_REMOTE_PREFETCH_CHUNKS,
     FilesystemObjectStore, GcsObjectStore, ObjectArtifactBackend, S3ObjectStore,
@@ -39,7 +46,9 @@ const DEFAULT_COMPRESSION_MIN_BYTES: u64 = 4 * 1024;
 const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
 const DEFAULT_IDLE_POLL_MAX_MS: u64 = 5_000;
 const DEFAULT_LOCAL_GC_INTERVAL_SECS: u64 = 600;
+#[cfg(test)]
 const SHUTDOWN_SLEEP_SLICE: Duration = Duration::from_millis(100);
+const HTTP_EVENT_POOL_MAX_IDLE: usize = 16;
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
@@ -110,6 +119,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 lazy.process_vm_readv,
                 lazy.nvme
             );
+        }
+        "probe" => {
+            let report = probe_host_runtime_report();
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         "serve-stdio" => serve_stdio()?,
         "serve-framed-stdio" => serve_framed_stdio()?,
@@ -219,13 +232,326 @@ fn serve_tcp() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct HttpControlTransport {
+    poll_client: Arc<tokio::sync::Mutex<ControlClient>>,
+    event_template: Arc<ControlClient>,
+    event_pool: Arc<StdMutex<Vec<ControlClient>>>,
+    registration_token: Option<String>,
+}
+
+impl HttpControlTransport {
+    fn new(poll_client: ControlClient, registration_token: Option<String>) -> Self {
+        let event_template = poll_client.clone_disconnected_with_timeout(CONTROL_IO_TIMEOUT);
+        Self {
+            poll_client: Arc::new(tokio::sync::Mutex::new(poll_client)),
+            event_template: Arc::new(event_template),
+            event_pool: Arc::new(StdMutex::new(Vec::new())),
+            registration_token,
+        }
+    }
+
+    async fn post_event_json<T: Serialize + Send + 'static>(
+        &self,
+        path: &'static str,
+        body: T,
+    ) -> Result<(), String> {
+        let mut client = self
+            .event_pool
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.pop())
+            .unwrap_or_else(|| {
+                self.event_template
+                    .clone_disconnected_with_timeout(CONTROL_IO_TIMEOUT)
+            });
+        let pool = Arc::clone(&self.event_pool);
+        tokio::task::spawn_blocking(move || {
+            let res = client.post_value(path, &body);
+            if res.is_ok()
+                && let Ok(mut guard) = pool.lock()
+                && guard.len() < HTTP_EVENT_POOL_MAX_IDLE
+            {
+                guard.push(client);
+            }
+            res.map(|_| ()).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("event worker task failed: {error}"))?
+    }
+}
+
+impl ControlTransport for HttpControlTransport {
+    async fn poll(&self, request: WorkerPollRequest) -> Result<WorkerPollResponse, String> {
+        let poll_body = NodePollRequest {
+            node_id: request.node_id,
+            pool: request.pool,
+            capacity_cpu: request.capacity_cpu,
+            capacity_memory_mib: request.capacity_memory_mib,
+            now_unix_ms: request.now_unix_ms,
+            registration_token: self.registration_token.clone(),
+            restarted: request.restarted,
+            wait_ms: request.wait_ms,
+            physical_cpu: request.physical_cpu,
+            physical_memory_mib: request.physical_memory_mib,
+            host_memory_used_pct: request.host_memory_used_pct,
+            preempting: request.preempting,
+            active_ingress_sandboxes: request.active_ingress_sandboxes,
+        };
+        let mut guard = self.poll_client.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            guard
+                .post::<_, NodePollResponse>("/v1/node/poll", &poll_body)
+                .map(|resp| WorkerPollResponse {
+                    commands: resp.commands,
+                    execs: resp.execs,
+                    edge_tunnel_addrs: resp.edge_tunnel_addrs,
+                })
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("poll worker task failed: {error}"))?
+    }
+
+    async fn post_event(
+        &self,
+        tenant: String,
+        sandbox: String,
+        event: NodeEvent,
+        telemetry: SandboxTelemetrySnapshot,
+    ) -> Result<(), String> {
+        let body = NodeEventRequest {
+            tenant,
+            sandbox,
+            event,
+            registration_token: self.registration_token.clone(),
+            proxy_egress_bytes: telemetry.proxy_egress_bytes,
+            paused_storage_bytes: telemetry.paused_storage_bytes,
+        };
+        self.post_event_json("/v1/event", body).await
+    }
+
+    async fn post_exec_event(
+        &self,
+        tenant: String,
+        sandbox: String,
+        result: NodeExecResult,
+    ) -> Result<(), String> {
+        let body = ExecEventRequest {
+            tenant,
+            sandbox,
+            result,
+            registration_token: self.registration_token.clone(),
+        };
+        self.post_event_json("/v1/exec/event", body).await
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::type_complexity
+)]
+fn build_control_backend_runtime(
+    backend_kind: RuntimeBackendKind,
+    host_report: &mabox_node::HostRuntimeReport,
+    state_dir: &std::path::Path,
+    node_id: &str,
+    node_pool: &str,
+    edge_tunnel_count: usize,
+    control_endpoint: &str,
+    physical_cpu: u32,
+    explicit_capacity_cpu: Option<u32>,
+    explicit_capacity_memory_mib: Option<u64>,
+    emit_banner: bool,
+) -> Result<
+    (
+        ManagedRuntime,
+        ProfileCatalog,
+        OvercommitConfig,
+        Option<u64>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    match backend_kind {
+        RuntimeBackendKind::Firecracker => {
+            let capabilities = require_firecracker_host()?;
+            let firecracker_bin = required_path("MABOX_FIRECRACKER_BIN")?;
+            let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
+            let mut config =
+                runtime_config(firecracker_bin, kernel_image, state_dir.to_path_buf())?;
+            let overcommit = config.overcommit;
+            let (initial_cpu, initial_memory_mib) = advertised_node_capacity(
+                overcommit,
+                physical_cpu,
+                explicit_capacity_cpu,
+                explicit_capacity_memory_mib,
+                detect_host_memory(),
+            );
+            if config.overcommit.max_allocated_cpu == 0 && initial_cpu > 0 {
+                config.overcommit.max_allocated_cpu = initial_cpu;
+            }
+            if config.overcommit.max_allocated_memory_mib == 0 && initial_memory_mib > 0 {
+                config.overcommit.max_allocated_memory_mib = initial_memory_mib;
+            }
+            let profiles = config.profiles.clone();
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=firecracker node_id={node_id} pool={node_pool} edge_tunnels={edge_tunnel_count} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={initial_memory_mib} overcommit_cpu={:.2}x overcommit_mem={:.2}x max_host_mem_pct={} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} chunked_lazy_memory={} remote_prefetch_chunks={} max_memory_layers={:?} profiles={}",
+                    overcommit.cpu_ratio,
+                    overcommit.memory_ratio,
+                    overcommit.max_host_memory_utilization_pct,
+                    capabilities.kvm,
+                    capabilities.vsock,
+                    capabilities.tun,
+                    uffd_is_supported(),
+                    config.uffd_lazy_memory,
+                    config.chunked_lazy_memory,
+                    config.remote_prefetch_chunks,
+                    config.max_memory_layers,
+                    profiles.list().len()
+                );
+            }
+            let runtime = ManagedRuntime::Firecracker(Box::new(runtime_from_env(config)?));
+            Ok((runtime, profiles, overcommit, None))
+        }
+        RuntimeBackendKind::AppleVz => {
+            let kernel = host_report.apple_vz.kernel_path.clone().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "apple-vz kernel image missing")
+            })?;
+            let rootfs = host_report.apple_vz.rootfs_path.clone().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "apple-vz rootfs image missing")
+            })?;
+            let profiles = ProfileCatalog::from_env()?;
+            let detected_mem = explicit_capacity_memory_mib
+                .or_else(detect_local_host_memory_mib)
+                .unwrap_or(4096);
+            let mut cfg = AppleVzRuntimeConfig::new(state_dir.join("vz"), kernel, rootfs);
+            cfg.profiles = profiles.clone();
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=apple-vz node_id={node_id} endpoint={control_endpoint} capacity_memory_mib={detected_mem} save_restore={}",
+                    host_report.apple_vz.save_restore_supported
+                );
+            }
+            Ok((
+                ManagedRuntime::AppleVz(Box::new(AppleVzRuntime::new(cfg))),
+                profiles,
+                OvercommitConfig::default(),
+                Some(detected_mem),
+            ))
+        }
+        RuntimeBackendKind::LinuxNamespace => {
+            let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "linux-ns rootfs dir missing")
+            })?;
+            let profiles = ProfileCatalog::from_env()?;
+            let detected_mem = explicit_capacity_memory_mib
+                .or_else(detect_local_host_memory_mib)
+                .unwrap_or(4096);
+            let cfg = LinuxNamespaceConfig::new(state_dir.join("linux-ns"), rootfs);
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=linux-ns node_id={node_id} endpoint={control_endpoint} capacity_memory_mib={detected_mem}"
+                );
+            }
+            Ok((
+                ManagedRuntime::LinuxNamespace(Box::new(LinuxNamespaceRuntime::new(cfg))),
+                profiles,
+                OvercommitConfig::default(),
+                Some(detected_mem),
+            ))
+        }
+        RuntimeBackendKind::Wsl => {
+            let profiles = ProfileCatalog::from_env()?;
+            let detected_mem = explicit_capacity_memory_mib
+                .or_else(detect_local_host_memory_mib)
+                .unwrap_or(4096);
+            let cfg = WslRuntimeConfig::new(state_dir.join("wsl"));
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=wsl node_id={node_id} endpoint={control_endpoint} capacity_memory_mib={detected_mem}"
+                );
+            }
+            Ok((
+                ManagedRuntime::Wsl(Box::new(WslRuntime::new(cfg))),
+                profiles,
+                OvercommitConfig::default(),
+                Some(detected_mem),
+            ))
+        }
+        RuntimeBackendKind::Container => {
+            let engine_bin = host_report
+                .container
+                .binary
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("docker"));
+            let profiles = ProfileCatalog::from_env()?;
+            let detected_mem = explicit_capacity_memory_mib
+                .or_else(detect_local_host_memory_mib)
+                .unwrap_or(4096);
+            let initial_cpu = explicit_capacity_cpu.unwrap_or(physical_cpu);
+            let mut cfg = ContainerRuntimeConfig::new(engine_bin, state_dir.to_path_buf())
+                .with_node_id(node_id.to_owned())
+                .with_capacity(initial_cpu, detected_mem);
+            cfg.profiles = profiles.clone();
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=container engine={} default_image={} node_id={node_id} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem} profiles={}",
+                    cfg.engine_bin.display(),
+                    cfg.default_image,
+                    profiles.list().len()
+                );
+            }
+            let runtime = ManagedRuntime::Container(Box::new(ContainerRuntime::new(cfg)));
+            Ok((
+                runtime,
+                profiles,
+                OvercommitConfig::default(),
+                Some(detected_mem),
+            ))
+        }
+        RuntimeBackendKind::InMemory => {
+            let profiles = ProfileCatalog::from_env()?;
+            let detected_mem = explicit_capacity_memory_mib.unwrap_or(4096);
+            let initial_cpu = explicit_capacity_cpu.unwrap_or(physical_cpu);
+            let cfg = InMemoryRuntimeConfig {
+                capacity_vcpus: initial_cpu,
+                capacity_memory_mib: detected_mem,
+                fail_every: None,
+            };
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=in-memory node_id={node_id} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}"
+                );
+            }
+            let runtime = ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(cfg)));
+            Ok((
+                runtime,
+                profiles,
+                OvercommitConfig::default(),
+                Some(detected_mem),
+            ))
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
-    let capabilities = require_firecracker_host()?;
+    let cloud_only = env::var("MABOX_CLOUD_ONLY")
+        .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+        || env::var("MABOX_PROFILE").is_ok_and(|value| value.eq_ignore_ascii_case("cloud"));
+    let requested_runtime = match env::var("MABOX_RUNTIME").ok().as_deref() {
+        Some(raw) if !raw.trim().is_empty() => RuntimeSelection::parse(Some(raw))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+        _ => RuntimeSelection::Firecracker,
+    };
+    let host_report = probe_host_runtime_report();
+    let backend_kind = requested_runtime
+        .resolve(&host_report, cloud_only)
+        .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
     let control_endpoint = env::var("MABOX_CONTROL_ENDPOINT")?;
     let mut control = ControlClient::parse(&control_endpoint)?;
-    let cloud_only =
-        env::var("MABOX_CLOUD_ONLY").is_ok_and(|value| value.eq_ignore_ascii_case("true"));
     if cloud_only && control.api_token.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -251,10 +577,9 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let explicit_capacity_cpu = env::var("MABOX_CAPACITY_CPU")
         .ok()
         .and_then(|value| value.parse::<u32>().ok());
-    let physical_cpu = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .try_into()
-        .unwrap_or(u32::MAX);
+    let physical_cpu_usize =
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let physical_cpu = u32::try_from(physical_cpu_usize).unwrap_or(u32::MAX);
     let explicit_capacity_memory_mib = env::var("MABOX_CAPACITY_MEMORY_MIB")
         .ok()
         .and_then(|value| value.parse::<u64>().ok());
@@ -284,232 +609,142 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(DEFAULT_LOCAL_GC_INTERVAL_SECS);
     let local_gc_interval =
         (local_gc_interval_secs > 0).then(|| Duration::from_secs(local_gc_interval_secs));
-    let firecracker_bin = required_path("MABOX_FIRECRACKER_BIN")?;
-    let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
     let state_dir = env::var_os("MABOX_STATE_DIR")
         .map_or_else(|| PathBuf::from("/var/lib/mabox"), PathBuf::from);
-    let mut config = runtime_config(firecracker_bin, kernel_image, state_dir)?;
-    let overcommit = config.overcommit;
-    let (initial_cpu, initial_memory_mib) = advertised_node_capacity(
-        overcommit,
-        physical_cpu,
-        explicit_capacity_cpu,
-        explicit_capacity_memory_mib,
-        detect_host_memory(),
-    );
-    if config.overcommit.max_allocated_cpu == 0 && initial_cpu > 0 {
-        config.overcommit.max_allocated_cpu = initial_cpu;
-    }
-    if config.overcommit.max_allocated_memory_mib == 0 && initial_memory_mib > 0 {
-        config.overcommit.max_allocated_memory_mib = initial_memory_mib;
-    }
-    let profiles = config.profiles.clone();
+    let cloud_artifact_rootfs =
+        env::var("MABOX_ARTIFACT_ROOTFS").unwrap_or_else(|_| "/rootfs.ext4".to_owned());
+
     let ingress_registry = Arc::new(WorkerIngressRegistry::new());
-    let mut tunnel_pool = WorkerTunnelPoolHandle::spawn(
+    let tunnel_pool = Arc::new(StdMutex::new(WorkerTunnelPoolHandle::spawn(
         static_edge_tunnel_addrs.clone(),
         node_id.clone(),
         node_pool.clone(),
         edge_tunnel_secret,
         Duration::from_secs(2),
         Arc::clone(&ingress_registry),
+    )?));
+    let edge_tunnel_count = tunnel_pool.lock().map_or(0, |pool| pool.endpoint_count());
+
+    let (first_runtime, profiles, overcommit, fallback_memory_mib) = build_control_backend_runtime(
+        backend_kind,
+        &host_report,
+        &state_dir,
+        &node_id,
+        &node_pool,
+        edge_tunnel_count,
+        &control_endpoint,
+        physical_cpu,
+        explicit_capacity_cpu,
+        explicit_capacity_memory_mib,
+        true,
     )?;
-    eprintln!(
-        "mabox-node-agent control transport ready node_id={node_id} pool={node_pool} edge_tunnels={} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={initial_memory_mib} overcommit_cpu={:.2}x overcommit_mem={:.2}x max_host_mem_pct={} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} chunked_lazy_memory={} remote_prefetch_chunks={} max_memory_layers={:?} profiles={}",
-        tunnel_pool.endpoint_count(),
-        overcommit.cpu_ratio,
-        overcommit.memory_ratio,
-        overcommit.max_host_memory_utilization_pct,
-        capabilities.kvm,
-        capabilities.vsock,
-        capabilities.tun,
-        uffd_is_supported(),
-        config.uffd_lazy_memory,
-        config.chunked_lazy_memory,
-        config.remote_prefetch_chunks,
-        config.max_memory_layers,
-        profiles.list().len()
-    );
-    let runtime = runtime_from_env(config)?;
-    runtime.cleanup_orphaned_processes()?;
-    let mut node = LoopbackNode::new(mabox_node::NodeAgent::new(runtime));
-    let mut restarted = true;
-    let mut registered = false;
-    let mut idle_backoff = IdleBackoff::new(poll_interval, idle_poll_max);
-    let mut last_local_gc = Instant::now();
-    let mut preemption_probe = PreemptionProbe::from_env();
-    install_shutdown_signal_handler();
-    while !is_shutting_down() {
-        let host_mem = detect_host_memory();
-        let host_memory_used_pct = host_mem.as_ref().map_or(0, HostMemoryInfo::used_pct);
-        let preempting = preemption_probe.is_preempting();
-        if let Some(mem) = host_mem
-            && overcommit.is_under_balloon_pressure(mem)
-        {
-            let reclaimed = node
-                .agent_mut()
-                .runtime_mut()
-                .reclaim_memory_under_pressure();
-            if reclaimed > 0 {
-                eprintln!(
-                    "mabox-node-agent balloon pressure reclaim triggered used_pct={} available_mib={} inflated_vms={reclaimed}",
-                    mem.used_pct(),
-                    mem.available_mib
-                );
+    let _ = first_runtime.cleanup_orphans()?;
+
+    let default_shards = if backend_kind == RuntimeBackendKind::InMemory {
+        1
+    } else {
+        DEFAULT_WORKER_SHARDS
+    };
+    let shard_count = env::var("MABOX_NODE_SHARDS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default_shards);
+    let default_concurrency = physical_cpu_usize.saturating_mul(2).clamp(8, 32);
+    let concurrency = env::var("MABOX_NODE_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default_concurrency);
+
+    let mut shard_vec: Vec<NodeShard> = Vec::with_capacity(shard_count);
+    shard_vec.push(Arc::new(tokio::sync::Mutex::new(LoopbackNode::new(
+        mabox_node::NodeAgent::new(first_runtime),
+    ))));
+    for _ in 1..shard_count {
+        let (rt, _, _, _) = build_control_backend_runtime(
+            backend_kind,
+            &host_report,
+            &state_dir,
+            &node_id,
+            &node_pool,
+            edge_tunnel_count,
+            &control_endpoint,
+            physical_cpu,
+            explicit_capacity_cpu,
+            explicit_capacity_memory_mib,
+            false,
+        )?;
+        shard_vec.push(Arc::new(tokio::sync::Mutex::new(LoopbackNode::new(
+            mabox_node::NodeAgent::new(rt),
+        ))));
+    }
+    let shards = Arc::new(shard_vec);
+
+    let preemption_probe = Arc::new(StdMutex::new(PreemptionProbe::from_env()));
+    let preemption_checker: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        preemption_probe
+            .lock()
+            .is_ok_and(|mut probe| probe.is_preempting())
+    });
+
+    let tunnel_pool_reconciler = Arc::clone(&tunnel_pool);
+    let on_edge_tunnel_addrs: Arc<dyn Fn(Vec<String>) + Send + Sync> =
+        Arc::new(move |dynamic_addrs| {
+            let merged = merge_edge_tunnel_addrs(&static_edge_tunnel_addrs, &dynamic_addrs);
+            if let Ok(pool) = tunnel_pool_reconciler.lock() {
+                pool.reconcile_endpoints(merged);
             }
-        }
-        let (capacity_cpu, capacity_memory_mib) = if preempting {
-            (0, 0)
-        } else {
-            advertised_node_capacity(
-                overcommit,
-                physical_cpu,
-                explicit_capacity_cpu,
-                explicit_capacity_memory_mib,
-                host_mem,
-            )
-        };
-        let (advertised_physical_cpu, advertised_physical_memory_mib) =
-            advertised_physical_capacity(
-                overcommit,
-                physical_cpu,
-                explicit_capacity_cpu,
-                explicit_capacity_memory_mib,
-                host_mem,
-            );
-        let poll = NodePollRequest {
-            node_id: node_id.clone(),
-            pool: node_pool.clone(),
-            capacity_cpu,
-            capacity_memory_mib,
-            now_unix_ms: unix_now_ms(),
-            registration_token: registration_token.clone(),
-            restarted,
-            wait_ms: long_poll_ms,
-            physical_cpu: advertised_physical_cpu,
-            physical_memory_mib: advertised_physical_memory_mib,
-            host_memory_used_pct,
-            preempting,
-            active_ingress_sandboxes: ingress_registry.active_sandbox_ids(),
-        };
-        let mut had_work = false;
-        match control.post::<_, NodePollResponse>("/v1/node/poll", &poll) {
-            Ok(response) => {
-                if !registered {
-                    eprintln!(
-                        "mabox-node-agent registered with control endpoint={control_endpoint} node_id={node_id}"
-                    );
-                    registered = true;
-                }
-                restarted = false;
-                let merged_edges =
-                    merge_edge_tunnel_addrs(&static_edge_tunnel_addrs, &response.edge_tunnel_addrs);
-                tunnel_pool.reconcile_endpoints(merged_edges);
+        });
+
+    let worker_config = ShardedWorkerConfig {
+        node_id,
+        pool: node_pool,
+        physical_cpu,
+        overcommit,
+        explicit_cpu: explicit_capacity_cpu,
+        explicit_memory_mib: explicit_capacity_memory_mib,
+        fallback_memory_mib,
+        scale_explicit_with_overcommit: true,
+        lifecycle_concurrency: concurrency,
+        exec_concurrency: concurrency.saturating_mul(4).max(32),
+        long_poll_ms,
+        idle_poll_initial: poll_interval,
+        idle_poll_max,
+        local_gc_interval,
+        cloud_only,
+        cloud_artifact_rootfs,
+        profiles,
+        log_prefix: "mabox-node-agent",
+        on_sandbox_started: None,
+        preemption_checker: Some(preemption_checker),
+        ingress_registry: Some(ingress_registry),
+        on_edge_tunnel_addrs: Some(on_edge_tunnel_addrs),
+    };
+
+    install_shutdown_signal_handler();
+    let transport = HttpControlTransport::new(control, registration_token);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let report = rt.block_on(async move {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(is_shutting_down());
+        let watcher = tokio::spawn(async move {
+            loop {
                 if is_shutting_down() {
+                    let _ = shutdown_tx.send(true);
                     break;
                 }
-                had_work = !response.commands.is_empty() || !response.execs.is_empty();
-                for dispatch in response.commands {
-                    if is_shutting_down() {
-                        break;
-                    }
-                    let command = dispatch.request.command.clone();
-                    let event = match validated_spec(&dispatch.request, &profiles) {
-                        Ok(spec) => match node.apply_with_policy(
-                            &command,
-                            &spec,
-                            &dispatch.request.spec.policy,
-                        ) {
-                            Ok(event) => event,
-                            Err(error) => failed_event(&command, error.to_string()),
-                        },
-                        Err(error) => failed_event(&command, error.clone()),
-                    };
-                    if let Ok(sandbox_id) = SandboxId::new(command.sandbox.clone()) {
-                        if event.observed == SandboxStateWire::Running {
-                            if let Some(vsock_path) =
-                                node.agent().runtime().sandbox_vsock_path(&sandbox_id)
-                            {
-                                ingress_registry.register(
-                                    command.sandbox.clone(),
-                                    SandboxIngressTarget::firecracker_vsock(vsock_path),
-                                );
-                            }
-                        } else {
-                            ingress_registry.unregister(&command.sandbox);
-                        }
-                    }
-                    let telemetry = SandboxId::new(command.sandbox.clone())
-                        .ok()
-                        .and_then(|id| node.agent_mut().runtime_mut().take_last_telemetry(&id))
-                        .unwrap_or_default();
-                    let request = NodeEventRequest {
-                        tenant: dispatch.tenant,
-                        sandbox: command.sandbox.clone(),
-                        event,
-                        registration_token: registration_token.clone(),
-                        proxy_egress_bytes: telemetry.proxy_egress_bytes,
-                        paused_storage_bytes: telemetry.paused_storage_bytes,
-                    };
-                    if let Err(error) = control.post_value("/v1/event", &request) {
-                        eprintln!("mabox-node-agent event delivery failed: {error}");
-                    }
-                }
-                for dispatch in response.execs {
-                    if is_shutting_down() {
-                        break;
-                    }
-                    let request = dispatch.request;
-                    let sandbox = request.sandbox.clone();
-                    let result = match node.exec(&request) {
-                        Ok(result) => result,
-                        Err(error) => failed_exec_result(&request, error.to_string()),
-                    };
-                    let event = ExecEventRequest {
-                        tenant: dispatch.tenant,
-                        sandbox,
-                        result,
-                        registration_token: registration_token.clone(),
-                    };
-                    if let Err(error) = control.post_value("/v1/exec/event", &event) {
-                        eprintln!("mabox-node-agent exec event delivery failed: {error}");
-                    }
-                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(error) => {
-                if registered {
-                    eprintln!(
-                        "mabox-node-agent lost control registration endpoint={control_endpoint} node_id={node_id}"
-                    );
-                    registered = false;
-                }
-                eprintln!("mabox-node-agent control poll unavailable: {error}");
-            }
-        }
-        if let Some(interval) = local_gc_interval
-            && last_local_gc.elapsed() >= interval
-        {
-            last_local_gc = Instant::now();
-            match node.agent().runtime().storage().gc(SystemTime::now()) {
-                Ok(report) => {
-                    eprintln!(
-                        "mabox-node-agent local gc completed scanned={} deleted={} retained={}",
-                        report.scanned_blobs, report.deleted_blobs, report.retained_blobs
-                    );
-                }
-                Err(error) => {
-                    eprintln!("mabox-node-agent local gc failed: {error}");
-                }
-            }
-        }
-        if had_work {
-            let _ = idle_backoff.on_work();
-        } else {
-            let sleep = idle_backoff.on_idle();
-            sleep_interruptible(sleep, &SHUTTING_DOWN);
-        }
+        });
+        let report = run_sharded_worker(transport, shards, worker_config, shutdown_rx, None).await;
+        watcher.abort();
+        report
+    });
+    if let Ok(mut pool) = tunnel_pool.lock() {
+        pool.shutdown();
     }
-    tunnel_pool.shutdown();
-    let report = drain_active_sandboxes(&mut node);
     eprintln!(
         "mabox-node-agent shutdown drain completed checkpointed={} destroyed={} failed={}",
         report.checkpointed, report.destroyed, report.failed
@@ -548,6 +783,7 @@ fn serve_framed_connection<R: Read, W: Write>(
     Ok(())
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct IdleBackoff {
     base: Duration,
@@ -555,6 +791,7 @@ struct IdleBackoff {
     current: Duration,
 }
 
+#[cfg(test)]
 impl IdleBackoff {
     fn new(base: Duration, max: Duration) -> Self {
         let max = max.max(base);
@@ -577,6 +814,7 @@ impl IdleBackoff {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct DrainReport {
     checkpointed: usize,
@@ -584,6 +822,7 @@ struct DrainReport {
     failed: usize,
 }
 
+#[cfg(test)]
 fn drain_active_sandboxes<R>(node: &mut LoopbackNode<R>) -> DrainReport
 where
     R: RuntimeControl,
@@ -629,6 +868,7 @@ where
     report
 }
 
+#[cfg(test)]
 fn sleep_interruptible(duration: Duration, shutting_down: &AtomicBool) {
     if duration.is_zero() || shutting_down.load(Ordering::Acquire) {
         return;
@@ -690,25 +930,6 @@ fn advertised_node_capacity(
             }
         }),
     )
-}
-
-fn advertised_physical_capacity(
-    overcommit: OvercommitConfig,
-    physical_cpu: u32,
-    explicit_cpu: Option<u32>,
-    explicit_memory_mib: Option<u64>,
-    host_mem: Option<HostMemoryInfo>,
-) -> (u32, u64) {
-    let base_cpu = explicit_cpu.unwrap_or(physical_cpu);
-    let base_mem = if let Some(explicit) = explicit_memory_mib {
-        explicit
-    } else if let Some(mem) = host_mem {
-        mem.total_mib
-            .saturating_sub(overcommit.host_memory_reserve_mib)
-    } else {
-        0
-    };
-    (base_cpu, base_mem)
 }
 
 const PREEMPTION_PROBE_INTERVAL: Duration = Duration::from_secs(2);
@@ -896,32 +1117,6 @@ struct ExecEventRequest {
     registration_token: Option<String>,
 }
 
-fn failed_event(command: &mabox_control::NodeCommand, message: String) -> NodeEvent {
-    NodeEvent {
-        operation_id: command.operation_id.clone(),
-        sandbox: command.sandbox.clone(),
-        generation: command.generation,
-        fence_token: command.fence_token,
-        observed: SandboxStateWire::Failed,
-        checkpoint: None,
-        error: Some(message),
-    }
-}
-
-fn failed_exec_result(request: &mabox_control::NodeExecRequest, message: String) -> NodeExecResult {
-    NodeExecResult {
-        operation_id: request.operation_id.clone(),
-        sandbox: request.sandbox.clone(),
-        generation: request.generation,
-        fence_token: request.fence_token,
-        request_id: request.request.request_id,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-        exit_code: -1,
-        error: Some(message),
-    }
-}
-
 fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -941,6 +1136,23 @@ struct ControlClient {
     connection: Option<BufReader<mabox_control::http_client::TransportStream>>,
     cached_addrs: Vec<SocketAddr>,
     resolved_at: Option<Instant>,
+}
+
+impl ControlClient {
+    fn clone_disconnected_with_timeout(&self, read_timeout: Duration) -> Self {
+        Self {
+            use_tls: self.use_tls,
+            host: self.host.clone(),
+            port: self.port,
+            host_header: self.host_header.clone(),
+            base_path: self.base_path.clone(),
+            api_token: self.api_token.clone(),
+            read_timeout,
+            connection: None,
+            cached_addrs: self.cached_addrs.clone(),
+            resolved_at: self.resolved_at,
+        }
+    }
 }
 
 // A Kubernetes Service can briefly have no endpoints while its backing pod is
@@ -2131,7 +2343,7 @@ fn bake_golden() -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_help() {
     println!(
-        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_REMOTE_PREFETCH_CHUNKS (adjacent chunks coalesced per cold-node Range-GET miss, default 2)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
+        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  probe                Report Firecracker and local container capabilities as JSON\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_RUNTIME (default firecracker; local non-cloud serve-control also accepts auto, container, in-memory)\n  MABOX_CONTAINER_ENGINE (optional docker or podman executable for container runtime)\n  MABOX_LOCAL_DEFAULT_IMAGE (default alpine:3.20 when mapping /rootfs.ext4 in container runtime)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_REMOTE_PREFETCH_CHUNKS (adjacent chunks coalesced per cold-node Range-GET miss, default 2)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
     );
 }
 

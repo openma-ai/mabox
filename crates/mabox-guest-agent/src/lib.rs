@@ -7,31 +7,35 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, PoisonError, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mabox_protocol::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
+use mabox_protocol::{
+    DirEntry, Frame, OutputStream, Payload, read_frame, read_frame_opt, write_frame,
+};
 
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
 const EXIT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const INTERACTIVE_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Guest agent implementation with bounded streaming command output and native
 /// filesystem operations.
 #[derive(Clone, Debug)]
 pub struct GuestAgent {
     max_output_bytes: usize,
+    exec_reap_lock: Arc<RwLock<()>>,
 }
 
 impl Default for GuestAgent {
     fn default() -> Self {
         Self {
             max_output_bytes: 16 * 1024 * 1024,
+            exec_reap_lock: Arc::new(RwLock::new(())),
         }
     }
 }
@@ -49,12 +53,65 @@ impl GuestAgent {
     /// Creates an agent with a maximum combined stdout and stderr size.
     #[must_use]
     pub fn with_max_output_bytes(max_output_bytes: usize) -> Self {
-        Self { max_output_bytes }
+        Self {
+            max_output_bytes,
+            exec_reap_lock: Arc::new(RwLock::new(())),
+        }
     }
 
-    /// Handles one request stream using an owned full-duplex `reader`,
-    /// enabling real-time bidirectional [`Payload::InteractiveStart`] sessions
-    /// alongside all standard single-request RPCs.
+    /// Reaps any orphaned zombie children when running as Linux PID 1 without
+    /// racing active [`Self::serve_one`] / [`Self::serve_connection`] child
+    /// waits.
+    #[must_use]
+    pub fn try_reap_orphans(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(_exclusive_guard) = self.exec_reap_lock.try_write() else {
+                return 0;
+            };
+            let mut reaped = 0_usize;
+            loop {
+                match nix::sys::wait::waitpid(
+                    Some(nix::unistd::Pid::from_raw(-1)),
+                    Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+                ) {
+                    Ok(nix::sys::wait::WaitStatus::StillAlive) | Err(_) => break,
+                    Ok(_) => reaped += 1,
+                }
+            }
+            reaped
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &self.exec_reap_lock;
+            0
+        }
+    }
+
+    /// Handles sequential request frames on a persistent stream until the peer
+    /// closes the connection cleanly between frames.
+    ///
+    /// Backwards-compatible with single-shot clients: a clean EOF before the
+    /// next frame header returns `Ok(())`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when a frame is truncated/invalid or writing a
+    /// response fails.
+    pub fn serve_connection<R: Read, W: Write>(
+        &self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        while let Some(request) = read_frame_opt(reader)? {
+            self.dispatch_request(request.request_id, request.payload, reader, writer)?;
+        }
+        Ok(())
+    }
+
+    /// Handles one persistent request stream using an owned full-duplex `reader`,
+    /// supporting both real-time bidirectional [`Payload::InteractiveStart`] sessions
+    /// and sequential keep-alive single-request RPCs until clean EOF.
     ///
     /// # Errors
     ///
@@ -64,26 +121,28 @@ impl GuestAgent {
         mut reader: R,
         writer: &mut W,
     ) -> io::Result<()> {
-        let request = read_frame(&mut reader)?;
-        let request_id = request.request_id;
-        if let Payload::InteractiveStart {
-            program,
-            args,
-            cwd,
-            env,
-        } = request.payload
-        {
-            return self.handle_interactive_stream(
-                request_id,
-                &program,
-                &args,
-                cwd.as_deref(),
-                &env,
-                reader,
-                writer,
-            );
+        while let Some(request) = read_frame_opt(&mut reader)? {
+            let request_id = request.request_id;
+            if let Payload::InteractiveStart {
+                program,
+                args,
+                cwd,
+                env,
+            } = request.payload
+            {
+                return self.handle_interactive_stream(
+                    request_id,
+                    &program,
+                    &args,
+                    cwd.as_deref(),
+                    &env,
+                    reader,
+                    writer,
+                );
+            }
+            self.dispatch_request(request_id, request.payload, &mut reader, writer)?;
         }
-        self.dispatch_request(request_id, request.payload, &mut reader, writer)
+        Ok(())
     }
 
     /// Handles one request frame and writes the corresponding response frames.
@@ -211,6 +270,10 @@ impl GuestAgent {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        let _reap_guard = self
+            .exec_reap_lock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -325,6 +388,10 @@ impl GuestAgent {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        let _reap_guard = self
+            .exec_reap_lock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -400,11 +467,24 @@ impl GuestAgent {
         if let Some(cwd) = params.cwd {
             command.current_dir(cwd);
         }
+        if !params.env.contains_key("PATH") {
+            let needs_default_path = std::env::var("PATH").map_or(true, |val| {
+                val.trim().is_empty() || !val.contains("/usr/bin")
+            });
+            if needs_default_path {
+                command.env("PATH", DEFAULT_GUEST_PATH);
+            }
+        }
         command.envs(&params.env);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+        let _exec_guard = self
+            .exec_reap_lock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
 
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -1380,5 +1460,93 @@ mod tests {
         assert!(String::from_utf8_lossy(&seen).contains("bye\n"));
         drop(client);
         server.join().expect("server thread join");
+    }
+
+    #[test]
+    fn serve_connection_handles_multiple_sequential_requests_and_clean_eof() {
+        let dir = TempDir::new("persistent");
+        let target = dir.path.join("hello.txt");
+        let target_str = target.display().to_string();
+
+        let requests = [
+            Frame::new(1, Payload::Status),
+            Frame::new(
+                2,
+                Payload::WriteFile {
+                    path: target_str.clone(),
+                    data: b"pooled-vsock".to_vec(),
+                    mode: Some(0o644),
+                    create_parents: true,
+                },
+            ),
+            Frame::new(
+                3,
+                Payload::ReadFile {
+                    path: target_str,
+                    max_bytes: None,
+                },
+            ),
+            Frame::new(
+                4,
+                Payload::Exec {
+                    program: "/bin/echo".to_owned(),
+                    args: vec!["ok".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(2_000),
+                },
+            ),
+        ];
+
+        let mut encoded = Vec::new();
+        for req in &requests {
+            write_frame(&mut encoded, req).expect("encode request");
+        }
+        let mut input = Cursor::new(encoded);
+        let mut output = Vec::new();
+        GuestAgent::default()
+            .serve_connection(&mut input, &mut output)
+            .expect("serve_connection should complete cleanly on EOF");
+
+        let frames = decode_all_frames(output);
+        assert!(frames.iter().any(|f| {
+            f.request_id == 1
+                && matches!(&f.payload, Payload::StatusReport { state } if state == "running")
+        }));
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.request_id == 2 && f.payload == Payload::FileWritten { bytes: 12 })
+        );
+        assert!(frames.iter().any(|f| {
+            f.request_id == 3
+                && f.payload
+                    == Payload::FileData {
+                        data: b"pooled-vsock".to_vec(),
+                        truncated: false,
+                    }
+        }));
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.request_id == 4 && f.payload == Payload::ExecFinished { exit_code: 0 })
+        );
+    }
+
+    #[test]
+    fn serve_connection_accepts_empty_eof_and_rejects_truncated_header() {
+        let agent = GuestAgent::default();
+        let mut empty = Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::new();
+        agent
+            .serve_connection(&mut empty, &mut out)
+            .expect("empty stream is clean EOF");
+        assert_eq!(out, Vec::<u8>::new());
+
+        let mut truncated = Cursor::new(vec![0_u8, 1]);
+        let err = agent
+            .serve_connection(&mut truncated, &mut out)
+            .expect_err("truncated header must fail");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

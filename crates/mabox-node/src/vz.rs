@@ -1,0 +1,2486 @@
+//! Native macOS Apple `Virtualization.framework` microVM runtime (`AppleVzRuntime`).
+//!
+//! Runs real hardware-isolated Linux microVMs directly on macOS (Apple Silicon
+//! and Intel) without Docker, Colima, Podman, or QEMU:
+//!
+//! - Boots a Linux kernel via `VZLinuxBootLoader` with a private copy-on-write
+//!   ext4 rootfs cloned via [`mabox_storage::clone_file_cow`] (APFS `clonefile`).
+//! - Speaks the exact same binary [`mabox_protocol`] and `mabox-guest-agent`
+//!   protocol as cloud [`crate::FirecrackerRuntime`] over native Virtio-VSOCK
+//!   (port 1024 for exec/files, port 1025 for built-in `mabox-proxy` egress +
+//!   placeholder secret injection with zero guest NIC, port 1026 for ingress).
+//! - Supports hardware VM `pause`, `resume`, memory ballooning, and on macOS
+//!   14+ Apple Silicon full CPU + RAM snapshots via `saveMachineStateTo` /
+//!   `restoreMachineStateFrom`, paired with O(1) APFS `CoW` disk clones for
+//!   instant forks.
+
+use std::collections::{BTreeMap, HashMap};
+use std::env;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use mabox_control::{
+    GoldenSnapshotRef, MountKind, MountWriteMode, NetworkAction, ProfileCatalog, SandboxPolicy,
+};
+use mabox_core::{SandboxId, SandboxSpec};
+use mabox_proxy::{
+    AuditCallback, EgressProxyPolicy, EgressProxyServer, ProxyAuditEvent, ProxyDecision,
+    ProxyError, ProxySecretBinding, ProxyServerHandle,
+};
+use mabox_storage::{LayerStore, StorageError, clone_file_cow};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    CheckpointRef, ExecRequest, GUEST_AGENT_PORT, GUEST_EGRESS_PROXY_PORT, GUEST_PROXY_ENV_URL,
+    GuestAgentClient, GuestAgentError, GuestExecResult, RuntimeControl, SandboxTelemetrySnapshot,
+};
+
+#[cfg(target_os = "macos")]
+const VZ_HELPER_SWIFT_SOURCE: &str = include_str!("vz_helper.swift");
+
+#[cfg(target_os = "macos")]
+const VZ_ENTITLEMENTS_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.virtualization</key>
+    <true/>
+</dict>
+</plist>
+"#;
+
+/// Default Linux kernel command line passed to `VZLinuxBootLoader`.
+pub const DEFAULT_VZ_BOOT_ARGS: &str =
+    "console=hvc0 root=/dev/vda rw panic=1 reboot=t quiet init=/sbin/mabox-init";
+
+const GUEST_PROXY_CA_PATH: &str = "/etc/mabox/proxy-ca.pem";
+const STAGE_MOUNT_TAG: &str = "mabox_stage";
+const STAGE_GUEST_DIR: &str = "/mnt/mabox_stage";
+const POLL_BACKOFF_INITIAL: Duration = Duration::from_millis(1);
+const POLL_BACKOFF_MAX: Duration = Duration::from_millis(8);
+
+/// Observational macOS `Virtualization.framework` capability report.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AppleVzCapabilities {
+    /// Whether this host runs macOS with hardware hypervisor support.
+    pub supported: bool,
+    /// Whether macOS 14+ ARM64 hardware VM state save/restore is supported.
+    pub save_restore_supported: bool,
+    /// Whether `mabox-vz-helper` is present or can be compiled with `swiftc` + `codesign`.
+    pub helper_ready: bool,
+    /// Whether both Linux kernel and rootfs artifacts exist for local VZ boot.
+    pub artifacts_ready: bool,
+    /// True when `AppleVzRuntime` can launch microVMs immediately.
+    pub available: bool,
+    /// Resolved kernel image path, if discovered.
+    pub kernel_path: Option<PathBuf>,
+    /// Resolved default rootfs ext4 path, if discovered.
+    pub rootfs_path: Option<PathBuf>,
+    /// Human-readable status or setup guidance.
+    pub detail: Option<String>,
+}
+
+/// Resolves the default `~/.mabox/artifacts` directory when available.
+#[must_use]
+pub fn default_local_artifacts_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("MABOX_ARTIFACTS_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".mabox").join("artifacts");
+    }
+    env::temp_dir().join("mabox").join("artifacts")
+}
+
+/// Discovers a local Linux kernel image for native microVM runtimes from
+/// `MABOX_KERNEL_IMAGE` or `~/.mabox/artifacts/{vmlinux,Image}`.
+#[must_use]
+pub fn discover_local_kernel_image() -> Option<PathBuf> {
+    if let Some(raw) = env::var_os("MABOX_KERNEL_IMAGE")
+        && !raw.is_empty()
+    {
+        let path = PathBuf::from(raw);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let dir = default_local_artifacts_dir();
+    for candidate in ["vmlinux", "Image", "vmlinuz"] {
+        let path = dir.join(candidate);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Discovers a local Linux ext4 rootfs image from `MABOX_ROOTFS_IMAGE`,
+/// `MABOX_ARTIFACT_ROOTFS`, or `~/.mabox/artifacts/rootfs.ext4`.
+#[must_use]
+pub fn discover_local_rootfs_image() -> Option<PathBuf> {
+    for var in ["MABOX_ROOTFS_IMAGE", "MABOX_ARTIFACT_ROOTFS"] {
+        if let Some(raw) = env::var_os(var)
+            && !raw.is_empty()
+        {
+            let path = PathBuf::from(raw);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    let candidate = default_local_artifacts_dir().join("rootfs.ext4");
+    candidate.is_file().then_some(candidate)
+}
+
+/// Probes whether macOS Apple `Virtualization.framework` is ready on this host.
+#[must_use]
+pub fn probe_apple_vz_capabilities() -> AppleVzCapabilities {
+    #[cfg(not(target_os = "macos"))]
+    {
+        AppleVzCapabilities {
+            supported: false,
+            save_restore_supported: false,
+            helper_ready: false,
+            artifacts_ready: false,
+            available: false,
+            kernel_path: None,
+            rootfs_path: None,
+            detail: Some("Apple Virtualization.framework is only available on macOS".to_owned()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let hv_supported = Command::new("sysctl")
+            .args(["-n", "kern.hv_support"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse::<u8>()
+                    .ok()
+            })
+            == Some(1);
+
+        let save_restore_supported = hv_supported && cfg!(target_arch = "aarch64");
+        let helper_override = env::var_os("MABOX_VZ_HELPER_BIN")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        let has_toolchain =
+            Path::new("/usr/bin/swiftc").is_file() && Path::new("/usr/bin/codesign").is_file();
+        let helper_ready = helper_override.is_some() || has_toolchain;
+
+        let kernel_path = discover_local_kernel_image();
+        let rootfs_path = discover_local_rootfs_image();
+        let artifacts_ready = kernel_path.is_some() && rootfs_path.is_some();
+        let available = hv_supported && helper_ready && artifacts_ready;
+
+        let detail = if !hv_supported {
+            Some("macOS Hypervisor support (kern.hv_support=1) is unavailable".to_owned())
+        } else if !helper_ready {
+            Some(
+                "install Xcode Command Line Tools (swiftc + codesign) or set MABOX_VZ_HELPER_BIN"
+                    .to_owned(),
+            )
+        } else if !artifacts_ready {
+            Some(format!(
+                "Virtualization.framework ready; run `mabox init` (or scripts/build-local-vm-artifacts.sh) to install kernel & rootfs under {}",
+                default_local_artifacts_dir().display()
+            ))
+        } else {
+            Some(format!(
+                "Apple Virtualization.framework ready (save/restore={save_restore_supported})"
+            ))
+        };
+
+        AppleVzCapabilities {
+            supported: hv_supported,
+            save_restore_supported,
+            helper_ready,
+            artifacts_ready,
+            available,
+            kernel_path,
+            rootfs_path,
+            detail,
+        }
+    }
+}
+
+/// Configuration for [`AppleVzRuntime`].
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug)]
+pub struct AppleVzRuntimeConfig {
+    /// Root directory for sandbox disks, staging mounts, and checkpoints.
+    pub work_dir: PathBuf,
+    /// Optional path to a prebuilt `mabox-vz-helper` binary. When `None`, the
+    /// runtime automatically compiles and ad-hoc signs the embedded Swift
+    /// helper under `<work_dir>/bin/`.
+    pub helper_bin: Option<PathBuf>,
+    /// Path to the Linux kernel image (`vmlinux` / ARM64 `Image`).
+    pub kernel_image: PathBuf,
+    /// Optional initial ramdisk (`initrd`) image.
+    pub initrd_image: Option<PathBuf>,
+    /// Default ext4 rootfs image used when `SandboxSpec::image_ref` does not
+    /// point to an existing local `.ext4`/`.img` file.
+    pub default_rootfs_image: PathBuf,
+    /// Linux kernel command line.
+    pub boot_args: String,
+    /// Startup / guest-agent readiness timeout.
+    pub startup_timeout: Duration,
+    /// `LocalFS` [`LayerStore`] used for `CoW` checkpoints and CAS manifests.
+    pub storage: LayerStore,
+    /// Automatically restore fresh sandboxes from a cached hardware golden
+    /// snapshot (`vmstate.vz` + APFS `clonefile` rootfs) on macOS 14+ ARM64.
+    pub golden_snapshots: bool,
+    /// Stop the `mabox-vz-helper` VM process immediately after saving a
+    /// hardware snapshot on `pause`, freeing 100% of host RAM & FDs until
+    /// `resume` transparently restores it.
+    pub evict_on_pause: bool,
+    /// Minimum guest RAM floor (MiB) during progressive `virtio-balloon` reclaim.
+    pub min_balloon_mib: u64,
+    /// Step size (MiB) reclaimed per VM on each pressure-reclaim cycle.
+    pub balloon_step_mib: u64,
+    /// Workload trimming profile catalog shared with cloud [`crate::FirecrackerRuntime`].
+    pub profiles: ProfileCatalog,
+    /// Attach macOS Rosetta 2 (`VZLinuxRosettaDirectoryShare`) on Apple Silicon
+    /// hosts where Rosetta is installed so Linux `x86_64` binaries run inside
+    /// ARM64 microVMs (`MABOX_VZ_ROSETTA=1`).
+    pub enable_rosetta: bool,
+    /// Optional secret values resolved locally by secret name (tests / local dev).
+    pub secret_overrides: BTreeMap<String, String>,
+    /// Extra upstream CA PEM trusted by `mabox-proxy` (tests).
+    pub proxy_extra_upstream_ca_pem: Option<String>,
+    /// Optional DNS overrides for `mabox-proxy` (tests).
+    pub proxy_dns_overrides: BTreeMap<String, std::net::IpAddr>,
+}
+
+impl AppleVzRuntimeConfig {
+    /// Creates a new configuration rooted at `work_dir` backed by a high-speed
+    /// `LocalFS` [`LayerStore`] (`<work_dir>/storage`).
+    #[must_use]
+    pub fn new(
+        work_dir: impl Into<PathBuf>,
+        kernel_image: impl Into<PathBuf>,
+        default_rootfs_image: impl Into<PathBuf>,
+    ) -> Self {
+        let work_dir = work_dir.into();
+        let storage = LayerStore::open_local_fs(work_dir.join("storage"));
+        let helper_bin = env::var_os("MABOX_VZ_HELPER_BIN")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        let kernel_image = kernel_image.into();
+        let initrd_image = env::var_os("MABOX_INITRD_IMAGE")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| discover_sibling_initrd(&kernel_image));
+        let boot_args = env::var("MABOX_VZ_BOOT_ARGS")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_VZ_BOOT_ARGS.to_owned());
+        let arm64_macos = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+        let golden_snapshots = parse_env_bool("MABOX_VZ_GOLDEN_SNAPSHOTS", arm64_macos);
+        let evict_on_pause = parse_env_bool("MABOX_EVICT_ON_PAUSE", arm64_macos);
+        let enable_rosetta = parse_env_bool("MABOX_VZ_ROSETTA", false);
+        let profiles = ProfileCatalog::from_env().unwrap_or_else(|_| ProfileCatalog::builtin());
+        Self {
+            work_dir,
+            helper_bin,
+            kernel_image,
+            initrd_image,
+            default_rootfs_image: default_rootfs_image.into(),
+            boot_args,
+            startup_timeout: Duration::from_secs(20),
+            storage,
+            golden_snapshots,
+            evict_on_pause,
+            min_balloon_mib: 64,
+            balloon_step_mib: 64,
+            profiles,
+            enable_rosetta,
+            secret_overrides: BTreeMap::new(),
+            proxy_extra_upstream_ca_pem: None,
+            proxy_dns_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+fn discover_sibling_initrd(kernel_image: &Path) -> Option<PathBuf> {
+    kernel_image.parent().and_then(|dir| {
+        ["initramfs.img", "initrd.img", "initramfs.cpio.gz"]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|path| path.is_file())
+    })
+}
+
+fn parse_env_bool(name: &str, default: bool) -> bool {
+    match env::var(name).ok().as_deref().map(str::trim) {
+        Some("1" | "true" | "TRUE" | "yes" | "YES") => true,
+        Some("0" | "false" | "FALSE" | "no" | "NO") => false,
+        _ => default,
+    }
+}
+
+/// Errors returned by [`AppleVzRuntime`].
+#[derive(Debug)]
+pub enum AppleVzRuntimeError {
+    Io(io::Error),
+    Storage(StorageError),
+    GuestAgent(GuestAgentError),
+    Proxy(ProxyError),
+    HelperBuild(String),
+    Control(String),
+    Policy(String),
+    NotFound(SandboxId),
+    AlreadyExists(SandboxId),
+    CheckpointNotFound(String),
+    Unsupported(String),
+}
+
+impl fmt::Display for AppleVzRuntimeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "apple-vz I/O error: {error}"),
+            Self::Storage(error) => write!(formatter, "apple-vz storage error: {error}"),
+            Self::GuestAgent(error) => write!(formatter, "apple-vz guest-agent error: {error}"),
+            Self::Proxy(error) => write!(formatter, "apple-vz egress proxy error: {error}"),
+            Self::HelperBuild(msg) => write!(formatter, "apple-vz helper build failed: {msg}"),
+            Self::Control(msg) => write!(formatter, "apple-vz control error: {msg}"),
+            Self::Policy(msg) => write!(formatter, "apple-vz policy error: {msg}"),
+            Self::NotFound(id) => write!(formatter, "apple-vz sandbox {id} was not found"),
+            Self::AlreadyExists(id) => write!(formatter, "apple-vz sandbox {id} already exists"),
+            Self::CheckpointNotFound(id) => {
+                write!(formatter, "apple-vz checkpoint {id} was not found")
+            }
+            Self::Unsupported(msg) => write!(formatter, "apple-vz unsupported: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AppleVzRuntimeError {}
+
+impl From<io::Error> for AppleVzRuntimeError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<StorageError> for AppleVzRuntimeError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<GuestAgentError> for AppleVzRuntimeError {
+    fn from(error: GuestAgentError) -> Self {
+        Self::GuestAgent(error)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct VzShareConfig {
+    tag: String,
+    host_path: String,
+    read_only: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct VzHelperConfig {
+    kernel_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initrd_path: Option<String>,
+    boot_args: String,
+    rootfs_path: String,
+    console_log_path: String,
+    ctl_socket_path: String,
+    vsock_socket_path: String,
+    proxy_vsock_port: u32,
+    vcpu_count: u8,
+    memory_mib: u32,
+    machine_identifier_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_state_path: Option<String>,
+    shares: Vec<VzShareConfig>,
+    enable_nat: bool,
+    enable_rosetta: bool,
+}
+
+fn default_host_arch() -> String {
+    env::consts::ARCH.to_owned()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct VzCheckpointMetadata {
+    spec: PersistedVzSpec,
+    policy: SandboxPolicy,
+    has_vmstate: bool,
+    host_shares: Vec<VzShareConfig>,
+    #[serde(default = "default_host_arch")]
+    arch: String,
+    #[serde(default)]
+    kernel_fingerprint: String,
+}
+
+#[derive(Clone, Debug)]
+struct EffectiveVzSettings {
+    kernel_image: PathBuf,
+    initrd_image: Option<PathBuf>,
+    rootfs_override: Option<PathBuf>,
+    boot_args: String,
+    evict_on_pause: bool,
+    initial_balloon_target_mib: Option<u64>,
+    golden_snapshot: Option<GoldenSnapshotRef>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedVzSpec {
+    image_ref: String,
+    vcpu_count: u8,
+    memory_mib: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct VzCtlReply {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Lock-free exec handle bound to a running `AppleVzRuntime` microVM's
+/// persistent Virtio-VSOCK connection pool so concurrent `exec` calls execute
+/// in parallel without holding the runtime mutex.
+#[derive(Clone, Debug)]
+pub struct VzExecHandle {
+    guest_agent: GuestAgentClient,
+    proxy_env: BTreeMap<String, String>,
+}
+
+impl VzExecHandle {
+    /// Executes one command directly over Virtio-VSOCK port 1024 using the
+    /// sandbox's persistent keep-alive connection pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::GuestAgent`] on vsock/protocol failure.
+    pub fn exec(&self, request: &ExecRequest) -> Result<GuestExecResult, AppleVzRuntimeError> {
+        let mut env_map = self.proxy_env.clone();
+        for (k, v) in &request.env {
+            env_map.insert(k.clone(), v.clone());
+        }
+        self.guest_agent
+            .exec_with_options(
+                request.request_id,
+                &request.program,
+                request.args.clone(),
+                request.cwd.clone(),
+                env_map,
+                request.timeout_ms,
+            )
+            .map_err(AppleVzRuntimeError::GuestAgent)
+    }
+}
+
+#[derive(Debug)]
+struct ManagedVzSandbox {
+    child: Child,
+    sandbox_dir: PathBuf,
+    sock_dir: PathBuf,
+    ctl_socket: PathBuf,
+    guest_agent: GuestAgentClient,
+    rootfs_path: PathBuf,
+    machine_id_path: PathBuf,
+    spec: SandboxSpec,
+    policy: SandboxPolicy,
+    host_shares: Vec<VzShareConfig>,
+    proxy_handle: Option<ProxyServerHandle>,
+    proxy_env: BTreeMap<String, String>,
+    balloon_target_mib: u64,
+    paused: bool,
+}
+
+#[derive(Clone, Debug)]
+struct EvictedVzSandbox {
+    checkpoint_id: String,
+    policy: SandboxPolicy,
+    sandbox_dir: PathBuf,
+}
+
+/// Native macOS Apple `Virtualization.framework` microVM runtime implementing
+/// [`RuntimeControl`].
+#[derive(Debug)]
+pub struct AppleVzRuntime {
+    config: AppleVzRuntimeConfig,
+    resolved_helper_bin: Option<PathBuf>,
+    sandboxes: HashMap<SandboxId, ManagedVzSandbox>,
+    evicted: HashMap<SandboxId, EvictedVzSandbox>,
+    last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
+}
+
+impl AppleVzRuntime {
+    /// Creates a new Apple Virtualization.framework runtime.
+    #[must_use]
+    pub fn new(config: AppleVzRuntimeConfig) -> Self {
+        Self {
+            config,
+            resolved_helper_bin: None,
+            sandboxes: HashMap::new(),
+            evicted: HashMap::new(),
+            last_telemetry: HashMap::new(),
+        }
+    }
+
+    /// Returns a reference to the backing `LocalFS` [`LayerStore`].
+    #[must_use]
+    pub const fn storage(&self) -> &LayerStore {
+        &self.config.storage
+    }
+
+    /// Takes and clears the most recent lifecycle metering telemetry for `id`.
+    pub fn take_last_telemetry(&mut self, id: &SandboxId) -> Option<SandboxTelemetrySnapshot> {
+        self.last_telemetry.remove(id)
+    }
+
+    /// Returns a cloneable, lock-free [`VzExecHandle`] for a running sandbox so
+    /// multiple callers can execute commands in parallel over Virtio-VSOCK.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::NotFound`] or [`AppleVzRuntimeError::Control`]
+    /// if the sandbox is absent, paused, or evicted.
+    pub fn exec_handle(&self, id: &SandboxId) -> Result<VzExecHandle, AppleVzRuntimeError> {
+        if self.evicted.contains_key(id) {
+            return Err(AppleVzRuntimeError::Control(format!(
+                "cannot exec in paused/evicted sandbox {id}"
+            )));
+        }
+        let sandbox = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
+        if sandbox.paused {
+            return Err(AppleVzRuntimeError::Control(format!(
+                "cannot exec in paused sandbox {id}"
+            )));
+        }
+        Ok(VzExecHandle {
+            guest_agent: sandbox.guest_agent.clone(),
+            proxy_env: sandbox.proxy_env.clone(),
+        })
+    }
+
+    /// Progressively inflates `virtio-balloon` on active VMs under host RAM
+    /// pressure to return unused Linux page cache straight to macOS.
+    pub fn reclaim_memory_under_pressure(&mut self) -> usize {
+        let floor_mib = self.config.min_balloon_mib.max(64);
+        let step_mib = self.config.balloon_step_mib.max(16);
+        let mut reclaimed = 0_usize;
+        for sandbox in self.sandboxes.values_mut() {
+            if sandbox.paused || sandbox.balloon_target_mib <= floor_mib {
+                continue;
+            }
+            let next_mib = sandbox
+                .balloon_target_mib
+                .saturating_sub(step_mib)
+                .max(floor_mib);
+            let target_bytes = next_mib.saturating_mul(1024 * 1024);
+            let cmd = serde_json::json!({
+                "cmd": "balloon",
+                "target_bytes": target_bytes,
+            })
+            .to_string();
+            if send_ctl_command(&sandbox.ctl_socket, &cmd).is_ok() {
+                sandbox.balloon_target_mib = next_mib;
+                reclaimed += 1;
+            }
+        }
+        reclaimed
+    }
+
+    /// Pre-bakes a reusable hardware golden snapshot (`vmstate.vz` + APFS
+    /// `clonefile` rootfs) for `(vcpu_count, memory_mib)` so subsequent
+    /// launches skip Linux kernel boot and restore in ~150-200 ms.
+    ///
+    /// Returns `Ok(true)` if newly baked, or `Ok(false)` if already cached or
+    /// golden snapshots are disabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError`] if baking the template VM fails.
+    pub fn prewarm_golden(
+        &mut self,
+        vcpu_count: u8,
+        memory_mib: u32,
+    ) -> Result<bool, AppleVzRuntimeError> {
+        if !self.config.golden_snapshots {
+            return Ok(false);
+        }
+        let base_rootfs = self.config.default_rootfs_image.clone();
+        if !base_rootfs.is_file() {
+            return Ok(false);
+        }
+        self.ensure_golden_template(&base_rootfs, vcpu_count.max(1), memory_mib.max(128))
+    }
+
+    fn resolve_vz_settings(
+        &self,
+        policy: &SandboxPolicy,
+        spec: &SandboxSpec,
+    ) -> EffectiveVzSettings {
+        let effective_memory_mib = u64::from(spec.memory_mib.max(128));
+        let Some(profile_name) = policy.profile.as_deref() else {
+            let default_golden = self.config.profiles.get("default").and_then(|profile| {
+                let golden = profile.golden_snapshot.as_ref()?;
+                if spec.vcpu_count != profile.default_vcpu_count
+                    || spec.memory_mib != profile.default_memory_mib
+                {
+                    return None;
+                }
+                Some(golden.clone())
+            });
+            return EffectiveVzSettings {
+                kernel_image: self.config.kernel_image.clone(),
+                initrd_image: self.config.initrd_image.clone(),
+                rootfs_override: None,
+                boot_args: self.config.boot_args.clone(),
+                evict_on_pause: self.config.evict_on_pause,
+                initial_balloon_target_mib: None,
+                golden_snapshot: default_golden,
+            };
+        };
+        let Some(profile) = self.config.profiles.get(profile_name) else {
+            return EffectiveVzSettings {
+                kernel_image: self.config.kernel_image.clone(),
+                initrd_image: self.config.initrd_image.clone(),
+                rootfs_override: None,
+                boot_args: self.config.boot_args.clone(),
+                evict_on_pause: self.config.evict_on_pause,
+                initial_balloon_target_mib: None,
+                golden_snapshot: None,
+            };
+        };
+
+        let (kernel_image, initrd_image) = if let Some(kernel_ref) = &profile.kernel_ref {
+            let custom_kernel = PathBuf::from(kernel_ref);
+            // A trimmed custom kernel without a sibling initramfs boots direct
+            // to ext4 (matching cloud Firecracker), eliminating initramfs cost.
+            let initrd = discover_sibling_initrd(&custom_kernel);
+            (custom_kernel, initrd)
+        } else {
+            (
+                self.config.kernel_image.clone(),
+                self.config.initrd_image.clone(),
+            )
+        };
+        let rootfs_override = profile.rootfs_ref.as_deref().map(PathBuf::from);
+        let boot_args = profile
+            .boot_args
+            .clone()
+            .unwrap_or_else(|| self.config.boot_args.clone());
+        let initial_balloon_target_mib = profile.balloon_mib.and_then(|reclaim_mib| {
+            if reclaim_mib == 0 {
+                return None;
+            }
+            let floor = self.config.min_balloon_mib.max(64);
+            let target = effective_memory_mib
+                .saturating_sub(u64::from(reclaim_mib))
+                .max(floor);
+            (target < effective_memory_mib).then_some(target)
+        });
+        EffectiveVzSettings {
+            kernel_image,
+            initrd_image,
+            rootfs_override,
+            boot_args,
+            evict_on_pause: self.config.evict_on_pause && profile.evict_on_pause,
+            initial_balloon_target_mib,
+            golden_snapshot: profile.golden_snapshot.clone(),
+        }
+    }
+
+    fn golden_dir(
+        &self,
+        settings: &EffectiveVzSettings,
+        base_rootfs: &Path,
+        vcpu_count: u8,
+        memory_mib: u32,
+    ) -> PathBuf {
+        let mut sig = String::new();
+        sig.push_str(env::consts::ARCH);
+        sig.push('|');
+        append_file_sig(&mut sig, &settings.kernel_image);
+        if let Some(initrd) = &settings.initrd_image {
+            append_file_sig(&mut sig, initrd);
+        }
+        append_file_sig(&mut sig, base_rootfs);
+        sig.push('|');
+        sig.push_str(&settings.boot_args);
+        sig.push('|');
+        sig.push_str(if self.config.enable_rosetta {
+            "rosetta=1"
+        } else {
+            "rosetta=0"
+        });
+        sig.push('|');
+        sig.push_str(&vcpu_count.to_string());
+        sig.push('x');
+        sig.push_str(&memory_mib.to_string());
+        let key = fnv1a_hex(sig.as_bytes());
+        self.config.work_dir.join("golden").join(key)
+    }
+
+    fn golden_is_ready(golden_dir: &Path) -> bool {
+        let ready_path = golden_dir.join("ready.json");
+        if !ready_path.is_file()
+            || !golden_dir.join("vmstate.vz").is_file()
+            || !golden_dir.join("rootfs.ext4").is_file()
+            || !golden_dir.join("machine-id.bin").is_file()
+        {
+            return false;
+        }
+        let Ok(raw) = fs::read_to_string(&ready_path) else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        value
+            .get("arch")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|arch| arch == env::consts::ARCH)
+    }
+
+    fn ensure_golden_template(
+        &mut self,
+        base_rootfs: &Path,
+        vcpu_count: u8,
+        memory_mib: u32,
+    ) -> Result<bool, AppleVzRuntimeError> {
+        let spec = SandboxSpec {
+            image_ref: base_rootfs.display().to_string(),
+            vcpu_count,
+            memory_mib,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let policy = SandboxPolicy::default();
+        let settings = self.resolve_vz_settings(&policy, &spec);
+        let golden_dir = self.golden_dir(&settings, base_rootfs, vcpu_count, memory_mib);
+        if Self::golden_is_ready(&golden_dir) {
+            return Ok(false);
+        }
+        let golden_root = self.config.work_dir.join("golden");
+        fs::create_dir_all(&golden_root)?;
+        let lock_path = golden_dir.with_extension("lock");
+        let Ok(mut lock_file) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        else {
+            // Another worker/process is actively baking this golden template.
+            return Ok(false);
+        };
+        let _ = writeln!(lock_file, "{}", std::process::id());
+        drop(lock_file);
+
+        let bake_result = (|| -> Result<bool, AppleVzRuntimeError> {
+            static BAKE_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = BAKE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_id = SandboxId::new(format!("golden-bake-{}-{seq}", std::process::id()))
+                .map_err(|e| AppleVzRuntimeError::Control(e.to_string()))?;
+            let tmp_dir = golden_root.join(format!("tmp-{}-{seq}", std::process::id()));
+            fs::create_dir_all(&tmp_dir)?;
+            let rootfs_path = tmp_dir.join("rootfs.ext4");
+            let machine_id_path = tmp_dir.join("machine-id.bin");
+            let _ = clone_file_cow(base_rootfs, &rootfs_path)?;
+            let mut managed = self.boot_vm_instance(
+                &tmp_id,
+                &spec,
+                &policy,
+                &settings,
+                tmp_dir.clone(),
+                rootfs_path.clone(),
+                machine_id_path.clone(),
+                None,
+                None,
+                false,
+            )?;
+
+            let save_res = (|| -> Result<(), AppleVzRuntimeError> {
+                send_ctl_command(&managed.ctl_socket, r#"{"cmd":"pause"}"#)?;
+                fs::create_dir_all(&golden_dir)?;
+                let vmstate_path = golden_dir.join("vmstate.vz");
+                let save_cmd = serde_json::json!({
+                    "cmd": "save",
+                    "state_path": vmstate_path.display().to_string(),
+                })
+                .to_string();
+                send_ctl_command(&managed.ctl_socket, &save_cmd)?;
+                if !vmstate_path.is_file() {
+                    return Err(AppleVzRuntimeError::Control(
+                        "golden saveMachineStateTo did not produce vmstate.vz".to_owned(),
+                    ));
+                }
+                let _ = clone_file_cow(&rootfs_path, &golden_dir.join("rootfs.ext4"))?;
+                fs::copy(&machine_id_path, golden_dir.join("machine-id.bin"))?;
+                let ready_tmp = golden_dir.join("ready.json.tmp");
+                let ready_payload = serde_json::json!({
+                    "arch": env::consts::ARCH,
+                    "vcpu_count": vcpu_count,
+                    "memory_mib": memory_mib,
+                    "rosetta": self.config.enable_rosetta,
+                })
+                .to_string();
+                fs::write(&ready_tmp, ready_payload)?;
+                fs::rename(&ready_tmp, golden_dir.join("ready.json"))?;
+                Ok(())
+            })();
+
+            stop_managed_vm(&mut managed);
+            let _ = fs::remove_dir_all(&tmp_dir);
+            save_res.map(|()| true)
+        })();
+
+        let _ = fs::remove_file(&lock_path);
+        bake_result
+    }
+
+    /// Cleans up orphaned `mabox-vz-helper` processes left behind by a prior
+    /// crashed dev server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::Io`] if scanning the sandbox directory fails.
+    pub fn cleanup_orphaned_processes(&self) -> Result<usize, AppleVzRuntimeError> {
+        let sandboxes_dir = self.config.work_dir.join("sandboxes");
+        if !sandboxes_dir.is_dir() {
+            return Ok(0);
+        }
+        let mut cleaned = 0_usize;
+        for entry in fs::read_dir(&sandboxes_dir)? {
+            let entry = entry?;
+            let pid_file = entry.path().join("vz.pid");
+            if !pid_file.is_file() {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+                && pid > 0
+            {
+                #[cfg(unix)]
+                {
+                    use nix::sys::signal::{Signal, kill};
+                    use nix::unistd::Pid;
+                    if kill(Pid::from_raw(pid), Signal::SIGTERM).is_ok() {
+                        cleaned += 1;
+                    }
+                }
+            }
+            let _ = fs::remove_file(&pid_file);
+        }
+        Ok(cleaned)
+    }
+
+    fn ensure_helper_binary(&mut self) -> Result<PathBuf, AppleVzRuntimeError> {
+        if let Some(path) = &self.resolved_helper_bin
+            && path.is_file()
+        {
+            return Ok(path.clone());
+        }
+        if let Some(configured) = &self.config.helper_bin
+            && configured.is_file()
+        {
+            self.resolved_helper_bin = Some(configured.clone());
+            return Ok(configured.clone());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            static BUILD_SEQ: AtomicU64 = AtomicU64::new(1);
+            let bin_dir = self.config.work_dir.join("bin");
+            fs::create_dir_all(&bin_dir)?;
+            let source_hash = fnv1a_hex(VZ_HELPER_SWIFT_SOURCE.as_bytes());
+            let target = bin_dir.join(format!("mabox-vz-helper-{source_hash}"));
+            if target.is_file() {
+                self.resolved_helper_bin = Some(target.clone());
+                return Ok(target);
+            }
+
+            let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
+            let build_dir =
+                bin_dir.join(format!("build-{}-{seq}-{source_hash}", std::process::id()));
+            fs::create_dir_all(&build_dir)?;
+            let swift_path = build_dir.join("vz_helper.swift");
+            let ent_path = build_dir.join("entitlements.plist");
+            let staged_bin = build_dir.join("mabox-vz-helper");
+            fs::write(&swift_path, VZ_HELPER_SWIFT_SOURCE)?;
+            fs::write(&ent_path, VZ_ENTITLEMENTS_PLIST)?;
+
+            let compile_out = Command::new("swiftc")
+                .args(["-O", "-framework", "Virtualization"])
+                .arg(&swift_path)
+                .arg("-o")
+                .arg(&staged_bin)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|error| {
+                    AppleVzRuntimeError::HelperBuild(format!("failed to invoke swiftc: {error}"))
+                })?;
+            if !compile_out.status.success() {
+                let _ = fs::remove_dir_all(&build_dir);
+                return Err(AppleVzRuntimeError::HelperBuild(format!(
+                    "swiftc failed: {}",
+                    String::from_utf8_lossy(&compile_out.stderr).trim()
+                )));
+            }
+
+            let sign_out = Command::new("codesign")
+                .arg("--entitlements")
+                .arg(&ent_path)
+                .args(["--force", "-s", "-"])
+                .arg(&staged_bin)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|error| {
+                    AppleVzRuntimeError::HelperBuild(format!("failed to invoke codesign: {error}"))
+                })?;
+            if !sign_out.status.success() {
+                let _ = fs::remove_dir_all(&build_dir);
+                return Err(AppleVzRuntimeError::HelperBuild(format!(
+                    "codesign failed: {}",
+                    String::from_utf8_lossy(&sign_out.stderr).trim()
+                )));
+            }
+
+            fs::rename(&staged_bin, &target)?;
+            let _ = fs::remove_dir_all(&build_dir);
+            self.resolved_helper_bin = Some(target.clone());
+            Ok(target)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(AppleVzRuntimeError::Unsupported(
+                "Apple Virtualization.framework requires macOS (or an explicit MABOX_VZ_HELPER_BIN mock for tests)"
+                    .to_owned(),
+            ))
+        }
+    }
+
+    fn resolve_base_rootfs(
+        &self,
+        spec: &SandboxSpec,
+        settings: &EffectiveVzSettings,
+    ) -> Result<PathBuf, AppleVzRuntimeError> {
+        let candidate = Path::new(&spec.image_ref);
+        if candidate.is_file() {
+            return Ok(candidate.to_path_buf());
+        }
+        if let Some(profile_rootfs) = &settings.rootfs_override
+            && profile_rootfs.is_file()
+        {
+            return Ok(profile_rootfs.clone());
+        }
+        if self.config.default_rootfs_image.is_file() {
+            return Ok(self.config.default_rootfs_image.clone());
+        }
+        Err(AppleVzRuntimeError::Control(format!(
+            "rootfs image {} does not exist (and default {} is missing); run `mabox init` or set MABOX_ROOTFS_IMAGE",
+            spec.image_ref,
+            self.config.default_rootfs_image.display()
+        )))
+    }
+
+    fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
+        !policy.secrets.is_empty()
+            || !policy.network.allowed_hosts.is_empty()
+            || !policy.network.blocked_hosts.is_empty()
+            || policy.network.default_egress == NetworkAction::Deny
+    }
+
+    fn resolve_secret_value(
+        &self,
+        secret_ref: &str,
+        name: &str,
+    ) -> Result<String, AppleVzRuntimeError> {
+        if let Some(override_val) = self.config.secret_overrides.get(name) {
+            return Ok(override_val.clone());
+        }
+        if let Some(env_name) = secret_ref.strip_prefix("env://") {
+            return env::var(env_name).map_err(|_| {
+                AppleVzRuntimeError::Policy(format!(
+                    "secret {name:?} references missing environment variable {env_name:?}"
+                ))
+            });
+        }
+        if let Some(file_path) = secret_ref.strip_prefix("file://") {
+            let content = fs::read_to_string(file_path).map_err(|error| {
+                AppleVzRuntimeError::Policy(format!(
+                    "secret {name:?} could not read {file_path:?}: {error}"
+                ))
+            })?;
+            return Ok(content.trim_end_matches(['\r', '\n']).to_owned());
+        }
+        Err(AppleVzRuntimeError::Policy(format!(
+            "secret {name:?} uses unsupported local ref {secret_ref:?}; use env://VAR or file:///path"
+        )))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn start_proxy_for_policy(
+        &self,
+        id: &SandboxId,
+        sandbox_dir: &Path,
+        vsock_socket: &Path,
+        policy: &SandboxPolicy,
+    ) -> Result<
+        (
+            Option<ProxyServerHandle>,
+            BTreeMap<String, String>,
+            Option<PathBuf>,
+        ),
+        AppleVzRuntimeError,
+    > {
+        let mut normalized = policy.clone();
+        normalized.ensure_secret_placeholders();
+        if !Self::policy_uses_builtin_proxy(&normalized) {
+            return Ok((None, BTreeMap::new(), None));
+        }
+
+        let mut proxy_env = BTreeMap::new();
+        let mut proxy_secrets = Vec::with_capacity(normalized.secrets.len());
+        for secret in &normalized.secrets {
+            let secret_value = self.resolve_secret_value(&secret.secret_ref, &secret.env_name)?;
+            proxy_env.insert(secret.env_name.clone(), secret.placeholder.clone());
+            proxy_secrets.push(ProxySecretBinding {
+                env_name: secret.env_name.clone(),
+                placeholder: secret.placeholder.clone(),
+                secret_value,
+                allowed_hosts: secret.allowed_hosts.clone(),
+            });
+        }
+
+        proxy_env.insert("HTTP_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("HTTPS_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("http_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("https_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
+        proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
+        proxy_env.insert("no_proxy".to_owned(), "127.0.0.1,localhost".to_owned());
+        proxy_env.insert("SSL_CERT_FILE".to_owned(), GUEST_PROXY_CA_PATH.to_owned());
+        proxy_env.insert(
+            "NODE_EXTRA_CA_CERTS".to_owned(),
+            GUEST_PROXY_CA_PATH.to_owned(),
+        );
+        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), GUEST_PROXY_CA_PATH.to_owned());
+        proxy_env.insert(
+            "REQUESTS_CA_BUNDLE".to_owned(),
+            GUEST_PROXY_CA_PATH.to_owned(),
+        );
+
+        let default_allow = normalized.network.default_egress == NetworkAction::Allow
+            && normalized.network.allowed_hosts.is_empty();
+        let proxy_policy = EgressProxyPolicy {
+            default_allow,
+            allowed_hosts: normalized.network.allowed_hosts.clone(),
+            blocked_hosts: normalized.network.blocked_hosts.clone(),
+            allow_private_ips: normalized.network.allow_private_ips,
+            allow_plaintext_secret_injection: false,
+            mitm_all_allowed_https: false,
+            secrets: proxy_secrets,
+            extra_upstream_ca_pem: self.config.proxy_extra_upstream_ca_pem.clone(),
+            dns_overrides: self.config.proxy_dns_overrides.clone(),
+            ..EgressProxyPolicy::default()
+        };
+
+        let sandbox_name = id.as_str().to_owned();
+        let emit_all_audit = env::var_os("MABOX_PROXY_AUDIT").is_some();
+        let audit: AuditCallback = Arc::new(move |event: ProxyAuditEvent| {
+            let is_security_alert = matches!(
+                event.decision,
+                ProxyDecision::BlockedCrossHostExfil | ProxyDecision::BlockedPlaintextSecret
+            );
+            if (emit_all_audit || is_security_alert)
+                && let Ok(encoded) = event.to_json()
+            {
+                eprintln!("mabox_proxy_audit sandbox_id={sandbox_name} event={encoded}");
+            }
+        });
+
+        let proxy_socket = PathBuf::from(format!(
+            "{}_{GUEST_EGRESS_PROXY_PORT}",
+            vsock_socket.display()
+        ));
+        #[cfg(unix)]
+        let handle = EgressProxyServer::spawn_unix(&proxy_socket, proxy_policy, Some(audit))
+            .map_err(AppleVzRuntimeError::Proxy)?;
+        #[cfg(not(unix))]
+        let handle: ProxyServerHandle = {
+            let _ = (&proxy_socket, proxy_policy, audit);
+            return Err(AppleVzRuntimeError::Unsupported(
+                "Unix-socket egress proxy requires Unix".to_owned(),
+            ));
+        };
+
+        let ca_path = sandbox_dir.join("proxy-ca.pem");
+        fs::write(&ca_path, handle.ca_cert_pem())?;
+        Ok((Some(handle), proxy_env, Some(ca_path)))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_host_shares(
+        sandbox_dir: &Path,
+        policy: &SandboxPolicy,
+    ) -> Result<(Vec<VzShareConfig>, Vec<(usize, String, bool)>), AppleVzRuntimeError> {
+        let stage_dir = sandbox_dir.join("stage");
+        fs::create_dir_all(&stage_dir)?;
+
+        // Always attach the standard per-sandbox staging VirtioFS share read-only
+        // so the Virtio device topology stays identical across snapshots and
+        // forks, and zero-copy overlayfs lowerdirs are hardware-immutable.
+        let mut shares = vec![VzShareConfig {
+            tag: STAGE_MOUNT_TAG.to_owned(),
+            host_path: stage_dir.display().to_string(),
+            read_only: true,
+        }];
+        let mut shadow_copies = Vec::new();
+
+        for (idx, mount) in policy.mounts.iter().enumerate() {
+            match mount.kind {
+                MountKind::HostPath => {
+                    let source = PathBuf::from(&mount.source);
+                    if !source.exists() {
+                        return Err(AppleVzRuntimeError::Policy(format!(
+                            "host_path mount {} source {} does not exist",
+                            mount.name, mount.source
+                        )));
+                    }
+                    let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                    shares.push(VzShareConfig {
+                        tag: format!("mabox_m{idx}"),
+                        host_path: source.display().to_string(),
+                        read_only,
+                    });
+                }
+                MountKind::Shadow => {
+                    let source = PathBuf::from(&mount.source);
+                    if !source.is_dir() {
+                        return Err(AppleVzRuntimeError::Policy(format!(
+                            "shadow mount {} source {} must be an existing directory",
+                            mount.name, mount.source
+                        )));
+                    }
+                    let staged = stage_dir.join(format!("shadow_{idx}"));
+                    if staged.exists() {
+                        fs::remove_dir_all(&staged)?;
+                    }
+                    copy_dir_cow_with_hides(&source, &staged, &mount.hide_paths)?;
+                    let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                    shadow_copies.push((idx, mount.mount_path.clone(), read_only));
+                }
+                MountKind::Memory => {}
+            }
+        }
+        Ok((shares, shadow_copies))
+    }
+
+    fn setup_guest_environment(
+        client: &GuestAgentClient,
+        ca_path: Option<&Path>,
+        policy: &SandboxPolicy,
+        shadow_copies: &[(usize, String, bool)],
+        enable_rosetta: bool,
+        restore_mode: bool,
+    ) -> Result<(), AppleVzRuntimeError> {
+        if let Some(ca_file) = ca_path {
+            let ca_bytes = fs::read(ca_file)?;
+            client.write_file(11, GUEST_PROXY_CA_PATH, ca_bytes, Some(0o644), true)?;
+        }
+
+        if restore_mode {
+            return Ok(());
+        }
+
+        let Some(script) = build_guest_mount_script(policy, shadow_copies, enable_rosetta) else {
+            return Ok(());
+        };
+        let res = client.exec_with_options(
+            12,
+            "/bin/sh",
+            vec!["-c".to_owned(), script],
+            None,
+            BTreeMap::new(),
+            Some(30_000),
+        )?;
+        if res.exit_code != 0 {
+            return Err(AppleVzRuntimeError::Policy(format!(
+                "guest mount setup failed (exit={}): {}",
+                res.exit_code,
+                String::from_utf8_lossy(&res.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn boot_vm_instance(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+        settings: &EffectiveVzSettings,
+        sandbox_dir: PathBuf,
+        rootfs_path: PathBuf,
+        machine_id_path: PathBuf,
+        restore_state_path: Option<&Path>,
+        override_shares: Option<Vec<VzShareConfig>>,
+        skip_mounts: bool,
+    ) -> Result<ManagedVzSandbox, AppleVzRuntimeError> {
+        let helper_bin = self.ensure_helper_binary()?;
+        let sock_dir = short_socket_dir(id);
+        fs::create_dir_all(&sock_dir)?;
+        let ctl_socket = sock_dir.join("ctl.sock");
+        let vsock_socket = sock_dir.join("v.sock");
+
+        let (proxy_handle, proxy_env, ca_path) =
+            self.start_proxy_for_policy(id, &sandbox_dir, &vsock_socket, policy)?;
+
+        let (shares, shadow_copies) = if let Some(existing_shares) = override_shares {
+            let stage_dir = sandbox_dir.join("stage");
+            fs::create_dir_all(&stage_dir)?;
+            let mut shares = existing_shares;
+            if let Some(first) = shares.first_mut()
+                && first.tag == STAGE_MOUNT_TAG
+            {
+                first.host_path = stage_dir.display().to_string();
+                first.read_only = true;
+            }
+            // When falling back to cold boot on restore, re-mount any preserved
+            // stage/shadow_{idx} directories over their existing ext4 upperdir.
+            let restored_shadows = if skip_mounts {
+                Vec::new()
+            } else {
+                collect_existing_shadow_mounts(&stage_dir, policy)
+            };
+            (shares, restored_shadows)
+        } else {
+            Self::prepare_host_shares(&sandbox_dir, policy)?
+        };
+
+        let effective_memory_mib = spec.memory_mib.max(128);
+        let console_log_path = sandbox_dir.join("console.log");
+        let helper_cfg = VzHelperConfig {
+            kernel_path: settings.kernel_image.display().to_string(),
+            initrd_path: settings
+                .initrd_image
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            boot_args: settings.boot_args.clone(),
+            rootfs_path: rootfs_path.display().to_string(),
+            console_log_path: console_log_path.display().to_string(),
+            ctl_socket_path: ctl_socket.display().to_string(),
+            vsock_socket_path: vsock_socket.display().to_string(),
+            proxy_vsock_port: GUEST_EGRESS_PROXY_PORT,
+            vcpu_count: spec.vcpu_count.max(1),
+            memory_mib: effective_memory_mib,
+            machine_identifier_path: machine_id_path.display().to_string(),
+            restore_state_path: restore_state_path.as_ref().map(|p| p.display().to_string()),
+            shares: shares.clone(),
+            enable_nat: false,
+            enable_rosetta: self.config.enable_rosetta,
+        };
+        let cfg_path = sandbox_dir.join("vm-config.json");
+        fs::write(
+            &cfg_path,
+            serde_json::to_vec_pretty(&helper_cfg).map_err(|e| {
+                AppleVzRuntimeError::Control(format!("failed to encode vm-config.json: {e}"))
+            })?,
+        )?;
+
+        let stderr_log = fs::File::create(sandbox_dir.join("helper-stderr.log"))?;
+        let mut child = Command::new(&helper_bin)
+            .arg("--config")
+            .arg(&cfg_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_log))
+            .spawn()?;
+
+        let _ = fs::write(sandbox_dir.join("vz.pid"), child.id().to_string());
+
+        let guest_agent = GuestAgentClient::new(&vsock_socket, GUEST_AGENT_PORT)
+            .with_timeout(Duration::from_secs(60));
+        let mut balloon_target_mib = u64::from(effective_memory_mib);
+
+        let boot_result = (|| -> Result<(), AppleVzRuntimeError> {
+            wait_for_ctl_socket(
+                &ctl_socket,
+                &mut child,
+                &sandbox_dir,
+                self.config.startup_timeout,
+            )?;
+            wait_for_guest_agent(
+                &vsock_socket,
+                &mut child,
+                &sandbox_dir,
+                self.config.startup_timeout,
+            )?;
+            Self::setup_guest_environment(
+                &guest_agent,
+                ca_path.as_deref(),
+                policy,
+                &shadow_copies,
+                self.config.enable_rosetta,
+                skip_mounts,
+            )?;
+            if let Some(target_mib) = settings.initial_balloon_target_mib {
+                let target_bytes = target_mib.saturating_mul(1024 * 1024);
+                let cmd = serde_json::json!({
+                    "cmd": "balloon",
+                    "target_bytes": target_bytes,
+                })
+                .to_string();
+                if send_ctl_command(&ctl_socket, &cmd).is_ok() {
+                    balloon_target_mib = target_mib;
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = boot_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(mut handle) = proxy_handle {
+                handle.shutdown();
+            }
+            let _ = fs::remove_dir_all(&sock_dir);
+            return Err(error);
+        }
+
+        Ok(ManagedVzSandbox {
+            child,
+            sandbox_dir,
+            sock_dir,
+            ctl_socket,
+            guest_agent,
+            rootfs_path,
+            machine_id_path,
+            spec: spec.clone(),
+            policy: policy.clone(),
+            host_shares: shares,
+            proxy_handle,
+            proxy_env,
+            balloon_target_mib,
+            paused: false,
+        })
+    }
+
+    fn checkpoint_dir(&self, source_sandbox: &str, checkpoint_id: &str) -> PathBuf {
+        self.config
+            .work_dir
+            .join("checkpoints")
+            .join(sanitize_component(source_sandbox))
+            .join(sanitize_component(checkpoint_id))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn restore_internal(
+        &mut self,
+        id: &SandboxId,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy_override: Option<&SandboxPolicy>,
+    ) -> Result<(), AppleVzRuntimeError> {
+        if self.sandboxes.contains_key(id) || self.evicted.contains_key(id) {
+            return Err(AppleVzRuntimeError::AlreadyExists(id.clone()));
+        }
+        let cp_dir = self.checkpoint_dir(source_sandbox, &checkpoint.id);
+        let meta_path = cp_dir.join("checkpoint.json");
+        if !meta_path.is_file() {
+            return Err(AppleVzRuntimeError::CheckpointNotFound(format!(
+                "{source_sandbox}:{}",
+                checkpoint.id
+            )));
+        }
+        let meta: VzCheckpointMetadata =
+            serde_json::from_slice(&fs::read(&meta_path)?).map_err(|error| {
+                AppleVzRuntimeError::Control(format!("corrupt checkpoint.json: {error}"))
+            })?;
+        if !meta.arch.is_empty() && meta.arch != env::consts::ARCH {
+            return Err(AppleVzRuntimeError::Unsupported(format!(
+                "checkpoint {source_sandbox}:{} targets CPU architecture '{}' and cannot be restored on '{}'",
+                checkpoint.id,
+                meta.arch,
+                env::consts::ARCH
+            )));
+        }
+
+        let sandbox_dir = self
+            .config
+            .work_dir
+            .join("sandboxes")
+            .join(sanitize_component(id.as_str()));
+        fs::create_dir_all(&sandbox_dir)?;
+
+        let rootfs_path = sandbox_dir.join("rootfs.ext4");
+        let clone_outcome = clone_file_cow(&cp_dir.join("rootfs.ext4"), &rootfs_path)?;
+
+        let machine_id_path = sandbox_dir.join("machine-id.bin");
+        let cp_machine_id = cp_dir.join("machine-id.bin");
+        if cp_machine_id.is_file() {
+            fs::copy(&cp_machine_id, &machine_id_path)?;
+        }
+
+        // Preserve staged zero-copy overlayfs shadow lowerdirs across
+        // pause/evict, resume, and fork via O(1) APFS CoW clones.
+        let cp_stage = cp_dir.join("stage");
+        if cp_stage.is_dir() {
+            let dst_stage = sandbox_dir.join("stage");
+            if dst_stage.exists() {
+                let _ = fs::remove_dir_all(&dst_stage);
+            }
+            copy_dir_cow_with_hides(&cp_stage, &dst_stage, &[])?;
+        }
+
+        let spec = SandboxSpec {
+            image_ref: meta.spec.image_ref,
+            vcpu_count: meta.spec.vcpu_count,
+            memory_mib: meta.spec.memory_mib,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let policy = policy_override.cloned().unwrap_or(meta.policy);
+        let settings = self.resolve_vz_settings(&policy, &spec);
+
+        let kernel_matches = meta.kernel_fingerprint.is_empty()
+            || meta.kernel_fingerprint == file_fingerprint(&settings.kernel_image);
+        let restore_state_path =
+            if meta.has_vmstate && kernel_matches && cp_dir.join("vmstate.vz").is_file() {
+                let staged = sandbox_dir.join("restore.vz");
+                let _ = clone_file_cow(&cp_dir.join("vmstate.vz"), &staged)?;
+                Some(staged)
+            } else {
+                None
+            };
+
+        let managed = match self.boot_vm_instance(
+            id,
+            &spec,
+            &policy,
+            &settings,
+            sandbox_dir.clone(),
+            rootfs_path.clone(),
+            machine_id_path.clone(),
+            restore_state_path.as_deref(),
+            Some(meta.host_shares.clone()),
+            restore_state_path.is_some(),
+        ) {
+            Ok(managed) => managed,
+            Err(_) if restore_state_path.is_some() => {
+                // If hardware VM state restore failed (e.g. host OS updated),
+                // fall back cleanly to cold-booting the APFS CoW-cloned rootfs
+                // and re-mounting any overlayfs/host/memory mounts.
+                let _ = fs::remove_file(sandbox_dir.join("restore.vz"));
+                self.boot_vm_instance(
+                    id,
+                    &spec,
+                    &policy,
+                    &settings,
+                    sandbox_dir,
+                    rootfs_path,
+                    machine_id_path,
+                    None,
+                    Some(meta.host_shares),
+                    false,
+                )?
+            }
+            Err(error) => return Err(error),
+        };
+
+        self.last_telemetry.insert(
+            id.clone(),
+            SandboxTelemetrySnapshot {
+                proxy_egress_bytes: None,
+                paused_storage_bytes: Some(clone_outcome.bytes),
+            },
+        );
+        self.sandboxes.insert(id.clone(), managed);
+        Ok(())
+    }
+}
+
+impl Drop for AppleVzRuntime {
+    fn drop(&mut self) {
+        let ids: Vec<SandboxId> = self.sandboxes.keys().cloned().collect();
+        for id in ids {
+            let _ = self.destroy(&id);
+        }
+        let evicted_ids: Vec<SandboxId> = self.evicted.keys().cloned().collect();
+        for id in evicted_ids {
+            let _ = self.destroy(&id);
+        }
+    }
+}
+
+impl RuntimeControl for AppleVzRuntime {
+    type Error = AppleVzRuntimeError;
+
+    fn launch(&mut self, id: &SandboxId, spec: &SandboxSpec) -> Result<(), Self::Error> {
+        self.launch_with_policy(id, spec, &SandboxPolicy::default())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn launch_with_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        if self.sandboxes.contains_key(id) || self.evicted.contains_key(id) {
+            return Err(AppleVzRuntimeError::AlreadyExists(id.clone()));
+        }
+        let settings = self.resolve_vz_settings(policy, spec);
+
+        // Mirror cloud FirecrackerRuntime: if the resolved profile references an
+        // explicit Golden Snapshot checkpoint that exists locally, restore from it.
+        if let Some(golden_ref) = &settings.golden_snapshot {
+            let cp_ref = CheckpointRef::new(golden_ref.checkpoint_id.clone());
+            let cp_dir = self.checkpoint_dir(&golden_ref.source_sandbox, &golden_ref.checkpoint_id);
+            if cp_dir.join("checkpoint.json").is_file() {
+                return self.restore_internal(
+                    id,
+                    &golden_ref.source_sandbox,
+                    &cp_ref,
+                    Some(policy),
+                );
+            }
+        }
+
+        let base_rootfs = self.resolve_base_rootfs(spec, &settings)?;
+        let sandbox_dir = self
+            .config
+            .work_dir
+            .join("sandboxes")
+            .join(sanitize_component(id.as_str()));
+        fs::create_dir_all(&sandbox_dir)?;
+
+        let rootfs_path = sandbox_dir.join("rootfs.ext4");
+        let machine_id_path = sandbox_dir.join("machine-id.bin");
+
+        let has_host_path_mounts = policy
+            .mounts
+            .iter()
+            .any(|mount| mount.kind == MountKind::HostPath);
+        let golden_dir = self.golden_dir(
+            &settings,
+            &base_rootfs,
+            spec.vcpu_count.max(1),
+            spec.memory_mib.max(128),
+        );
+
+        let (managed, storage_bytes) = if self.config.golden_snapshots
+            && !has_host_path_mounts
+            && Self::golden_is_ready(&golden_dir)
+        {
+            let clone_outcome = clone_file_cow(&golden_dir.join("rootfs.ext4"), &rootfs_path)?;
+            let staged_vmstate = sandbox_dir.join("restore.vz");
+            let _ = clone_file_cow(&golden_dir.join("vmstate.vz"), &staged_vmstate)?;
+            fs::copy(golden_dir.join("machine-id.bin"), &machine_id_path)?;
+
+            if let Ok(managed) = self.boot_vm_instance(
+                id,
+                spec,
+                policy,
+                &settings,
+                sandbox_dir.clone(),
+                rootfs_path.clone(),
+                machine_id_path.clone(),
+                Some(&staged_vmstate),
+                None,
+                false,
+            ) {
+                let _ = fs::remove_file(&staged_vmstate);
+                (managed, clone_outcome.bytes)
+            } else {
+                // Golden snapshot invalidated (e.g. macOS update); remove ready
+                // marker and transparently cold-boot from the base rootfs.
+                let _ = fs::remove_file(golden_dir.join("ready.json"));
+                let _ = fs::remove_file(&staged_vmstate);
+                let _ = fs::remove_file(&machine_id_path);
+                let cold_clone = clone_file_cow(&base_rootfs, &rootfs_path)?;
+                let managed = self.boot_vm_instance(
+                    id,
+                    spec,
+                    policy,
+                    &settings,
+                    sandbox_dir,
+                    rootfs_path,
+                    machine_id_path,
+                    None,
+                    None,
+                    false,
+                )?;
+                (managed, cold_clone.bytes)
+            }
+        } else {
+            let clone_outcome = clone_file_cow(&base_rootfs, &rootfs_path)?;
+            let managed = self.boot_vm_instance(
+                id,
+                spec,
+                policy,
+                &settings,
+                sandbox_dir,
+                rootfs_path,
+                machine_id_path,
+                None,
+                None,
+                false,
+            )?;
+            (managed, clone_outcome.bytes)
+        };
+
+        self.last_telemetry.insert(
+            id.clone(),
+            SandboxTelemetrySnapshot {
+                proxy_egress_bytes: None,
+                paused_storage_bytes: Some(storage_bytes),
+            },
+        );
+        self.sandboxes.insert(id.clone(), managed);
+        Ok(())
+    }
+
+    fn exec(
+        &mut self,
+        id: &SandboxId,
+        request: &ExecRequest,
+    ) -> Result<GuestExecResult, Self::Error> {
+        let exec_handle = self.exec_handle(id)?;
+        let result = exec_handle.exec(request)?;
+
+        if let Some(sandbox) = self.sandboxes.get(id)
+            && let Some(handle) = &sandbox.proxy_handle
+        {
+            let stats = handle.stats();
+            self.last_telemetry.insert(
+                id.clone(),
+                SandboxTelemetrySnapshot {
+                    proxy_egress_bytes: Some(stats.bytes_tx.saturating_add(stats.bytes_rx)),
+                    paused_storage_bytes: None,
+                },
+            );
+        }
+        Ok(result)
+    }
+
+    fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        if self.evicted.contains_key(id) {
+            return Ok(());
+        }
+        let sandbox = self
+            .sandboxes
+            .get_mut(id)
+            .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
+        if sandbox.paused {
+            return Ok(());
+        }
+        sandbox.guest_agent.clear_pool();
+        send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"pause"}"#)?;
+        sandbox.paused = true;
+        Ok(())
+    }
+
+    fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
+        let sandbox = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
+        if !sandbox.paused {
+            return Err(AppleVzRuntimeError::Control(format!(
+                "sandbox {id} must be paused before snapshot"
+            )));
+        }
+        let cp_dir = self.checkpoint_dir(id.as_str(), &checkpoint.id);
+        fs::create_dir_all(&cp_dir)?;
+
+        let vmstate_path = cp_dir.join("vmstate.vz");
+        let save_cmd = serde_json::json!({
+            "cmd": "save",
+            "state_path": vmstate_path.display().to_string(),
+        })
+        .to_string();
+        let has_vmstate =
+            send_ctl_command(&sandbox.ctl_socket, &save_cmd).is_ok() && vmstate_path.is_file();
+
+        // Snapshot writable ext4 rootfs via O(1) APFS clonefile CoW (zero block copy).
+        let rootfs_clone = clone_file_cow(&sandbox.rootfs_path, &cp_dir.join("rootfs.ext4"))?;
+        if sandbox.machine_id_path.is_file() {
+            fs::copy(&sandbox.machine_id_path, cp_dir.join("machine-id.bin"))?;
+        }
+
+        // Preserve any zero-copy overlayfs shadow lowerdirs into the checkpoint
+        // via O(1) APFS CoW so evicted/resumed/forked sandboxes keep live reads.
+        let src_stage = sandbox.sandbox_dir.join("stage");
+        if src_stage.is_dir() && dir_has_entries(&src_stage) {
+            let cp_stage = cp_dir.join("stage");
+            if cp_stage.exists() {
+                let _ = fs::remove_dir_all(&cp_stage);
+            }
+            copy_dir_cow_with_hides(&src_stage, &cp_stage, &[])?;
+        }
+
+        let settings = self.resolve_vz_settings(&sandbox.policy, &sandbox.spec);
+
+        // Strip secret placeholders/values from checkpoint metadata; secrets are
+        // always re-bound fresh on restore/fork.
+        let mut sanitized_policy = sandbox.policy.clone();
+        sanitized_policy.ensure_secret_placeholders();
+        let meta = VzCheckpointMetadata {
+            spec: PersistedVzSpec {
+                image_ref: sandbox.spec.image_ref.clone(),
+                vcpu_count: sandbox.spec.vcpu_count,
+                memory_mib: sandbox.spec.memory_mib,
+            },
+            policy: sanitized_policy,
+            has_vmstate,
+            host_shares: sandbox.host_shares.clone(),
+            arch: env::consts::ARCH.to_owned(),
+            kernel_fingerprint: file_fingerprint(&settings.kernel_image),
+        };
+        let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|error| {
+            AppleVzRuntimeError::Control(format!(
+                "failed to serialize checkpoint metadata: {error}"
+            ))
+        })?;
+        fs::write(cp_dir.join("checkpoint.json"), meta_bytes)?;
+
+        let vmstate_bytes = fs::metadata(&vmstate_path).map_or(0, |m| m.len());
+        let mut egress_bytes = None;
+        if settings.evict_on_pause
+            && has_vmstate
+            && let Some(mut evicted_vm) = self.sandboxes.remove(id)
+        {
+            if let Some(handle) = &evicted_vm.proxy_handle {
+                let stats = handle.stats();
+                egress_bytes = Some(stats.bytes_tx.saturating_add(stats.bytes_rx));
+            }
+            let sandbox_dir = evicted_vm.sandbox_dir.clone();
+            let policy = evicted_vm.policy.clone();
+            stop_managed_vm(&mut evicted_vm);
+            let _ = fs::remove_dir_all(&sandbox_dir);
+            self.evicted.insert(
+                id.clone(),
+                EvictedVzSandbox {
+                    checkpoint_id: checkpoint.id.clone(),
+                    policy,
+                    sandbox_dir,
+                },
+            );
+        }
+
+        self.last_telemetry.insert(
+            id.clone(),
+            SandboxTelemetrySnapshot {
+                proxy_egress_bytes: egress_bytes,
+                paused_storage_bytes: Some(rootfs_clone.bytes.saturating_add(vmstate_bytes)),
+            },
+        );
+        Ok(())
+    }
+
+    fn restore(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
+        let source = checkpoint
+            .source_sandbox
+            .as_deref()
+            .unwrap_or_else(|| id.as_str());
+        self.restore_internal(id, source, checkpoint, None)
+    }
+
+    fn restore_with_policy(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        let source = checkpoint
+            .source_sandbox
+            .as_deref()
+            .unwrap_or_else(|| id.as_str());
+        self.restore_internal(id, source, checkpoint, Some(policy))
+    }
+
+    fn restore_from(
+        &mut self,
+        id: &SandboxId,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+    ) -> Result<(), Self::Error> {
+        self.restore_internal(id, source_sandbox, checkpoint, None)
+    }
+
+    fn restore_from_with_policy(
+        &mut self,
+        id: &SandboxId,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.restore_internal(id, source_sandbox, checkpoint, Some(policy))
+    }
+
+    fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        if let Some(evicted) = self.evicted.remove(id) {
+            let checkpoint = CheckpointRef::new(evicted.checkpoint_id.clone());
+            if let Err(error) =
+                self.restore_internal(id, id.as_str(), &checkpoint, Some(&evicted.policy))
+            {
+                self.evicted.insert(id.clone(), evicted);
+                return Err(error);
+            }
+            return Ok(());
+        }
+        let sandbox = self
+            .sandboxes
+            .get_mut(id)
+            .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
+        if !sandbox.paused {
+            return Ok(());
+        }
+        send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"resume"}"#)?;
+        sandbox.paused = false;
+        Ok(())
+    }
+
+    fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        if let Some(evicted) = self.evicted.remove(id) {
+            let _ = fs::remove_dir_all(&evicted.sandbox_dir);
+            return Ok(());
+        }
+        let Some(mut sandbox) = self.sandboxes.remove(id) else {
+            return Ok(());
+        };
+        if let Some(handle) = &sandbox.proxy_handle {
+            let stats = handle.stats();
+            self.last_telemetry.insert(
+                id.clone(),
+                SandboxTelemetrySnapshot {
+                    proxy_egress_bytes: Some(stats.bytes_tx.saturating_add(stats.bytes_rx)),
+                    paused_storage_bytes: None,
+                },
+            );
+        }
+        let sandbox_dir = sandbox.sandbox_dir.clone();
+        stop_managed_vm(&mut sandbox);
+        let _ = fs::remove_dir_all(&sandbox_dir);
+        Ok(())
+    }
+}
+
+fn stop_managed_vm(sandbox: &mut ManagedVzSandbox) {
+    if let Some(mut handle) = sandbox.proxy_handle.take() {
+        handle.shutdown();
+    }
+    let _ = send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"stop"}"#);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match sandbox.child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = sandbox.child.kill();
+                let _ = sandbox.child.wait();
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&sandbox.sock_dir);
+}
+
+fn build_guest_mount_script(
+    policy: &SandboxPolicy,
+    shadow_copies: &[(usize, String, bool)],
+    enable_rosetta: bool,
+) -> Option<String> {
+    let mut script_lines = Vec::new();
+    for (idx, mount) in policy.mounts.iter().enumerate() {
+        match mount.kind {
+            MountKind::Memory => {
+                let mp = shell_single_quote(&mount.mount_path);
+                script_lines.push(format!("mkdir -p {mp} && mount -t tmpfs tmpfs {mp}"));
+            }
+            MountKind::HostPath => {
+                let mp = shell_single_quote(&mount.mount_path);
+                let tag = format!("mabox_m{idx}");
+                let opts = if mount.read_only || mount.write_mode == MountWriteMode::ReadOnly {
+                    "-o ro"
+                } else {
+                    ""
+                };
+                script_lines.push(format!(
+                    "mkdir -p {mp} && mount -t virtiofs {opts} {tag} {mp}"
+                ));
+            }
+            MountKind::Shadow => {}
+        }
+    }
+    if !shadow_copies.is_empty() {
+        script_lines.push(format!(
+            "mkdir -p {STAGE_GUEST_DIR} && (grep -q ' {STAGE_GUEST_DIR} ' /proc/mounts || mount -t virtiofs -o ro {STAGE_MOUNT_TAG} {STAGE_GUEST_DIR})"
+        ));
+        for (idx, mount_path, read_only) in shadow_copies {
+            let mp = shell_single_quote(mount_path);
+            let lower = format!("{STAGE_GUEST_DIR}/shadow_{idx}");
+            let upper = format!("/var/mabox/ovl/{idx}/upper");
+            let work = format!("/var/mabox/ovl/{idx}/work");
+            let ovl_ro = if *read_only {
+                format!(" && mount -o remount,ro {mp}")
+            } else {
+                String::new()
+            };
+            let copy_ro = if *read_only {
+                format!(" && chmod -R a-w {mp}")
+            } else {
+                String::new()
+            };
+            // O(1) zero-copy overlayfs backed by the read-only VirtioFS APFS CoW
+            // lowerdir, with automatic `cp -a` fallback if the guest kernel lacks
+            // the `overlay` module.
+            script_lines.push(format!(
+                "mkdir -p {mp} {upper} {work} && ((mount -t overlay overlay -o lowerdir={lower},upperdir={upper},workdir={work} {mp}{ovl_ro}) || (cp -a {lower}/. {mp}/{copy_ro}))"
+            ));
+        }
+    }
+    if enable_rosetta {
+        // Best-effort Rosetta 2 Linux x86_64 binfmt_misc registration; never
+        // fails boot on hosts without Rosetta installed.
+        script_lines.push(
+            "(mkdir -p /mnt/rosetta && (grep -q ' /mnt/rosetta ' /proc/mounts || mount -t virtiofs -o ro rosetta /mnt/rosetta) && [ -x /mnt/rosetta/rosetta ] && (mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true) && ([ -e /proc/sys/fs/binfmt_misc/rosetta ] || printf '%s' ':rosetta:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00:\\xff\\xff\\xff\\xff\\xff\\xfe\\xfe\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:/mnt/rosetta/rosetta:CF' > /proc/sys/fs/binfmt_misc/register)) || true".to_owned(),
+        );
+    }
+    if script_lines.is_empty() {
+        None
+    } else {
+        Some(script_lines.join(" && "))
+    }
+}
+
+fn collect_existing_shadow_mounts(
+    stage_dir: &Path,
+    policy: &SandboxPolicy,
+) -> Vec<(usize, String, bool)> {
+    policy
+        .mounts
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, mount)| {
+            if mount.kind != MountKind::Shadow {
+                return None;
+            }
+            if !stage_dir.join(format!("shadow_{idx}")).is_dir() {
+                return None;
+            }
+            let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+            Some((idx, mount.mount_path.clone(), read_only))
+        })
+        .collect()
+}
+
+fn dir_has_entries(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .ok()
+        .and_then(|mut iter| iter.next())
+        .is_some()
+}
+
+fn file_fingerprint(path: &Path) -> String {
+    let mut sig = String::new();
+    append_file_sig(&mut sig, path);
+    fnv1a_hex(sig.as_bytes())
+}
+
+fn append_file_sig(out: &mut String, path: &Path) {
+    out.push_str(&path.display().to_string());
+    out.push(':');
+    if let Ok(meta) = fs::metadata(path) {
+        out.push_str(&meta.len().to_string());
+        out.push(':');
+        if let Ok(modified) = meta.modified()
+            && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+        {
+            out.push_str(&dur.as_secs().to_string());
+        }
+    }
+    out.push(';');
+}
+
+fn send_ctl_command(ctl_socket: &Path, json_line: &str) -> Result<VzCtlReply, AppleVzRuntimeError> {
+    #[cfg(unix)]
+    {
+        let mut stream = std::os::unix::net::UnixStream::connect(ctl_socket)?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        stream.write_all(json_line.as_bytes())?;
+        stream.write_all(b"\n")?;
+        stream.flush()?;
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream);
+        reader.read_line(&mut line)?;
+        let reply: VzCtlReply = serde_json::from_str(line.trim()).map_err(|error| {
+            AppleVzRuntimeError::Control(format!("invalid helper reply {:?}: {error}", line.trim()))
+        })?;
+        if reply.ok {
+            Ok(reply)
+        } else {
+            Err(AppleVzRuntimeError::Control(
+                reply
+                    .error
+                    .unwrap_or_else(|| "helper command rejected".to_owned()),
+            ))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ctl_socket, json_line);
+        Err(AppleVzRuntimeError::Unsupported(
+            "Apple VZ control socket requires Unix".to_owned(),
+        ))
+    }
+}
+
+fn wait_for_ctl_socket(
+    ctl_socket: &Path,
+    child: &mut Child,
+    sandbox_dir: &Path,
+    timeout: Duration,
+) -> Result<(), AppleVzRuntimeError> {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = POLL_BACKOFF_INITIAL;
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            let stderr =
+                fs::read_to_string(sandbox_dir.join("helper-stderr.log")).unwrap_or_default();
+            return Err(AppleVzRuntimeError::Control(format!(
+                "mabox-vz-helper exited early with status {status}: {}",
+                stderr.trim()
+            )));
+        }
+        if ctl_socket.exists() && send_ctl_command(ctl_socket, r#"{"cmd":"status"}"#).is_ok() {
+            return Ok(());
+        }
+        thread::sleep(backoff);
+        backoff = (backoff * 2).min(POLL_BACKOFF_MAX);
+    }
+    let stderr = fs::read_to_string(sandbox_dir.join("helper-stderr.log")).unwrap_or_default();
+    Err(AppleVzRuntimeError::Control(format!(
+        "timed out waiting for mabox-vz-helper control socket {}: {}",
+        ctl_socket.display(),
+        stderr.trim()
+    )))
+}
+
+fn wait_for_guest_agent(
+    vsock_socket: &Path,
+    child: &mut Child,
+    sandbox_dir: &Path,
+    timeout: Duration,
+) -> Result<(), AppleVzRuntimeError> {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = POLL_BACKOFF_INITIAL;
+    let mut seq = 1_u64;
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            let stderr =
+                fs::read_to_string(sandbox_dir.join("helper-stderr.log")).unwrap_or_default();
+            return Err(AppleVzRuntimeError::Control(format!(
+                "mabox-vz-helper exited before guest agent became ready ({status}): {}",
+                stderr.trim()
+            )));
+        }
+        let client = GuestAgentClient::new(vsock_socket, GUEST_AGENT_PORT)
+            .with_timeout(Duration::from_secs(2));
+        if client.stat_path(seq, "/").is_ok() {
+            return Ok(());
+        }
+        seq = seq.saturating_add(1);
+        thread::sleep(backoff);
+        backoff = (backoff * 2).min(POLL_BACKOFF_MAX);
+    }
+    let console = fs::read_to_string(sandbox_dir.join("console.log")).unwrap_or_default();
+    let tail: String = console
+        .lines()
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(AppleVzRuntimeError::Control(format!(
+        "timed out waiting for guest agent over vsock port {GUEST_AGENT_PORT}; console tail:\n{tail}"
+    )))
+}
+
+fn short_socket_dir(id: &SandboxId) -> PathBuf {
+    let hash = fnv1a_hex(format!("{}-{}", std::process::id(), id.as_str()).as_bytes());
+    let base = if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp")
+    } else {
+        env::temp_dir()
+    };
+    base.join(format!("mbx-vz-{}", &hash[..12]))
+}
+
+fn fnv1a_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn sanitize_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "sandbox".to_owned()
+    } else {
+        out
+    }
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn copy_dir_cow_with_hides(
+    src: &Path,
+    dst: &Path,
+    hide_paths: &[String],
+) -> Result<(), AppleVzRuntimeError> {
+    let normalized_hides: Vec<PathBuf> = hide_paths
+        .iter()
+        .map(|raw| normalize_relative_hide_path(raw))
+        .collect::<Result<_, _>>()?;
+    copy_dir_recursive(src, dst, Path::new(""), &normalized_hides)
+}
+
+fn normalize_relative_hide_path(raw: &str) -> Result<PathBuf, AppleVzRuntimeError> {
+    let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(AppleVzRuntimeError::Policy(
+            "hide_paths entry must not be empty".to_owned(),
+        ));
+    }
+    let path = Path::new(trimmed);
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AppleVzRuntimeError::Policy(format!(
+                    "hide_paths entry {raw:?} must be a safe relative path"
+                )));
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+fn is_hidden_path(rel: &Path, hides: &[PathBuf]) -> bool {
+    hides
+        .iter()
+        .any(|hide| rel == hide || rel.starts_with(hide))
+}
+
+fn copy_dir_recursive(
+    src_root: &Path,
+    dst_root: &Path,
+    rel: &Path,
+    hides: &[PathBuf],
+) -> Result<(), AppleVzRuntimeError> {
+    let src_dir = if rel.as_os_str().is_empty() {
+        src_root.to_path_buf()
+    } else {
+        src_root.join(rel)
+    };
+    let dst_dir = if rel.as_os_str().is_empty() {
+        dst_root.to_path_buf()
+    } else {
+        dst_root.join(rel)
+    };
+    fs::create_dir_all(&dst_dir)?;
+    for entry in fs::read_dir(&src_dir)? {
+        let entry = entry?;
+        let child_rel = rel.join(entry.file_name());
+        if is_hidden_path(&child_rel, hides) {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        let dst_path = dst_root.join(&child_rel);
+        if meta.is_dir() {
+            copy_dir_recursive(src_root, dst_root, &child_rel, hides)?;
+        } else if meta.is_file() {
+            let _ = clone_file_cow(&entry.path(), &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = env::temp_dir().join(format!(
+            "mabox-vz-test-{prefix}-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn shadow_cow_copy_strips_hidden_files_and_rejects_traversal() {
+        let root = temp_dir("shadow");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join(".git/hooks")).expect("mkdir hooks");
+        fs::write(src.join(".env"), "SECRET=1\n").expect("write env");
+        fs::write(src.join(".git/hooks/pre-commit"), "echo hook\n").expect("write hook");
+        fs::write(src.join("main.rs"), "fn main() {}\n").expect("write main");
+
+        copy_dir_cow_with_hides(&src, &dst, &[".env".to_owned(), ".git/hooks".to_owned()])
+            .expect("shadow cow copy");
+
+        assert!(!dst.join(".env").exists());
+        assert!(!dst.join(".git/hooks").exists());
+        assert_eq!(
+            fs::read_to_string(dst.join("main.rs")).expect("read main"),
+            "fn main() {}\n"
+        );
+
+        assert!(
+            copy_dir_cow_with_hides(&src, &root.join("bad"), &["../escape".to_owned()]).is_err()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn short_socket_dir_stays_well_under_macos_sun_len() {
+        let long_id = SandboxId::new("tenant-production-very-long-sandbox-identifier-1234567890")
+            .expect("valid id");
+        let sock_dir = short_socket_dir(&long_id);
+        let proxy_sock = format!(
+            "{}_{GUEST_EGRESS_PROXY_PORT}",
+            sock_dir.join("v.sock").display()
+        );
+        assert!(
+            proxy_sock.len() < 80,
+            "socket path {proxy_sock} must stay well below 104-byte macOS SUN_LEN"
+        );
+    }
+
+    #[test]
+    fn profile_catalog_trimming_resolves_kernel_boot_args_balloon_and_skips_initrd_for_custom_kernel()
+     {
+        let root = temp_dir("profile-trim");
+        let default_kernel = root.join("vmlinux");
+        let default_initrd = root.join("initramfs.img");
+        let default_rootfs = root.join("rootfs.ext4");
+        let custom_dir = root.join("trimmed");
+        fs::create_dir_all(&custom_dir).expect("mkdir trimmed");
+        let custom_kernel = custom_dir.join("vmlinux-micro");
+        let custom_rootfs = custom_dir.join("python.ext4");
+        for path in [
+            &default_kernel,
+            &default_initrd,
+            &default_rootfs,
+            &custom_kernel,
+            &custom_rootfs,
+        ] {
+            fs::write(path, b"stub").expect("write stub artifact");
+        }
+
+        let overlay_json = serde_json::json!([{
+            "name": "python-micro",
+            "description": "Trimmed direct-boot profile",
+            "kernel_ref": custom_kernel.display().to_string(),
+            "rootfs_ref": custom_rootfs.display().to_string(),
+            "boot_args": "console=hvc0 root=/dev/vda rw quiet init=/usr/local/bin/mabox-guest-agent",
+            "default_vcpu_count": 1,
+            "default_memory_mib": 512,
+            "evict_on_pause": false,
+            "balloon_mib": 128
+        }])
+        .to_string();
+
+        let mut cfg =
+            AppleVzRuntimeConfig::new(root.join("work"), &default_kernel, &default_rootfs);
+        cfg.profiles = ProfileCatalog::from_json_overlay(&overlay_json).expect("valid overlay");
+        cfg.evict_on_pause = true;
+        let runtime = AppleVzRuntime::new(cfg);
+
+        let spec = SandboxSpec {
+            image_ref: "python:3.12".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let policy = SandboxPolicy {
+            profile: Some("python-micro".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        let settings = runtime.resolve_vz_settings(&policy, &spec);
+        assert_eq!(settings.kernel_image, custom_kernel);
+        assert_eq!(settings.initrd_image, None);
+        assert_eq!(
+            settings.rootfs_override.as_deref(),
+            Some(custom_rootfs.as_path())
+        );
+        assert_eq!(
+            settings.boot_args,
+            "console=hvc0 root=/dev/vda rw quiet init=/usr/local/bin/mabox-guest-agent"
+        );
+        assert!(!settings.evict_on_pause);
+        assert_eq!(settings.initial_balloon_target_mib, Some(384));
+        assert_eq!(
+            runtime
+                .resolve_base_rootfs(&spec, &settings)
+                .expect("rootfs"),
+            custom_rootfs
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_architecture_checkpoint_and_golden_fail_closed() {
+        let root = temp_dir("arch-guard");
+        let kernel = root.join("vmlinux");
+        let rootfs = root.join("rootfs.ext4");
+        fs::write(&kernel, b"k").expect("write kernel");
+        fs::write(&rootfs, b"r").expect("write rootfs");
+        let mut runtime = AppleVzRuntime::new(AppleVzRuntimeConfig::new(
+            root.join("work"),
+            &kernel,
+            &rootfs,
+        ));
+
+        let foreign_arch = if env::consts::ARCH == "aarch64" {
+            "x86_64"
+        } else {
+            "aarch64"
+        };
+
+        // 1. Cross-architecture checkpoint restore fails closed.
+        let cp_dir = runtime.checkpoint_dir("src-sb", "cp-foreign");
+        fs::create_dir_all(&cp_dir).expect("mkdir cp");
+        fs::write(cp_dir.join("rootfs.ext4"), b"r").expect("write cp rootfs");
+        let meta = VzCheckpointMetadata {
+            spec: PersistedVzSpec {
+                image_ref: rootfs.display().to_string(),
+                vcpu_count: 1,
+                memory_mib: 256,
+            },
+            policy: SandboxPolicy::default(),
+            has_vmstate: true,
+            host_shares: Vec::new(),
+            arch: foreign_arch.to_owned(),
+            kernel_fingerprint: "deadbeef".to_owned(),
+        };
+        fs::write(
+            cp_dir.join("checkpoint.json"),
+            serde_json::to_vec(&meta).expect("encode meta"),
+        )
+        .expect("write meta");
+
+        let target_id = SandboxId::new("restored-sb").expect("valid id");
+        let err = runtime
+            .restore_from(&target_id, "src-sb", &CheckpointRef::new("cp-foreign"))
+            .expect_err("foreign architecture checkpoint must fail closed");
+        assert!(matches!(err, AppleVzRuntimeError::Unsupported(_)));
+        assert!(err.to_string().contains(foreign_arch));
+
+        // 2. Golden template with foreign arch in ready.json is rejected.
+        let golden = root.join("foreign-golden");
+        fs::create_dir_all(&golden).expect("mkdir golden");
+        fs::write(golden.join("vmstate.vz"), b"state").expect("state");
+        fs::write(golden.join("rootfs.ext4"), b"rootfs").expect("rootfs");
+        fs::write(golden.join("machine-id.bin"), b"id").expect("id");
+        fs::write(
+            golden.join("ready.json"),
+            format!(r#"{{"arch":"{foreign_arch}","vcpu_count":1,"memory_mib":256}}"#),
+        )
+        .expect("ready");
+        assert!(!AppleVzRuntime::golden_is_ready(&golden));
+
+        fs::write(
+            golden.join("ready.json"),
+            format!(
+                r#"{{"arch":"{}","vcpu_count":1,"memory_mib":256}}"#,
+                env::consts::ARCH
+            ),
+        )
+        .expect("matching ready");
+        assert!(AppleVzRuntime::golden_is_ready(&golden));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guest_mount_script_uses_zero_copy_overlayfs_with_fallback_and_optional_rosetta() {
+        let policy = SandboxPolicy::default();
+        let script = build_guest_mount_script(
+            &policy,
+            &[
+                (0, "/workspace".to_owned(), false),
+                (1, "/readonly".to_owned(), true),
+            ],
+            true,
+        )
+        .expect("script should be generated");
+        assert!(script.contains("mount -t virtiofs -o ro mabox_stage /mnt/mabox_stage"));
+        assert!(script.contains("mount -t overlay overlay -o lowerdir=/mnt/mabox_stage/shadow_0,upperdir=/var/mabox/ovl/0/upper,workdir=/var/mabox/ovl/0/work '/workspace'"));
+        assert!(script.contains("mount -o remount,ro '/readonly'"));
+        assert!(script.contains("cp -a /mnt/mabox_stage/shadow_0/. '/workspace'/"));
+        assert!(script.contains("mount -t virtiofs -o ro rosetta /mnt/rosetta"));
+    }
+}

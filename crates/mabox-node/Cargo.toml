@@ -15,11 +15,13 @@ mabox-protocol = { path = "../mabox-protocol", version = "0.1.0" }
 mabox-proxy = { path = "../mabox-proxy", version = "0.1.0" }
 mabox-storage = { path = "../mabox-storage", version = "0.1.0" }
 mabox-uffd = { path = "../mabox-uffd", version = "0.1.0" }
-nix = { version = "0.31", default-features = false, features = ["signal"] }
 papaya = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", default-features = false, features = ["macros", "rt", "signal"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["signal"] }
 
 [dev-dependencies]
 mabox-guest-agent = { path = "../mabox-guest-agent", version = "0.1.0" }

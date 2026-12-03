@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
     ControlPlane, CreateRequest, FileStore, IdempotencyKey, LsmDurability, LsmStore, MemoryStore,
-    SandboxKey, SandboxPolicy,
+    SandboxKey, SandboxPolicy, SqliteDurability, SqliteStore,
 };
 use mabox_core::{SandboxId, SandboxSpec};
 
@@ -204,4 +204,137 @@ fn main() {
     );
     drop(sync_store);
     let _ = fs::remove_dir_all(&sync_dir);
+
+    // 6. Lock-free embedded SQLite store (WAL + pre-prepared group commit + papaya).
+    let sqlite_path = std::env::temp_dir().join(format!(
+        "mabox-bench-sqlite-{}-{stamp}.db",
+        std::process::id()
+    ));
+    let sqlite_store = SqliteStore::open_with_durability(&sqlite_path, SqliteDurability::Buffered)
+        .expect("open sqlite");
+    let sqlite_started = Instant::now();
+    let mut sqlite_plane = ControlPlane::new(sqlite_store.clone());
+    for index in 0..iterations {
+        let sandbox = SandboxId::new(format!("sql-{index}")).expect("valid sandbox id");
+        sqlite_plane
+            .create(CreateRequest {
+                key: SandboxKey::new("bench", sandbox).expect("valid key"),
+                spec: spec.clone(),
+                idempotency_key: IdempotencyKey::new(format!("sql-{index}")).expect("idem"),
+                now_unix_ms: 1_000 + index as u64,
+            })
+            .expect("sqlite create");
+    }
+    emit_line(
+        "sqlite-control-create",
+        iterations,
+        sqlite_started.elapsed(),
+    );
+
+    let sqlite_read_started = Instant::now();
+    for index in 0..iterations {
+        let key = SandboxKey::new("bench", SandboxId::new(format!("sql-{index}")).expect("id"))
+            .expect("key");
+        let _ = sqlite_store.get_sandbox_ref(&key).expect("sqlite get");
+    }
+    emit_line(
+        "sqlite-control-get",
+        iterations,
+        sqlite_read_started.elapsed(),
+    );
+    drop(sqlite_plane);
+    drop(sqlite_store);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{suffix}", sqlite_path.display()));
+    }
+
+    // 7. Lock-free 8-thread parallel SQLite group-commit creates (WAL NORMAL).
+    let sqlite_par_path = std::env::temp_dir().join(format!(
+        "mabox-bench-sqlite-par-{}-{stamp}.db",
+        std::process::id()
+    ));
+    let sqlite_par_store =
+        SqliteStore::open_with_durability(&sqlite_par_path, SqliteDurability::Buffered)
+            .expect("open par sqlite");
+    let sqlite_par_started = Instant::now();
+    thread::scope(|scope| {
+        for worker in 0..workers {
+            let store = sqlite_par_store.clone();
+            let spec = spec.clone();
+            scope.spawn(move || {
+                let policy = SandboxPolicy::default();
+                for idx in 0..per_worker {
+                    let sb = format!("sqlpar-w{worker}-s{idx}");
+                    let key = SandboxKey::new("bench", SandboxId::new(sb.clone()).expect("id"))
+                        .expect("key");
+                    store
+                        .create_with_policy(
+                            &CreateRequest {
+                                key,
+                                spec: spec.clone(),
+                                idempotency_key: IdempotencyKey::new(format!("sqlpar-{sb}"))
+                                    .expect("idem"),
+                                now_unix_ms: 1_000 + (worker * per_worker + idx) as u64,
+                            },
+                            &policy,
+                        )
+                        .expect("parallel sqlite create");
+                }
+            });
+        }
+    });
+    emit_line(
+        "sqlite-control-create-parallel-8t",
+        total,
+        sqlite_par_started.elapsed(),
+    );
+    drop(sqlite_par_store);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{suffix}", sqlite_par_path.display()));
+    }
+
+    // 8. Lock-free 8-thread parallel SQLite group-commit creates (WAL FULL / SyncData).
+    let sqlite_sync_path = std::env::temp_dir().join(format!(
+        "mabox-bench-sqlite-sync-{}-{stamp}.db",
+        std::process::id()
+    ));
+    let sqlite_sync_store =
+        SqliteStore::open_with_durability(&sqlite_sync_path, SqliteDurability::SyncData)
+            .expect("open sync sqlite");
+    let sqlite_sync_started = Instant::now();
+    thread::scope(|scope| {
+        for worker in 0..workers {
+            let store = sqlite_sync_store.clone();
+            let spec = spec.clone();
+            scope.spawn(move || {
+                let policy = SandboxPolicy::default();
+                for idx in 0..sync_per_worker {
+                    let sb = format!("sqlsync-w{worker}-s{idx}");
+                    let key = SandboxKey::new("bench", SandboxId::new(sb.clone()).expect("id"))
+                        .expect("key");
+                    store
+                        .create_with_policy(
+                            &CreateRequest {
+                                key,
+                                spec: spec.clone(),
+                                idempotency_key: IdempotencyKey::new(format!("sqlsync-{sb}"))
+                                    .expect("idem"),
+                                now_unix_ms: 1_000 + (worker * sync_per_worker + idx) as u64,
+                            },
+                            &policy,
+                        )
+                        .expect("sync parallel sqlite create");
+                }
+            });
+        }
+    });
+    emit_line(
+        "sqlite-control-create-sync-data-8t",
+        sync_total,
+        sqlite_sync_started.elapsed(),
+    );
+    drop(sqlite_sync_store);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{suffix}", sqlite_sync_path.display()));
+    }
 }

@@ -2865,9 +2865,18 @@ mod tests {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        std::env::temp_dir().join(format!(
-            "mabox-proxy-{label}-{}-{nanos}.sock",
-            std::process::id()
+        let base = {
+            let tmp = std::env::temp_dir();
+            if tmp.as_os_str().len() > 32 && std::path::Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                tmp
+            }
+        };
+        base.join(format!(
+            "mabox-proxy-{label}-{}-{}.sock",
+            std::process::id(),
+            nanos % 1_000_000
         ))
     }
 

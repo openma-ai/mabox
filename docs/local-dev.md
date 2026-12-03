@@ -1,0 +1,190 @@
+# Local Development Guide (macOS, Windows & Linux)
+
+`mabox` runs the **exact same HTTP API and core control/node state machine**
+locally and in the cloud (see [ADR-010](adr/ADR-010-local-dev-parity.md)).
+Switching between your laptop and a production cluster only changes
+`MABOX_ENDPOINT` and `MABOX_CONTROL_API_TOKEN`.
+
+## Platform Support Matrix
+
+| Host OS | Recommended Local Runtime | Isolation & Snapshot Mechanism | Requirements |
+| :--- | :--- | :--- | :--- |
+| **Linux (with KVM)** | `firecracker` | Hardware KVM microVM + Virtio-VSOCK + UFFD lazy memory + `FICLONE` CoW | `/dev/kvm`, `MABOX_FIRECRACKER_BIN`, `MABOX_KERNEL_IMAGE` |
+| **macOS (Apple Silicon / Intel)** | `apple-vz` | Apple `Virtualization.framework` Linux microVM + Virtio-VSOCK (exact same `mabox-guest-agent` & `mabox-proxy`) + APFS `clonefile` CoW + macOS 14+ ARM64 hardware state save/restore | `mabox init` (builds `~/.mabox/artifacts/{vmlinux,initramfs.img,rootfs.ext4}`); zero Docker needed at runtime |
+| **Linux (without KVM)** | `linux-ns` | Daemonless Linux `user`/`mount`/`pid`/`ipc`/`uts`/`net` namespaces + LocalFS CoW reflinks + `mabox-proxy` | `unshare`/`nsenter` + `mabox init` (`~/.mabox/artifacts/rootfs`) |
+| **Windows** | `wsl` | Native Windows Hyper-V / WSL2 Linux microVM + persistent socket exec agent + `cp --reflink=auto` CoW + `mabox-proxy` | `wsl --install` (WSL2); Win11 nested `/dev/kvm` can also run Firecracker inside WSL2 |
+| **Fallback (Any OS)** | `container` | Docker / Podman container runtime (`--runtime container`) | Running Docker or Podman daemon |
+
+> Production cloud profiles (`MABOX_PROFILE=cloud` or `MABOX_CLOUD_ONLY=true`)
+> remain strictly fail-closed on Firecracker + `/dev/kvm` and reject all local
+> non-Firecracker backends.
+
+## 1. Check Host Readiness & Initialize Native Artifacts
+
+```bash
+cargo run -p mabox-cli --bin mabox -- doctor
+cargo run -p mabox-cli --bin mabox -- init
+```
+
+`mabox init` builds the local Linux kernel (`vmlinux`), fast-boot `initramfs.img`,
+and genuine ext4/directory rootfs with static `mabox-guest-agent` under
+`~/.mabox/artifacts` with **100% zero Docker / zero Podman**:
+- **Prebuilt release download (`--url <tarball>` / `MABOX_ARTIFACTS_URL`)**:
+  downloads and SHA-256 verifies a prebuilt release tarball natively in Rust
+  (works on macOS, Linux, and Windows with zero toolchain dependencies).
+- **Native zero-Docker self-bootstrap build (default / `--from-source`)**:
+  cross-compiles static musl `mabox-guest-agent` natively via `rust-lld`,
+  fetches Alpine packages directly over HTTPS into `~/.mabox/cache/alpine/`,
+  extracts `vmlinux` + `initramfs.img`, and populates a genuine case-sensitive
+  Linux `rootfs.ext4` via an ephemeral ~4s native Apple `Virtualization.framework`
+  microVM on macOS (or native `apk.static` + `mke2fs` on Linux).
+Use `mabox doctor --json` for machine-readable diagnostics.
+
+## 2. Start the Local Dev Server
+
+```bash
+cargo run -p mabox-cli --bin mabox -- dev
+```
+
+`mabox dev` starts a single process on `http://127.0.0.1:8080` combining:
+- The exact same lock-free `tokio` + `hyper` HTTP control server as
+  `mabox-control-server`, depending only on the inverted `ControlRepository`
+  trait. Local dev defaults to high-performance embedded SQLite
+  (`~/.mabox/state/control.db` with WAL, 256 MiB mmap, single-writer group
+  commit, and wait-free `papaya` read tables; switchable to `--store lsm` for
+  `fjall` LSM), paired with LocalFS CoW artifact storage (`LayerStore::open_local_fs`
+  + `clone_file_cow`).
+- The unified consistent-hash sharded parallel `ShardedNodeWorker` engine
+  (64 shards, default concurrency `clamp(2 * cores, 16..32)`), shared verbatim
+  with cloud `mabox-node-agent`. Local `mabox dev` plugs in a zero-JSON typed
+  in-process `DirectControlTransport` directly onto `ControlServer`, while
+  cloud workers plug in a pooled keep-alive `HttpControlTransport` (`/v1/node/poll`,
+  `/v1/event`, `/v1/exec/event`). Both use lock-free `ConcurrentExecHandle`
+  (`Firecracker` & `AppleVz`) over persistent keep-alive Virtio-VSOCK
+  connection pools so parallel commands against the same sandbox never serialize.
+- High-density local overcommit (`--cpu-overcommit 8.0`, `--memory-overcommit 4.0`)
+  guarded by live physical RAM telemetry (`vm_stat` on macOS, `/proc/meminfo`
+  on Linux), automatic `virtio-balloon` reclaim (`--balloon-pct 75`), and hard
+  OOM-guard soft-cordon (`--max-host-mem-pct 90`).
+- Cloud `ProfileCatalog` workload trimming parity (per-profile `kernel_ref`,
+  automatic initramfs skip for trimmed kernels, `rootfs_ref`, `boot_args`,
+  `golden_snapshot`, `evict_on_pause`, and `balloon_mib`), Rust PID 1 guest init
+  (`mabox-guest-agent`, zero shell forks), automatic golden hardware snapshot
+  pre-warming, `evict_on_pause` (zero host RAM / zero processes while paused),
+  zero-copy `VirtioFS + overlayfs` shadow mounts (with automatic `cp -a`
+  fallback and APFS CoW preservation across pause/fork), CPU-architecture
+  checkpoint guardrails, and optional Rosetta 2 (`MABOX_VZ_ROSETTA=1`) on
+  macOS Apple `Virtualization.framework`.
+- Automatic native backend selection (`--runtime auto|firecracker|apple-vz|linux-ns|wsl|container|in-memory`):
+  `firecracker` (Linux KVM) -> `apple-vz` (macOS) -> `linux-ns` (Linux non-KVM)
+  -> `wsl` (Windows Hyper-V/WSL2) -> `container` fallback.
+
+## 3. Use the `mabox` CLI (Local or Cloud)
+
+```bash
+# Run a one-off ephemeral sandbox (auto-destroyed on exit)
+mabox run -- echo "hello from mabox"
+
+# Create a persistent sandbox with a shadow repo mount that hides .env,
+# egress allowlist, and host-injected placeholder secret
+mabox create \
+  --id dev-agent \
+  --shadow "$PWD:/repo" --hide .env --hide .git/hooks \
+  --allow-host api.github.com \
+  --secret GITHUB_TOKEN=env://GITHUB_TOKEN@api.github.com
+
+# Inspect, execute, copy files, attach a native interactive PTY shell, or
+# forward local TCP ports into the air-gapped microVM over Virtio-VSOCK
+mabox ps
+mabox exec dev-agent --cwd /repo -- ls -la
+mabox cp ./notes.txt dev-agent:/tmp/notes.txt
+mabox shell dev-agent --cwd /repo
+mabox port-forward dev-agent 8080:3000
+
+# Pause -> Checkpoint -> Fork -> Resume -> Destroy
+mabox pause dev-agent --checkpoint cp-1
+mabox fork dev-agent --id dev-agent-branch
+mabox resume dev-agent
+mabox rm dev-agent-branch
+mabox rm dev-agent
+```
+
+To point the exact same commands at a cloud deployment:
+
+```bash
+export MABOX_ENDPOINT=https://mabox-control.example.com
+export MABOX_CONTROL_API_TOKEN=...
+mabox ps
+```
+
+## 4. Use `@mabox/sdk` with Zero Local Config
+
+With `mabox dev` running on `http://127.0.0.1:8080`, `@mabox/sdk` defaults to
+`MABOX_ENDPOINT` or `http://127.0.0.1:8080`:
+
+```ts
+import { Sandbox, Mount, Secret, allowHosts } from "@mabox/sdk";
+
+await using sb = await Sandbox.create({
+  network: allowHosts(["api.github.com"]),
+  secrets: {
+    GITHUB_TOKEN: Secret.fromRef("env://GITHUB_TOKEN", ["api.github.com"]),
+  },
+  mounts: {
+    "/workspace": Mount.memory(),
+    "/repo": Mount.shadow(process.cwd(), {
+      hide: [".env", ".git/hooks"],
+      writeMode: "ephemeral",
+    }),
+  },
+});
+
+const out = await sb.exec("ls -la /repo");
+console.log(out.text());
+```
+
+## Native Runtime & Storage Notes
+
+- **`apple-vz` (macOS)**: Compiles and ad-hoc signs the embedded Swift
+  `Virtualization.framework` helper (`com.apple.security.virtualization`) into
+  `<state_dir>/vz/bin/` on first use. Each microVM boots the local Linux kernel
+  directly into the Rust PID 1 `mabox-guest-agent` over an APFS CoW
+  (`clonefile`) ext4 rootfs, speaks the exact same persistent keep-alive
+  Virtio-VSOCK guest protocol (`1024` pooled exec/fs, `1025` `mabox-proxy`,
+  `1026` TCP ingress `port-forward`, `1027` native interactive PTY `shell`) with zero guest NIC, mounts `Mount.shadow(...)` in O(1) via
+  read-only `VirtioFS + overlayfs` (falling back to `cp -a` if `overlay` is
+  absent), honors cloud `ProfileCatalog` trimming and fail-closed CPU-arch
+  checkpoint validation, optionally attaches Rosetta 2 (`MABOX_VZ_ROSETTA=1`)
+  for x86_64 Linux binaries on Apple Silicon, pre-bakes reusable golden
+  hardware snapshots (`vmstate.vz` + APFS CoW rootfs), evicts paused VMs to
+  disk at 0 MiB RAM (`evict_on_pause`), and progressively reclaims idle guest
+  RAM via `virtio-balloon` under host memory pressure.
+- **`linux-ns` (Linux without `/dev/kvm`)**: Runs daemonless Linux
+  `user`/`mount`/`pid`/`ipc`/`uts` namespaces (`--net` for air-gapped deny-all)
+  over CoW reflink rootfs clones (`clone_file_cow`) with host `mabox-proxy`.
+- **`wsl` (Windows)**: Uses native Windows Hyper-V / WSL2 with a persistent
+  in-WSL2 socket exec agent (avoiding per-exec `wsl.exe` spawn overhead),
+  `cp --reflink=auto` CoW checkpoints/forks, and host `mabox-proxy`.
+- **SQLite + LocalFS CoW**: `mabox dev` defaults to `<state_dir>/control.db`
+  (SQLite WAL, 256 MiB mmap, dedicated single-writer group commit, wait-free
+  `papaya` read tables) behind the same `ControlRepository` trait as cloud
+  PostgreSQL. Pass `--store lsm` to use `fjall` LSM (`control.lsm`) instead.
+
+## Container Runtime Mapping Notes
+
+- When a spec or profile references a Firecracker raw disk path (such as
+  `/rootfs.ext4`), `ContainerRuntime` transparently maps it to
+  `MABOX_LOCAL_DEFAULT_IMAGE` (default `alpine:3.20`, overridable via
+  `mabox dev --default-image <image>` or `--image <oci-image>`).
+- `pause` / `snapshot` / `fork` / `transaction()` rollback map to container
+  pause + committed checkpoint images under `<state_dir>/container-checkpoints`,
+  preserving filesystem state and sandbox policy across forks and rollbacks.
+- `policy.secrets` and `policy.network.allowed_hosts` / `blocked_hosts` are
+  enforced by the exact same `mabox-proxy` engine over a loopback/gateway TCP
+  listener with an ephemeral CA copied to `/etc/mabox/proxy-ca.pem`; plaintext
+  secrets stay strictly in host memory.
+- `Mount.shadow(...)` strips `hide_paths` on the host and copies the sanitized
+  tree into the container's overlay layer, so shadow workspaces work even on
+  Colima / remote Docker daemons without host bind-mount sharing and are
+  captured automatically by `checkpoint()`, `fork()`, and `transaction()`
+  rollbacks.

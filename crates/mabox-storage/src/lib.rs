@@ -24,7 +24,9 @@ use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_storage::client::{Storage, StorageControl};
 use google_cloud_storage::model_ext::ReadRange;
 use google_cloud_storage::streaming_source::StreamingSource;
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::unistd::{Whence, lseek};
 use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
@@ -1236,6 +1238,18 @@ impl WritableCloneBackend for ReflinkWritableCloneBackend {
     }
 }
 
+/// Clones `source` to `destination` using OS copy-on-write (`clonefile` on
+/// APFS, `FICLONE` on XFS/Btrfs, block clone on `ReFS`) and falls back to a
+/// regular copy only when the filesystem does not support reflinks.
+///
+/// # Errors
+///
+/// Returns [`StorageError`] when `source` cannot be read or `destination`
+/// cannot be created.
+pub fn clone_file_cow(source: &Path, destination: &Path) -> Result<DiskCloneOutcome, StorageError> {
+    ReflinkWritableCloneBackend.clone_writable(source, destination, false)
+}
+
 /// A sandbox-private writable rootfs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WritableLayer {
@@ -1802,13 +1816,29 @@ impl<S: ObjectStore> ObjectStore for CompressedObjectStore<S> {
 #[derive(Clone, Debug)]
 pub struct FilesystemObjectStore {
     root: PathBuf,
+    sync_on_get: bool,
 }
 
 impl FilesystemObjectStore {
-    /// Creates an object store rooted at `root`.
+    /// Creates an object store rooted at `root` with full `fsync` on both
+    /// `put` and `get`.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            sync_on_get: true,
+        }
+    }
+
+    /// Creates a high-performance local-dev object store rooted at `root` that
+    /// keeps `put` durable (`fsync`) while skipping redundant `fsync` on `get`
+    /// so APFS/XFS/Btrfs `reflink` restores complete in sub-millisecond time.
+    #[must_use]
+    pub fn new_local_fast(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            sync_on_get: false,
+        }
     }
 
     /// Returns the object root.
@@ -1847,7 +1877,7 @@ impl ObjectStore for FilesystemObjectStore {
                 StorageError::Io(error)
             }
         })?;
-        copy_atomic(&source, destination)?;
+        copy_atomic_with_sync(&source, destination, self.sync_on_get)?;
         Ok(metadata.len())
     }
 
@@ -3348,6 +3378,20 @@ impl LayerStore {
             gc_active: Arc::new(AtomicBool::new(false)),
             verified_cache: Arc::new(LockFreeMap::new()),
         }
+    }
+
+    /// Creates a store handle backed by a fast local-filesystem
+    /// [`FilesystemObjectStore`] under `<root>/objects` via the exact same
+    /// [`ArtifactBackend`] interface used by cloud S3/GCS backends.
+    ///
+    /// Local artifacts stay uncompressed to eliminate redundant CPU work on
+    /// local NVMe/APFS/XFS volumes and leverage copy-on-write reflinks.
+    #[must_use]
+    pub fn open_local_fs(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        let object_store = FilesystemObjectStore::new_local_fast(root.join("objects"));
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(object_store));
+        Self::with_backend(root, LayerStoreConfig::default(), backend)
     }
 
     /// Creates a local cache backed by a durable artifact backend.
@@ -6743,6 +6787,7 @@ fn file_blob_ref(source: &Path) -> Result<BlobRef, StorageError> {
 /// that do not implement the pair reject the incremental path, preserving the
 /// full snapshot fallback instead of mistaking zero-filled holes for dirty
 /// guest pages.
+#[cfg(unix)]
 fn sparse_ranges(file: &File, logical_bytes: u64) -> Result<Vec<(u64, u64)>, StorageError> {
     if logical_bytes == 0 {
         return Ok(Vec::new());
@@ -6789,6 +6834,17 @@ fn sparse_ranges(file: &File, logical_bytes: u64) -> Result<Vec<(u64, u64)>, Sto
         offset = hole;
     }
     Ok(ranges)
+}
+
+#[cfg(not(unix))]
+fn sparse_ranges(_file: &File, logical_bytes: u64) -> Result<Vec<(u64, u64)>, StorageError> {
+    if logical_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    Err(StorageError::Backend(
+        "filesystem does not expose SEEK_DATA/SEEK_HOLE sparse memory ranges on this platform"
+            .into(),
+    ))
 }
 
 fn temporary_file(prefix: &str) -> Result<PathBuf, StorageError> {
@@ -11868,5 +11924,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn local_fs_layer_store_and_cow_clone_round_trip() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "mabox-local-fs-fast-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create root");
+        let store = LayerStore::open_local_fs(root.join("store"));
+        let source = root.join("rootfs.img");
+        let payload = vec![0x5Au8; 64 * 1024];
+        fs::write(&source, &payload).expect("write rootfs");
+
+        let cloned = root.join("cloned.img");
+        let outcome = clone_file_cow(&source, &cloned).expect("cow clone");
+        assert_eq!(outcome.bytes, payload.len() as u64);
+        assert_eq!(fs::read(&cloned).expect("read clone"), payload);
+
+        let blob = store.put_file(&source).expect("put base layer");
+        let writable = store
+            .create_writable_layer("sb-local-1", &blob.digest)
+            .expect("create writable layer");
+        assert_eq!(fs::read(&writable.path).expect("read writable"), payload);
+        let _ = fs::remove_dir_all(&root);
     }
 }

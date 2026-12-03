@@ -20,14 +20,26 @@ real Linux/KVM lane.
 - [ADR-002](docs/adr/ADR-002-durable-layer-store.md) records the durable layer and checkpoint store.
 - [ADR-003](docs/adr/ADR-003-native-control-plane.md) records the native cloud control-plane boundary.
 - [ADR-004](docs/adr/ADR-004-native-executable-boundary.md) records the executable and restart boundary.
+- [ADR-010](docs/adr/ADR-010-local-dev-parity.md) records the cloud-native & cross-platform local-dev parity contract.
 - [RFC-0001](docs/rfcs/0001-strong-isolated-resumable-sandbox.md) defines the first public feature.
 - [ROADMAP](ROADMAP.md) describes the current delivery sequence.
+- [Local development](docs/local-dev.md) documents `mabox doctor`, `mabox dev`, and cross-platform local sandboxes on macOS, Windows, and Linux.
 - [Native daemon](docs/daemon.md) documents the runnable single-node JSONL entry point.
 - [Control server](docs/control-server.md) documents the cloud control-only entry point.
 - [Kubernetes deployment](docs/deployment.md) documents Helm profiles, KVM preflight, and cloud transport boundaries.
 - [Testing](docs/testing.md) documents the Linux/KVM evidence lane and opt-in GKE E2E.
 
-The runtime has no LocalProcess fallback. Untrusted workloads use a microVM boundary.
+The runtime has no LocalProcess fallback. Production and cloud deployments
+strictly require Firecracker microVMs on Linux `/dev/kvm` backed by PostgreSQL
+and S3/GCS. For local developer workstations on macOS, Windows, and Linux
+without KVM, `mabox dev` (in `mabox-cli`) exposes the **exact same HTTP API and
+`ControlPlane`/`NodeAgent` state machine** via a dependency-inverted
+`ControlRepository` (embedded SQLite WAL + group commit by default, or `--store lsm`)
+and LocalFS CoW storage, automatically selecting OS-native isolation backends
+(`FirecrackerRuntime` on Linux KVM, `AppleVzRuntime` via macOS
+`Virtualization.framework` with Virtio-VSOCK and APFS CoW, `LinuxNamespaceRuntime`
+on Linux without KVM, `WslRuntime` on Windows Hyper-V/WSL2, or optional
+`ContainerRuntime` fallback). See [docs/local-dev.md](docs/local-dev.md).
 
 The current storage slice provides a local SHA-256 layer store, hot and warm
 cache tiers, sandbox-private writable rootfs materialization, 4 KiB block-level

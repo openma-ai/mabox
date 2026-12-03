@@ -1,0 +1,116 @@
+name: Release CLI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and publish (e.g. v0.1.0)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-cli:
+    name: Build mabox CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-14
+            os: macos
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            os: linux
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            os: linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Build mabox CLI release binary
+        shell: bash
+        run: |
+          cargo build --release --locked -p mabox-cli --bin mabox --target "${{ matrix.target }}"
+      - name: Package tarball and SHA-256 checksum
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/mabox-stage-${TARGET}"
+          DIST="${RUNNER_TEMP}/dist"
+          ARCHIVE="mabox-${TAG}-${TARGET}.tar.gz"
+          rm -rf "$STAGE" "$DIST"
+          mkdir -p "$STAGE" "$DIST"
+          cp "target/${TARGET}/release/mabox" "${STAGE}/mabox"
+          chmod 0755 "${STAGE}/mabox"
+          cp README.md LICENSE "$STAGE/"
+          tar -C "$STAGE" -czf "${DIST}/${ARCHIVE}" mabox README.md LICENSE
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$DIST" && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
+          else
+            (cd "$DIST" && shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256")
+          fi
+          cat "${DIST}/${ARCHIVE}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mabox-cli-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/dist/mabox-*.tar.gz
+            ${{ runner.temp }}/dist/mabox-*.tar.gz.sha256
+
+  publish:
+    name: Publish CLI binaries to GitHub Release
+    needs: build-cli
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Combine CLI SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          cat mabox-*.tar.gz.sha256 > CLI_SHA256SUMS
+          cat CLI_SHA256SUMS
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/mabox-*.tar.gz \
+              dist/mabox-*.tar.gz.sha256 \
+              dist/CLI_SHA256SUMS \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/mabox-*.tar.gz \
+              dist/mabox-*.tar.gz.sha256 \
+              dist/CLI_SHA256SUMS \
+              --title "mabox ${TAG}" \
+              --generate-notes
+          fi

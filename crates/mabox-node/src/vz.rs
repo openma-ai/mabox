@@ -450,6 +450,8 @@ struct VzCheckpointMetadata {
     has_vmstate: bool,
     #[serde(default)]
     has_data_disk: bool,
+    #[serde(default)]
+    has_placeholder_vdb: bool,
     host_shares: Vec<VzShareConfig>,
     #[serde(default = "default_host_arch")]
     arch: String,
@@ -534,6 +536,7 @@ struct ManagedVzSandbox {
     guest_agent: GuestAgentClient,
     rootfs_path: PathBuf,
     data_disk_path: Option<PathBuf>,
+    has_placeholder_vdb: bool,
     machine_id_path: PathBuf,
     spec: SandboxSpec,
     policy: SandboxPolicy,
@@ -1141,7 +1144,7 @@ impl AppleVzRuntime {
                 };
                 let build_policy =
                     template_builder::build_isolated_build_policy(spec, init_path.clone());
-                self.launch_with_policy(&bake_id, &build_spec, &build_policy)?;
+                self.launch_with_policy_internal(&bake_id, &build_spec, &build_policy, true)?;
                 let run_res: Result<GoldenSnapshotRef, AppleVzRuntimeError> = (|| {
                     let mut req_id = 1_u64;
                     template_builder::wait_for_build_sandbox_ready(
@@ -1587,9 +1590,9 @@ impl AppleVzRuntime {
             self.prepare_host_shares(&sandbox_dir, policy)?
         };
 
-        if prepared.extra_disks.is_empty()
-            && (restore_state_path.is_some() || attach_golden_placeholder_vdb)
-        {
+        let attached_placeholder_vdb =
+            prepared.extra_disks.is_empty() && attach_golden_placeholder_vdb;
+        if attached_placeholder_vdb {
             let empty_vdb = sandbox_dir.join("empty_vdb.img");
             ensure_sparse_file(&empty_vdb, DEFAULT_DATA_DISK_BYTES)?;
             prepared.extra_disks.push(VzExtraDiskConfig {
@@ -1697,6 +1700,7 @@ impl AppleVzRuntime {
             guest_agent,
             rootfs_path,
             data_disk_path: prepared.data_disk_path,
+            has_placeholder_vdb: attached_placeholder_vdb,
             machine_id_path,
             spec: spec.clone(),
             policy: policy.clone(),
@@ -1765,6 +1769,7 @@ impl AppleVzRuntime {
         source_sandbox: &str,
         checkpoint: &CheckpointRef,
         policy_override: Option<&SandboxPolicy>,
+        mount_policy_additions: bool,
     ) -> Result<(), AppleVzRuntimeError> {
         if self.sandboxes.contains_key(id) || self.evicted.contains_key(id) {
             return Err(AppleVzRuntimeError::AlreadyExists(id.clone()));
@@ -1849,6 +1854,16 @@ impl AppleVzRuntime {
                 None
             };
 
+        let use_policy_mounts =
+            mount_policy_additions && !meta.has_data_disk && meta.host_shares.len() <= 1;
+        let override_shares = if use_policy_mounts {
+            None
+        } else {
+            Some(meta.host_shares.clone())
+        };
+        let skip_mounts = restore_state_path.is_some() && !use_policy_mounts;
+        let attach_placeholder_vdb = restore_state_path.is_some() && meta.has_placeholder_vdb;
+
         let managed = match self.boot_vm_instance(
             id,
             &spec,
@@ -1858,10 +1873,10 @@ impl AppleVzRuntime {
             rootfs_path.clone(),
             machine_id_path.clone(),
             restore_state_path.as_deref(),
-            Some(meta.host_shares.clone()),
+            override_shares,
             restored_data_disk.clone(),
-            restore_state_path.is_some(),
-            false,
+            skip_mounts,
+            attach_placeholder_vdb,
         ) {
             Ok(managed) => managed,
             Err(_) if restore_state_path.is_some() => {
@@ -1869,6 +1884,11 @@ impl AppleVzRuntime {
                 // fall back cleanly to cold-booting the APFS CoW-cloned rootfs
                 // and re-mounting any overlayfs/block/host/memory mounts.
                 let _ = fs::remove_file(sandbox_dir.join("restore.vz"));
+                let cold_override_shares = if use_policy_mounts {
+                    None
+                } else {
+                    Some(meta.host_shares)
+                };
                 self.boot_vm_instance(
                     id,
                     &spec,
@@ -1878,7 +1898,7 @@ impl AppleVzRuntime {
                     rootfs_path,
                     machine_id_path,
                     None,
-                    Some(meta.host_shares),
+                    cold_override_shares,
                     restored_data_disk,
                     false,
                     false,
@@ -1897,35 +1917,15 @@ impl AppleVzRuntime {
         self.sandboxes.insert(id.clone(), managed);
         Ok(())
     }
-}
-
-impl Drop for AppleVzRuntime {
-    fn drop(&mut self) {
-        let ids: Vec<SandboxId> = self.sandboxes.keys().cloned().collect();
-        for id in ids {
-            let _ = self.destroy(&id);
-        }
-        let evicted_ids: Vec<SandboxId> = self.evicted.keys().cloned().collect();
-        for id in evicted_ids {
-            let _ = self.destroy(&id);
-        }
-    }
-}
-
-impl RuntimeControl for AppleVzRuntime {
-    type Error = AppleVzRuntimeError;
-
-    fn launch(&mut self, id: &SandboxId, spec: &SandboxSpec) -> Result<(), Self::Error> {
-        self.launch_with_policy(id, spec, &SandboxPolicy::default())
-    }
 
     #[allow(clippy::too_many_lines)]
-    fn launch_with_policy(
+    fn launch_with_policy_internal(
         &mut self,
         id: &SandboxId,
         spec: &SandboxSpec,
         policy: &SandboxPolicy,
-    ) -> Result<(), Self::Error> {
+        attach_placeholder_vdb: bool,
+    ) -> Result<(), AppleVzRuntimeError> {
         if self.sandboxes.contains_key(id) || self.evicted.contains_key(id) {
             return Err(AppleVzRuntimeError::AlreadyExists(id.clone()));
         }
@@ -1957,20 +1957,30 @@ impl RuntimeControl for AppleVzRuntime {
 
         // Mirror cloud FirecrackerRuntime: if the resolved profile references an
         // explicit Golden Snapshot checkpoint that exists locally, restore from it.
-        if mounts_ok
-            && block_mounts.is_empty()
+        // Templates baked with a 64 GiB sparse placeholder `/dev/vdb` also warm-
+        // restore seamlessly with `MountKind::Block` worktree disks.
+        if !attach_placeholder_vdb
+            && mounts_ok
+            && block_mounts_golden_compatible
             && let Some(golden_ref) = &settings.golden_snapshot
         {
             let cp_ref = CheckpointRef::new(golden_ref.checkpoint_id.clone());
             let cp_dir = self.checkpoint_dir(&golden_ref.source_sandbox, &golden_ref.checkpoint_id);
-            if cp_dir.join("checkpoint.json").is_file()
+            let meta_path = cp_dir.join("checkpoint.json");
+            if let Ok(raw_meta) = fs::read(&meta_path)
+                && let Ok(cp_meta) = serde_json::from_slice::<VzCheckpointMetadata>(&raw_meta)
                 && disk_satisfies(&cp_dir.join("rootfs.ext4"))
+                && cp_meta.spec.vcpu_count >= spec.vcpu_count
+                && cp_meta.spec.memory_mib >= spec.memory_mib
+                && (block_mounts.is_empty()
+                    || (cp_meta.has_placeholder_vdb && !cp_meta.has_data_disk))
             {
                 return self.restore_internal(
                     id,
                     &golden_ref.source_sandbox,
                     &cp_ref,
                     Some(policy),
+                    true,
                 );
             }
         }
@@ -2016,7 +2026,7 @@ impl RuntimeControl for AppleVzRuntime {
                 None,
                 None,
                 false,
-                false,
+                true,
             ) {
                 let _ = fs::remove_file(&staged_vmstate);
                 (managed, clone_outcome.bytes)
@@ -2039,7 +2049,7 @@ impl RuntimeControl for AppleVzRuntime {
                     None,
                     None,
                     false,
-                    false,
+                    attach_placeholder_vdb,
                 )?;
                 (managed, cold_clone.bytes)
             }
@@ -2067,7 +2077,7 @@ impl RuntimeControl for AppleVzRuntime {
                 None,
                 None,
                 false,
-                false,
+                attach_placeholder_vdb,
             )?;
             (managed, clone_outcome.bytes)
         };
@@ -2081,6 +2091,36 @@ impl RuntimeControl for AppleVzRuntime {
         );
         self.sandboxes.insert(id.clone(), managed);
         Ok(())
+    }
+}
+
+impl Drop for AppleVzRuntime {
+    fn drop(&mut self) {
+        let ids: Vec<SandboxId> = self.sandboxes.keys().cloned().collect();
+        for id in ids {
+            let _ = self.destroy(&id);
+        }
+        let evicted_ids: Vec<SandboxId> = self.evicted.keys().cloned().collect();
+        for id in evicted_ids {
+            let _ = self.destroy(&id);
+        }
+    }
+}
+
+impl RuntimeControl for AppleVzRuntime {
+    type Error = AppleVzRuntimeError;
+
+    fn launch(&mut self, id: &SandboxId, spec: &SandboxSpec) -> Result<(), Self::Error> {
+        self.launch_with_policy(id, spec, &SandboxPolicy::default())
+    }
+
+    fn launch_with_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.launch_with_policy_internal(id, spec, policy, false)
     }
 
     fn exec(
@@ -2187,6 +2227,7 @@ impl RuntimeControl for AppleVzRuntime {
             policy: sanitized_policy,
             has_vmstate,
             has_data_disk,
+            has_placeholder_vdb: !has_data_disk && sandbox.has_placeholder_vdb,
             host_shares: sandbox.host_shares.clone(),
             arch: env::consts::ARCH.to_owned(),
             kernel_fingerprint: file_fingerprint(&settings.kernel_image),
@@ -2237,7 +2278,7 @@ impl RuntimeControl for AppleVzRuntime {
             .source_sandbox
             .as_deref()
             .unwrap_or_else(|| id.as_str());
-        self.restore_internal(id, source, checkpoint, None)
+        self.restore_internal(id, source, checkpoint, None, false)
     }
 
     fn restore_with_policy(
@@ -2250,7 +2291,7 @@ impl RuntimeControl for AppleVzRuntime {
             .source_sandbox
             .as_deref()
             .unwrap_or_else(|| id.as_str());
-        self.restore_internal(id, source, checkpoint, Some(policy))
+        self.restore_internal(id, source, checkpoint, Some(policy), false)
     }
 
     fn restore_from(
@@ -2259,7 +2300,7 @@ impl RuntimeControl for AppleVzRuntime {
         source_sandbox: &str,
         checkpoint: &CheckpointRef,
     ) -> Result<(), Self::Error> {
-        self.restore_internal(id, source_sandbox, checkpoint, None)
+        self.restore_internal(id, source_sandbox, checkpoint, None, false)
     }
 
     fn restore_from_with_policy(
@@ -2269,14 +2310,14 @@ impl RuntimeControl for AppleVzRuntime {
         checkpoint: &CheckpointRef,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
-        self.restore_internal(id, source_sandbox, checkpoint, Some(policy))
+        self.restore_internal(id, source_sandbox, checkpoint, Some(policy), false)
     }
 
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         if let Some(evicted) = self.evicted.remove(id) {
             let checkpoint = CheckpointRef::new(evicted.checkpoint_id.clone());
             if let Err(error) =
-                self.restore_internal(id, id.as_str(), &checkpoint, Some(&evicted.policy))
+                self.restore_internal(id, id.as_str(), &checkpoint, Some(&evicted.policy), false)
             {
                 self.evicted.insert(id.clone(), evicted);
                 return Err(error);
@@ -2990,6 +3031,7 @@ mod tests {
             policy: SandboxPolicy::default(),
             has_vmstate: true,
             has_data_disk: false,
+            has_placeholder_vdb: false,
             host_shares: Vec::new(),
             arch: foreign_arch.to_owned(),
             kernel_fingerprint: "deadbeef".to_owned(),
@@ -3074,5 +3116,35 @@ mod tests {
         .expect("raw block script should be generated");
         assert!(raw_block_script.contains("blockdev --flushbufs /dev/vdb"));
         assert!(!raw_block_script.contains("mount -t ext4"));
+    }
+
+    #[test]
+    fn checkpoint_metadata_placeholder_vdb_defaults_false_for_legacy_and_roundtrips() {
+        let legacy_json = serde_json::json!({
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 1024
+            },
+            "policy": SandboxPolicy::default(),
+            "has_vmstate": true,
+            "has_data_disk": false,
+            "host_shares": [],
+            "arch": env::consts::ARCH,
+            "kernel_fingerprint": "abc"
+        });
+        let legacy: VzCheckpointMetadata =
+            serde_json::from_value(legacy_json).expect("decode legacy checkpoint metadata");
+        assert!(!legacy.has_placeholder_vdb);
+        assert!(!legacy.has_data_disk);
+
+        let mut modern = legacy;
+        modern.has_placeholder_vdb = true;
+        let encoded = serde_json::to_vec(&modern).expect("encode modern metadata");
+        let decoded: VzCheckpointMetadata =
+            serde_json::from_slice(&encoded).expect("decode modern metadata");
+        assert!(decoded.has_placeholder_vdb);
+        assert_eq!(decoded.spec.vcpu_count, 2);
+        assert_eq!(decoded.spec.memory_mib, 1024);
     }
 }

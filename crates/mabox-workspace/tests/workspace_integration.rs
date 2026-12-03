@@ -12,8 +12,9 @@ use mabox_workspace::{
     EngineSettings, ExecOutput, ExecRequest, ForkOptions, ForkSandboxRequest, InitOptions,
     MergeStatus, PublishMode, PublishOptions, SandboxInfo, SecretSpec, StorageBackend,
     TemplateInfo, WorkspaceConfig, WorkspaceControlClient, WorkspaceEngine, WorkspaceError,
-    WorktreeState, discover_repo_root, export_incremental_bundle, has_ext4_superblock,
-    parse_workspace_toml, render_workspace_toml, validate_patch,
+    WorktreeState, discover_repo_root, export_incremental_bundle,
+    freeze_cow_directory_with_excludes, has_ext4_superblock, parse_workspace_toml,
+    render_workspace_toml, validate_patch,
 };
 use serde_json::Value;
 
@@ -98,6 +99,7 @@ struct LocalGitMockClient {
     root: PathBuf,
     sandboxes: Mutex<HashMap<String, MockSandboxState>>,
     create_count: AtomicU64,
+    create_specs: Mutex<Vec<(String, u8, u32)>>,
     fork_calls: Mutex<Vec<(String, String, String)>>,
     restore_calls: Mutex<Vec<(String, String)>>,
 }
@@ -109,6 +111,7 @@ impl LocalGitMockClient {
             root,
             sandboxes: Mutex::new(HashMap::new()),
             create_count: AtomicU64::new(0),
+            create_specs: Mutex::new(Vec::new()),
             fork_calls: Mutex::new(Vec::new()),
             restore_calls: Mutex::new(Vec::new()),
         }
@@ -116,6 +119,10 @@ impl LocalGitMockClient {
 
     fn created_sandboxes(&self) -> u64 {
         self.create_count.load(Ordering::Relaxed)
+    }
+
+    fn recorded_create_specs(&self) -> Vec<(String, u8, u32)> {
+        self.create_specs.lock().expect("lock").clone()
     }
 }
 
@@ -181,6 +188,11 @@ impl WorkspaceControlClient for LocalGitMockClient {
     ) -> BoxFuture<'_, SandboxInfo> {
         Box::pin(async move {
             self.create_count.fetch_add(1, Ordering::Relaxed);
+            self.create_specs.lock().expect("lock").push((
+                request.sandbox_id.clone(),
+                request.vcpu_count,
+                request.memory_mib,
+            ));
             let sb_root = self.root.join(&request.sandbox_id);
             let repo_dir = sb_root.join("repo");
             fs::create_dir_all(sb_root.join("tmp")).expect("mkdir tmp");
@@ -1049,4 +1061,130 @@ fn block_disk_helpers_and_storage_backend_toml_roundtrip() {
     );
     assert!(bundle_path.is_file());
     assert!(fs::metadata(&bundle_path).expect("meta").len() > 0);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn runtime_sizing_base_exclude_and_warmup_config_honored_on_lazy_materialize() {
+    // 1. TOML round-trip and validation for Rust-friendly `[runtime]` keys.
+    let mut cfg = WorkspaceConfig::default();
+    cfg.runtime.storage_backend = StorageBackend::OverlayFs;
+    cfg.runtime.vcpu = Some(4);
+    cfg.runtime.memory_mib = Some(4096);
+    cfg.runtime.base_exclude = vec!["target".to_owned(), "web/dist".to_owned()];
+    cfg.runtime.base_warmup_cmd = Some("cargo test --no-run".to_owned());
+    let rendered = render_workspace_toml(&cfg);
+    assert!(rendered.contains("vcpu = 4"));
+    assert!(rendered.contains("memory_mib = 4096"));
+    assert!(rendered.contains("base_exclude = ["));
+    assert!(rendered.contains("\"target\""));
+    assert!(rendered.contains("base_warmup_cmd = \"cargo test --no-run\""));
+    let parsed = parse_workspace_toml(&rendered).expect("parse extended runtime toml");
+    assert_eq!(parsed, cfg);
+
+    assert!(parse_workspace_toml("[runtime]\nvcpu = 0\n").is_err());
+    assert!(parse_workspace_toml("[runtime]\nmemory_mib = 64\n").is_err());
+    assert!(parse_workspace_toml("[runtime]\nbase_exclude = [\"../escape\"]\n").is_err());
+    assert!(parse_workspace_toml("[runtime]\nbase_exclude = [\".git\"]\n").is_err());
+
+    // 2. `base_exclude` removes only repo-root-relative paths, preserving nested same-name dirs.
+    let tmp = TempDir::new("rust-friendly");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    init_sample_repo(&repo);
+    fs::create_dir_all(repo.join("target/debug")).expect("mkdir target");
+    fs::write(repo.join("target/debug/host-macos-bin"), "darwin").expect("write target");
+    fs::create_dir_all(repo.join("crates/demo/src/target")).expect("mkdir nested target");
+    fs::write(
+        repo.join("crates/demo/src/target/mod.rs"),
+        "pub const OK: bool = true;\n",
+    )
+    .expect("write nested target");
+    git(&repo, &["add", "-f", "crates/demo/src/target/mod.rs"]);
+    git(&repo, &["commit", "-m", "add nested target module"]);
+
+    let frozen = tmp.path().join("frozen-check");
+    freeze_cow_directory_with_excludes(
+        &repo,
+        &frozen,
+        &[".env".to_owned()],
+        &["target".to_owned()],
+    )
+    .expect("freeze with excludes");
+    assert!(
+        !frozen.join("target").exists(),
+        "repo-root target/ must be excluded"
+    );
+    assert!(
+        frozen.join("crates/demo/src/target/mod.rs").is_file(),
+        "nested crates/demo/src/target/mod.rs must be preserved"
+    );
+
+    // 3. Lazy materialization honors both `[runtime]` project defaults AND per-worktree overrides.
+    let worktrees_root = tmp.path().join("worktrees");
+    let mock_root = tmp.path().join("mock");
+    let client = LocalGitMockClient::new(mock_root);
+    let settings = EngineSettings {
+        repo_root: repo.clone(),
+        worktrees_root,
+        endpoint: "http://127.0.0.1:49999".to_owned(),
+        tenant: "default".to_owned(),
+        mabox_bin: None,
+        auto_dev: false,
+    };
+    let engine = WorkspaceEngine::new(client, settings);
+    engine
+        .init(InitOptions {
+            storage_backend: Some(StorageBackend::OverlayFs),
+            vcpu: Some(4),
+            memory_mib: Some(4096),
+            base_exclude: vec!["target".to_owned()],
+            base_warmup_cmd: Some("echo warm".to_owned()),
+            ..InitOptions::default()
+        })
+        .expect("init rust config");
+
+    // Lazy fork without explicit --vcpu/--memory inherits project `[runtime]` (4 vCPU, 4096 MiB).
+    let wt_default = engine
+        .fork(ForkOptions::new("wt-default"))
+        .await
+        .expect("fork default");
+    assert_eq!(wt_default.worktree.state, WorktreeState::Staged);
+    assert!(
+        !wt_default
+            .worktree
+            .frozen_lowerdir
+            .as_ref()
+            .expect("frozen dir")
+            .join("target")
+            .exists(),
+        "worktree frozen base must honor runtime.base_exclude"
+    );
+
+    // Lazy fork with explicit override persists override across deferred materialization.
+    let mut custom_opts = ForkOptions::new("wt-big");
+    custom_opts.vcpu_count = Some(6);
+    custom_opts.memory_mib = Some(6144);
+    engine.fork(custom_opts).await.expect("fork big");
+
+    // Materialize both lazily via `exec`.
+    engine
+        .exec(
+            "wt-default",
+            &["true".to_owned()],
+            None,
+            BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect("exec default");
+    engine
+        .exec("wt-big", &["true".to_owned()], None, BTreeMap::new(), None)
+        .await
+        .expect("exec big");
+
+    let specs = engine.client().recorded_create_specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!((specs[0].1, specs[0].2), (4, 4096));
+    assert_eq!((specs[1].1, specs[1].2), (6, 6144));
 }

@@ -701,6 +701,22 @@ pub fn freeze_cow_directory(
     dst_dir: &Path,
     hide_paths: &[String],
 ) -> Result<(), WorkspaceError> {
+    freeze_cow_directory_with_excludes(src_dir, dst_dir, hide_paths, &[])
+}
+
+/// Like [`freeze_cow_directory`], and additionally omits exact repo-root-relative
+/// paths listed in `rooted_excludes` (such as `["target"]` for cross-OS builds)
+/// without affecting nested paths sharing the same basename.
+///
+/// # Errors
+///
+/// Returns an I/O error if cloning or scrubbing fails.
+pub fn freeze_cow_directory_with_excludes(
+    src_dir: &Path,
+    dst_dir: &Path,
+    hide_paths: &[String],
+    rooted_excludes: &[String],
+) -> Result<(), WorkspaceError> {
     if let Some(parent) = dst_dir.parent() {
         fs::create_dir_all(parent)?;
         if dst_dir.exists() {
@@ -716,7 +732,9 @@ pub fn freeze_cow_directory(
             let _ = fs::remove_dir_all(&staging);
         }
         if reflink_copy::reflink(src_dir, &staging).is_ok() {
-            if let Err(err) = scrub_hidden_paths(&staging, hide_paths) {
+            if let Err(err) = scrub_rooted_excludes(parent, &staging, rooted_excludes)
+                .and_then(|()| scrub_hidden_paths(&staging, hide_paths))
+            {
                 let _ = fs::remove_dir_all(&staging);
                 return Err(err);
             }
@@ -729,7 +747,53 @@ pub fn freeze_cow_directory(
     }
 
     fs::create_dir_all(dst_dir)?;
-    clone_tree_recursive(src_dir, src_dir, dst_dir, hide_paths)
+    clone_tree_recursive(src_dir, src_dir, dst_dir, hide_paths, rooted_excludes)
+}
+
+fn scrub_rooted_excludes(
+    trash_parent: &Path,
+    root: &Path,
+    rooted_excludes: &[String],
+) -> Result<(), WorkspaceError> {
+    for raw in rooted_excludes {
+        let rel = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel == ".git"
+            || rel.starts_with(".git/")
+            || rel
+                .split('/')
+                .any(|p| p == "." || p == ".." || p.is_empty())
+        {
+            continue;
+        }
+        if !all_parents_are_real_dirs(root, Path::new(rel)) {
+            continue;
+        }
+        let target = root.join(rel);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                // Evict large excluded directories (e.g. multi-GiB `target/`)
+                // into async background trash in O(1) before scrubbing.
+                remove_dir_fast(trash_parent, &target);
+            }
+            Ok(_) => fs::remove_file(&target)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+fn is_rooted_excluded(rel: &str, rooted_excludes: &[String]) -> bool {
+    rooted_excludes.iter().any(|excl| {
+        let norm = excl.trim().trim_start_matches("./").trim_end_matches('/');
+        !norm.is_empty()
+            && (rel == norm
+                || rel
+                    .strip_prefix(norm)
+                    .is_some_and(|rest| rest.starts_with('/')))
+    })
 }
 
 fn scrub_hidden_paths(root: &Path, hide_paths: &[String]) -> Result<(), WorkspaceError> {
@@ -906,6 +970,7 @@ fn clone_tree_recursive(
     cur_src: &Path,
     cur_dst: &Path,
     hide_paths: &[String],
+    rooted_excludes: &[String],
 ) -> Result<(), WorkspaceError> {
     let dir_iter = match fs::read_dir(cur_src) {
         Ok(iter) => iter,
@@ -954,7 +1019,7 @@ fn clone_tree_recursive(
             .to_string_lossy()
             .replace('\\', "/");
 
-        if is_path_hidden(&rel, hide_paths) {
+        if is_path_hidden(&rel, hide_paths) || is_rooted_excluded(&rel, rooted_excludes) {
             continue;
         }
 
@@ -968,7 +1033,7 @@ fn clone_tree_recursive(
 
         if file_type.is_dir() {
             fs::create_dir_all(&dst_path)?;
-            clone_tree_recursive(root, &src_path, &dst_path, hide_paths)?;
+            clone_tree_recursive(root, &src_path, &dst_path, hide_paths, rooted_excludes)?;
         } else if file_type.is_symlink() {
             let target = match fs::read_link(&src_path) {
                 Ok(target) => target,

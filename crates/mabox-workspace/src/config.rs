@@ -30,6 +30,14 @@ pub const DEFAULT_PUBLISH_BRANCH_PREFIX: &str = "mabox/";
 /// exec, PTY, port-forward, or background service.
 pub const DEFAULT_IDLE_EVICT_SECS: u64 = 120;
 
+/// Default guest vCPU count when neither CLI flags nor `.mabox/workspace.toml`
+/// specify one.
+pub const DEFAULT_VCPU_COUNT: u8 = 1;
+
+/// Default guest memory (MiB) when neither CLI flags nor `.mabox/workspace.toml`
+/// specify one.
+pub const DEFAULT_MEMORY_MIB: u32 = 512;
+
 /// Built-in non-overridable security defaults hidden from guests by default.
 pub const DEFAULT_HIDE_PATHS: &[&str] = &[".env", ".env.*", ".git/hooks", "*.pem", "*.key"];
 
@@ -108,6 +116,21 @@ pub struct RuntimeConfig {
     pub idle_evict_secs: u64,
     #[serde(default)]
     pub storage_backend: StorageBackend,
+    /// Optional default guest vCPU count for worktrees and `base.ext4` warmup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpu: Option<u8>,
+    /// Optional default guest memory (MiB) for worktrees and `base.ext4` warmup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+    /// Optional repo-relative paths excluded when seeding `base.ext4` from the
+    /// host (e.g. `["target"]` to skip incompatible host build artifacts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_exclude: Vec<String>,
+    /// Optional shell command run inside the Linux VM at `/mnt/base_out` (or
+    /// `/repo` during incremental `refresh-base`) to pre-warm build caches
+    /// inside `base.ext4` (e.g. `"cargo test --no-run"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_warmup_cmd: Option<String>,
 }
 
 /// Shadow mount settings under `[shadow]`.
@@ -146,6 +169,10 @@ impl Default for WorkspaceConfig {
             runtime: RuntimeConfig {
                 idle_evict_secs: DEFAULT_IDLE_EVICT_SECS,
                 storage_backend: StorageBackend::Auto,
+                vcpu: None,
+                memory_mib: None,
+                base_exclude: Vec::new(),
+                base_warmup_cmd: None,
             },
             shadow: ShadowConfig {
                 hide: DEFAULT_HIDE_PATHS.iter().map(|s| (*s).to_owned()).collect(),
@@ -195,6 +222,36 @@ impl WorkspaceConfig {
             return parsed;
         }
         self.runtime.storage_backend
+    }
+
+    /// Returns the effective default vCPU count (`[runtime].vcpu` or `1`).
+    #[must_use]
+    pub fn effective_vcpu(&self) -> u8 {
+        self.runtime.vcpu.unwrap_or(DEFAULT_VCPU_COUNT).max(1)
+    }
+
+    /// Returns the effective default memory in MiB (`[runtime].memory_mib` or `512`).
+    #[must_use]
+    pub fn effective_memory_mib(&self) -> u32 {
+        self.runtime
+            .memory_mib
+            .unwrap_or(DEFAULT_MEMORY_MIB)
+            .max(128)
+    }
+
+    /// Returns normalized, deduplicated repo-relative paths excluded from
+    /// `base.ext4` seeding (`[runtime].base_exclude`).
+    #[must_use]
+    pub fn effective_base_exclude(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in &self.runtime.base_exclude {
+            if let Ok(norm) = normalize_base_exclude_entry(raw)
+                && !out.iter().any(|existing| existing == &norm)
+            {
+                out.push(norm);
+            }
+        }
+        out
     }
 
     /// Loads `.mabox/workspace.toml` from `repo_root` if present, otherwise
@@ -303,6 +360,18 @@ pub fn render_workspace_toml(config: &WorkspaceConfig) -> String {
             "storage_backend = {}",
             toml_quote(config.runtime.storage_backend.as_str())
         );
+    }
+    if let Some(vcpu) = config.runtime.vcpu {
+        let _ = writeln!(out, "vcpu = {vcpu}");
+    }
+    if let Some(memory_mib) = config.runtime.memory_mib {
+        let _ = writeln!(out, "memory_mib = {memory_mib}");
+    }
+    if !config.runtime.base_exclude.is_empty() {
+        write_toml_string_array(&mut out, "base_exclude", &config.runtime.base_exclude);
+    }
+    if let Some(warmup_cmd) = &config.runtime.base_warmup_cmd {
+        let _ = writeln!(out, "base_warmup_cmd = {}", toml_quote(warmup_cmd));
     }
 
     let _ = writeln!(out);
@@ -469,6 +538,40 @@ pub fn parse_workspace_toml(input: &str) -> Result<WorkspaceConfig, WorkspaceErr
                 let raw = parse_toml_string(&value_buf)?;
                 config.runtime.storage_backend = StorageBackend::parse(&raw)?;
             }
+            ("runtime", "vcpu") => {
+                let parsed = value_buf.parse::<u8>().map_err(|e| {
+                    WorkspaceError::Config(format!("invalid runtime.vcpu `{value_buf}`: {e}"))
+                })?;
+                if parsed == 0 {
+                    return Err(WorkspaceError::Config(
+                        "runtime.vcpu must be >= 1".to_owned(),
+                    ));
+                }
+                config.runtime.vcpu = Some(parsed);
+            }
+            ("runtime", "memory_mib") => {
+                let parsed = value_buf.parse::<u32>().map_err(|e| {
+                    WorkspaceError::Config(format!("invalid runtime.memory_mib `{value_buf}`: {e}"))
+                })?;
+                if parsed < 128 {
+                    return Err(WorkspaceError::Config(format!(
+                        "runtime.memory_mib must be >= 128, got {parsed}"
+                    )));
+                }
+                config.runtime.memory_mib = Some(parsed);
+            }
+            ("runtime", "base_exclude") => {
+                let items = parse_toml_string_array(&value_buf)?;
+                let mut validated = Vec::with_capacity(items.len());
+                for item in &items {
+                    validated.push(normalize_base_exclude_entry(item)?);
+                }
+                config.runtime.base_exclude = validated;
+            }
+            ("runtime", "base_warmup_cmd") => {
+                let s = parse_toml_string(&value_buf)?;
+                config.runtime.base_warmup_cmd = (!s.trim().is_empty()).then_some(s);
+            }
             ("shadow", "hide") => {
                 config.shadow.hide = parse_toml_string_array(&value_buf)?;
             }
@@ -498,6 +601,41 @@ pub fn parse_workspace_toml(input: &str) -> Result<WorkspaceConfig, WorkspaceErr
     }
 
     Ok(config)
+}
+
+/// Validates and normalizes one `[runtime].base_exclude` repo-relative entry.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::Config`] if the path is empty, absolute, escapes
+/// the repository root, or targets `.git`.
+pub fn normalize_base_exclude_entry(raw: &str) -> Result<String, WorkspaceError> {
+    let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(WorkspaceError::Config(
+            "runtime.base_exclude entries cannot be empty".to_owned(),
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') {
+        return Err(WorkspaceError::Config(format!(
+            "runtime.base_exclude entry `{raw}` must be a repo-relative POSIX path"
+        )));
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return Err(WorkspaceError::Config(format!(
+            "runtime.base_exclude entry `{raw}` cannot contain `.`, `..`, or empty segments"
+        )));
+    }
+    if parts.first().copied() == Some(".git") {
+        return Err(WorkspaceError::Config(
+            "runtime.base_exclude cannot exclude `.git`".to_owned(),
+        ));
+    }
+    Ok(parts.join("/"))
 }
 
 fn strip_toml_comment(line: &str) -> &str {

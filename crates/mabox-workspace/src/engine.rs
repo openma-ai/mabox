@@ -15,16 +15,16 @@ use crate::client::{
 };
 use crate::config::{
     DEFAULT_BASE_DISK_BYTES, DEFAULT_MAX_PATCH_BYTES, SecretSpec, StorageBackend, WorkspaceConfig,
-    default_worktrees_dir, repo_id,
+    default_worktrees_dir, normalize_base_exclude_entry, repo_id,
 };
 use crate::daemon::{ensure_local_dev, is_local_endpoint};
 use crate::git::{
     HostBranchPublishResult, StageStore, StagedEntry, clone_disk_image_cow,
     create_sparse_disk_image, discover_repo_root, export_commit_delta,
     export_host_working_tree_delta, export_incremental_bundle, fetch_remote_ref,
-    freeze_cow_directory, has_ext4_superblock, host_working_tree_is_dirty,
-    publish_patch_to_host_branch, publish_patch_to_host_working_tree, remove_dir_fast,
-    resolve_commit, supports_file_reflink,
+    freeze_cow_directory, freeze_cow_directory_with_excludes, has_ext4_superblock,
+    host_working_tree_is_dirty, publish_patch_to_host_branch, publish_patch_to_host_working_tree,
+    remove_dir_fast, resolve_commit, supports_file_reflink,
 };
 use crate::patch::{PatchSummary, validate_patch};
 use crate::registry::{
@@ -47,6 +47,10 @@ pub struct InitOptions {
     pub publish_branch_prefix: Option<String>,
     pub idle_evict_secs: Option<u64>,
     pub storage_backend: Option<StorageBackend>,
+    pub vcpu: Option<u8>,
+    pub memory_mib: Option<u32>,
+    pub base_exclude: Vec<String>,
+    pub base_warmup_cmd: Option<String>,
     pub extra_hide: Vec<String>,
     pub allow_hosts: Vec<String>,
 }
@@ -94,8 +98,10 @@ pub struct ForkOptions {
     pub secrets: BTreeMap<String, SecretSpec>,
     pub extra_hide: Vec<String>,
     pub include_default_hides: bool,
-    pub vcpu_count: u8,
-    pub memory_mib: u32,
+    /// Optional explicit vCPU override (defaults to `.mabox/workspace.toml` `[runtime].vcpu`, then `1`).
+    pub vcpu_count: Option<u8>,
+    /// Optional explicit memory override in MiB (defaults to `.mabox/workspace.toml` `[runtime].memory_mib`, then `512`).
+    pub memory_mib: Option<u32>,
     pub eager: bool,
     pub initial_exec: Option<Vec<String>>,
 }
@@ -114,8 +120,8 @@ impl ForkOptions {
             secrets: BTreeMap::new(),
             extra_hide: Vec::new(),
             include_default_hides: true,
-            vcpu_count: 1,
-            memory_mib: 512,
+            vcpu_count: None,
+            memory_mib: None,
             eager: false,
             initial_exec: None,
         }
@@ -339,6 +345,31 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         if let Some(backend) = opts.storage_backend {
             config.runtime.storage_backend = backend;
         }
+        if let Some(vcpu) = opts.vcpu {
+            if vcpu == 0 {
+                return Err(WorkspaceError::Config(
+                    "runtime.vcpu must be >= 1".to_owned(),
+                ));
+            }
+            config.runtime.vcpu = Some(vcpu);
+        }
+        if let Some(memory_mib) = opts.memory_mib {
+            if memory_mib < 128 {
+                return Err(WorkspaceError::Config(format!(
+                    "runtime.memory_mib must be >= 128, got {memory_mib}"
+                )));
+            }
+            config.runtime.memory_mib = Some(memory_mib);
+        }
+        for raw_exclude in opts.base_exclude {
+            let norm = normalize_base_exclude_entry(&raw_exclude)?;
+            if !config.runtime.base_exclude.contains(&norm) {
+                config.runtime.base_exclude.push(norm);
+            }
+        }
+        if let Some(warmup) = opts.base_warmup_cmd {
+            config.runtime.base_warmup_cmd = (!warmup.trim().is_empty()).then_some(warmup);
+        }
         if !opts.extra_hide.is_empty() {
             config.shadow.hide = config.effective_hide_paths(true, &opts.extra_hide);
         }
@@ -446,6 +477,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     mount_path: parent.mount_path.clone(),
                     mode: parent.mode,
                     template: opts.template.clone().or(parent.template.clone()),
+                    vcpu_count: opts.vcpu_count.or(parent.vcpu_count),
+                    memory_mib: opts.memory_mib.or(parent.memory_mib),
                     frozen_lowerdir: child_lower,
                     disk_image: child_disk,
                     host_delta_patch: child_host_delta,
@@ -518,6 +551,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     mount_path: parent.mount_path.clone(),
                     mode: parent.mode,
                     template: opts.template.clone().or(parent.template.clone()),
+                    vcpu_count: opts.vcpu_count.or(parent.vcpu_count),
+                    memory_mib: opts.memory_mib.or(parent.memory_mib),
                     frozen_lowerdir: parent.frozen_lowerdir.clone(),
                     disk_image: None,
                     host_delta_patch: None,
@@ -538,12 +573,20 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
 
             let mut initial_exec_output = None;
             if opts.eager || opts.initial_exec.is_some() {
+                let effective_vcpu = opts
+                    .vcpu_count
+                    .or(child.vcpu_count)
+                    .unwrap_or_else(|| config.effective_vcpu());
+                let effective_mem = opts
+                    .memory_mib
+                    .or(child.memory_mib)
+                    .unwrap_or_else(|| config.effective_memory_mib());
                 child = self
                     .materialize_worktree_with_options(
                         &opts.name,
                         &merged_secrets,
-                        opts.vcpu_count,
-                        opts.memory_mib,
+                        effective_vcpu,
+                        effective_mem,
                     )
                     .await?;
             }
@@ -604,12 +647,16 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 // only when `base_commit` is newer than `base.ext4`. When `base.ext4`
                 // has not been built yet, keep `fork` zero-VM and build `base.ext4`
                 // lazily on first `exec` (or eagerly via `wt refresh-base` / `--eager`).
+                let effective_exclude = config.effective_base_exclude();
                 let ready_base = if base_disk_path.is_file()
                     && has_ext4_superblock(&base_disk_path)
                     && let Ok(Some(meta)) = BaseDiskMeta::load(&base_meta_path)
                     && hide_paths_covered(&meta.hide_paths, &effective_hide)
+                    && meta.base_exclude == effective_exclude
                 {
-                    if meta.contains_commit(&base_commit) {
+                    if meta.contains_commit(&base_commit)
+                        && meta.warmup_cmd == config.runtime.base_warmup_cmd
+                    {
                         Some((base_disk_path, meta))
                     } else {
                         self.try_prepare_base_disk(
@@ -673,6 +720,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     mount_path: config.workdir.clone(),
                     mode: WorktreeMode::LocalBlock,
                     template: selected_template.clone(),
+                    vcpu_count: opts.vcpu_count,
+                    memory_mib: opts.memory_mib,
                     frozen_lowerdir: None,
                     disk_image,
                     host_delta_patch,
@@ -688,7 +737,13 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 }
             } else {
                 let frozen_lowerdir = self.project_dir().join("bases").join(&opts.name);
-                freeze_cow_directory(&self.settings.repo_root, &frozen_lowerdir, &effective_hide)?;
+                let effective_exclude = config.effective_base_exclude();
+                freeze_cow_directory_with_excludes(
+                    &self.settings.repo_root,
+                    &frozen_lowerdir,
+                    &effective_hide,
+                    &effective_exclude,
+                )?;
 
                 // When branching from an explicit Git ref (e.g. `origin/main` or `HEAD`),
                 // reset ONLY tracked files inside the private frozen CoW directory while
@@ -708,6 +763,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     mount_path: config.workdir.clone(),
                     mode: WorktreeMode::LocalShadow,
                     template: selected_template.clone(),
+                    vcpu_count: opts.vcpu_count,
+                    memory_mib: opts.memory_mib,
                     frozen_lowerdir: Some(frozen_lowerdir),
                     disk_image: None,
                     host_delta_patch: None,
@@ -742,11 +799,15 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             }
 
             let final_record = if must_materialize {
+                let effective_vcpu = opts.vcpu_count.unwrap_or_else(|| config.effective_vcpu());
+                let effective_mem = opts
+                    .memory_mib
+                    .unwrap_or_else(|| config.effective_memory_mib());
                 self.materialize_worktree_with_options(
                     &opts.name,
                     &merged_secrets,
-                    opts.vcpu_count,
-                    opts.memory_mib,
+                    effective_vcpu,
+                    effective_mem,
                 )
                 .await?
             } else {
@@ -769,6 +830,10 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
 
         // Cloud template mode: boot remote sandbox from ADR-011 Template and
         // inject any host delta cleanly.
+        let effective_vcpu = opts.vcpu_count.unwrap_or_else(|| config.effective_vcpu());
+        let effective_mem = opts
+            .memory_mib
+            .unwrap_or_else(|| config.effective_memory_mib());
         let sandbox_id = self.make_sandbox_id(&opts.name);
         let secret_bindings = to_secret_bindings(&merged_secrets);
         let _ = self
@@ -778,8 +843,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 sandbox_id: sandbox_id.clone(),
                 template: selected_template.clone(),
                 image_ref: "/rootfs.ext4".to_owned(),
-                vcpu_count: opts.vcpu_count,
-                memory_mib: opts.memory_mib,
+                vcpu_count: effective_vcpu,
+                memory_mib: effective_mem,
                 mounts: Vec::new(),
                 allowed_hosts: allow_hosts.clone(),
                 allow_private_ips: config.network.allow_private_ips,
@@ -856,6 +921,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             mount_path: config.workdir.clone(),
             mode: WorktreeMode::CloudTemplate,
             template: selected_template,
+            vcpu_count: opts.vcpu_count,
+            memory_mib: opts.memory_mib,
             frozen_lowerdir: None,
             disk_image: None,
             host_delta_patch: None,
@@ -973,18 +1040,23 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         name: &str,
         ensure_running: bool,
     ) -> Result<WorktreeRecord, WorkspaceError> {
-        if ensure_running {
-            let config = self.load_config()?;
-            return self
-                .materialize_worktree_with_options(name, &config.secrets, 1, 512)
-                .await;
-        }
         let registry = self.load_registry()?;
-        registry
+        let record = registry
             .worktrees
             .get(name)
             .cloned()
-            .ok_or_else(|| WorkspaceError::NotFound(name.to_owned()))
+            .ok_or_else(|| WorkspaceError::NotFound(name.to_owned()))?;
+        if ensure_running {
+            let config = self.load_config()?;
+            let vcpu = record.vcpu_count.unwrap_or_else(|| config.effective_vcpu());
+            let mem = record
+                .memory_mib
+                .unwrap_or_else(|| config.effective_memory_mib());
+            return self
+                .materialize_worktree_with_options(name, &config.secrets, vcpu, mem)
+                .await;
+        }
+        Ok(record)
     }
 
     /// Executes a command inside worktree `name`, transparently materializing
@@ -2066,12 +2138,14 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         fs::create_dir_all(&base_dir)?;
         let _lock = acquire_base_disk_lock(&base_dir.join("base.lock"))?;
 
+        let effective_exclude = config.effective_base_exclude();
         let existing = if !force_rebuild
             && base_disk.is_file()
             && has_ext4_superblock(&base_disk)
             && let Ok(Some(meta)) = BaseDiskMeta::load(&base_meta_path)
             && meta.disk_size_bytes == DEFAULT_BASE_DISK_BYTES
             && hide_paths_covered(&meta.hide_paths, hide_paths)
+            && meta.base_exclude == effective_exclude
         {
             Some(meta)
         } else {
@@ -2079,7 +2153,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         };
 
         if let Some(mut meta) = existing {
+            let warmup_stale = meta.warmup_cmd != config.runtime.base_warmup_cmd;
             if meta.contains_commit(target_commit)
+                && !warmup_stale
                 && (!advance_checked_out || meta.checked_out_commit == target_commit)
             {
                 return Ok(Some((base_disk, meta, false, false)));
@@ -2093,7 +2169,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     &mut meta,
                     target_ref,
                     target_commit,
-                    advance_checked_out,
+                    advance_checked_out || warmup_stale,
                 )
                 .await?;
             return Ok(Some((base_disk, meta, false, updated)));
@@ -2139,9 +2215,16 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let clean_src = base_dir.join(format!("clean-src-{pid}-{seq}"));
         let staging_disk = base_dir.join(format!("base.staging-{pid}-{seq}.ext4"));
 
-        freeze_cow_directory(&self.settings.repo_root, &clean_src, hide_paths)?;
+        let effective_exclude = config.effective_base_exclude();
+        freeze_cow_directory_with_excludes(
+            &self.settings.repo_root,
+            &clean_src,
+            hide_paths,
+            &effective_exclude,
+        )?;
         create_sparse_disk_image(&staging_disk, DEFAULT_BASE_DISK_BYTES)?;
 
+        let has_warmup = config.runtime.base_warmup_cmd.is_some();
         let builder_sb_id = self.make_sandbox_id("base-init");
         let mounts = vec![
             WorkspaceMountSpec {
@@ -2171,13 +2254,21 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 sandbox_id: builder_sb_id.clone(),
                 template: config.template.clone(),
                 image_ref: "/rootfs.ext4".to_owned(),
-                vcpu_count: 1,
-                memory_mib: 512,
+                vcpu_count: config.effective_vcpu(),
+                memory_mib: config.effective_memory_mib(),
                 mounts,
-                allowed_hosts: Vec::new(),
-                allow_private_ips: false,
-                secrets: Vec::new(),
-                idle_evict_secs: 60,
+                allowed_hosts: if has_warmup {
+                    config.network.allow_hosts.clone()
+                } else {
+                    Vec::new()
+                },
+                allow_private_ips: has_warmup && config.network.allow_private_ips,
+                secrets: if has_warmup {
+                    to_secret_bindings(&config.secrets)
+                } else {
+                    Vec::new()
+                },
+                idle_evict_secs: if has_warmup { 1800 } else { 60 },
             })
             .await;
 
@@ -2198,6 +2289,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             "MABOX_INDEX_SECS".to_owned(),
             host_secs.saturating_sub(1).to_string(),
         );
+        if let Some(warmup_cmd) = &config.runtime.base_warmup_cmd {
+            env.insert("MABOX_BASE_WARMUP_CMD".to_owned(), warmup_cmd.clone());
+        }
         let script = concat!(
             "set -e; ",
             "if ! command -v git >/dev/null 2>&1; then echo 'MABOX_GUEST_MISSING_GIT' >&2; exit 127; fi; ",
@@ -2220,6 +2314,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             "  git -c safe.directory='*' config core.fsync none; ",
             "  git -c safe.directory='*' config gc.auto 0; ",
             "  git -c safe.directory='*' config maintenance.auto false; ",
+            "fi; ",
+            "if [ -n \"$MABOX_BASE_WARMUP_CMD\" ]; then ",
+            "  /bin/sh -lc \"$MABOX_BASE_WARMUP_CMD\"; ",
+            "fi; ",
+            "if [ -d .git ]; then ",
             // Advance clock strictly past all copied file mtimes (and <= host - 1s
             // when copy finishes within 118s), eliminating Racy-Git re-hashing on
             // the very first `git status` / `wt step` even for 10k+ file repos!
@@ -2242,7 +2341,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 command: vec!["/bin/sh".to_owned(), "-lc".to_owned(), script.to_owned()],
                 cwd: Some("/".to_owned()),
                 env,
-                timeout_ms: Some(120_000),
+                timeout_ms: Some(if has_warmup { 1_800_000 } else { 120_000 }),
             })
             .await;
 
@@ -2287,6 +2386,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             checked_out_commit: base_commit.to_owned(),
             synced_commits: vec![base_commit.to_owned()],
             hide_paths: hide_paths.to_vec(),
+            base_exclude: effective_exclude,
+            warmup_cmd: config.runtime.base_warmup_cmd.clone(),
             disk_size_bytes: DEFAULT_BASE_DISK_BYTES,
             updated_at_unix_ms: unix_now_ms(),
         };
@@ -2333,6 +2434,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let staging_disk = base_dir.join(format!("base.staging-{pid}-{seq}.ext4"));
         clone_disk_image_cow(base_disk, &staging_disk)?;
 
+        let run_warmup = advance_checked_out && config.runtime.base_warmup_cmd.is_some();
         let sync_sb_id = self.make_sandbox_id("base-sync");
         let mounts = vec![WorkspaceMountSpec {
             name: "base".to_owned(),
@@ -2351,13 +2453,21 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 sandbox_id: sync_sb_id.clone(),
                 template: config.template.clone(),
                 image_ref: "/rootfs.ext4".to_owned(),
-                vcpu_count: 1,
-                memory_mib: 512,
+                vcpu_count: config.effective_vcpu(),
+                memory_mib: config.effective_memory_mib(),
                 mounts,
-                allowed_hosts: Vec::new(),
-                allow_private_ips: false,
-                secrets: Vec::new(),
-                idle_evict_secs: 60,
+                allowed_hosts: if run_warmup {
+                    config.network.allow_hosts.clone()
+                } else {
+                    Vec::new()
+                },
+                allow_private_ips: run_warmup && config.network.allow_private_ips,
+                secrets: if run_warmup {
+                    to_secret_bindings(&config.secrets)
+                } else {
+                    Vec::new()
+                },
+                idle_evict_secs: if run_warmup { 1800 } else { 60 },
             })
             .await;
         if let Err(err) = create_res {
@@ -2403,6 +2513,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     format!("refs/remotes/{target_ref}"),
                 );
             }
+            if run_warmup && let Some(warmup_cmd) = &config.runtime.base_warmup_cmd {
+                env.insert("MABOX_BASE_WARMUP_CMD".to_owned(), warmup_cmd.clone());
+            }
             let script = concat!(
                 "set -e; ",
                 "cd /repo; ",
@@ -2417,6 +2530,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 "  date -u -s \"@$MABOX_FILE_SECS\" >/dev/null 2>&1 || true; ",
                 "  git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none reset --hard --quiet \"$MABOX_TARGET_COMMIT\"; ",
                 "  git -c safe.directory='*' -c core.hooksPath=/dev/null clean -fd --quiet; ",
+                "  if [ -n \"$MABOX_BASE_WARMUP_CMD\" ]; then ",
+                "    /bin/sh -lc \"$MABOX_BASE_WARMUP_CMD\"; ",
+                "  fi; ",
                 "  cur_s=$(date -u +%s); target_s=$MABOX_INDEX_SECS; [ \"$cur_s\" -ge \"$target_s\" ] && target_s=$((cur_s + 2)); ",
                 "  date -u -s \"@$target_s\" >/dev/null 2>&1 || true; ",
                 "  git -c safe.directory='*' -c core.hooksPath=/dev/null update-index -q --refresh >/dev/null 2>&1 || true; ",
@@ -2435,7 +2551,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     command: vec!["/bin/sh".to_owned(), "-lc".to_owned(), script.to_owned()],
                     cwd: Some("/".to_owned()),
                     env,
-                    timeout_ms: Some(120_000),
+                    timeout_ms: Some(if run_warmup { 1_800_000 } else { 120_000 }),
                 })
                 .await?;
             if out.exit_code != 0 {
@@ -2463,6 +2579,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         meta.record_commit(target_commit);
         if advance_checked_out {
             target_commit.clone_into(&mut meta.checked_out_commit);
+            meta.warmup_cmd.clone_from(&config.runtime.base_warmup_cmd);
         }
         meta.updated_at_unix_ms = unix_now_ms();
         meta.save(base_meta_path)?;
@@ -2566,10 +2683,12 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     .then(|| record.base_commit.clone());
             } else {
                 let frozen_lowerdir = self.project_dir().join("bases").join(name);
-                freeze_cow_directory(
+                let effective_exclude = config.effective_base_exclude();
+                freeze_cow_directory_with_excludes(
                     &self.settings.repo_root,
                     &frozen_lowerdir,
                     &record.hide_paths,
+                    &effective_exclude,
                 )?;
                 if record.base_spec != "working-tree" {
                     reset_frozen_dir_to_commit(&frozen_lowerdir, &record.base_commit)?;

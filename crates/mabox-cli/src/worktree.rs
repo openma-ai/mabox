@@ -800,6 +800,27 @@ async fn cmd_wt_init(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
                 opts.storage_backend =
                     Some(StorageBackend::parse(&raw).map_err(|e| e.to_string())?);
             }
+            "--vcpu" => {
+                let raw = take_value(args, &mut i, "--vcpu")?;
+                opts.vcpu = Some(
+                    raw.parse::<u8>()
+                        .map_err(|e| format!("invalid --vcpu: {e}"))?,
+                );
+            }
+            "--memory" => {
+                let raw = take_value(args, &mut i, "--memory")?;
+                opts.memory_mib = Some(
+                    raw.parse::<u32>()
+                        .map_err(|e| format!("invalid --memory: {e}"))?,
+                );
+            }
+            "--base-exclude" => {
+                opts.base_exclude
+                    .push(take_value(args, &mut i, "--base-exclude")?);
+            }
+            "--base-warmup" => {
+                opts.base_warmup_cmd = Some(take_value(args, &mut i, "--base-warmup")?);
+            }
             "--prepare-base" => {
                 prepare_base = true;
                 i += 1;
@@ -915,15 +936,17 @@ async fn cmd_wt_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCo
             }
             "--vcpu" => {
                 let raw = take_value(args, &mut i, "--vcpu")?;
-                opts.vcpu_count = raw
-                    .parse::<u8>()
-                    .map_err(|e| format!("invalid --vcpu: {e}"))?;
+                opts.vcpu_count = Some(
+                    raw.parse::<u8>()
+                        .map_err(|e| format!("invalid --vcpu: {e}"))?,
+                );
             }
             "--memory" => {
                 let raw = take_value(args, &mut i, "--memory")?;
-                opts.memory_mib = raw
-                    .parse::<u32>()
-                    .map_err(|e| format!("invalid --memory: {e}"))?;
+                opts.memory_mib = Some(
+                    raw.parse::<u32>()
+                        .map_err(|e| format!("invalid --memory: {e}"))?,
+                );
             }
             "--eager" => {
                 opts.eager = true;

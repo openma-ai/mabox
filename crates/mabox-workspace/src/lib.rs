@@ -24,10 +24,10 @@ pub use client::{
 };
 pub use config::{
     DEFAULT_BASE_DISK_BYTES, DEFAULT_BASE_SPEC, DEFAULT_HIDE_PATHS, DEFAULT_IDLE_EVICT_SECS,
-    DEFAULT_MAX_PATCH_BYTES, DEFAULT_PUBLISH_BRANCH_PREFIX, DEFAULT_WORKDIR, NetworkConfig,
-    RuntimeConfig, SecretSpec, ShadowConfig, StorageBackend, WORKSPACE_CONFIG_REL_PATH,
-    WorkspaceConfig, default_mabox_home, default_worktrees_dir, parse_workspace_toml,
-    render_workspace_toml, repo_id,
+    DEFAULT_MAX_PATCH_BYTES, DEFAULT_MEMORY_MIB, DEFAULT_PUBLISH_BRANCH_PREFIX, DEFAULT_VCPU_COUNT,
+    DEFAULT_WORKDIR, NetworkConfig, RuntimeConfig, SecretSpec, ShadowConfig, StorageBackend,
+    WORKSPACE_CONFIG_REL_PATH, WorkspaceConfig, default_mabox_home, default_worktrees_dir,
+    normalize_base_exclude_entry, parse_workspace_toml, render_workspace_toml, repo_id,
 };
 pub use daemon::{
     DEFAULT_AUTO_DEV_IDLE_EXIT_SECS, ensure_local_dev, is_local_endpoint, local_bind_addr,
@@ -41,9 +41,9 @@ pub use git::{
     HostBranchPublishResult, StageStore, StagedEntry, clone_disk_image_cow,
     create_sparse_disk_image, discover_repo_root, export_commit_delta,
     export_host_working_tree_delta, export_incremental_bundle, fetch_remote_ref,
-    freeze_cow_directory, has_ext4_superblock, host_working_tree_is_dirty, is_commit_ancestor,
-    publish_patch_to_host_branch, publish_patch_to_host_working_tree, resolve_commit,
-    supports_file_reflink,
+    freeze_cow_directory, freeze_cow_directory_with_excludes, has_ext4_superblock,
+    host_working_tree_is_dirty, is_commit_ancestor, publish_patch_to_host_branch,
+    publish_patch_to_host_working_tree, resolve_commit, supports_file_reflink,
 };
 pub use patch::{
     PatchSummary, is_path_hidden, validate_patch, validate_repo_relative_path,

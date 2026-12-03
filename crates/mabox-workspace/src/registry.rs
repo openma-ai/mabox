@@ -53,6 +53,12 @@ pub struct BaseDiskMeta {
     /// Effective `hide_paths` stripped when `base.ext4` was built.
     #[serde(default)]
     pub hide_paths: Vec<String>,
+    /// Normalized `[runtime].base_exclude` entries skipped when `base.ext4` was built.
+    #[serde(default)]
+    pub base_exclude: Vec<String>,
+    /// `[runtime].base_warmup_cmd` last executed inside `base.ext4` (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_cmd: Option<String>,
     /// Logical disk size in bytes.
     #[serde(default)]
     pub disk_size_bytes: u64,
@@ -144,6 +150,12 @@ pub struct WorktreeRecord {
     pub mode: WorktreeMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// Optional explicit vCPU override persisted from `wt fork --vcpu`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpu_count: Option<u8>,
+    /// Optional explicit memory override persisted from `wt fork --memory`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_lowerdir: Option<PathBuf>,
     /// Per-worktree `CoW`-cloned `ext4` disk image when `mode == WorktreeMode::LocalBlock`.

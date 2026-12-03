@@ -81,6 +81,8 @@ export interface WorkspaceProjectOptions {
   defaultBase?: string;
   publishBranchPrefix?: string;
   idleEvictSecs?: number;
+  vcpuCount?: number;
+  memoryMib?: number;
   hide?: string[];
   allowHosts?: string[];
   allowPrivateIps?: boolean;
@@ -600,6 +602,8 @@ export class WorkspaceProject {
   readonly defaultBase: string;
   readonly publishBranchPrefix: string;
   readonly idleEvictSecs: number;
+  readonly vcpuCount?: number;
+  readonly memoryMib?: number;
   readonly template?: string;
   readonly testCmd?: string;
   readonly hidePaths: string[];
@@ -616,6 +620,8 @@ export class WorkspaceProject {
     this.defaultBase = opts.defaultBase ?? "working-tree";
     this.publishBranchPrefix = opts.publishBranchPrefix ?? "mabox/";
     this.idleEvictSecs = opts.idleEvictSecs ?? 120;
+    this.vcpuCount = opts.vcpuCount;
+    this.memoryMib = opts.memoryMib;
     this.template = opts.template;
     this.testCmd = opts.testCmd;
     this.hidePaths = mergeHidePaths(true, opts.hide ?? []);
@@ -717,8 +723,8 @@ export class WorkspaceProject {
       tenant: this.tenant,
       sandboxId: this.#makeSandboxId(name),
       template: options.template ?? this.template,
-      vcpuCount: options.vcpuCount ?? 1,
-      memoryMib: options.memoryMib ?? 512,
+      vcpuCount: options.vcpuCount ?? this.vcpuCount ?? 1,
+      memoryMib: options.memoryMib ?? this.memoryMib ?? 512,
       network,
       secrets: mergedSecrets,
       mounts,

@@ -1806,12 +1806,14 @@ fn print_template_help() {
 
 USAGE
   mabox template build <ID> --from <OCI_IMAGE> [OPTIONS]
+  mabox template build [ID] --preset <rust|node|python> [OPTIONS]
   mabox template ls [--tenant TENANT]
   mabox template inspect <ID>
   mabox template rm <ID>
 
 BUILD OPTIONS
   --from IMAGE              OCI image (e.g. python:3.12-slim, ghcr.io/org/app:v1, oci-layout:///path)
+  --preset NAME             Built-in dev preset (`rust`, `node`, `python`) with git + e2fsprogs + toolchain
   --alias NAME              Optional human-friendly alias
   --run CMD                 Run a shell step inside the isolated build VM (repeatable)
   -e, --env KEY=VALUE       Persist default runtime env var on template (repeatable)
@@ -1834,17 +1836,82 @@ BUILD OPTIONS
     );
 }
 
+struct TemplatePresetDefaults {
+    default_id: &'static str,
+    base_image: &'static str,
+    vcpu_count: u8,
+    memory_mib: u32,
+    disk_size_mib: u32,
+    build_hosts: &'static [&'static str],
+    env: &'static [(&'static str, &'static str)],
+    setup_cmd: &'static str,
+}
+
+fn resolve_template_preset(name: &str) -> Result<TemplatePresetDefaults, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "rust" | "rust-dev" => Ok(TemplatePresetDefaults {
+            default_id: "rust-dev",
+            base_image: "rust:1.100-slim",
+            vcpu_count: 4,
+            memory_mib: 4096,
+            disk_size_mib: 8192,
+            build_hosts: &["deb.debian.org", "security.debian.org"],
+            env: &[
+                ("CARGO_HOME", "/usr/local/cargo"),
+                ("RUSTUP_HOME", "/usr/local/rustup"),
+                ("DEBIAN_FRONTEND", "noninteractive"),
+            ],
+            setup_cmd: "apt-get update && apt-get install -y --no-install-recommends git e2fsprogs pkg-config libssl-dev clang lld ca-certificates && rm -rf /var/lib/apt/lists/*",
+        }),
+        "node" | "node-dev" => Ok(TemplatePresetDefaults {
+            default_id: "node-dev",
+            base_image: "node:22-bookworm-slim",
+            vcpu_count: 2,
+            memory_mib: 2048,
+            disk_size_mib: 4096,
+            build_hosts: &["deb.debian.org", "security.debian.org"],
+            env: &[("DEBIAN_FRONTEND", "noninteractive")],
+            setup_cmd: "apt-get update && apt-get install -y --no-install-recommends git e2fsprogs ca-certificates && rm -rf /var/lib/apt/lists/*",
+        }),
+        "python" | "python-dev" => Ok(TemplatePresetDefaults {
+            default_id: "python-dev",
+            base_image: "python:3.12-slim",
+            vcpu_count: 2,
+            memory_mib: 2048,
+            disk_size_mib: 4096,
+            build_hosts: &["deb.debian.org", "security.debian.org"],
+            env: &[("DEBIAN_FRONTEND", "noninteractive")],
+            setup_cmd: "apt-get update && apt-get install -y --no-install-recommends git e2fsprogs build-essential ca-certificates && rm -rf /var/lib/apt/lists/*",
+        }),
+        other => Err(format!(
+            "unknown --preset {other:?}; expected one of: rust, node, python"
+        )),
+    }
+}
+
+struct ParsedTemplateBuild {
+    template_id: String,
+    alias: Option<String>,
+    spec: TemplateSpec,
+    timeout_ms: u64,
+    wait_for_ready: bool,
+}
+
 #[allow(clippy::too_many_lines)]
-async fn cmd_template_build(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+fn parse_template_build_args(
+    globals: &mut GlobalOpts,
+    args: &[String],
+) -> Result<ParsedTemplateBuild, String> {
     let mut template_id: Option<String> = None;
     let mut base_image: Option<String> = None;
+    let mut preset_name: Option<String> = None;
     let mut alias: Option<String> = None;
     let mut steps: Vec<TemplateBuildStep> = Vec::new();
     let mut env_acc: BTreeMap<String, String> = BTreeMap::new();
     let mut build_hosts: Vec<String> = Vec::new();
     let mut registry_auth_ref: Option<String> = None;
-    let mut vcpu_count: u8 = 1;
-    let mut memory_mib: u32 = 512;
+    let mut vcpu_count: Option<u8> = None;
+    let mut memory_mib: Option<u32> = None;
     let mut disk_size_mib: Option<u32> = None;
     let mut arch = if cfg!(target_arch = "aarch64") {
         "arm64".to_owned()
@@ -1871,6 +1938,9 @@ async fn cmd_template_build(globals: &mut GlobalOpts, args: &[String]) -> Result
             }
             "--from" | "--image" => {
                 base_image = Some(take_value(args, &mut i, "--from")?);
+            }
+            "--preset" => {
+                preset_name = Some(take_value(args, &mut i, "--preset")?);
             }
             "--alias" => alias = Some(take_value(args, &mut i, "--alias")?),
             "--run" => {
@@ -1928,15 +1998,17 @@ async fn cmd_template_build(globals: &mut GlobalOpts, args: &[String]) -> Result
             }
             "--vcpu" => {
                 let raw = take_value(args, &mut i, "--vcpu")?;
-                vcpu_count = raw
-                    .parse::<u8>()
-                    .map_err(|e| format!("invalid --vcpu: {e}"))?;
+                vcpu_count = Some(
+                    raw.parse::<u8>()
+                        .map_err(|e| format!("invalid --vcpu: {e}"))?,
+                );
             }
             "--memory" => {
                 let raw = take_value(args, &mut i, "--memory")?;
-                memory_mib = raw
-                    .parse::<u32>()
-                    .map_err(|e| format!("invalid --memory: {e}"))?;
+                memory_mib = Some(
+                    raw.parse::<u32>()
+                        .map_err(|e| format!("invalid --memory: {e}"))?,
+                );
             }
             "--disk-mib" => {
                 let raw = take_value(args, &mut i, "--disk-mib")?;
@@ -1974,11 +2046,53 @@ async fn cmd_template_build(globals: &mut GlobalOpts, args: &[String]) -> Result
         }
     }
 
+    let preset = match preset_name.as_deref() {
+        Some(name) => Some(resolve_template_preset(name)?),
+        None => None,
+    };
+
+    if let Some(p) = &preset {
+        if template_id.is_none() {
+            template_id = Some(p.default_id.to_owned());
+        }
+        if base_image.is_none() {
+            base_image = Some(p.base_image.to_owned());
+        }
+        if vcpu_count.is_none() {
+            vcpu_count = Some(p.vcpu_count);
+        }
+        if memory_mib.is_none() {
+            memory_mib = Some(p.memory_mib);
+        }
+        if disk_size_mib.is_none() {
+            disk_size_mib = Some(p.disk_size_mib);
+        }
+        for host in p.build_hosts {
+            if !build_hosts.iter().any(|h| h == host) {
+                build_hosts.push((*host).to_owned());
+            }
+        }
+        for &(k, v) in p.env {
+            env_acc.entry(k.to_owned()).or_insert_with(|| v.to_owned());
+        }
+        steps.insert(
+            0,
+            TemplateBuildStep::Run {
+                cmd: p.setup_cmd.to_owned(),
+                cwd: None,
+                env: BTreeMap::new(),
+            },
+        );
+    }
+
     let template_id = template_id.ok_or_else(|| {
-        "usage: mabox template build <ID> --from <OCI_IMAGE> [OPTIONS]".to_owned()
+        "usage: mabox template build <ID> --from <OCI_IMAGE> [OPTIONS] (or --preset rust|node|python)"
+            .to_owned()
     })?;
-    let base_image = base_image
-        .ok_or_else(|| "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim)".to_owned())?;
+    let base_image = base_image.ok_or_else(|| {
+        "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim) or --preset <rust|node|python>"
+            .to_owned()
+    })?;
 
     if !env_acc.is_empty() {
         steps.insert(0, TemplateBuildStep::Env { vars: env_acc });
@@ -1993,8 +2107,8 @@ async fn cmd_template_build(globals: &mut GlobalOpts, args: &[String]) -> Result
     let spec = TemplateSpec {
         base_image,
         steps,
-        vcpu_count,
-        memory_mib,
+        vcpu_count: vcpu_count.unwrap_or(1),
+        memory_mib: memory_mib.unwrap_or(512),
         disk_size_mib,
         arch,
         pool,
@@ -2003,6 +2117,24 @@ async fn cmd_template_build(globals: &mut GlobalOpts, args: &[String]) -> Result
         bake_snapshot,
         profile,
     };
+
+    Ok(ParsedTemplateBuild {
+        template_id,
+        alias,
+        spec,
+        timeout_ms,
+        wait_for_ready,
+    })
+}
+
+async fn cmd_template_build(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let ParsedTemplateBuild {
+        template_id,
+        alias,
+        spec,
+        timeout_ms,
+        wait_for_ready,
+    } = parse_template_build_args(globals, args)?;
 
     let client = globals.client()?;
     let mut payload = json!({
@@ -3639,5 +3771,57 @@ mod tests {
         assert_eq!(parsed.description, "CI template builder");
         assert_eq!(parsed.expires_in_secs, Some(3600));
         assert!(globals.json_output);
+    }
+
+    #[test]
+    fn parses_template_build_preset_defaults_and_overrides() {
+        let mut globals = GlobalOpts::from_env();
+        let default_rust =
+            parse_template_build_args(&mut globals, &["--preset".to_owned(), "rust".to_owned()])
+                .expect("rust preset");
+        assert_eq!(default_rust.template_id, "rust-dev");
+        assert_eq!(default_rust.spec.base_image, "rust:1.100-slim");
+        assert_eq!(default_rust.spec.vcpu_count, 4);
+        assert_eq!(default_rust.spec.memory_mib, 4096);
+        assert_eq!(default_rust.spec.disk_size_mib, Some(8192));
+        assert!(
+            default_rust
+                .spec
+                .build_network_allowed_hosts
+                .iter()
+                .any(|h| h == "deb.debian.org")
+        );
+        assert!(default_rust.spec.steps.iter().any(|step| matches!(
+            step,
+            TemplateBuildStep::Run { cmd, .. } if cmd.contains("e2fsprogs") && cmd.contains("lld")
+        )));
+
+        let custom_rust = parse_template_build_args(
+            &mut globals,
+            &[
+                "mabox-rust".to_owned(),
+                "--preset".to_owned(),
+                "rust".to_owned(),
+                "--vcpu".to_owned(),
+                "8".to_owned(),
+                "--memory".to_owned(),
+                "8192".to_owned(),
+                "--run".to_owned(),
+                "cargo install sccache".to_owned(),
+            ],
+        )
+        .expect("custom rust preset");
+        assert_eq!(custom_rust.template_id, "mabox-rust");
+        assert_eq!(custom_rust.spec.vcpu_count, 8);
+        assert_eq!(custom_rust.spec.memory_mib, 8192);
+        assert!(custom_rust.spec.steps.iter().any(|step| matches!(
+            step,
+            TemplateBuildStep::Run { cmd, .. } if cmd == "cargo install sccache"
+        )));
+
+        assert!(
+            parse_template_build_args(&mut globals, &["--preset".to_owned(), "bogus".to_owned()])
+                .is_err()
+        );
     }
 }

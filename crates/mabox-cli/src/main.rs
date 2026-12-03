@@ -1806,14 +1806,14 @@ fn print_template_help() {
 
 USAGE
   mabox template build <ID> --from <OCI_IMAGE> [OPTIONS]
-  mabox template build [ID] --preset <rust|node|python> [OPTIONS]
+  mabox template build [ID] --preset <rust|node|electron|python> [OPTIONS]
   mabox template ls [--tenant TENANT]
   mabox template inspect <ID>
   mabox template rm <ID>
 
 BUILD OPTIONS
   --from IMAGE              OCI image (e.g. python:3.12-slim, ghcr.io/org/app:v1, oci-layout:///path)
-  --preset NAME             Built-in dev preset (`rust`, `node`, `python`) with git + e2fsprogs + toolchain
+  --preset NAME             Built-in dev preset (`rust`, `node`, `electron`, `python`) with git + e2fsprogs + toolchain
   --alias NAME              Optional human-friendly alias
   --run CMD                 Run a shell step inside the isolated build VM (repeatable)
   -e, --env KEY=VALUE       Persist default runtime env var on template (repeatable)
@@ -1871,7 +1871,26 @@ fn resolve_template_preset(name: &str) -> Result<TemplatePresetDefaults, String>
             disk_size_mib: 4096,
             build_hosts: &["deb.debian.org", "security.debian.org"],
             env: &[("DEBIAN_FRONTEND", "noninteractive")],
-            setup_cmd: "apt-get update && apt-get install -y --no-install-recommends git e2fsprogs ca-certificates && rm -rf /var/lib/apt/lists/*",
+            setup_cmd: "apt-get update && apt-get install -y --no-install-recommends git e2fsprogs ca-certificates && rm -rf /var/lib/apt/lists/* && (corepack enable || true)",
+        }),
+        "electron" | "electron-dev" => Ok(TemplatePresetDefaults {
+            default_id: "electron-dev",
+            base_image: "node:22-bookworm-slim",
+            vcpu_count: 4,
+            memory_mib: 4096,
+            disk_size_mib: 8192,
+            build_hosts: &["deb.debian.org", "security.debian.org"],
+            env: &[
+                ("DEBIAN_FRONTEND", "noninteractive"),
+                ("ELECTRON_CACHE", "/usr/local/share/mabox-cache/electron"),
+                (
+                    "PLAYWRIGHT_BROWSERS_PATH",
+                    "/usr/local/share/mabox-cache/ms-playwright",
+                ),
+                ("ELECTRON_DISABLE_SANDBOX", "1"),
+                ("DISPLAY", ":99"),
+            ],
+            setup_cmd: "apt-get update && apt-get install -y --no-install-recommends git e2fsprogs ca-certificates xvfb xauth dbus-x11 libgtk-3-0 libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2 libpango-1.0-0 libcairo2 libxshmfence1 fonts-liberation && rm -rf /var/lib/apt/lists/* && mkdir -p /usr/local/share/mabox-cache/electron /usr/local/share/mabox-cache/ms-playwright && (corepack enable || true)",
         }),
         "python" | "python-dev" => Ok(TemplatePresetDefaults {
             default_id: "python-dev",
@@ -1884,7 +1903,7 @@ fn resolve_template_preset(name: &str) -> Result<TemplatePresetDefaults, String>
             setup_cmd: "apt-get update && apt-get install -y --no-install-recommends git e2fsprogs build-essential ca-certificates && rm -rf /var/lib/apt/lists/*",
         }),
         other => Err(format!(
-            "unknown --preset {other:?}; expected one of: rust, node, python"
+            "unknown --preset {other:?}; expected one of: rust, node, electron, python"
         )),
     }
 }
@@ -2086,11 +2105,11 @@ fn parse_template_build_args(
     }
 
     let template_id = template_id.ok_or_else(|| {
-        "usage: mabox template build <ID> --from <OCI_IMAGE> [OPTIONS] (or --preset rust|node|python)"
+        "usage: mabox template build <ID> --from <OCI_IMAGE> [OPTIONS] (or --preset rust|node|electron|python)"
             .to_owned()
     })?;
     let base_image = base_image.ok_or_else(|| {
-        "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim) or --preset <rust|node|python>"
+        "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim) or --preset <rust|node|electron|python>"
             .to_owned()
     })?;
 
@@ -3817,6 +3836,28 @@ mod tests {
         assert!(custom_rust.spec.steps.iter().any(|step| matches!(
             step,
             TemplateBuildStep::Run { cmd, .. } if cmd == "cargo install sccache"
+        )));
+
+        let electron_preset = parse_template_build_args(
+            &mut globals,
+            &["--preset".to_owned(), "electron".to_owned()],
+        )
+        .expect("electron preset");
+        assert_eq!(electron_preset.template_id, "electron-dev");
+        assert_eq!(electron_preset.spec.base_image, "node:22-bookworm-slim");
+        assert_eq!(electron_preset.spec.vcpu_count, 4);
+        assert_eq!(electron_preset.spec.memory_mib, 4096);
+        assert_eq!(electron_preset.spec.disk_size_mib, Some(8192));
+        assert!(electron_preset.spec.steps.iter().any(|step| matches!(
+            step,
+            TemplateBuildStep::Run { cmd, .. }
+                if cmd.contains("xvfb") && cmd.contains("libgtk-3-0") && cmd.contains("corepack enable")
+        )));
+        assert!(electron_preset.spec.steps.iter().any(|step| matches!(
+            step,
+            TemplateBuildStep::Env { vars }
+                if vars.get("DISPLAY").map(String::as_str) == Some(":99")
+                    && vars.get("ELECTRON_DISABLE_SANDBOX").map(String::as_str) == Some("1")
         )));
 
         assert!(

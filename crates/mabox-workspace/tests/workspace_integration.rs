@@ -1086,6 +1086,16 @@ async fn runtime_sizing_base_exclude_and_warmup_config_honored_on_lazy_materiali
     assert!(parse_workspace_toml("[runtime]\nmemory_mib = 64\n").is_err());
     assert!(parse_workspace_toml("[runtime]\nbase_exclude = [\"../escape\"]\n").is_err());
     assert!(parse_workspace_toml("[runtime]\nbase_exclude = [\".git\"]\n").is_err());
+    assert!(parse_workspace_toml("[runtime]\nbase_exclude = [\"**/.git\"]\n").is_err());
+    assert!(parse_workspace_toml("[runtime]\nbase_exclude = [\"**\"]\n").is_err());
+    assert!(parse_workspace_toml("[runtime]\nbase_exclude = [\"*\"]\n").is_err());
+    let glob_cfg =
+        parse_workspace_toml("[runtime]\nbase_exclude = [\"**/node_modules\", \"apps/*/dist\"]\n")
+            .expect("parse glob base_exclude");
+    assert_eq!(
+        glob_cfg.runtime.base_exclude,
+        vec!["**/node_modules".to_owned(), "apps/*/dist".to_owned()]
+    );
 
     // 2. `base_exclude` removes only repo-root-relative paths, preserving nested same-name dirs.
     let tmp = TempDir::new("rust-friendly");
@@ -1103,17 +1113,56 @@ async fn runtime_sizing_base_exclude_and_warmup_config_honored_on_lazy_materiali
     git(&repo, &["add", "-f", "crates/demo/src/target/mod.rs"]);
     git(&repo, &["commit", "-m", "add nested target module"]);
 
+    fs::create_dir_all(repo.join("node_modules/esbuild-darwin")).expect("mkdir root nm");
+    fs::write(repo.join("node_modules/esbuild-darwin/bin"), "darwin").expect("write root nm");
+    fs::create_dir_all(repo.join("packages/web/node_modules/electron")).expect("mkdir nested nm");
+    fs::write(
+        repo.join("packages/web/node_modules/electron/electron"),
+        "darwin-electron",
+    )
+    .expect("write nested nm");
+    fs::create_dir_all(repo.join("apps/desktop/dist")).expect("mkdir desktop dist");
+    fs::write(repo.join("apps/desktop/dist/main.js"), "bundle").expect("write desktop dist");
+    fs::create_dir_all(repo.join("apps/desktop/src")).expect("mkdir desktop src");
+    fs::write(
+        repo.join("apps/desktop/src/index.ts"),
+        "export const x = 1;\n",
+    )
+    .expect("write desktop src");
+    git(&repo, &["add", "apps/desktop/src/index.ts"]);
+    git(&repo, &["commit", "-m", "add ts desktop src"]);
+
     let frozen = tmp.path().join("frozen-check");
     freeze_cow_directory_with_excludes(
         &repo,
         &frozen,
         &[".env".to_owned()],
-        &["target".to_owned()],
+        &[
+            "target".to_owned(),
+            "**/node_modules".to_owned(),
+            "apps/*/dist".to_owned(),
+        ],
     )
     .expect("freeze with excludes");
     assert!(
         !frozen.join("target").exists(),
         "repo-root target/ must be excluded"
+    );
+    assert!(
+        !frozen.join("node_modules").exists(),
+        "repo-root node_modules/ must be excluded by **/node_modules"
+    );
+    assert!(
+        !frozen.join("packages/web/node_modules").exists(),
+        "nested packages/web/node_modules/ must be excluded by **/node_modules"
+    );
+    assert!(
+        !frozen.join("apps/desktop/dist").exists(),
+        "apps/desktop/dist/ must be excluded by apps/*/dist"
+    );
+    assert!(
+        frozen.join("apps/desktop/src/index.ts").is_file(),
+        "apps/desktop/src/index.ts must be preserved"
     );
     assert!(
         frozen.join("crates/demo/src/target/mod.rs").is_file(),

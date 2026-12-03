@@ -37,14 +37,20 @@ fn should_run_pid1_bootstrap(pid: u32, args: &[String]) -> bool {
 
 #[cfg(target_os = "linux")]
 fn mount_pseudo_fs(source: &str, target: &str, fstype: &str, flags: nix::mount::MsFlags) {
+    mount_pseudo_fs_with_data(source, target, fstype, flags, None);
+}
+
+#[cfg(target_os = "linux")]
+fn mount_pseudo_fs_with_data(
+    source: &str,
+    target: &str,
+    fstype: &str,
+    flags: nix::mount::MsFlags,
+    data: Option<&str>,
+) {
     let _ = std::fs::create_dir_all(target);
-    if let Err(err) = nix::mount::mount(
-        Some(source),
-        target,
-        Some(fstype),
-        flags,
-        Option::<&str>::None,
-    ) && err != nix::errno::Errno::EBUSY
+    if let Err(err) = nix::mount::mount(Some(source), target, Some(fstype), flags, data)
+        && err != nix::errno::Errno::EBUSY
     {
         eprintln!("mabox guest-agent PID 1 mount {target} ({fstype}) warning: {err}");
     }
@@ -344,17 +350,19 @@ fn bootstrap_pid1_if_needed() -> bool {
             "devpts",
             MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
         );
-        mount_pseudo_fs(
+        mount_pseudo_fs_with_data(
             "tmpfs",
             "/dev/shm",
             "tmpfs",
             MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            Some("size=50%,mode=1777"),
         );
-        mount_pseudo_fs(
+        mount_pseudo_fs_with_data(
             "tmpfs",
             "/tmp",
             "tmpfs",
             MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            Some("mode=1777"),
         );
         mount_pseudo_fs(
             "tmpfs",

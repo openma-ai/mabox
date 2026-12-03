@@ -755,26 +755,34 @@ fn scrub_rooted_excludes(
     root: &Path,
     rooted_excludes: &[String],
 ) -> Result<(), WorkspaceError> {
+    let mut exact_paths = Vec::new();
+    let mut glob_patterns = Vec::new();
     for raw in rooted_excludes {
-        let rel = raw.trim().trim_start_matches("./").trim_end_matches('/');
-        if rel.is_empty()
-            || rel.starts_with('/')
-            || rel == ".git"
-            || rel.starts_with(".git/")
-            || rel
+        let norm = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        if norm.is_empty()
+            || norm.starts_with('/')
+            || norm
                 .split('/')
-                .any(|p| p == "." || p == ".." || p.is_empty())
+                .any(|p| p == "." || p == ".." || p.is_empty() || p == ".git")
+            || norm.split('/').all(|p| p == "*" || p == "**")
         {
             continue;
         }
+        if norm.contains('*') || norm.contains('?') {
+            glob_patterns.push(norm.to_owned());
+        } else {
+            exact_paths.push(norm.to_owned());
+        }
+    }
+
+    // 1. O(1) direct eviction for exact repo-root-relative paths (e.g. `target`).
+    for rel in &exact_paths {
         if !all_parents_are_real_dirs(root, Path::new(rel)) {
             continue;
         }
         let target = root.join(rel);
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_dir() => {
-                // Evict large excluded directories (e.g. multi-GiB `target/`)
-                // into async background trash in O(1) before scrubbing.
                 remove_dir_fast(trash_parent, &target);
             }
             Ok(_) => fs::remove_file(&target)?,
@@ -782,17 +790,121 @@ fn scrub_rooted_excludes(
             Err(err) => return Err(WorkspaceError::Io(err)),
         }
     }
+
+    // 2. Recursive eviction for glob patterns (e.g. `**/node_modules`,
+    //    `packages/*/node_modules`) skipping `.git` and never descending into
+    //    matched directories.
+    if !glob_patterns.is_empty() {
+        scrub_exclude_globs_recursive(trash_parent, root, root, &glob_patterns)?;
+    }
     Ok(())
+}
+
+fn scrub_exclude_globs_recursive(
+    trash_parent: &Path,
+    root: &Path,
+    cur_dir: &Path,
+    glob_patterns: &[String],
+) -> Result<(), WorkspaceError> {
+    let dir_iter = match fs::read_dir(cur_dir) {
+        Ok(iter) => iter,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(WorkspaceError::Io(err)),
+    };
+    for entry in dir_iter {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        };
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        };
+
+        if glob_patterns
+            .iter()
+            .any(|pat| base_exclude_pattern_matches(&rel, pat))
+        {
+            if file_type.is_dir() && !file_type.is_symlink() {
+                remove_dir_fast(trash_parent, &path);
+            } else if let Err(err) = fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(WorkspaceError::Io(err));
+            }
+            continue;
+        }
+
+        if file_type.is_dir() && !file_type.is_symlink() {
+            scrub_exclude_globs_recursive(trash_parent, root, &path, glob_patterns)?;
+        }
+    }
+    Ok(())
+}
+
+fn base_exclude_pattern_matches(rel: &str, pattern: &str) -> bool {
+    let rel_parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let pat_parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    if rel_parts.is_empty() || pat_parts.is_empty() {
+        return false;
+    }
+    match_segments(&rel_parts, &pat_parts)
+}
+
+fn match_segments(rel: &[&str], pat: &[&str]) -> bool {
+    if pat.is_empty() {
+        return rel.is_empty();
+    }
+    if pat[0] == "**" {
+        if match_segments(rel, &pat[1..]) {
+            return true;
+        }
+        return !rel.is_empty() && match_segments(&rel[1..], pat);
+    }
+    if rel.is_empty() {
+        return false;
+    }
+    match_basename_pattern(rel[0], pat[0]) && match_segments(&rel[1..], &pat[1..])
 }
 
 fn is_rooted_excluded(rel: &str, rooted_excludes: &[String]) -> bool {
     rooted_excludes.iter().any(|excl| {
         let norm = excl.trim().trim_start_matches("./").trim_end_matches('/');
-        !norm.is_empty()
-            && (rel == norm
+        if norm.is_empty() {
+            return false;
+        }
+        if norm.contains('*') || norm.contains('?') {
+            if base_exclude_pattern_matches(rel, norm) {
+                return true;
+            }
+            // Also exclude descendants of any matched directory prefix.
+            let mut prefix = rel;
+            while let Some((parent, _)) = prefix.rsplit_once('/') {
+                if base_exclude_pattern_matches(parent, norm) {
+                    return true;
+                }
+                prefix = parent;
+            }
+            false
+        } else {
+            rel == norm
                 || rel
                     .strip_prefix(norm)
-                    .is_some_and(|rest| rest.starts_with('/')))
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
     })
 }
 

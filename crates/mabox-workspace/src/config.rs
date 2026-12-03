@@ -605,10 +605,14 @@ pub fn parse_workspace_toml(input: &str) -> Result<WorkspaceConfig, WorkspaceErr
 
 /// Validates and normalizes one `[runtime].base_exclude` repo-relative entry.
 ///
+/// Supports exact repo-relative paths (`"target"`, `"apps/web/dist"`), single-
+/// segment wildcards (`"packages/*/node_modules"`), and recursive `**` globs
+/// (`"**/node_modules"`, `"**/.turbo"`).
+///
 /// # Errors
 ///
 /// Returns [`WorkspaceError::Config`] if the path is empty, absolute, escapes
-/// the repository root, or targets `.git`.
+/// the repository root, wipes the entire repository (`*`/`**`), or targets `.git`.
 pub fn normalize_base_exclude_entry(raw: &str) -> Result<String, WorkspaceError> {
     let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
     if trimmed.is_empty() {
@@ -630,10 +634,15 @@ pub fn normalize_base_exclude_entry(raw: &str) -> Result<String, WorkspaceError>
             "runtime.base_exclude entry `{raw}` cannot contain `.`, `..`, or empty segments"
         )));
     }
-    if parts.first().copied() == Some(".git") {
+    if parts.contains(&".git") {
         return Err(WorkspaceError::Config(
             "runtime.base_exclude cannot exclude `.git`".to_owned(),
         ));
+    }
+    if parts.iter().all(|p| *p == "*" || *p == "**") {
+        return Err(WorkspaceError::Config(format!(
+            "runtime.base_exclude entry `{raw}` cannot match the entire repository"
+        )));
     }
     Ok(parts.join("/"))
 }

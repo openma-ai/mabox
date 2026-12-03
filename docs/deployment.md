@@ -180,15 +180,18 @@ Intel host:
 
 | Machine Family | CPU Platform | vCPU : GiB RAM | KVM Mode | Recommended Role |
 | --- | --- | --- | --- | --- |
-| **`n4-highcpu`** (e.g. `n4-highcpu-8`) | Intel Emerald Rapids | **1 : 2** | Nested KVM | Default strict 1:1 worker; 1:2 ratio matches typical 1 vCPU / 1–2 GiB microVMs without paying for stranded RAM |
-| **`c3-highcpu`** / **`c3-highcpu-*-lssd`** | Intel Sapphire Rapids | **1 : 2** | Nested KVM | High-IPC strict 1:1 worker; `-lssd` variants pair native Titanium NVMe Local SSD with XFS `reflink=1` |
+| **`n4-highcpu`** (e.g. `n4-highcpu-8`) | Intel Emerald Rapids | **1 : 2** | Nested KVM | General 1:1 or mild-sponge worker; 1:2 ratio matches typical 1 vCPU / 1–2 GiB microVMs without paying for stranded RAM |
+| **`n4d-highcpu`** (e.g. `n4d-highcpu-16`) | AMD EPYC Turin | **1 : 2** | Nested KVM | The GCP AMD L1 series supporting nested KVM (`kvm_amd`); broadens Spot fallback diversity |
+| **`c3-highcpu`** / **`c3-highcpu-*-lssd`** | Intel Sapphire Rapids | **1 : 2** | Nested KVM | High-IPC + deep Spot discount (typically 64%–70% off); `-lssd` pairs native Titanium NVMe Local SSD with XFS `reflink=1` |
 | **`n2`** / **`n2-highcpu`** | Intel Cascade / Ice Lake | 1 : 4 / **1 : 2** | Nested KVM | Broad regional availability with optional attachable NVMe Local SSDs |
-| **`c3-standard-192-metal`** | Intel Sapphire Rapids (Bare Metal) | 1 : 4 | **Native KVM** | Zero nested-virtualization overhead, maximum microVM density, and lowest p99 VM-exit / resume latency |
+| **`c3-standard-192-metal`** / **`c3d-standard-360-metal`** | Sapphire Rapids / EPYC Genoa (Bare Metal) | 1 : 4 | **Native KVM** | Zero nested-virtualization overhead, maximum microVM density, and lowest p99 VM-exit / resume latency |
 
-> **Warning — Do NOT use AMD `c3d` or `n2d` on GCP**: AMD `c3d` and `n2d`
-> machine families do **not** support nested virtualization on Google Cloud.
-> Attempting to run Firecracker workers on `c3d` or `n2d` will fail
-> `kvm-preflight` because `/dev/kvm` is unavailable.
+> **Warning — Non-nested L1 families on GCP**: L1 VM families `c3d` (non-metal),
+> `n2d`, `t2d`, `c4d`, `e2`, `t2a`, and `c4a` do **not** support nested KVM
+> virtualization on Google Cloud (only Intel nested families, AMD `n4d`, and
+> native `*-metal` bare-metal SKUs expose `/dev/kvm`). Set
+> `MABOX_GCE_VALIDATE_MACHINE_TYPE=false` if Google enables nested KVM on newer
+> families before a release updates the default allowlist.
 
 ### Strict 1:1 Non-Overcommit Helm Overlay
 
@@ -291,11 +294,24 @@ snapshot reference is missing.
 
 ### Bin-Packing & Fleet Defragmentation
 
-- **`MABOX_SCHEDULER_STRATEGY=most_loaded`**: Configures `mabox-control-server`
-  to bin-pack incoming sandboxes onto the most loaded schedulable worker that
-  still satisfies CPU/memory headroom, rather than spreading sandboxes evenly.
-  Packing leaves underutilized hosts empty sooner so node autoscalers can scale
-  them in.
+- **`MABOX_SCHEDULER_STRATEGY=most_loaded` vs `dense_pack`**: `most_loaded`
+  bin-packs within 1:1 physical comfort before spilling bursts; `dense_pack`
+  packs active hosts up to their worker-advertised safe oversubscription ceiling
+  (gated by live physical RAM pressure rather than 1:1 physical) so empty hosts
+  drain immediately for scale-down.
+- **Policy-Driven Density Modes & Cloud-Agnostic Worker Drivers**: Configure
+  `MABOX_AUTOSCALER_OVERSUBSCRIPTION_MODE` (`strict` | `mild_sponge` |
+  `high_density`) plus optional `MABOX_AUTOSCALER_BURST_IDLE_COOLDOWN_SECS` to
+  switch between 1:1 comfort and physical-telemetry-driven high-density
+  oversubscription without changing code. Select the underlying fleet driver via
+  `MABOX_WORKER_DRIVER` (`auto` | `http` | `static` | `gce` | `none`): `http`
+  integrates any cloud or bare-metal provider over a 3-endpoint REST webhook,
+  `static` manages fixed bare-metal hosts, and `gce` calls Google Compute Engine
+  natively over HTTPS REST (no `gcloud` CLI required in Cloud Run). On nodes,
+  `MABOX_PREFER_SHARED_LOCAL_MEMORY=true` (default) maps local full/Golden
+  Snapshots directly via `MAP_PRIVATE` OS page-cache sharing across microVMs,
+  while cold nodes share one lock-free node-level `LazyChunkedMemory` cache per
+  blob digest to coalesce remote Range-GETs across concurrent sandboxes.
 - **`POST /v1/nodes/defrag`**: Triggers controlled fleet consolidation across
   underutilized workers (checkpointing and migrating/re-packing idle sandboxes
   onto denser comfort-zone hosts, skipping sandboxes with active in-flight execs

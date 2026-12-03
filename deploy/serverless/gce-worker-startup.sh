@@ -78,6 +78,7 @@ verify_kvm_devices() {
     if [[ ! -e /dev/kvm ]]; then
         modprobe kvm 2>/dev/null || true
         modprobe kvm_intel 2>/dev/null || true
+        modprobe kvm_amd 2>/dev/null || true
     fi
     if [[ ! -e /dev/vhost-vsock ]]; then
         modprobe vhost_vsock 2>/dev/null || true
@@ -89,11 +90,25 @@ verify_kvm_devices() {
     local dev
     for dev in /dev/kvm /dev/vhost-vsock /dev/net/tun; do
         if [[ ! -r "$dev" || ! -w "$dev" ]]; then
-            die "required device ${dev} is missing or not readable/writable (GCP requires Intel nested-virt machine types such as n4-highcpu, c3-highcpu, n2 with --enable-nested-virtualization, or c3-standard-192-metal; AMD c3d/n2d do not support nested KVM)"
+            die "required device ${dev} is missing or not readable/writable (GCP requires KVM-capable machine types: Intel c3/n4/n2, AMD n4d with --enable-nested-virtualization, or native *-metal bare metal; AMD c3d/n2d and ARM L1 VMs do not support nested KVM)"
         fi
     done
 
     log "Verified /dev/kvm, /dev/vhost-vsock, and /dev/net/tun"
+}
+
+configure_host_ksm() {
+    local enable_ksm="$1"
+    if [[ "$enable_ksm" != "true" && "$enable_ksm" != "1" ]]; then
+        return 0
+    fi
+    if [[ -w /sys/kernel/mm/ksm/run ]]; then
+        echo 1 >/sys/kernel/mm/ksm/run 2>/dev/null || true
+        [[ -w /sys/kernel/mm/ksm/sleep_millisecs ]] && echo 20 >/sys/kernel/mm/ksm/sleep_millisecs 2>/dev/null || true
+        [[ -w /sys/kernel/mm/ksm/pages_to_scan ]] && echo 1000 >/sys/kernel/mm/ksm/pages_to_scan 2>/dev/null || true
+        [[ -w /sys/kernel/mm/ksm/merge_across_nodes ]] && echo 1 >/sys/kernel/mm/ksm/merge_across_nodes 2>/dev/null || true
+        log "Enabled Linux KSM page deduplication for high-density microVM hosting"
+    fi
 }
 
 ensure_xfsprogs() {
@@ -270,7 +285,8 @@ main() {
     local control_endpoint gcs_bucket gcs_region gcs_endpoint profiles_json
     local node_pool edge_tunnel_addrs edge_tunnel_secret_name edge_tunnel_secret
     local cpu_overcommit_ratio memory_overcommit_ratio memory_reserve_mib
-    local memory_max_util_pct balloon_reclaim_pct gcp_preemption_probe
+    local memory_max_util_pct balloon_reclaim_pct gcp_preemption_probe enable_ksm
+    local prefer_shared_local_memory free_page_reporting
     control_endpoint="$(gce_attr "mabox-control-endpoint")"
     gcs_bucket="$(gce_attr "mabox-gcs-bucket")"
     gcs_region="$(gce_attr "mabox-gcs-region" "${region:-us-central1}")"
@@ -290,6 +306,10 @@ main() {
     memory_max_util_pct="$(gce_attr "mabox-memory-max-utilization-pct" "85")"
     balloon_reclaim_pct="$(gce_attr "mabox-balloon-reclaim-threshold-pct" "75")"
     gcp_preemption_probe="$(gce_attr "mabox-gcp-preemption-probe" "true")"
+    enable_ksm="$(gce_attr "mabox-enable-ksm" "true")"
+    prefer_shared_local_memory="$(gce_attr "mabox-prefer-shared-local-memory" "true")"
+    free_page_reporting="$(gce_attr "mabox-free-page-reporting" "true")"
+    configure_host_ksm "$enable_ksm"
 
     [[ -n "$control_endpoint" ]] || die "instance metadata 'mabox-control-endpoint' is required"
     [[ -n "$gcs_bucket" ]] || die "instance metadata 'mabox-gcs-bucket' is required"
@@ -364,6 +384,8 @@ main() {
         printf 'MABOX_BALLOON_RECLAIM_THRESHOLD_PCT=%s\n' "$balloon_reclaim_pct"
         printf 'MABOX_GCP_PREEMPTION_PROBE=%s\n' "$gcp_preemption_probe"
         printf 'MABOX_UFFD_LAZY_MEMORY=true\n'
+        printf 'MABOX_PREFER_SHARED_LOCAL_MEMORY=%s\n' "$prefer_shared_local_memory"
+        printf 'MABOX_FREE_PAGE_REPORTING=%s\n' "$free_page_reporting"
         printf 'MABOX_CHUNKED_LAZY_MEMORY=true\n'
         printf 'MABOX_INCREMENTAL_SNAPSHOTS=true\n'
         printf 'MABOX_EVICT_ON_PAUSE=true\n'

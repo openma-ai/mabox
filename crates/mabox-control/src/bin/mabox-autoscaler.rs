@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_control::autoscaler::{
-    AutoscalerDecision, AutoscalerPolicy, AutoscalerState, CloudWorkerDriver, GceWorkerConfig,
-    GceWorkerDriver, ScaleUpRole,
+    AutoscalerDecision, AutoscalerPolicy, AutoscalerState, CloudWorkerDriver, ScaleUpRole,
+    worker_driver_from_env,
 };
 use mabox_control::http_client::{self, HttpEndpoint};
 use mabox_control::{ControlState, DefragExecutionReport, RebalanceExecutionReport};
@@ -69,10 +69,11 @@ fn trigger_rebalance(
     endpoint: &HttpEndpoint,
     token: Option<&str>,
     max_host_memory_used_pct: u8,
+    evacuate_overcommitted: bool,
     dry_run: bool,
 ) -> Result<RebalanceExecutionReport, String> {
     let payload = format!(
-        "{{\"dry_run\":{dry_run},\"max_host_memory_used_pct\":{max_host_memory_used_pct}}}"
+        "{{\"dry_run\":{dry_run},\"max_host_memory_used_pct\":{max_host_memory_used_pct},\"evacuate_overcommitted\":{evacuate_overcommitted}}}"
     );
     let (status, body) = http_client::request(
         endpoint,
@@ -133,31 +134,37 @@ struct AutoscalerRuntimeConfig {
     endpoint: HttpEndpoint,
     api_token: Option<String>,
     policy: AutoscalerPolicy,
-    gce: GceWorkerConfig,
+    instance_prefix: String,
     poll_interval_secs: u64,
     dry_run: bool,
 }
 
 impl AutoscalerRuntimeConfig {
-    fn from_env() -> Result<Self, String> {
+    fn from_env() -> Result<(Self, std::sync::Arc<dyn CloudWorkerDriver>), String> {
         let endpoint_raw = env::var("MABOX_CONTROL_ENDPOINT")
             .unwrap_or_else(|_| DEFAULT_CONTROL_ENDPOINT.to_owned());
         let endpoint = HttpEndpoint::parse(&endpoint_raw)?;
         let api_token = env_non_empty(&["MABOX_CONTROL_API_TOKEN"]);
-        let gce = GceWorkerConfig::from_env(Some(&endpoint_raw));
-        let policy = AutoscalerPolicy::from_env(&gce.machine_type);
+        let resolved = worker_driver_from_env(Some(&endpoint_raw))?;
+        let driver = resolved.driver.ok_or_else(|| {
+            "no worker driver configured (set MABOX_WORKER_DRIVER=http|static|gce or MABOX_GCE_PROJECT)".to_owned()
+        })?;
+        let policy = AutoscalerPolicy::from_env(&resolved.hint_machine_type);
         let poll_interval_secs =
             env_u64("MABOX_AUTOSCALER_POLL_INTERVAL_SECS").unwrap_or(DEFAULT_POLL_INTERVAL_SECS);
         let dry_run = env_bool("MABOX_AUTOSCALER_DRY_RUN", false);
 
-        Ok(Self {
-            endpoint,
-            api_token,
-            policy,
-            gce,
-            poll_interval_secs: poll_interval_secs.max(1),
-            dry_run,
-        })
+        Ok((
+            Self {
+                endpoint,
+                api_token,
+                policy,
+                instance_prefix: resolved.instance_prefix,
+                poll_interval_secs: poll_interval_secs.max(1),
+                dry_run,
+            },
+            driver,
+        ))
     }
 }
 
@@ -181,6 +188,7 @@ fn run_reconcile_cycle(
             &cfg.endpoint,
             cfg.api_token.as_deref(),
             cfg.policy.max_host_memory_used_pct,
+            cfg.policy.should_evacuate_overcommitted(),
             cfg.dry_run,
         ) {
             Ok(report) => eprintln!(
@@ -218,7 +226,7 @@ fn run_reconcile_cycle(
                     .unwrap_or(ScaleUpRole::Burst);
                 let name = format!(
                     "{}-{}-{}-{idx}",
-                    cfg.gce.instance_prefix,
+                    cfg.instance_prefix,
                     role.as_str(),
                     now_ms / 1_000
                 );
@@ -300,13 +308,21 @@ ENVIRONMENT VARIABLES:
     MABOX_AUTOSCALER_MIN_NODES               Minimum worker count (default: 0)
     MABOX_AUTOSCALER_MAX_NODES               Maximum worker count (default: 16)
     MABOX_AUTOSCALER_IDLE_COOLDOWN_SECS      Idle seconds before scale-down (default: 300)
+    MABOX_AUTOSCALER_BURST_IDLE_COOLDOWN_SECS Optional shorter idle cooldown for burst nodes
     MABOX_AUTOSCALER_POLL_INTERVAL_SECS      Poll cadence in seconds (default: {DEFAULT_POLL_INTERVAL_SECS})
-    MABOX_AUTOSCALER_SCALE_UP_UTILIZATION_PCT Proactive physical utilization watermark (default: 80; 0 disables)
+    MABOX_AUTOSCALER_OVERSUBSCRIPTION_MODE   Density policy: strict | mild_sponge | high_density (default: mild_sponge)
+    MABOX_AUTOSCALER_SCALE_UP_UTILIZATION_PCT Proactive utilization watermark (default: 80; 0 disables)
     MABOX_AUTOSCALER_SCALE_UP_ON_OVERCOMMIT  Scale up when nodes enter mild overcommit sponge (default: true)
-    MABOX_AUTOSCALER_ENABLE_REBALANCE        Evacuate overcommitted/pressured/preempting nodes (default: true)
-    MABOX_AUTOSCALER_MAX_HOST_MEMORY_USED_PCT Host RAM pressure threshold for rebalance (default: 80)
-    MABOX_AUTOSCALER_DRY_RUN                 Log actions without mutating cloud VMs (default: false)
-    MABOX_GCE_PROJECT / MABOX_GCP_PROJECT    GCP project ID (required)
+    MABOX_AUTOSCALER_ENABLE_REBALANCE        Evacuate pressured/preempting (and in sponge mode, overcommitted) nodes (default: true)
+    MABOX_AUTOSCALER_MAX_HOST_MEMORY_USED_PCT Host RAM pressure threshold for rebalance/scale-up (default: 80)
+    MABOX_AUTOSCALER_DRY_RUN                 Log actions without mutating worker hosts (default: false)
+    MABOX_WORKER_DRIVER                      Cloud-agnostic driver: auto | http | static | gce | none (default: auto)
+    MABOX_WORKER_INSTANCE_PREFIX             Managed instance name prefix (default: mabox-worker)
+    MABOX_HTTP_DRIVER_ENDPOINT / _TOKEN      Generic REST webhook worker driver endpoint & bearer token
+    MABOX_STATIC_WORKERS                     Comma-separated fixed bare-metal/on-prem worker hostnames
+    MABOX_GCE_PROJECT / MABOX_GCP_PROJECT    Optional GCE adapter project ID
+    MABOX_GCE_TRANSPORT                      GCE transport: auto | rest | gcloud (default: auto; rest needs no gcloud CLI)
+    MABOX_GCE_VALIDATE_MACHINE_TYPE          Validate GCE KVM SKU family (default: true; allows Intel, AMD n4d, *-metal)
     MABOX_GCE_ZONE / MABOX_GCP_ZONE          Primary GCP zone (default: us-central1-a)
     MABOX_GCE_MACHINE_TYPE                   Burst Intel machine type (default: n4-highcpu-8; rejects AMD c3d/n2d)
     MABOX_GCE_SEED_MACHINE_TYPE              Optional cheaper Intel warm-seed shape (e.g. c3-highcpu-4)
@@ -344,24 +360,17 @@ fn main() -> ExitCode {
         CliAction::Run { once } => once,
     };
 
-    let cfg = match AutoscalerRuntimeConfig::from_env() {
-        Ok(cfg) => cfg,
+    let (cfg, driver) = match AutoscalerRuntimeConfig::from_env() {
+        Ok(result) => result,
         Err(error) => {
             eprintln!("mabox-autoscaler configuration error: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let driver = match GceWorkerDriver::new(cfg.gce.clone()) {
-        Ok(driver) => driver,
-        Err(error) => {
-            eprintln!("mabox-autoscaler GCE driver error: {error}");
             return ExitCode::FAILURE;
         }
     };
 
     let mut state = AutoscalerState::new();
     loop {
-        match run_reconcile_cycle(&cfg, &driver, &mut state, unix_now_ms()) {
+        match run_reconcile_cycle(&cfg, driver.as_ref(), &mut state, unix_now_ms()) {
             Ok(_) if once => return ExitCode::SUCCESS,
             Ok(_) => {}
             Err(error) => {
@@ -482,10 +491,7 @@ mod tests {
                 max_nodes: 2,
                 ..AutoscalerPolicy::default()
             },
-            gce: GceWorkerConfig {
-                project: "test-proj".to_owned(),
-                ..GceWorkerConfig::default()
-            },
+            instance_prefix: "mabox-worker".to_owned(),
             poll_interval_secs: 5,
             dry_run: true,
         };

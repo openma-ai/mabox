@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::autoscaler::{
     AutoscalerPolicy, AutoscalerReconcileReport, AutoscalerState, CloudWorkerDriver,
-    CloudWorkerInstance, GceWorkerConfig, GceWorkerDriver, ScaleUpRole,
+    CloudWorkerInstance, ScaleUpRole, worker_driver_from_env,
 };
 use crate::{
     ControlError, ControlRepository, ControlStoreRepository, CreateRequest, DefragConfig,
@@ -477,6 +477,8 @@ struct RebalanceRequest {
     protect_busy_sandboxes: Option<bool>,
     #[serde(default)]
     allow_busy_on_preempting: Option<bool>,
+    #[serde(default)]
+    evacuate_overcommitted: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1095,8 +1097,8 @@ impl ServerConfig {
             )
         });
         if autoscaler_enabled {
-            let gce = GceWorkerConfig::from_env(None);
-            let policy = AutoscalerPolicy::from_env(&gce.machine_type);
+            let resolved = worker_driver_from_env(None).map_err(ControlError::InvalidSpec)?;
+            let policy = AutoscalerPolicy::from_env(&resolved.hint_machine_type);
             let default_dry_run = env::var("MABOX_AUTOSCALER_DRY_RUN").is_ok_and(|v| {
                 matches!(
                     v.trim().to_ascii_lowercase().as_str(),
@@ -1109,21 +1111,14 @@ impl ServerConfig {
                 .or_else(|_| env::var("HOSTNAME"))
                 .unwrap_or_else(|_| "control".to_owned());
             let lease_holder = format!("{host}-pid{}", std::process::id());
-            let driver: Option<Arc<dyn CloudWorkerDriver>> = if gce.project.trim().is_empty() {
-                None
-            } else {
-                Some(Arc::new(
-                    GceWorkerDriver::new(gce.clone()).map_err(ControlError::InvalidSpec)?,
-                ))
-            };
             self.autoscaler = Some(EmbeddedAutoscalerConfig {
                 enabled: true,
                 policy,
-                instance_prefix: gce.instance_prefix,
+                instance_prefix: resolved.instance_prefix,
                 lease_holder,
                 lease_ttl_ms,
                 default_dry_run,
-                driver,
+                driver: resolved.driver,
             });
         }
         Ok(())
@@ -2368,6 +2363,7 @@ impl ControlServer {
             let rebalance_cfg = RebalanceConfig {
                 max_host_memory_used_pct: cfg.policy.max_host_memory_used_pct,
                 now_unix_ms: now_ms,
+                evacuate_overcommitted: cfg.policy.should_evacuate_overcommitted(),
                 ..RebalanceConfig::default()
             };
             if let Ok(rebal) = self
@@ -2621,6 +2617,9 @@ fn parse_rebalance_request(body: &[u8]) -> Result<(RebalanceConfig, bool), Strin
         allow_busy_on_preempting: req
             .allow_busy_on_preempting
             .unwrap_or(defaults.allow_busy_on_preempting),
+        evacuate_overcommitted: req
+            .evacuate_overcommitted
+            .unwrap_or(defaults.evacuate_overcommitted),
     };
     Ok((cfg, req.dry_run))
 }

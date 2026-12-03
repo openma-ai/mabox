@@ -1105,6 +1105,12 @@ pub struct FirecrackerRuntimeConfig {
     /// clones. Gracefully falls back to zero-copy/zero-fsync `File` restore
     /// when the host does not permit `userfaultfd`.
     pub uffd_lazy_memory: bool,
+    /// When `true` (default), checkpoints with zero incremental `memory_layers`
+    /// whose immutable base memory blob is already present in local CAS bypass
+    /// `UFFDIO_COPY` (private anonymous pages) and restore directly via
+    /// `MemoryBackendType::File` (`MAP_PRIVATE` read-only OS page-cache sharing),
+    /// letting multiple microVMs share one physical copy of clean template pages.
+    pub prefer_shared_local_memory: bool,
     /// Contiguous page prefetch batch size for `mabox-uffd` (`1..=64`).
     pub uffd_prefetch_pages: usize,
     /// Publishes seekable per-chunk compressed base memory blobs (`MemoryChunkIndex`)
@@ -1146,6 +1152,10 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("lazy_memory_socket", &self.lazy_memory_socket)
             .field("lazy_memory_timeout", &self.lazy_memory_timeout)
             .field("uffd_lazy_memory", &self.uffd_lazy_memory)
+            .field(
+                "prefer_shared_local_memory",
+                &self.prefer_shared_local_memory,
+            )
             .field("uffd_prefetch_pages", &self.uffd_prefetch_pages)
             .field("chunked_lazy_memory", &self.chunked_lazy_memory)
             .field("remote_prefetch_chunks", &self.remote_prefetch_chunks)
@@ -1185,6 +1195,7 @@ impl FirecrackerRuntimeConfig {
             lazy_memory_socket: None,
             lazy_memory_timeout: Duration::from_secs(1),
             uffd_lazy_memory: false,
+            prefer_shared_local_memory: true,
             uffd_prefetch_pages: DEFAULT_PREFETCH_PAGES,
             chunked_lazy_memory: false,
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
@@ -2969,7 +2980,24 @@ impl RuntimeControl for FirecrackerRuntime {
             );
         }
 
+        let use_shared_local_file = remaining_prepared.as_ref().is_some_and(|prepared_ref| {
+            should_use_shared_local_memory_file(
+                self.config.prefer_shared_local_memory,
+                &prepared_ref.manifest,
+                self.storage
+                    .has_local_blob(&prepared_ref.manifest.memory.digest),
+            )
+        });
+        if use_shared_local_file {
+            eprintln!(
+                "mabox shared_local_memory active sandbox_id={} checkpoint_id={} backend=file_map_private",
+                id.as_str(),
+                checkpoint.id.as_str(),
+            );
+        }
+
         if let Some(prepared_ref) = remaining_prepared.as_ref()
+            && !use_shared_local_file
             && settings.prefer_uffd
             && mabox_uffd::is_supported()
         {
@@ -5071,6 +5099,18 @@ fn ensure_lease_allows_work<E>(id: &SandboxId, record: &SandboxRecord) -> Result
     Ok(())
 }
 
+/// Returns `true` when restoring `manifest` should bypass per-VM `UFFDIO_COPY`
+/// and map the immutable local CAS base memory file directly via `MemoryBackendType::File`
+/// so multiple microVMs share clean template pages through the Linux OS page cache.
+#[must_use]
+pub fn should_use_shared_local_memory_file(
+    prefer_shared_local_memory: bool,
+    manifest: &CheckpointManifest,
+    base_memory_is_local: bool,
+) -> bool {
+    prefer_shared_local_memory && manifest.memory_layers.is_empty() && base_memory_is_local
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -6553,5 +6593,51 @@ mod tests {
         let status = child.wait().expect("reap terminated sleep child");
         assert!(!status.success());
         assert!(!super::process_alive(pid));
+    }
+
+    #[test]
+    fn shared_local_memory_policy_prefers_map_private_only_for_local_full_snapshots() {
+        use mabox_storage::{BlobRef, CheckpointManifest, Digest, MemoryLayerRef};
+
+        let digest = Digest::from_bytes(b"golden-base-memory");
+        let blob = BlobRef {
+            digest: digest.clone(),
+            bytes: 4096,
+        };
+        let mut manifest = CheckpointManifest {
+            schema_version: 1,
+            sandbox_id: "golden".to_owned(),
+            checkpoint_id: "v1".to_owned(),
+            created_at_unix_ms: 0,
+            base_layer: blob.clone(),
+            writable_layer: blob.clone(),
+            writable_delta: None,
+            vm_state: blob.clone(),
+            memory: blob.clone(),
+            memory_chunk_index: None,
+            memory_layers: Vec::new(),
+        };
+
+        // Local full Golden Snapshot + policy enabled -> share OS page cache via File!
+        assert!(super::should_use_shared_local_memory_file(
+            true, &manifest, true
+        ));
+        // Cold node (base memory not local) -> use lazy remote UFFD Range-GET!
+        assert!(!super::should_use_shared_local_memory_file(
+            true, &manifest, false
+        ));
+        // Policy explicitly disabled -> honor UFFD even on local full snapshot.
+        assert!(!super::should_use_shared_local_memory_file(
+            false, &manifest, true
+        ));
+        // Layered incremental snapshot -> use UFFD overlay without materializing private copy.
+        manifest.memory_layers.push(MemoryLayerRef {
+            logical_bytes: 4096,
+            chunks: Vec::new(),
+            packed_blob: Some(blob),
+        });
+        assert!(!super::should_use_shared_local_memory_file(
+            true, &manifest, true
+        ));
     }
 }

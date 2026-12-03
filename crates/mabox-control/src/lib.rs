@@ -2999,6 +2999,22 @@ impl ControlState {
                     })
                     .then_with(|| right.id.cmp(&left.id))
             }),
+            SchedulerStrategy::DensePack => candidates.max_by(|left, right| {
+                // High-density policy: pack active nodes all the way to their worker-advertised
+                // safe overcommit ceiling (ignoring the 1:1 physical boundary while live host RAM
+                // pressure stays below 75%) so empty nodes remain idle for fast scale-down.
+                let left_cool = left.host_memory_used_pct < 75;
+                let right_cool = right.host_memory_used_pct < 75;
+                let left_active = left.active_sandboxes > 0;
+                let right_active = right.active_sandboxes > 0;
+                left_cool
+                    .cmp(&right_cool)
+                    .then_with(|| left_active.cmp(&right_active))
+                    .then_with(|| right.available_memory_mib.cmp(&left.available_memory_mib))
+                    .then_with(|| right.available_cpu.cmp(&left.available_cpu))
+                    .then_with(|| right.host_memory_used_pct.cmp(&left.host_memory_used_pct))
+                    .then_with(|| right.id.cmp(&left.id))
+            }),
         }
     }
 
@@ -3269,7 +3285,7 @@ impl ControlState {
             {
                 return Some(RebalanceReason::HostMemoryPressure);
             }
-            if node.overcommitted {
+            if config.evacuate_overcommitted && node.overcommitted {
                 return Some(RebalanceReason::Overcommitted);
             }
             None
@@ -3368,6 +3384,14 @@ impl ControlState {
                 let best_target_id = sim_nodes
                     .values()
                     .filter(|candidate| {
+                        let fits_policy_bound = if config.evacuate_overcommitted {
+                            candidate.allocated_cpu.saturating_add(need_cpu)
+                                <= candidate.physical_cpu
+                                && candidate.allocated_memory_mib.saturating_add(need_mem)
+                                    <= candidate.physical_memory_mib
+                        } else {
+                            true
+                        };
                         candidate.id != source_id
                             && candidate.pool == source_pool
                             && !source_ids.contains(&candidate.id)
@@ -3377,26 +3401,37 @@ impl ControlState {
                                 || candidate.host_memory_used_pct < config.max_host_memory_used_pct)
                             && candidate.available_cpu >= need_cpu
                             && candidate.available_memory_mib >= need_mem
-                            && candidate.allocated_cpu.saturating_add(need_cpu)
-                                <= candidate.physical_cpu
-                            && candidate.allocated_memory_mib.saturating_add(need_mem)
-                                <= candidate.physical_memory_mib
+                            && fits_policy_bound
                     })
                     .max_by(|left, right| {
-                        let left_comfort_mem = left
-                            .physical_memory_mib
-                            .saturating_sub(left.allocated_memory_mib);
-                        let right_comfort_mem = right
-                            .physical_memory_mib
-                            .saturating_sub(right.allocated_memory_mib);
-                        let left_comfort_cpu = left.physical_cpu.saturating_sub(left.allocated_cpu);
-                        let right_comfort_cpu =
-                            right.physical_cpu.saturating_sub(right.allocated_cpu);
+                        let (
+                            left_headroom_mem,
+                            right_headroom_mem,
+                            left_headroom_cpu,
+                            right_headroom_cpu,
+                        ) = if config.evacuate_overcommitted {
+                            (
+                                left.physical_memory_mib
+                                    .saturating_sub(left.allocated_memory_mib),
+                                right
+                                    .physical_memory_mib
+                                    .saturating_sub(right.allocated_memory_mib),
+                                left.physical_cpu.saturating_sub(left.allocated_cpu),
+                                right.physical_cpu.saturating_sub(right.allocated_cpu),
+                            )
+                        } else {
+                            (
+                                left.available_memory_mib,
+                                right.available_memory_mib,
+                                left.available_cpu,
+                                right.available_cpu,
+                            )
+                        };
                         right
                             .host_memory_used_pct
                             .cmp(&left.host_memory_used_pct)
-                            .then_with(|| left_comfort_mem.cmp(&right_comfort_mem))
-                            .then_with(|| left_comfort_cpu.cmp(&right_comfort_cpu))
+                            .then_with(|| left_headroom_mem.cmp(&right_headroom_mem))
+                            .then_with(|| left_headroom_cpu.cmp(&right_headroom_cpu))
                             .then_with(|| right.id.cmp(&left.id))
                     })
                     .map(|node| node.id.clone());
@@ -3826,15 +3861,20 @@ pub enum SchedulerStrategy {
     #[default]
     LeastLoaded,
     /// Bin-pack workloads onto already-active nodes with tightest remaining headroom
-    /// so idle empty nodes remain empty for scale-to-zero.
+    /// inside 1:1 physical comfort first, spilling bursts into overcommit only when needed.
     MostLoaded,
+    /// High-density bin-packing: pack already-active nodes up to their worker-advertised
+    /// safe overcommit ceiling (gated by live physical RAM pressure rather than 1:1 physical),
+    /// keeping empty nodes completely idle for aggressive scale-down.
+    DensePack,
 }
 
 impl SchedulerStrategy {
     /// Parses a scheduler strategy from configuration or API input.
     ///
-    /// Accepts `"least_loaded"`, `"most_loaded"`, `"bin_pack"`, and `"binpack"`
-    /// (case-insensitive). Empty or omitted input defaults to [`Self::LeastLoaded`].
+    /// Accepts `"least_loaded"`, `"most_loaded"`, `"bin_pack"`, `"binpack"`,
+    /// `"dense_pack"`, `"dense"`, and `"high_density"` (case-insensitive).
+    /// Empty or omitted input defaults to [`Self::LeastLoaded`].
     ///
     /// # Errors
     ///
@@ -3850,9 +3890,14 @@ impl SchedulerStrategy {
             || value.eq_ignore_ascii_case("binpack")
         {
             Ok(Self::MostLoaded)
+        } else if value.eq_ignore_ascii_case("dense_pack")
+            || value.eq_ignore_ascii_case("dense")
+            || value.eq_ignore_ascii_case("high_density")
+        {
+            Ok(Self::DensePack)
         } else {
             Err(format!(
-                "unsupported scheduler strategy {value:?}; use least_loaded, most_loaded, bin_pack, or binpack"
+                "unsupported scheduler strategy {value:?}; use least_loaded, most_loaded, bin_pack, binpack, dense_pack, dense, or high_density"
             ))
         }
     }
@@ -3927,6 +3972,11 @@ pub struct RebalanceConfig {
     /// When a Spot host is actively preempting, allow migrating busy sandboxes after idle ones.
     #[serde(default = "default_true")]
     pub allow_busy_on_preempting: bool,
+    /// When `true` (default, mild-sponge mode), evacuate sandboxes whenever nominal
+    /// allocation exceeds 1:1 physical capacity. When `false` (high-density mode),
+    /// only evacuate nodes on real host physical RAM pressure or Spot preemption.
+    #[serde(default = "default_true")]
+    pub evacuate_overcommitted: bool,
 }
 
 impl Default for RebalanceConfig {
@@ -3938,6 +3988,7 @@ impl Default for RebalanceConfig {
             now_unix_ms: 0,
             protect_busy_sandboxes: true,
             allow_busy_on_preempting: true,
+            evacuate_overcommitted: true,
         }
     }
 }
@@ -8356,5 +8407,183 @@ mod tests {
         let empty = state.compute_metering(None, 10_000, 10_000);
         assert_eq!(empty.tenants.len(), 0);
         assert_eq!(empty.total_proxy_egress_bytes, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dense_pack_and_high_density_rebalance_pack_past_1to1_and_respect_physical_pressure() {
+        let mut control = ControlPlane::new(MemoryStore::default());
+        let node_a = NodeId::new("node-a").expect("node-a");
+        let node_b = NodeId::new("node-b").expect("node-b");
+
+        // Two 8C/16G physical hosts configured for 4x CPU / 2.5x RAM (32C / 40G effective).
+        for node in [&node_a, &node_b] {
+            control
+                .heartbeat_with_metrics(
+                    node.clone(),
+                    NodeHeartbeatMetrics {
+                        capacity_cpu: 32,
+                        capacity_memory_mib: 40_960,
+                        physical_cpu: 8,
+                        physical_memory_mib: 16_384,
+                        host_memory_used_pct: 30,
+                        preempting: false,
+                        ..NodeHeartbeatMetrics::default()
+                    },
+                    1_000,
+                )
+                .expect("heartbeat");
+        }
+
+        // Put 4 x (2C, 4G) on node_a -> exactly 8C/16G (100% of 1:1 physical, 25%/40% of effective).
+        for idx in 0..4_u64 {
+            let sb = format!("sb-{idx}");
+            let key = SandboxKey::new("t1", SandboxId::new(&sb).expect("id")).expect("key");
+            let created = control
+                .create(CreateRequest {
+                    key: key.clone(),
+                    spec: SandboxSpec {
+                        image_ref: "/rootfs.ext4".to_owned(),
+                        vcpu_count: 2,
+                        memory_mib: 4096,
+                        hard_ttl: Some(Duration::from_secs(3600)),
+                        lease_ttl: Some(Duration::from_secs(600)),
+                        renewal_window: Duration::from_secs(60),
+                    },
+                    idempotency_key: IdempotencyKey::new(format!("c-{sb}")).expect("idem"),
+                    now_unix_ms: 1_000 + idx,
+                })
+                .expect("create");
+            let cmd = control
+                .assign_node(
+                    &key,
+                    &node_a,
+                    created.sandbox.revision,
+                    IdempotencyKey::new(format!("a-{sb}")).expect("idem"),
+                )
+                .expect("assign");
+            control
+                .apply_node_event_at(
+                    &key,
+                    NodeEvent {
+                        operation_id: cmd.operation_id,
+                        sandbox: sb,
+                        generation: cmd.generation,
+                        fence_token: cmd.fence_token,
+                        observed: SandboxStateWire::Running,
+                        checkpoint: None,
+                        error: None,
+                    },
+                    1_500 + idx,
+                )
+                .expect("running");
+        }
+
+        let state = control.state().expect("state");
+        // MostLoaded spills onto empty node_b because node_a would exceed 1:1 physical.
+        let most_loaded_pick = state
+            .select_node_for_spec_with_strategy(
+                2,
+                4096,
+                2_000,
+                60_000,
+                SchedulerStrategy::MostLoaded,
+            )
+            .expect("most_loaded pick");
+        assert_eq!(most_loaded_pick.id, "node-b");
+
+        // DensePack keeps packing active node_a (30% host RAM) so empty node_b stays idle!
+        let dense_pick = state
+            .select_node_for_spec_with_strategy(
+                2,
+                4096,
+                2_000,
+                60_000,
+                SchedulerStrategy::DensePack,
+            )
+            .expect("dense_pack pick");
+        assert_eq!(dense_pick.id, "node-a");
+
+        // Place a 5th sandbox onto node_a (now 10C/20G > 8C/16G physical, still 40% physical RAM).
+        let key5 = SandboxKey::new("t1", SandboxId::new("sb-5").expect("id")).expect("key");
+        let created5 = control
+            .create(CreateRequest {
+                key: key5.clone(),
+                spec: SandboxSpec {
+                    image_ref: "/rootfs.ext4".to_owned(),
+                    vcpu_count: 2,
+                    memory_mib: 4096,
+                    hard_ttl: Some(Duration::from_secs(3600)),
+                    lease_ttl: Some(Duration::from_secs(600)),
+                    renewal_window: Duration::from_secs(60),
+                },
+                idempotency_key: IdempotencyKey::new("c-sb-5").expect("idem"),
+                now_unix_ms: 2_100,
+            })
+            .expect("create5");
+        let cmd5 = control
+            .assign_node(
+                &key5,
+                &node_a,
+                created5.sandbox.revision,
+                IdempotencyKey::new("a-sb-5").expect("idem"),
+            )
+            .expect("assign5");
+        control
+            .apply_node_event_at(
+                &key5,
+                NodeEvent {
+                    operation_id: cmd5.operation_id,
+                    sandbox: "sb-5".to_owned(),
+                    generation: cmd5.generation,
+                    fence_token: cmd5.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                2_200,
+            )
+            .expect("running5");
+
+        let state_over = control.state().expect("state_over");
+        // Mild-sponge rebalance (evacuate_overcommitted=true) moves 1 sandbox off node_a.
+        assert_eq!(
+            state_over.plan_rebalance(&RebalanceConfig::default()).len(),
+            1
+        );
+        // High-density rebalance (evacuate_overcommitted=false) moves ZERO sandboxes while
+        // host_memory_used_pct (30%) is below max_host_memory_used_pct (80%)!
+        let hd_cfg = RebalanceConfig {
+            evacuate_overcommitted: false,
+            max_host_memory_used_pct: 80,
+            ..RebalanceConfig::default()
+        };
+        assert_eq!(state_over.plan_rebalance(&hd_cfg).len(), 0);
+
+        // Once node_a hits real physical RAM pressure (84% >= 80%), high-density rebalance DOES
+        // evacuate onto node_b!
+        control
+            .heartbeat_with_metrics(
+                node_a,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 32,
+                    capacity_memory_mib: 40_960,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    host_memory_used_pct: 84,
+                    preempting: false,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                2_500,
+            )
+            .expect("pressure hb");
+        let state_pressured = control.state().expect("state_pressured");
+        let pressure_plans = state_pressured.plan_rebalance(&hd_cfg);
+        assert_ne!(pressure_plans.len(), 0);
+        assert_eq!(
+            pressure_plans[0].reason,
+            RebalanceReason::HostMemoryPressure
+        );
+        assert_eq!(pressure_plans[0].migration.target_node, "node-b");
     }
 }

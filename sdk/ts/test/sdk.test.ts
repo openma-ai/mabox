@@ -7,10 +7,14 @@ import {
   Mount,
   Sandbox,
   Secret,
+  Template,
+  Volume,
   allowHosts,
   buildPolicyWire,
   denyAllNetwork,
+  netRule,
   normalizeCommand,
+  tapNetwork,
 } from "../src/index.ts";
 
 interface MockSandbox {
@@ -68,6 +72,10 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
  */
 async function startMockControlServer() {
   const sandboxes = new Map<string, MockSandbox>();
+  const templates = new Map<string, Record<string, unknown>>();
+  const checkpoints = new Map<string, Record<string, unknown>>();
+  const volumes = new Map<string, Record<string, unknown>>();
+  const apiKeys = new Map<string, Record<string, unknown>>();
   const ops = new Map<string, { phase: string; error: string | null }>();
   const execOps = new Map<string, MockExecOp>();
   const virtualFs = new Map<string, Buffer>();
@@ -92,6 +100,83 @@ async function startMockControlServer() {
       return;
     }
 
+    if (method === "POST" && pathname === "/v1/keys") {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      const keyId = String(body.key_id ?? `k-${apiKeys.size + 1}`);
+      const record = {
+        key_id: keyId,
+        tenant: String(body.tenant ?? "default"),
+        role: String(body.role ?? "tenant"),
+        key_prefix: `mbx_${keyId}`,
+        description: String(body.description ?? ""),
+        created_unix_ms: Date.now(),
+        expires_at_unix_ms:
+          typeof body.expires_in_secs === "number"
+            ? Date.now() + body.expires_in_secs * 1000
+            : (body.expires_at_unix_ms ?? null),
+        revoked: false,
+      };
+      apiKeys.set(keyId, record);
+      sendJson(res, 201, {
+        key: record,
+        plaintext_token: `mbx_${keyId}.0123456789abcdef0123456789abcdef0123456789abcdef`,
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/keys") {
+      const tenantFilter = urlObj.searchParams.get("tenant");
+      const list = [...apiKeys.values()].filter(
+        (k) => !tenantFilter || k.tenant === tenantFilter,
+      );
+      sendJson(res, 200, { keys: list });
+      return;
+    }
+
+    if (method === "DELETE" && pathname.startsWith("/v1/keys/")) {
+      const keyId = decodeURIComponent(pathname.slice("/v1/keys/".length));
+      const existing = apiKeys.get(keyId);
+      if (!existing) {
+        sendJson(res, 404, { error: "API key not found" });
+        return;
+      }
+      existing.revoked = true;
+      sendJson(res, 200, { revoked: true, key: existing });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/quotas") {
+      const tenant = urlObj.searchParams.get("tenant") ?? "default";
+      const activeSandboxes = [...sandboxes.values()].filter(
+        (s) => s.tenant === tenant && s.observed !== "Stopped",
+      ).length;
+      const storageBytes = [...volumes.values()]
+        .filter((v) => v.tenant === tenant)
+        .reduce((acc, v) => acc + Number(v.size_mib ?? 0) * 1024 * 1024, 0);
+      sendJson(res, 200, {
+        tenant,
+        limits: {
+          max_sandboxes: 20,
+          max_disk_mib: 65536,
+          max_concurrent_builds: 4,
+          max_storage_bytes: 10 * 1024 * 1024 * 1024,
+          max_egress_bytes: 5 * 1024 * 1024 * 1024,
+          egress_window_ms: 86_400_000,
+          rate_limit_rps: 50,
+          rate_limit_burst: 100,
+        },
+        usage: {
+          active_sandboxes: activeSandboxes,
+          allocated_disk_mib: 0,
+          concurrent_builds: 0,
+          storage_bytes: storageBytes,
+          egress_bytes: 2048,
+        },
+      });
+      return;
+    }
+
     if (method === "GET" && pathname === "/v1/profiles") {
       sendJson(res, 200, {
         profiles: [
@@ -109,6 +194,258 @@ async function startMockControlServer() {
         ],
       });
       return;
+    }
+
+    if (method === "GET" && pathname === "/v1/templates") {
+      const tenant = urlObj.searchParams.get("tenant");
+      const list = [...templates.values()].filter((t) => !tenant || t.tenant === tenant);
+      sendJson(res, 200, { templates: list });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/templates") {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      const tenant = String(body.tenant ?? "default");
+      const templateId = String(body.template_id);
+      const key = `${tenant}/${templateId}`;
+      const prev = templates.get(key);
+      const version = prev ? Number(prev.version ?? 0) + 1 : 1;
+      const shouldBuild = body.build !== false;
+      const now = Date.now();
+      const record: Record<string, unknown> = {
+        tenant,
+        template_id: templateId,
+        alias: body.alias ?? null,
+        version,
+        status: shouldBuild ? "pending" : "ready",
+        spec: body.spec,
+        rootfs_digest:
+          (body.rootfs_digest as string | undefined) ??
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        golden_snapshot: (body.golden_snapshot as Record<string, unknown> | undefined) ?? {
+          source_sandbox: `tmpl-build-${templateId}`,
+          checkpoint_id: `tmpl-${templateId}-v${version}`,
+        },
+        init_path: "/sbin/mabox-init",
+        oci_metadata: { env: { PATH: "/usr/local/bin:/usr/bin:/bin" }, working_dir: "/app" },
+        build_logs: ["mock build started"],
+        error: null,
+        created_unix_ms: prev ? prev.created_unix_ms : now,
+        updated_unix_ms: now,
+      };
+      templates.set(key, record);
+      // Simulate worker finishing build on next poll.
+      sendJson(res, shouldBuild ? 202 : 200, record);
+      return;
+    }
+
+    if (pathname.startsWith("/v1/templates/")) {
+      const templateId = decodeURIComponent(pathname.slice("/v1/templates/".length));
+      const tenant = urlObj.searchParams.get("tenant") ?? "default";
+      const key = `${tenant}/${templateId}`;
+      const found =
+        templates.get(key) ??
+        [...templates.values()].find((t) => t.tenant === tenant && t.alias === templateId);
+      if (!found) {
+        sendJson(res, 404, { error: "template not found" });
+        return;
+      }
+      if (method === "GET") {
+        if (found.status === "pending") {
+          found.status = "ready";
+          found.updated_unix_ms = Date.now();
+        }
+        sendJson(res, 200, found);
+        return;
+      }
+      if (method === "DELETE") {
+        templates.delete(`${String(found.tenant)}/${String(found.template_id)}`);
+        sendJson(res, 200, found);
+        return;
+      }
+    }
+
+    if (method === "GET" && pathname === "/v1/volumes") {
+      const tenant = urlObj.searchParams.get("tenant");
+      const list = [...volumes.values()].filter((v) => !tenant || v.tenant === tenant);
+      sendJson(res, 200, { volumes: list });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/volumes") {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      const tenant = String(body.tenant ?? "default");
+      const volumeId = String(body.volume_id);
+      const vKey = `${tenant}/${volumeId}`;
+      if (volumes.has(vKey)) {
+        sendJson(res, 409, { error: `volume ${volumeId} already exists` });
+        return;
+      }
+      const now = Date.now();
+      const record: Record<string, unknown> = {
+        tenant,
+        volume_id: volumeId,
+        size_mib: Number(body.size_mib),
+        pool: String(body.pool ?? "default"),
+        status: "available",
+        storage_digest: null,
+        attachments: [],
+        created_unix_ms: now,
+        updated_unix_ms: now,
+        error: null,
+      };
+      volumes.set(vKey, record);
+      sendJson(res, 201, record);
+      return;
+    }
+
+    if (pathname.startsWith("/v1/volumes/")) {
+      const rest = pathname.slice("/v1/volumes/".length);
+      const tenant = urlObj.searchParams.get("tenant") ?? "default";
+      if (method === "POST" && rest.endsWith("/attach")) {
+        const body = await readJson(req);
+        const volId = decodeURIComponent(rest.slice(0, -"/attach".length));
+        const bodyTenant = String(body.tenant ?? tenant);
+        const vol = volumes.get(`${bodyTenant}/${volId}`);
+        if (!vol) {
+          sendJson(res, 404, { error: `volume ${volId} not found` });
+          return;
+        }
+        const atts = vol.attachments as Array<Record<string, unknown>>;
+        const sbName = String(body.sandbox);
+        const ro = Boolean(body.read_only);
+        const others = atts.filter((a) => a.sandbox !== sbName);
+        if ((!ro && others.length > 0) || (ro && others.some((a) => !a.read_only))) {
+          sendJson(res, 409, { error: `volume ${volId} is already attached` });
+          return;
+        }
+        vol.attachments = [
+          ...others,
+          {
+            sandbox: sbName,
+            mount_path: String(body.mount_path),
+            read_only: ro,
+            attached_unix_ms: Date.now(),
+          },
+        ];
+        vol.status = "attached";
+        vol.updated_unix_ms = Date.now();
+        sendJson(res, 200, vol);
+        return;
+      }
+      if (method === "POST" && rest.endsWith("/detach")) {
+        const body = await readJson(req);
+        const volId = decodeURIComponent(rest.slice(0, -"/detach".length));
+        const bodyTenant = String(body.tenant ?? tenant);
+        const vol = volumes.get(`${bodyTenant}/${volId}`);
+        if (!vol) {
+          sendJson(res, 404, { error: `volume ${volId} not found` });
+          return;
+        }
+        const sbName = String(body.sandbox);
+        const remaining = (vol.attachments as Array<Record<string, unknown>>).filter(
+          (a) => a.sandbox !== sbName,
+        );
+        vol.attachments = remaining;
+        vol.status = remaining.length === 0 ? "available" : "attached";
+        if (typeof body.storage_digest === "string") {
+          vol.storage_digest = body.storage_digest;
+        }
+        vol.updated_unix_ms = Date.now();
+        sendJson(res, 200, vol);
+        return;
+      }
+      if (!rest.includes("/")) {
+        const volId = decodeURIComponent(rest);
+        const vKey = `${tenant}/${volId}`;
+        const vol = volumes.get(vKey);
+        if (!vol) {
+          sendJson(res, 404, { error: `volume ${volId} not found` });
+          return;
+        }
+        if (method === "GET") {
+          sendJson(res, 200, vol);
+          return;
+        }
+        if (method === "DELETE") {
+          const atts = vol.attachments as Array<Record<string, unknown>>;
+          if (atts.length > 0) {
+            sendJson(res, 409, {
+              error: `volume ${volId} is pinned by active attachment on sandbox ${String(atts[0]?.sandbox)}`,
+            });
+            return;
+          }
+          volumes.delete(vKey);
+          sendJson(res, 200, {
+            deleted: true,
+            status: "deleted",
+            volume: { ...vol, status: "deleting" },
+          });
+          return;
+        }
+      }
+    }
+
+    if (method === "GET" && pathname === "/v1/checkpoints") {
+      const tenant = urlObj.searchParams.get("tenant");
+      const sandboxFilter = urlObj.searchParams.get("sandbox");
+      const list = [...checkpoints.values()].filter(
+        (cp) => (!tenant || cp.tenant === tenant) && (!sandboxFilter || cp.sandbox === sandboxFilter),
+      );
+      sendJson(res, 200, { checkpoints: list });
+      return;
+    }
+
+    if (pathname.startsWith("/v1/sandboxes/") && pathname.includes("/checkpoints")) {
+      const rest = pathname.slice("/v1/sandboxes/".length);
+      const splitIdx = rest.indexOf("/checkpoints");
+      const sandboxId = decodeURIComponent(rest.slice(0, splitIdx));
+      const tail = rest.slice(splitIdx + "/checkpoints".length);
+      const tenant = urlObj.searchParams.get("tenant") ?? "default";
+      if (method === "GET" && (tail === "" || tail === "/")) {
+        const list = [...checkpoints.values()].filter(
+          (cp) => cp.tenant === tenant && cp.sandbox === sandboxId,
+        );
+        sendJson(res, 200, { checkpoints: list });
+        return;
+      }
+      if (tail.startsWith("/") && tail.length > 1) {
+        const cpId = decodeURIComponent(tail.slice(1));
+        const cpKey = `${tenant}/${sandboxId}/${cpId}`;
+        const existing = checkpoints.get(cpKey);
+        if (!existing) {
+          sendJson(res, 404, { error: "checkpoint not found" });
+          return;
+        }
+        if (method === "GET") {
+          sendJson(res, 200, existing);
+          return;
+        }
+        if (method === "DELETE") {
+          const pinnedBy = [...sandboxes.values()].find(
+            (s) =>
+              s.tenant === tenant &&
+              s.observed !== "Stopped" &&
+              s.checkpoint?.source_sandbox === sandboxId &&
+              s.checkpoint?.checkpoint_id === cpId,
+          );
+          if (pinnedBy) {
+            sendJson(res, 409, {
+              error: `checkpoint ${sandboxId}:${cpId} is pinned by active sandbox ${pinnedBy.sandbox}`,
+            });
+            return;
+          }
+          checkpoints.delete(cpKey);
+          sendJson(res, 200, {
+            deleted: true,
+            status: "deleted",
+            checkpoint: { ...existing, status: "deleting", deleted_unix_ms: Date.now() },
+          });
+          return;
+        }
+      }
     }
 
     if (method === "GET" && pathname === "/v1/audit") {
@@ -489,10 +826,58 @@ async function startMockControlServer() {
 
       if (op === "create") {
         const spec = (body.spec as Record<string, unknown>) ?? {};
+        const policy = structuredClone((body.policy as Record<string, unknown>) ?? {});
+        let imageRef = String(spec.image_ref ?? "/rootfs.ext4");
+        if (typeof body.template === "string") {
+          const tmpl =
+            templates.get(`${tenant}/${body.template}`) ??
+            [...templates.values()].find((t) => t.tenant === tenant && t.alias === body.template);
+          if (!tmpl) {
+            sendJson(res, 404, { error: "template not found" });
+            return;
+          }
+          imageRef = `cas://${String(tmpl.rootfs_digest)}`;
+          policy.template = tmpl.template_id;
+          policy.template_snapshot = tmpl.golden_snapshot;
+          policy.template_init_path = tmpl.init_path;
+        }
+        if (spec.disk_size_mib !== undefined) {
+          policy.disk_size_mib = spec.disk_size_mib;
+        }
+        if (Array.isArray(policy.mounts)) {
+          for (const mount of policy.mounts as Array<Record<string, unknown>>) {
+            if (mount.kind === "volume") {
+              const volId = String(mount.source);
+              const vol = volumes.get(`${tenant}/${volId}`);
+              if (!vol) {
+                sendJson(res, 404, { error: `volume ${volId} not found` });
+                return;
+              }
+              const atts = vol.attachments as Array<Record<string, unknown>>;
+              const ro = Boolean(mount.read_only);
+              const others = atts.filter((a) => a.sandbox !== sandbox);
+              if ((!ro && others.length > 0) || (ro && others.some((a) => !a.read_only))) {
+                sendJson(res, 409, { error: `volume ${volId} is already attached` });
+                return;
+              }
+              mount.volume_size_mib = vol.size_mib;
+              vol.attachments = [
+                ...others,
+                {
+                  sandbox,
+                  mount_path: String(mount.mount_path),
+                  read_only: ro,
+                  attached_unix_ms: Date.now(),
+                },
+              ];
+              vol.status = "attached";
+            }
+          }
+        }
         const sb: MockSandbox = {
           tenant,
           sandbox,
-          image_ref: String(spec.image_ref ?? "/rootfs.ext4"),
+          image_ref: imageRef,
           desired: "Stopped",
           observed: "Creating",
           runtime_generation: 0,
@@ -506,7 +891,7 @@ async function startMockControlServer() {
             hard_deadline_unix_ms: Date.now() + 300_000,
             renewal_window_ms: 30_000,
           },
-          policy: (body.policy as Record<string, unknown>) ?? {},
+          policy,
         };
         sandboxes.set(key, sb);
         sendJson(res, 200, { operation_id: opId, replayed: false, sandbox: sb });
@@ -528,23 +913,51 @@ async function startMockControlServer() {
       } else if (op === "pause") {
         sb.desired = "Paused";
         sb.observed = "Paused";
-        sb.checkpoint = { source_sandbox: sandbox, checkpoint_id: String(body.checkpoint_id) };
+        const cpId = String(body.checkpoint_id);
+        sb.checkpoint = { source_sandbox: sandbox, checkpoint_id: cpId };
         sb.revision += 1;
+        checkpoints.set(`${tenant}/${sandbox}/${cpId}`, {
+          tenant,
+          sandbox,
+          checkpoint_id: cpId,
+          status: "active",
+          node_id: sb.assigned_node,
+          storage_bytes: 4096,
+          created_unix_ms: Date.now(),
+        });
       } else if (op === "resume" || op === "restore") {
         sb.desired = "Running";
         sb.observed = "Running";
+        if (op === "restore" && typeof body.checkpoint_id === "string") {
+          sb.checkpoint = { source_sandbox: sandbox, checkpoint_id: body.checkpoint_id };
+        }
         sb.revision += 1;
       } else if (op === "destroy") {
         sb.desired = "Stopped";
         sb.observed = "Stopped";
         sb.assigned_node = null;
         sb.revision += 1;
+        for (const vol of volumes.values()) {
+          if (vol.tenant === tenant) {
+            const remaining = (vol.attachments as Array<Record<string, unknown>>).filter(
+              (a) => a.sandbox !== sandbox,
+            );
+            vol.attachments = remaining;
+            if (remaining.length === 0 && vol.status === "attached") {
+              vol.status = "available";
+            }
+          }
+        }
       } else if (op === "renew_lease") {
         sb.lease.expires_at_unix_ms += Number(body.extension_ms ?? 0);
         sb.revision += 1;
       } else if (op === "fork") {
         const childTenant = String(body.child_tenant ?? tenant);
         const childSandbox = String(body.child_sandbox);
+        const requestedCp =
+          typeof body.checkpoint_id === "string"
+            ? { source_sandbox: sandbox, checkpoint_id: body.checkpoint_id }
+            : sb.checkpoint;
         const child: MockSandbox = {
           ...structuredClone(sb),
           tenant: childTenant,
@@ -552,7 +965,11 @@ async function startMockControlServer() {
           observed: "Paused",
           desired: "Paused",
           assigned_node: null,
+          checkpoint: requestedCp,
           revision: 1,
+          ...(body.policy_override
+            ? { policy: structuredClone(body.policy_override as Record<string, unknown>) }
+            : {}),
         };
         sandboxes.set(`${childTenant}/${childSandbox}`, child);
         sb.revision += 1;
@@ -993,4 +1410,425 @@ test("MaboxClient defaults to local mabox dev endpoint and respects MABOX_ENDPOI
     if (prevTenant === undefined) delete process.env.MABOX_TENANT;
     else process.env.MABOX_TENANT = prevTenant;
   }
+});
+
+test("Template builder, CRUD, Sandbox.create({ template }) isolation, and fork policyOverride", async () => {
+  const mock = await startMockControlServer();
+  try {
+    const built = await Template.fromImage("python:3.12-slim")
+      .runCmd("pip install pandas numpy")
+      .env({ PYTHONUNBUFFERED: "1" })
+      .workdir("/workspace")
+      .copy("/workspace/hello.py", "print('hi')\n", { mode: 0o644 })
+      .startCmd("python3 -m http.server 8000")
+      .readyCmd("curl -sf http://127.0.0.1:8000/")
+      .allowBuildHosts(["pypi.org", "files.pythonhosted.org"])
+      .registryAuth("env://GHCR_AUTH")
+      .resources({ vcpuCount: 2, memoryMib: 1024, diskSizeMib: 2048 })
+      .arch("amd64")
+      .pool("gcp-us")
+      .build("py-ds", {
+        endpoint: mock.endpoint,
+        token: "test-token",
+        tenant: "acme",
+        alias: "python-ds",
+      });
+
+    assert.equal(built.template_id, "py-ds");
+    assert.equal(built.status, "ready");
+    assert.equal(built.alias, "python-ds");
+
+    const postReq = mock.recordedRequests.find((r) => r.url === "/v1/templates");
+    assert.ok(postReq);
+    const spec = postReq.body.spec as Record<string, unknown>;
+    assert.equal(spec.base_image, "python:3.12-slim");
+    assert.equal(spec.registry_auth_ref, "env://GHCR_AUTH");
+    assert.deepEqual(spec.build_network_allowed_hosts, ["pypi.org", "files.pythonhosted.org"]);
+    assert.equal((spec.steps as unknown[]).length, 6);
+
+    const listed = await Template.list({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]?.template_id, "py-ds");
+
+    const fetched = await Template.get("python-ds", {
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+    assert.equal(fetched.template_id, "py-ds");
+
+    // Launch sandbox from template alias with completely air-gapped runtime policy.
+    await using sb = await Sandbox.create({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+      sandboxId: "sb-from-tmpl",
+      template: "python-ds",
+      network: denyAllNetwork(),
+    });
+    assert.equal(sb.record.image_ref, `cas://${"a".repeat(64)}`);
+    assert.equal(sb.policy.template, "py-ds");
+    assert.equal(sb.policy.network?.default_egress, "Deny");
+    assert.deepEqual(sb.policy.network?.allowed_hosts, []);
+
+    // Pause and fork with a decoupled policy override.
+    const cp = await sb.pause("cp-fork-override");
+    await using child = await cp.fork({
+      sandboxId: "sb-forked-override",
+      policyOverride: {
+        network: allowHosts(["api.github.com"]),
+      },
+    });
+    assert.deepEqual(child.policy.network?.allowed_hosts, ["api.github.com"]);
+    const forkReq = mock.recordedRequests.find(
+      (r) => r.url === "/v1/command" && r.body.op === "fork",
+    );
+    assert.ok(forkReq?.body.policy_override);
+
+    const deleted = await Template.delete("py-ds", {
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+    assert.equal(deleted.template_id, "py-ds");
+    const afterDelete = await Template.list({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+    assert.equal(afterDelete.length, 0);
+  } finally {
+    await mock.close();
+  }
+});
+
+test("Issue #6 snapshot management API: list, historical fork/restore by checkpoint_id, pin 409, and delete", async () => {
+  const mock = await startMockControlServer();
+  try {
+    await using sb = await Sandbox.create({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+      sandboxId: "sb-snap",
+    });
+
+    const cp1 = await sb.checkpoint("cp-1");
+    const cp2 = await sb.checkpoint("cp-2");
+
+    const listed = await sb.listCheckpoints();
+    assert.deepEqual(
+      listed.map((c) => c.checkpoint_id).sort(),
+      ["cp-1", "cp-2"],
+    );
+    const fetched = await sb.getCheckpoint("cp-1");
+    assert.equal(fetched.status, "active");
+    assert.equal(fetched.sandbox, "sb-snap");
+
+    // Forking the older cp1 handle must send `checkpoint_id: "cp-1"` explicitly!
+    await using child = await cp1.fork({ sandboxId: "sb-snap-fork-cp1" });
+    assert.equal(child.record.checkpoint?.checkpoint_id, "cp-1");
+
+    // Active child pins cp-1, active parent pins cp-2 -> both must reject DELETE with 409!
+    await assert.rejects(
+      cp1.delete({ waitMs: 1000 }),
+      (err: unknown) => err instanceof Error && err.message.includes("409"),
+    );
+    await assert.rejects(
+      cp2.delete({ waitMs: 1000 }),
+      (err: unknown) => err instanceof Error && err.message.includes("409"),
+    );
+
+    // Destroy child so cp-1 is unpinned while parent moves back to cp-1 via explicit restore!
+    await child.destroy();
+    const rolledBack = await sb.restore("cp-1");
+    assert.equal(rolledBack.checkpoint?.checkpoint_id, "cp-1");
+
+    // Now cp-2 is no longer pinned -> deleting cp-2 succeeds cleanly!
+    const deleted = await sb.deleteCheckpoint("cp-2", { waitMs: 1000 });
+    assert.equal(deleted.deleted, true);
+    assert.equal(deleted.status, "deleted");
+
+    const remaining = await sb.listCheckpoints();
+    assert.deepEqual(
+      remaining.map((c) => c.checkpoint_id),
+      ["cp-1"],
+    );
+  } finally {
+    await mock.close();
+  }
+});
+
+test("Issue #7 persistent volumes, Mount.volume(), diskSizeMib, exclusivity 409, and auto-detach", async () => {
+  const mock = await startMockControlServer();
+  try {
+    const vol = await Volume.create("vol-sdk-data", 1024, {
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+    assert.equal(vol.id, "vol-sdk-data");
+    assert.equal(vol.sizeMib, 1024);
+    assert.equal(vol.status, "available");
+
+    const listed = await Volume.list({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+    assert.equal(listed.length, 1);
+
+    await using sb = await Sandbox.create({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+      sandboxId: "sb-vol-sdk",
+      diskSizeMib: 4096,
+      mounts: {
+        "/data": vol.mount(),
+        "/scratch": Mount.memory(),
+      },
+    });
+    assert.equal(sb.policy.disk_size_mib, 4096);
+    const createReq = mock.recordedRequests.find(
+      (r) => r.url === "/v1/command" && r.body.op === "create",
+    );
+    assert.equal((createReq?.body.spec as Record<string, unknown>)?.disk_size_mib, 4096);
+
+    const attached = await vol.refresh();
+    assert.equal(attached.status, "attached");
+    assert.equal(attached.attachments?.[0]?.sandbox, "sb-vol-sdk");
+
+    // Second sandbox trying to mount same volume while RW writer is active fails with 409!
+    await assert.rejects(
+      Sandbox.create({
+        endpoint: mock.endpoint,
+        token: "test-token",
+        tenant: "acme",
+        sandboxId: "sb-vol-conflict",
+        mounts: { "/data": Mount.volume("vol-sdk-data", { readOnly: true }) },
+      }),
+      (err: unknown) => err instanceof Error && err.message.includes("409"),
+    );
+
+    // Deleting attached volume fails with 409!
+    await assert.rejects(
+      vol.delete({ waitMs: 1000 }),
+      (err: unknown) => err instanceof Error && err.message.includes("409"),
+    );
+
+    // Destroying sandbox auto-detaches volume so delete succeeds cleanly.
+    await sb.destroy();
+    const detached = await vol.refresh();
+    assert.equal(detached.status, "available");
+
+    const deleted = await vol.delete({ waitMs: 1000 });
+    assert.equal(deleted.deleted, true);
+    assert.equal(deleted.status, "deleted");
+  } finally {
+    await mock.close();
+  }
+});
+
+test("Issue #8 multi-tenant API keys CRUD and tenant quotas via MaboxClient", async () => {
+  const mock = await startMockControlServer();
+  try {
+    const admin = new MaboxClient({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+
+    const created = await admin.createApiKey({
+      keyId: "acme-ci",
+      tenant: "acme",
+      role: "builder",
+      description: "CI template builder",
+      expiresInSecs: 3600,
+    });
+    assert.equal(created.key.key_id, "acme-ci");
+    assert.equal(created.key.tenant, "acme");
+    assert.equal(created.key.role, "builder");
+    assert.equal(created.key.revoked, false);
+    assert.ok(created.plaintext_token.startsWith("mbx_acme-ci."));
+
+    const listed = await admin.listApiKeys({ tenant: "acme" });
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]?.key_id, "acme-ci");
+
+    const quotas = await admin.getQuotas({ tenant: "acme" });
+    assert.equal(quotas.tenant, "acme");
+    assert.equal(quotas.limits.max_concurrent_builds, 4);
+    assert.equal(quotas.limits.rate_limit_rps, 50);
+    assert.equal(quotas.usage.egress_bytes, 2048);
+
+    const revoked = await admin.revokeApiKey("acme-ci");
+    assert.equal(revoked.revoked, true);
+    assert.equal(revoked.key.revoked, true);
+  } finally {
+    await mock.close();
+  }
+});
+
+test("ADR-012 native release, rollout, and node lifecycle client API", async () => {
+  const recorded: Array<{ method: string; url: string; body: unknown }> = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? JSON.parse(raw) : undefined;
+      recorded.push({ method: req.method ?? "GET", url: req.url ?? "", body });
+      res.setHeader("content-type", "application/json");
+      if (req.method === "GET" && req.url === "/v1/version") {
+        res.end(
+          JSON.stringify({
+            release_id: "2026.12.03-v2",
+            version: "0.1.0",
+            git_sha: "abc1234",
+            schema_version: 2,
+            min_protocol_version: 1,
+            max_protocol_version: 2,
+            draining: false,
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/nodes/node-1/cordon") {
+        res.end(JSON.stringify({ id: "node-1", pool: "default", lifecycle_state: "cordoned", schedulable: false }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/releases") {
+        res.end(JSON.stringify(body));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/rollouts") {
+        res.end(
+          JSON.stringify({
+            rollout_id: "ro-sdk-1",
+            pool: "default",
+            from_release_id: "v1",
+            target_release_id: "2026.12.03-v2",
+            requested_strategy: "auto",
+            effective_strategy: "surge_and_drain",
+            phase: "schema_expand",
+            status: "running",
+            waves: [],
+            current_wave_index: 0,
+            slo_guardrails: {},
+            auto_promote: true,
+            auto_rollback: true,
+            max_surge: 1,
+            drain_deadline_ms: 60_000,
+            created_unix_ms: 1000,
+            updated_unix_ms: 1000,
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/rollouts/ro-sdk-1/rollback") {
+        res.end(
+          JSON.stringify({
+            rollout: { rollout_id: "ro-sdk-1", status: "rolled_back" },
+            uncordoned_old_nodes: ["node-1"],
+            cordoned_new_nodes: ["node-2"],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const client = new MaboxClient({
+    endpoint: `http://127.0.0.1:${address.port}`,
+    token: "admin-tok",
+    tenant: "acme",
+  });
+  try {
+    const version = await client.getVersion();
+    assert.equal(version.schema_version, 2);
+    assert.equal(version.release_id, "2026.12.03-v2");
+
+    const cordoned = await client.cordonNode("node-1", "upgrade");
+    assert.equal(cordoned.lifecycle_state, "cordoned");
+
+    const rel = await client.registerRelease({
+      release_id: "2026.12.03-v2",
+      git_sha: "abc1234",
+      runtime_compat: { compat_class_id: "compat-v2" },
+    });
+    assert.equal(rel.release_id, "2026.12.03-v2");
+
+    const ro = await client.startRollout({
+      pool: "default",
+      targetReleaseId: "2026.12.03-v2",
+      strategy: "auto",
+    });
+    assert.equal(ro.rollout_id, "ro-sdk-1");
+    assert.equal(ro.effective_strategy, "surge_and_drain");
+
+    const rb = await client.rollbackRollout("ro-sdk-1", "canary alert");
+    assert.equal(rb.rollout.status, "rolled_back");
+    assert.deepEqual(rb.uncordoned_old_nodes, ["node-1"]);
+    assert.deepEqual(rb.cordoned_new_nodes, ["node-2"]);
+    assert.equal(recorded.length, 5);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("Issue #9 TAP/virtio-net policy builders (tapNetwork, netRule) and air-gapped default", () => {
+  const airgapped = buildPolicyWire({
+    network: allowHosts(["api.github.com"]),
+  });
+  assert.equal(airgapped.network?.mode, undefined);
+
+  const wire = buildPolicyWire({
+    network: tapNetwork({
+      rules: [
+        netRule({ cidr: "140.82.112.0/20", protocol: "tcp", port: 22 }),
+        netRule({
+          direction: "Ingress",
+          action: "Allow",
+          cidr: "203.0.113.0/24",
+          protocol: "tcp",
+          portStart: 8000,
+          portEnd: 8080,
+        }),
+      ],
+      allowedHosts: ["api.github.com"],
+    }),
+    secrets: {
+      GITHUB_TOKEN: Secret.fromRef("env://GITHUB_TOKEN", ["api.github.com"]),
+    },
+  });
+  assert.equal(wire.network?.mode, "tap");
+  assert.equal(wire.network?.default_egress, "Deny");
+  assert.equal(wire.network?.default_ingress, "Deny");
+  assert.deepEqual(wire.network?.rules, [
+    {
+      direction: "Egress",
+      action: "Allow",
+      cidr: "140.82.112.0/20",
+      port_start: 22,
+      port_end: 22,
+      protocol: "tcp",
+    },
+    {
+      direction: "Ingress",
+      action: "Allow",
+      cidr: "203.0.113.0/24",
+      port_start: 8000,
+      port_end: 8080,
+      protocol: "tcp",
+    },
+  ]);
+  assert.deepEqual(wire.network?.allowed_hosts, ["api.github.com"]);
 });

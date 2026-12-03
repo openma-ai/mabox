@@ -7,7 +7,8 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::{ClientConfig, RootCertStore};
+use mabox_control::{TlsClientOptions, build_rustls_client_config};
+use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -55,6 +56,18 @@ impl std::error::Error for ApiError {}
 
 impl ApiClient {
     pub fn new(endpoint: &str, token: Option<String>) -> Result<Self, ApiError> {
+        let tls_options = TlsClientOptions::from_env().map_err(|message| ApiError {
+            status: None,
+            message,
+        })?;
+        Self::new_with_tls(endpoint, token, &tls_options)
+    }
+
+    pub fn new_with_tls(
+        endpoint: &str,
+        token: Option<String>,
+        tls_options: &TlsClientOptions,
+    ) -> Result<Self, ApiError> {
         let trimmed = endpoint.trim().trim_end_matches('/');
         let (scheme, rest) = if let Some(after) = trimmed.strip_prefix("https://") {
             (Scheme::Https, after)
@@ -74,11 +87,10 @@ impl ApiClient {
         let (host, port) = parse_authority(authority, scheme)?;
 
         mabox_node::install_default_crypto_provider();
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let tls = build_rustls_client_config(tls_options).map_err(|message| ApiError {
+            status: None,
+            message,
+        })?;
 
         Ok(Self {
             scheme,
@@ -86,7 +98,7 @@ impl ApiClient {
             port,
             base_path,
             token: token.filter(|value| !value.trim().is_empty()),
-            tls: Arc::new(tls),
+            tls,
         })
     }
 
@@ -95,6 +107,16 @@ impl ApiClient {
         serde_json::from_slice(&body).map_err(|error| ApiError {
             status: None,
             message: format!("failed to decode JSON response from GET {path}: {error}"),
+        })
+    }
+
+    pub async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
+        let body = self
+            .request("DELETE", path, None, "application/json")
+            .await?;
+        serde_json::from_slice(&body).map_err(|error| ApiError {
+            status: None,
+            message: format!("failed to decode JSON response from DELETE {path}: {error}"),
         })
     }
 

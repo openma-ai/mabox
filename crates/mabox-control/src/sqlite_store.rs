@@ -34,13 +34,16 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use crate::autoscaler::PersistedAutoscalerState;
 use crate::lsm_store::{LsmDurability, LsmMeta, LsmStore, Ordered};
 use crate::{
-    AuditEvent, ControlError, ControlState, ControlStore, CreateRequest, DefragConfig,
-    DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey,
+    ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointRecord, ControlError, ControlState,
+    ControlStore, CreateRequest, DefragConfig, DefragExecutionReport, DesiredState,
+    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, NodeCheckpointDeleteDispatch,
     NodeCommand, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId,
-    OperationKind, OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency,
-    PersistedNode, PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig,
-    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord,
-    SandboxStateWire, SchedulerStrategy, StoreError,
+    NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, OperationKind, OperationRef,
+    PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
+    PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport,
+    STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy,
+    StoreError, TemplateBuildEvent, TemplateRecord, VolumeAttachment, VolumeRecord,
+    VolumeSyncEvent,
 };
 
 const COMMIT_PENDING: u8 = 0;
@@ -49,7 +52,7 @@ const COMMIT_ERR: u8 = 2;
 
 const MAX_GROUP_COMMIT_BATCH: usize = 256;
 
-const SQLITE_SCHEMA_DDL: &str = "
+pub(crate) const SQLITE_SCHEMA_DDL: &str = "
 CREATE TABLE IF NOT EXISTS mabox_control_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     version INTEGER NOT NULL,
@@ -144,6 +147,34 @@ CREATE TABLE IF NOT EXISTS mabox_audit_events (
 
 CREATE TABLE IF NOT EXISTS mabox_autoscaler_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mabox_templates (
+    tenant TEXT NOT NULL,
+    template_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (tenant, template_id)
+);
+
+CREATE TABLE IF NOT EXISTS mabox_checkpoints (
+    tenant TEXT NOT NULL,
+    sandbox TEXT NOT NULL,
+    checkpoint_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (tenant, sandbox, checkpoint_id)
+);
+
+CREATE TABLE IF NOT EXISTS mabox_volumes (
+    tenant TEXT NOT NULL,
+    volume_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (tenant, volume_id)
+);
+
+CREATE TABLE IF NOT EXISTS mabox_api_keys (
+    key_id TEXT PRIMARY KEY,
+    tenant TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
 ";
@@ -315,6 +346,55 @@ pub(crate) enum SqliteOp {
     PutAutoscalerState {
         payload_json: String,
     },
+    PutTemplate {
+        tenant: String,
+        template_id: String,
+        payload_json: String,
+    },
+    DeleteTemplate {
+        tenant: String,
+        template_id: String,
+    },
+    PutCheckpoint {
+        tenant: String,
+        sandbox: String,
+        checkpoint_id: String,
+        payload_json: String,
+    },
+    DeleteCheckpoint {
+        tenant: String,
+        sandbox: String,
+        checkpoint_id: String,
+    },
+    PutVolume {
+        tenant: String,
+        volume_id: String,
+        payload_json: String,
+    },
+    DeleteVolume {
+        tenant: String,
+        volume_id: String,
+    },
+    PutApiKey {
+        key_id: String,
+        tenant: String,
+        payload_json: String,
+    },
+    DeleteApiKey {
+        key_id: String,
+    },
+    PutRelease {
+        release_id: String,
+        created_unix_ms: u64,
+        payload_json: String,
+    },
+    PutRollout {
+        rollout_id: String,
+        pool: String,
+        status: String,
+        updated_unix_ms: u64,
+        payload_json: String,
+    },
 }
 
 struct CommitWaiter {
@@ -370,6 +450,12 @@ pub(crate) struct LoadedSqliteState {
     pub exec_results: Vec<Ordered<PersistedExecResult>>,
     pub audit_events: Vec<(u64, AuditEvent)>,
     pub autoscaler: Option<PersistedAutoscalerState>,
+    pub templates: Vec<TemplateRecord>,
+    pub checkpoints: Vec<CheckpointRecord>,
+    pub volumes: Vec<VolumeRecord>,
+    pub api_keys: Vec<ApiKeyRecord>,
+    pub releases: Vec<crate::ReleaseManifest>,
+    pub rollouts: Vec<crate::RolloutRecord>,
 }
 
 pub(crate) struct SqliteDriver {
@@ -500,7 +586,17 @@ fn open_configured_connection(
         durability.synchronous_pragma()
     );
     conn.execute_batch(&pragmas).map_err(sqlite_err)?;
-    conn.execute_batch(SQLITE_SCHEMA_DDL).map_err(sqlite_err)?;
+    let release_id = std::env::var("MABOX_RELEASE_ID")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    crate::migrations::apply_sqlite_migrations(
+        &conn,
+        crate::normalized_postgres::SCHEMA_SQL,
+        SQLITE_SCHEMA_DDL,
+        &release_id,
+    )?;
     Ok(conn)
 }
 
@@ -682,6 +778,100 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         }
     };
 
+    let templates = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM mabox_templates ORDER BY tenant ASC, template_id ASC",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: TemplateRecord =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
+    let checkpoints = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM mabox_checkpoints ORDER BY tenant ASC, sandbox ASC, checkpoint_id ASC",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: CheckpointRecord =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
+    let volumes = {
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM mabox_volumes ORDER BY tenant ASC, volume_id ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: VolumeRecord =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
+    let api_keys = {
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM mabox_api_keys ORDER BY key_id ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: ApiKeyRecord =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
+    let releases = {
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM mabox_releases ORDER BY created_unix_ms DESC, release_id ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: crate::ReleaseManifest =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
+    let rollouts = {
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM mabox_rollouts ORDER BY updated_unix_ms DESC, rollout_id ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: crate::RolloutRecord =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
     Ok(LoadedSqliteState {
         meta,
         sandboxes,
@@ -692,6 +882,12 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         exec_results,
         audit_events,
         autoscaler,
+        templates,
+        checkpoints,
+        volumes,
+        api_keys,
+        releases,
+        rollouts,
     })
 }
 
@@ -712,6 +908,16 @@ struct PreparedStatements<'conn> {
     put_audit_event: rusqlite::Statement<'conn>,
     del_audit_event: rusqlite::Statement<'conn>,
     put_autoscaler_state: rusqlite::Statement<'conn>,
+    put_template: rusqlite::Statement<'conn>,
+    del_template: rusqlite::Statement<'conn>,
+    put_checkpoint: rusqlite::Statement<'conn>,
+    del_checkpoint: rusqlite::Statement<'conn>,
+    put_volume: rusqlite::Statement<'conn>,
+    del_volume: rusqlite::Statement<'conn>,
+    put_api_key: rusqlite::Statement<'conn>,
+    del_api_key: rusqlite::Statement<'conn>,
+    put_release: rusqlite::Statement<'conn>,
+    put_rollout: rusqlite::Statement<'conn>,
 }
 
 impl<'conn> PreparedStatements<'conn> {
@@ -830,6 +1036,52 @@ impl<'conn> PreparedStatements<'conn> {
                 "INSERT INTO mabox_autoscaler_state (id, payload_json)
                  VALUES (1, ?1)
                  ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
+            )?,
+            put_template: conn.prepare(
+                "INSERT INTO mabox_templates (tenant, template_id, payload_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(tenant, template_id) DO UPDATE SET payload_json = excluded.payload_json",
+            )?,
+            del_template: conn.prepare(
+                "DELETE FROM mabox_templates WHERE tenant = ?1 AND template_id = ?2",
+            )?,
+            put_checkpoint: conn.prepare(
+                "INSERT INTO mabox_checkpoints (tenant, sandbox, checkpoint_id, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(tenant, sandbox, checkpoint_id) DO UPDATE SET payload_json = excluded.payload_json",
+            )?,
+            del_checkpoint: conn.prepare(
+                "DELETE FROM mabox_checkpoints WHERE tenant = ?1 AND sandbox = ?2 AND checkpoint_id = ?3",
+            )?,
+            put_volume: conn.prepare(
+                "INSERT INTO mabox_volumes (tenant, volume_id, payload_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(tenant, volume_id) DO UPDATE SET payload_json = excluded.payload_json",
+            )?,
+            del_volume: conn.prepare(
+                "DELETE FROM mabox_volumes WHERE tenant = ?1 AND volume_id = ?2",
+            )?,
+            put_api_key: conn.prepare(
+                "INSERT INTO mabox_api_keys (key_id, tenant, payload_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key_id) DO UPDATE SET
+                   tenant = excluded.tenant,
+                   payload_json = excluded.payload_json",
+            )?,
+            del_api_key: conn.prepare("DELETE FROM mabox_api_keys WHERE key_id = ?1")?,
+            put_release: conn.prepare(
+                "INSERT INTO mabox_releases (release_id, created_unix_ms, payload_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(release_id) DO UPDATE SET payload_json = excluded.payload_json",
+            )?,
+            put_rollout: conn.prepare(
+                "INSERT INTO mabox_rollouts (rollout_id, pool, status, updated_unix_ms, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(rollout_id) DO UPDATE SET
+                   pool = excluded.pool,
+                   status = excluded.status,
+                   updated_unix_ms = excluded.updated_unix_ms,
+                   payload_json = excluded.payload_json",
             )?,
         })
     }
@@ -1007,6 +1259,89 @@ impl<'conn> PreparedStatements<'conn> {
             }
             SqliteOp::PutAutoscalerState { payload_json } => {
                 self.put_autoscaler_state.execute(params![payload_json])?;
+            }
+            SqliteOp::PutTemplate {
+                tenant,
+                template_id,
+                payload_json,
+            } => {
+                self.put_template
+                    .execute(params![tenant, template_id, payload_json])?;
+            }
+            SqliteOp::DeleteTemplate {
+                tenant,
+                template_id,
+            } => {
+                self.del_template.execute(params![tenant, template_id])?;
+            }
+            SqliteOp::PutCheckpoint {
+                tenant,
+                sandbox,
+                checkpoint_id,
+                payload_json,
+            } => {
+                self.put_checkpoint.execute(params![
+                    tenant,
+                    sandbox,
+                    checkpoint_id,
+                    payload_json
+                ])?;
+            }
+            SqliteOp::DeleteCheckpoint {
+                tenant,
+                sandbox,
+                checkpoint_id,
+            } => {
+                self.del_checkpoint
+                    .execute(params![tenant, sandbox, checkpoint_id])?;
+            }
+            SqliteOp::PutVolume {
+                tenant,
+                volume_id,
+                payload_json,
+            } => {
+                self.put_volume
+                    .execute(params![tenant, volume_id, payload_json])?;
+            }
+            SqliteOp::DeleteVolume { tenant, volume_id } => {
+                self.del_volume.execute(params![tenant, volume_id])?;
+            }
+            SqliteOp::PutApiKey {
+                key_id,
+                tenant,
+                payload_json,
+            } => {
+                self.put_api_key
+                    .execute(params![key_id, tenant, payload_json])?;
+            }
+            SqliteOp::DeleteApiKey { key_id } => {
+                self.del_api_key.execute(params![key_id])?;
+            }
+            SqliteOp::PutRelease {
+                release_id,
+                created_unix_ms,
+                payload_json,
+            } => {
+                self.put_release.execute(params![
+                    release_id,
+                    u64_to_sql(*created_unix_ms),
+                    payload_json
+                ])?;
+            }
+            SqliteOp::PutRollout {
+                rollout_id,
+                pool,
+                status,
+                updated_unix_ms,
+                payload_json,
+            } => {
+                self.put_rollout.execute(params![
+                    rollout_id,
+                    pool,
+                    status,
+                    u64_to_sql(*updated_unix_ms),
+                    payload_json
+                ])?;
             }
         }
         Ok(())
@@ -1425,6 +1760,385 @@ impl SqliteStore {
         self.inner.create_with_policy(request, policy)
     }
 
+    /// Lock-free `fork_with_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, conflict, or SQLite failure.
+    pub fn fork_with_policy(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&SandboxPolicy>,
+    ) -> Result<OperationRef, ControlError> {
+        self.inner
+            .fork_with_policy(source, child, idempotency_key, now_unix_ms, policy_override)
+    }
+
+    /// Lock-free `fork_from_checkpoint`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing checkpoint, validation, conflict, or SQLite failure.
+    pub fn fork_from_checkpoint(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&SandboxPolicy>,
+        checkpoint_id: Option<&str>,
+    ) -> Result<OperationRef, ControlError> {
+        self.inner.fork_from_checkpoint(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            checkpoint_id,
+        )
+    }
+
+    /// Lock-free `restore_checkpoint`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when checkpoint is missing/deleting or restore fails.
+    pub fn restore_checkpoint(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        checkpoint_id: Option<&str>,
+    ) -> Result<NodeCommand, ControlError> {
+        self.inner
+            .restore_checkpoint(key, node, expected_revision, idempotency_key, checkpoint_id)
+    }
+
+    /// Persists or updates a durable checkpoint metadata record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or SQLite failure.
+    pub fn upsert_checkpoint(
+        &self,
+        record: &CheckpointRecord,
+    ) -> Result<CheckpointRecord, ControlError> {
+        self.inner.upsert_checkpoint(record)
+    }
+
+    /// Fetches one checkpoint record by `(tenant, sandbox, checkpoint_id)`.
+    #[must_use]
+    pub fn get_checkpoint(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Option<CheckpointRecord> {
+        self.inner.get_checkpoint(tenant, sandbox, checkpoint_id)
+    }
+
+    /// Lists checkpoint records filtered by optional `tenant` and `sandbox`.
+    #[must_use]
+    pub fn list_checkpoints(
+        &self,
+        tenant: Option<&str>,
+        sandbox: Option<&str>,
+    ) -> Vec<CheckpointRecord> {
+        self.inner.list_checkpoints(tenant, sandbox)
+    }
+
+    /// Marks a checkpoint `Deleting` after fail-closed pin safety checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, pinned, or on SQLite failure.
+    pub fn request_delete_checkpoint(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        checkpoint_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<CheckpointRecord, ControlError> {
+        self.inner
+            .request_delete_checkpoint(tenant, sandbox, checkpoint_id, now_unix_ms)
+    }
+
+    /// Returns pending `Deleting` checkpoints for `pool`.
+    #[must_use]
+    pub fn pending_checkpoint_deletes(
+        &self,
+        pool: &str,
+        max_items: usize,
+    ) -> Vec<NodeCheckpointDeleteDispatch> {
+        self.inner.pending_checkpoint_deletes(pool, max_items)
+    }
+
+    /// Commits a worker [`CheckpointDeleteEvent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn apply_checkpoint_delete_event(
+        &self,
+        event: &CheckpointDeleteEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        self.inner.apply_checkpoint_delete_event(event)
+    }
+
+    /// Creates a new durable persistent volume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, duplicate id, or SQLite failure.
+    pub fn create_volume(&self, record: &VolumeRecord) -> Result<VolumeRecord, ControlError> {
+        self.inner.create_volume(record)
+    }
+
+    /// Registers an immutable release manifest (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid manifest, conflicting duplicate, or SQLite failure.
+    pub fn register_release(
+        &self,
+        manifest: &crate::ReleaseManifest,
+    ) -> Result<crate::ReleaseManifest, ControlError> {
+        self.inner.register_release(manifest)
+    }
+
+    /// Fetches one registered release manifest by `release_id`.
+    #[must_use]
+    pub fn get_release(&self, release_id: &str) -> Option<crate::ReleaseManifest> {
+        self.inner.get_release(release_id)
+    }
+
+    /// Lists all registered release manifests newest first.
+    #[must_use]
+    pub fn list_releases(&self) -> Vec<crate::ReleaseManifest> {
+        self.inner.list_releases()
+    }
+
+    /// Creates a new native rollout record (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing release, concurrent active rollout on pool, or SQLite failure.
+    pub fn create_rollout(
+        &self,
+        rollout: &crate::RolloutRecord,
+    ) -> Result<crate::RolloutRecord, ControlError> {
+        self.inner.create_rollout(rollout)
+    }
+
+    /// Fetches one rollout record by `rollout_id`.
+    #[must_use]
+    pub fn get_rollout(&self, rollout_id: &str) -> Option<crate::RolloutRecord> {
+        self.inner.get_rollout(rollout_id)
+    }
+
+    /// Lists rollout records, optionally filtered by `pool`.
+    #[must_use]
+    pub fn list_rollouts(&self, pool: Option<&str>) -> Vec<crate::RolloutRecord> {
+        self.inner.list_rollouts(pool)
+    }
+
+    /// Persists an updated rollout record (phase/wave/status/SLO/rollback).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing or on SQLite failure.
+    pub fn update_rollout(
+        &self,
+        rollout: &crate::RolloutRecord,
+    ) -> Result<crate::RolloutRecord, ControlError> {
+        self.inner.update_rollout(rollout)
+    }
+
+    /// Fetches one durable persistent volume by `(tenant, volume_id)`.
+    #[must_use]
+    pub fn get_volume(&self, tenant: &str, volume_id: &str) -> Option<VolumeRecord> {
+        self.inner.get_volume(tenant, volume_id)
+    }
+
+    /// Lists durable persistent volumes, optionally filtered by tenant.
+    #[must_use]
+    pub fn list_volumes(&self, tenant: Option<&str>) -> Vec<VolumeRecord> {
+        self.inner.list_volumes(tenant)
+    }
+
+    /// Attaches a sandbox to a persistent volume while enforcing pool and
+    /// single-writer exclusivity rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, conflicting, or on SQLite failure.
+    pub fn attach_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        attachment: &VolumeAttachment,
+        sandbox_pool: &str,
+        now_unix_ms: u64,
+    ) -> Result<VolumeRecord, ControlError> {
+        self.inner
+            .attach_volume(tenant, volume_id, attachment, sandbox_pool, now_unix_ms)
+    }
+
+    /// Detaches a sandbox from a persistent volume and optionally updates its
+    /// durable CAS `storage_digest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn detach_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        sandbox: &str,
+        storage_digest: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        self.inner
+            .detach_volume(tenant, volume_id, sandbox, storage_digest, now_unix_ms)
+    }
+
+    /// Marks an unattached persistent volume `Deleting` after fail-closed pin checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, pinned, or on SQLite failure.
+    pub fn request_delete_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<VolumeRecord, ControlError> {
+        self.inner
+            .request_delete_volume(tenant, volume_id, now_unix_ms)
+    }
+
+    /// Returns pending `Deleting` volumes matching `pool`.
+    #[must_use]
+    pub fn pending_volume_deletes(
+        &self,
+        pool: &str,
+        max_items: usize,
+    ) -> Vec<NodeVolumeDeleteDispatch> {
+        self.inner.pending_volume_deletes(pool, max_items)
+    }
+
+    /// Commits a worker [`VolumeSyncEvent`] onto the durable volume catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn apply_volume_event(
+        &self,
+        event: &VolumeSyncEvent,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        self.inner.apply_volume_event(event)
+    }
+
+    /// Creates a new scoped API key record (hash-only) in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, duplicate `key_id`, or SQLite failure.
+    pub fn create_api_key(&self, record: &ApiKeyRecord) -> Result<ApiKeyRecord, ControlError> {
+        self.inner.create_api_key(record)
+    }
+
+    /// Looks up one API key record by `key_id`.
+    #[must_use]
+    pub fn get_api_key(&self, key_id: &str) -> Option<ApiKeyRecord> {
+        self.inner.get_api_key(key_id)
+    }
+
+    /// Lists API key records, optionally filtered by `tenant`.
+    #[must_use]
+    pub fn list_api_keys(&self, tenant: Option<&str>) -> Vec<ApiKeyRecord> {
+        self.inner.list_api_keys(tenant)
+    }
+
+    /// Revokes and removes a persisted API key record by `key_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or SQLite failure.
+    pub fn revoke_api_key(
+        &self,
+        key_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<Option<ApiKeyRecord>, ControlError> {
+        self.inner.revoke_api_key(key_id, now_unix_ms)
+    }
+
+    /// Persists or updates a dynamic template record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or SQLite failure.
+    pub fn upsert_template(&self, record: &TemplateRecord) -> Result<TemplateRecord, ControlError> {
+        self.inner.upsert_template(record)
+    }
+
+    /// Looks up a template by tenant and id or alias.
+    #[must_use]
+    pub fn get_template(&self, tenant: &str, id_or_alias: &str) -> Option<TemplateRecord> {
+        self.inner.get_template(tenant, id_or_alias)
+    }
+
+    /// Lists durable templates, optionally filtered by tenant.
+    #[must_use]
+    pub fn list_templates(&self, tenant: Option<&str>) -> Vec<TemplateRecord> {
+        self.inner.list_templates(tenant)
+    }
+
+    /// Deletes a durable template by tenant and id or alias.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn delete_template(
+        &self,
+        tenant: &str,
+        id_or_alias: &str,
+    ) -> Result<Option<TemplateRecord>, ControlError> {
+        self.inner.delete_template(tenant, id_or_alias)
+    }
+
+    /// Claims up to `max_claims` pending template builds in `pool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn claim_pending_template_builds(
+        &self,
+        node_id: &str,
+        pool: &str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> Result<Vec<NodeTemplateBuildDispatch>, ControlError> {
+        self.inner
+            .claim_pending_template_builds(node_id, pool, max_claims, now_unix_ms)
+    }
+
+    /// Applies a worker [`TemplateBuildEvent`] onto a durable template.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing or on SQLite failure.
+    pub fn apply_template_build_event(
+        &self,
+        event: &TemplateBuildEvent,
+    ) -> Result<TemplateRecord, ControlError> {
+        self.inner.apply_template_build_event(event)
+    }
+
     /// Lock-free `renew_lease`.
     ///
     /// # Errors
@@ -1590,6 +2304,21 @@ impl SqliteStore {
         self.inner.reconcile_node_restart(node)
     }
 
+    /// Lock-free Track A selective reattach reconciliation (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn reconcile_node_reattach(
+        &self,
+        node: &NodeId,
+        reattached: &[crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> Result<crate::ReattachReconciliationReport, ControlError> {
+        self.inner
+            .reconcile_node_reattach(node, reattached, at_unix_ms)
+    }
+
     /// Lock-free `heartbeat_with_metrics` (Wave 7/8 multi-pool + physical headroom).
     ///
     /// # Errors
@@ -1616,6 +2345,40 @@ impl SqliteStore {
         dry_run: bool,
     ) -> Result<RebalanceExecutionReport, ControlError> {
         self.inner.execute_rebalance_step(config, dry_run)
+    }
+
+    /// Transitions a node's native release/maintenance lifecycle state (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when the node is missing or persistence fails.
+    pub fn set_node_lifecycle_state(
+        &self,
+        node: &NodeId,
+        requested_state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> Result<crate::NodeCapacityView, ControlError> {
+        self.inner.set_node_lifecycle_state(
+            node,
+            requested_state,
+            reason,
+            deadline_unix_ms,
+            now_unix_ms,
+        )
+    }
+
+    /// Commits a fenced emergency preemption checkpoint (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing sandbox, stale fence, or persistence failure.
+    pub fn apply_emergency_checkpoint(
+        &self,
+        report: &crate::EmergencyCheckpointReport,
+    ) -> Result<SandboxRecord, ControlError> {
+        self.inner.apply_emergency_checkpoint(report)
     }
 
     /// Lock-free `queue_pending_assignment` (Wave 7 queued pending scale-from-zero).

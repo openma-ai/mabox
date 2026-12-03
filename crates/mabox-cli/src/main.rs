@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
-    MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkPolicy, SandboxPolicy,
-    SecretBinding,
+    MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkDirection, NetworkMode,
+    NetworkPolicy, NetworkRule, SandboxPolicy, SecretBinding, TemplateBuildStep, TemplateSpec,
 };
 use mabox_core::SandboxId;
 use mabox_node::{
@@ -82,15 +82,19 @@ impl GlobalOpts {
 struct CreateFlags {
     sandbox_id: Option<String>,
     node_id: Option<String>,
+    template: Option<String>,
     image_ref: String,
     profile: Option<String>,
     vcpu_count: u8,
     memory_mib: u32,
+    disk_size_mib: Option<u32>,
     hard_ttl_ms: Option<u64>,
     lease_ttl_ms: Option<u64>,
     renewal_window_ms: u64,
     deny_network: bool,
     allow_private_ips: bool,
+    network_mode: NetworkMode,
+    net_rules: Vec<NetworkRule>,
     allowed_hosts: Vec<String>,
     blocked_hosts: Vec<String>,
     secrets: Vec<SecretBinding>,
@@ -103,15 +107,19 @@ impl Default for CreateFlags {
         Self {
             sandbox_id: None,
             node_id: None,
+            template: None,
             image_ref: "/rootfs.ext4".to_owned(),
             profile: None,
             vcpu_count: 1,
             memory_mib: 256,
+            disk_size_mib: None,
             hard_ttl_ms: None,
             lease_ttl_ms: None,
             renewal_window_ms: 30_000,
             deny_network: false,
             allow_private_ips: false,
+            network_mode: NetworkMode::Airgapped,
+            net_rules: Vec::new(),
             allowed_hosts: Vec::new(),
             blocked_hosts: Vec::new(),
             secrets: Vec::new(),
@@ -135,8 +143,13 @@ impl CreateFlags {
             || !self.allowed_hosts.is_empty()
             || !self.blocked_hosts.is_empty()
             || self.allow_private_ips
+            || self.network_mode != NetworkMode::Airgapped
+            || !self.net_rules.is_empty()
         {
-            let default_egress = if self.deny_network || !self.allowed_hosts.is_empty() {
+            let default_egress = if self.deny_network
+                || !self.allowed_hosts.is_empty()
+                || !self.net_rules.is_empty()
+            {
                 NetworkAction::Deny
             } else {
                 NetworkAction::Allow
@@ -144,10 +157,11 @@ impl CreateFlags {
             NetworkPolicy {
                 default_ingress: NetworkAction::Deny,
                 default_egress,
-                rules: Vec::new(),
+                rules: self.net_rules.clone(),
                 allowed_hosts: self.allowed_hosts.clone(),
                 blocked_hosts: self.blocked_hosts.clone(),
                 allow_private_ips: self.allow_private_ips,
+                mode: self.network_mode,
             }
         } else {
             NetworkPolicy::default()
@@ -156,11 +170,13 @@ impl CreateFlags {
         let mut policy = SandboxPolicy {
             profile: self.profile.clone(),
             pool: String::new(),
+            disk_size_mib: self.disk_size_mib,
             autopause: mabox_control::AutopausePolicy::default(),
             network,
             vaults: Vec::new(),
             mounts,
             secrets: self.secrets.clone(),
+            ..SandboxPolicy::default()
         };
         policy.ensure_secret_placeholders();
         policy
@@ -180,6 +196,7 @@ async fn main() -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
     let (mut globals, rest) = parse_global_prefix(raw_args)?;
     let Some((command, args)) = rest.split_first() else {
@@ -219,8 +236,28 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_resume(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
+        "restore" => {
+            cmd_restore(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         "fork" => {
             cmd_fork(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "snapshot" | "snapshots" | "checkpoint" | "checkpoints" => {
+            cmd_snapshot(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "volume" | "volumes" => {
+            cmd_volume(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "key" | "keys" => {
+            cmd_key(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "quotas" | "quota" => {
+            cmd_quotas(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "rm" | "destroy" => {
@@ -231,12 +268,24 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_ps(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
-        "nodes" => {
+        "node" | "nodes" => {
             cmd_nodes(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "release" | "releases" => {
+            cmd_release(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "rollout" | "rollouts" => {
+            cmd_rollout(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "profiles" => {
             cmd_profiles(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "template" | "templates" => {
+            cmd_template(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "inspect" => {
@@ -905,10 +954,78 @@ async fn cmd_resume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
     Ok(())
 }
 
+async fn cmd_restore(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut sandbox_id: Option<String> = None;
+    let mut checkpoint_id: Option<String> = None;
+    let mut node_id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--checkpoint" => checkpoint_id = Some(take_value(args, &mut i, "--checkpoint")?),
+            "--node" => node_id = Some(take_value(args, &mut i, "--node")?),
+            other if !other.starts_with('-') && sandbox_id.is_none() => {
+                sandbox_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox restore`: {other}")),
+        }
+    }
+    let sandbox_id = sandbox_id.ok_or_else(|| {
+        "usage: mabox restore <sandbox> [--checkpoint ID] [--node NODE]".to_owned()
+    })?;
+    let client = globals.client()?;
+    let latest = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
+    let rev = latest["revision"].as_u64().unwrap_or(0);
+    let target_node =
+        match node_id.or_else(|| latest["assigned_node"].as_str().map(ToOwned::to_owned)) {
+            Some(node) => node,
+            None => select_healthy_node(&client, 1, 256).await?,
+        };
+    let mut body = json!({
+        "op": "restore",
+        "tenant": globals.tenant,
+        "sandbox": sandbox_id,
+        "node_id": target_node,
+        "expected_revision": rev,
+        "idempotency_key": next_id("restore"),
+    });
+    if let Some(cp_id) = &checkpoint_id {
+        body["checkpoint_id"] = json!(cp_id);
+    }
+    let resp: Value = client
+        .post_json("/v1/command", &body)
+        .await
+        .map_err(|e| e.to_string())?;
+    let op_id = resp["operation_id"]
+        .as_str()
+        .ok_or_else(|| "missing operation_id from restore".to_owned())?;
+    wait_for_operation(&client, op_id, READY_TIMEOUT_MS).await?;
+    let updated = wait_for_observed(&client, &globals.tenant, &sandbox_id, "Running").await?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?
+        );
+    } else if let Some(cp_id) = checkpoint_id {
+        println!("restored {sandbox_id} to checkpoint {cp_id} on {target_node}");
+    } else {
+        println!("restored {sandbox_id} on {target_node}");
+    }
+    Ok(())
+}
+
 async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let mut source: Option<String> = None;
     let mut child_id: Option<String> = None;
     let mut node_id: Option<String> = None;
+    let mut checkpoint_id: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -921,6 +1038,7 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
             }
             "--id" => child_id = Some(take_value(args, &mut i, "--id")?),
             "--node" => node_id = Some(take_value(args, &mut i, "--node")?),
+            "--checkpoint" => checkpoint_id = Some(take_value(args, &mut i, "--checkpoint")?),
             other if !other.starts_with('-') && source.is_none() => {
                 source = Some(other.to_owned());
                 i += 1;
@@ -929,7 +1047,7 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
         }
     }
     let source = source.ok_or_else(|| {
-        "usage: mabox fork <source-sandbox> [--id CHILD] [--node NODE]".to_owned()
+        "usage: mabox fork <source-sandbox> [--checkpoint ID] [--id CHILD] [--node NODE]".to_owned()
     })?;
     let child = child_id.unwrap_or_else(|| next_id("fork"));
     let client = globals.client()?;
@@ -939,19 +1057,20 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
             Some(node) => node,
             None => select_healthy_node(&client, 1, 256).await?,
         };
+    let mut fork_body = json!({
+        "op": "fork",
+        "source_tenant": globals.tenant,
+        "source_sandbox": source,
+        "child_tenant": globals.tenant,
+        "child_sandbox": child,
+        "idempotency_key": next_id("fork"),
+        "now_unix_ms": unix_now_ms(),
+    });
+    if let Some(cp_id) = checkpoint_id {
+        fork_body["checkpoint_id"] = json!(cp_id);
+    }
     let forked: Value = client
-        .post_json(
-            "/v1/command",
-            &json!({
-                "op": "fork",
-                "source_tenant": globals.tenant,
-                "source_sandbox": source,
-                "child_tenant": globals.tenant,
-                "child_sandbox": child,
-                "idempotency_key": next_id("fork"),
-                "now_unix_ms": unix_now_ms(),
-            }),
-        )
+        .post_json("/v1/command", &fork_body)
         .await
         .map_err(|e| e.to_string())?;
     let child_rev = forked["sandbox"]["revision"].as_u64().unwrap_or(1);
@@ -983,6 +1102,567 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
         println!("{child}");
     }
     Ok(())
+}
+
+async fn cmd_snapshot(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, rest)) = args.split_first() else {
+        print_snapshot_help();
+        return Ok(());
+    };
+    match subcmd.as_str() {
+        "ls" | "list" => cmd_snapshot_ls(globals, rest).await,
+        "inspect" | "get" => cmd_snapshot_inspect(globals, rest).await,
+        "rm" | "delete" => cmd_snapshot_rm(globals, rest).await,
+        "-h" | "--help" | "help" => {
+            print_snapshot_help();
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown snapshot subcommand {other:?}; use `ls`, `inspect`, or `rm`"
+        )),
+    }
+}
+
+fn print_snapshot_help() {
+    println!(
+        "mabox snapshot — manage durable sandbox checkpoints and reclaim storage
+
+USAGE
+  mabox snapshot ls [SANDBOX]
+  mabox snapshot inspect <SANDBOX> <CHECKPOINT_ID>
+  mabox snapshot rm <SANDBOX> <CHECKPOINT_ID> [--no-wait] [--timeout-ms MS]"
+    );
+}
+
+async fn cmd_snapshot_ls(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut sandbox_filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && sandbox_filter.is_none() => {
+                sandbox_filter = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!("unknown argument for `mabox snapshot ls`: {other}"));
+            }
+        }
+    }
+    let client = globals.client()?;
+    let path = match &sandbox_filter {
+        Some(sb) => format!("/v1/sandboxes/{sb}/checkpoints?tenant={}", globals.tenant),
+        None => format!("/v1/checkpoints?tenant={}", globals.tenant),
+    };
+    let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<24} {:<24} {:<10} {:<14} {:<12} CREATED_MS",
+        "SANDBOX", "CHECKPOINT", "STATUS", "NODE", "BYTES"
+    );
+    if let Some(list) = resp["checkpoints"].as_array() {
+        for cp in list {
+            let bytes = cp["storage_bytes"]
+                .as_u64()
+                .map_or_else(|| "-".to_owned(), |b| b.to_string());
+            println!(
+                "{:<24} {:<24} {:<10} {:<14} {:<12} {}",
+                cp["sandbox"].as_str().unwrap_or("-"),
+                cp["checkpoint_id"].as_str().unwrap_or("-"),
+                cp["status"].as_str().unwrap_or("-"),
+                cp["node_id"].as_str().unwrap_or("-"),
+                bytes,
+                cp["created_unix_ms"].as_u64().unwrap_or(0),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_snapshot_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let (sandbox, checkpoint_id) = parse_two_positional_args(
+        globals,
+        args,
+        "mabox snapshot inspect <sandbox> <checkpoint-id>",
+    )?;
+    let client = globals.client()?;
+    let path = format!(
+        "/v1/sandboxes/{sandbox}/checkpoints/{checkpoint_id}?tenant={}",
+        globals.tenant
+    );
+    let record: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_snapshot_rm(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut wait = true;
+    let mut timeout_ms: u64 = 30_000;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--no-wait" => {
+                wait = false;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                let raw = take_value(args, &mut i, "--timeout-ms")?;
+                timeout_ms = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+            }
+            other if !other.starts_with('-') => {
+                positional.push(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown option for `mabox snapshot rm`: {other}")),
+        }
+    }
+    if positional.len() != 2 {
+        return Err(
+            "usage: mabox snapshot rm <sandbox> <checkpoint-id> [--no-wait] [--timeout-ms MS]"
+                .to_owned(),
+        );
+    }
+    let sandbox = &positional[0];
+    let checkpoint_id = &positional[1];
+    let client = globals.client()?;
+    let initial_wait = if wait {
+        timeout_ms.min(DEFAULT_WAIT_MS)
+    } else {
+        0
+    };
+    let delete_path = if initial_wait > 0 {
+        format!(
+            "/v1/sandboxes/{sandbox}/checkpoints/{checkpoint_id}?tenant={}&wait_ms={initial_wait}",
+            globals.tenant
+        )
+    } else {
+        format!(
+            "/v1/sandboxes/{sandbox}/checkpoints/{checkpoint_id}?tenant={}",
+            globals.tenant
+        )
+    };
+    let mut resp: Value = client
+        .delete_json(&delete_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if wait && !resp["deleted"].as_bool().unwrap_or(false) {
+        resp = wait_for_checkpoint_deleted(
+            &client,
+            &globals.tenant,
+            sandbox,
+            checkpoint_id,
+            timeout_ms,
+            resp,
+        )
+        .await?;
+    }
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else if resp["deleted"].as_bool().unwrap_or(false) {
+        println!("deleted checkpoint {sandbox}:{checkpoint_id}");
+    } else {
+        println!("scheduled checkpoint {sandbox}:{checkpoint_id} for deletion");
+    }
+    Ok(())
+}
+
+async fn wait_for_checkpoint_deleted(
+    client: &ApiClient,
+    tenant: &str,
+    sandbox: &str,
+    checkpoint_id: &str,
+    timeout_ms: u64,
+    mut resp: Value,
+) -> Result<Value, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    while !resp["deleted"].as_bool().unwrap_or(false) {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "timed out waiting for checkpoint {sandbox}:{checkpoint_id} deletion after {timeout_ms}ms"
+            ));
+        }
+        let remaining = u64::try_from(deadline.saturating_duration_since(now).as_millis())
+            .unwrap_or(DEFAULT_WAIT_MS)
+            .clamp(100, DEFAULT_WAIT_MS);
+        let poll_path = format!(
+            "/v1/sandboxes/{sandbox}/checkpoints/{checkpoint_id}?tenant={tenant}&wait_ms={remaining}"
+        );
+        match client.get_json::<Value>(&poll_path).await {
+            Ok(val) => {
+                if val["deleted"].as_bool().unwrap_or(false) {
+                    resp = val;
+                    break;
+                }
+                if val["status"].as_str() != Some("deleting") {
+                    return Err(format!(
+                        "checkpoint {sandbox}:{checkpoint_id} deletion aborted (status={})",
+                        val["status"].as_str().unwrap_or("unknown")
+                    ));
+                }
+            }
+            Err(err) if err.to_string().contains("404") => {
+                resp["deleted"] = json!(true);
+                resp["status"] = json!("deleted");
+                break;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(resp)
+}
+
+async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, rest)) = args.split_first() else {
+        print_volume_help();
+        return Ok(());
+    };
+    match subcmd.as_str() {
+        "create" => cmd_volume_create(globals, rest).await,
+        "ls" | "list" => cmd_volume_ls(globals, rest).await,
+        "inspect" | "get" => cmd_volume_inspect(globals, rest).await,
+        "rm" | "delete" => cmd_volume_rm(globals, rest).await,
+        "-h" | "--help" | "help" => {
+            print_volume_help();
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown volume subcommand {other:?}; use `create`, `ls`, `inspect`, or `rm`"
+        )),
+    }
+}
+
+fn print_volume_help() {
+    println!(
+        "mabox volume — manage durable persistent volumes attached across sandboxes
+
+USAGE
+  mabox volume create <VOLUME_ID> --size-mib <MIB> [--pool POOL]
+  mabox volume ls
+  mabox volume inspect <VOLUME_ID>
+  mabox volume rm <VOLUME_ID> [--no-wait] [--timeout-ms MS]"
+    );
+}
+
+async fn cmd_volume_create(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut volume_id: Option<String> = None;
+    let mut size_mib: Option<u32> = None;
+    let mut pool: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--size-mib" | "--size" => {
+                let raw = take_value(args, &mut i, "--size-mib")?;
+                size_mib = Some(
+                    raw.parse::<u32>()
+                        .map_err(|e| format!("invalid --size-mib: {e}"))?,
+                );
+            }
+            "--pool" => {
+                pool = Some(take_value(args, &mut i, "--pool")?);
+            }
+            other if !other.starts_with('-') && volume_id.is_none() => {
+                volume_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument for `mabox volume create`: {other}"
+                ));
+            }
+        }
+    }
+    let Some(volume_id) = volume_id else {
+        return Err(
+            "usage: mabox volume create <VOLUME_ID> --size-mib <MIB> [--pool POOL]".to_owned(),
+        );
+    };
+    let size_mib = size_mib.unwrap_or(1024);
+    let mut payload = json!({
+        "tenant": globals.tenant,
+        "volume_id": volume_id,
+        "size_mib": size_mib,
+    });
+    if let Some(pool) = pool {
+        payload["pool"] = json!(pool);
+    }
+    let client = globals.client()?;
+    let created: Value = client
+        .post_json("/v1/volumes", &payload)
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&created).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "created volume {} ({} MiB, pool={}, status={})",
+            created["volume_id"].as_str().unwrap_or(&volume_id),
+            created["size_mib"].as_u64().unwrap_or(u64::from(size_mib)),
+            created["pool"].as_str().unwrap_or("default"),
+            created["status"].as_str().unwrap_or("available"),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_volume_ls(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox volume ls`: {other}")),
+        }
+    }
+    let client = globals.client()?;
+    let path = format!("/v1/volumes?tenant={}", globals.tenant);
+    let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<24} {:<10} {:<12} {:<12} {:<24} DIGEST",
+        "VOLUME", "SIZE_MIB", "STATUS", "POOL", "ATTACHMENTS"
+    );
+    if let Some(list) = resp["volumes"].as_array() {
+        for vol in list {
+            let attachments = vol["attachments"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| {
+                            let sb = a["sandbox"].as_str()?;
+                            let mode = if a["read_only"].as_bool().unwrap_or(false) {
+                                "ro"
+                            } else {
+                                "rw"
+                            };
+                            Some(format!("{sb}({mode})"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_owned());
+            let digest = vol["storage_digest"]
+                .as_str()
+                .map_or_else(|| "-".to_owned(), |d| d[..d.len().min(12)].to_owned());
+            println!(
+                "{:<24} {:<10} {:<12} {:<12} {:<24} {}",
+                vol["volume_id"].as_str().unwrap_or("-"),
+                vol["size_mib"].as_u64().unwrap_or(0),
+                vol["status"].as_str().unwrap_or("-"),
+                vol["pool"].as_str().unwrap_or("default"),
+                attachments,
+                digest,
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_volume_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let volume_id = parse_single_sandbox_arg(globals, args, "mabox volume inspect <VOLUME_ID>")?;
+    let client = globals.client()?;
+    let path = format!("/v1/volumes/{volume_id}?tenant={}", globals.tenant);
+    let record: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_volume_rm(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut volume_id: Option<String> = None;
+    let mut wait = true;
+    let mut timeout_ms: u64 = 30_000;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--no-wait" => {
+                wait = false;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                let raw = take_value(args, &mut i, "--timeout-ms")?;
+                timeout_ms = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+            }
+            other if !other.starts_with('-') && volume_id.is_none() => {
+                volume_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown option for `mabox volume rm`: {other}")),
+        }
+    }
+    let Some(volume_id) = volume_id else {
+        return Err("usage: mabox volume rm <VOLUME_ID> [--no-wait] [--timeout-ms MS]".to_owned());
+    };
+    let client = globals.client()?;
+    let initial_wait = if wait {
+        timeout_ms.min(DEFAULT_WAIT_MS)
+    } else {
+        0
+    };
+    let delete_path = if initial_wait > 0 {
+        format!(
+            "/v1/volumes/{volume_id}?tenant={}&wait_ms={initial_wait}",
+            globals.tenant
+        )
+    } else {
+        format!("/v1/volumes/{volume_id}?tenant={}", globals.tenant)
+    };
+    let mut resp: Value = client
+        .delete_json(&delete_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if wait && !resp["deleted"].as_bool().unwrap_or(false) {
+        resp =
+            wait_for_volume_deleted(&client, &globals.tenant, &volume_id, timeout_ms, resp).await?;
+    }
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else if resp["deleted"].as_bool().unwrap_or(false) {
+        println!("deleted volume {volume_id}");
+    } else {
+        println!("scheduled volume {volume_id} for deletion");
+    }
+    Ok(())
+}
+
+async fn wait_for_volume_deleted(
+    client: &ApiClient,
+    tenant: &str,
+    volume_id: &str,
+    timeout_ms: u64,
+    mut resp: Value,
+) -> Result<Value, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    while !resp["deleted"].as_bool().unwrap_or(false) {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "timed out waiting for volume {volume_id} deletion after {timeout_ms}ms"
+            ));
+        }
+        let remaining = u64::try_from(deadline.saturating_duration_since(now).as_millis())
+            .unwrap_or(DEFAULT_WAIT_MS)
+            .clamp(100, DEFAULT_WAIT_MS);
+        let poll_path = format!("/v1/volumes/{volume_id}?tenant={tenant}&wait_ms={remaining}");
+        match client.get_json::<Value>(&poll_path).await {
+            Ok(val) => {
+                if val["deleted"].as_bool().unwrap_or(false) {
+                    resp = val;
+                    break;
+                }
+                if val["status"].as_str() != Some("deleting") {
+                    return Err(format!(
+                        "volume {volume_id} deletion aborted (status={})",
+                        val["status"].as_str().unwrap_or("unknown")
+                    ));
+                }
+            }
+            Err(err) if err.to_string().contains("404") => {
+                resp["deleted"] = json!(true);
+                resp["status"] = json!("deleted");
+                break;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(resp)
+}
+
+fn parse_two_positional_args(
+    globals: &mut GlobalOpts,
+    args: &[String],
+    usage: &str,
+) -> Result<(String, String), String> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                positional.push(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown argument {other:?}; usage: {usage}")),
+        }
+    }
+    if positional.len() != 2 {
+        return Err(format!("usage: {usage}"));
+    }
+    let mut iter = positional.into_iter();
+    Ok((
+        iter.next().unwrap_or_default(),
+        iter.next().unwrap_or_default(),
+    ))
 }
 
 async fn cmd_destroy(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
@@ -1038,6 +1718,30 @@ async fn cmd_ps(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String>
 }
 
 async fn cmd_nodes(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    if let Some((subcmd, rest)) = args.split_first() {
+        match subcmd.as_str() {
+            "ls" | "list" => return cmd_nodes_list(globals, rest).await,
+            "cordon" => return cmd_node_cordon(globals, rest).await,
+            "uncordon" => return cmd_node_uncordon(globals, rest).await,
+            "drain" => return cmd_node_drain(globals, rest).await,
+            "-h" | "--help" | "help" => {
+                println!(
+                    "USAGE\n  mabox node [ls|cordon|uncordon|drain] [ARGS]\n\nSUBCOMMANDS\n  ls                                   List worker nodes, lifecycle state, release, and capacity\n  cordon <NODE_ID> [--reason TEXT]     Stop scheduling new sandboxes on a node\n  uncordon <NODE_ID>                   Return a cordoned/draining node to active scheduling\n  drain <NODE_ID> [--reason TEXT] [--deadline-ms MS] [--max-migrations N] [--dry-run]\n                                       Cordon a node and drain sandboxes respecting disruption policy"
+                );
+                return Ok(());
+            }
+            other if !other.starts_with('-') => {
+                return Err(format!(
+                    "unknown `node` subcommand {other:?}; expected ls|cordon|uncordon|drain"
+                ));
+            }
+            _ => {}
+        }
+    }
+    cmd_nodes_list(globals, args).await
+}
+
+async fn cmd_nodes_list(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     consume_common_flags(globals, args)?;
     let client = globals.client()?;
     let nodes: Value = client
@@ -1052,8 +1756,8 @@ async fn cmd_nodes(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Stri
         return Ok(());
     }
     println!(
-        "{:<20} {:<12} {:<14} {:<16} SANDBOXES",
-        "NODE", "SCHEDULABLE", "CPU (AVAIL/TOT)", "MEM MiB (AVAIL/TOT)"
+        "{:<20} {:<10} {:<16} {:<11} {:<14} {:<16} SANDBOXES",
+        "NODE", "LIFECYCLE", "RELEASE", "SCHEDULABLE", "CPU (AVAIL/TOT)", "MEM MiB (AVAIL/TOT)"
     );
     if let Some(list) = nodes["nodes"].as_array() {
         for node in list {
@@ -1061,15 +1765,709 @@ async fn cmd_nodes(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Stri
             let cap_cpu = node["capacity_cpu"].as_u64().unwrap_or(0);
             let avail_mem = node["available_memory_mib"].as_u64().unwrap_or(0);
             let cap_mem = node["capacity_memory_mib"].as_u64().unwrap_or(0);
+            let lifecycle = node["lifecycle_state"].as_str().unwrap_or("active");
+            let release = node["release_id"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .unwrap_or("-");
             println!(
-                "{:<20} {:<12} {:<14} {:<16} {}",
+                "{:<20} {:<10} {:<16} {:<11} {:<14} {:<16} {}",
                 node["id"].as_str().unwrap_or("-"),
+                lifecycle,
+                release,
                 node["schedulable"].as_bool().unwrap_or(false),
                 format!("{avail_cpu}/{cap_cpu}"),
                 format!("{avail_mem}/{cap_mem}"),
                 node["active_sandboxes"].as_u64().unwrap_or(0),
             );
         }
+    }
+    Ok(())
+}
+
+async fn cmd_node_cordon(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut node_id: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            "--reason" => reason = Some(take_value(args, &mut index, "--reason")?),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `node cordon`: {other}"));
+            }
+            positional => {
+                if node_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                node_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let node_id =
+        node_id.ok_or_else(|| "usage: mabox node cordon <NODE_ID> [--reason TEXT]".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/nodes/{node_id}/cordon"),
+            &serde_json::json!({ "reason": reason }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "node={} lifecycle_state={} active_sandboxes={}",
+            resp["id"].as_str().unwrap_or(&node_id),
+            resp["lifecycle_state"].as_str().unwrap_or("cordoned"),
+            resp["active_sandboxes"].as_u64().unwrap_or(0),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_node_uncordon(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut node_id: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `node uncordon`: {other}"));
+            }
+            positional => {
+                if node_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                node_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let node_id = node_id.ok_or_else(|| "usage: mabox node uncordon <NODE_ID>".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/nodes/{node_id}/uncordon"),
+            &serde_json::json!({}),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "node={} lifecycle_state={} active_sandboxes={}",
+            resp["id"].as_str().unwrap_or(&node_id),
+            resp["lifecycle_state"].as_str().unwrap_or("active"),
+            resp["active_sandboxes"].as_u64().unwrap_or(0),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_node_drain(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut node_id: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut deadline_ms: Option<u64> = None;
+    let mut max_migrations: Option<usize> = None;
+    let mut dry_run = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            "--reason" => reason = Some(take_value(args, &mut index, "--reason")?),
+            "--deadline-ms" => {
+                let raw = take_value(args, &mut index, "--deadline-ms")?;
+                deadline_ms = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --deadline-ms {raw:?}: {e}"))?,
+                );
+            }
+            "--max-migrations" => {
+                let raw = take_value(args, &mut index, "--max-migrations")?;
+                max_migrations = Some(
+                    raw.parse::<usize>()
+                        .map_err(|e| format!("invalid --max-migrations {raw:?}: {e}"))?,
+                );
+            }
+            "--dry-run" => {
+                dry_run = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `node drain`: {other}"));
+            }
+            positional => {
+                if node_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                node_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let node_id = node_id.ok_or_else(|| {
+        "usage: mabox node drain <NODE_ID> [--reason TEXT] [--deadline-ms MS] [--max-migrations N] [--dry-run]".to_owned()
+    })?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/nodes/{node_id}/drain"),
+            &serde_json::json!({
+                "reason": reason,
+                "deadline_ms": deadline_ms,
+                "max_migrations": max_migrations,
+                "dry_run": dry_run,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        let node = &resp["node"];
+        let planned = resp["drain_report"]["planned"]
+            .as_array()
+            .map_or(0, Vec::len);
+        println!(
+            "node={} lifecycle_state={} active_sandboxes={} planned_migrations={} dry_run={}",
+            node["id"].as_str().unwrap_or(&node_id),
+            node["lifecycle_state"].as_str().unwrap_or("draining"),
+            node["active_sandboxes"].as_u64().unwrap_or(0),
+            planned,
+            dry_run,
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_release(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, rest)) = args.split_first() else {
+        return cmd_release_list(globals, &[]).await;
+    };
+    match subcmd.as_str() {
+        "ls" | "list" => cmd_release_list(globals, rest).await,
+        "register" => cmd_release_register(globals, rest).await,
+        "inspect" | "get" => cmd_release_inspect(globals, rest).await,
+        "-h" | "--help" | "help" => {
+            println!(
+                "USAGE\n  mabox release <register|ls|inspect> [ARGS]\n\nSUBCOMMANDS\n  register <MANIFEST.json>   Register an immutable ReleaseManifest bundle\n  ls                         List registered releases newest first\n  inspect <RELEASE_ID>       Print full JSON manifest for one release"
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `release` subcommand {other:?}; expected register|ls|inspect"
+        )),
+    }
+}
+
+async fn cmd_release_register(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut file_path: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `release register`: {other}"));
+            }
+            positional => {
+                if file_path.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                file_path = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let path =
+        file_path.ok_or_else(|| "usage: mabox release register <MANIFEST.json>".to_owned())?;
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read release manifest {path:?}: {e}"))?;
+    let manifest: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid JSON in {path:?}: {e}"))?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json("/v1/releases", &manifest)
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "registered release={} git_sha={} compat_class={}",
+            resp["release_id"].as_str().unwrap_or("-"),
+            resp["git_sha"].as_str().unwrap_or("-"),
+            resp["runtime_compat"]["compat_class_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-"),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_release_list(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    consume_common_flags(globals, args)?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .get_json("/v1/releases")
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<24} {:<12} {:<24} SCHEMA",
+        "RELEASE", "GIT SHA", "COMPAT CLASS"
+    );
+    if let Some(list) = resp["releases"].as_array() {
+        for rel in list {
+            println!(
+                "{:<24} {:<12} {:<24} v{}",
+                rel["release_id"].as_str().unwrap_or("-"),
+                rel["git_sha"].as_str().map_or("-", |s| if s.len() > 10 {
+                    &s[..10]
+                } else if s.is_empty() {
+                    "-"
+                } else {
+                    s
+                }),
+                rel["runtime_compat"]["compat_class_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-"),
+                rel["schema_version"].as_u64().unwrap_or(0),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_release_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut release_id: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `release inspect`: {other}"));
+            }
+            positional => {
+                if release_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                release_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let release_id =
+        release_id.ok_or_else(|| "usage: mabox release inspect <RELEASE_ID>".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .get_json(&format!("/v1/releases/{release_id}"))
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_rollout(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, rest)) = args.split_first() else {
+        return cmd_rollout_list(globals, &[]).await;
+    };
+    match subcmd.as_str() {
+        "ls" | "list" => cmd_rollout_list(globals, rest).await,
+        "start" => cmd_rollout_start(globals, rest).await,
+        "status" | "inspect" => cmd_rollout_status(globals, rest).await,
+        "promote" => cmd_rollout_promote(globals, rest).await,
+        "pause" => cmd_rollout_simple_action(globals, rest, "pause").await,
+        "resume" => cmd_rollout_simple_action(globals, rest, "resume").await,
+        "rollback" => cmd_rollout_rollback(globals, rest).await,
+        "-h" | "--help" | "help" => {
+            println!(
+                "USAGE\n  mabox rollout <start|ls|status|promote|pause|resume|rollback> [ARGS]\n\nSUBCOMMANDS\n  start --target <RELEASE_ID> [--pool POOL] [--from RELEASE_ID] [--strategy auto|in_place_reattach|surge_and_drain] [--max-surge N]\n  ls [--pool POOL]                     List rollouts\n  status <ROLLOUT_ID>                  Inspect live rollout phase, waves, and SLO evaluation\n  promote <ROLLOUT_ID> [--force]       Evaluate SLO gates and advance to the next phase/wave\n  pause <ROLLOUT_ID>                   Pause an active rollout\n  resume <ROLLOUT_ID>                  Resume a paused rollout\n  rollback <ROLLOUT_ID> [--reason TXT] Instant rollback: cordon v_new and uncordon v_old"
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `rollout` subcommand {other:?}; expected start|ls|status|promote|pause|resume|rollback"
+        )),
+    }
+}
+
+async fn cmd_rollout_start(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut pool = "default".to_owned();
+    let mut target: Option<String> = None;
+    let mut from: Option<String> = None;
+    let mut strategy = "auto".to_owned();
+    let mut max_surge: usize = 1;
+    let mut auto_rollback = true;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            "--pool" => pool = take_value(args, &mut index, "--pool")?,
+            "--target" => target = Some(take_value(args, &mut index, "--target")?),
+            "--from" => from = Some(take_value(args, &mut index, "--from")?),
+            "--strategy" => strategy = take_value(args, &mut index, "--strategy")?,
+            "--max-surge" => {
+                let raw = take_value(args, &mut index, "--max-surge")?;
+                max_surge = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-surge {raw:?}: {e}"))?;
+            }
+            "--no-auto-rollback" => {
+                auto_rollback = false;
+                index += 1;
+            }
+            other => return Err(format!("unknown flag for `rollout start`: {other}")),
+        }
+    }
+    let target_release_id = target.ok_or_else(|| {
+        "usage: mabox rollout start --target <RELEASE_ID> [--pool POOL] [--strategy auto|in_place_reattach|surge_and_drain]".to_owned()
+    })?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            "/v1/rollouts",
+            &serde_json::json!({
+                "pool": pool,
+                "from_release_id": from,
+                "target_release_id": target_release_id,
+                "strategy": strategy,
+                "max_surge": max_surge,
+                "auto_rollback": auto_rollback,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "rollout={} pool={} strategy={} phase={} status={}",
+            resp["rollout_id"].as_str().unwrap_or("-"),
+            resp["pool"].as_str().unwrap_or("-"),
+            resp["effective_strategy"].as_str().unwrap_or("-"),
+            resp["phase"].as_str().unwrap_or("-"),
+            resp["status"].as_str().unwrap_or("-"),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_rollout_list(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut pool: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            "--pool" => pool = Some(take_value(args, &mut index, "--pool")?),
+            other => return Err(format!("unknown flag for `rollout ls`: {other}")),
+        }
+    }
+    let path = match pool {
+        Some(p) => format!("/v1/rollouts?pool={p}"),
+        None => "/v1/rollouts".to_owned(),
+    };
+    let client = globals.client()?;
+    let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<28} {:<12} {:<18} {:<14} {:<12} STRATEGY",
+        "ROLLOUT", "POOL", "TARGET", "PHASE", "STATUS"
+    );
+    if let Some(list) = resp["rollouts"].as_array() {
+        for ro in list {
+            println!(
+                "{:<28} {:<12} {:<18} {:<14} {:<12} {}",
+                ro["rollout_id"].as_str().unwrap_or("-"),
+                ro["pool"].as_str().unwrap_or("-"),
+                ro["target_release_id"].as_str().unwrap_or("-"),
+                ro["phase"].as_str().unwrap_or("-"),
+                ro["status"].as_str().unwrap_or("-"),
+                ro["effective_strategy"].as_str().unwrap_or("-"),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_rollout_status(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut rollout_id: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `rollout status`: {other}"));
+            }
+            positional => {
+                if rollout_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                rollout_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let rollout_id =
+        rollout_id.ok_or_else(|| "usage: mabox rollout status <ROLLOUT_ID>".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .get_json(&format!("/v1/rollouts/{rollout_id}"))
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_rollout_promote(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut rollout_id: Option<String> = None;
+    let mut force = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            "--force" => {
+                force = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `rollout promote`: {other}"));
+            }
+            positional => {
+                if rollout_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                rollout_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let rollout_id = rollout_id
+        .ok_or_else(|| "usage: mabox rollout promote <ROLLOUT_ID> [--force]".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/rollouts/{rollout_id}/promote"),
+            &serde_json::json!({ "force": force }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "rollout={} phase={} status={} auto_rolled_back={}",
+            resp["rollout"]["rollout_id"]
+                .as_str()
+                .unwrap_or(&rollout_id),
+            resp["rollout"]["phase"].as_str().unwrap_or("-"),
+            resp["rollout"]["status"].as_str().unwrap_or("-"),
+            resp["auto_rolled_back"].as_bool().unwrap_or(false),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_rollout_simple_action(
+    globals: &mut GlobalOpts,
+    args: &[String],
+    action: &str,
+) -> Result<(), String> {
+    let mut rollout_id: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `rollout {action}`: {other}"));
+            }
+            positional => {
+                if rollout_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                rollout_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let rollout_id =
+        rollout_id.ok_or_else(|| format!("usage: mabox rollout {action} <ROLLOUT_ID>"))?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/rollouts/{rollout_id}/{action}"),
+            &serde_json::json!({}),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "rollout={} phase={} status={}",
+            resp["rollout_id"].as_str().unwrap_or(&rollout_id),
+            resp["phase"].as_str().unwrap_or("-"),
+            resp["status"].as_str().unwrap_or("-"),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_rollout_rollback(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut rollout_id: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            "--reason" => reason = Some(take_value(args, &mut index, "--reason")?),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `rollout rollback`: {other}"));
+            }
+            positional => {
+                if rollout_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                rollout_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let rollout_id = rollout_id
+        .ok_or_else(|| "usage: mabox rollout rollback <ROLLOUT_ID> [--reason TEXT]".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/rollouts/{rollout_id}/rollback"),
+            &serde_json::json!({ "reason": reason }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "rollout={} status={} uncordoned_old={} cordoned_new={}",
+            resp["rollout"]["rollout_id"]
+                .as_str()
+                .unwrap_or(&rollout_id),
+            resp["rollout"]["status"].as_str().unwrap_or("rolled_back"),
+            resp["uncordoned_old_nodes"].as_array().map_or(0, Vec::len),
+            resp["cordoned_new_nodes"].as_array().map_or(0, Vec::len),
+        );
     }
     Ok(())
 }
@@ -1104,6 +2502,386 @@ async fn cmd_profiles(globals: &mut GlobalOpts, args: &[String]) -> Result<(), S
         }
     }
     Ok(())
+}
+
+async fn cmd_template(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, rest)) = args.split_first() else {
+        print_template_help();
+        return Ok(());
+    };
+    match subcmd.as_str() {
+        "-h" | "--help" | "help" => {
+            print_template_help();
+            Ok(())
+        }
+        "build" | "create" => cmd_template_build(globals, rest).await,
+        "ls" | "list" => cmd_template_ls(globals, rest).await,
+        "inspect" | "get" => cmd_template_inspect(globals, rest).await,
+        "rm" | "delete" => cmd_template_rm(globals, rest).await,
+        other => Err(format!(
+            "unknown `mabox template` subcommand {other:?}; use build, ls, inspect, or rm"
+        )),
+    }
+}
+
+fn print_template_help() {
+    println!(
+        "mabox template — build and manage dynamic OCI-backed sandbox templates
+
+USAGE
+  mabox template build <ID> --from <OCI_IMAGE> [OPTIONS]
+  mabox template ls [--tenant TENANT]
+  mabox template inspect <ID>
+  mabox template rm <ID>
+
+BUILD OPTIONS
+  --from IMAGE              OCI image (e.g. python:3.12-slim, ghcr.io/org/app:v1, oci-layout:///path)
+  --alias NAME              Optional human-friendly alias
+  --run CMD                 Run a shell step inside the isolated build VM (repeatable)
+  -e, --env KEY=VALUE       Persist default runtime env var on template (repeatable)
+  -w, --workdir PATH        Set default runtime working directory
+  --copy LOCAL:/GUEST/PATH  Copy local file into template rootfs during build (repeatable)
+  --start-cmd CMD           Start background process before Golden Snapshot (runs via /bin/sh -lc)
+  --ready-cmd CMD           Wait until shell command exits 0 before sealing snapshot
+  --ready-timeout-ms MS     Timeout for --ready-cmd (default 30000)
+  --allow-build-host HOST   Build-time-only egress allowlist host (repeatable; never inherited at runtime)
+  --registry-auth REF       Private registry auth ref (`env://VAR` or `file:///path`)
+  --vcpu N                  Build & default vCPU count (default 1)
+  --memory MIB              Build & default memory MiB (default 512)
+  --disk-mib MIB            Explicit ext4 rootfs size in MiB (auto-sized if omitted)
+  --arch ARCH               Target Linux arch (`amd64` or `arm64`, default host arch)
+  --pool POOL               Worker pool (default `default`)
+  --profile PROFILE         Optional workload trimming profile name
+  --no-snapshot             Build CAS ext4 rootfs only without baking Golden Snapshot
+  --timeout-ms MS           Max time to wait for template build (default 600000)
+  --no-wait                 Return immediately after queueing build (HTTP 202)"
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_template_build(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut template_id: Option<String> = None;
+    let mut base_image: Option<String> = None;
+    let mut alias: Option<String> = None;
+    let mut steps: Vec<TemplateBuildStep> = Vec::new();
+    let mut env_acc: BTreeMap<String, String> = BTreeMap::new();
+    let mut build_hosts: Vec<String> = Vec::new();
+    let mut registry_auth_ref: Option<String> = None;
+    let mut vcpu_count: u8 = 1;
+    let mut memory_mib: u32 = 512;
+    let mut disk_size_mib: Option<u32> = None;
+    let mut arch = if cfg!(target_arch = "aarch64") {
+        "arm64".to_owned()
+    } else {
+        "amd64".to_owned()
+    };
+    let mut pool = "default".to_owned();
+    let mut profile: Option<String> = None;
+    let mut bake_snapshot = true;
+    let mut ready_cmd: Option<String> = None;
+    let mut ready_timeout_ms: Option<u64> = None;
+    let mut timeout_ms: u64 = 600_000;
+    let mut wait_for_ready = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--from" | "--image" => {
+                base_image = Some(take_value(args, &mut i, "--from")?);
+            }
+            "--alias" => alias = Some(take_value(args, &mut i, "--alias")?),
+            "--run" => {
+                let cmd = take_value(args, &mut i, "--run")?;
+                steps.push(TemplateBuildStep::Run {
+                    cmd,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                });
+            }
+            "-e" | "--env" => {
+                let raw = take_value(args, &mut i, "--env")?;
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --env {raw:?}; expected KEY=VALUE"))?;
+                env_acc.insert(k.to_owned(), v.to_owned());
+            }
+            "-w" | "--workdir" => {
+                let path = take_value(args, &mut i, "--workdir")?;
+                steps.push(TemplateBuildStep::Workdir { path });
+            }
+            "--copy" => {
+                let raw = take_value(args, &mut i, "--copy")?;
+                let (local_path, dest) = parse_copy_flag(&raw)?;
+                let bytes = fs::read(&local_path)
+                    .map_err(|e| format!("failed to read --copy source {local_path}: {e}"))?;
+                steps.push(TemplateBuildStep::Copy {
+                    dest,
+                    content_base64: base64_encode(&bytes),
+                    mode: None,
+                });
+            }
+            "--start-cmd" => {
+                let cmd = take_value(args, &mut i, "--start-cmd")?;
+                steps.push(TemplateBuildStep::StartCmd {
+                    args: vec!["/bin/sh".to_owned(), "-lc".to_owned(), cmd],
+                    cwd: None,
+                });
+            }
+            "--ready-cmd" => {
+                ready_cmd = Some(take_value(args, &mut i, "--ready-cmd")?);
+            }
+            "--ready-timeout-ms" => {
+                let raw = take_value(args, &mut i, "--ready-timeout-ms")?;
+                ready_timeout_ms = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --ready-timeout-ms: {e}"))?,
+                );
+            }
+            "--allow-build-host" => {
+                build_hosts.push(take_value(args, &mut i, "--allow-build-host")?);
+            }
+            "--registry-auth" => {
+                registry_auth_ref = Some(take_value(args, &mut i, "--registry-auth")?);
+            }
+            "--vcpu" => {
+                let raw = take_value(args, &mut i, "--vcpu")?;
+                vcpu_count = raw
+                    .parse::<u8>()
+                    .map_err(|e| format!("invalid --vcpu: {e}"))?;
+            }
+            "--memory" => {
+                let raw = take_value(args, &mut i, "--memory")?;
+                memory_mib = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --memory: {e}"))?;
+            }
+            "--disk-mib" => {
+                let raw = take_value(args, &mut i, "--disk-mib")?;
+                disk_size_mib = Some(
+                    raw.parse::<u32>()
+                        .map_err(|e| format!("invalid --disk-mib: {e}"))?,
+                );
+            }
+            "--arch" => arch = take_value(args, &mut i, "--arch")?,
+            "--pool" => pool = take_value(args, &mut i, "--pool")?,
+            "--profile" => profile = Some(take_value(args, &mut i, "--profile")?),
+            "--no-snapshot" => {
+                bake_snapshot = false;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                let raw = take_value(args, &mut i, "--timeout-ms")?;
+                timeout_ms = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+            }
+            "--no-wait" => {
+                wait_for_ready = false;
+                i += 1;
+            }
+            other if !other.starts_with('-') && template_id.is_none() => {
+                template_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown option for `mabox template build`: {other}"
+                ));
+            }
+        }
+    }
+
+    let template_id = template_id.ok_or_else(|| {
+        "usage: mabox template build <ID> --from <OCI_IMAGE> [OPTIONS]".to_owned()
+    })?;
+    let base_image = base_image
+        .ok_or_else(|| "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim)".to_owned())?;
+
+    if !env_acc.is_empty() {
+        steps.insert(0, TemplateBuildStep::Env { vars: env_acc });
+    }
+    if let Some(cmd) = ready_cmd {
+        steps.push(TemplateBuildStep::ReadyCmd {
+            cmd,
+            timeout_ms: ready_timeout_ms,
+        });
+    }
+
+    let spec = TemplateSpec {
+        base_image,
+        steps,
+        vcpu_count,
+        memory_mib,
+        disk_size_mib,
+        arch,
+        pool,
+        build_network_allowed_hosts: build_hosts,
+        registry_auth_ref,
+        bake_snapshot,
+        profile,
+    };
+
+    let client = globals.client()?;
+    let mut payload = json!({
+        "tenant": globals.tenant,
+        "template_id": template_id,
+        "spec": spec,
+        "build": true,
+    });
+    if let Some(alias) = alias {
+        payload["alias"] = json!(alias);
+    }
+
+    let initial_wait = if wait_for_ready {
+        timeout_ms.min(DEFAULT_WAIT_MS)
+    } else {
+        0
+    };
+    let post_path = if initial_wait > 0 {
+        format!("/v1/templates?wait_ms={initial_wait}")
+    } else {
+        "/v1/templates".to_owned()
+    };
+    let mut record: Value = client
+        .post_json(&post_path, &payload)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if wait_for_ready {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        while matches!(record["status"].as_str(), Some("pending" | "building")) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "timed out waiting for template {template_id} build after {timeout_ms}ms (status={})",
+                    record["status"].as_str().unwrap_or("unknown")
+                ));
+            }
+            let remaining = u64::try_from(deadline.saturating_duration_since(now).as_millis())
+                .unwrap_or(DEFAULT_WAIT_MS)
+                .clamp(100, DEFAULT_WAIT_MS);
+            let get_path = format!(
+                "/v1/templates/{template_id}?tenant={}&wait_ms={remaining}",
+                globals.tenant
+            );
+            record = client
+                .get_json(&get_path)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?
+        );
+    } else {
+        let status = record["status"].as_str().unwrap_or("unknown");
+        let version = record["version"].as_u64().unwrap_or(1);
+        let digest = record["rootfs_digest"].as_str().unwrap_or("-");
+        println!("template {template_id} v{version} status={status} rootfs={digest}");
+    }
+
+    if record["status"].as_str() == Some("failed") {
+        let err = record["error"]
+            .as_str()
+            .unwrap_or("template build failed")
+            .to_owned();
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn cmd_template_ls(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    consume_common_flags(globals, args)?;
+    let client = globals.client()?;
+    let path = format!("/v1/templates?tenant={}", globals.tenant);
+    let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<20} {:<12} {:<10} {:<4} {:<28} {:<12} ROOTFS",
+        "TEMPLATE", "ALIAS", "STATUS", "VER", "BASE IMAGE", "SNAPSHOT"
+    );
+    if let Some(list) = resp["templates"].as_array() {
+        for tmpl in list {
+            let snap = tmpl["golden_snapshot"]["checkpoint_id"]
+                .as_str()
+                .unwrap_or("-");
+            let digest = tmpl["rootfs_digest"]
+                .as_str()
+                .map_or("-", |d| &d[..d.len().min(16)]);
+            println!(
+                "{:<20} {:<12} {:<10} {:<4} {:<28} {:<12} {}",
+                tmpl["template_id"].as_str().unwrap_or("-"),
+                tmpl["alias"].as_str().unwrap_or("-"),
+                tmpl["status"].as_str().unwrap_or("-"),
+                tmpl["version"].as_u64().unwrap_or(0),
+                tmpl["spec"]["base_image"].as_str().unwrap_or("-"),
+                snap,
+                digest,
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_template_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let template_id =
+        parse_single_sandbox_arg(globals, args, "mabox template inspect <template-id>")?;
+    let client = globals.client()?;
+    let path = format!("/v1/templates/{template_id}?tenant={}", globals.tenant);
+    let record: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_template_rm(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let template_id = parse_single_sandbox_arg(globals, args, "mabox template rm <template-id>")?;
+    let client = globals.client()?;
+    let path = format!("/v1/templates/{template_id}?tenant={}", globals.tenant);
+    let deleted: Value = client.delete_json(&path).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&deleted).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("deleted template {template_id}");
+    }
+    Ok(())
+}
+
+fn parse_copy_flag(raw: &str) -> Result<(String, String), String> {
+    let Some(split_pos) = raw.find(":/") else {
+        return Err(format!(
+            "invalid --copy {raw:?}; expected <local-file>:</guest/dest/path>"
+        ));
+    };
+    let local = raw[..split_pos].trim();
+    let guest = raw[split_pos + 1..].trim();
+    if local.is_empty() || !guest.starts_with('/') {
+        return Err(format!(
+            "invalid --copy {raw:?}; expected <local-file>:</guest/dest/path>"
+        ));
+    }
+    Ok((local.to_owned(), guest.to_owned()))
 }
 
 async fn cmd_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
@@ -1462,6 +3240,7 @@ fn parse_create_flags(
             }
             "--id" => flags.sandbox_id = Some(take_value(args, &mut i, "--id")?),
             "--node" => flags.node_id = Some(take_value(args, &mut i, "--node")?),
+            "--template" | "-t" => flags.template = Some(take_value(args, &mut i, "--template")?),
             "--image" => flags.image_ref = take_value(args, &mut i, "--image")?,
             "--profile" => flags.profile = Some(take_value(args, &mut i, "--profile")?),
             "--vcpu" => {
@@ -1483,6 +3262,13 @@ fn parse_create_flags(
                         .map_err(|e| format!("invalid --hard-ttl-ms: {e}"))?,
                 );
             }
+            "--disk-size-mib" | "--disk-mib" => {
+                let raw = take_value(args, &mut i, "--disk-size-mib")?;
+                flags.disk_size_mib = Some(
+                    raw.parse::<u32>()
+                        .map_err(|e| format!("invalid --disk-size-mib: {e}"))?,
+                );
+            }
             "--lease-ttl-ms" => {
                 let raw = take_value(args, &mut i, "--lease-ttl-ms")?;
                 flags.lease_ttl_ms = Some(
@@ -1497,6 +3283,19 @@ fn parse_create_flags(
             "--allow-private-ips" => {
                 flags.allow_private_ips = true;
                 i += 1;
+            }
+            "--network-mode" => {
+                let raw = take_value(args, &mut i, "--network-mode")?;
+                flags.network_mode = NetworkMode::parse(&raw).map_err(|e| e.to_string())?;
+            }
+            "--tap-network" => {
+                flags.network_mode = NetworkMode::Tap;
+                i += 1;
+            }
+            "--net-rule" => {
+                let raw = take_value(args, &mut i, "--net-rule")?;
+                flags.net_rules.push(parse_net_rule_flag(&raw)?);
+                flags.network_mode = NetworkMode::Tap;
             }
             "--allow-host" => {
                 flags
@@ -1526,6 +3325,13 @@ fn parse_create_flags(
                     .mounts
                     .push(parse_mount_flag(&raw, MountKind::Shadow, idx)?);
             }
+            "--volume" => {
+                let raw = take_value(args, &mut i, "--volume")?;
+                let idx = flags.mounts.len();
+                flags
+                    .mounts
+                    .push(parse_mount_flag(&raw, MountKind::Volume, idx)?);
+            }
             "--hide" => {
                 flags.shadow_hides.push(take_value(args, &mut i, "--hide")?);
             }
@@ -1540,6 +3346,7 @@ fn parse_create_flags(
                     kind: MountKind::Memory,
                     write_mode: MountWriteMode::Ephemeral,
                     hide_paths: Vec::new(),
+                    ..MountSpec::default()
                 });
             }
             other if allow_positional && !other.starts_with('-') => {
@@ -1608,6 +3415,7 @@ fn parse_mount_flag(raw: &str, kind: MountKind, idx: usize) -> Result<MountSpec,
         kind,
         write_mode,
         hide_paths: Vec::new(),
+        ..MountSpec::default()
     })
 }
 
@@ -1719,6 +3527,9 @@ async fn create_and_start_sandbox(
         "memory_mib": flags.memory_mib,
         "renewal_window_ms": flags.renewal_window_ms,
     });
+    if let Some(disk_mib) = flags.disk_size_mib {
+        spec["disk_size_mib"] = json!(disk_mib);
+    }
     if let Some(hard_ttl) = flags.hard_ttl_ms {
         spec["hard_ttl_ms"] = json!(hard_ttl);
     }
@@ -1737,6 +3548,9 @@ async fn create_and_start_sandbox(
     });
     if let Some(profile) = &flags.profile {
         create_body["profile"] = json!(profile);
+    }
+    if let Some(template) = &flags.template {
+        create_body["template"] = json!(template);
     }
 
     let created: Value = client
@@ -2131,9 +3945,14 @@ USAGE
 
 GLOBAL OPTIONS
   --endpoint URL    Control plane endpoint (env: MABOX_ENDPOINT, default http://127.0.0.1:8080)
-  --token TOKEN     Bearer API token (env: MABOX_CONTROL_API_TOKEN)
+  --token TOKEN     Bearer API token or JWT (env: MABOX_CONTROL_API_TOKEN)
   --tenant TENANT   Tenant namespace (env: MABOX_TENANT, default default)
   --json            Emit raw JSON output
+
+TLS / mTLS ENVIRONMENT
+  MABOX_TLS_CA_FILE           Custom PEM CA bundle for HTTPS endpoints
+  MABOX_TLS_CLIENT_CERT_FILE  Client PEM certificate for mutual TLS
+  MABOX_TLS_CLIENT_KEY_FILE   Client PEM private key for mutual TLS
 
 LOCAL SERVER & DIAGNOSTICS
   doctor            Check KVM/Firecracker, Apple VZ, Linux namespaces, WSL2, and container fallback
@@ -2146,16 +3965,385 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   exec              Execute a command in a running sandbox
   pause             Pause a sandbox and commit a durable checkpoint
   resume            Resume a paused sandbox
-  fork              Fork a new sandbox from an existing checkpoint
+  restore           Restore or roll back a sandbox to a specific checkpoint (`--checkpoint ID`)
+  fork              Fork a new sandbox from an existing checkpoint (`--checkpoint ID`)
+  snapshot          List, inspect, and delete checkpoints with GC reclaim (`snapshot ls|inspect|rm`)
+  volume            Create, list, inspect, and remove persistent volumes (`volume create|ls|inspect|rm`)
+  key               Create, list, and revoke scoped multi-tenant API keys (`key create|ls|rm`)
+  quotas            Inspect live tenant quota usage and configured ceilings
   rm | destroy      Destroy a sandbox
   ps | ls           List sandboxes
-  nodes             List worker nodes and available capacity
+  node | nodes      List, cordon, uncordon, and drain worker nodes (`node ls|cordon|uncordon|drain`)
+  release           Register, list, and inspect immutable release manifests (`release register|ls|inspect`)
+  rollout           Orchestrate progressive rollouts with SLO gates & rollback (`rollout start|ls|status|promote|pause|resume|rollback`)
   profiles          List workload trimming profiles
+  template          Build, list, inspect, and remove dynamic OCI templates (`template build|ls|inspect|rm`)
   inspect           Print full JSON record for one sandbox
   cp                Copy files between host and <sandbox>:/path
   shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, wsl, container)
   port-forward | pf Forward local TCP ports into an air-gapped microVM over Virtio-VSOCK"
     );
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct KeyCreateArgs {
+    key_id: Option<String>,
+    tenant: String,
+    role: String,
+    description: String,
+    expires_in_secs: Option<u64>,
+}
+
+fn parse_net_rule_flag(raw: &str) -> Result<NetworkRule, String> {
+    // Format: <egress|ingress>:<allow|deny>:<cidr>[:<proto>[:<port|start-end>]]
+    // IPv6 CIDRs can be bracketed, e.g. egress:allow:[2001:db8::/32]:tcp:443
+    let (dir_str, rest) = raw
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --net-rule {raw:?}; expected <egress|ingress>:<allow|deny>:<cidr>[:<proto>[:<port|start-end>]]"))?;
+    let (action_str, rest) = rest
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --net-rule {raw:?}; expected <egress|ingress>:<allow|deny>:<cidr>[:<proto>[:<port|start-end>]]"))?;
+    let direction = match dir_str.trim().to_ascii_lowercase().as_str() {
+        "egress" | "out" => NetworkDirection::Egress,
+        "ingress" | "in" => NetworkDirection::Ingress,
+        other => {
+            return Err(format!(
+                "invalid --net-rule direction {other:?}; use egress or ingress"
+            ));
+        }
+    };
+    let action = match action_str.trim().to_ascii_lowercase().as_str() {
+        "allow" | "accept" => NetworkAction::Allow,
+        "deny" | "drop" => NetworkAction::Deny,
+        other => {
+            return Err(format!(
+                "invalid --net-rule action {other:?}; use allow or deny"
+            ));
+        }
+    };
+    let (cidr, tail) = if let Some(after_bracket) = rest.strip_prefix('[') {
+        let (ip6_cidr, after) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| format!("unclosed '[' in --net-rule {raw:?}"))?;
+        let remainder = after.strip_prefix(':').unwrap_or(after);
+        (ip6_cidr.trim().to_owned(), remainder)
+    } else {
+        match rest.split_once(':') {
+            Some((cidr_part, remainder)) => (cidr_part.trim().to_owned(), remainder),
+            None => (rest.trim().to_owned(), ""),
+        }
+    };
+    let (protocol, port_start, port_end) = if tail.is_empty() {
+        ("any".to_owned(), 0, 0)
+    } else if let Some((proto_part, port_part)) = tail.split_once(':') {
+        let (start, end) = if port_part.trim().is_empty() {
+            (0, 0)
+        } else if let Some((s, e)) = port_part.split_once('-') {
+            (
+                s.trim()
+                    .parse::<u16>()
+                    .map_err(|err| format!("invalid port start in --net-rule {raw:?}: {err}"))?,
+                e.trim()
+                    .parse::<u16>()
+                    .map_err(|err| format!("invalid port end in --net-rule {raw:?}: {err}"))?,
+            )
+        } else {
+            let single = port_part
+                .trim()
+                .parse::<u16>()
+                .map_err(|err| format!("invalid port in --net-rule {raw:?}: {err}"))?;
+            (single, single)
+        };
+        (proto_part.trim().to_ascii_lowercase(), start, end)
+    } else {
+        (tail.trim().to_ascii_lowercase(), 0, 0)
+    };
+    let rule = NetworkRule {
+        direction,
+        action,
+        cidr,
+        port_start,
+        port_end,
+        protocol,
+    };
+    mabox_control::validate_network_rule(&rule).map_err(|e| e.to_string())?;
+    Ok(rule)
+}
+
+fn parse_key_create_args(
+    globals: &mut GlobalOpts,
+    args: &[String],
+) -> Result<KeyCreateArgs, String> {
+    let mut key_id: Option<String> = None;
+    let mut tenant: Option<String> = None;
+    let mut role: Option<String> = None;
+    let mut description = String::new();
+    let mut expires_in_secs: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--tenant" => tenant = Some(take_value(args, &mut i, "--tenant")?),
+            "--role" => role = Some(take_value(args, &mut i, "--role")?),
+            "--id" | "--key-id" => key_id = Some(take_value(args, &mut i, "--id")?),
+            "--description" | "--desc" => {
+                description = take_value(args, &mut i, "--description")?;
+            }
+            "--expires-in-secs" | "--ttl-secs" => {
+                let raw = take_value(args, &mut i, "--expires-in-secs")?;
+                expires_in_secs = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --expires-in-secs: {e}"))?,
+                );
+            }
+            other => return Err(format!("unknown argument for `mabox key create`: {other}")),
+        }
+    }
+    let role = role.unwrap_or_else(|| "tenant".to_owned());
+    let resolved_tenant = tenant.unwrap_or_else(|| {
+        if role.eq_ignore_ascii_case("admin") {
+            "*".to_owned()
+        } else {
+            globals.tenant.clone()
+        }
+    });
+    Ok(KeyCreateArgs {
+        key_id,
+        tenant: resolved_tenant,
+        role,
+        description,
+        expires_in_secs,
+    })
+}
+
+async fn cmd_key(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, rest)) = args.split_first() else {
+        print_key_help();
+        return Ok(());
+    };
+    match subcmd.as_str() {
+        "create" => cmd_key_create(globals, rest).await,
+        "ls" | "list" => cmd_key_ls(globals, rest).await,
+        "rm" | "revoke" | "delete" => cmd_key_rm(globals, rest).await,
+        "-h" | "--help" | "help" => {
+            print_key_help();
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown key subcommand {other:?}; use `create`, `ls`, or `rm`"
+        )),
+    }
+}
+
+fn print_key_help() {
+    println!(
+        "mabox key — manage multi-tenant scoped RBAC API keys (admin only)
+
+USAGE
+  mabox key create [--tenant TENANT] [--role admin|tenant|builder|readonly] [--id KEY_ID] [--description TEXT] [--expires-in-secs SECS]
+  mabox key ls [--tenant TENANT]
+  mabox key rm <KEY_ID>"
+    );
+}
+
+async fn cmd_key_create(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let parsed = parse_key_create_args(globals, args)?;
+    let mut payload = json!({
+        "tenant": parsed.tenant,
+        "role": parsed.role,
+        "description": parsed.description,
+    });
+    if let Some(key_id) = parsed.key_id {
+        payload["key_id"] = json!(key_id);
+    }
+    if let Some(expires_in_secs) = parsed.expires_in_secs {
+        payload["expires_in_secs"] = json!(expires_in_secs);
+    }
+    let client = globals.client()?;
+    let created: Value = client
+        .post_json("/v1/keys", &payload)
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&created).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "created API key {} (tenant={}, role={})",
+            created["key"]["key_id"].as_str().unwrap_or("-"),
+            created["key"]["tenant"].as_str().unwrap_or("-"),
+            created["key"]["role"].as_str().unwrap_or("-"),
+        );
+        println!(
+            "token (shown once): {}",
+            created["plaintext_token"].as_str().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_key_ls(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut tenant_filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => tenant_filter = Some(take_value(args, &mut i, "--tenant")?),
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox key ls`: {other}")),
+        }
+    }
+    let client = globals.client()?;
+    let path = match tenant_filter {
+        Some(t) => format!("/v1/keys?tenant={t}"),
+        None => "/v1/keys".to_owned(),
+    };
+    let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<24} {:<16} {:<12} {:<10} DESCRIPTION",
+        "KEY_ID", "TENANT", "ROLE", "STATUS"
+    );
+    if let Some(list) = resp["keys"].as_array() {
+        for key in list {
+            let status = if key["revoked"].as_bool().unwrap_or(false) {
+                "revoked"
+            } else {
+                "active"
+            };
+            println!(
+                "{:<24} {:<16} {:<12} {:<10} {}",
+                key["key_id"].as_str().unwrap_or("-"),
+                key["tenant"].as_str().unwrap_or("-"),
+                key["role"].as_str().unwrap_or("-"),
+                status,
+                key["description"].as_str().unwrap_or(""),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_key_rm(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut key_id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && key_id.is_none() => {
+                key_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox key rm`: {other}")),
+        }
+    }
+    let Some(key_id) = key_id else {
+        return Err("usage: mabox key rm <KEY_ID>".to_owned());
+    };
+    let client = globals.client()?;
+    let resp: Value = client
+        .delete_json(&format!("/v1/keys/{key_id}"))
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("revoked API key {key_id}");
+    }
+    Ok(())
+}
+
+async fn cmd_quotas(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox quotas`: {other}")),
+        }
+    }
+    let client = globals.client()?;
+    let resp: Value = client
+        .get_json(&format!("/v1/quotas?tenant={}", globals.tenant))
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let tenant = resp["tenant"].as_str().unwrap_or(&globals.tenant);
+    let usage = &resp["usage"];
+    let limits = &resp["limits"];
+    let fmt_opt = |v: &Value| {
+        v.as_u64()
+            .map_or_else(|| "unlimited".to_owned(), |n| n.to_string())
+    };
+    println!("Tenant quotas for {tenant}");
+    println!(
+        "  active_sandboxes:   {} / {}",
+        usage["active_sandboxes"].as_u64().unwrap_or(0),
+        fmt_opt(&limits["max_sandboxes"])
+    );
+    println!(
+        "  allocated_disk_mib: {} / {}",
+        usage["allocated_disk_mib"].as_u64().unwrap_or(0),
+        fmt_opt(&limits["max_disk_mib"])
+    );
+    println!(
+        "  concurrent_builds:  {} / {}",
+        usage["concurrent_builds"].as_u64().unwrap_or(0),
+        fmt_opt(&limits["max_concurrent_builds"])
+    );
+    println!(
+        "  storage_bytes:      {} / {}",
+        usage["storage_bytes"].as_u64().unwrap_or(0),
+        fmt_opt(&limits["max_storage_bytes"])
+    );
+    println!(
+        "  egress_bytes:       {} / {} (window={}ms)",
+        usage["egress_bytes"].as_u64().unwrap_or(0),
+        fmt_opt(&limits["max_egress_bytes"]),
+        limits["egress_window_ms"].as_u64().unwrap_or(0)
+    );
+    println!(
+        "  rate_limit_rps:     {} (burst={})",
+        fmt_opt(&limits["rate_limit_rps"]),
+        fmt_opt(&limits["rate_limit_burst"])
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2200,5 +4388,99 @@ mod tests {
             Some(("sb-1", "/etc/hosts"))
         );
         assert_eq!(parse_remote_spec("C:/Users/dev/a.txt"), None);
+    }
+
+    #[test]
+    fn parses_template_create_flag_and_copy_flag() {
+        let mut globals = GlobalOpts::from_env();
+        let args = vec![
+            "--template".to_owned(),
+            "py-data-science".to_owned(),
+            "--disk-size-mib".to_owned(),
+            "4096".to_owned(),
+            "--volume".to_owned(),
+            "vol-data:/data:ro".to_owned(),
+            "--deny-network".to_owned(),
+        ];
+        let (flags, positional) = parse_create_flags(&mut globals, &args, false).expect("parse");
+        assert_eq!(flags.template.as_deref(), Some("py-data-science"));
+        assert_eq!(flags.disk_size_mib, Some(4096));
+        assert_eq!(flags.mounts.len(), 1);
+        assert_eq!(flags.mounts[0].kind, MountKind::Volume);
+        assert_eq!(flags.mounts[0].source, "vol-data");
+        assert_eq!(flags.mounts[0].mount_path, "/data");
+        assert!(flags.mounts[0].read_only);
+        assert!(flags.deny_network);
+        assert_eq!(positional.len(), 0);
+
+        let (local, dest) = parse_copy_flag("./app.py:/workspace/app.py").expect("copy");
+        assert_eq!(local, "./app.py");
+        assert_eq!(dest, "/workspace/app.py");
+        assert!(parse_copy_flag("bad-no-colon").is_err());
+
+        let (sb, cp) = parse_two_positional_args(
+            &mut globals,
+            &["sb-1".to_owned(), "cp-01".to_owned(), "--json".to_owned()],
+            "mabox snapshot inspect <sandbox> <checkpoint-id>",
+        )
+        .expect("two args");
+        assert_eq!(sb, "sb-1");
+        assert_eq!(cp, "cp-01");
+        assert!(globals.json_output);
+    }
+
+    #[test]
+    fn parses_key_create_flags() {
+        let mut globals = GlobalOpts::from_env();
+        let parsed = parse_key_create_args(
+            &mut globals,
+            &[
+                "--tenant".to_owned(),
+                "acme".to_owned(),
+                "--role".to_owned(),
+                "builder".to_owned(),
+                "--id".to_owned(),
+                "ci-builder-1".to_owned(),
+                "--description".to_owned(),
+                "CI template builder".to_owned(),
+                "--expires-in-secs".to_owned(),
+                "3600".to_owned(),
+                "--json".to_owned(),
+            ],
+        )
+        .expect("parse key create args");
+        assert_eq!(parsed.tenant, "acme");
+        assert_eq!(parsed.role, "builder");
+        assert_eq!(parsed.key_id.as_deref(), Some("ci-builder-1"));
+        assert_eq!(parsed.description, "CI template builder");
+        assert_eq!(parsed.expires_in_secs, Some(3600));
+        assert!(globals.json_output);
+    }
+
+    #[test]
+    fn parses_tap_network_mode_and_l3_cidr_rules() {
+        let mut globals = GlobalOpts::from_env();
+        let args = vec![
+            "--network-mode".to_owned(),
+            "tap".to_owned(),
+            "--net-rule".to_owned(),
+            "egress:allow:140.82.112.0/20:tcp:22".to_owned(),
+            "--net-rule".to_owned(),
+            "ingress:allow:[2001:db8::/32]:tcp:8000-8080".to_owned(),
+            "--net-rule".to_owned(),
+            "egress:deny:169.254.169.254/32".to_owned(),
+        ];
+        let (flags, _) = parse_create_flags(&mut globals, &args, false).expect("parse tap flags");
+        let policy = flags.build_policy();
+        assert_eq!(policy.network.mode, NetworkMode::Tap);
+        assert_eq!(policy.network.default_egress, NetworkAction::Deny);
+        assert_eq!(policy.network.rules.len(), 3);
+        assert_eq!(policy.network.rules[0].cidr, "140.82.112.0/20");
+        assert_eq!(policy.network.rules[0].port_start, 22);
+        assert_eq!(policy.network.rules[1].cidr, "2001:db8::/32");
+        assert_eq!(policy.network.rules[1].port_start, 8000);
+        assert_eq!(policy.network.rules[1].port_end, 8080);
+        assert_eq!(policy.network.rules[2].action, NetworkAction::Deny);
+        assert!(parse_net_rule_flag("egress:allow:bad-cidr:tcp:22").is_err());
     }
 }

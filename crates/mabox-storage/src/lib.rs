@@ -5,6 +5,12 @@
 //! service, so a fresh node can restore a checkpoint without sharing a local
 //! filesystem with the previous node.
 
+pub mod compat;
+pub use compat::{
+    DEFAULT_RETAINED_RUNTIME_SLOTS, RuntimeArtifactSlot, RuntimeCompatFingerprint,
+    RuntimeSlotRegistry, compute_file_sha256, stage_verified_artifact, verify_file_sha256,
+};
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -55,6 +61,10 @@ pub const DEFAULT_REMOTE_PREFETCH_CHUNKS: usize = 2;
 pub const DEFAULT_COMPRESSION_MIN_BYTES: u64 = 4 * 1024;
 /// Default zstd compression level used by [`CompressedObjectStore`].
 pub const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
+/// Default maximum number of locally cached artifact affinity keys reported on
+/// worker heartbeats for cache-locality scheduling.
+pub const DEFAULT_CACHED_ARTIFACT_LIMIT: usize = 128;
+const AFFINITY_LARGE_BLOB_MIN_BYTES: u64 = 1024 * 1024;
 const VERIFIED_CACHE_MIN_BYTES: u64 = 64 * 1024;
 const MAX_REMOTE_IO_WORKERS: usize = 8;
 const DEFAULT_GCS_CONCURRENT_DOWNLOADS: usize = 4;
@@ -219,6 +229,25 @@ impl fmt::Display for Digest {
     }
 }
 
+/// URI scheme prefix for content-addressed rootfs blobs stored in CAS/S3/GCS.
+pub const CAS_REF_PREFIX: &str = "cas://";
+
+/// Formats a content-addressed [`Digest`] as a `cas://<sha256>` reference.
+#[must_use]
+pub fn format_cas_ref(digest: &Digest) -> String {
+    format!("{CAS_REF_PREFIX}{}", digest.as_str())
+}
+
+/// Parses a `cas://<64-hex>` or `cas://sha256:<64-hex>` image reference.
+///
+/// Returns `None` when `image_ref` does not start with `cas://`.
+#[must_use]
+pub fn parse_cas_ref(image_ref: &str) -> Option<Result<Digest, StorageError>> {
+    let rest = image_ref.strip_prefix(CAS_REF_PREFIX)?;
+    let hex = rest.strip_prefix("sha256:").unwrap_or(rest);
+    Some(Digest::parse(hex))
+}
+
 /// A content-addressed blob and byte length.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BlobRef {
@@ -300,6 +329,10 @@ pub struct CheckpointManifest {
     /// before incremental snapshots remain readable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_layers: Vec<MemoryLayerRef>,
+    /// Optional runtime compatibility fingerprint (hypervisor/ABI/CPU template/
+    /// kernel digest/guest protocol) for safe cross-release scheduling (ADR-012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_compat: Option<RuntimeCompatFingerprint>,
     pub created_at_unix_ms: u64,
 }
 
@@ -3341,6 +3374,7 @@ pub struct LayerStore {
     /// coalescing remote Range-GETs across sandboxes and keeping chunks warm across
     /// individual sandbox drops until [`Self::gc`] evicts unreferenced entries.
     lazy_memory_cache: Arc<LockFreeMap<Digest, Arc<LazyChunkedMemory>>>,
+    default_runtime_compat: Option<RuntimeCompatFingerprint>,
 }
 
 #[derive(Debug)]
@@ -3411,6 +3445,7 @@ impl LayerStore {
             gc_active: Arc::new(AtomicBool::new(false)),
             verified_cache: Arc::new(LockFreeMap::new()),
             lazy_memory_cache: Arc::new(LockFreeMap::new()),
+            default_runtime_compat: None,
         }
     }
 
@@ -3422,10 +3457,17 @@ impl LayerStore {
     /// local NVMe/APFS/XFS volumes and leverage copy-on-write reflinks.
     #[must_use]
     pub fn open_local_fs(root: impl Into<PathBuf>) -> Self {
+        Self::open_local_fs_with_config(root, LayerStoreConfig::default())
+    }
+
+    /// Creates a fast local-filesystem [`LayerStore`] with an explicit
+    /// [`LayerStoreConfig`] (hot/warm cache budgets and GC grace window).
+    #[must_use]
+    pub fn open_local_fs_with_config(root: impl Into<PathBuf>, config: LayerStoreConfig) -> Self {
         let root = root.into();
         let object_store = FilesystemObjectStore::new_local_fast(root.join("objects"));
         let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(object_store));
-        Self::with_backend(root, LayerStoreConfig::default(), backend)
+        Self::with_backend(root, config, backend)
     }
 
     /// Creates a local cache backed by a durable artifact backend.
@@ -3455,6 +3497,7 @@ impl LayerStore {
             gc_active: Arc::new(AtomicBool::new(false)),
             verified_cache: Arc::new(LockFreeMap::new()),
             lazy_memory_cache: Arc::new(LockFreeMap::new()),
+            default_runtime_compat: None,
         }
     }
 
@@ -3516,6 +3559,14 @@ impl LayerStore {
     #[must_use]
     pub fn with_max_memory_layers(mut self, max: Option<usize>) -> Self {
         self.max_memory_layers = max;
+        self
+    }
+
+    /// Configures the default [`RuntimeCompatFingerprint`] stamped on every
+    /// newly committed [`CheckpointManifest`] (ADR-012).
+    #[must_use]
+    pub fn with_runtime_compat(mut self, compat: Option<RuntimeCompatFingerprint>) -> Self {
+        self.default_runtime_compat = compat;
         self
     }
 
@@ -4293,6 +4344,18 @@ impl LayerStore {
         Err(StorageError::BlobNotFound(digest.clone()))
     }
 
+    /// Verifies that a blob exists locally (fetching from the remote artifact
+    /// backend on cache miss) and returns both its verified [`BlobRef`] and
+    /// cached filesystem path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the blob is missing locally and remotely or fails
+    /// SHA-256 integrity verification.
+    pub fn ensure_blob_local(&self, digest: &Digest) -> Result<(BlobRef, PathBuf), StorageError> {
+        self.verify_and_resolve_unlocked(digest)
+    }
+
     /// Verifies that a blob still matches its content address.
     ///
     /// # Errors
@@ -4554,6 +4617,7 @@ impl LayerStore {
             memory: memory.blob.clone(),
             memory_chunk_index,
             memory_layers: Vec::new(),
+            runtime_compat: self.default_runtime_compat.clone(),
             created_at_unix_ms: unix_now_ms(),
         };
         if let Some(remote) = &self.remote {
@@ -4757,6 +4821,10 @@ impl LayerStore {
             memory_started_at.elapsed(),
         );
 
+        let inherited_compat = parent
+            .runtime_compat
+            .clone()
+            .or_else(|| self.default_runtime_compat.clone());
         let mut memory_layers = parent.memory_layers;
         memory_layers.push(imported_layer.layer);
         let (
@@ -4780,6 +4848,7 @@ impl LayerStore {
                 memory: parent.memory,
                 memory_chunk_index: parent.memory_chunk_index,
                 memory_layers,
+                runtime_compat: inherited_compat.clone(),
                 created_at_unix_ms: unix_now_ms(),
             };
             let view = self.open_memory_snapshot_view(&candidate)?;
@@ -4836,6 +4905,7 @@ impl LayerStore {
             memory: manifest_memory,
             memory_chunk_index: manifest_memory_chunk_index,
             memory_layers: manifest_memory_layers,
+            runtime_compat: inherited_compat,
             created_at_unix_ms: unix_now_ms(),
         };
 
@@ -6217,6 +6287,14 @@ impl LayerStore {
         )
     }
 
+    /// Scans local manifests and hot/warm CAS tiers to produce a sorted,
+    /// deduplicated, bounded list of cache-affinity keys (`cp:<sandbox>/<id>`
+    /// and `cas:<sha256>`) ready for instant restore or launch on this node.
+    #[must_use]
+    pub fn cached_affinity_keys(&self, max_entries: usize) -> Vec<String> {
+        scan_cached_affinity_keys(&self.root, max_entries)
+    }
+
     /// Runs a mark-and-sweep GC pass without blocking concurrent CAS readers
     /// or writers.
     ///
@@ -6650,6 +6728,212 @@ impl LayerStore {
         }
         Ok(paths)
     }
+}
+
+fn object_path_under(storage_root: &Path, digest: &Digest) -> Option<PathBuf> {
+    if digest.0.len() != DIGEST_HEX_BYTES {
+        return None;
+    }
+    Some(
+        storage_root
+            .join("objects/sha256")
+            .join(&digest.0[..2])
+            .join(&digest.0[2..]),
+    )
+}
+
+fn object_exists_under(storage_root: &Path, digest: &Digest) -> bool {
+    object_path_under(storage_root, digest).is_some_and(|path| path.is_file())
+}
+
+fn checkpoint_eager_blobs_local(storage_root: &Path, manifest: &CheckpointManifest) -> bool {
+    if !object_exists_under(storage_root, &manifest.vm_state.digest) {
+        return false;
+    }
+    if let Some(delta) = &manifest.writable_delta {
+        if !object_exists_under(storage_root, &manifest.base_layer.digest) {
+            return false;
+        }
+        if let Some(packed) = &delta.packed_blob
+            && !object_exists_under(storage_root, &packed.digest)
+        {
+            return false;
+        }
+    } else if !object_exists_under(storage_root, &manifest.writable_layer.digest) {
+        return false;
+    }
+    for layer in &manifest.memory_layers {
+        if let Some(packed) = &layer.packed_blob {
+            if !object_exists_under(storage_root, &packed.digest) {
+                return false;
+            }
+        } else {
+            for chunk in &layer.chunks {
+                if !object_exists_under(storage_root, &chunk.blob.digest) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn scan_local_checkpoint_affinity(
+    storage_root: &Path,
+) -> (Vec<(SystemTime, String)>, BTreeSet<String>) {
+    let mut cp_entries: Vec<(SystemTime, String)> = Vec::new();
+    let mut manifest_base_digests: BTreeSet<String> = BTreeSet::new();
+    let manifests_root = storage_root.join("manifests");
+    let Ok(owners) = fs::read_dir(&manifests_root) else {
+        return (cp_entries, manifest_base_digests);
+    };
+    for owner_entry in owners.flatten() {
+        let owner_dir = owner_entry.path();
+        if !owner_dir.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&owner_dir) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            let path = file_entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_slice::<CheckpointManifest>(&bytes) else {
+                continue;
+            };
+            if !checkpoint_eager_blobs_local(storage_root, &manifest) {
+                continue;
+            }
+            let modified = fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .unwrap_or(UNIX_EPOCH);
+            cp_entries.push((
+                modified,
+                format!("cp:{}/{}", manifest.sandbox_id, manifest.checkpoint_id),
+            ));
+            if object_exists_under(storage_root, &manifest.base_layer.digest) {
+                manifest_base_digests.insert(manifest.base_layer.digest.0.clone());
+            }
+        }
+    }
+    (cp_entries, manifest_base_digests)
+}
+
+fn scan_local_cas_affinity(
+    storage_root: &Path,
+    manifest_base_digests: &BTreeSet<String>,
+) -> Vec<(bool, SystemTime, u64, String)> {
+    let mut cas_map: BTreeMap<String, (bool, SystemTime, u64)> = BTreeMap::new();
+    for tier_dir in [
+        storage_root.join("cache/hot"),
+        storage_root.join("cache/warm"),
+    ] {
+        let Ok(entries) = fs::read_dir(&tier_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            let Ok(digest) = Digest::parse(name) else {
+                continue;
+            };
+            let Some(obj_path) = object_path_under(storage_root, &digest) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&obj_path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let bytes = meta.len();
+            let modified = fs::metadata(entry.path())
+                .and_then(|m| m.modified())
+                .or_else(|_| meta.modified())
+                .unwrap_or(UNIX_EPOCH);
+            let is_priority =
+                manifest_base_digests.contains(&digest.0) || bytes >= AFFINITY_LARGE_BLOB_MIN_BYTES;
+            cas_map
+                .entry(digest.0)
+                .and_modify(|existing| {
+                    existing.0 |= is_priority;
+                    if modified > existing.1 {
+                        existing.1 = modified;
+                    }
+                    if bytes > existing.2 {
+                        existing.2 = bytes;
+                    }
+                })
+                .or_insert((is_priority, modified, bytes));
+        }
+    }
+    for base_hex in manifest_base_digests {
+        if cas_map.contains_key(base_hex) {
+            continue;
+        }
+        if let Ok(digest) = Digest::parse(base_hex.clone())
+            && let Some(obj_path) = object_path_under(storage_root, &digest)
+            && let Ok(meta) = fs::metadata(&obj_path)
+            && meta.is_file()
+        {
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            cas_map.insert(digest.0, (true, modified, meta.len()));
+        }
+    }
+    cas_map
+        .into_iter()
+        .map(|(hex, (priority, modified, bytes))| (priority, modified, bytes, format!("cas:{hex}")))
+        .collect()
+}
+
+/// Lock-free filesystem scan of a [`LayerStore`] root returning up to
+/// `max_entries` sorted, deduplicated affinity keys (`cp:<sandbox>/<id>` for
+/// locally ready checkpoints/Golden Snapshots and `cas:<sha256>` for cached
+/// base blobs).
+///
+/// Safe to invoke concurrently with active sandboxes and template builds
+/// without acquiring any runtime shard locks.
+#[must_use]
+pub fn scan_cached_affinity_keys(storage_root: &Path, max_entries: usize) -> Vec<String> {
+    if max_entries == 0 || !storage_root.is_dir() {
+        return Vec::new();
+    }
+
+    let (mut cp_entries, manifest_base_digests) = scan_local_checkpoint_affinity(storage_root);
+    let mut cas_entries = scan_local_cas_affinity(storage_root, &manifest_base_digests);
+
+    cp_entries.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    cas_entries.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| right.2.cmp(&left.2))
+            .then_with(|| left.3.cmp(&right.3))
+    });
+
+    let cas_reserved = cas_entries.len().min(max_entries / 2);
+    let cp_budget = max_entries.saturating_sub(cas_reserved);
+    let taken_cp = cp_entries.len().min(cp_budget);
+    let cas_budget = max_entries.saturating_sub(taken_cp);
+
+    let mut out = Vec::with_capacity(taken_cp + cas_entries.len().min(cas_budget));
+    out.extend(cp_entries.into_iter().take(taken_cp).map(|(_, key)| key));
+    out.extend(
+        cas_entries
+            .into_iter()
+            .take(cas_budget)
+            .map(|(_, _, _, key)| key),
+    );
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn emit_checkpoint_timing(sandbox_id: &str, checkpoint_id: &str, phase: &str, elapsed: Duration) {
@@ -7794,6 +8078,7 @@ mod tests {
             memory: first,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            runtime_compat: None,
             created_at_unix_ms: 1,
         };
         remote.puts.store(0, AtomicOrdering::Relaxed);
@@ -7838,6 +8123,7 @@ mod tests {
             memory: second_blob,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            runtime_compat: None,
             created_at_unix_ms: 2,
         };
         remote.puts.store(0, AtomicOrdering::Relaxed);
@@ -8252,6 +8538,7 @@ mod tests {
             memory: blob,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            runtime_compat: None,
             created_at_unix_ms: 1,
         };
         backend
@@ -12387,5 +12674,62 @@ mod tests {
             cloned.remote.as_ref().expect("remote"),
         ));
         let _ = foreign_blob;
+    }
+
+    #[test]
+    fn scan_cached_affinity_keys_reports_ready_checkpoints_and_cas_blobs() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "mabox-affinity-scan-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create root");
+        let store = LayerStore::new(root.join("store"));
+
+        let base_path = root.join("base.ext4");
+        let vmstate_path = root.join("vmstate.bin");
+        let mem_path = root.join("mem.bin");
+        fs::write(&base_path, vec![0x11u8; 64 * 1024]).expect("write base");
+        fs::write(&vmstate_path, b"vmstate-bytes").expect("write vmstate");
+        fs::write(&mem_path, vec![0x22u8; 32 * 1024]).expect("write mem");
+
+        let base = store.put_file(&base_path).expect("put base");
+        let manifest = store
+            .commit_checkpoint(
+                "tmpl-py-v1",
+                "golden-v1",
+                &base.digest,
+                &base_path,
+                &vmstate_path,
+                &mem_path,
+            )
+            .expect("commit checkpoint");
+
+        let keys = store.cached_affinity_keys(DEFAULT_CACHED_ARTIFACT_LIMIT);
+        let expected_cp = "cp:tmpl-py-v1/golden-v1".to_owned();
+        let expected_cas = format!("cas:{}", base.digest.as_str());
+        assert!(keys.contains(&expected_cp), "keys={keys:?}");
+        assert!(keys.contains(&expected_cas), "keys={keys:?}");
+        let mut sorted = keys.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(keys, sorted, "affinity keys must be sorted and unique");
+
+        // Removing the local vm_state blob disqualifies the checkpoint key from ready affinity.
+        let vm_obj = store.object_path(&manifest.vm_state.digest);
+        fs::remove_file(&vm_obj).expect("remove vm_state");
+        let after = scan_cached_affinity_keys(store.root(), DEFAULT_CACHED_ARTIFACT_LIMIT);
+        assert!(
+            !after.contains(&expected_cp),
+            "checkpoint missing eager vm_state must not advertise cp affinity: {after:?}"
+        );
+        assert!(
+            after.contains(&expected_cas),
+            "base rootfs blob still local must keep cas affinity: {after:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

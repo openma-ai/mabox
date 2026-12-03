@@ -22,6 +22,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::autoscaler::{
@@ -29,18 +30,28 @@ use crate::autoscaler::{
     CloudWorkerInstance, ScaleUpRole, worker_driver_from_env,
 };
 use crate::{
-    ControlError, ControlRepository, ControlStoreRepository, CreateRequest, DefragConfig,
-    DefragExecutionReport, DesiredState, ExecRequest, FileStore, IdempotencyKey, LsmStore,
-    METERING_TELEMETRY_ACTION, NetworkPolicy, NodeCommandKind, NodeEvent, NodeExecResult,
-    NodeHeartbeatMetrics, NodeId, NodeSpec, NormalizedPostgresStore, OperationKind,
-    OperationLookup, OperationPhase, PersistedEdge, PostgresStore, ProfileCatalog, RebalanceConfig,
-    RebalanceExecutionReport, RuntimeProfile, SandboxKey, SandboxPolicy, SandboxStateWire,
-    SchedulerStrategy, SqliteStore, normalize_pool_id,
+    API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuthError, AuthPrincipal,
+    CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, ControlError, ControlRepository,
+    ControlStoreRepository, CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
+    DefragConfig, DefragExecutionReport, DesiredState, ExecRequest, FileStore, GoldenSnapshotRef,
+    IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, MountKind, NetworkPolicy,
+    NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
+    NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, NormalizedPostgresStore,
+    OperationKind, OperationLookup, OperationPhase, PeerTlsIdentity, PersistedEdge, PostgresStore,
+    ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey,
+    SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteStore, TemplateBuildEvent,
+    TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus, TenantQuotaLimits,
+    TenantQuotaView, TenantRateLimiter, TlsServerOptions, VolumeAttachment, VolumeRecord,
+    VolumeStatus, VolumeSyncEvent, authorize_route, build_rustls_server_config,
+    compute_tenant_quota_usage, constant_time_eq, extract_peer_identity, generate_api_key,
+    is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys, tenant_allocated_disk_mib,
+    validate_checkpoint_id, validate_disk_size_mib, validate_template_id, validate_volume_id,
+    verify_api_key_against_records, verify_jwt_hs256,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
+use hyper::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, RETRY_AFTER};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -51,6 +62,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
+use tokio_rustls::TlsAcceptor;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -59,10 +71,33 @@ const DEFAULT_HEARTBEAT_WRITE_INTERVAL_MS: u64 = 15_000;
 const DEFAULT_REAPER_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_PRUNE_BATCH_ROWS: u64 = 1_000;
 const EDGE_HEARTBEAT_TTL_MS: u64 = 45_000;
+const DEFAULT_DRAIN_PRE_STOP_MS: u64 = 5_000;
+const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 25_000;
+
+/// Minimum control<->node HTTP protocol version supported by this server (ADR-012).
+pub const CONTROL_PROTOCOL_MIN: u16 = 1;
+/// Maximum control<->node HTTP protocol version supported by this server (ADR-012).
+pub const CONTROL_PROTOCOL_MAX: u16 = 1;
 
 const HEALTHZ_OK_JSON: &[u8] = br#"{"status":"ok"}"#;
 const READYZ_OK_JSON: &[u8] = br#"{"status":"ready"}"#;
+const READYZ_DRAINING_JSON: &[u8] = br#"{"status":"draining","ready":false,"draining":true}"#;
 const ACCEPTED_JSON: &[u8] = br#"{"accepted":true}"#;
+
+/// Version, schema, and protocol compatibility metadata returned by `GET /v1/version`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ControlVersionView {
+    pub release_id: String,
+    pub version: String,
+    pub schema_version: u32,
+    pub min_schema_version: u32,
+    pub max_schema_version: u32,
+    pub control_protocol_min: u16,
+    pub control_protocol_max: u16,
+    pub guest_protocol_min: u16,
+    pub guest_protocol_max: u16,
+    pub draining: bool,
+}
 
 #[derive(Serialize)]
 struct ErrorView<'a> {
@@ -79,6 +114,163 @@ struct PollView<'a> {
     commands: &'a [crate::NodeDispatch],
     execs: &'a [crate::NodeExecDispatch],
     edge_tunnel_addrs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    template_builds: Vec<NodeTemplateBuildDispatch>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    volume_deletes: Vec<NodeVolumeDeleteDispatch>,
+}
+
+/// Typed result of an in-process node poll (`ControlServer::poll_node_all_typed`).
+#[derive(Clone, Debug, Default)]
+pub struct TypedPollOutcome {
+    pub commands: Vec<crate::NodeDispatch>,
+    pub execs: Vec<crate::NodeExecDispatch>,
+    pub template_builds: Vec<NodeTemplateBuildDispatch>,
+    pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
+    pub volume_deletes: Vec<NodeVolumeDeleteDispatch>,
+}
+
+#[derive(Serialize)]
+struct VolumesView {
+    volumes: Vec<VolumeRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateApiKeyRequest {
+    #[serde(default)]
+    key_id: Option<String>,
+    #[serde(default)]
+    tenant: String,
+    role: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    expires_in_secs: Option<u64>,
+    #[serde(default)]
+    expires_at_unix_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ApiKeysView {
+    keys: Vec<ApiKeyPublicView>,
+}
+
+#[derive(Serialize)]
+struct RevokeApiKeyResponse {
+    revoked: bool,
+    key: ApiKeyPublicView,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateVolumeRequest {
+    #[serde(default)]
+    tenant: Option<String>,
+    volume_id: String,
+    size_mib: u32,
+    #[serde(default = "crate::default_pool_id")]
+    pool: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct VolumeAttachRequest {
+    #[serde(default)]
+    tenant: Option<String>,
+    sandbox: String,
+    mount_path: String,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default = "crate::default_pool_id")]
+    pool: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct VolumeDetachRequest {
+    #[serde(default)]
+    tenant: Option<String>,
+    sandbox: String,
+    #[serde(default)]
+    storage_digest: Option<String>,
+}
+
+#[derive(Serialize)]
+struct VolumeDeleteResponse {
+    deleted: bool,
+    status: &'static str,
+    volume: VolumeRecord,
+}
+
+#[derive(Debug, Deserialize)]
+struct VolumeEventEnvelope {
+    #[serde(flatten)]
+    event: VolumeSyncEvent,
+    #[serde(default)]
+    registration_token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CheckpointsView {
+    checkpoints: Vec<CheckpointRecord>,
+}
+
+#[derive(Serialize)]
+struct CheckpointDeleteResponse {
+    deleted: bool,
+    status: &'static str,
+    checkpoint: CheckpointRecord,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckpointDeleteEventEnvelope {
+    #[serde(flatten)]
+    event: CheckpointDeleteEvent,
+    #[serde(default)]
+    registration_token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TemplatesView {
+    templates: Vec<TemplateRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTemplateRequest {
+    #[serde(default)]
+    tenant: Option<String>,
+    template_id: String,
+    #[serde(default)]
+    alias: Option<String>,
+    spec: TemplateSpec,
+    /// When `true` (default), queues an OCI/VM build on a worker node (`Pending`).
+    /// When `false`, registers a pre-built `Ready` template directly (requires
+    /// `rootfs_digest` or `golden_snapshot`).
+    #[serde(default = "default_true")]
+    build: bool,
+    #[serde(default)]
+    resolved_oci_digest: Option<String>,
+    #[serde(default)]
+    rootfs_digest: Option<String>,
+    #[serde(default)]
+    golden_snapshot: Option<GoldenSnapshotRef>,
+    #[serde(default)]
+    init_path: Option<String>,
+    #[serde(default)]
+    oci_metadata: Option<TemplateOciMetadata>,
+    #[serde(default)]
+    cache_key: Option<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct TemplateEventEnvelope {
+    #[serde(flatten)]
+    event: TemplateBuildEvent,
+    #[serde(default)]
+    registration_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -296,6 +488,8 @@ enum CommandRequest {
         #[serde(default)]
         profile: Option<String>,
         #[serde(default)]
+        template: Option<String>,
+        #[serde(default)]
         pool: Option<String>,
         idempotency_key: String,
         now_unix_ms: u64,
@@ -321,6 +515,8 @@ enum CommandRequest {
         active_ingress_sandboxes: Vec<String>,
         #[serde(default)]
         recent_activity_sandboxes: Vec<String>,
+        #[serde(default)]
+        cached_artifacts: Vec<String>,
     },
     Assign {
         tenant: String,
@@ -351,6 +547,8 @@ enum CommandRequest {
         node_id: String,
         expected_revision: u64,
         idempotency_key: String,
+        #[serde(default)]
+        checkpoint_id: Option<String>,
     },
     Resume {
         tenant: String,
@@ -378,6 +576,10 @@ enum CommandRequest {
         child_sandbox: String,
         idempotency_key: String,
         now_unix_ms: u64,
+        #[serde(default)]
+        policy_override: Option<Box<SandboxPolicy>>,
+        #[serde(default)]
+        checkpoint_id: Option<String>,
     },
     Get {
         tenant: String,
@@ -438,9 +640,63 @@ struct ScheduleRequest {
     #[serde(default)]
     strategy: Option<String>,
     #[serde(default)]
+    pool: Option<String>,
+    #[serde(default)]
+    preferred_artifacts: Vec<String>,
+    #[serde(default)]
     max_heartbeat_age_ms: Option<u64>,
     #[serde(default)]
     now_unix_ms: Option<u64>,
+    #[serde(default)]
+    required_compat_class: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NodeCordonRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    now_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NodeDrainRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    deadline_ms: Option<u64>,
+    #[serde(default)]
+    deadline_unix_ms: Option<u64>,
+    #[serde(default)]
+    max_migrations: Option<usize>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    now_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RolloutPromoteRequest {
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    now_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RolloutRollbackRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    now_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EmergencyCheckpointHttpRequest {
+    #[serde(flatten)]
+    report: crate::EmergencyCheckpointReport,
+    #[serde(default)]
+    registration_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -548,6 +804,20 @@ struct NodePollRequest {
     active_ingress_sandboxes: Vec<String>,
     #[serde(default)]
     recent_activity_sandboxes: Vec<String>,
+    #[serde(default)]
+    cached_artifacts: Vec<String>,
+    #[serde(default)]
+    release_id: String,
+    #[serde(default)]
+    agent_version: String,
+    #[serde(default)]
+    supported_compat_classes: Vec<String>,
+    #[serde(default)]
+    reattach_capable: bool,
+    #[serde(default)]
+    reattach_mode: Option<String>,
+    #[serde(default)]
+    reattached_sandboxes: Vec<crate::ReattachedSandbox>,
 }
 
 impl NodePollRequest {
@@ -563,6 +833,11 @@ impl NodePollRequest {
             pool: crate::normalize_pool_id(&self.pool).to_owned(),
             active_ingress_sandboxes: self.active_ingress_sandboxes.clone(),
             recent_activity_sandboxes: self.recent_activity_sandboxes.clone(),
+            cached_artifacts: crate::normalize_cached_artifacts(self.cached_artifacts.clone()),
+            release_id: self.release_id.clone(),
+            agent_version: self.agent_version.clone(),
+            supported_compat_classes: self.supported_compat_classes.clone(),
+            reattach_capable: self.reattach_capable,
         }
     }
 }
@@ -820,16 +1095,76 @@ impl DatabaseSchema {
 
 type OperationLookupResult = Result<OperationLookup, ControlError>;
 
-#[derive(Default)]
 struct ServerRuntime {
     heartbeat_cache: LockFreeMap<String, (u64, NodeHeartbeatMetrics)>,
     node_notifiers: LockFreeMap<String, Arc<Notify>>,
     op_notifiers: LockFreeMap<String, Arc<Notify>>,
+    template_notifiers: LockFreeMap<(String, String), Arc<Notify>>,
+    checkpoint_notifiers: LockFreeMap<(String, String, String), Arc<Notify>>,
+    volume_notifiers: LockFreeMap<(String, String), Arc<Notify>>,
     edges: LockFreeMap<String, PersistedEdge>,
     autoscaler_inflight: tokio::sync::Mutex<()>,
+    rate_limiter: TenantRateLimiter,
+    draining: AtomicBool,
+    in_flight_requests: AtomicU64,
+    in_flight_zero: Notify,
+}
+
+impl Default for ServerRuntime {
+    fn default() -> Self {
+        Self {
+            heartbeat_cache: LockFreeMap::new(),
+            node_notifiers: LockFreeMap::new(),
+            op_notifiers: LockFreeMap::new(),
+            template_notifiers: LockFreeMap::new(),
+            checkpoint_notifiers: LockFreeMap::new(),
+            volume_notifiers: LockFreeMap::new(),
+            edges: LockFreeMap::new(),
+            autoscaler_inflight: tokio::sync::Mutex::new(()),
+            rate_limiter: TenantRateLimiter::new(0, None),
+            draining: AtomicBool::new(false),
+            in_flight_requests: AtomicU64::new(0),
+            in_flight_zero: Notify::new(),
+        }
+    }
+}
+
+struct InFlightGuard {
+    runtime: Arc<ServerRuntime>,
+}
+
+impl InFlightGuard {
+    fn enter(runtime: &Arc<ServerRuntime>) -> Self {
+        runtime.in_flight_requests.fetch_add(1, Ordering::AcqRel);
+        Self {
+            runtime: Arc::clone(runtime),
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self
+            .runtime
+            .in_flight_requests
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.runtime.in_flight_zero.notify_waiters();
+        }
+    }
 }
 
 impl ServerRuntime {
+    fn from_config(config: &ServerConfig) -> Self {
+        Self {
+            rate_limiter: TenantRateLimiter::new(
+                config.tenant_rate_limit_rps.unwrap_or(0),
+                config.tenant_rate_limit_burst,
+            ),
+            ..Self::default()
+        }
+    }
     fn upsert_edge(&self, edge: PersistedEdge) -> bool {
         let guard = self.edges.pin();
         let topology_changed = guard
@@ -870,6 +1205,77 @@ impl ServerRuntime {
     fn notify_all_nodes(&self) {
         let guard = self.node_notifiers.pin();
         for notify in guard.values() {
+            notify.notify_waiters();
+        }
+    }
+
+    fn template_notifier(&self, tenant: &str, template_id: &str) -> Arc<Notify> {
+        let key = (tenant.to_owned(), template_id.to_owned());
+        let guard = self.template_notifiers.pin();
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+        let fresh = Arc::new(Notify::new());
+        match guard.try_insert(key, Arc::clone(&fresh)) {
+            Ok(_) => fresh,
+            Err(occupied) => Arc::clone(occupied.current),
+        }
+    }
+
+    fn notify_template(&self, tenant: &str, template_id: &str) {
+        if let Some(notify) = self
+            .template_notifiers
+            .pin()
+            .get(&(tenant.to_owned(), template_id.to_owned()))
+        {
+            notify.notify_waiters();
+        }
+    }
+
+    fn checkpoint_notifier(&self, tenant: &str, sandbox: &str, checkpoint_id: &str) -> Arc<Notify> {
+        let key = (
+            tenant.to_owned(),
+            sandbox.to_owned(),
+            checkpoint_id.to_owned(),
+        );
+        let guard = self.checkpoint_notifiers.pin();
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+        let fresh = Arc::new(Notify::new());
+        match guard.try_insert(key, Arc::clone(&fresh)) {
+            Ok(_) => fresh,
+            Err(occupied) => Arc::clone(occupied.current),
+        }
+    }
+
+    fn notify_checkpoint(&self, tenant: &str, sandbox: &str, checkpoint_id: &str) {
+        let key = (
+            tenant.to_owned(),
+            sandbox.to_owned(),
+            checkpoint_id.to_owned(),
+        );
+        if let Some(notify) = self.checkpoint_notifiers.pin().remove(&key) {
+            notify.notify_waiters();
+        }
+    }
+
+    fn volume_notifier(&self, tenant: &str, volume_id: &str) -> Arc<Notify> {
+        let key = (tenant.to_owned(), volume_id.to_owned());
+        let guard = self.volume_notifiers.pin();
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+        let fresh = Arc::new(Notify::new());
+        match guard.try_insert(key, Arc::clone(&fresh)) {
+            Ok(_) => fresh,
+            Err(occupied) => Arc::clone(occupied.current),
+        }
+    }
+
+    fn notify_volume(&self, tenant: &str, volume_id: &str) {
+        let key = (tenant.to_owned(), volume_id.to_owned());
+        if let Some(notify) = self.volume_notifiers.pin().remove(&key) {
             notify.notify_waiters();
         }
     }
@@ -955,6 +1361,29 @@ impl ServerRuntime {
             }
         }
     }
+
+    fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+        self.notify_all_nodes();
+        self.notify_all_operations();
+        for notify in self.template_notifiers.pin().values() {
+            notify.notify_waiters();
+        }
+        for notify in self.checkpoint_notifiers.pin().values() {
+            notify.notify_waiters();
+        }
+        for notify in self.volume_notifiers.pin().values() {
+            notify.notify_waiters();
+        }
+    }
+
+    fn in_flight(&self) -> u64 {
+        self.in_flight_requests.load(Ordering::Acquire)
+    }
 }
 
 fn collect_unique_tunnel_addrs(edges: &[PersistedEdge]) -> Vec<String> {
@@ -986,6 +1415,15 @@ fn env_u8(name: &str) -> Option<u8> {
         .and_then(|value| value.trim().parse::<u8>().ok())
 }
 
+fn env_bool(name: &str) -> bool {
+    env::var(name).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1008,15 +1446,30 @@ struct EmbeddedAutoscalerConfig {
 }
 
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 struct ServerConfig {
     api_token: Option<String>,
     require_api_token: bool,
+    jwt: Option<JwtConfig>,
+    bootstrap_api_keys: Vec<ApiKeyRecord>,
     node_registration_token: Option<String>,
     require_node_registration_token: bool,
+    tls: Option<TlsServerOptions>,
+    node_require_mtls: bool,
+    node_bind_cert_cn: bool,
     cloud_only: bool,
     artifact_rootfs: PathBuf,
     max_vcpu: Option<u8>,
     max_memory_mib: Option<u32>,
+    max_disk_size_mib: Option<u32>,
+    default_disk_size_mib: Option<u32>,
+    max_tenant_disk_mib: Option<u64>,
+    max_concurrent_builds_per_tenant: Option<u64>,
+    max_storage_bytes_per_tenant: Option<u64>,
+    max_egress_bytes_per_tenant: Option<u64>,
+    egress_quota_window_ms: u64,
+    tenant_rate_limit_rps: Option<u32>,
+    tenant_rate_limit_burst: Option<u32>,
     max_hard_ttl_ms: Option<u64>,
     default_hard_ttl_ms: Option<u64>,
     default_autopause_idle_ttl_ms: Option<u64>,
@@ -1030,6 +1483,9 @@ struct ServerConfig {
     autoscaler: Option<EmbeddedAutoscalerConfig>,
     preview_domain: String,
     preview_signing_secret: Option<String>,
+    release_id: String,
+    drain_pre_stop_ms: u64,
+    drain_timeout_ms: u64,
 }
 
 #[derive(Serialize)]
@@ -1079,16 +1535,30 @@ impl ServerConfig {
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
             require_api_token: false,
+            jwt: None,
+            bootstrap_api_keys: Vec::new(),
             node_registration_token: env::var("MABOX_NODE_REGISTRATION_TOKEN")
                 .ok()
                 .filter(|value| !value.is_empty()),
             require_node_registration_token: false,
+            tls: None,
+            node_require_mtls: false,
+            node_bind_cert_cn: false,
             cloud_only,
             artifact_rootfs: artifact_rootfs
                 .or_else(|| env::var_os("MABOX_ARTIFACT_ROOTFS").map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("/rootfs.ext4")),
             max_vcpu: None,
             max_memory_mib: None,
+            max_disk_size_mib: None,
+            default_disk_size_mib: None,
+            max_tenant_disk_mib: None,
+            max_concurrent_builds_per_tenant: None,
+            max_storage_bytes_per_tenant: None,
+            max_egress_bytes_per_tenant: None,
+            egress_quota_window_ms: DEFAULT_EGRESS_QUOTA_WINDOW_MS,
+            tenant_rate_limit_rps: None,
+            tenant_rate_limit_burst: None,
             max_hard_ttl_ms: None,
             default_hard_ttl_ms: None,
             default_autopause_idle_ttl_ms: None,
@@ -1109,24 +1579,89 @@ impl ServerConfig {
                 .ok()
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty()),
+            release_id: env::var("MABOX_RELEASE_ID")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
+            drain_pre_stop_ms: env_u64("MABOX_CONTROL_DRAIN_PRE_STOP_MS").unwrap_or(0),
+            drain_timeout_ms: env_u64("MABOX_CONTROL_DRAIN_TIMEOUT_MS")
+                .unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS),
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_env_cost_controls(&mut self) -> Result<(), ControlError> {
         self.max_vcpu = env_u8("MABOX_MAX_VCPU").filter(|&v| v > 0);
         self.max_memory_mib = env_u32("MABOX_MAX_MEMORY_MIB").filter(|&v| v > 0);
+        self.max_disk_size_mib = env_u32("MABOX_MAX_DISK_SIZE_MIB").filter(|&v| v > 0);
+        self.default_disk_size_mib = env_u32("MABOX_DEFAULT_DISK_SIZE_MIB").filter(|&v| v > 0);
+        self.max_tenant_disk_mib = env_u64("MABOX_MAX_TENANT_DISK_MIB").filter(|&v| v > 0);
+        self.max_concurrent_builds_per_tenant =
+            env_u64("MABOX_MAX_CONCURRENT_BUILDS_PER_TENANT").filter(|&v| v > 0);
+        self.max_storage_bytes_per_tenant =
+            env_u64("MABOX_MAX_STORAGE_BYTES_PER_TENANT").filter(|&v| v > 0);
+        self.max_egress_bytes_per_tenant =
+            env_u64("MABOX_MAX_EGRESS_BYTES_PER_TENANT").filter(|&v| v > 0);
+        self.egress_quota_window_ms = env_u64("MABOX_EGRESS_QUOTA_WINDOW_MS")
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_EGRESS_QUOTA_WINDOW_MS);
+        self.tenant_rate_limit_rps = env_u32("MABOX_TENANT_RATE_LIMIT_RPS").filter(|&v| v > 0);
+        self.tenant_rate_limit_burst = env_u32("MABOX_TENANT_RATE_LIMIT_BURST").filter(|&v| v > 0);
         self.max_hard_ttl_ms = env_u64("MABOX_MAX_HARD_TTL_MS").filter(|&v| v > 0);
         self.default_hard_ttl_ms = env_u64("MABOX_DEFAULT_HARD_TTL_MS").filter(|&v| v > 0);
         self.default_autopause_idle_ttl_ms =
             env_u64("MABOX_DEFAULT_AUTOPAUSE_IDLE_TTL_MS").filter(|&v| v > 0);
         self.max_sandboxes_per_tenant =
             env_u64("MABOX_MAX_SANDBOXES_PER_TENANT").filter(|&v| v > 0);
+        if env_bool("MABOX_REQUIRE_AUTH") {
+            self.require_api_token = true;
+        }
+        self.jwt = env::var("MABOX_JWT_SECRET")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(|secret| JwtConfig {
+                secret,
+                issuer: env::var("MABOX_JWT_ISSUER")
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty()),
+                audience: env::var("MABOX_JWT_AUDIENCE")
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty()),
+            });
+        if let Some(raw_keys) = env::var("MABOX_API_KEYS_JSON")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            self.bootstrap_api_keys = parse_bootstrap_api_keys(&raw_keys)?;
+        }
+        self.tls = TlsServerOptions::from_env().map_err(ControlError::InvalidSpec)?;
+        self.node_require_mtls = env_bool("MABOX_NODE_REQUIRE_MTLS");
+        self.node_bind_cert_cn = env_bool("MABOX_NODE_BIND_CERT_CN");
+        if self.node_require_mtls
+            && self
+                .tls
+                .as_ref()
+                .and_then(|t| t.client_ca_file.as_ref())
+                .is_none()
+        {
+            return Err(ControlError::InvalidSpec(
+                "MABOX_NODE_REQUIRE_MTLS requires MABOX_TLS_CLIENT_CA_FILE".to_owned(),
+            ));
+        }
         self.heartbeat_write_interval_ms = env_u64("MABOX_HEARTBEAT_WRITE_INTERVAL_MS")
             .unwrap_or(DEFAULT_HEARTBEAT_WRITE_INTERVAL_MS);
         self.reaper_interval_ms =
             env_u64("MABOX_REAPER_INTERVAL_MS").unwrap_or(DEFAULT_REAPER_INTERVAL_MS);
         self.retention_audit_ms = env_u64("MABOX_RETENTION_AUDIT_MS").filter(|&v| v > 0);
         self.retention_ops_ms = env_u64("MABOX_RETENTION_OPS_MS").filter(|&v| v > 0);
+        self.drain_pre_stop_ms =
+            env_u64("MABOX_CONTROL_DRAIN_PRE_STOP_MS").unwrap_or(DEFAULT_DRAIN_PRE_STOP_MS);
+        self.drain_timeout_ms =
+            env_u64("MABOX_CONTROL_DRAIN_TIMEOUT_MS").unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS);
         let strategy_raw = env::var("MABOX_SCHEDULER_STRATEGY").ok();
         self.scheduler_strategy =
             SchedulerStrategy::parse(strategy_raw.as_deref()).map_err(ControlError::InvalidSpec)?;
@@ -1205,11 +1740,17 @@ impl ServerConfig {
         if self.cloud_only {
             let default_rootfs = self.artifact_rootfs.to_string_lossy();
             let profile_rootfs = active_profile.and_then(|p| p.rootfs_ref.as_deref());
+            let allowed_template_cas = policy.template.is_some()
+                && spec.image_ref.strip_prefix("cas://").is_some_and(|hex| {
+                    let hex = hex.strip_prefix("sha256:").unwrap_or(hex);
+                    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                });
             let allowed = spec.image_ref == default_rootfs
-                || profile_rootfs.is_some_and(|allowed_rootfs| spec.image_ref == allowed_rootfs);
+                || profile_rootfs.is_some_and(|allowed_rootfs| spec.image_ref == allowed_rootfs)
+                || allowed_template_cas;
             if !allowed {
                 return Err(ControlError::InvalidSpec(format!(
-                    "cloud profile only accepts the controlled artifact rootfs {default_rootfs}"
+                    "cloud profile only accepts the controlled artifact rootfs {default_rootfs} or a Ready template CAS rootfs"
                 )));
             }
         }
@@ -1273,6 +1814,47 @@ impl ServerConfig {
                 Some(_) => {}
             }
         }
+        let mut effective_disk_mib = match (spec.disk_size_mib, policy.disk_size_mib) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(ControlError::InvalidSpec(format!(
+                    "conflicting disk_size_mib: spec={a} vs policy={b}"
+                )));
+            }
+            (Some(v), _) | (_, Some(v)) => Some(v),
+            (None, None) => None,
+        };
+        if effective_disk_mib.is_none()
+            && let Some(profile) = active_profile
+            && let Some(default_disk) = profile.default_disk_size_mib
+        {
+            effective_disk_mib = Some(default_disk);
+        }
+        if effective_disk_mib.is_none()
+            && let Some(default_disk) = self.default_disk_size_mib
+        {
+            effective_disk_mib = Some(default_disk);
+        }
+        if let Some(disk_mib) = effective_disk_mib {
+            validate_disk_size_mib(disk_mib)?;
+            if let Some(profile) = active_profile
+                && let Some(max_disk) = profile.max_disk_size_mib
+                && disk_mib > max_disk
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "requested disk_size_mib {disk_mib} exceeds profile {} ceiling {max_disk}",
+                    profile.name
+                )));
+            }
+            if let Some(max_disk) = self.max_disk_size_mib
+                && disk_mib > max_disk
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "requested disk_size_mib {disk_mib} exceeds configured ceiling {max_disk}"
+                )));
+            }
+        }
+        spec.disk_size_mib = effective_disk_mib;
+        policy.disk_size_mib = effective_disk_mib;
         policy.ensure_secret_placeholders();
         Ok(())
     }
@@ -1288,16 +1870,78 @@ impl ServerConfig {
         Ok(())
     }
 
+    fn check_tenant_disk_quota(
+        &self,
+        tenant: &str,
+        allocated_mib: u64,
+        requested_mib: u64,
+    ) -> Result<(), ControlError> {
+        if let Some(limit) = self.max_tenant_disk_mib {
+            let projected = allocated_mib.saturating_add(requested_mib);
+            if projected > limit {
+                return Err(ControlError::InvalidSpec(format!(
+                    "tenant {tenant} disk quota exceeded: allocated {allocated_mib} MiB + requested {requested_mib} MiB exceeds limit {limit} MiB"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn node_token_valid(&self, token: Option<&str>) -> bool {
         if self.require_node_registration_token {
             return self
                 .node_registration_token
                 .as_deref()
-                .is_some_and(|expected| token == Some(expected));
+                .is_some_and(|expected| {
+                    token.is_some_and(|provided| {
+                        constant_time_eq(provided.as_bytes(), expected.as_bytes())
+                    })
+                });
         }
         match self.node_registration_token.as_deref() {
-            Some(expected) => token == Some(expected),
+            Some(expected) => token
+                .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes())),
             None => true,
+        }
+    }
+
+    fn node_auth_valid(
+        &self,
+        token: Option<&str>,
+        peer_tls: Option<&PeerTlsIdentity>,
+        claimed_node_id: Option<&str>,
+    ) -> Result<(), (u16, String)> {
+        if self.node_require_mtls && peer_tls.is_none() {
+            return Err((
+                401,
+                "mutual TLS client certificate is required for worker endpoints".to_owned(),
+            ));
+        }
+        if let Some(peer) = peer_tls {
+            if self.node_bind_cert_cn
+                && let Some(node_id) = claimed_node_id
+                && !peer.matches_node_id(node_id)
+            {
+                return Err((
+                    403,
+                    format!(
+                        "mTLS client certificate ({}) is not authorized to act as node {node_id:?}",
+                        peer.subject_label()
+                    ),
+                ));
+            }
+            if let Some(provided) = token
+                && let Some(expected) = self.node_registration_token.as_deref()
+                && !constant_time_eq(provided.as_bytes(), expected.as_bytes())
+            {
+                return Err((401, "invalid node registration token".to_owned()));
+            }
+            return Ok(());
+        }
+        if self.node_token_valid(token) {
+            Ok(())
+        } else {
+            Err((401, "invalid node registration token".to_owned()))
         }
     }
 
@@ -1307,7 +1951,20 @@ impl ServerConfig {
         };
         authorization
             .and_then(|value| value.strip_prefix("Bearer "))
-            .is_some_and(|provided| provided == expected)
+            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
+    }
+
+    const fn quota_limits(&self) -> TenantQuotaLimits {
+        TenantQuotaLimits {
+            max_sandboxes: self.max_sandboxes_per_tenant,
+            max_disk_mib: self.max_tenant_disk_mib,
+            max_concurrent_builds: self.max_concurrent_builds_per_tenant,
+            max_storage_bytes: self.max_storage_bytes_per_tenant,
+            max_egress_bytes: self.max_egress_bytes_per_tenant,
+            egress_window_ms: self.egress_quota_window_ms,
+            rate_limit_rps: self.tenant_rate_limit_rps,
+            rate_limit_burst: self.tenant_rate_limit_burst,
+        }
     }
 }
 
@@ -1329,6 +1986,13 @@ pub struct TypedNodePoll {
     pub pool: String,
     pub active_ingress_sandboxes: Vec<String>,
     pub recent_activity_sandboxes: Vec<String>,
+    pub cached_artifacts: Vec<String>,
+    pub release_id: String,
+    pub agent_version: String,
+    pub supported_compat_classes: Vec<String>,
+    pub reattach_capable: bool,
+    pub reattach_mode: Option<String>,
+    pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
 }
 
 /// Shared lock-free native HTTP control-plane server.
@@ -1391,10 +2055,11 @@ impl ControlServer {
         config
             .apply_env_cost_controls()
             .map_err(|error| error.to_string())?;
+        let runtime = Arc::new(ServerRuntime::from_config(&config));
         Ok(Self {
             repo,
             config,
-            runtime: Arc::new(ServerRuntime::default()),
+            runtime,
         })
     }
 
@@ -1516,6 +2181,42 @@ impl ControlServer {
         &self,
         req: TypedNodePoll,
     ) -> Result<(Vec<crate::NodeDispatch>, Vec<crate::NodeExecDispatch>), ControlError> {
+        let (commands, execs, _builds) = self.poll_node_with_templates_typed(req).await?;
+        Ok((commands, execs))
+    }
+
+    /// Executes a typed in-process node poll returning pending lifecycle
+    /// commands, guest exec dispatches, and claimed template builds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the node id is invalid or persistence fails.
+    pub async fn poll_node_with_templates_typed(
+        &self,
+        req: TypedNodePoll,
+    ) -> Result<
+        (
+            Vec<crate::NodeDispatch>,
+            Vec<crate::NodeExecDispatch>,
+            Vec<NodeTemplateBuildDispatch>,
+        ),
+        ControlError,
+    > {
+        let out = self.poll_node_all_typed(req).await?;
+        Ok((out.commands, out.execs, out.template_builds))
+    }
+
+    /// Executes a typed in-process node poll returning pending lifecycle
+    /// commands, guest exec dispatches, claimed template builds, checkpoint
+    /// deletions, and volume deletions for GC reclaim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the node id is invalid or persistence fails.
+    pub async fn poll_node_all_typed(
+        &self,
+        req: TypedNodePoll,
+    ) -> Result<TypedPollOutcome, ControlError> {
         let poll = NodePollRequest {
             node_id: req.node_id,
             capacity_cpu: req.capacity_cpu,
@@ -1532,8 +2233,78 @@ impl ControlServer {
             pool: req.pool,
             active_ingress_sandboxes: req.active_ingress_sandboxes,
             recent_activity_sandboxes: req.recent_activity_sandboxes,
+            cached_artifacts: req.cached_artifacts,
+            release_id: req.release_id,
+            agent_version: req.agent_version,
+            supported_compat_classes: req.supported_compat_classes,
+            reattach_capable: req.reattach_capable,
+            reattach_mode: req.reattach_mode,
+            reattached_sandboxes: req.reattached_sandboxes,
         };
         poll_repository_async(self.repo.as_ref(), &self.config, &self.runtime, poll).await
+    }
+
+    /// Commits a fenced emergency preemption checkpoint directly in-process
+    /// (for embedded `mabox dev` and worker transport parity) (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on unknown sandbox, stale fence, or store error.
+    pub async fn apply_emergency_checkpoint_typed(
+        &self,
+        report: &crate::EmergencyCheckpointReport,
+    ) -> Result<crate::SandboxRecord, ControlError> {
+        let record = self.repo.apply_emergency_checkpoint(report).await?;
+        self.runtime.notify_all_operations();
+        Ok(record)
+    }
+
+    /// Commits a worker [`VolumeSyncEvent`] directly in-process and wakes
+    /// any `?wait_ms=` waiters on `/v1/volumes/{volume_id}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if persistence fails.
+    pub async fn apply_volume_event_typed(
+        &self,
+        event: &VolumeSyncEvent,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        let updated = self.repo.apply_volume_event(event).await?;
+        self.runtime.notify_volume(&event.tenant, &event.volume_id);
+        Ok(updated)
+    }
+
+    /// Commits a worker [`CheckpointDeleteEvent`] directly in-process and wakes
+    /// any `?wait_ms=` waiters on `/v1/sandboxes/{sandbox}/checkpoints/{id}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if persistence fails.
+    pub async fn apply_checkpoint_delete_event_typed(
+        &self,
+        event: &CheckpointDeleteEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        let updated = self.repo.apply_checkpoint_delete_event(event).await?;
+        self.runtime
+            .notify_checkpoint(&event.tenant, &event.source_sandbox, &event.checkpoint_id);
+        Ok(updated)
+    }
+
+    /// Commits a worker [`TemplateBuildEvent`] directly in-process and wakes
+    /// any `?wait_ms=` waiters on `/v1/templates`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the template is missing or persistence fails.
+    pub async fn apply_template_build_event_typed(
+        &self,
+        event: &TemplateBuildEvent,
+    ) -> Result<TemplateRecord, ControlError> {
+        let updated = self.repo.apply_template_build_event(event).await?;
+        record_builder_template_affinity_async(self.repo.as_ref(), &self.runtime, &updated).await;
+        self.runtime
+            .notify_template(&updated.tenant, &updated.template_id);
+        Ok(updated)
     }
 
     /// Commits a node lifecycle event directly in-process with zero JSON
@@ -1605,16 +2376,6 @@ impl ControlServer {
         let api_token = env::var("MABOX_CONTROL_API_TOKEN")
             .ok()
             .filter(|value| !value.trim().is_empty());
-        if require_database && api_token.is_none() {
-            return Err(
-                "MABOX_CONTROL_API_TOKEN is required for the cloud control server".to_owned(),
-            );
-        }
-        if require_database && node_registration_token.is_none() {
-            return Err(
-                "MABOX_NODE_REGISTRATION_TOKEN is required for the cloud control server".to_owned(),
-            );
-        }
         let cloud_only = profile.eq_ignore_ascii_case("cloud")
             || env::var("MABOX_CLOUD_ONLY").is_ok_and(|value| {
                 matches!(
@@ -1633,6 +2394,25 @@ impl ControlServer {
         config
             .apply_env_cost_controls()
             .map_err(|error| error.to_string())?;
+        let has_api_auth = config.api_token.is_some()
+            || config.jwt.is_some()
+            || !config.bootstrap_api_keys.is_empty();
+        if require_database && !has_api_auth {
+            return Err(
+                "MABOX_CONTROL_API_TOKEN, MABOX_JWT_SECRET, or MABOX_API_KEYS_JSON is required for the cloud control server"
+                    .to_owned(),
+            );
+        }
+        let has_node_mtls = config
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.client_ca_file.is_some());
+        if require_database && config.node_registration_token.is_none() && !has_node_mtls {
+            return Err(
+                "MABOX_NODE_REGISTRATION_TOKEN or MABOX_TLS_CLIENT_CA_FILE (mTLS) is required for the cloud control server"
+                    .to_owned(),
+            );
+        }
 
         let lsm_dir = env::var_os("MABOX_LSM_DIR")
             .or_else(|| env::var_os("MABOX_SQLITE_PATH"))
@@ -1701,7 +2481,7 @@ impl ControlServer {
         require_database: bool,
         config: ServerConfig,
     ) -> Result<Self, String> {
-        let runtime = Arc::new(ServerRuntime::default());
+        let runtime = Arc::new(ServerRuntime::from_config(&config));
         let repo: Arc<dyn ControlRepository> = match (database_schema, database_dsn) {
             (DatabaseSchema::Lsm, Some(_)) => {
                 return Err(
@@ -1911,9 +2691,17 @@ impl ControlServer {
 
     async fn handle_post_exec_async(
         &self,
-        req: ExecRequestBody,
+        mut req: ExecRequestBody,
         query_wait_ms: Option<u64>,
+        principal: &AuthPrincipal,
     ) -> HttpResponse {
+        match resolve_request_tenant(principal, &req.tenant) {
+            Ok(tenant) => req.tenant = tenant,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        }
+        if let Err(resp) = check_egress_quota(&*self.repo, &self.config, &req.tenant).await {
+            return resp;
+        }
         let wait_ms = req
             .wait_ms
             .or(query_wait_ms)
@@ -1939,32 +2727,54 @@ impl ControlServer {
         }
     }
 
-    async fn handle_get_exec_async(&self, op_id: &str, wait_ms: u64) -> HttpResponse {
+    async fn handle_get_exec_async(
+        &self,
+        op_id: &str,
+        wait_ms: u64,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
         match self.get_operation_async(op_id).await {
             Ok(Some((op, _))) if op.kind != OperationKind::Exec => {
                 return HttpResponse::error(404, "exec operation not found");
             }
             Ok(None) => return HttpResponse::error(404, "exec operation not found"),
-            Ok(Some((op, res))) if wait_ms == 0 || is_terminal_phase(op.phase) => {
-                return exec_status_response_ctrl(Ok(Some((op, res))));
+            Ok(Some((op, res))) => {
+                if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                    return HttpResponse::error(err.status_code(), err.message());
+                }
+                if wait_ms == 0 || is_terminal_phase(op.phase) {
+                    return exec_status_response_ctrl(Ok(Some((op, res))));
+                }
             }
-            Ok(Some(_)) => {}
             Err(error) => return error_response(error),
         }
         exec_status_response_ctrl(self.wait_for_operation_async(op_id, wait_ms).await)
     }
 
-    async fn handle_get_exec_stream_async(&self, op_id: &str, wait_ms: u64) -> HttpResponse {
+    async fn handle_get_exec_stream_async(
+        &self,
+        op_id: &str,
+        wait_ms: u64,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
         let state = match self.get_operation_async(op_id).await {
             Ok(Some((op, _))) if op.kind != OperationKind::Exec => {
                 return HttpResponse::error(404, "exec operation not found");
             }
             Ok(None) => return HttpResponse::error(404, "exec operation not found"),
-            Ok(Some((op, res))) if wait_ms == 0 || is_terminal_phase(op.phase) => Some((op, res)),
-            Ok(Some(_)) => match self.wait_for_operation_async(op_id, wait_ms).await {
-                Ok(found) => found,
-                Err(error) => return error_response(error),
-            },
+            Ok(Some((op, res))) => {
+                if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                    return HttpResponse::error(err.status_code(), err.message());
+                }
+                if wait_ms == 0 || is_terminal_phase(op.phase) {
+                    Some((op, res))
+                } else {
+                    match self.wait_for_operation_async(op_id, wait_ms).await {
+                        Ok(found) => found,
+                        Err(error) => return error_response(error),
+                    }
+                }
+            }
             Err(error) => return error_response(error),
         };
         match state {
@@ -1975,11 +2785,90 @@ impl ControlServer {
         }
     }
 
-    async fn handle_get_operation_async(&self, op_id: &str, wait_ms: u64) -> HttpResponse {
+    async fn handle_get_operation_async(
+        &self,
+        op_id: &str,
+        wait_ms: u64,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        match self.get_operation_async(op_id).await {
+            Ok(Some((op, res))) => {
+                if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                    return HttpResponse::error(err.status_code(), err.message());
+                }
+                if wait_ms == 0 || is_terminal_phase(op.phase) {
+                    return operation_status_response_ctrl(Ok(Some((op, res))));
+                }
+            }
+            Ok(None) => return HttpResponse::error(404, "operation not found"),
+            Err(error) => return error_response(error),
+        }
         operation_status_response_ctrl(self.wait_for_operation_async(op_id, wait_ms).await)
     }
 
-    #[allow(clippy::too_many_lines)]
+    async fn authenticate_request(
+        &self,
+        method: &str,
+        route_path: &str,
+        authorization: Option<&str>,
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> Result<AuthPrincipal, AuthError> {
+        if let Some(auth_header) = authorization {
+            let Some(bearer) = auth_header.strip_prefix("Bearer ").map(str::trim) else {
+                return Err(AuthError::Unauthorized(
+                    "malformed Authorization header; expected Bearer token".to_owned(),
+                ));
+            };
+            if bearer.is_empty() {
+                return Err(AuthError::Unauthorized(
+                    "empty Authorization Bearer token".to_owned(),
+                ));
+            }
+            if self.config.api_token_valid(Some(auth_header)) {
+                return Ok(AuthPrincipal::admin("static-admin-token", "static_token"));
+            }
+            if let Some(jwt_cfg) = &self.config.jwt
+                && !bearer.starts_with(API_KEY_TOKEN_PREFIX)
+                && bearer.matches('.').count() == 2
+            {
+                return verify_jwt_hs256(bearer, jwt_cfg, unix_now_ms() / 1_000);
+            }
+            let now_ms = unix_now_ms();
+            if let Some(principal) =
+                verify_api_key_against_records(bearer, &self.config.bootstrap_api_keys, now_ms)
+            {
+                return Ok(principal);
+            }
+            if let Some(rest) = bearer.strip_prefix(API_KEY_TOKEN_PREFIX)
+                && let Some((key_id, _)) = rest.rsplit_once('.')
+                && let Ok(Some(record)) = self.repo.get_api_key(key_id).await
+                && let Some(principal) = verify_api_key_against_records(bearer, &[record], now_ms)
+            {
+                return Ok(principal);
+            }
+            if let Ok(records) = self.repo.list_api_keys(None).await
+                && let Some(principal) = verify_api_key_against_records(bearer, &records, now_ms)
+            {
+                return Ok(principal);
+            }
+            return Err(AuthError::Unauthorized(
+                "invalid control API token".to_owned(),
+            ));
+        }
+
+        if is_worker_route(method, route_path)
+            && let Some(peer) = peer_tls
+        {
+            return Ok(AuthPrincipal::admin(peer.subject_label(), "mtls_worker"));
+        }
+        if self.config.require_api_token {
+            return Err(AuthError::Unauthorized(
+                "invalid control API token".to_owned(),
+            ));
+        }
+        Ok(AuthPrincipal::admin("anonymous", "none"))
+    }
+
     async fn dispatch_async(
         &self,
         method: &str,
@@ -1987,16 +2876,80 @@ impl ControlServer {
         authorization: Option<&str>,
         body: &[u8],
     ) -> HttpResponse {
+        self.dispatch_async_with_peer(method, path, authorization, None, body)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn dispatch_async_with_peer(
+        &self,
+        method: &str,
+        path: &str,
+        authorization: Option<&str>,
+        peer_tls: Option<&PeerTlsIdentity>,
+        body: &[u8],
+    ) -> HttpResponse {
         let (route_path, query) = split_path_and_query(path);
         // Liveness must never wait for any durable store operation.
         if method == "GET" && route_path == "/healthz" {
             return HttpResponse::static_json(200, HEALTHZ_OK_JSON);
         }
-        if self.config.require_api_token
-            && route_path != "/readyz"
-            && !self.config.api_token_valid(authorization)
+        if method == "GET" && route_path == "/readyz" {
+            if self.runtime.is_draining() {
+                return HttpResponse::static_json(503, READYZ_DRAINING_JSON);
+            }
+            return match self.repo.check_ready().await {
+                Ok(()) => HttpResponse::static_json(200, READYZ_OK_JSON),
+                Err(error) => HttpResponse::error(503, error.to_string()),
+            };
+        }
+        if method == "GET" && route_path == "/v1/version" {
+            return HttpResponse::json(200, self.version_view());
+        }
+        let principal = match self
+            .authenticate_request(method, route_path, authorization, peer_tls)
+            .await
         {
-            return HttpResponse::error(401, "invalid control API token");
+            Ok(p) => p,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let command_op = if method == "POST" && route_path == "/v1/command" {
+            serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
+        } else {
+            None
+        };
+        if let Err(err) = authorize_route(&principal, method, route_path, command_op.as_deref()) {
+            return HttpResponse::error(err.status_code(), err.message());
+        }
+        if self.runtime.rate_limiter.is_enabled() && is_rate_limited_route(method, route_path) {
+            let rl_tenant = extract_rate_limit_tenant(&principal, query, body);
+            if let Err(exceeded) = self.runtime.rate_limiter.check_and_consume(&rl_tenant) {
+                return HttpResponse::rate_limited(exceeded.to_string(), exceeded.retry_after_ms);
+            }
+        }
+        if method == "GET" && route_path == "/v1/keys" {
+            let tenant = parse_query_string(query, "tenant");
+            return self.handle_list_api_keys_async(tenant.as_deref()).await;
+        }
+        if method == "POST" && route_path == "/v1/keys" {
+            return self.handle_create_api_key_async(body).await;
+        }
+        if method == "DELETE"
+            && let Some(key_id) = route_path.strip_prefix("/v1/keys/")
+            && !key_id.is_empty()
+            && !key_id.contains('/')
+        {
+            return self.handle_revoke_api_key_async(key_id).await;
+        }
+        if method == "GET" && route_path == "/v1/quotas" {
+            let tenant =
+                match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
+            return self.handle_get_quotas_async(&tenant).await;
         }
         if method == "GET" && route_path == "/v1/profiles" {
             return HttpResponse::json(
@@ -2006,10 +2959,171 @@ impl ControlServer {
                 },
             );
         }
+        if method == "GET" && route_path == "/v1/templates" {
+            let tenant = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
+            {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            return match self.repo.list_templates(tenant.as_deref()).await {
+                Ok(templates) => HttpResponse::json(200, TemplatesView { templates }),
+                Err(error) => error_response(error),
+            };
+        }
+        if method == "POST" && route_path == "/v1/templates" {
+            return self
+                .handle_post_template_async(body, parse_wait_ms(query), &principal)
+                .await;
+        }
+        if method == "POST" && route_path == "/v1/templates/event" {
+            return self.handle_template_event_async(body, peer_tls).await;
+        }
+        if let Some(template_id) = route_path.strip_prefix("/v1/templates/")
+            && !template_id.is_empty()
+            && !template_id.contains('/')
+        {
+            let tenant =
+                match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
+            if method == "GET" {
+                return self
+                    .handle_get_template_async(&tenant, template_id, parse_wait_ms(query))
+                    .await;
+            }
+            if method == "DELETE" {
+                return match self.repo.delete_template(&tenant, template_id).await {
+                    Ok(Some(deleted)) => HttpResponse::json(200, &deleted),
+                    Ok(None) => HttpResponse::error(404, "template not found"),
+                    Err(error) => error_response(error),
+                };
+            }
+        }
+        if method == "GET" && route_path == "/v1/volumes" {
+            let tenant = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
+            {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            return match self.repo.list_volumes(tenant.as_deref()).await {
+                Ok(volumes) => HttpResponse::json(200, VolumesView { volumes }),
+                Err(error) => error_response(error),
+            };
+        }
+        if method == "POST" && route_path == "/v1/volumes" {
+            return self.handle_create_volume_async(body, &principal).await;
+        }
+        if method == "POST" && route_path == "/v1/volumes/event" {
+            return self.handle_volume_event_async(body, peer_tls).await;
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/volumes/") {
+            if let Some(volume_id) = rest.strip_suffix("/attach")
+                && !volume_id.is_empty()
+                && !volume_id.contains('/')
+                && method == "POST"
+            {
+                return self
+                    .handle_attach_volume_async(volume_id, body, &principal)
+                    .await;
+            }
+            if let Some(volume_id) = rest.strip_suffix("/detach")
+                && !volume_id.is_empty()
+                && !volume_id.contains('/')
+                && method == "POST"
+            {
+                return self
+                    .handle_detach_volume_async(volume_id, body, &principal)
+                    .await;
+            }
+            if !rest.is_empty() && !rest.contains('/') {
+                let tenant = match principal
+                    .resolve_tenant(parse_query_string(query, "tenant").as_deref())
+                {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
+                if method == "GET" {
+                    return self
+                        .handle_get_volume_async(&tenant, rest, parse_wait_ms(query))
+                        .await;
+                }
+                if method == "DELETE" {
+                    return self
+                        .handle_delete_volume_async(&tenant, rest, parse_wait_ms(query))
+                        .await;
+                }
+            }
+        }
+        if method == "GET" && route_path == "/v1/checkpoints" {
+            let tenant = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
+            {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            let sandbox = parse_query_string(query, "sandbox");
+            return match self
+                .repo
+                .list_checkpoints(tenant.as_deref(), sandbox.as_deref())
+                .await
+            {
+                Ok(checkpoints) => HttpResponse::json(200, CheckpointsView { checkpoints }),
+                Err(error) => error_response(error),
+            };
+        }
+        if method == "POST" && route_path == "/v1/checkpoints/event" {
+            return self
+                .handle_checkpoint_delete_event_async(body, peer_tls)
+                .await;
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
+            && let Some((sandbox_id, tail)) = rest.split_once("/checkpoints")
+            && !sandbox_id.is_empty()
+            && !sandbox_id.contains('/')
+        {
+            let tenant =
+                match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
+            if tail.is_empty() && method == "GET" {
+                return self
+                    .handle_list_sandbox_checkpoints_async(&tenant, sandbox_id)
+                    .await;
+            }
+            if let Some(checkpoint_id) = tail.strip_prefix('/')
+                && !checkpoint_id.is_empty()
+                && !checkpoint_id.contains('/')
+            {
+                if method == "GET" {
+                    return self
+                        .handle_get_checkpoint_async(
+                            &tenant,
+                            sandbox_id,
+                            checkpoint_id,
+                            parse_wait_ms(query),
+                        )
+                        .await;
+                }
+                if method == "DELETE" {
+                    return self
+                        .handle_delete_checkpoint_async(
+                            &tenant,
+                            sandbox_id,
+                            checkpoint_id,
+                            parse_wait_ms(query),
+                        )
+                        .await;
+                }
+            }
+        }
         if method == "POST" && route_path == "/v1/exec" {
             return match serde_json::from_slice::<ExecRequestBody>(body) {
                 Ok(req) => {
-                    self.handle_post_exec_async(req, parse_wait_ms_opt(query))
+                    self.handle_post_exec_async(req, parse_wait_ms_opt(query), &principal)
                         .await
                 }
                 Err(error) => HttpResponse::error(400, format!("invalid exec request: {error}")),
@@ -2023,12 +3137,14 @@ impl ControlServer {
                 if op_id.is_empty() || op_id.contains('/') {
                     return HttpResponse::error(400, "exec operation id must not be empty");
                 }
-                return self.handle_get_exec_stream_async(op_id, wait_ms).await;
+                return self
+                    .handle_get_exec_stream_async(op_id, wait_ms, &principal)
+                    .await;
             }
             if rest.is_empty() || rest.contains('/') {
                 return HttpResponse::error(400, "exec operation id must not be empty");
             }
-            return self.handle_get_exec_async(rest, wait_ms).await;
+            return self.handle_get_exec_async(rest, wait_ms, &principal).await;
         }
         if method == "GET"
             && let Some(op_id) = route_path.strip_prefix("/v1/operation/")
@@ -2037,7 +3153,7 @@ impl ControlServer {
                 return HttpResponse::error(400, "operation id must not be empty");
             }
             return self
-                .handle_get_operation_async(op_id, parse_wait_ms(query))
+                .handle_get_operation_async(op_id, parse_wait_ms(query), &principal)
                 .await;
         }
         if method == "POST" && route_path == "/v1/autoscaler/reconcile" {
@@ -2057,7 +3173,7 @@ impl ControlServer {
             return self.handle_autoscaler_reconcile_async(req).await;
         }
         if method == "POST" && route_path == "/v1/edge/heartbeat" {
-            return self.handle_edge_heartbeat_async(body).await;
+            return self.handle_edge_heartbeat_async(body, peer_tls).await;
         }
         if method == "DELETE"
             && let Some(edge_id) = route_path.strip_prefix("/v1/edge/")
@@ -2065,7 +3181,9 @@ impl ControlServer {
             if edge_id.is_empty() || edge_id.contains('/') {
                 return HttpResponse::error(400, "edge_id must not be empty");
             }
-            return self.handle_edge_deregister_async(edge_id, body).await;
+            return self
+                .handle_edge_deregister_async(edge_id, body, peer_tls)
+                .await;
         }
         if method == "GET" && route_path == "/v1/edges" {
             let pool = parse_query_string(query, "pool");
@@ -2073,7 +3191,7 @@ impl ControlServer {
             return self.handle_list_edges_async(pool.as_deref(), now_ms).await;
         }
         if method == "POST" && route_path == "/v1/sandboxes/agent-token" {
-            return self.handle_agent_token_async(body).await;
+            return self.handle_agent_token_async(body, &principal).await;
         }
         let response = dispatch_repository_async(
             &*self.repo,
@@ -2083,6 +3201,8 @@ impl ControlServer {
             route_path,
             query,
             body,
+            &principal,
+            peer_tls,
         )
         .await;
         // Event-driven fast wake: when a sandbox is queued awaiting node capacity (202)
@@ -2099,18 +3219,121 @@ impl ControlServer {
         response
     }
 
-    async fn handle_edge_heartbeat_async(&self, body: &[u8]) -> HttpResponse {
+    async fn handle_create_api_key_async(&self, body: &[u8]) -> HttpResponse {
+        let req = match serde_json::from_slice::<CreateApiKeyRequest>(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return HttpResponse::error(
+                    400,
+                    format!("invalid create API key request: {error}"),
+                );
+            }
+        };
+        let role = match Role::parse(&req.role) {
+            Ok(role) => role,
+            Err(error) => return error_response(error),
+        };
+        let now_unix_ms = unix_now_ms();
+        let expires_at_unix_ms = req.expires_at_unix_ms.or_else(|| {
+            req.expires_in_secs
+                .map(|secs| now_unix_ms.saturating_add(secs.saturating_mul(1_000)))
+        });
+        let (record, plaintext_token) = match generate_api_key(
+            req.key_id.as_deref().unwrap_or_default(),
+            &req.tenant,
+            role,
+            req.description,
+            now_unix_ms,
+            expires_at_unix_ms,
+        ) {
+            Ok(pair) => pair,
+            Err(error) => return error_response(error),
+        };
+        match self.repo.create_api_key(&record).await {
+            Ok(saved) => HttpResponse::json(
+                201,
+                CreatedApiKey {
+                    key: saved.to_public_view(),
+                    plaintext_token,
+                },
+            ),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_list_api_keys_async(&self, tenant: Option<&str>) -> HttpResponse {
+        let mut keys = match self.repo.list_api_keys(tenant).await {
+            Ok(records) => records,
+            Err(error) => return error_response(error),
+        };
+        for boot in &self.config.bootstrap_api_keys {
+            if tenant.is_none_or(|t| boot.tenant == t)
+                && !keys.iter().any(|existing| existing.key_id == boot.key_id)
+            {
+                keys.push(boot.clone());
+            }
+        }
+        keys.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+        HttpResponse::json(
+            200,
+            ApiKeysView {
+                keys: keys.iter().map(ApiKeyRecord::to_public_view).collect(),
+            },
+        )
+    }
+
+    async fn handle_revoke_api_key_async(&self, key_id: &str) -> HttpResponse {
+        match self.repo.revoke_api_key(key_id, unix_now_ms()).await {
+            Ok(Some(revoked)) => HttpResponse::json(
+                200,
+                RevokeApiKeyResponse {
+                    revoked: true,
+                    key: revoked.to_public_view(),
+                },
+            ),
+            Ok(None) => HttpResponse::error(404, "API key not found"),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_get_quotas_async(&self, tenant: &str) -> HttpResponse {
+        let state = match self.repo.load_state().await {
+            Ok(state) => state,
+            Err(error) => return error_response(ControlError::Store(error)),
+        };
+        let usage = compute_tenant_quota_usage(
+            &state,
+            tenant,
+            unix_now_ms(),
+            self.config.egress_quota_window_ms,
+        );
+        HttpResponse::json(
+            200,
+            TenantQuotaView {
+                tenant: tenant.to_owned(),
+                limits: self.config.quota_limits(),
+                usage,
+            },
+        )
+    }
+
+    async fn handle_edge_heartbeat_async(
+        &self,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
         let req = match serde_json::from_slice::<EdgeHeartbeatRequest>(body) {
             Ok(req) => req,
             Err(error) => {
                 return HttpResponse::error(400, format!("invalid edge heartbeat: {error}"));
             }
         };
-        if !self
-            .config
-            .node_token_valid(req.registration_token.as_deref())
-        {
-            return HttpResponse::error(401, "invalid edge registration token");
+        if let Err((status, msg)) = self.config.node_auth_valid(
+            req.registration_token.as_deref(),
+            peer_tls,
+            Some(req.edge_id.trim()),
+        ) {
+            return HttpResponse::error(status, msg);
         }
         let edge_id = req.edge_id.trim();
         let tunnel_addr = req.tunnel_addr.trim();
@@ -2139,7 +3362,12 @@ impl ControlServer {
         HttpResponse::json(200, &edge)
     }
 
-    async fn handle_edge_deregister_async(&self, edge_id: &str, body: &[u8]) -> HttpResponse {
+    async fn handle_edge_deregister_async(
+        &self,
+        edge_id: &str,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
         let req = if body.iter().all(u8::is_ascii_whitespace) {
             EdgeDeregisterRequest::default()
         } else {
@@ -2150,11 +3378,11 @@ impl ControlServer {
                 }
             }
         };
-        if !self
-            .config
-            .node_token_valid(req.registration_token.as_deref())
+        if let Err((status, msg)) =
+            self.config
+                .node_auth_valid(req.registration_token.as_deref(), peer_tls, Some(edge_id))
         {
-            return HttpResponse::error(401, "invalid edge registration token");
+            return HttpResponse::error(status, msg);
         }
         let mut removed = self.runtime.delete_edge(edge_id);
         match self.repo.delete_edge(edge_id).await {
@@ -2180,12 +3408,790 @@ impl ControlServer {
         HttpResponse::json(200, EdgesView { edges })
     }
 
-    async fn handle_agent_token_async(&self, body: &[u8]) -> HttpResponse {
+    #[allow(clippy::too_many_lines)]
+    async fn handle_post_template_async(
+        &self,
+        body: &[u8],
+        wait_ms: u64,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let req = match serde_json::from_slice::<CreateTemplateRequest>(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid template request: {error}"));
+            }
+        };
+        if req.tenant.as_deref().is_some_and(|t| t.trim().is_empty()) {
+            return HttpResponse::error(400, "template tenant must not be empty");
+        }
+        let tenant = match principal.resolve_tenant(req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        if let Err(error) = validate_template_id(&req.template_id) {
+            return error_response(error);
+        }
+        if let Some(alias) = &req.alias
+            && let Err(error) = validate_template_id(alias)
+        {
+            return error_response(error);
+        }
+        if let Err(error) = req.spec.validate() {
+            return error_response(error);
+        }
+        let now = unix_now_ms();
+        if req.build
+            && let Some(limit) = self.config.max_concurrent_builds_per_tenant
+        {
+            let state = match self.repo.load_state().await {
+                Ok(state) => state,
+                Err(error) => return error_response(ControlError::Store(error)),
+            };
+            let usage = compute_tenant_quota_usage(
+                &state,
+                &tenant,
+                now,
+                self.config.egress_quota_window_ms,
+            );
+            if usage.concurrent_builds >= limit {
+                return HttpResponse::error(
+                    429,
+                    format!(
+                        "tenant {tenant} concurrent template build quota exceeded ({}/{limit})",
+                        usage.concurrent_builds
+                    ),
+                );
+            }
+        }
+        let existing = match self.repo.get_template(&tenant, &req.template_id).await {
+            Ok(found) => found,
+            Err(error) => return error_response(error),
+        };
+        let next_version = existing.as_ref().map_or(1, |t| t.version.saturating_add(1));
+        let created_at = existing.as_ref().map_or(now, |t| t.created_unix_ms);
+        let status = if req.build {
+            TemplateStatus::Pending
+        } else {
+            if req.rootfs_digest.is_none()
+                && req.golden_snapshot.is_none()
+                && !req.spec.base_image.starts_with('/')
+                && !req.spec.base_image.starts_with("cas://")
+            {
+                return HttpResponse::error(
+                    400,
+                    "registering a Ready template without build=true requires rootfs_digest, golden_snapshot, or a cas:///local rootfs base_image",
+                );
+            }
+            TemplateStatus::Ready
+        };
+        let record = TemplateRecord {
+            tenant,
+            template_id: req.template_id.clone(),
+            alias: req.alias,
+            version: next_version,
+            status,
+            spec: req.spec,
+            resolved_oci_digest: req.resolved_oci_digest,
+            rootfs_digest: req.rootfs_digest,
+            golden_snapshot: req.golden_snapshot,
+            golden_snapshots_by_compat: BTreeMap::new(),
+            init_path: req.init_path,
+            oci_metadata: req.oci_metadata.unwrap_or_default(),
+            cache_key: req.cache_key,
+            assigned_builder_node: None,
+            build_logs: Vec::new(),
+            error: None,
+            created_unix_ms: created_at,
+            updated_unix_ms: now,
+        };
+        let saved = match self.repo.upsert_template(&record).await {
+            Ok(saved) => saved,
+            Err(error) => return error_response(error),
+        };
+        if status == TemplateStatus::Pending {
+            self.runtime.notify_all_nodes();
+            if wait_ms > 0 {
+                return self
+                    .handle_get_template_async(&saved.tenant, &saved.template_id, wait_ms)
+                    .await;
+            }
+            return HttpResponse::json(202, &saved);
+        }
+        self.runtime
+            .notify_template(&saved.tenant, &saved.template_id);
+        HttpResponse::json(200, &saved)
+    }
+
+    async fn handle_get_template_async(
+        &self,
+        tenant: &str,
+        id_or_alias: &str,
+        wait_ms: u64,
+    ) -> HttpResponse {
+        let initial = match self.repo.get_template(tenant, id_or_alias).await {
+            Ok(Some(tmpl)) => tmpl,
+            Ok(None) => return HttpResponse::error(404, "template not found"),
+            Err(error) => return error_response(error),
+        };
+        if wait_ms == 0 || initial.status.is_terminal_build() {
+            return HttpResponse::json(200, &initial);
+        }
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
+        let notify = self
+            .runtime
+            .template_notifier(&initial.tenant, &initial.template_id);
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self
+                .repo
+                .get_template(&initial.tenant, &initial.template_id)
+                .await
+            {
+                Ok(Some(current)) if current.status.is_terminal_build() => {
+                    return HttpResponse::json(200, &current);
+                }
+                Ok(Some(current)) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return HttpResponse::json(200, &current);
+                    }
+                    tokio::select! {
+                        () = notified => {}
+                        () = tokio::time::sleep_until(deadline) => {
+                            return match self.repo.get_template(&initial.tenant, &initial.template_id).await {
+                                Ok(Some(final_tmpl)) => HttpResponse::json(200, &final_tmpl),
+                                Ok(None) => HttpResponse::error(404, "template not found"),
+                                Err(error) => error_response(error),
+                            };
+                        }
+                    }
+                }
+                Ok(None) => return HttpResponse::error(404, "template not found"),
+                Err(error) => return error_response(error),
+            }
+        }
+    }
+
+    async fn handle_template_event_async(
+        &self,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
+        let envelope = match serde_json::from_slice::<TemplateEventEnvelope>(body) {
+            Ok(env) => env,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid template build event: {error}"));
+            }
+        };
+        if let Err((status, msg)) = self.config.node_auth_valid(
+            envelope.registration_token.as_deref(),
+            peer_tls,
+            Some(envelope.event.node_id.as_str()),
+        ) {
+            return HttpResponse::error(status, msg);
+        }
+        match self.repo.apply_template_build_event(&envelope.event).await {
+            Ok(updated) => {
+                record_builder_template_affinity_async(self.repo.as_ref(), &self.runtime, &updated)
+                    .await;
+                self.runtime
+                    .notify_template(&updated.tenant, &updated.template_id);
+                HttpResponse::json(200, &updated)
+            }
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_list_sandbox_checkpoints_async(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+    ) -> HttpResponse {
+        match self
+            .repo
+            .list_checkpoints(Some(tenant), Some(sandbox_id))
+            .await
+        {
+            Ok(checkpoints) => HttpResponse::json(200, CheckpointsView { checkpoints }),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_get_checkpoint_async(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        wait_ms: u64,
+    ) -> HttpResponse {
+        if let Err(error) = validate_checkpoint_id(checkpoint_id) {
+            return error_response(error);
+        }
+        let initial = match self
+            .repo
+            .get_checkpoint(tenant, sandbox_id, checkpoint_id)
+            .await
+        {
+            Ok(Some(cp)) => cp,
+            Ok(None) => return HttpResponse::error(404, "checkpoint not found"),
+            Err(error) => return error_response(error),
+        };
+        if wait_ms == 0 || initial.status != CheckpointStatus::Deleting {
+            return HttpResponse::json(200, &initial);
+        }
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
+        let notify = self
+            .runtime
+            .checkpoint_notifier(tenant, sandbox_id, checkpoint_id);
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self
+                .repo
+                .get_checkpoint(tenant, sandbox_id, checkpoint_id)
+                .await
+            {
+                Ok(None) => {
+                    return HttpResponse::json(
+                        200,
+                        CheckpointDeleteResponse {
+                            deleted: true,
+                            status: "deleted",
+                            checkpoint: initial,
+                        },
+                    );
+                }
+                Ok(Some(current)) if current.status != CheckpointStatus::Deleting => {
+                    return HttpResponse::json(200, &current);
+                }
+                Ok(Some(current)) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return HttpResponse::json(200, &current);
+                    }
+                    tokio::select! {
+                        () = notified => {}
+                        () = tokio::time::sleep_until(deadline) => {
+                            return match self.repo.get_checkpoint(tenant, sandbox_id, checkpoint_id).await {
+                                Ok(None) => HttpResponse::json(
+                                    200,
+                                    CheckpointDeleteResponse {
+                                        deleted: true,
+                                        status: "deleted",
+                                        checkpoint: initial,
+                                    },
+                                ),
+                                Ok(Some(final_cp)) => HttpResponse::json(200, &final_cp),
+                                Err(error) => error_response(error),
+                            };
+                        }
+                    }
+                }
+                Err(error) => return error_response(error),
+            }
+        }
+    }
+
+    async fn handle_delete_checkpoint_async(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        wait_ms: u64,
+    ) -> HttpResponse {
+        if let Err(error) = validate_checkpoint_id(checkpoint_id) {
+            return error_response(error);
+        }
+        let marking = match self
+            .repo
+            .request_delete_checkpoint(tenant, sandbox_id, checkpoint_id, unix_now_ms())
+            .await
+        {
+            Ok(record) => record,
+            Err(ControlError::MissingCheckpoint(_)) => {
+                return HttpResponse::error(404, "checkpoint not found");
+            }
+            Err(error) => return error_response(error),
+        };
+        // Wake worker nodes so a node in the checkpoint's pool immediately runs
+        // `LayerStore::remove_checkpoint` + GC reclaim.
+        self.runtime.notify_all_nodes();
+        if wait_ms > 0 {
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
+            let notify = self
+                .runtime
+                .checkpoint_notifier(tenant, sandbox_id, checkpoint_id);
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match self
+                    .repo
+                    .get_checkpoint(tenant, sandbox_id, checkpoint_id)
+                    .await
+                {
+                    Ok(None) => {
+                        return HttpResponse::json(
+                            200,
+                            CheckpointDeleteResponse {
+                                deleted: true,
+                                status: "deleted",
+                                checkpoint: marking,
+                            },
+                        );
+                    }
+                    Ok(Some(current)) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return HttpResponse::json(
+                                202,
+                                CheckpointDeleteResponse {
+                                    deleted: false,
+                                    status: "deleting",
+                                    checkpoint: current,
+                                },
+                            );
+                        }
+                        tokio::select! {
+                            () = notified => {}
+                            () = tokio::time::sleep_until(deadline) => {
+                                return match self.repo.get_checkpoint(tenant, sandbox_id, checkpoint_id).await {
+                                    Ok(None) => HttpResponse::json(
+                                        200,
+                                        CheckpointDeleteResponse {
+                                            deleted: true,
+                                            status: "deleted",
+                                            checkpoint: marking,
+                                        },
+                                    ),
+                                    Ok(Some(current)) => HttpResponse::json(
+                                        202,
+                                        CheckpointDeleteResponse {
+                                            deleted: false,
+                                            status: "deleting",
+                                            checkpoint: current,
+                                        },
+                                    ),
+                                    Err(error) => error_response(error),
+                                };
+                            }
+                        }
+                    }
+                    Err(error) => return error_response(error),
+                }
+            }
+        }
+        HttpResponse::json(
+            202,
+            CheckpointDeleteResponse {
+                deleted: false,
+                status: "deleting",
+                checkpoint: marking,
+            },
+        )
+    }
+
+    async fn handle_checkpoint_delete_event_async(
+        &self,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
+        let envelope = match serde_json::from_slice::<CheckpointDeleteEventEnvelope>(body) {
+            Ok(env) => env,
+            Err(error) => {
+                return HttpResponse::error(
+                    400,
+                    format!("invalid checkpoint delete event: {error}"),
+                );
+            }
+        };
+        if let Err((status, msg)) = self.config.node_auth_valid(
+            envelope.registration_token.as_deref(),
+            peer_tls,
+            Some(envelope.event.node_id.as_str()),
+        ) {
+            return HttpResponse::error(status, msg);
+        }
+        match self
+            .repo
+            .apply_checkpoint_delete_event(&envelope.event)
+            .await
+        {
+            Ok(updated) => {
+                self.runtime.notify_checkpoint(
+                    &envelope.event.tenant,
+                    &envelope.event.source_sandbox,
+                    &envelope.event.checkpoint_id,
+                );
+                HttpResponse::json(
+                    200,
+                    serde_json::json!({
+                        "accepted": true,
+                        "deleted": envelope.event.deleted,
+                        "checkpoint": updated,
+                    }),
+                )
+            }
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_create_volume_async(
+        &self,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let req = match serde_json::from_slice::<CreateVolumeRequest>(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid volume request: {error}"));
+            }
+        };
+        let tenant = match principal.resolve_tenant(req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        if let Err(error) = validate_volume_id(&req.volume_id) {
+            return error_response(error);
+        }
+        if let Err(error) = validate_disk_size_mib(req.size_mib) {
+            return error_response(error);
+        }
+        if let Some(max_disk) = self.config.max_disk_size_mib
+            && req.size_mib > max_disk
+        {
+            return HttpResponse::error(
+                400,
+                format!(
+                    "requested volume size_mib {} exceeds configured ceiling {max_disk}",
+                    req.size_mib
+                ),
+            );
+        }
+        if self.config.max_tenant_disk_mib.is_some()
+            || self.config.max_storage_bytes_per_tenant.is_some()
+        {
+            let state = match self.repo.load_state().await {
+                Ok(state) => state,
+                Err(error) => return error_response(ControlError::Store(error)),
+            };
+            if self.config.max_tenant_disk_mib.is_some() {
+                let allocated = tenant_allocated_disk_mib(&state, &tenant);
+                if let Err(error) =
+                    self.config
+                        .check_tenant_disk_quota(&tenant, allocated, u64::from(req.size_mib))
+                {
+                    return error_response(error);
+                }
+            }
+            if let Some(limit) = self.config.max_storage_bytes_per_tenant {
+                let usage = compute_tenant_quota_usage(
+                    &state,
+                    &tenant,
+                    unix_now_ms(),
+                    self.config.egress_quota_window_ms,
+                );
+                let requested_bytes = u64::from(req.size_mib).saturating_mul(1024 * 1024);
+                if usage.storage_bytes.saturating_add(requested_bytes) > limit {
+                    return HttpResponse::error(
+                        429,
+                        format!(
+                            "tenant {tenant} storage quota exceeded: used {} bytes + requested {requested_bytes} bytes exceeds limit {limit} bytes",
+                            usage.storage_bytes
+                        ),
+                    );
+                }
+            }
+        }
+        let now_unix_ms = unix_now_ms();
+        let record = VolumeRecord {
+            tenant,
+            volume_id: req.volume_id,
+            size_mib: req.size_mib,
+            pool: normalize_pool_id(&req.pool).to_owned(),
+            status: VolumeStatus::Available,
+            storage_digest: None,
+            attachments: Vec::new(),
+            created_unix_ms: now_unix_ms,
+            updated_unix_ms: now_unix_ms,
+            error: None,
+        };
+        match self.repo.create_volume(&record).await {
+            Ok(created) => HttpResponse::json(201, &created),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_get_volume_async(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        wait_ms: u64,
+    ) -> HttpResponse {
+        if let Err(error) = validate_volume_id(volume_id) {
+            return error_response(error);
+        }
+        let initial = match self.repo.get_volume(tenant, volume_id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return HttpResponse::error(404, "volume not found"),
+            Err(error) => return error_response(error),
+        };
+        if wait_ms == 0 || initial.status != VolumeStatus::Deleting {
+            return HttpResponse::json(200, &initial);
+        }
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
+        let notify = self.runtime.volume_notifier(tenant, volume_id);
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.repo.get_volume(tenant, volume_id).await {
+                Ok(None) => {
+                    return HttpResponse::json(
+                        200,
+                        VolumeDeleteResponse {
+                            deleted: true,
+                            status: "deleted",
+                            volume: initial,
+                        },
+                    );
+                }
+                Ok(Some(current)) if current.status != VolumeStatus::Deleting => {
+                    return HttpResponse::json(200, &current);
+                }
+                Ok(Some(current)) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return HttpResponse::json(200, &current);
+                    }
+                    tokio::select! {
+                        () = notified => {}
+                        () = tokio::time::sleep_until(deadline) => {
+                            return match self.repo.get_volume(tenant, volume_id).await {
+                                Ok(None) => HttpResponse::json(
+                                    200,
+                                    VolumeDeleteResponse {
+                                        deleted: true,
+                                        status: "deleted",
+                                        volume: initial,
+                                    },
+                                ),
+                                Ok(Some(final_vol)) => HttpResponse::json(200, &final_vol),
+                                Err(error) => error_response(error),
+                            };
+                        }
+                    }
+                }
+                Err(error) => return error_response(error),
+            }
+        }
+    }
+
+    async fn handle_attach_volume_async(
+        &self,
+        volume_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let req = match serde_json::from_slice::<VolumeAttachRequest>(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid volume attach request: {error}"));
+            }
+        };
+        let tenant = match principal.resolve_tenant(req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now_unix_ms = unix_now_ms();
+        let attachment = VolumeAttachment {
+            sandbox: req.sandbox,
+            mount_path: req.mount_path,
+            read_only: req.read_only,
+            attached_unix_ms: now_unix_ms,
+        };
+        match self
+            .repo
+            .attach_volume(&tenant, volume_id, &attachment, &req.pool, now_unix_ms)
+            .await
+        {
+            Ok(updated) => HttpResponse::json(200, &updated),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_detach_volume_async(
+        &self,
+        volume_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let req = match serde_json::from_slice::<VolumeDetachRequest>(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid volume detach request: {error}"));
+            }
+        };
+        let tenant = match principal.resolve_tenant(req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        match self
+            .repo
+            .detach_volume(
+                &tenant,
+                volume_id,
+                &req.sandbox,
+                req.storage_digest.as_deref(),
+                unix_now_ms(),
+            )
+            .await
+        {
+            Ok(updated) => HttpResponse::json(200, &updated),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_delete_volume_async(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        wait_ms: u64,
+    ) -> HttpResponse {
+        if let Err(error) = validate_volume_id(volume_id) {
+            return error_response(error);
+        }
+        let marking = match self
+            .repo
+            .request_delete_volume(tenant, volume_id, unix_now_ms())
+            .await
+        {
+            Ok(record) => record,
+            Err(error) => return error_response(error),
+        };
+        self.runtime.notify_all_nodes();
+        if wait_ms > 0 {
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
+            let notify = self.runtime.volume_notifier(tenant, volume_id);
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match self.repo.get_volume(tenant, volume_id).await {
+                    Ok(None) => {
+                        return HttpResponse::json(
+                            200,
+                            VolumeDeleteResponse {
+                                deleted: true,
+                                status: "deleted",
+                                volume: marking,
+                            },
+                        );
+                    }
+                    Ok(Some(current)) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return HttpResponse::json(
+                                202,
+                                VolumeDeleteResponse {
+                                    deleted: false,
+                                    status: "deleting",
+                                    volume: current,
+                                },
+                            );
+                        }
+                        tokio::select! {
+                            () = notified => {}
+                            () = tokio::time::sleep_until(deadline) => {
+                                return match self.repo.get_volume(tenant, volume_id).await {
+                                    Ok(None) => HttpResponse::json(
+                                        200,
+                                        VolumeDeleteResponse {
+                                            deleted: true,
+                                            status: "deleted",
+                                            volume: marking,
+                                        },
+                                    ),
+                                    Ok(Some(current)) => HttpResponse::json(
+                                        202,
+                                        VolumeDeleteResponse {
+                                            deleted: false,
+                                            status: "deleting",
+                                            volume: current,
+                                        },
+                                    ),
+                                    Err(error) => error_response(error),
+                                };
+                            }
+                        }
+                    }
+                    Err(error) => return error_response(error),
+                }
+            }
+        }
+        HttpResponse::json(
+            202,
+            VolumeDeleteResponse {
+                deleted: false,
+                status: "deleting",
+                volume: marking,
+            },
+        )
+    }
+
+    async fn handle_volume_event_async(
+        &self,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
+        let envelope = match serde_json::from_slice::<VolumeEventEnvelope>(body) {
+            Ok(env) => env,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid volume event: {error}"));
+            }
+        };
+        if let Err((status, msg)) = self.config.node_auth_valid(
+            envelope.registration_token.as_deref(),
+            peer_tls,
+            Some(envelope.event.node_id.as_str()),
+        ) {
+            return HttpResponse::error(status, msg);
+        }
+        match self.repo.apply_volume_event(&envelope.event).await {
+            Ok(updated) => {
+                self.runtime
+                    .notify_volume(&envelope.event.tenant, &envelope.event.volume_id);
+                HttpResponse::json(
+                    200,
+                    serde_json::json!({
+                        "accepted": true,
+                        "deleted": envelope.event.deleted,
+                        "volume": updated,
+                    }),
+                )
+            }
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_agent_token_async(
+        &self,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
         let req = match serde_json::from_slice::<AgentTokenRequest>(body) {
             Ok(req) => req,
             Err(error) => {
                 return HttpResponse::error(400, format!("invalid agent-token request: {error}"));
             }
+        };
+        let requested_tenant = match resolve_request_tenant(principal, &req.tenant) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
         };
         let Some(secret) = self.config.preview_signing_secret.as_deref() else {
             return HttpResponse::error(
@@ -2194,7 +4200,7 @@ impl ControlServer {
             );
         };
         let sandbox_record = match self.repo.find_sandbox_by_id(&req.sandbox).await {
-            Ok(Some(sb)) if sb.tenant == req.tenant => sb,
+            Ok(Some(sb)) if sb.tenant == requested_tenant => sb,
             Ok(_) => return HttpResponse::error(404, "sandbox not found"),
             Err(error) => return error_response(ControlError::Store(error)),
         };
@@ -2745,24 +4751,169 @@ fn handle_schedule_on_state(
     };
     let now = req.now_unix_ms.unwrap_or_else(unix_now_ms);
     let max_age = req.max_heartbeat_age_ms.unwrap_or(60_000);
-    let node = state.select_node_for_spec_with_strategy(
+    let node = state.select_node_for_spec_with_affinity_in_pool_and_compat(
         req.vcpu_count,
         req.memory_mib,
         now,
         max_age,
         strategy,
+        req.pool.as_deref(),
+        &req.preferred_artifacts,
+        req.required_compat_class.as_deref(),
     );
     HttpResponse::json(200, ScheduleResponse { strategy, node })
 }
 
-fn handle_metering_on_state(state: &crate::ControlState, query: Option<&str>) -> HttpResponse {
+fn handle_metering_on_state(
+    state: &crate::ControlState,
+    query: Option<&str>,
+    principal: &AuthPrincipal,
+) -> HttpResponse {
     match parse_metering_query(query) {
         Ok((tenant, from_unix_ms, to_unix_ms)) => {
-            let report = state.compute_metering(tenant.as_deref(), from_unix_ms, to_unix_ms);
+            let effective_tenant = match principal.resolve_list_tenant(tenant.as_deref()) {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            let report =
+                state.compute_metering(effective_tenant.as_deref(), from_unix_ms, to_unix_ms);
             HttpResponse::json(200, report)
         }
         Err(error) => HttpResponse::error(400, error),
     }
+}
+
+fn resolve_request_tenant(principal: &AuthPrincipal, raw: &str) -> Result<String, AuthError> {
+    if principal.bound_tenant().is_some() {
+        let requested = (!raw.trim().is_empty()).then_some(raw);
+        principal.resolve_tenant(requested)
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
+fn is_worker_route(method: &str, route_path: &str) -> bool {
+    (method == "POST"
+        && matches!(
+            route_path,
+            "/v1/node/poll"
+                | "/v1/node/emergency-checkpoint"
+                | "/v1/event"
+                | "/v1/exec/event"
+                | "/v1/templates/event"
+                | "/v1/checkpoints/event"
+                | "/v1/volumes/event"
+                | "/v1/edge/heartbeat"
+        ))
+        || (method == "POST"
+            && route_path.starts_with("/v1/edge/")
+            && route_path.ends_with("/deregister"))
+        || (method == "DELETE" && route_path.starts_with("/v1/edge/"))
+}
+
+fn is_rate_limited_route(method: &str, route_path: &str) -> bool {
+    if is_worker_route(method, route_path) {
+        return false;
+    }
+    if route_path == "/v1/keys"
+        || route_path.starts_with("/v1/keys/")
+        || route_path.starts_with("/v1/autoscaler/")
+        || route_path.starts_with("/v1/nodes/")
+        || route_path == "/v1/edges"
+        || route_path == "/v1/releases"
+        || route_path.starts_with("/v1/releases/")
+        || route_path == "/v1/rollouts"
+        || route_path.starts_with("/v1/rollouts/")
+        || route_path == "/v1/version"
+        || route_path == "/v1/maintenance/prune"
+    {
+        return false;
+    }
+    true
+}
+
+fn extract_rate_limit_tenant(
+    principal: &AuthPrincipal,
+    query: Option<&str>,
+    body: &[u8],
+) -> String {
+    if let Some(bound) = principal.bound_tenant() {
+        return bound.to_owned();
+    }
+    if let Some(q_tenant) = parse_query_string(query, "tenant") {
+        return q_tenant;
+    }
+    if !body.is_empty()
+        && let Ok(val) = serde_json::from_slice::<Value>(body)
+        && let Some(t) = val
+            .get("tenant")
+            .or_else(|| val.get("child_tenant"))
+            .or_else(|| val.get("source_tenant"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return t.to_owned();
+    }
+    "default".to_owned()
+}
+
+async fn check_storage_quota(
+    repo: &dyn ControlRepository,
+    config: &ServerConfig,
+    tenant: &str,
+    requested_bytes: u64,
+) -> Result<(), HttpResponse> {
+    let Some(limit) = config.max_storage_bytes_per_tenant else {
+        return Ok(());
+    };
+    let state = repo
+        .load_state()
+        .await
+        .map_err(|err| error_response(ControlError::Store(err)))?;
+    let usage =
+        compute_tenant_quota_usage(&state, tenant, unix_now_ms(), config.egress_quota_window_ms);
+    let exceeded = if requested_bytes > 0 {
+        usage.storage_bytes.saturating_add(requested_bytes) > limit
+    } else {
+        usage.storage_bytes >= limit
+    };
+    if exceeded {
+        return Err(HttpResponse::error(
+            429,
+            format!(
+                "tenant {tenant} storage quota exceeded: used {} bytes (requested {requested_bytes} bytes) against limit {limit} bytes",
+                usage.storage_bytes
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn check_egress_quota(
+    repo: &dyn ControlRepository,
+    config: &ServerConfig,
+    tenant: &str,
+) -> Result<(), HttpResponse> {
+    let Some(limit) = config.max_egress_bytes_per_tenant else {
+        return Ok(());
+    };
+    let state = repo
+        .load_state()
+        .await
+        .map_err(|err| error_response(ControlError::Store(err)))?;
+    let usage =
+        compute_tenant_quota_usage(&state, tenant, unix_now_ms(), config.egress_quota_window_ms);
+    if usage.egress_bytes >= limit {
+        return Err(HttpResponse::error(
+            429,
+            format!(
+                "tenant {tenant} egress quota exceeded: used {} bytes in window {}ms reached limit {limit} bytes",
+                usage.egress_bytes, config.egress_quota_window_ms
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn queued_assign_response(key: &SandboxKey, revision: u64) -> HttpResponse {
@@ -2778,12 +4929,15 @@ fn queued_assign_response(key: &SandboxKey, revision: u64) -> HttpResponse {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_auto_node(
     state: &crate::ControlState,
     key: &SandboxKey,
     idempotency_key: &str,
     strategy: SchedulerStrategy,
     queue_if_unavailable: bool,
+    override_checkpoint_id: Option<&str>,
+    profiles: &ProfileCatalog,
 ) -> Result<Option<NodeId>, HttpResponse> {
     let Some(sandbox) = state
         .sandboxes
@@ -2792,13 +4946,17 @@ fn resolve_auto_node(
     else {
         return Err(error_response(ControlError::NotFound(key.clone())));
     };
-    if let Some(node) = state.select_node_for_spec_with_strategy_in_pool(
+    let preferred_artifacts =
+        crate::sandbox_preferred_artifacts(sandbox, override_checkpoint_id, Some(profiles));
+    if let Some(node) = state.select_node_for_spec_with_affinity_in_pool_and_compat(
         u32::from(sandbox.spec.vcpu_count),
         u64::from(sandbox.spec.memory_mib),
         unix_now_ms(),
         60_000,
         strategy,
         Some(sandbox.pool_id()),
+        &preferred_artifacts,
+        sandbox.policy.required_compat_class.as_deref(),
     ) {
         return NodeId::new(node.id).map(Some).map_err(error_response);
     }
@@ -2858,6 +5016,17 @@ async fn apply_node_event_inner(
 ) -> Result<crate::SandboxRecord, ControlError> {
     let key = make_key(tenant, sandbox)?;
     let record = repo.apply_node_event(&key, event).await?;
+    if event.observed == SandboxStateWire::Paused
+        && event.error.is_none()
+        && let Some(cp) = &event.checkpoint
+        && let Some(bytes) = paused_storage_bytes
+        && let Ok(Some(mut cp_rec)) = repo
+            .get_checkpoint(tenant, &cp.source_sandbox, &cp.checkpoint_id)
+            .await
+    {
+        cp_rec.storage_bytes = Some(bytes);
+        let _ = repo.upsert_checkpoint(&cp_rec).await;
+    }
     if let Some(telemetry_details) =
         build_telemetry_details_fields(event, proxy_egress_bytes, paused_storage_bytes)
     {
@@ -3015,7 +5184,7 @@ fn derive_lsm_dir(state_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn dispatch_repository_async(
     repo: &dyn ControlRepository,
     config: &ServerConfig,
@@ -3024,12 +5193,20 @@ async fn dispatch_repository_async(
     path: &str,
     query: Option<&str>,
     body: &[u8],
+    principal: &AuthPrincipal,
+    peer_tls: Option<&PeerTlsIdentity>,
 ) -> HttpResponse {
     match (method, path) {
-        ("GET", "/readyz") => match repo.check_ready().await {
-            Ok(()) => HttpResponse::static_json(200, READYZ_OK_JSON),
-            Err(error) => HttpResponse::error(503, error.to_string()),
-        },
+        ("GET", "/readyz") => {
+            if runtime.is_draining() {
+                HttpResponse::static_json(503, READYZ_DRAINING_JSON)
+            } else {
+                match repo.check_ready().await {
+                    Ok(()) => HttpResponse::static_json(200, READYZ_OK_JSON),
+                    Err(error) => HttpResponse::error(503, error.to_string()),
+                }
+            }
+        }
         ("GET", "/v1/state") => match repo.load_state().await {
             Ok(state) => HttpResponse::json(200, &state),
             Err(error) => error_response(ControlError::Store(error)),
@@ -3083,6 +5260,337 @@ async fn dispatch_repository_async(
             }
             Err(error) => HttpResponse::error(400, error),
         },
+        ("POST", path) if path.starts_with("/v1/nodes/") && path.ends_with("/cordon") => {
+            let node_str = path
+                .trim_start_matches("/v1/nodes/")
+                .trim_end_matches("/cordon");
+            let req = if body.is_empty() {
+                NodeCordonRequest::default()
+            } else {
+                match serde_json::from_slice::<NodeCordonRequest>(body) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid cordon request: {error}"),
+                        );
+                    }
+                }
+            };
+            match NodeId::new(node_str.to_owned()) {
+                Ok(node_id) => {
+                    let now_ms = req.now_unix_ms.unwrap_or_else(unix_now_ms);
+                    match repo
+                        .set_node_lifecycle_state(
+                            &node_id,
+                            crate::NodeLifecycleState::Cordoned,
+                            req.reason,
+                            None,
+                            now_ms,
+                        )
+                        .await
+                    {
+                        Ok(view) => HttpResponse::json(200, view),
+                        Err(error) => error_response(error),
+                    }
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", path) if path.starts_with("/v1/nodes/") && path.ends_with("/uncordon") => {
+            let node_str = path
+                .trim_start_matches("/v1/nodes/")
+                .trim_end_matches("/uncordon");
+            let req = if body.is_empty() {
+                NodeCordonRequest::default()
+            } else {
+                match serde_json::from_slice::<NodeCordonRequest>(body) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid uncordon request: {error}"),
+                        );
+                    }
+                }
+            };
+            match NodeId::new(node_str.to_owned()) {
+                Ok(node_id) => {
+                    let now_ms = req.now_unix_ms.unwrap_or_else(unix_now_ms);
+                    match repo
+                        .set_node_lifecycle_state(
+                            &node_id,
+                            crate::NodeLifecycleState::Active,
+                            None,
+                            None,
+                            now_ms,
+                        )
+                        .await
+                    {
+                        Ok(view) => {
+                            if let Ok(claimed) = repo
+                                .claim_pending_assignments(
+                                    config.scheduler_strategy,
+                                    now_ms,
+                                    60_000,
+                                )
+                                .await
+                            {
+                                for (claimed_node, _) in claimed {
+                                    runtime.notify_node(claimed_node.as_str());
+                                }
+                            }
+                            HttpResponse::json(200, view)
+                        }
+                        Err(error) => error_response(error),
+                    }
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", path) if path.starts_with("/v1/nodes/") && path.ends_with("/drain") => {
+            let node_str = path
+                .trim_start_matches("/v1/nodes/")
+                .trim_end_matches("/drain");
+            let req = if body.is_empty() {
+                NodeDrainRequest::default()
+            } else {
+                match serde_json::from_slice::<NodeDrainRequest>(body) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return HttpResponse::error(400, format!("invalid drain request: {error}"));
+                    }
+                }
+            };
+            let node_id = match NodeId::new(node_str.to_owned()) {
+                Ok(id) => id,
+                Err(error) => return error_response(error),
+            };
+            let now_ms = req.now_unix_ms.unwrap_or_else(unix_now_ms);
+            let deadline_unix_ms = req
+                .deadline_unix_ms
+                .or_else(|| req.deadline_ms.map(|ms| now_ms.saturating_add(ms)));
+            let node_view = match repo
+                .set_node_lifecycle_state(
+                    &node_id,
+                    crate::NodeLifecycleState::Draining,
+                    req.reason,
+                    deadline_unix_ms,
+                    now_ms,
+                )
+                .await
+            {
+                Ok(view) => view,
+                Err(error) => return error_response(error),
+            };
+            let rebalance_cfg = RebalanceConfig {
+                max_migrations: req.max_migrations.unwrap_or(16),
+                now_unix_ms: now_ms,
+                ..RebalanceConfig::default()
+            };
+            let drain_report = match repo
+                .execute_rebalance_step(&rebalance_cfg, req.dry_run)
+                .await
+            {
+                Ok(report) => {
+                    if !req.dry_run
+                        && (!report.paused_operations.is_empty()
+                            || !report.restored_operations.is_empty())
+                        && let Ok(state) = repo.load_state().await
+                    {
+                        notify_rebalance_nodes(runtime, &report, &state);
+                    }
+                    report
+                }
+                Err(error) => return error_response(error),
+            };
+            HttpResponse::json(
+                200,
+                serde_json::json!({
+                    "node": node_view,
+                    "drain_report": drain_report,
+                }),
+            )
+        }
+        ("POST", "/v1/releases") => match serde_json::from_slice::<crate::ReleaseManifest>(body) {
+            Ok(mut manifest) => {
+                if manifest.created_unix_ms == 0 {
+                    manifest.created_unix_ms = unix_now_ms();
+                }
+                match repo.register_release(&manifest).await {
+                    Ok(saved) => HttpResponse::json(200, saved),
+                    Err(error) => error_response(error),
+                }
+            }
+            Err(error) => HttpResponse::error(400, format!("invalid release manifest: {error}")),
+        },
+        ("GET", "/v1/releases") => match repo.list_releases().await {
+            Ok(releases) => HttpResponse::json(200, serde_json::json!({ "releases": releases })),
+            Err(error) => error_response(error),
+        },
+        ("GET", path) if path.starts_with("/v1/releases/") => {
+            let release_id = path.trim_start_matches("/v1/releases/");
+            match repo.get_release(release_id).await {
+                Ok(Some(manifest)) => HttpResponse::json(200, manifest),
+                Ok(None) => HttpResponse::error(404, format!("release {release_id:?} not found")),
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", "/v1/rollouts") => {
+            match serde_json::from_slice::<crate::StartRolloutRequest>(body) {
+                Ok(req) => match crate::start_rollout(repo, req, unix_now_ms()).await {
+                    Ok(record) => HttpResponse::json(200, record),
+                    Err(error) => error_response(error),
+                },
+                Err(error) => {
+                    HttpResponse::error(400, format!("invalid start rollout request: {error}"))
+                }
+            }
+        }
+        ("GET", "/v1/rollouts") => {
+            let pool = parse_query_string(query, "pool");
+            match repo.list_rollouts(pool.as_deref()).await {
+                Ok(rollouts) => {
+                    HttpResponse::json(200, serde_json::json!({ "rollouts": rollouts }))
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", path) if path.starts_with("/v1/rollouts/") && path.ends_with("/promote") => {
+            let rollout_id = path
+                .trim_start_matches("/v1/rollouts/")
+                .trim_end_matches("/promote");
+            let req = if body.is_empty() {
+                RolloutPromoteRequest::default()
+            } else {
+                match serde_json::from_slice::<RolloutPromoteRequest>(body) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid promote request: {error}"),
+                        );
+                    }
+                }
+            };
+            let now_ms = req.now_unix_ms.unwrap_or_else(unix_now_ms);
+            match crate::promote_rollout(repo, rollout_id, req.force, now_ms).await {
+                Ok(outcome) => {
+                    if !outcome.drained_nodes.is_empty()
+                        && let Ok(rebal) = repo
+                            .execute_rebalance_step(
+                                &RebalanceConfig {
+                                    now_unix_ms: now_ms,
+                                    ..RebalanceConfig::default()
+                                },
+                                false,
+                            )
+                            .await
+                        && (!rebal.paused_operations.is_empty()
+                            || !rebal.restored_operations.is_empty())
+                        && let Ok(state) = repo.load_state().await
+                    {
+                        notify_rebalance_nodes(runtime, &rebal, &state);
+                    }
+                    HttpResponse::json(200, outcome)
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", path) if path.starts_with("/v1/rollouts/") && path.ends_with("/pause") => {
+            let rollout_id = path
+                .trim_start_matches("/v1/rollouts/")
+                .trim_end_matches("/pause");
+            match crate::pause_rollout(repo, rollout_id, unix_now_ms()).await {
+                Ok(record) => HttpResponse::json(200, record),
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", path) if path.starts_with("/v1/rollouts/") && path.ends_with("/resume") => {
+            let rollout_id = path
+                .trim_start_matches("/v1/rollouts/")
+                .trim_end_matches("/resume");
+            match crate::resume_rollout(repo, rollout_id, unix_now_ms()).await {
+                Ok(record) => HttpResponse::json(200, record),
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", path) if path.starts_with("/v1/rollouts/") && path.ends_with("/rollback") => {
+            let rollout_id = path
+                .trim_start_matches("/v1/rollouts/")
+                .trim_end_matches("/rollback");
+            let req = if body.is_empty() {
+                RolloutRollbackRequest::default()
+            } else {
+                match serde_json::from_slice::<RolloutRollbackRequest>(body) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid rollback request: {error}"),
+                        );
+                    }
+                }
+            };
+            let now_ms = req.now_unix_ms.unwrap_or_else(unix_now_ms);
+            match crate::rollback_rollout(repo, rollout_id, req.reason, now_ms).await {
+                Ok(outcome) => {
+                    if let Ok(claimed) = repo
+                        .claim_pending_assignments(config.scheduler_strategy, now_ms, 60_000)
+                        .await
+                    {
+                        for (claimed_node, _) in claimed {
+                            runtime.notify_node(claimed_node.as_str());
+                        }
+                    }
+                    HttpResponse::json(200, outcome)
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        ("GET", path) if path.starts_with("/v1/rollouts/") => {
+            let rollout_id = path.trim_start_matches("/v1/rollouts/");
+            match repo.get_rollout(rollout_id).await {
+                Ok(Some(mut record)) => {
+                    if let Ok(state) = repo.load_state().await {
+                        let target_rel = repo
+                            .get_release(&record.target_release_id)
+                            .await
+                            .ok()
+                            .flatten();
+                        record.last_slo_report = Some(crate::evaluate_rollout_slo(
+                            &state,
+                            &record,
+                            target_rel.as_ref(),
+                            unix_now_ms(),
+                        ));
+                    }
+                    HttpResponse::json(200, record)
+                }
+                Ok(None) => HttpResponse::error(404, format!("rollout {rollout_id:?} not found")),
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", "/v1/node/emergency-checkpoint") => {
+            match serde_json::from_slice::<EmergencyCheckpointHttpRequest>(body) {
+                Ok(req) => {
+                    if !config.node_token_valid(req.registration_token.as_deref()) {
+                        return HttpResponse::error(401, "invalid node registration token");
+                    }
+                    match repo.apply_emergency_checkpoint(&req.report).await {
+                        Ok(record) => {
+                            runtime.notify_all_operations();
+                            HttpResponse::json(200, RecordView::from_record(&record))
+                        }
+                        Err(error) => error_response(error),
+                    }
+                }
+                Err(error) => HttpResponse::error(
+                    400,
+                    format!("invalid emergency checkpoint request: {error}"),
+                ),
+            }
+        }
         ("POST", "/v1/nodes/claim-pending") => {
             match repo
                 .claim_pending_assignments(config.scheduler_strategy, unix_now_ms(), 60_000)
@@ -3100,29 +5608,49 @@ async fn dispatch_repository_async(
             }
         }
         ("GET", "/v1/metering/usage") => match repo.load_state().await {
-            Ok(state) => handle_metering_on_state(&state, query),
+            Ok(state) => handle_metering_on_state(&state, query, principal),
             Err(error) => error_response(ControlError::Store(error)),
         },
-        ("GET", "/v1/audit") => match repo.audit_events().await {
-            Ok(events) => HttpResponse::json(200, AuditEventsView { events: &events }),
-            Err(error) => error_response(ControlError::Store(error)),
-        },
-        ("POST", "/v1/audit") => match serde_json::from_slice::<AuditEventRequest>(body) {
-            Ok(req) => match repo
-                .record_audit(
-                    &req.tenant,
-                    &req.sandbox,
-                    &req.action,
-                    &req.actor,
-                    req.at_unix_ms,
-                    req.operation_id.as_deref(),
-                    &req.details,
-                )
-                .await
+        ("GET", "/v1/audit") => {
+            let tenant_filter = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
             {
-                Ok(event) => HttpResponse::json(200, &event),
-                Err(error) => error_response(error),
-            },
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            match repo.audit_events().await {
+                Ok(events) => {
+                    let filtered: Vec<crate::AuditEvent> = match tenant_filter.as_deref() {
+                        Some(t) => events.into_iter().filter(|ev| ev.tenant == t).collect(),
+                        None => events,
+                    };
+                    HttpResponse::json(200, AuditEventsView { events: &filtered })
+                }
+                Err(error) => error_response(ControlError::Store(error)),
+            }
+        }
+        ("POST", "/v1/audit") => match serde_json::from_slice::<AuditEventRequest>(body) {
+            Ok(req) => {
+                let tenant = match resolve_request_tenant(principal, &req.tenant) {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
+                match repo
+                    .record_audit(
+                        &tenant,
+                        &req.sandbox,
+                        &req.action,
+                        &req.actor,
+                        req.at_unix_ms,
+                        req.operation_id.as_deref(),
+                        &req.details,
+                    )
+                    .await
+                {
+                    Ok(event) => HttpResponse::json(200, &event),
+                    Err(error) => error_response(error),
+                }
+            }
             Err(error) => HttpResponse::error(400, format!("invalid audit event: {error}")),
         },
         ("POST", "/v1/autopause/due") => {
@@ -3201,16 +5729,18 @@ async fn dispatch_repository_async(
             Err(error) => HttpResponse::error(400, format!("invalid prune request: {error}")),
         },
         ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
-            Ok(command) => match command_repository_async(repo, config, runtime, command).await {
-                Ok(response) => response,
-                Err(error) => error_response(error),
-            },
+            Ok(command) => {
+                match command_repository_async(repo, config, runtime, command, principal).await {
+                    Ok(response) => response,
+                    Err(error) => error_response(error),
+                }
+            }
             Err(error) => HttpResponse::error(400, format!("invalid command: {error}")),
         },
         ("POST", "/v1/exec") => match serde_json::from_slice::<ExecRequestBody>(body) {
             Ok(req) => {
                 let command = exec_body_to_command(req);
-                match command_repository_async(repo, config, runtime, command).await {
+                match command_repository_async(repo, config, runtime, command, principal).await {
                     Ok(response) => response,
                     Err(error) => error_response(error),
                 }
@@ -3219,8 +5749,10 @@ async fn dispatch_repository_async(
         },
         ("POST", "/v1/event") => match serde_json::from_slice::<EventRequest>(body) {
             Ok(req) => {
-                if !config.node_token_valid(req.registration_token.as_deref()) {
-                    return HttpResponse::error(401, "invalid node registration token");
+                if let Err((status, msg)) =
+                    config.node_auth_valid(req.registration_token.as_deref(), peer_tls, None)
+                {
+                    return HttpResponse::error(status, msg);
                 }
                 match apply_node_event_inner(
                     repo,
@@ -3241,8 +5773,10 @@ async fn dispatch_repository_async(
         },
         ("POST", "/v1/exec/event") => match serde_json::from_slice::<ExecEventRequest>(body) {
             Ok(req) => {
-                if !config.node_token_valid(req.registration_token.as_deref()) {
-                    return HttpResponse::error(401, "invalid node registration token");
+                if let Err((status, msg)) =
+                    config.node_auth_valid(req.registration_token.as_deref(), peer_tls, None)
+                {
+                    return HttpResponse::error(status, msg);
                 }
                 match apply_exec_result_inner(repo, runtime, &req.tenant, &req.sandbox, &req.result)
                     .await
@@ -3255,13 +5789,18 @@ async fn dispatch_repository_async(
         },
         ("POST", "/v1/node/poll") => match serde_json::from_slice::<NodePollRequest>(body) {
             Ok(req) => {
-                if !config.node_token_valid(req.registration_token.as_deref()) {
-                    return HttpResponse::error(401, "invalid node registration token");
+                if let Err((status, msg)) = config.node_auth_valid(
+                    req.registration_token.as_deref(),
+                    peer_tls,
+                    Some(req.node_id.as_str()),
+                ) {
+                    return HttpResponse::error(status, msg);
                 }
                 let pool = normalize_pool_id(&req.pool).to_owned();
+                let node_id = req.node_id.clone();
                 let poll_now_ms = req.now_unix_ms;
                 match poll_repository_async(repo, config, runtime, req).await {
-                    Ok((commands, execs)) => {
+                    Ok(out) => {
                         let cutoff = poll_now_ms.saturating_sub(EDGE_HEARTBEAT_TTL_MS);
                         let edge_tunnel_addrs =
                             match repo.list_healthy_edges(Some(&pool), cutoff).await {
@@ -3270,12 +5809,16 @@ async fn dispatch_repository_async(
                                     runtime.healthy_edge_tunnel_addrs(&pool, poll_now_ms)
                                 }
                             };
+                        let _ = &node_id;
                         HttpResponse::json(
                             200,
                             PollView {
-                                commands: &commands,
-                                execs: &execs,
+                                commands: &out.commands,
+                                execs: &out.execs,
                                 edge_tunnel_addrs,
+                                template_builds: out.template_builds,
+                                checkpoint_deletes: out.checkpoint_deletes,
+                                volume_deletes: out.volume_deletes,
                             },
                         )
                     }
@@ -3289,7 +5832,15 @@ async fn dispatch_repository_async(
             if op_id.is_empty() {
                 return HttpResponse::error(400, "exec operation id must not be empty");
             }
-            exec_status_response_ctrl(repo.get_operation(op_id).await)
+            match repo.get_operation(op_id).await {
+                Ok(Some((op, res))) => {
+                    if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                        return HttpResponse::error(err.status_code(), err.message());
+                    }
+                    exec_status_response_ctrl(Ok(Some((op, res))))
+                }
+                other => exec_status_response_ctrl(other),
+            }
         }
         ("GET", path) if path.strip_prefix("/v1/ingress/route/").is_some() => {
             let sandbox_id = path.strip_prefix("/v1/ingress/route/").unwrap_or_default();
@@ -3297,20 +5848,31 @@ async fn dispatch_repository_async(
                 return HttpResponse::error(400, "sandbox id must not be empty");
             }
             match repo.find_sandbox_by_id(sandbox_id).await {
-                Ok(Some(sb)) => HttpResponse::json(200, IngressRouteResponse::from_persisted(&sb)),
+                Ok(Some(sb)) => {
+                    if let Err(err) = principal.check_tenant_access(&sb.tenant) {
+                        return HttpResponse::error(err.status_code(), err.message());
+                    }
+                    HttpResponse::json(200, IngressRouteResponse::from_persisted(&sb))
+                }
                 Ok(None) => HttpResponse::error(404, "sandbox not found"),
                 Err(error) => error_response(ControlError::Store(error)),
             }
         }
         ("POST", "/v1/sandboxes/preview-url") => {
             match serde_json::from_slice::<PreviewUrlRequest>(body) {
-                Ok(req) => match repo.find_sandbox_by_id(&req.sandbox).await {
-                    Ok(Some(sb)) if sb.tenant == req.tenant => {
-                        build_preview_url_response(config, &sb, &req)
+                Ok(req) => {
+                    let tenant = match resolve_request_tenant(principal, &req.tenant) {
+                        Ok(t) => t,
+                        Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                    };
+                    match repo.find_sandbox_by_id(&req.sandbox).await {
+                        Ok(Some(sb)) if sb.tenant == tenant => {
+                            build_preview_url_response(config, &sb, &req)
+                        }
+                        Ok(_) => HttpResponse::error(404, "sandbox not found"),
+                        Err(error) => error_response(ControlError::Store(error)),
                     }
-                    Ok(_) => HttpResponse::error(404, "sandbox not found"),
-                    Err(error) => error_response(ControlError::Store(error)),
-                },
+                }
                 Err(error) => {
                     HttpResponse::error(400, format!("invalid preview-url request: {error}"))
                 }
@@ -3321,7 +5883,15 @@ async fn dispatch_repository_async(
             if op_id.is_empty() {
                 return HttpResponse::error(400, "operation id must not be empty");
             }
-            operation_status_response_ctrl(repo.get_operation(op_id).await)
+            match repo.get_operation(op_id).await {
+                Ok(Some((op, res))) => {
+                    if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                        return HttpResponse::error(err.status_code(), err.message());
+                    }
+                    operation_status_response_ctrl(Ok(Some((op, res))))
+                }
+                other => operation_status_response_ctrl(other),
+            }
         }
         _ => HttpResponse::error(404, "route not found"),
     }
@@ -3333,6 +5903,7 @@ async fn command_repository_async(
     config: &ServerConfig,
     runtime: &ServerRuntime,
     command: CommandRequest,
+    principal: &AuthPrincipal,
 ) -> Result<HttpResponse, ControlError> {
     match command {
         CommandRequest::Create {
@@ -3341,10 +5912,18 @@ async fn command_repository_async(
             mut spec,
             policy,
             profile,
+            template,
             pool,
             idempotency_key,
             now_unix_ms,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            if let Err(resp) = check_egress_quota(repo, config, &tenant).await {
+                return Ok(resp);
+            }
             let mut policy = if *policy == SandboxPolicy::default() {
                 spec.policy.clone()
             } else {
@@ -3352,10 +5931,137 @@ async fn command_repository_async(
             };
             merge_create_profile(profile, &mut policy)?;
             merge_create_pool(pool, &mut policy)?;
+            if let Some(template_name) = template
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    policy
+                        .template
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+            {
+                let resolved = match repo.get_template(&tenant, template_name).await? {
+                    Some(t) => Some(t),
+                    None if tenant != "default" => {
+                        repo.get_template("default", template_name).await?
+                    }
+                    None => None,
+                };
+                let tmpl = resolved.ok_or_else(|| {
+                    ControlError::InvalidSpec(format!("unknown template: {template_name}"))
+                })?;
+                if tmpl.status != TemplateStatus::Ready {
+                    return Err(ControlError::InvalidSpec(format!(
+                        "template {template_name} is not ready (status={})",
+                        tmpl.status.as_str()
+                    )));
+                }
+                // Bind runtime artifact metadata from the template while keeping
+                // the caller's runtime network/secrets/mounts/autopause completely
+                // decoupled from build-time network allowlists.
+                policy.template = Some(tmpl.template_id.clone());
+                policy.template_snapshot.clone_from(&tmpl.golden_snapshot);
+                if policy.template_env.is_empty() {
+                    policy.template_env = tmpl.effective_env();
+                } else {
+                    let mut merged = tmpl.effective_env();
+                    merged.extend(policy.template_env.clone());
+                    policy.template_env = merged;
+                }
+                if policy.template_workdir.is_none() {
+                    policy.template_workdir = tmpl.effective_workdir();
+                }
+                if policy.template_init_path.is_none() {
+                    policy.template_init_path.clone_from(&tmpl.init_path);
+                }
+                if policy.profile.is_none() {
+                    policy.profile.clone_from(&tmpl.spec.profile);
+                }
+                if is_default_pool_id(&policy.pool) && !is_default_pool_id(&tmpl.spec.pool) {
+                    policy.pool.clone_from(&tmpl.spec.pool);
+                }
+                if spec.disk_size_mib.is_none()
+                    && policy.disk_size_mib.is_none()
+                    && let Some(tmpl_disk_mib) = tmpl.spec.disk_size_mib
+                {
+                    policy.disk_size_mib = Some(tmpl_disk_mib);
+                }
+                let default_rootfs = config.artifact_rootfs.to_string_lossy();
+                let is_default_image = spec.image_ref.trim().is_empty()
+                    || spec.image_ref == "/rootfs.ext4"
+                    || spec.image_ref == default_rootfs.as_ref();
+                if is_default_image {
+                    if let Some(cas_ref) = tmpl.cas_rootfs_ref() {
+                        spec.image_ref = cas_ref;
+                    } else {
+                        spec.image_ref.clone_from(&tmpl.spec.base_image);
+                    }
+                }
+            }
             config.apply_defaults_and_validate_create(&mut spec, &mut policy)?;
             if config.max_sandboxes_per_tenant.is_some() {
                 let active = repo.active_sandbox_count(&tenant).await?;
                 config.check_tenant_quota(&tenant, active)?;
+            }
+            if config.max_tenant_disk_mib.is_some()
+                && let Some(requested_disk_mib) = policy.disk_size_mib
+            {
+                let state = repo.load_state().await?;
+                let allocated = tenant_allocated_disk_mib(&state, &tenant);
+                config.check_tenant_disk_quota(
+                    &tenant,
+                    allocated,
+                    u64::from(requested_disk_mib),
+                )?;
+            }
+            // Hydrate and attach any persistent volumes referenced by the sandbox
+            // policy before persisting the sandbox record. Roll back attachments on
+            // failure so no dangling volume lock is left behind.
+            let mut attached_volumes: Vec<String> = Vec::new();
+            for mount in &mut policy.mounts {
+                if mount.kind != MountKind::Volume {
+                    continue;
+                }
+                let Some(volume) = repo.get_volume(&tenant, &mount.source).await? else {
+                    for vol_id in &attached_volumes {
+                        let _ = repo
+                            .detach_volume(&tenant, vol_id, &sandbox, None, now_unix_ms)
+                            .await;
+                    }
+                    return Err(ControlError::InvalidSpec(format!(
+                        "volume {} not found",
+                        mount.source
+                    )));
+                };
+                mount.volume_size_mib = Some(volume.size_mib);
+                mount.volume_digest.clone_from(&volume.storage_digest);
+                let attachment = VolumeAttachment {
+                    sandbox: sandbox.clone(),
+                    mount_path: mount.mount_path.clone(),
+                    read_only: mount.read_only,
+                    attached_unix_ms: now_unix_ms,
+                };
+                if let Err(error) = repo
+                    .attach_volume(
+                        &tenant,
+                        &mount.source,
+                        &attachment,
+                        &policy.pool,
+                        now_unix_ms,
+                    )
+                    .await
+                {
+                    for vol_id in &attached_volumes {
+                        let _ = repo
+                            .detach_volume(&tenant, vol_id, &sandbox, None, now_unix_ms)
+                            .await;
+                    }
+                    return Err(error);
+                }
+                attached_volumes.push(mount.source.clone());
             }
             let request = CreateRequest {
                 key: make_key(&tenant, &sandbox)?,
@@ -3363,9 +6069,17 @@ async fn command_repository_async(
                 idempotency_key: IdempotencyKey::new(idempotency_key)?,
                 now_unix_ms,
             };
-            repo.create_with_policy(&request, &policy)
-                .await
-                .map(|op| HttpResponse::json(200, OperationView::from_operation(&op)))
+            match repo.create_with_policy(&request, &policy).await {
+                Ok(op) => Ok(HttpResponse::json(200, OperationView::from_operation(&op))),
+                Err(error) => {
+                    for vol_id in &attached_volumes {
+                        let _ = repo
+                            .detach_volume(&tenant, vol_id, &sandbox, None, now_unix_ms)
+                            .await;
+                    }
+                    Err(error)
+                }
+            }
         }
         CommandRequest::Heartbeat {
             node_id,
@@ -3380,6 +6094,7 @@ async fn command_repository_async(
             pool,
             active_ingress_sandboxes,
             recent_activity_sandboxes,
+            cached_artifacts,
         } => repo
             .heartbeat_with_metrics(
                 &NodeId::new(node_id)?,
@@ -3394,6 +6109,8 @@ async fn command_repository_async(
                     pool,
                     active_ingress_sandboxes,
                     recent_activity_sandboxes,
+                    cached_artifacts: crate::normalize_cached_artifacts(cached_artifacts),
+                    ..NodeHeartbeatMetrics::default()
                 },
                 now_unix_ms,
             )
@@ -3407,6 +6124,10 @@ async fn command_repository_async(
             idempotency_key,
             queue_if_unavailable,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
             let key = make_key(&tenant, &sandbox)?;
             let node = if node_id == "auto" {
                 let state = repo.load_state().await?;
@@ -3416,6 +6137,8 @@ async fn command_repository_async(
                     &idempotency_key,
                     config.scheduler_strategy,
                     queue_if_unavailable,
+                    None,
+                    &config.profiles,
                 ) {
                     Ok(Some(node)) => node,
                     Ok(None) => {
@@ -3427,7 +6150,37 @@ async fn command_repository_async(
                     Err(response) => return Ok(response),
                 }
             } else {
-                NodeId::new(node_id)?
+                let explicit_node = NodeId::new(node_id)?;
+                if let Ok(state) = repo.load_state().await
+                    && let Some(sb) = state
+                        .sandboxes
+                        .iter()
+                        .find(|s| s.tenant == key.tenant && s.sandbox == key.sandbox.as_str())
+                    && let Some(target_cap) = state
+                        .node_capacities()
+                        .into_iter()
+                        .find(|n| n.id == explicit_node.as_str())
+                {
+                    if matches!(
+                        target_cap.lifecycle_state,
+                        crate::NodeLifecycleState::Drained | crate::NodeLifecycleState::Retired
+                    ) {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "node {} is {} and cannot accept restore",
+                            explicit_node,
+                            target_cap.lifecycle_state.as_str()
+                        )));
+                    }
+                    if let Some(req_compat) = sb.policy.required_compat_class.as_deref()
+                        && !target_cap.supports_compat(Some(req_compat))
+                    {
+                        return Err(ControlError::IncompatibleRuntimeClass {
+                            node: explicit_node.as_str().to_owned(),
+                            required_compat_class: req_compat.to_owned(),
+                        });
+                    }
+                }
+                explicit_node
             };
             let cmd = repo
                 .assign_node(
@@ -3454,6 +6207,13 @@ async fn command_repository_async(
             idempotency_key,
             checkpoint_id,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            if let Err(resp) = check_storage_quota(repo, config, &tenant, 0).await {
+                return Ok(resp);
+            }
             let op = repo
                 .request_node_command(
                     &make_key(&tenant, &sandbox)?,
@@ -3475,7 +6235,12 @@ async fn command_repository_async(
             node_id,
             expected_revision,
             idempotency_key,
+            checkpoint_id,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
             let key = make_key(&tenant, &sandbox)?;
             let node = if node_id == "auto" {
                 let state = repo.load_state().await?;
@@ -3485,20 +6250,53 @@ async fn command_repository_async(
                     &idempotency_key,
                     config.scheduler_strategy,
                     false,
+                    checkpoint_id.as_deref(),
+                    &config.profiles,
                 ) {
                     Ok(Some(node)) => node,
                     Ok(None) => return Ok(HttpResponse::error(409, "no schedulable node")),
                     Err(response) => return Ok(response),
                 }
             } else {
-                NodeId::new(node_id)?
+                let explicit_node = NodeId::new(node_id)?;
+                if let Ok(state) = repo.load_state().await
+                    && let Some(sb) = state
+                        .sandboxes
+                        .iter()
+                        .find(|s| s.tenant == key.tenant && s.sandbox == key.sandbox.as_str())
+                    && let Some(target_cap) = state
+                        .node_capacities()
+                        .into_iter()
+                        .find(|n| n.id == explicit_node.as_str())
+                {
+                    if matches!(
+                        target_cap.lifecycle_state,
+                        crate::NodeLifecycleState::Drained | crate::NodeLifecycleState::Retired
+                    ) {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "node {} is {} and cannot accept restore",
+                            explicit_node,
+                            target_cap.lifecycle_state.as_str()
+                        )));
+                    }
+                    if let Some(req_compat) = sb.policy.required_compat_class.as_deref()
+                        && !target_cap.supports_compat(Some(req_compat))
+                    {
+                        return Err(ControlError::IncompatibleRuntimeClass {
+                            node: explicit_node.as_str().to_owned(),
+                            required_compat_class: req_compat.to_owned(),
+                        });
+                    }
+                }
+                explicit_node
             };
             let cmd = repo
-                .restore(
+                .restore_checkpoint(
                     &key,
                     &node,
                     expected_revision,
                     &IdempotencyKey::new(idempotency_key)?,
+                    checkpoint_id.as_deref(),
                 )
                 .await?;
             runtime.notify_node(node.as_str());
@@ -3510,6 +6308,13 @@ async fn command_repository_async(
             expected_revision,
             idempotency_key,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            if let Err(resp) = check_egress_quota(repo, config, &tenant).await {
+                return Ok(resp);
+            }
             let key = make_key(&tenant, &sandbox)?;
             // If the sandbox's formerly assigned node is offline, scaled down, or
             // preempting and a durable checkpoint exists, reject in-place `resume`
@@ -3565,6 +6370,10 @@ async fn command_repository_async(
             expected_revision,
             idempotency_key,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
             let op = repo
                 .request_node_command(
                     &make_key(&tenant, &sandbox)?,
@@ -3586,15 +6395,20 @@ async fn command_repository_async(
             expected_revision,
             extension_ms,
             now_unix_ms,
-        } => repo
-            .renew_lease(
+        } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            repo.renew_lease(
                 &make_key(&tenant, &sandbox)?,
                 expected_revision,
                 extension_ms,
                 now_unix_ms,
             )
             .await
-            .map(|record| HttpResponse::json(200, RecordView::from_record(&record))),
+            .map(|record| HttpResponse::json(200, RecordView::from_record(&record)))
+        }
         CommandRequest::Fork {
             source_tenant,
             source_sandbox,
@@ -3602,24 +6416,44 @@ async fn command_repository_async(
             child_sandbox,
             idempotency_key,
             now_unix_ms,
+            policy_override,
+            checkpoint_id,
         } => {
+            let source_tenant = match resolve_request_tenant(principal, &source_tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            let child_tenant = match resolve_request_tenant(principal, &child_tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            if let Err(resp) = check_egress_quota(repo, config, &child_tenant).await {
+                return Ok(resp);
+            }
             if config.max_sandboxes_per_tenant.is_some() {
                 let active = repo.active_sandbox_count(&child_tenant).await?;
                 config.check_tenant_quota(&child_tenant, active)?;
             }
-            repo.fork(
+            repo.fork_from_checkpoint(
                 &make_key(&source_tenant, &source_sandbox)?,
                 &make_key(&child_tenant, &child_sandbox)?,
                 &IdempotencyKey::new(idempotency_key)?,
                 now_unix_ms,
+                policy_override.as_deref(),
+                checkpoint_id.as_deref(),
             )
             .await
             .map(|op| HttpResponse::json(200, OperationView::from_operation(&op)))
         }
-        CommandRequest::Get { tenant, sandbox } => repo
-            .get_public_sandbox(&make_key(&tenant, &sandbox)?)
-            .await
-            .map(|record| HttpResponse::json(200, RecordView::from_record(&record))),
+        CommandRequest::Get { tenant, sandbox } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            repo.get_public_sandbox(&make_key(&tenant, &sandbox)?)
+                .await
+                .map(|record| HttpResponse::json(200, RecordView::from_record(&record)))
+        }
         CommandRequest::Exec {
             tenant,
             sandbox,
@@ -3632,6 +6466,13 @@ async fn command_repository_async(
             env,
             timeout_ms,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            if let Err(resp) = check_egress_quota(repo, config, &tenant).await {
+                return Ok(resp);
+            }
             let op = repo
                 .exec(
                     &make_key(&tenant, &sandbox)?,
@@ -3658,12 +6499,93 @@ async fn command_repository_async(
     }
 }
 
+/// Optimistically merges a newly built `Ready` template's Golden Snapshot and
+/// CAS rootfs affinity keys onto its builder node so an immediate follow-up
+/// `create` + `assign("auto")` hits the warm builder before its next poll.
+async fn record_builder_template_affinity_async(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    template: &TemplateRecord,
+) {
+    if template.status != TemplateStatus::Ready {
+        return;
+    }
+    let Some(builder_node_id) = template
+        .assigned_builder_node
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    let mut additions = Vec::new();
+    if let Some(golden) = &template.golden_snapshot {
+        additions.push(crate::format_checkpoint_affinity_key(
+            &golden.source_sandbox,
+            &golden.checkpoint_id,
+        ));
+    }
+    if let Some(digest) = template.rootfs_digest.as_deref()
+        && let Some(cas_key) = crate::format_cas_affinity_key(digest)
+    {
+        additions.push(cas_key);
+    }
+    if additions.is_empty() {
+        return;
+    }
+    let Ok(node_id) = NodeId::new(builder_node_id.to_owned()) else {
+        return;
+    };
+    let Ok(state) = repo.load_state().await else {
+        return;
+    };
+    let Some(existing) = state.nodes.iter().find(|n| n.id == builder_node_id) else {
+        return;
+    };
+    let mut merged = existing.cached_artifacts.clone();
+    merged.extend(additions);
+    let normalized = crate::normalize_cached_artifacts(merged);
+    if normalized == existing.cached_artifacts {
+        return;
+    }
+    let metrics = NodeHeartbeatMetrics {
+        capacity_cpu: existing.capacity_cpu,
+        capacity_memory_mib: existing.capacity_memory_mib,
+        physical_cpu: existing.physical_cpu,
+        physical_memory_mib: existing.physical_memory_mib,
+        host_memory_used_pct: existing.host_memory_used_pct,
+        host_cpu_used_pct: existing.host_cpu_used_pct,
+        preempting: existing.preempting,
+        pool: existing.pool.clone(),
+        active_ingress_sandboxes: existing.active_ingress_sandboxes.clone(),
+        recent_activity_sandboxes: Vec::new(),
+        cached_artifacts: normalized,
+        release_id: existing.release_id.clone(),
+        agent_version: existing.agent_version.clone(),
+        supported_compat_classes: existing.supported_compat_classes.clone(),
+        reattach_capable: existing.reattach_capable,
+    };
+    let ts = existing
+        .last_heartbeat_unix_ms
+        .max(template.updated_unix_ms);
+    if repo
+        .heartbeat_with_metrics(&node_id, metrics.clone(), ts)
+        .await
+        .is_ok()
+    {
+        runtime
+            .heartbeat_cache
+            .pin()
+            .insert(builder_node_id.to_owned(), (ts, metrics));
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn poll_repository_async(
     repo: &dyn ControlRepository,
     config: &ServerConfig,
     runtime: &ServerRuntime,
     req: NodePollRequest,
-) -> Result<(Vec<crate::NodeDispatch>, Vec<crate::NodeExecDispatch>), ControlError> {
+) -> Result<TypedPollOutcome, ControlError> {
     let metrics = req.metrics();
     let is_preempting = metrics.preempting;
     let should_claim =
@@ -3672,8 +6594,18 @@ async fn poll_repository_async(
     // Reconcile any prior node crash/restart BEFORE claiming newly queued sandboxes
     // so a freshly booted worker (`restarted: true`) never marks its just-claimed
     // `Creating` sandboxes `Failed` on startup.
-    if req.restarted && repo.reconcile_node_restart(&node).await? > 0 {
-        runtime.notify_all_operations();
+    if req.restarted {
+        let changed = if req.reattach_mode.as_deref() == Some("verified_shims") {
+            let report = repo
+                .reconcile_node_reattach(&node, &req.reattached_sandboxes, req.now_unix_ms)
+                .await?;
+            report.failed_closed_count > 0
+        } else {
+            repo.reconcile_node_restart(&node).await? > 0
+        };
+        if changed {
+            runtime.notify_all_operations();
+        }
     }
     if runtime.should_persist_heartbeat(
         node.as_str(),
@@ -3695,29 +6627,70 @@ async fn poll_repository_async(
             }
         }
     }
-    // Never hold a Spot-preempting worker in long-poll sleep so `should_fast_wake_autoscaler`
-    // fires immediately instead of waiting up to 30s.
-    let wait_ms = if is_preempting {
+    let pool = normalize_pool_id(&req.pool).to_owned();
+    // Never hold a Spot-preempting or draining control server worker in long-poll sleep
+    // so `should_fast_wake_autoscaler` and graceful drain fire immediately.
+    let wait_ms = if is_preempting || runtime.is_draining() {
         0
     } else {
         req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS)
     };
     if wait_ms == 0 {
-        return repo.pending_dispatches(&node).await;
+        let (commands, execs) = repo.pending_dispatches(&node).await?;
+        let template_builds = repo
+            .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
+            .await?;
+        let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
+        let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
+        return Ok(TypedPollOutcome {
+            commands,
+            execs,
+            template_builds,
+            checkpoint_deletes,
+            volume_deletes,
+        });
     }
     let notify = runtime.node_notifier(node.as_str());
     let notified = notify.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
     let (commands, execs) = repo.pending_dispatches(&node).await?;
-    if !commands.is_empty() || !execs.is_empty() {
-        return Ok((commands, execs));
+    let template_builds = repo
+        .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
+        .await?;
+    let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
+    let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
+    if !commands.is_empty()
+        || !execs.is_empty()
+        || !template_builds.is_empty()
+        || !checkpoint_deletes.is_empty()
+        || !volume_deletes.is_empty()
+    {
+        return Ok(TypedPollOutcome {
+            commands,
+            execs,
+            template_builds,
+            checkpoint_deletes,
+            volume_deletes,
+        });
     }
     tokio::select! {
         () = notified => {}
         () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
     }
-    repo.pending_dispatches(&node).await
+    let (commands, execs) = repo.pending_dispatches(&node).await?;
+    let template_builds = repo
+        .claim_pending_template_builds(node.as_str(), &pool, 1, unix_now_ms())
+        .await?;
+    let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
+    let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
+    Ok(TypedPollOutcome {
+        commands,
+        execs,
+        template_builds,
+        checkpoint_deletes,
+        volume_deletes,
+    })
 }
 
 fn exec_body_to_command(request: ExecRequestBody) -> CommandRequest {
@@ -3805,6 +6778,7 @@ struct HttpResponse {
     status: u16,
     content_type: &'static str,
     body: Bytes,
+    retry_after_secs: Option<u64>,
 }
 
 impl HttpResponse {
@@ -3813,6 +6787,7 @@ impl HttpResponse {
             status,
             content_type: "application/json",
             body: Bytes::from_static(body),
+            retry_after_secs: None,
         }
     }
 
@@ -3826,6 +6801,7 @@ impl HttpResponse {
             status,
             content_type: "application/json",
             body: Bytes::from(body),
+            retry_after_secs: None,
         }
     }
 
@@ -3834,6 +6810,7 @@ impl HttpResponse {
             status,
             content_type: "application/x-ndjson",
             body: Bytes::from(body),
+            retry_after_secs: None,
         }
     }
 
@@ -3846,11 +6823,31 @@ impl HttpResponse {
         )
     }
 
-    fn into_hyper(self) -> Response<Full<Bytes>> {
+    fn rate_limited(message: impl AsRef<str>, retry_after_ms: u64) -> Self {
+        let mut resp = Self::error(429, message);
+        resp.retry_after_secs = Some(retry_after_ms.div_ceil(1_000).max(1));
+        resp
+    }
+
+    fn into_hyper(self, release_id: &str, draining: bool) -> Response<Full<Bytes>> {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        Response::builder()
+        let mut builder = Response::builder()
             .status(status)
             .header(CONTENT_TYPE, self.content_type)
+            .header("x-mabox-release", release_id)
+            .header(
+                "x-mabox-protocol",
+                format!("{CONTROL_PROTOCOL_MIN}-{CONTROL_PROTOCOL_MAX}"),
+            );
+        if let Some(secs) = self.retry_after_secs {
+            builder = builder.header(RETRY_AFTER, secs.to_string());
+        }
+        if draining {
+            builder = builder
+                .header("x-mabox-draining", "1")
+                .header(CONNECTION, "close");
+        }
+        builder
             .body(Full::new(self.body))
             .expect("valid HTTP response")
     }
@@ -3862,8 +6859,18 @@ fn error_response(error: impl std::fmt::Display) -> HttpResponse {
         || message.contains("revision conflict")
         || message.contains("optimistic revision conflict")
         || message.contains("stale")
+        || message.contains("is pinned by")
+        || message.contains("in-flight restore")
+        || message.contains("is being deleted")
+        || message.contains("is already attached")
+        || message.contains("is attached read-write")
+        || message.contains("does not support required runtime compatibility class")
     {
         409
+    } else if (message.starts_with("node ") && message.ends_with(" was not found"))
+        || (message.contains("volume ") && message.ends_with(" not found"))
+    {
+        404
     } else if message.contains("control store") {
         500
     } else {
@@ -3880,24 +6887,35 @@ fn make_key(tenant: &str, sandbox: &str) -> Result<SandboxKey, ControlError> {
     )
 }
 
-async fn handle_hyper_request(
+async fn handle_hyper_request_with_peer(
     server: Arc<ControlServer>,
     request: Request<Incoming>,
+    peer_tls: Option<Arc<PeerTlsIdentity>>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let method = request.method().as_str().to_owned();
     let path_and_query = request.uri().path_and_query().map_or_else(
         || request.uri().path().to_owned(),
         |pq| pq.as_str().to_owned(),
     );
+    let route_path = split_path_and_query(&path_and_query).0;
+    let release_id = server.config.release_id.as_str();
+
+    if method == "GET" && route_path == "/healthz" {
+        return Ok(HttpResponse::static_json(200, HEALTHZ_OK_JSON)
+            .into_hyper(release_id, server.runtime.is_draining()));
+    }
+
+    let _in_flight = if route_path == "/readyz" || route_path == "/v1/version" {
+        None
+    } else {
+        Some(InFlightGuard::enter(&server.runtime))
+    };
+
     let authorization = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-
-    if method == "GET" && split_path_and_query(&path_and_query).0 == "/healthz" {
-        return Ok(HttpResponse::static_json(200, HEALTHZ_OK_JSON).into_hyper());
-    }
 
     let body = match tokio::time::timeout(
         Duration::from_secs(10),
@@ -3909,18 +6927,70 @@ async fn handle_hyper_request(
         Ok(Err(error)) => {
             return Ok(
                 HttpResponse::error(400, format!("invalid HTTP request body: {error}"))
-                    .into_hyper(),
+                    .into_hyper(release_id, server.runtime.is_draining()),
             );
         }
         Err(_) => {
-            return Ok(HttpResponse::error(408, "request body read timed out").into_hyper());
+            return Ok(HttpResponse::error(408, "request body read timed out")
+                .into_hyper(release_id, server.runtime.is_draining()));
         }
     };
 
     let response = server
-        .dispatch_async(&method, &path_and_query, authorization.as_deref(), &body)
+        .dispatch_async_with_peer(
+            &method,
+            &path_and_query,
+            authorization.as_deref(),
+            peer_tls.as_deref(),
+            &body,
+        )
         .await;
-    Ok(response.into_hyper())
+    Ok(response.into_hyper(release_id, server.runtime.is_draining()))
+}
+
+impl ControlServer {
+    /// Returns build, release, schema, protocol range, and draining metadata
+    /// served by `GET /v1/version` (ADR-012).
+    #[must_use]
+    pub fn version_view(&self) -> ControlVersionView {
+        ControlVersionView {
+            release_id: self.config.release_id.clone(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            schema_version: crate::migrations::CURRENT_SCHEMA_VERSION,
+            min_schema_version: crate::migrations::MIN_SUPPORTED_SCHEMA_VERSION,
+            max_schema_version: crate::migrations::MAX_SUPPORTED_SCHEMA_VERSION,
+            control_protocol_min: CONTROL_PROTOCOL_MIN,
+            control_protocol_max: CONTROL_PROTOCOL_MAX,
+            guest_protocol_min: 1,
+            guest_protocol_max: 2,
+            draining: self.runtime.is_draining(),
+        }
+    }
+
+    /// Transitions this control replica into `draining` state: `/readyz`
+    /// returns `503 Service Unavailable`, all long-poll waiters are woken, and
+    /// subsequent responses carry `X-Mabox-Draining: 1` + `Connection: close`.
+    pub fn begin_drain(&self) {
+        self.runtime.begin_drain();
+    }
+
+    /// Returns whether this control replica is draining.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.runtime.is_draining()
+    }
+
+    /// Releases the distributed autoscaler CAS lease immediately if held by
+    /// this replica so a peer replica can take over without waiting for TTL expiry.
+    pub async fn release_autoscaler_lease_if_held(&self) {
+        if let Some(autoscaler) = self.config.autoscaler.as_ref() {
+            let empty = BTreeMap::new();
+            let _ = self
+                .repo
+                .commit_autoscaler_state(&autoscaler.lease_holder, &empty, true)
+                .await;
+        }
+    }
 }
 
 /// Serves the control HTTP/1.1 API on an already bound listener until the
@@ -3937,17 +7007,47 @@ pub async fn serve_on_listener(
     serve_on_listener_with_shutdown(server, listener, rx).await
 }
 
-/// Serves the control HTTP/1.1 API on an already bound listener until
-/// `shutdown` transitions to `true`.
+/// Serves the control HTTP/1.1 (or native `rustls` HTTPS / mTLS when
+/// configured via `MABOX_TLS_*`) API on an already bound listener until
+/// `shutdown` transitions to `true`, executing the ADR-012 two-phase graceful
+/// drain (`/readyz=503`, autoscaler lease yield, long-poll wakeup, pre-stop LB
+/// propagation delay, and bounded in-flight request drain).
 ///
 /// # Errors
 ///
-/// Returns an I/O error when accepting a connection fails.
+/// Returns an I/O error when TLS initialization or accepting a connection fails.
 pub async fn serve_on_listener_with_shutdown(
     server: Arc<ControlServer>,
     listener: TcpListener,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let tls_options = server.config.tls.clone();
+    serve_on_listener_with_tls(server, listener, tls_options, shutdown).await
+}
+
+/// Serves the control HTTP/1.1 API with explicit optional native `rustls`
+/// TLS/mTLS server options until `shutdown` transitions to `true`.
+///
+/// # Errors
+///
+/// Returns an I/O error when TLS configuration is invalid or accepting a
+/// connection fails.
+#[allow(clippy::too_many_lines)]
+pub async fn serve_on_listener_with_tls(
+    server: Arc<ControlServer>,
+    listener: TcpListener,
+    tls_options: Option<TlsServerOptions>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let tls_acceptor = match tls_options {
+        Some(opts) => {
+            let cfg = build_rustls_server_config(&opts)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            Some(TlsAcceptor::from(cfg))
+        }
+        None => None,
+    };
+
     let reaper_task = if server.config.reaper_interval_ms > 0 {
         let reaper_server = Arc::clone(&server);
         let interval_ms = server.config.reaper_interval_ms;
@@ -3973,47 +7073,134 @@ pub async fn serve_on_listener_with_shutdown(
         None
     };
 
+    let mut pre_stop_deadline: Option<tokio::time::Instant> = None;
+
     loop {
-        if *shutdown.borrow() {
-            break;
+        if pre_stop_deadline.is_none() && *shutdown.borrow() {
+            server.begin_drain();
+            if server.config.drain_pre_stop_ms == 0 {
+                break;
+            }
+            pre_stop_deadline = Some(
+                tokio::time::Instant::now()
+                    + Duration::from_millis(server.config.drain_pre_stop_ms),
+            );
         }
-        let accepted = tokio::select! {
-            result = listener.accept() => result?,
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
+
+        let accepted = if let Some(deadline) = pre_stop_deadline {
+            tokio::select! {
+                result = listener.accept() => result?,
+                () = tokio::time::sleep_until(deadline) => break,
+            }
+        } else {
+            tokio::select! {
+                result = listener.accept() => result?,
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        server.begin_drain();
+                        if server.config.drain_pre_stop_ms == 0 {
+                            break;
+                        }
+                        pre_stop_deadline = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_millis(server.config.drain_pre_stop_ms),
+                        );
+                    }
+                    continue;
                 }
-                continue;
             }
         };
         let (stream, _) = accepted;
         let _ = stream.set_nodelay(true);
-        let io = TokioIo::new(stream);
-        let server = Arc::clone(&server);
-        tokio::spawn(async move {
-            let service = service_fn(move |req| {
-                let server = Arc::clone(&server);
-                handle_hyper_request(server, req)
+        let conn_server = Arc::clone(&server);
+        let mut conn_shutdown = shutdown.clone();
+        if let Some(acceptor) = tls_acceptor.clone() {
+            tokio::spawn(async move {
+                let tls_stream = match acceptor.accept(stream).await {
+                    Ok(s) => s,
+                    Err(error) => {
+                        eprintln!("mabox-control-server TLS handshake error: {error}");
+                        return;
+                    }
+                };
+                let peer_tls =
+                    extract_peer_identity(tls_stream.get_ref().1.peer_certificates()).map(Arc::new);
+                let io = TokioIo::new(tls_stream);
+                let service = service_fn(move |req| {
+                    let server = Arc::clone(&conn_server);
+                    let peer = peer_tls.clone();
+                    handle_hyper_request_with_peer(server, req, peer)
+                });
+                let conn = http1::Builder::new()
+                    .keep_alive(true)
+                    .max_buf_size(MAX_HEADER_BYTES)
+                    .serve_connection(io, service);
+                tokio::pin!(conn);
+                let res = tokio::select! {
+                    res = &mut conn => res,
+                    _ = conn_shutdown.changed() => {
+                        conn.as_mut().graceful_shutdown();
+                        conn.await
+                    }
+                };
+                if let Err(error) = res
+                    && !error.is_incomplete_message()
+                {
+                    eprintln!("mabox-control-server HTTPS connection error: {error}");
+                }
             });
-            if let Err(error) = http1::Builder::new()
-                .keep_alive(true)
-                .max_buf_size(MAX_HEADER_BYTES)
-                .serve_connection(io, service)
-                .await
-                && !error.is_incomplete_message()
-            {
-                eprintln!("mabox-control-server HTTP connection error: {error}");
-            }
-        });
+        } else {
+            let io = TokioIo::new(stream);
+            tokio::spawn(async move {
+                let service = service_fn(move |req| {
+                    let server = Arc::clone(&conn_server);
+                    handle_hyper_request_with_peer(server, req, None)
+                });
+                let conn = http1::Builder::new()
+                    .keep_alive(true)
+                    .max_buf_size(MAX_HEADER_BYTES)
+                    .serve_connection(io, service);
+                tokio::pin!(conn);
+                let res = tokio::select! {
+                    res = &mut conn => res,
+                    _ = conn_shutdown.changed() => {
+                        conn.as_mut().graceful_shutdown();
+                        conn.await
+                    }
+                };
+                if let Err(error) = res
+                    && !error.is_incomplete_message()
+                {
+                    eprintln!("mabox-control-server HTTP connection error: {error}");
+                }
+            });
+        }
     }
 
+    server.begin_drain();
     if let Some(task) = reaper_task {
         task.abort();
+    }
+    server.release_autoscaler_lease_if_held().await;
+
+    let drain_timeout = Duration::from_millis(server.config.drain_timeout_ms);
+    if !drain_timeout.is_zero() && server.runtime.in_flight() > 0 {
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+        while server.runtime.in_flight() > 0 {
+            let notified = server.runtime.in_flight_zero.notified();
+            if server.runtime.in_flight() == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
+        }
     }
     Ok(())
 }
 
-/// Binds `address` and serves the native HTTP control-plane API.
+/// Binds `address` and serves the native HTTP (or TLS/mTLS) control-plane API
+/// with `SIGTERM`/`SIGINT` two-phase graceful shutdown.
 ///
 /// # Errors
 ///
@@ -4021,18 +7208,154 @@ pub async fn serve_on_listener_with_shutdown(
 pub async fn bind_and_serve(server: ControlServer, address: &str) -> Result<SocketAddr, io::Error> {
     let listener = TcpListener::bind(address).await?;
     let local_addr = listener.local_addr()?;
-    eprintln!("mabox-control-server listening on {local_addr}");
-    serve_on_listener(Arc::new(server), listener).await?;
+    let scheme = match &server.config.tls {
+        Some(tls) if tls.client_ca_file.is_some() => "https (mTLS)",
+        Some(_) => "https (TLS)",
+        None => "http",
+    };
+    eprintln!(
+        "mabox-control-server listening on {local_addr} ({scheme}) release={}",
+        server.config.release_id
+    );
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_control_shutdown_signal().await;
+        eprintln!("mabox-control-server received shutdown signal; draining");
+        let _ = shutdown_tx.send(true);
+    });
+    serve_on_listener_with_shutdown(Arc::new(server), listener, shutdown_rx).await?;
     Ok(local_addr)
 }
 
-/// Runs the standalone `mabox-control-server` binary configured via `MABOX_*`
-/// environment variables.
+async fn wait_for_control_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sigint =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        match (sigterm.as_mut(), sigint.as_mut()) {
+            (Some(term), Some(int)) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = int.recv() => {}
+                }
+            }
+            (Some(term), None) => {
+                let _ = term.recv().await;
+            }
+            (None, Some(int)) => {
+                let _ = int.recv().await;
+            }
+            (None, None) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Runs `mabox-control-server migrate --check | --apply` against the configured
+/// PostgreSQL or SQLite metadata backend (ADR-012).
 ///
 /// # Errors
 ///
-/// Returns an error if configuration, binding, or serving fails.
+/// Returns an error if database configuration, validation, or migration fails.
+pub async fn run_migrate_from_env(apply: bool) -> Result<crate::MigrationStatusReport, String> {
+    let release_id = env::var("MABOX_RELEASE_ID")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let dsn = env::var("MABOX_DATABASE_DSN")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if let Some(dsn) = dsn {
+        let store = NormalizedPostgresStore::new(dsn);
+        let report = if apply {
+            store.apply_migrations_async(&release_id).await
+        } else {
+            store.check_migrations_async().await
+        }
+        .map_err(|e| e.to_string())?;
+        return Ok(report);
+    }
+    let sqlite_path = env::var_os("MABOX_SQLITE_PATH").map_or_else(
+        || {
+            let state = env::var_os("MABOX_CONTROL_STATE").map_or_else(
+                || PathBuf::from("/var/lib/mabox/control-state.json"),
+                PathBuf::from,
+            );
+            state.with_extension("sqlite")
+        },
+        PathBuf::from,
+    );
+    let conn = rusqlite::Connection::open(&sqlite_path)
+        .map_err(|e| format!("open sqlite {}: {e}", sqlite_path.display()))?;
+    let report = if apply {
+        crate::migrations::apply_sqlite_migrations(
+            &conn,
+            crate::normalized_postgres::SCHEMA_SQL,
+            crate::sqlite_store::SQLITE_SCHEMA_DDL,
+            &release_id,
+        )
+    } else {
+        crate::migrations::check_sqlite_migrations(
+            &conn,
+            crate::normalized_postgres::SCHEMA_SQL,
+            crate::sqlite_store::SQLITE_SCHEMA_DDL,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(report)
+}
+
+/// Runs the standalone `mabox-control-server` binary configured via `MABOX_*`
+/// environment variables, supporting `migrate --check | --apply` as a pre-deploy
+/// subcommand.
+///
+/// # Errors
+///
+/// Returns an error if configuration, binding, migration, or serving fails.
 pub async fn run_from_env() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("migrate") {
+        let apply = args.iter().any(|a| a == "--apply");
+        let check = args.iter().any(|a| a == "--check");
+        if apply && check {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pass either --check or --apply to migrate, not both",
+            )
+            .into());
+        }
+        let report = run_migrate_from_env(apply || !check)
+            .await
+            .map_err(io::Error::other)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if check && (!report.compatible || !report.pending_versions.is_empty()) {
+            return Err(io::Error::other(format!(
+                "pending or incompatible migrations: current={} pending={:?}",
+                report.current_version, report.pending_versions
+            ))
+            .into());
+        }
+        return Ok(());
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-h" | "--help" | "help")
+    ) {
+        println!(
+            "mabox-control-server {}\n\nUsage:\n  mabox-control-server\n  mabox-control-server migrate --check|--apply",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
     let address = env::var("MABOX_CONTROL_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_owned());
     let state_path = env::var_os("MABOX_CONTROL_STATE").map_or_else(
         || PathBuf::from("/var/lib/mabox/control-state.json"),
@@ -4177,6 +7500,7 @@ mod tests {
                 image_ref:"/rootfs.ext4".into(),
                 vcpu_count:1,
                 memory_mib:256,
+                disk_size_mib: None,
                 hard_ttl_ms:None,
                 lease_ttl_ms:None,
                 renewal_window_ms:1_000,
@@ -4520,6 +7844,7 @@ mod tests {
                 image_ref: "/rootfs.ext4".into(),
                 vcpu_count: 4,
                 memory_mib: 256,
+                disk_size_mib: None,
                 hard_ttl_ms: None,
                 lease_ttl_ms: None,
                 renewal_window_ms: 1_000,
@@ -4543,6 +7868,7 @@ mod tests {
                 image_ref: "/rootfs.ext4".into(),
                 vcpu_count: 2,
                 memory_mib: 512,
+                disk_size_mib: None,
                 hard_ttl_ms: None,
                 lease_ttl_ms: None,
                 renewal_window_ms: 1_000,
@@ -4573,6 +7899,7 @@ mod tests {
                 image_ref: "/rootfs.ext4".into(),
                 vcpu_count: 1,
                 memory_mib: 256,
+                disk_size_mib: None,
                 hard_ttl_ms: Some(15_000),
                 lease_ttl_ms: None,
                 renewal_window_ms: 1_000,
@@ -4670,6 +7997,7 @@ mod tests {
                 image_ref: "/rootfs.ext4".into(),
                 vcpu_count: 1,
                 memory_mib: 256,
+                disk_size_mib: None,
                 hard_ttl_ms: None,
                 lease_ttl_ms: None,
                 renewal_window_ms: 1_000,
@@ -6261,5 +9589,1991 @@ mod tests {
         let _ = std::fs::remove_file(&store_path);
         let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn template_http_lifecycle_cloud_only_isolation_and_fork_policy_override() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-template-http-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let store_path = base.with_extension("db");
+        let mut config = super::ServerConfig::from_mode(true, Some(PathBuf::from("/rootfs.ext4")));
+        config.require_api_token = false;
+        config.require_node_registration_token = false;
+        let server = ControlServer::build_with_config(
+            base.with_extension("json"),
+            Some(store_path.clone()),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            config,
+        )
+        .expect("build cloud_only sqlite control server");
+
+        // 1. Plaintext registry credentials must fail closed with 400.
+        let bad_auth = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "bad-tmpl",
+            "spec": {
+                "base_image": "ghcr.io/acme/private:v1",
+                "registry_auth_ref": "user:plaintext-password"
+            }
+        }))
+        .expect("bad auth");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &bad_auth)
+                .await
+                .status,
+            400
+        );
+
+        // 2. Queue a valid OCI template build with build-only egress hosts.
+        let create_tmpl = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "py-ds",
+            "alias": "python-ds",
+            "spec": {
+                "base_image": "python:3.12-slim",
+                "build_network_allowed_hosts": ["pypi.org", "files.pythonhosted.org"],
+                "registry_auth_ref": "env://GHCR_AUTH",
+                "pool": "gcp-us",
+                "steps": [
+                    { "kind": "run", "cmd": "pip install numpy" },
+                    { "kind": "workdir", "path": "/workspace" }
+                ]
+            }
+        }))
+        .expect("create tmpl");
+        let post_resp = server
+            .dispatch_async("POST", "/v1/templates", None, &create_tmpl)
+            .await;
+        assert_eq!(post_resp.status, 202);
+        let post_json: serde_json::Value =
+            serde_json::from_slice(&post_resp.body).expect("post json");
+        assert_eq!(post_json["status"], "pending");
+
+        // 3. Worker in gcp-us polls and atomically claims the template build.
+        let poll_req = serde_json::to_vec(&serde_json::json!({
+            "node_id": "builder-us-1",
+            "pool": "gcp-us",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 16384,
+            "now_unix_ms": 50_000,
+            "restarted": false
+        }))
+        .expect("poll req");
+        let poll_resp = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_req)
+            .await;
+        assert_eq!(poll_resp.status, 200);
+        let poll_json: serde_json::Value =
+            serde_json::from_slice(&poll_resp.body).expect("poll json");
+        let builds = poll_json["template_builds"]
+            .as_array()
+            .expect("template_builds");
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0]["template_id"], "py-ds");
+
+        // Second poll sees no duplicate claim.
+        let poll_resp_2 = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_req)
+            .await;
+        let poll_json_2: serde_json::Value =
+            serde_json::from_slice(&poll_resp_2.body).expect("poll2");
+        assert!(poll_json_2.get("template_builds").is_none());
+
+        // 4. Worker posts Ready completion event with CAS rootfs digest & Golden Snapshot.
+        let digest = "c".repeat(64);
+        let event_req = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "py-ds",
+            "version": 1,
+            "node_id": "builder-us-1",
+            "status": "ready",
+            "resolved_oci_digest": "sha256:deadbeef",
+            "rootfs_digest": digest,
+            "golden_snapshot": {
+                "source_sandbox": "tmpl-build-py-ds",
+                "checkpoint_id": "tmpl-py-ds-v1"
+            },
+            "init_path": "/sbin/mabox-init",
+            "oci_metadata": {
+                "env": { "PYTHONUNBUFFERED": "1" },
+                "working_dir": "/workspace"
+            },
+            "logs": ["ext4 packed", "snapshot ready"],
+            "at_unix_ms": 55_000
+        }))
+        .expect("event req");
+        let event_resp = server
+            .dispatch_async("POST", "/v1/templates/event", None, &event_req)
+            .await;
+        assert_eq!(event_resp.status, 200);
+
+        // 5. Creating a sandbox from the template alias succeeds in cloud_only mode,
+        // resolves cas://<digest> + template_snapshot, and keeps runtime policy air-gapped.
+        let create_sb = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-from-py-ds",
+            "template": "python-ds",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 512,
+                "renewal_window_ms": 30000
+            },
+            "policy": {
+                "network": {
+                    "default_ingress": "Deny",
+                    "default_egress": "Deny",
+                    "allowed_hosts": []
+                }
+            },
+            "idempotency_key": "create-sb-tmpl-1",
+            "now_unix_ms": 56_000
+        }))
+        .expect("create sb");
+        let create_sb_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_sb)
+            .await;
+        assert_eq!(create_sb_resp.status, 200);
+        let created_json: serde_json::Value =
+            serde_json::from_slice(&create_sb_resp.body).expect("created");
+        assert_eq!(
+            created_json["sandbox"]["image_ref"],
+            format!("cas://{digest}")
+        );
+        assert_eq!(created_json["sandbox"]["policy"]["template"], "py-ds");
+        assert_eq!(
+            created_json["sandbox"]["policy"]["template_init_path"],
+            "/sbin/mabox-init"
+        );
+        assert_eq!(
+            created_json["sandbox"]["policy"]["template_workdir"],
+            "/workspace"
+        );
+        assert_eq!(
+            created_json["sandbox"]["policy"]["template_env"]["PYTHONUNBUFFERED"],
+            "1"
+        );
+        assert_eq!(
+            created_json["sandbox"]["policy"]["template_snapshot"]["checkpoint_id"],
+            "tmpl-py-ds-v1"
+        );
+        // Critical security invariant: build_network_allowed_hosts MUST NOT leak into runtime policy!
+        assert_eq!(
+            created_json["sandbox"]["policy"]["network"]["default_egress"],
+            "Deny"
+        );
+        assert!(
+            created_json["sandbox"]["policy"]["network"]
+                .get("allowed_hosts")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+        );
+
+        // 6. Assign, run, pause, and fork with a decoupled policy_override.
+        let assign_req = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-from-py-ds",
+            "node_id": "builder-us-1",
+            "expected_revision": 1,
+            "idempotency_key": "assign-sb-tmpl-1"
+        }))
+        .expect("assign");
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign_req)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+        let assign_json: serde_json::Value =
+            serde_json::from_slice(&assign_resp.body).expect("assign json");
+        let assign_op = assign_json["operation_id"].as_str().expect("op id");
+        let fence = assign_json["fence_token"]
+            .as_u64()
+            .or_else(|| assign_json["command"]["fence_token"].as_u64())
+            .expect("fence");
+
+        let run_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-from-py-ds",
+            "event": {
+                "operation_id": assign_op,
+                "sandbox": "sb-from-py-ds",
+                "observed": "Running",
+                "generation": 1,
+                "fence_token": fence
+            }
+        }))
+        .expect("run ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &run_ev)
+                .await
+                .status,
+            200
+        );
+
+        let pause_req = serde_json::to_vec(&serde_json::json!({
+            "op": "pause",
+            "tenant": "acme",
+            "sandbox": "sb-from-py-ds",
+            "expected_revision": 3,
+            "idempotency_key": "pause-sb-tmpl-1",
+            "checkpoint_id": "cp-parent-1"
+        }))
+        .expect("pause");
+        let pause_resp = server
+            .dispatch_async("POST", "/v1/command", None, &pause_req)
+            .await;
+        assert_eq!(pause_resp.status, 200);
+        let pause_json: serde_json::Value =
+            serde_json::from_slice(&pause_resp.body).expect("pause json");
+        let pause_op = pause_json["operation_id"].as_str().expect("pause op");
+
+        let paused_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-from-py-ds",
+            "event": {
+                "operation_id": pause_op,
+                "sandbox": "sb-from-py-ds",
+                "observed": "Paused",
+                "generation": 1,
+                "fence_token": fence,
+                "checkpoint": {
+                    "source_sandbox": "sb-from-py-ds",
+                    "checkpoint_id": "cp-parent-1"
+                }
+            }
+        }))
+        .expect("paused ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &paused_ev)
+                .await
+                .status,
+            200
+        );
+
+        let fork_req = serde_json::to_vec(&serde_json::json!({
+            "op": "fork",
+            "source_tenant": "acme",
+            "source_sandbox": "sb-from-py-ds",
+            "child_tenant": "acme",
+            "child_sandbox": "sb-fork-custom-policy",
+            "idempotency_key": "fork-override-1",
+            "now_unix_ms": 60_000,
+            "policy_override": {
+                "network": {
+                    "default_ingress": "Deny",
+                    "default_egress": "Deny",
+                    "allowed_hosts": ["api.openai.com"]
+                }
+            }
+        }))
+        .expect("fork req");
+        let fork_resp = server
+            .dispatch_async("POST", "/v1/command", None, &fork_req)
+            .await;
+        assert_eq!(fork_resp.status, 200);
+        let fork_json: serde_json::Value =
+            serde_json::from_slice(&fork_resp.body).expect("fork json");
+        assert_eq!(
+            fork_json["sandbox"]["policy"]["network"]["allowed_hosts"],
+            serde_json::json!(["api.openai.com"])
+        );
+
+        // 7. Delete template cleanly.
+        let del_resp = server
+            .dispatch_async("DELETE", "/v1/templates/py-ds?tenant=acme", None, b"")
+            .await;
+        assert_eq!(del_resp.status, 200);
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/templates/py-ds?tenant=acme", None, b"")
+                .await
+                .status,
+            404
+        );
+
+        drop(server);
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn http_snapshot_management_list_historical_rollback_pin_conflict_and_gc_delete() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-snapshot-http-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let store_path = base.with_extension("db");
+        let repo = Arc::new(crate::SqliteStore::open(&store_path).expect("open sqlite"));
+        let server = Arc::new(ControlServer::from_repository(repo).expect("build server"));
+
+        // 1. Register node-1.
+        let poll_reg = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-1",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 8192,
+            "now_unix_ms": 100_000
+        }))
+        .expect("poll");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_reg)
+                .await
+                .status,
+            200
+        );
+
+        // 2. Create, assign, start, pause cp-1, resume, pause cp-2.
+        let create_body = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 10_000
+            },
+            "idempotency_key": "snap-create-1",
+            "now_unix_ms": 100_100
+        }))
+        .expect("create");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &create_body)
+                .await
+                .status,
+            200
+        );
+        let assign_body = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "node_id": "node-1",
+            "expected_revision": 1,
+            "idempotency_key": "snap-assign-1"
+        }))
+        .expect("assign");
+        let assign_json: serde_json::Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &assign_body)
+                .await
+                .body,
+        )
+        .expect("assign json");
+        let assign_op = assign_json["operation_id"].as_str().expect("op");
+        let fence = assign_json["fence_token"]
+            .as_u64()
+            .or_else(|| assign_json["command"]["fence_token"].as_u64())
+            .expect("fence");
+
+        let run_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "event": {
+                "operation_id": assign_op,
+                "sandbox": "sb-snap",
+                "observed": "Running",
+                "generation": 1,
+                "fence_token": fence
+            }
+        }))
+        .expect("run ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &run_ev)
+                .await
+                .status,
+            200
+        );
+
+        // Pause cp-1 (with paused_storage_bytes = 8192).
+        let p1_req = serde_json::to_vec(&serde_json::json!({
+            "op": "pause",
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "expected_revision": 3,
+            "idempotency_key": "snap-p1",
+            "checkpoint_id": "cp-1"
+        }))
+        .expect("p1");
+        let p1_json: serde_json::Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &p1_req)
+                .await
+                .body,
+        )
+        .expect("p1 json");
+        let p1_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "paused_storage_bytes": 8192,
+            "event": {
+                "operation_id": p1_json["operation_id"].as_str().expect("p1 op"),
+                "sandbox": "sb-snap",
+                "observed": "Paused",
+                "generation": 1,
+                "fence_token": fence,
+                "checkpoint": { "source_sandbox": "sb-snap", "checkpoint_id": "cp-1" }
+            }
+        }))
+        .expect("p1 ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &p1_ev)
+                .await
+                .status,
+            200
+        );
+
+        // Resume & pause cp-2 (with paused_storage_bytes = 16384).
+        let res_req = serde_json::to_vec(&serde_json::json!({
+            "op": "resume",
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "expected_revision": 5,
+            "idempotency_key": "snap-res1"
+        }))
+        .expect("res");
+        let res_json: serde_json::Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &res_req)
+                .await
+                .body,
+        )
+        .expect("res json");
+        let res_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "event": {
+                "operation_id": res_json["operation_id"].as_str().expect("res op"),
+                "sandbox": "sb-snap",
+                "observed": "Running",
+                "generation": 1,
+                "fence_token": fence,
+                "checkpoint": { "source_sandbox": "sb-snap", "checkpoint_id": "cp-1" }
+            }
+        }))
+        .expect("res ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &res_ev)
+                .await
+                .status,
+            200
+        );
+
+        let p2_req = serde_json::to_vec(&serde_json::json!({
+            "op": "pause",
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "expected_revision": 7,
+            "idempotency_key": "snap-p2",
+            "checkpoint_id": "cp-2"
+        }))
+        .expect("p2");
+        let p2_json: serde_json::Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &p2_req)
+                .await
+                .body,
+        )
+        .expect("p2 json");
+        let p2_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "paused_storage_bytes": 16384,
+            "event": {
+                "operation_id": p2_json["operation_id"].as_str().expect("p2 op"),
+                "sandbox": "sb-snap",
+                "observed": "Paused",
+                "generation": 1,
+                "fence_token": fence,
+                "checkpoint": { "source_sandbox": "sb-snap", "checkpoint_id": "cp-2" }
+            }
+        }))
+        .expect("p2 ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &p2_ev)
+                .await
+                .status,
+            200
+        );
+
+        // 3. List checkpoints (sandbox-scoped & tenant-wide) and inspect cp-1.
+        let list_resp = server
+            .dispatch_async(
+                "GET",
+                "/v1/sandboxes/sb-snap/checkpoints?tenant=acme",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(list_resp.status, 200);
+        let list_json: serde_json::Value =
+            serde_json::from_slice(&list_resp.body).expect("list json");
+        assert_eq!(list_json["checkpoints"].as_array().expect("arr").len(), 2);
+
+        let get_cp1 = server
+            .dispatch_async(
+                "GET",
+                "/v1/sandboxes/sb-snap/checkpoints/cp-1?tenant=acme",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(get_cp1.status, 200);
+        let cp1_json: serde_json::Value = serde_json::from_slice(&get_cp1.body).expect("cp1 json");
+        assert_eq!(cp1_json["storage_bytes"], 8192);
+
+        // 4. Pin conflict: cp-2 is pinned by active sandbox sb-snap -> 409 Conflict!
+        let del_pinned = server
+            .dispatch_async(
+                "DELETE",
+                "/v1/sandboxes/sb-snap/checkpoints/cp-2?tenant=acme",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(del_pinned.status, 409);
+
+        // Register template pinning cp-1 as golden_snapshot -> DELETE cp-1 returns 409 too!
+        let tmpl_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "pin-cp1",
+            "build": false,
+            "rootfs_digest": "c".repeat(64),
+            "golden_snapshot": { "source_sandbox": "sb-snap", "checkpoint_id": "cp-1" },
+            "spec": { "base_image": "alpine:3.20" }
+        }))
+        .expect("tmpl");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &tmpl_body)
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "DELETE",
+                    "/v1/sandboxes/sb-snap/checkpoints/cp-1?tenant=acme",
+                    None,
+                    b"",
+                )
+                .await
+                .status,
+            409
+        );
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/templates/pin-cp1?tenant=acme", None, b"")
+                .await
+                .status,
+            200
+        );
+
+        // 5. Historical fork targeting cp-1 + historical restore rolling sb-snap back to cp-1.
+        let fork_cp1 = serde_json::to_vec(&serde_json::json!({
+            "op": "fork",
+            "source_tenant": "acme",
+            "source_sandbox": "sb-snap",
+            "child_tenant": "acme",
+            "child_sandbox": "sb-fork-cp1",
+            "checkpoint_id": "cp-1",
+            "idempotency_key": "snap-fork-cp1",
+            "now_unix_ms": 100_500
+        }))
+        .expect("fork cp1");
+        let fork_resp = server
+            .dispatch_async("POST", "/v1/command", None, &fork_cp1)
+            .await;
+        assert_eq!(fork_resp.status, 200);
+        let fork_json: serde_json::Value =
+            serde_json::from_slice(&fork_resp.body).expect("fork json");
+        assert_eq!(fork_json["sandbox"]["checkpoint"]["checkpoint_id"], "cp-1");
+
+        let restore_cp1 = serde_json::to_vec(&serde_json::json!({
+            "op": "restore",
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "node_id": "node-1",
+            "checkpoint_id": "cp-1",
+            "expected_revision": 9,
+            "idempotency_key": "snap-restore-cp1"
+        }))
+        .expect("restore cp1");
+        let restore_resp = server
+            .dispatch_async("POST", "/v1/command", None, &restore_cp1)
+            .await;
+        assert_eq!(restore_resp.status, 200);
+        let restore_json: serde_json::Value =
+            serde_json::from_slice(&restore_resp.body).expect("restore json");
+        assert_eq!(
+            restore_json["kind"]["Restore"]["checkpoint"]["checkpoint_id"],
+            "cp-1"
+        );
+
+        // 6. Now cp-2 is unpinned -> DELETE returns 202, poll delivers checkpoint_deletes,
+        // and POST /v1/checkpoints/event finalizes deletion and wakes ?wait_ms= waiters!
+        let del_cp2 = server
+            .dispatch_async(
+                "DELETE",
+                "/v1/sandboxes/sb-snap/checkpoints/cp-2?tenant=acme",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(del_cp2.status, 202);
+        let del_cp2_json: serde_json::Value =
+            serde_json::from_slice(&del_cp2.body).expect("del cp2 json");
+        assert_eq!(del_cp2_json["deleted"], false);
+        assert_eq!(del_cp2_json["status"], "deleting");
+
+        // Poll delivers checkpoint_deletes.
+        let poll_after = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_reg)
+            .await;
+        assert_eq!(poll_after.status, 200);
+        let poll_json: serde_json::Value =
+            serde_json::from_slice(&poll_after.body).expect("poll json");
+        assert_eq!(poll_json["checkpoint_deletes"][0]["checkpoint_id"], "cp-2");
+
+        // Test ?wait_ms= wakeup on GET while worker posts /v1/checkpoints/event.
+        let server_bg = Arc::clone(&server);
+        let waiter = tokio::spawn(async move {
+            server_bg
+                .dispatch_async(
+                    "GET",
+                    "/v1/sandboxes/sb-snap/checkpoints/cp-2?tenant=acme&wait_ms=3000",
+                    None,
+                    b"",
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let del_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "source_sandbox": "sb-snap",
+            "checkpoint_id": "cp-2",
+            "node_id": "node-1",
+            "deleted": true,
+            "gc_deleted_blobs": 4,
+            "at_unix_ms": 100_900
+        }))
+        .expect("del ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/checkpoints/event", None, &del_ev)
+                .await
+                .status,
+            200
+        );
+        let wait_resp = waiter.await.expect("waiter join");
+        assert_eq!(wait_resp.status, 200);
+        let wait_json: serde_json::Value =
+            serde_json::from_slice(&wait_resp.body).expect("wait json");
+        assert_eq!(wait_json["deleted"], true);
+
+        // Subsequent GET returns 404.
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/sandboxes/sb-snap/checkpoints/cp-2?tenant=acme",
+                    None,
+                    b"",
+                )
+                .await
+                .status,
+            404
+        );
+
+        drop(server);
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn persistent_volumes_http_api_disk_quotas_exclusivity_and_gc_wakeup() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let store_path = std::env::temp_dir().join(format!(
+            "mabox-volumes-http-{}-{stamp}.db",
+            std::process::id()
+        ));
+        let mut config = super::ServerConfig::from_mode(false, None);
+        config.default_disk_size_mib = Some(512);
+        config.max_disk_size_mib = Some(2048);
+        config.max_tenant_disk_mib = Some(1536);
+        let server = Arc::new(
+            ControlServer::build_with_config(
+                store_path.clone(),
+                None,
+                None,
+                DatabaseSchema::Sqlite,
+                false,
+                config,
+            )
+            .expect("sqlite server"),
+        );
+
+        // Register a worker node so polling works.
+        let poll_reg = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-vol-1",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": 200_000
+        }))
+        .expect("poll json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_reg)
+                .await
+                .status,
+            200
+        );
+
+        // 1. Provision a 512 MiB persistent volume; ceiling > 2048 MiB rejected.
+        let over_ceiling = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "volume_id": "vol-huge",
+            "size_mib": 4096
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/volumes", None, &over_ceiling)
+                .await
+                .status,
+            400
+        );
+
+        let create_vol = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "volume_id": "vol-shared",
+            "size_mib": 512
+        }))
+        .expect("json");
+        let vol_resp = server
+            .dispatch_async("POST", "/v1/volumes", None, &create_vol)
+            .await;
+        assert_eq!(vol_resp.status, 201);
+        let vol_json: serde_json::Value = serde_json::from_slice(&vol_resp.body).expect("vol json");
+        assert_eq!(vol_json["status"], "available");
+        assert_eq!(vol_json["size_mib"], 512);
+
+        // 2. Create sandbox requesting 1024 MiB disk + RW mount of vol-shared ->
+        // total tenant disk = 512 (vol) + 1024 (sb) = 1536 == quota limit -> succeeds!
+        let create_sb1 = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-vol-1",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "disk_size_mib": 1024,
+                "renewal_window_ms": 30_000
+            },
+            "policy": {
+                "mounts": [{
+                    "name": "data",
+                    "source": "vol-shared",
+                    "mount_path": "/data",
+                    "read_only": false,
+                    "kind": "volume"
+                }]
+            },
+            "idempotency_key": "vol-sb1-create",
+            "now_unix_ms": 200_100
+        }))
+        .expect("json");
+        let sb1_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_sb1)
+            .await;
+        assert_eq!(sb1_resp.status, 200);
+        let sb1_json: serde_json::Value = serde_json::from_slice(&sb1_resp.body).expect("sb1");
+        assert_eq!(sb1_json["sandbox"]["policy"]["disk_size_mib"], 1024);
+        assert_eq!(
+            sb1_json["sandbox"]["policy"]["mounts"][0]["volume_size_mib"],
+            512
+        );
+
+        // 3. Another sandbox exceeding tenant disk quota (512 default) -> 400!
+        let create_quota_fail = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-quota-fail",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 30_000
+            },
+            "idempotency_key": "vol-quota-fail",
+            "now_unix_ms": 200_150
+        }))
+        .expect("json");
+        let quota_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_quota_fail)
+            .await;
+        assert_eq!(quota_resp.status, 400);
+        assert!(String::from_utf8_lossy(&quota_resp.body).contains("disk quota exceeded"));
+
+        // 4. Deleting attached volume -> 409 Conflict!
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/volumes/vol-shared?tenant=acme", None, b"")
+                .await
+                .status,
+            409
+        );
+
+        // 5. Explicit second attach on vol-shared while sb-vol-1 holds RW -> 409 Conflict!
+        let attach_conflict = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-other",
+            "mount_path": "/data",
+            "read_only": true
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/volumes/vol-shared/attach",
+                    None,
+                    &attach_conflict
+                )
+                .await
+                .status,
+            409
+        );
+
+        // 6. Worker reports synced digest, then sandbox stops -> auto-detach!
+        let sync_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "volume_id": "vol-shared",
+            "node_id": "node-vol-1",
+            "storage_digest": "d".repeat(64),
+            "deleted": false,
+            "at_unix_ms": 200_200
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/volumes/event", None, &sync_ev)
+                .await
+                .status,
+            200
+        );
+        let detach_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-vol-1"
+        }))
+        .expect("json");
+        let detach_resp = server
+            .dispatch_async("POST", "/v1/volumes/vol-shared/detach", None, &detach_body)
+            .await;
+        assert_eq!(detach_resp.status, 200);
+        // Stop sb-vol-1 via assign + destroy so sb-vol-1 no longer pins vol-shared.
+        let assign_sb1 = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-vol-1",
+            "node_id": "node-vol-1",
+            "expected_revision": 1,
+            "idempotency_key": "vol-sb1-assign"
+        }))
+        .expect("json");
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign_sb1)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+        let assign_json: serde_json::Value =
+            serde_json::from_slice(&assign_resp.body).expect("assign json");
+        let running_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-vol-1",
+            "event": {
+                "operation_id": assign_json["operation_id"],
+                "sandbox": "sb-vol-1",
+                "observed": "Running",
+                "generation": assign_json["generation"],
+                "fence_token": assign_json["fence_token"]
+            }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &running_ev)
+                .await
+                .status,
+            200
+        );
+        let destroy_sb1 = serde_json::to_vec(&serde_json::json!({
+            "op": "destroy",
+            "tenant": "acme",
+            "sandbox": "sb-vol-1",
+            "expected_revision": 3,
+            "idempotency_key": "vol-sb1-destroy"
+        }))
+        .expect("json");
+        let destroy_resp = server
+            .dispatch_async("POST", "/v1/command", None, &destroy_sb1)
+            .await;
+        assert_eq!(destroy_resp.status, 200);
+        let destroy_json: serde_json::Value =
+            serde_json::from_slice(&destroy_resp.body).expect("destroy json");
+        let stopped_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-vol-1",
+            "event": {
+                "operation_id": destroy_json["operation_id"],
+                "sandbox": "sb-vol-1",
+                "observed": "Stopped",
+                "generation": destroy_json["sandbox"]["runtime_generation"],
+                "fence_token": destroy_json["sandbox"]["fence_token"]
+            }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &stopped_ev)
+                .await
+                .status,
+            200
+        );
+
+        // 7. Now DELETE /v1/volumes/vol-shared -> 202 Deleting, poll returns volume_deletes,
+        // and POST /v1/volumes/event wakes ?wait_ms= waiters!
+        let del_resp = server
+            .dispatch_async("DELETE", "/v1/volumes/vol-shared?tenant=acme", None, b"")
+            .await;
+        assert_eq!(del_resp.status, 202);
+        let poll_after = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_reg)
+            .await;
+        assert_eq!(poll_after.status, 200);
+        let poll_json: serde_json::Value =
+            serde_json::from_slice(&poll_after.body).expect("poll json");
+        assert_eq!(poll_json["volume_deletes"][0]["volume_id"], "vol-shared");
+
+        let server_bg = Arc::clone(&server);
+        let waiter = tokio::spawn(async move {
+            server_bg
+                .dispatch_async(
+                    "GET",
+                    "/v1/volumes/vol-shared?tenant=acme&wait_ms=3000",
+                    None,
+                    b"",
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let del_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "volume_id": "vol-shared",
+            "node_id": "node-vol-1",
+            "deleted": true,
+            "at_unix_ms": 200_500
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/volumes/event", None, &del_ev)
+                .await
+                .status,
+            200
+        );
+        let wait_resp = waiter.await.expect("waiter");
+        assert_eq!(wait_resp.status, 200);
+        let wait_json: serde_json::Value =
+            serde_json::from_slice(&wait_resp.body).expect("wait json");
+        assert_eq!(wait_json["deleted"], true);
+
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/volumes/vol-shared?tenant=acme", None, b"")
+                .await
+                .status,
+            404
+        );
+
+        drop(server);
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test]
+    async fn control_server_version_and_two_phase_drain_wakes_long_poll_and_flips_readyz() {
+        let store_path = std::env::temp_dir().join(format!(
+            "mabox-control-drain-phase1-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&store_path);
+        let server = Arc::new(ControlServer::open_local_sqlite(&store_path).expect("open sqlite"));
+
+        let v_resp = server.dispatch_async("GET", "/v1/version", None, b"").await;
+        assert_eq!(v_resp.status, 200);
+        let v_json: serde_json::Value = serde_json::from_slice(&v_resp.body).expect("version json");
+        assert_eq!(
+            v_json["schema_version"],
+            serde_json::json!(crate::migrations::CURRENT_SCHEMA_VERSION)
+        );
+        assert_eq!(v_json["draining"], false);
+
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/readyz", None, b"")
+                .await
+                .status,
+            200
+        );
+
+        // Start a 5-second worker long-poll; begin_drain must wake it almost immediately.
+        let poll_server = Arc::clone(&server);
+        let poll_started = std::time::Instant::now();
+        let poll_task = tokio::spawn(async move {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "node_id": "drain-node-1",
+                "capacity_cpu": 4,
+                "capacity_memory_mib": 4096,
+                "now_unix_ms": 1_000,
+                "restarted": false,
+                "wait_ms": 5_000
+            }))
+            .expect("poll body");
+            poll_server
+                .dispatch_async("POST", "/v1/node/poll", None, &body)
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        server.begin_drain();
+
+        let poll_resp = poll_task.await.expect("poll task");
+        assert_eq!(poll_resp.status, 200);
+        assert!(
+            poll_started.elapsed() < std::time::Duration::from_secs(2),
+            "long-poll should wake immediately upon begin_drain"
+        );
+
+        // /healthz stays 200 while /readyz flips to 503 Draining.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/healthz", None, b"")
+                .await
+                .status,
+            200
+        );
+        let ready_drain = server.dispatch_async("GET", "/readyz", None, b"").await;
+        assert_eq!(ready_drain.status, 503);
+        let ready_json: serde_json::Value =
+            serde_json::from_slice(&ready_drain.body).expect("ready json");
+        assert_eq!(ready_json["draining"], true);
+
+        drop(server);
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn multi_tenant_api_keys_jwt_rbac_and_strict_tenant_scoping() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let store_path =
+            std::env::temp_dir().join(format!("mabox-auth-rbac-{}-{stamp}.db", std::process::id()));
+        let mut server = ControlServer::open_local_sqlite(&store_path).expect("sqlite server");
+        server.config.require_api_token = true;
+        server.config.api_token = Some("root-admin-secret".to_owned());
+        server.config.jwt = Some(crate::JwtConfig {
+            secret: "jwt-hmac-secret-0123456789".to_owned(),
+            issuer: Some("mabox-idp".to_owned()),
+            audience: Some("mabox-api".to_owned()),
+        });
+
+        let admin_auth = Some("Bearer root-admin-secret");
+
+        // 1. Unauthenticated access rejected on protected routes, /healthz stays open.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/healthz", None, b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas", None, b"")
+                .await
+                .status,
+            401
+        );
+
+        // 2. Admin mints tenant, builder, read_only keys for acme + tenant key for beta.
+        let create_key = |id: &str, tenant: &str, role: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "key_id": id,
+                "tenant": tenant,
+                "role": role,
+                "description": format!("{tenant}-{role}")
+            }))
+            .expect("json")
+        };
+        let acme_tenant_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/keys",
+                admin_auth,
+                &create_key("acme-t", "acme", "tenant"),
+            )
+            .await;
+        assert_eq!(acme_tenant_resp.status, 201);
+        let acme_tenant_json: serde_json::Value =
+            serde_json::from_slice(&acme_tenant_resp.body).expect("json");
+        let acme_tenant_tok = format!(
+            "Bearer {}",
+            acme_tenant_json["plaintext_token"].as_str().expect("token")
+        );
+        assert!(acme_tenant_tok.starts_with("Bearer mbx_acme-t."));
+
+        let acme_builder_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/keys",
+                admin_auth,
+                &create_key("acme-b", "acme", "builder"),
+            )
+            .await;
+        assert_eq!(acme_builder_resp.status, 201);
+        let acme_builder_tok = format!(
+            "Bearer {}",
+            serde_json::from_slice::<serde_json::Value>(&acme_builder_resp.body)
+                .expect("json")["plaintext_token"]
+                .as_str()
+                .expect("token")
+        );
+
+        let acme_ro_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/keys",
+                admin_auth,
+                &create_key("acme-ro", "acme", "readonly"),
+            )
+            .await;
+        assert_eq!(acme_ro_resp.status, 201);
+        let acme_ro_tok = format!(
+            "Bearer {}",
+            serde_json::from_slice::<serde_json::Value>(&acme_ro_resp.body)
+                .expect("json")["plaintext_token"]
+                .as_str()
+                .expect("token")
+        );
+
+        let beta_tenant_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/keys",
+                admin_auth,
+                &create_key("beta-t", "beta", "tenant"),
+            )
+            .await;
+        assert_eq!(beta_tenant_resp.status, 201);
+        let beta_tenant_tok = format!(
+            "Bearer {}",
+            serde_json::from_slice::<serde_json::Value>(&beta_tenant_resp.body)
+                .expect("json")["plaintext_token"]
+                .as_str()
+                .expect("token")
+        );
+
+        // Listing keys never exposes key_hash or plaintext_token.
+        let list_keys = server
+            .dispatch_async("GET", "/v1/keys", admin_auth, b"")
+            .await;
+        assert_eq!(list_keys.status, 200);
+        let list_keys_text = String::from_utf8_lossy(&list_keys.body);
+        assert!(!list_keys_text.contains("key_hash"));
+        assert!(!list_keys_text.contains("plaintext_token"));
+
+        // 3. Tenant role: can create sandbox/volume in own tenant, auto-binds omitted tenant,
+        //    and fails closed with 403 on cross-tenant or admin routes.
+        let vol_omitted_tenant = serde_json::to_vec(&serde_json::json!({
+            "volume_id": "vol-acme-1",
+            "size_mib": 128
+        }))
+        .expect("json");
+        let vol_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/volumes",
+                Some(&acme_tenant_tok),
+                &vol_omitted_tenant,
+            )
+            .await;
+        assert_eq!(vol_resp.status, 201);
+        let vol_json: serde_json::Value = serde_json::from_slice(&vol_resp.body).expect("json");
+        assert_eq!(vol_json["tenant"], "acme");
+
+        // Cross-tenant volume creation -> 403 Forbidden.
+        let vol_cross = serde_json::to_vec(&serde_json::json!({
+            "tenant": "beta",
+            "volume_id": "vol-evil",
+            "size_mib": 128
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/volumes", Some(&acme_tenant_tok), &vol_cross)
+                .await
+                .status,
+            403
+        );
+        // Admin-only routes -> 403 Forbidden for tenant key.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/state", Some(&acme_tenant_tok), b"")
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/keys", Some(&acme_tenant_tok), b"")
+                .await
+                .status,
+            403
+        );
+
+        // Create a beta sandbox; acme must get 403 on its route and operation ID!
+        let beta_create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "beta",
+            "sandbox": "sb-beta-secret",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 1000
+            },
+            "idempotency_key": "beta-create-1",
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        let beta_sb_resp = server
+            .dispatch_async("POST", "/v1/command", Some(&beta_tenant_tok), &beta_create)
+            .await;
+        assert_eq!(beta_sb_resp.status, 200);
+        let beta_op_id = serde_json::from_slice::<serde_json::Value>(&beta_sb_resp.body)
+            .expect("json")["operation_id"]
+            .as_str()
+            .expect("op")
+            .to_owned();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/ingress/route/sb-beta-secret",
+                    Some(&acme_tenant_tok),
+                    b"",
+                )
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    &format!("/v1/operation/{beta_op_id}"),
+                    Some(&acme_tenant_tok),
+                    b"",
+                )
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    &format!("/v1/operation/{beta_op_id}"),
+                    Some(&beta_tenant_tok),
+                    b"",
+                )
+                .await
+                .status,
+            200
+        );
+
+        // 4. Builder role: templates allowed in acme, sandbox/volume mutations rejected (403).
+        let tmpl_req = serde_json::to_vec(&serde_json::json!({
+            "template_id": "py-builder-1",
+            "build": false,
+            "rootfs_digest": "a".repeat(64),
+            "spec": { "base_image": "alpine:3.20" }
+        }))
+        .expect("json");
+        let tmpl_resp = server
+            .dispatch_async("POST", "/v1/templates", Some(&acme_builder_tok), &tmpl_req)
+            .await;
+        assert_eq!(tmpl_resp.status, 200);
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/volumes",
+                    Some(&acme_builder_tok),
+                    &vol_omitted_tenant
+                )
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas", Some(&acme_builder_tok), b"")
+                .await
+                .status,
+            200
+        );
+
+        // 5. ReadOnly role: GET and op="get" succeed; mutations fail with 403.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/volumes", Some(&acme_ro_tok), b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/volumes?tenant=beta", Some(&acme_ro_tok), b"")
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/volumes",
+                    Some(&acme_ro_tok),
+                    &vol_omitted_tenant
+                )
+                .await
+                .status,
+            403
+        );
+
+        // 6. HS256 JWT authentication honors claims, issuer, audience, and tenant binding.
+        let now_s = super::unix_now_ms() / 1_000;
+        let jwt_acme = crate::sign_jwt_hs256(
+            "jwt-hmac-secret-0123456789",
+            &crate::JwtClaims {
+                sub: "user-alice".to_owned(),
+                role: crate::Role::Tenant,
+                tenant: Some("acme".to_owned()),
+                exp: now_s + 600,
+                nbf: None,
+                iss: Some("mabox-idp".to_owned()),
+                aud: Some("mabox-api".to_owned()),
+            },
+        )
+        .expect("sign jwt");
+        let jwt_auth = format!("Bearer {jwt_acme}");
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas?tenant=acme", Some(&jwt_auth), b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas?tenant=beta", Some(&jwt_auth), b"")
+                .await
+                .status,
+            403
+        );
+
+        // 7. Revoking an API key immediately invalidates it (401).
+        let revoke = server
+            .dispatch_async("DELETE", "/v1/keys/acme-t", admin_auth, b"")
+            .await;
+        assert_eq!(revoke.status, 200);
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/volumes", Some(&acme_tenant_tok), b"")
+                .await
+                .status,
+            401
+        );
+
+        drop(server);
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn per_tenant_rate_limiting_and_multi_resource_quotas() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let store_path =
+            std::env::temp_dir().join(format!("mabox-quotas-rl-{}-{stamp}.db", std::process::id()));
+        let mut server = ControlServer::open_local_sqlite(&store_path).expect("sqlite server");
+        server.config.max_concurrent_builds_per_tenant = Some(1);
+        server.config.max_storage_bytes_per_tenant = Some(128 * 1024 * 1024);
+        server.config.max_egress_bytes_per_tenant = Some(10_000);
+        server.config.egress_quota_window_ms = 3_600_000;
+
+        // 1. Concurrent template build quota: 1st build queued (202), 2nd rejected (429);
+        //    another tenant (beta) still succeeds independently.
+        let build_req = |tenant: &str, id: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "tenant": tenant,
+                "template_id": id,
+                "build": true,
+                "spec": { "base_image": "alpine:3.20" }
+            }))
+            .expect("json")
+        };
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &build_req("acme", "b1"))
+                .await
+                .status,
+            202
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &build_req("acme", "b2"))
+                .await
+                .status,
+            429
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &build_req("beta", "b1"))
+                .await
+                .status,
+            202
+        );
+
+        // 2. Storage bytes quota: 64 MiB succeeds (201); +128 MiB exceeds 128 MiB ceiling (429).
+        let vol1 = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "volume_id": "v1",
+            "size_mib": 64
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/volumes", None, &vol1)
+                .await
+                .status,
+            201
+        );
+        let vol2 = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "volume_id": "v2",
+            "size_mib": 128
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/volumes", None, &vol2)
+                .await
+                .status,
+            429
+        );
+
+        // 3. GET /v1/quotas reports live usage + configured limits.
+        let quotas_resp = server
+            .dispatch_async("GET", "/v1/quotas?tenant=acme", None, b"")
+            .await;
+        assert_eq!(quotas_resp.status, 200);
+        let quotas_json: serde_json::Value =
+            serde_json::from_slice(&quotas_resp.body).expect("quotas json");
+        assert_eq!(quotas_json["tenant"], "acme");
+        assert_eq!(quotas_json["usage"]["concurrent_builds"], 1);
+        assert_eq!(quotas_json["usage"]["storage_bytes"], 64 * 1024 * 1024);
+        assert_eq!(quotas_json["limits"]["max_concurrent_builds"], 1);
+        assert_eq!(
+            quotas_json["limits"]["max_storage_bytes"],
+            128 * 1024 * 1024
+        );
+        assert_eq!(quotas_json["limits"]["max_egress_bytes"], 10_000);
+
+        // 4. Egress bytes quota: once telemetry records >= 10_000 bytes in the rolling window,
+        //    sandbox creation for acme returns 429 while beta succeeds.
+        let now_ms = super::unix_now_ms();
+        server
+            .repo
+            .record_audit(
+                "acme",
+                "sb-old",
+                crate::METERING_TELEMETRY_ACTION,
+                "node-agent",
+                now_ms.saturating_sub(1_000),
+                None,
+                &serde_json::json!({ "proxy_egress_bytes": 12_000 }),
+            )
+            .await
+            .expect("record egress telemetry");
+        let create_sb = |tenant: &str, sb: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": tenant,
+                "sandbox": sb,
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 1,
+                    "memory_mib": 256,
+                    "renewal_window_ms": 1000
+                },
+                "idempotency_key": format!("k-{tenant}-{sb}"),
+                "now_unix_ms": now_ms
+            }))
+            .expect("json")
+        };
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/command",
+                    None,
+                    &create_sb("acme", "sb-egress-blocked")
+                )
+                .await
+                .status,
+            429
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/command",
+                    None,
+                    &create_sb("beta", "sb-egress-ok")
+                )
+                .await
+                .status,
+            200
+        );
+
+        // 5. Lock-free per-tenant API token bucket rate limiting (burst=2, rps=1).
+        server.config.tenant_rate_limit_rps = Some(1);
+        server.config.tenant_rate_limit_burst = Some(2);
+        server.runtime = Arc::new(super::ServerRuntime::from_config(&server.config));
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas?tenant=acme", None, b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas?tenant=acme", None, b"")
+                .await
+                .status,
+            200
+        );
+        let limited = server
+            .dispatch_async("GET", "/v1/quotas?tenant=acme", None, b"")
+            .await;
+        assert_eq!(limited.status, 429);
+        assert!(limited.retry_after_secs.is_some());
+        // Separate tenant bucket is unaffected!
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas?tenant=beta", None, b"")
+                .await
+                .status,
+            200
+        );
+
+        drop(server);
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn native_rustls_https_and_mtls_server_with_cn_binding() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("mabox-http-mtls-{}-{stamp}", std::process::id()));
+        let pki = crate::tls::test_pki::generate(&dir, "worker-mtls-1");
+        let store_path = dir.join("control.db");
+
+        let mut server = ControlServer::open_local_sqlite(&store_path).expect("sqlite server");
+        server.config.require_api_token = true;
+        server.config.api_token = Some("admin-tok".to_owned());
+        server.config.node_require_mtls = true;
+        server.config.node_bind_cert_cn = true;
+        let tls_opts = crate::TlsServerOptions {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+            client_ca_file: Some(pki.ca_cert_path.clone()),
+            allow_unauthenticated_clients: false,
+        };
+        let server = Arc::new(server);
+
+        // Plaintext/non-mTLS dispatch to /v1/node/poll must fail with 401 when node_require_mtls=true.
+        let poll_valid = serde_json::to_vec(&serde_json::json!({
+            "node_id": "worker-mtls-1",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/node/poll",
+                    Some("Bearer admin-tok"),
+                    &poll_valid
+                )
+                .await
+                .status,
+            401
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let srv_handle = tokio::spawn(super::serve_on_listener_with_tls(
+            Arc::clone(&server),
+            listener,
+            Some(tls_opts),
+            rx,
+        ));
+        let endpoint =
+            crate::http_client::HttpEndpoint::parse(&format!("https://localhost:{}", addr.port()))
+                .expect("parse https endpoint");
+        let timeout = std::time::Duration::from_secs(5);
+
+        // 1. CA-signed worker cert matching CN="worker-mtls-1" authenticates /v1/node/poll
+        //    without needing a Bearer token!
+        let valid_client_tls = crate::TlsClientOptions {
+            ca_file: Some(pki.ca_cert_path.clone()),
+            client_cert_file: Some(pki.client_cert_path.clone()),
+            client_key_file: Some(pki.client_key_path.clone()),
+        };
+        let ep1 = endpoint.clone();
+        let tls1 = valid_client_tls.clone();
+        let body1 = poll_valid.clone();
+        let (status1, _body1) = tokio::task::spawn_blocking(move || {
+            crate::http_client::request_with_headers_and_tls(
+                &ep1,
+                None,
+                &[],
+                "POST",
+                "/v1/node/poll",
+                Some(&body1),
+                timeout,
+                &tls1,
+            )
+        })
+        .await
+        .expect("join")
+        .expect("valid mTLS request");
+        assert_eq!(status1, 200);
+
+        // 2. Same CA-signed cert trying to spoof a different node_id is rejected with 403!
+        let poll_spoof = serde_json::to_vec(&serde_json::json!({
+            "node_id": "worker-spoofed",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": 1_001
+        }))
+        .expect("json");
+        let ep2 = endpoint.clone();
+        let tls2 = valid_client_tls;
+        let (status2, _body2) = tokio::task::spawn_blocking(move || {
+            crate::http_client::request_with_headers_and_tls(
+                &ep2,
+                None,
+                &[],
+                "POST",
+                "/v1/node/poll",
+                Some(&poll_spoof),
+                timeout,
+                &tls2,
+            )
+        })
+        .await
+        .expect("join")
+        .expect("spoofed CN HTTP response");
+        assert_eq!(status2, 403);
+
+        // 3. Rogue CA client cert fails TLS handshake before any HTTP request is accepted.
+        let rogue_client_tls = crate::TlsClientOptions {
+            ca_file: Some(pki.ca_cert_path.clone()),
+            client_cert_file: Some(pki.rogue_client_cert_path.clone()),
+            client_key_file: Some(pki.rogue_client_key_path.clone()),
+        };
+        let ep3 = endpoint;
+        let rogue_res = tokio::task::spawn_blocking(move || {
+            crate::http_client::request_with_headers_and_tls(
+                &ep3,
+                None,
+                &[],
+                "POST",
+                "/v1/node/poll",
+                Some(&poll_valid),
+                timeout,
+                &rogue_client_tls,
+            )
+        })
+        .await
+        .expect("join");
+        assert!(
+            rogue_res.is_err(),
+            "rogue client cert must fail mTLS handshake"
+        );
+
+        let _ = tx.send(true);
+        let _ = srv_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn template_builder_affinity_and_auto_restore_route_to_warm_node() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let state_path = std::env::temp_dir().join(format!(
+            "mabox-affinity-http-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let lsm_dir = super::derive_lsm_dir(&state_path);
+        let mut config = super::ServerConfig::from_mode(false, None);
+        config.scheduler_strategy = crate::SchedulerStrategy::LeastLoaded;
+        let server = ControlServer::build_with_config(
+            state_path,
+            Some(lsm_dir.clone()),
+            None,
+            DatabaseSchema::Lsm,
+            false,
+            config,
+        )
+        .expect("lsm control server");
+
+        let now = super::unix_now_ms();
+        // Register two nodes: node-cold has MORE headroom than node-builder, so
+        // cold LeastLoaded would normally choose node-cold.
+        let poll_builder = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-builder",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 8192,
+            "physical_cpu": 4,
+            "physical_memory_mib": 8192,
+            "host_memory_used_pct": 25,
+            "now_unix_ms": now
+        }))
+        .expect("json");
+        let poll_cold = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-cold",
+            "capacity_cpu": 16,
+            "capacity_memory_mib": 32768,
+            "physical_cpu": 16,
+            "physical_memory_mib": 32768,
+            "host_memory_used_pct": 5,
+            "now_unix_ms": now
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_builder)
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_cold)
+                .await
+                .status,
+            200
+        );
+
+        // Enqueue a template build, let node-builder claim & report Ready.
+        let create_tmpl = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-aff",
+            "template_id": "py-data",
+            "build": true,
+            "spec": { "base_image": "python:3.12-slim", "vcpu_count": 1, "memory_mib": 512 }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &create_tmpl)
+                .await
+                .status,
+            202
+        );
+        let claim_resp = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_builder)
+            .await;
+        assert_eq!(claim_resp.status, 200);
+        let claim_json: serde_json::Value =
+            serde_json::from_slice(&claim_resp.body).expect("claim json");
+        assert_eq!(
+            claim_json["template_builds"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        let digest_hex = "b".repeat(64);
+        let tmpl_event = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-aff",
+            "template_id": "py-data",
+            "version": 1,
+            "node_id": "node-builder",
+            "status": "ready",
+            "rootfs_digest": digest_hex,
+            "golden_snapshot": {
+                "source_sandbox": "tmpl-py-data-v1",
+                "checkpoint_id": "golden-v1"
+            },
+            "at_unix_ms": now + 100
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates/event", None, &tmpl_event)
+                .await
+                .status,
+            200
+        );
+
+        // Immediately create + assign("auto") from `py-data` BEFORE any new worker poll:
+        // optimistic builder affinity MUST route to node-builder over emptier node-cold!
+        let create_sb = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-aff",
+            "sandbox": "sb-warm-1",
+            "template": "py-data",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 512,
+                "lease_ttl_ms": 60000,
+                "renewal_window_ms": 30000
+            },
+            "idempotency_key": "create-warm-1",
+            "now_unix_ms": now + 200
+        }))
+        .expect("json");
+        let created_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_sb)
+            .await;
+        assert_eq!(created_resp.status, 200);
+        let created_json: serde_json::Value =
+            serde_json::from_slice(&created_resp.body).expect("created");
+        let rev = created_json["sandbox"]["revision"].as_u64().expect("rev");
+
+        let assign_sb = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-aff",
+            "sandbox": "sb-warm-1",
+            "node_id": "auto",
+            "expected_revision": rev,
+            "idempotency_key": "assign-warm-1"
+        }))
+        .expect("json");
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign_sb)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+        let get_sb = serde_json::to_vec(&serde_json::json!({
+            "op": "get",
+            "tenant": "t-aff",
+            "sandbox": "sb-warm-1"
+        }))
+        .expect("json");
+        let get_resp = server
+            .dispatch_async("POST", "/v1/command", None, &get_sb)
+            .await;
+        assert_eq!(get_resp.status, 200);
+        let get_json: serde_json::Value = serde_json::from_slice(&get_resp.body).expect("get");
+        assert_eq!(get_json["assigned_node"], "node-builder");
+
+        // /v1/schedule with preferred_artifacts also routes to node-builder, while
+        // a cold artifact routes to emptier node-cold.
+        let sched_warm = serde_json::to_vec(&serde_json::json!({
+            "vcpu_count": 1,
+            "memory_mib": 512,
+            "preferred_artifacts": ["cp:tmpl-py-data-v1/golden-v1"],
+            "now_unix_ms": now + 250
+        }))
+        .expect("json");
+        let sched_warm_resp = server
+            .dispatch_async("POST", "/v1/schedule", None, &sched_warm)
+            .await;
+        assert_eq!(sched_warm_resp.status, 200);
+        let sched_warm_json: serde_json::Value =
+            serde_json::from_slice(&sched_warm_resp.body).expect("sched warm");
+        assert_eq!(sched_warm_json["node"]["id"], "node-builder");
+
+        let sched_cold = serde_json::to_vec(&serde_json::json!({
+            "vcpu_count": 1,
+            "memory_mib": 512,
+            "preferred_artifacts": ["cp:other-template/v1"],
+            "now_unix_ms": now + 250
+        }))
+        .expect("json");
+        let sched_cold_resp = server
+            .dispatch_async("POST", "/v1/schedule", None, &sched_cold)
+            .await;
+        assert_eq!(sched_cold_resp.status, 200);
+        let sched_cold_json: serde_json::Value =
+            serde_json::from_slice(&sched_cold_resp.body).expect("sched cold");
+        assert_eq!(sched_cold_json["node"]["id"], "node-cold");
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&lsm_dir);
     }
 }

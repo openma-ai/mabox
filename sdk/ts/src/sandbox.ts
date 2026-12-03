@@ -8,12 +8,22 @@ import {
 } from "./exec.ts";
 import { SandboxFS, type DirEntry, type PathStat } from "./fs.ts";
 import {
+  Mount,
   buildPolicyWire,
   type MountConfig,
   type NetworkPolicyWire,
   type SandboxPolicyWire,
   type SecretConfig,
 } from "./policy.ts";
+import type {
+  ControlVersionView,
+  NodeCapacityView,
+  ReleaseManifest,
+  RolloutPromoteResult,
+  RolloutRecord,
+  RolloutRollbackResult,
+  StartRolloutOptions,
+} from "./release.ts";
 
 export interface RuntimeProfileView {
   name: string;
@@ -22,8 +32,10 @@ export interface RuntimeProfileView {
   kernel_ref?: string;
   default_vcpu_count: number;
   default_memory_mib: number;
+  default_disk_size_mib?: number;
   max_vcpu_count?: number;
   max_memory_mib?: number;
+  max_disk_size_mib?: number;
   default_hard_ttl_ms?: number;
   default_autopause_idle_ttl_ms?: number;
   track_dirty_pages: boolean;
@@ -66,6 +78,103 @@ export interface AuditEventView {
   sandbox: string;
   action: string;
   detail: string;
+}
+
+export type CheckpointStatus = "active" | "deleting";
+
+export interface CheckpointRecordView {
+  tenant: string;
+  sandbox: string;
+  checkpoint_id: string;
+  status: CheckpointStatus;
+  pool?: string;
+  node_id?: string | null;
+  storage_bytes?: number | null;
+  created_unix_ms: number;
+  deleted_unix_ms?: number | null;
+  error?: string | null;
+}
+
+export interface DeleteCheckpointResult {
+  deleted: boolean;
+  status: "deleted" | "deleting";
+  checkpoint: CheckpointRecordView;
+}
+
+export type VolumeStatus = "available" | "attached" | "deleting";
+
+export interface VolumeAttachmentView {
+  sandbox: string;
+  mount_path: string;
+  read_only: boolean;
+  attached_unix_ms: number;
+}
+
+export interface VolumeRecordView {
+  tenant: string;
+  volume_id: string;
+  size_mib: number;
+  pool?: string;
+  status: VolumeStatus;
+  storage_digest?: string | null;
+  attachments?: VolumeAttachmentView[];
+  created_unix_ms: number;
+  updated_unix_ms: number;
+  error?: string | null;
+}
+
+export interface DeleteVolumeResult {
+  deleted: boolean;
+  status: "deleted" | "deleting";
+  volume: VolumeRecordView;
+}
+
+export type ApiKeyRole = "admin" | "tenant" | "builder" | "read_only";
+
+export interface ApiKeyRecordView {
+  key_id: string;
+  tenant: string;
+  role: ApiKeyRole;
+  key_prefix: string;
+  description: string;
+  created_unix_ms: number;
+  expires_at_unix_ms?: number | null;
+  revoked: boolean;
+}
+
+export interface CreatedApiKeyView {
+  key: ApiKeyRecordView;
+  plaintext_token: string;
+}
+
+export interface RevokedApiKeyView {
+  revoked: boolean;
+  key: ApiKeyRecordView;
+}
+
+export interface TenantQuotaLimitsView {
+  max_sandboxes?: number | null;
+  max_disk_mib?: number | null;
+  max_concurrent_builds?: number | null;
+  max_storage_bytes?: number | null;
+  max_egress_bytes?: number | null;
+  egress_window_ms: number;
+  rate_limit_rps?: number | null;
+  rate_limit_burst?: number | null;
+}
+
+export interface TenantQuotaUsageView {
+  active_sandboxes: number;
+  allocated_disk_mib: number;
+  concurrent_builds: number;
+  storage_bytes: number;
+  egress_bytes: number;
+}
+
+export interface TenantQuotaView {
+  tenant: string;
+  limits: TenantQuotaLimitsView;
+  usage: TenantQuotaUsageView;
 }
 
 export interface SandboxUsage {
@@ -248,6 +357,8 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   sandboxId?: string;
   /** Optional target worker node ID; auto-selected from healthy registered nodes if omitted. */
   nodeId?: string;
+  /** Dynamic OCI template ID or alias (resolves `cas://` rootfs & Golden Snapshot while keeping runtime `policy` isolated). */
+  template?: string;
   /** Rootfs artifact path (default `"/rootfs.ext4"`). */
   imageRef?: string;
   /** Workload trimming profile name (e.g. `"micro-tool"`, `"coding-agent"`, `"browser-agent"`). */
@@ -256,6 +367,8 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   pool?: string;
   vcpuCount?: number;
   memoryMib?: number;
+  /** Requested per-sandbox writable rootfs size in MiB (`64..=1_048_576`). */
+  diskSizeMib?: number;
   hardTtlMs?: number;
   leaseTtlMs?: number;
   renewalWindowMs?: number;
@@ -278,10 +391,21 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
 export interface ForkOptions {
   /** Optional explicit child sandbox ID; auto-generated if omitted. */
   sandboxId?: string;
+  /** Optional explicit historical checkpoint ID to fork from (defaults to handle/latest checkpoint). */
+  checkpointId?: string;
   /** Optional target worker node ID; defaults to the parent's assigned node. */
   nodeId?: string;
   /** Optional child tenant; defaults to parent tenant. */
   tenant?: string;
+  /** Optional policy override decoupled from parent sandbox (e.g. fresh egress allowlists, secrets, or mounts). */
+  policyOverride?: {
+    profile?: string;
+    pool?: string;
+    network?: NetworkPolicyWire;
+    secrets?: Record<string, SecretConfig>;
+    mounts?: Record<string, MountConfig>;
+    autopause?: { enabled: boolean; idleTtlMs: number; gracePeriodMs?: number };
+  };
   /** Maximum time to wait for forked child to become `Running` (default 30_000 ms). */
   readyTimeoutMs?: number;
 }
@@ -415,7 +539,7 @@ export class MaboxClient {
     return headers;
   }
 
-  async request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  async request<T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
     const response = await fetch(`${this.endpoint}${path}`, {
       method,
       headers: this.#headers(),
@@ -739,6 +863,137 @@ export class MaboxClient {
     return res.edges;
   }
 
+  /** Fetches control-plane release, schema, protocol range, and drain status (`GET /v1/version`). */
+  async getVersion(): Promise<ControlVersionView> {
+    return this.request<ControlVersionView>("GET", "/v1/version");
+  }
+
+  /** Lists all worker nodes with lifecycle state, release, compat classes, and capacity. */
+  async listNodes(): Promise<NodeCapacityView[]> {
+    const res = await this.request<{ nodes: NodeCapacityView[] }>("GET", "/v1/nodes");
+    return res.nodes;
+  }
+
+  /** Cordons a worker node so no new sandboxes schedule onto it. */
+  async cordonNode(nodeId: string, reason?: string): Promise<NodeCapacityView> {
+    return this.request<NodeCapacityView>(
+      "POST",
+      `/v1/nodes/${encodeURIComponent(nodeId)}/cordon`,
+      reason !== undefined ? { reason } : {},
+    );
+  }
+
+  /** Returns a cordoned or draining worker node to active scheduling. */
+  async uncordonNode(nodeId: string): Promise<NodeCapacityView> {
+    return this.request<NodeCapacityView>(
+      "POST",
+      `/v1/nodes/${encodeURIComponent(nodeId)}/uncordon`,
+      {},
+    );
+  }
+
+  /** Transitions a worker node to `Draining` and plans disruption-aware migrations. */
+  async drainNode(
+    nodeId: string,
+    options?: { reason?: string; deadlineMs?: number; maxMigrations?: number; dryRun?: boolean },
+  ): Promise<{ node: NodeCapacityView; drain_report: RebalanceExecutionReport }> {
+    return this.request<{ node: NodeCapacityView; drain_report: RebalanceExecutionReport }>(
+      "POST",
+      `/v1/nodes/${encodeURIComponent(nodeId)}/drain`,
+      {
+        ...(options?.reason !== undefined ? { reason: options.reason } : {}),
+        ...(options?.deadlineMs !== undefined ? { deadline_ms: options.deadlineMs } : {}),
+        ...(options?.maxMigrations !== undefined ? { max_migrations: options.maxMigrations } : {}),
+        ...(options?.dryRun !== undefined ? { dry_run: options.dryRun } : {}),
+      },
+    );
+  }
+
+  /** Registers an immutable `ReleaseManifest` bundle (`POST /v1/releases`). */
+  async registerRelease(manifest: ReleaseManifest): Promise<ReleaseManifest> {
+    return this.request<ReleaseManifest>("POST", "/v1/releases", manifest);
+  }
+
+  /** Lists registered releases newest first (`GET /v1/releases`). */
+  async listReleases(): Promise<ReleaseManifest[]> {
+    const res = await this.request<{ releases: ReleaseManifest[] }>("GET", "/v1/releases");
+    return res.releases;
+  }
+
+  /** Inspects a single release manifest (`GET /v1/releases/{release_id}`). */
+  async getRelease(releaseId: string): Promise<ReleaseManifest> {
+    return this.request<ReleaseManifest>("GET", `/v1/releases/${encodeURIComponent(releaseId)}`);
+  }
+
+  /** Starts a progressive multi-plane rollout (`POST /v1/rollouts`). */
+  async startRollout(options: StartRolloutOptions): Promise<RolloutRecord> {
+    return this.request<RolloutRecord>("POST", "/v1/rollouts", {
+      ...(options.rolloutId !== undefined ? { rollout_id: options.rolloutId } : {}),
+      pool: options.pool ?? "default",
+      ...(options.fromReleaseId !== undefined ? { from_release_id: options.fromReleaseId } : {}),
+      target_release_id: options.targetReleaseId,
+      ...(options.strategy !== undefined ? { strategy: options.strategy } : {}),
+      ...(options.waves !== undefined ? { waves: options.waves } : {}),
+      ...(options.bakeWindowSecs !== undefined ? { bake_window_secs: options.bakeWindowSecs } : {}),
+      ...(options.sloGuardrails !== undefined ? { slo_guardrails: options.sloGuardrails } : {}),
+      ...(options.autoPromote !== undefined ? { auto_promote: options.autoPromote } : {}),
+      ...(options.autoRollback !== undefined ? { auto_rollback: options.autoRollback } : {}),
+      ...(options.maxSurge !== undefined ? { max_surge: options.maxSurge } : {}),
+      ...(options.drainDeadlineMs !== undefined ? { drain_deadline_ms: options.drainDeadlineMs } : {}),
+    });
+  }
+
+  /** Lists rollouts, optionally filtered by pool (`GET /v1/rollouts`). */
+  async listRollouts(pool?: string): Promise<RolloutRecord[]> {
+    const qs = pool ? `?pool=${encodeURIComponent(pool)}` : "";
+    const res = await this.request<{ rollouts: RolloutRecord[] }>("GET", `/v1/rollouts${qs}`);
+    return res.rollouts;
+  }
+
+  /** Fetches live rollout state including freshly evaluated cohort SLO metrics. */
+  async getRollout(rolloutId: string): Promise<RolloutRecord> {
+    return this.request<RolloutRecord>("GET", `/v1/rollouts/${encodeURIComponent(rolloutId)}`);
+  }
+
+  /** Evaluates SLO & Golden Snapshot gates and advances to the next rollout phase/wave. */
+  async promoteRollout(
+    rolloutId: string,
+    options?: { force?: boolean },
+  ): Promise<RolloutPromoteResult> {
+    return this.request<RolloutPromoteResult>(
+      "POST",
+      `/v1/rollouts/${encodeURIComponent(rolloutId)}/promote`,
+      { force: Boolean(options?.force) },
+    );
+  }
+
+  /** Pauses a running rollout (`POST /v1/rollouts/{rollout_id}/pause`). */
+  async pauseRollout(rolloutId: string): Promise<RolloutRecord> {
+    return this.request<RolloutRecord>(
+      "POST",
+      `/v1/rollouts/${encodeURIComponent(rolloutId)}/pause`,
+      {},
+    );
+  }
+
+  /** Resumes a paused rollout (`POST /v1/rollouts/{rollout_id}/resume`). */
+  async resumeRollout(rolloutId: string): Promise<RolloutRecord> {
+    return this.request<RolloutRecord>(
+      "POST",
+      `/v1/rollouts/${encodeURIComponent(rolloutId)}/resume`,
+      {},
+    );
+  }
+
+  /** Triggers `<10s` instant rollback (`POST /v1/rollouts/{rollout_id}/rollback`). */
+  async rollbackRollout(rolloutId: string, reason?: string): Promise<RolloutRollbackResult> {
+    return this.request<RolloutRollbackResult>(
+      "POST",
+      `/v1/rollouts/${encodeURIComponent(rolloutId)}/rollback`,
+      reason !== undefined ? { reason } : {},
+    );
+  }
+
   /**
    * Mints a short-lived `scope="agent"` HMAC token strictly scoped to
    * `/_mabox/agent/{sandbox}/*` data-plane endpoints (rejected on browser preview subdomains).
@@ -755,6 +1010,283 @@ export class MaboxClient {
       payload.ttl_secs = options.ttlSecs;
     }
     return this.request<AgentTokenView>("POST", "/v1/sandboxes/agent-token", payload);
+  }
+
+  /** Lists durable checkpoints for a tenant, optionally filtered to one sandbox. */
+  async listCheckpoints(options?: {
+    tenant?: string;
+    sandbox?: string;
+  }): Promise<CheckpointRecordView[]> {
+    const tenant = options?.tenant ?? this.tenant;
+    const qs = new URLSearchParams({ tenant });
+    const path = options?.sandbox
+      ? `/v1/sandboxes/${encodeURIComponent(options.sandbox)}/checkpoints?${qs.toString()}`
+      : `/v1/checkpoints?${qs.toString()}`;
+    const res = await this.request<{ checkpoints: CheckpointRecordView[] }>("GET", path);
+    return res.checkpoints;
+  }
+
+  /** Fetches one durable checkpoint record by `(sandboxId, checkpointId)`. */
+  async getCheckpoint(
+    sandboxId: string,
+    checkpointId: string,
+    options?: { tenant?: string; waitMs?: number },
+  ): Promise<CheckpointRecordView> {
+    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
+    if (options?.waitMs !== undefined && options.waitMs > 0) {
+      params.set("wait_ms", String(options.waitMs));
+    }
+    return this.request<CheckpointRecordView>(
+      "GET",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints/${encodeURIComponent(checkpointId)}?${params.toString()}`,
+    );
+  }
+
+  /**
+   * Deletes an unpinned checkpoint and triggers worker manifest removal + CAS GC reclaim.
+   * Rejects with `MaboxApiError(409)` when pinned by an active sandbox, template, or in-flight restore.
+   */
+  async deleteCheckpoint(
+    sandboxId: string,
+    checkpointId: string,
+    options?: { tenant?: string; waitMs?: number },
+  ): Promise<DeleteCheckpointResult> {
+    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
+    if (options?.waitMs !== undefined && options.waitMs > 0) {
+      params.set("wait_ms", String(options.waitMs));
+    }
+    return this.request<DeleteCheckpointResult>(
+      "DELETE",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints/${encodeURIComponent(checkpointId)}?${params.toString()}`,
+    );
+  }
+
+  /** Provisions a durable persistent volume (`POST /v1/volumes`). */
+  async createVolume(
+    volumeId: string,
+    sizeMib: number,
+    options?: { tenant?: string; pool?: string },
+  ): Promise<VolumeRecordView> {
+    const payload: Record<string, unknown> = {
+      tenant: options?.tenant ?? this.tenant,
+      volume_id: volumeId,
+      size_mib: sizeMib,
+    };
+    if (options?.pool) {
+      payload.pool = options.pool;
+    }
+    return this.request<VolumeRecordView>("POST", "/v1/volumes", payload);
+  }
+
+  /** Lists persistent volumes for a tenant (`GET /v1/volumes`). */
+  async listVolumes(options?: { tenant?: string }): Promise<VolumeRecordView[]> {
+    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
+    const res = await this.request<{ volumes: VolumeRecordView[] }>(
+      "GET",
+      `/v1/volumes?${params.toString()}`,
+    );
+    return res.volumes;
+  }
+
+  /** Inspects one persistent volume (`GET /v1/volumes/{volumeId}`). */
+  async getVolume(
+    volumeId: string,
+    options?: { tenant?: string; waitMs?: number },
+  ): Promise<VolumeRecordView> {
+    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
+    if (options?.waitMs !== undefined && options.waitMs > 0) {
+      params.set("wait_ms", String(options.waitMs));
+    }
+    return this.request<VolumeRecordView>(
+      "GET",
+      `/v1/volumes/${encodeURIComponent(volumeId)}?${params.toString()}`,
+    );
+  }
+
+  /** Attaches a persistent volume to a sandbox (`POST /v1/volumes/{volumeId}/attach`). */
+  async attachVolume(
+    volumeId: string,
+    sandboxId: string,
+    mountPath: string,
+    options?: { tenant?: string; readOnly?: boolean; pool?: string },
+  ): Promise<VolumeRecordView> {
+    const payload: Record<string, unknown> = {
+      tenant: options?.tenant ?? this.tenant,
+      sandbox: sandboxId,
+      mount_path: mountPath,
+      read_only: options?.readOnly ?? false,
+    };
+    if (options?.pool) {
+      payload.pool = options.pool;
+    }
+    return this.request<VolumeRecordView>(
+      "POST",
+      `/v1/volumes/${encodeURIComponent(volumeId)}/attach`,
+      payload,
+    );
+  }
+
+  /** Detaches a persistent volume from a sandbox (`POST /v1/volumes/{volumeId}/detach`). */
+  async detachVolume(
+    volumeId: string,
+    sandboxId: string,
+    options?: { tenant?: string; storageDigest?: string },
+  ): Promise<VolumeRecordView> {
+    const payload: Record<string, unknown> = {
+      tenant: options?.tenant ?? this.tenant,
+      sandbox: sandboxId,
+    };
+    if (options?.storageDigest) {
+      payload.storage_digest = options.storageDigest;
+    }
+    return this.request<VolumeRecordView>(
+      "POST",
+      `/v1/volumes/${encodeURIComponent(volumeId)}/detach`,
+      payload,
+    );
+  }
+
+  /**
+   * Deletes an unattached persistent volume and triggers worker storage GC.
+   * Rejects with `MaboxApiError(409)` if still attached or pinned by an active sandbox.
+   */
+  async deleteVolume(
+    volumeId: string,
+    options?: { tenant?: string; waitMs?: number },
+  ): Promise<DeleteVolumeResult> {
+    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
+    if (options?.waitMs !== undefined && options.waitMs > 0) {
+      params.set("wait_ms", String(options.waitMs));
+    }
+    return this.request<DeleteVolumeResult>(
+      "DELETE",
+      `/v1/volumes/${encodeURIComponent(volumeId)}?${params.toString()}`,
+    );
+  }
+
+  /**
+   * Mints a scoped multi-tenant RBAC API key (`POST /v1/keys`, admin only).
+   * The `plaintext_token` (`mbx_<key_id>.<secret>`) is returned once and never stored in plaintext.
+   */
+  async createApiKey(options: {
+    tenant?: string;
+    role: ApiKeyRole;
+    keyId?: string;
+    description?: string;
+    expiresInSecs?: number;
+    expiresAtUnixMs?: number;
+  }): Promise<CreatedApiKeyView> {
+    const payload: Record<string, unknown> = {
+      tenant: options.tenant ?? (options.role === "admin" ? "*" : this.tenant),
+      role: options.role,
+    };
+    if (options.keyId !== undefined) {
+      payload.key_id = options.keyId;
+    }
+    if (options.description !== undefined) {
+      payload.description = options.description;
+    }
+    if (options.expiresInSecs !== undefined) {
+      payload.expires_in_secs = options.expiresInSecs;
+    }
+    if (options.expiresAtUnixMs !== undefined) {
+      payload.expires_at_unix_ms = options.expiresAtUnixMs;
+    }
+    return this.request<CreatedApiKeyView>("POST", "/v1/keys", payload);
+  }
+
+  /** Lists non-secret API key metadata (`GET /v1/keys`, admin only). */
+  async listApiKeys(options?: { tenant?: string }): Promise<ApiKeyRecordView[]> {
+    const path = options?.tenant
+      ? `/v1/keys?tenant=${encodeURIComponent(options.tenant)}`
+      : "/v1/keys";
+    const res = await this.request<{ keys: ApiKeyRecordView[] }>("GET", path);
+    return res.keys;
+  }
+
+  /** Immediately revokes an API key (`DELETE /v1/keys/{keyId}`, admin only). */
+  async revokeApiKey(keyId: string): Promise<RevokedApiKeyView> {
+    return this.request<RevokedApiKeyView>(
+      "DELETE",
+      `/v1/keys/${encodeURIComponent(keyId)}`,
+    );
+  }
+
+  /** Returns live resource consumption and configured quota ceilings (`GET /v1/quotas`). */
+  async getQuotas(options?: { tenant?: string }): Promise<TenantQuotaView> {
+    const tenant = options?.tenant ?? this.tenant;
+    const params = new URLSearchParams({ tenant });
+    return this.request<TenantQuotaView>("GET", `/v1/quotas?${params.toString()}`);
+  }
+}
+
+/** High-level handle for a durable persistent volume managed by the control plane. */
+export class Volume {
+  readonly id: string;
+  readonly tenant: string;
+  readonly client: MaboxClient;
+  #record: VolumeRecordView;
+
+  private constructor(client: MaboxClient, record: VolumeRecordView) {
+    this.client = client;
+    this.id = record.volume_id;
+    this.tenant = record.tenant;
+    this.#record = record;
+  }
+
+  get record(): VolumeRecordView {
+    return this.#record;
+  }
+
+  get sizeMib(): number {
+    return this.#record.size_mib;
+  }
+
+  get status(): VolumeStatus {
+    return this.#record.status;
+  }
+
+  static async create(
+    volumeId: string,
+    sizeMib: number,
+    options?: MaboxClientOptions & { pool?: string },
+  ): Promise<Volume> {
+    const client = new MaboxClient(options);
+    const record = await client.createVolume(volumeId, sizeMib, {
+      tenant: client.tenant,
+      pool: options?.pool,
+    });
+    return new Volume(client, record);
+  }
+
+  static async get(volumeId: string, options?: MaboxClientOptions): Promise<Volume> {
+    const client = new MaboxClient(options);
+    const record = await client.getVolume(volumeId, { tenant: client.tenant });
+    return new Volume(client, record);
+  }
+
+  static async list(options?: MaboxClientOptions): Promise<VolumeRecordView[]> {
+    const client = new MaboxClient(options);
+    return client.listVolumes({ tenant: client.tenant });
+  }
+
+  /** Builds a `MountConfig` attaching this volume to a sandbox (`mounts: { "/data": vol.mount() }`). */
+  mount(options?: { readOnly?: boolean }): MountConfig {
+    return Mount.volume(this.id, options);
+  }
+
+  /** Refreshes the volume record from the control plane. */
+  async refresh(): Promise<VolumeRecordView> {
+    this.#record = await this.client.getVolume(this.id, { tenant: this.tenant });
+    return this.#record;
+  }
+
+  /** Deletes this volume (fails with 409 if still attached) and triggers storage GC. */
+  async delete(options?: { waitMs?: number }): Promise<DeleteVolumeResult> {
+    return this.client.deleteVolume(this.id, {
+      tenant: this.tenant,
+      waitMs: options?.waitMs,
+    });
   }
 }
 
@@ -795,14 +1327,20 @@ export class Checkpoint {
     const targetNode =
       options?.nodeId ?? parentState.assigned_node ?? (await this.#client.selectHealthyNode());
 
+    const policyOverride = options?.policyOverride
+      ? buildPolicyWire(options.policyOverride)
+      : undefined;
+
     const forked = await this.#client.command<OperationResponseView>({
       op: "fork",
       source_tenant: this.tenant,
       source_sandbox: this.sourceSandbox,
       child_tenant: childTenant,
       child_sandbox: childId,
+      checkpoint_id: options?.checkpointId ?? this.id,
       idempotency_key: randomId("fork"),
       now_unix_ms: Date.now(),
+      ...(policyOverride ? { policy_override: policyOverride } : {}),
     });
     const assigned = await this.#client.command<OperationResponseView>({
       op: "assign",
@@ -823,6 +1361,19 @@ export class Checkpoint {
       timeoutMs,
     );
     return Sandbox.fromRecord(this.#client, running);
+  }
+
+  /** Rolls back the parent sandbox to this exact checkpoint. */
+  async restore(options?: { nodeId?: string; timeoutMs?: number }): Promise<SandboxRecordView> {
+    return this.#parent.restore(this.id, options);
+  }
+
+  /** Deletes this checkpoint (fails with 409 if still pinned) and triggers GC reclaim. */
+  async delete(options?: { waitMs?: number }): Promise<DeleteCheckpointResult> {
+    return this.#client.deleteCheckpoint(this.sourceSandbox, this.id, {
+      tenant: this.tenant,
+      waitMs: options?.waitMs,
+    });
   }
 }
 
@@ -932,6 +1483,7 @@ export class Sandbox {
     const policy = buildPolicyWire({
       profile: options.profile,
       pool: options.pool,
+      diskSizeMib: options.diskSizeMib,
       network: options.network,
       secrets: options.secrets,
       mounts: options.mounts,
@@ -942,12 +1494,14 @@ export class Sandbox {
       op: "create",
       tenant: client.tenant,
       sandbox: sandboxId,
+      ...(options.template ? { template: options.template } : {}),
       ...(options.profile ? { profile: options.profile } : {}),
       ...(options.pool ? { pool: options.pool } : {}),
       spec: {
         image_ref: options.imageRef ?? "/rootfs.ext4",
         vcpu_count: options.vcpuCount ?? 1,
         memory_mib: options.memoryMib ?? 256,
+        ...(options.diskSizeMib !== undefined ? { disk_size_mib: options.diskSizeMib } : {}),
         ...(options.hardTtlMs !== undefined ? { hard_ttl_ms: options.hardTtlMs } : {}),
         ...(options.leaseTtlMs !== undefined ? { lease_ttl_ms: options.leaseTtlMs } : {}),
         renewal_window_ms: options.renewalWindowMs ?? 30_000,
@@ -1221,6 +1775,107 @@ export class Sandbox {
     return cp;
   }
 
+  /** Lists all durable checkpoints recorded for this sandbox (newest first). */
+  async listCheckpoints(): Promise<CheckpointRecordView[]> {
+    return this.client.listCheckpoints({ tenant: this.tenant, sandbox: this.id });
+  }
+
+  /** Fetches metadata for one durable checkpoint belonging to this sandbox. */
+  async getCheckpoint(checkpointId: string): Promise<CheckpointRecordView> {
+    return this.client.getCheckpoint(this.id, checkpointId, { tenant: this.tenant });
+  }
+
+  /** Deletes one unpinned checkpoint of this sandbox and triggers CAS GC reclaim. */
+  async deleteCheckpoint(
+    checkpointId: string,
+    options?: { waitMs?: number },
+  ): Promise<DeleteCheckpointResult> {
+    return this.client.deleteCheckpoint(this.id, checkpointId, {
+      tenant: this.tenant,
+      waitMs: options?.waitMs,
+    });
+  }
+
+  /**
+   * Restores or rolls back this sandbox to a specific historical `checkpointId`
+   * (or to its latest checkpoint when omitted).
+   */
+  async restore(
+    checkpointId?: string,
+    options?: { nodeId?: string; timeoutMs?: number },
+  ): Promise<SandboxRecordView> {
+    const timeoutMs = options?.timeoutMs ?? 30_000;
+    const latest = await this.refresh();
+    const targetNode =
+      options?.nodeId ?? latest.assigned_node ?? (await this.client.selectHealthyNode());
+    const restored = await this.client.command<OperationResponseView>({
+      op: "restore",
+      tenant: this.tenant,
+      sandbox: this.id,
+      node_id: targetNode,
+      expected_revision: latest.revision,
+      idempotency_key: randomId("restore"),
+      ...(checkpointId ? { checkpoint_id: checkpointId } : {}),
+    });
+    const opResult = await this.client.waitForOperation(restored.operation_id, timeoutMs);
+    if (opResult.phase === "Failed") {
+      throw new Error(opResult.error ?? `restore failed for ${this.id}`);
+    }
+    this.#record = await this.client.waitForObservedState(
+      this.tenant,
+      this.id,
+      "Running",
+      timeoutMs,
+    );
+    return this.#record;
+  }
+
+  /**
+   * Forks a copy-on-write child sandbox from this sandbox's specified historical
+   * `checkpointId` (or from its latest committed checkpoint when omitted).
+   */
+  async fork(options?: ForkOptions): Promise<Sandbox> {
+    const childId = options?.sandboxId ?? randomId("fork");
+    const childTenant = options?.tenant ?? this.tenant;
+    const timeoutMs = options?.readyTimeoutMs ?? 30_000;
+    const parentState = await this.refresh();
+    const targetNode =
+      options?.nodeId ?? parentState.assigned_node ?? (await this.client.selectHealthyNode());
+    const policyOverride = options?.policyOverride
+      ? buildPolicyWire(options.policyOverride)
+      : undefined;
+    const forked = await this.client.command<OperationResponseView>({
+      op: "fork",
+      source_tenant: this.tenant,
+      source_sandbox: this.id,
+      child_tenant: childTenant,
+      child_sandbox: childId,
+      ...(options?.checkpointId ? { checkpoint_id: options.checkpointId } : {}),
+      idempotency_key: randomId("fork"),
+      now_unix_ms: Date.now(),
+      ...(policyOverride ? { policy_override: policyOverride } : {}),
+    });
+    const assigned = await this.client.command<OperationResponseView>({
+      op: "assign",
+      tenant: childTenant,
+      sandbox: childId,
+      node_id: targetNode,
+      expected_revision: forked.sandbox.revision,
+      idempotency_key: randomId("assign"),
+    });
+    const opResult = await this.client.waitForOperation(assigned.operation_id, timeoutMs);
+    if (opResult.phase === "Failed") {
+      throw new Error(opResult.error ?? `fork assign failed for ${childId}`);
+    }
+    const running = await this.client.waitForObservedState(
+      childTenant,
+      childId,
+      "Running",
+      timeoutMs,
+    );
+    return Sandbox.fromRecord(this.client, running);
+  }
+
   /**
    * Runs `fn` inside a time-travel sandbox transaction:
    * - Takes a lightweight incremental checkpoint before entering `fn`.
@@ -1252,12 +1907,12 @@ export class Sandbox {
         tenant: this.tenant,
         sandbox: this.id,
         node_id: targetNode,
+        checkpoint_id: savepoint.id,
         expected_revision: (await this.refresh()).revision,
         idempotency_key: randomId("tx-rollback"),
       });
       await this.client.waitForOperation(restored.operation_id, 30_000);
       this.#record = await this.client.waitForObservedState(this.tenant, this.id, "Running", 30_000);
-      void savepoint;
       throw error;
     }
   }

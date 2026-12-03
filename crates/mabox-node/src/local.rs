@@ -120,6 +120,29 @@ impl InMemoryRuntime {
         self.operation_count
     }
 
+    /// Removes one stored checkpoint entry from the in-memory runtime.
+    pub fn remove_checkpoint(&mut self, source_sandbox: &str, checkpoint_id: &str) -> bool {
+        let scoped = self
+            .checkpoints
+            .remove(&format!("{source_sandbox}:{checkpoint_id}"))
+            .is_some();
+        let bare = self.checkpoints.remove(checkpoint_id).is_some();
+        scoped || bare
+    }
+
+    /// Removes one persistent volume entry from the in-memory runtime (no-op).
+    pub const fn remove_volume(&mut self, _volume_id: &str) -> bool {
+        true
+    }
+
+    /// Returns whether a checkpoint is currently present in the in-memory runtime.
+    #[must_use]
+    pub fn has_checkpoint(&self, source_sandbox: &str, checkpoint_id: &str) -> bool {
+        self.checkpoints
+            .contains_key(&format!("{source_sandbox}:{checkpoint_id}"))
+            || self.checkpoints.contains_key(checkpoint_id)
+    }
+
     fn begin(&mut self, operation: &'static str) -> Result<(), InMemoryRuntimeError> {
         self.operation_count = self.operation_count.saturating_add(1);
         if self

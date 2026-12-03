@@ -145,9 +145,30 @@ fn main() -> ExitCode {
             handle.tunnel_addr(),
             config.preview_domain
         );
-        // Wait for SIGINT / SIGTERM and gracefully deregister from the control plane.
+        let lb_drain_delay = Duration::from_secs(
+            env_non_empty("MABOX_EDGE_LB_DRAIN_DELAY_SECS")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(10),
+        );
+        let stream_drain_timeout = Duration::from_secs(
+            env_non_empty("MABOX_EDGE_DRAIN_TIMEOUT_SECS")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(120),
+        );
         wait_for_shutdown_signal().await;
-        handle.shutdown_and_deregister().await;
+        eprintln!(
+            "mabox-edge-proxy received shutdown signal; starting two-phase drain (lb_delay={}s, stream_timeout={}s, active_streams={})",
+            lb_drain_delay.as_secs(),
+            stream_drain_timeout.as_secs(),
+            handle.active_streams(),
+        );
+        let report = handle
+            .graceful_shutdown(lb_drain_delay, stream_drain_timeout)
+            .await;
+        eprintln!(
+            "mabox-edge-proxy drain complete deregistered={} remaining_streams={} elapsed_ms={}",
+            report.deregistered, report.remaining_streams, report.elapsed_ms
+        );
         ExitCode::SUCCESS
     })
 }
@@ -155,17 +176,26 @@ fn main() -> ExitCode {
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            () = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sigint =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        match (sigterm.as_mut(), sigint.as_mut()) {
+            (Some(term), Some(int)) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = int.recv() => {}
                 }
-            } => {}
+            }
+            (Some(term), None) => {
+                let _ = term.recv().await;
+            }
+            (None, Some(int)) => {
+                let _ = int.recv().await;
+            }
+            (None, None) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
     #[cfg(not(unix))]

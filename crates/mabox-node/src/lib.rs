@@ -15,13 +15,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mabox_control::{
     CheckpointRef as ControlCheckpointRef, GoldenSnapshotRef, NodeCommand, NodeCommandKind,
     NodeEvent, NodeExecRequest, NodeExecResult, ProfileCatalog, RuntimeProfile, SandboxPolicy,
-    SandboxStateWire,
+    SandboxStateWire, TemplateOciMetadata, TemplateSpec,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
-    BootSource, Drive, FirecrackerClient, FirecrackerError, FirecrackerSession, MachineConfig,
-    MemoryBackend, MemoryBackendType, SnapshotCreate, SnapshotLoad, SnapshotType, Vsock,
-    VsockOverride,
+    BootSource, CpuTemplate, Drive, FirecrackerClient, FirecrackerError, FirecrackerSession,
+    MachineConfig, MemoryBackend, MemoryBackendType, NetworkInterface, SnapshotCreate,
+    SnapshotLoad, SnapshotType, Vsock, VsockOverride,
 };
 use mabox_protocol::{DirEntry, Frame, Payload, read_frame, write_frame};
 use mabox_proxy::{
@@ -31,8 +31,9 @@ use mabox_proxy::{
 };
 use mabox_storage::{
     ArtifactBackend, BlobRef, CheckpointManifest, DEFAULT_MAX_MEMORY_LAYERS,
-    DEFAULT_REMOTE_PREFETCH_CHUNKS, Digest, LayerStore, LazyMemoryStatsSnapshot, MemoryReadKind,
-    MemorySnapshotView, StorageError, disk_delta_stats,
+    DEFAULT_REMOTE_PREFETCH_CHUNKS, Digest, LayerStore, LayerStoreConfig, LazyMemoryStatsSnapshot,
+    MemoryReadKind, MemorySnapshotView, StorageError, disk_delta_stats, format_cas_ref,
+    parse_cas_ref,
 };
 use mabox_uffd::{
     DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer, UffdServerConfig,
@@ -51,9 +52,15 @@ mod gvisor;
 mod linux_ns;
 mod local;
 mod runtime;
+pub mod storage_mounts;
+pub mod tap_network;
+pub mod template_builder;
 mod vz;
 mod worker;
 mod wsl;
+
+pub use tap_network::{TapAttachment, TapBackendKind, TapNetworkConfig, TapSlotAllocator};
+pub use template_builder::TemplateBuildOutcome;
 
 pub use container::{
     ContainerCapabilities, ContainerEngineKind, ContainerRuntime, ContainerRuntimeConfig,
@@ -72,7 +79,7 @@ pub use mabox_control::{
     GoldenSnapshotRef as RuntimeGoldenSnapshotRef, ProfileCatalog as RuntimeProfileCatalog,
     RuntimeProfile as WorkloadRuntimeProfile,
 };
-pub use mabox_firecracker::{BalloonConfig, BalloonUpdate};
+pub use mabox_firecracker::{BalloonConfig, BalloonUpdate, CpuTemplate as FirecrackerCpuTemplate};
 pub use mabox_protocol::DirEntry as GuestDirEntry;
 pub use mabox_proxy::{
     EgressProxyPolicy as RuntimeEgressProxyPolicy,
@@ -1235,6 +1242,52 @@ pub struct FirecrackerRuntimeConfig {
     pub overcommit: OvercommitConfig,
     /// Workload-aware microVM trimming profile catalog.
     pub profiles: ProfileCatalog,
+    /// Node-local CAS hot/warm cache capacities and GC grace policy.
+    pub storage_config: LayerStoreConfig,
+    /// Optional portable Firecracker CPU template (`T2`, `T2S`, `T2CL`, etc.)
+    /// used to ensure cross-host snapshot compatibility across Intel/ARM fleets (ADR-012).
+    pub cpu_template: Option<CpuTemplate>,
+    /// Optional custom Firecracker `/cpu-config` JSON payload.
+    pub cpu_config_json: Option<String>,
+    /// Optional multi-slot runtime artifact directory holding `[current, previous]`
+    /// Firecracker & kernel slots indexed by `compat_class_id` (ADR-012).
+    pub runtime_slots_dir: Option<PathBuf>,
+    /// Optional built-in `virtio-net`/TAP + native `nftables` L3 CIDR firewalling
+    /// configuration (`MABOX_TAP_*`). Disabled by default to preserve air-gapped
+    /// zero-NIC mode unless explicitly opted into.
+    pub tap_network: TapNetworkConfig,
+}
+
+/// Resolves [`LayerStoreConfig`] from optional `MABOX_HOT_CACHE_MIB` and
+/// `MABOX_WARM_CACHE_MIB` environment variables (falling back to
+/// [`LayerStoreConfig::default`] when unset or invalid).
+#[must_use]
+pub fn layer_store_config_from_env() -> LayerStoreConfig {
+    parse_layer_store_config(
+        std::env::var("MABOX_HOT_CACHE_MIB").ok().as_deref(),
+        std::env::var("MABOX_WARM_CACHE_MIB").ok().as_deref(),
+    )
+}
+
+/// Parses optional hot/warm cache capacity overrides in MiB into a
+/// [`LayerStoreConfig`].
+#[must_use]
+pub fn parse_layer_store_config(hot_mib: Option<&str>, warm_mib: Option<&str>) -> LayerStoreConfig {
+    const MIB: u64 = 1024 * 1024;
+    let mut cfg = LayerStoreConfig::default();
+    if let Some(mib) = hot_mib
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+    {
+        cfg.hot_cache_capacity_bytes = mib.saturating_mul(MIB);
+    }
+    if let Some(mib) = warm_mib
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+    {
+        cfg.warm_cache_capacity_bytes = mib.saturating_mul(MIB);
+    }
+    cfg
 }
 
 impl fmt::Debug for FirecrackerRuntimeConfig {
@@ -1271,6 +1324,11 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("proxy_dns_overrides", &self.proxy_dns_overrides)
             .field("overcommit", &self.overcommit)
             .field("profiles", &self.profiles)
+            .field("storage_config", &self.storage_config)
+            .field("cpu_template", &self.cpu_template)
+            .field("has_cpu_config_json", &self.cpu_config_json.is_some())
+            .field("runtime_slots_dir", &self.runtime_slots_dir)
+            .field("tap_network", &self.tap_network)
             .finish()
     }
 }
@@ -1305,6 +1363,11 @@ impl FirecrackerRuntimeConfig {
             proxy_dns_overrides: BTreeMap::new(),
             overcommit: OvercommitConfig::default(),
             profiles: ProfileCatalog::builtin(),
+            storage_config: LayerStoreConfig::default(),
+            cpu_template: None,
+            cpu_config_json: None,
+            runtime_slots_dir: None,
+            tap_network: TapNetworkConfig::default(),
         }
     }
 }
@@ -1400,6 +1463,8 @@ struct FirecrackerRecord {
     last_checkpoint: Option<CheckpointRef>,
     spec: Option<SandboxSpec>,
     policy: SandboxPolicy,
+    attached_writable_volumes: Vec<storage_mounts::AttachedWritableVolume>,
+    tap_attachment: Option<TapAttachment>,
 }
 
 #[derive(Clone, Debug)]
@@ -1464,24 +1529,33 @@ pub struct FirecrackerRuntime {
     sandboxes: HashMap<SandboxId, FirecrackerRecord>,
     evicted_paused: HashMap<SandboxId, EvictedPausedRecord>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
+    last_volume_syncs: HashMap<SandboxId, Vec<(String, String)>>,
     rootfs_cache: LockFreeMap<RootfsFingerprint, BlobRef>,
+    tap_allocator: TapSlotAllocator,
 }
 
 impl FirecrackerRuntime {
     /// Creates an empty Firecracker runtime backend.
     #[must_use]
     pub fn new(config: FirecrackerRuntimeConfig) -> Self {
-        let storage = LayerStore::new(config.state_dir.join("storage"))
-            .with_max_memory_layers(config.max_memory_layers)
-            .with_chunked_lazy_memory(config.chunked_lazy_memory)
-            .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
+        let storage = LayerStore::with_config(
+            config.state_dir.join("storage"),
+            config.storage_config.clone(),
+        )
+        .with_max_memory_layers(config.max_memory_layers)
+        .with_chunked_lazy_memory(config.chunked_lazy_memory)
+        .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
+        let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
+            .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         Self {
             storage,
             config,
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
+            last_volume_syncs: HashMap::new(),
             rootfs_cache: LockFreeMap::new(),
+            tap_allocator,
         }
     }
 
@@ -1494,21 +1568,22 @@ impl FirecrackerRuntime {
         backend: Arc<dyn ArtifactBackend>,
     ) -> Self {
         let storage_root = config.state_dir.join("storage");
-        let storage = LayerStore::with_backend(
-            storage_root,
-            mabox_storage::LayerStoreConfig::default(),
-            backend,
-        )
-        .with_max_memory_layers(config.max_memory_layers)
-        .with_chunked_lazy_memory(config.chunked_lazy_memory)
-        .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
+        let storage =
+            LayerStore::with_backend(storage_root, config.storage_config.clone(), backend)
+                .with_max_memory_layers(config.max_memory_layers)
+                .with_chunked_lazy_memory(config.chunked_lazy_memory)
+                .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
+        let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
+            .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         Self {
             storage,
             config,
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
+            last_volume_syncs: HashMap::new(),
             rootfs_cache: LockFreeMap::new(),
+            tap_allocator,
         }
     }
 
@@ -1517,14 +1592,27 @@ impl FirecrackerRuntime {
     /// set, one `verified_cache`, and one `lazy_memory_cache`).
     #[must_use]
     pub fn new_with_shared_storage(config: FirecrackerRuntimeConfig, storage: LayerStore) -> Self {
+        let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
+            .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         Self {
             storage,
             config,
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
+            last_volume_syncs: HashMap::new(),
             rootfs_cache: LockFreeMap::new(),
+            tap_allocator,
         }
+    }
+
+    /// Returns the active built-in TAP attachment for `id`, when the sandbox
+    /// was launched with `NetworkMode::Tap` or L3 CIDR rules.
+    #[must_use]
+    pub fn tap_attachment(&self, id: &SandboxId) -> Option<&TapAttachment> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.tap_attachment.as_ref())
     }
 
     /// Takes and clears the most recent lifecycle metering telemetry recorded
@@ -1677,8 +1765,10 @@ impl FirecrackerRuntime {
                 boot_args: None,
                 default_vcpu_count: request.spec.vcpu_count,
                 default_memory_mib: request.spec.memory_mib,
+                default_disk_size_mib: None,
                 max_vcpu_count: Some(request.spec.vcpu_count.max(8)),
                 max_memory_mib: Some(request.spec.memory_mib.max(8192)),
+                max_disk_size_mib: None,
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: None,
                 track_dirty_pages: true,
@@ -1705,6 +1795,228 @@ impl FirecrackerRuntime {
         })
     }
 
+    /// Builds an OCI-backed (or `cas://` / local rootfs) dynamic template on
+    /// this Firecracker worker:
+    /// 1. Pulls the OCI image (zero Docker / zero `BuildKit`), unpacks layers
+    ///    with whiteouts, injects static `mabox-guest-agent` at
+    ///    `/sbin/mabox-init`, and packs `rootfs.ext4`.
+    /// 2. Imports the base `rootfs.ext4` into CAS (mirroring to S3/GCS).
+    /// 3. When `spec.bake_snapshot` is enabled or `spec.steps` is non-empty,
+    ///    cold-boots an isolated ephemeral Firecracker VM using build-only
+    ///    network policy (never leaked to runtime sandboxes), runs all build
+    ///    steps, commits a durable chunked Golden Snapshot to CAS/S3/GCS, and
+    ///    destroys the temporary build VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError`] if OCI pull, ext4 packing, CAS
+    /// import, VM boot, build-step execution, or snapshot publication fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_template(
+        &mut self,
+        _tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+    ) -> Result<TemplateBuildOutcome, FirecrackerRuntimeError> {
+        let mut logs = Vec::new();
+        let staging_dir = self
+            .config
+            .state_dir
+            .join("template-builds")
+            .join(format!("{template_id}-v{version}-{}", unix_now_ms()));
+        fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
+
+        let result: Result<TemplateBuildOutcome, FirecrackerRuntimeError> = (|| {
+            let mut resolved_oci_digest = None;
+            let mut oci_metadata = TemplateOciMetadata::default();
+            let mut init_path = None;
+
+            let base_blob = if template_builder::is_oci_base_image(&spec.base_image) {
+                logs.push(format!(
+                    "pulling OCI base image {} (arch={})",
+                    spec.base_image, spec.arch
+                ));
+                let cache_dir = self.config.state_dir.join("oci-cache");
+                let built = template_builder::prepare_oci_rootfs_blocking(
+                    spec,
+                    &staging_dir,
+                    Some(cache_dir),
+                    true,
+                )
+                .map_err(FirecrackerRuntimeError::Policy)?;
+                let ext4_path = built.ext4_path.as_ref().ok_or_else(|| {
+                    FirecrackerRuntimeError::Policy(
+                        "OCI builder did not produce rootfs.ext4".into(),
+                    )
+                })?;
+                logs.push(format!(
+                    "unpacked {} layers ({} files, {} whiteouts) -> ext4 ({} bytes)",
+                    built.unpack_report.layers_applied,
+                    built.unpack_report.files_extracted,
+                    built.unpack_report.whiteouts_applied,
+                    built.ext4_bytes.unwrap_or(0)
+                ));
+                resolved_oci_digest = Some(built.resolved_manifest_digest.clone());
+                oci_metadata = template_builder::oci_config_to_metadata(&built.config);
+                init_path = Some(template_builder::default_oci_init_path());
+                self.storage
+                    .put_file(ext4_path)
+                    .map_err(FirecrackerRuntimeError::Storage)?
+            } else if let Some(parsed) = parse_cas_ref(&spec.base_image) {
+                let digest = parsed.map_err(FirecrackerRuntimeError::Storage)?;
+                let (blob, _) = self
+                    .storage
+                    .ensure_blob_local(&digest)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+                logs.push(format!("resolved CAS base rootfs {}", blob.digest));
+                blob
+            } else {
+                let rootfs = Path::new(&spec.base_image);
+                if !rootfs.is_absolute() {
+                    return Err(FirecrackerRuntimeError::RootfsMustBeAbsolute(
+                        spec.base_image.clone(),
+                    ));
+                }
+                if !rootfs.is_file() {
+                    return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
+                }
+                let blob = self.resolve_or_import_base_rootfs(rootfs)?;
+                logs.push(format!(
+                    "imported local rootfs {} -> {}",
+                    spec.base_image, blob.digest
+                ));
+                blob
+            };
+
+            let rootfs_digest = base_blob.digest.as_str().to_owned();
+            let base_cache_seed = resolved_oci_digest
+                .as_deref()
+                .unwrap_or(rootfs_digest.as_str());
+            let cache_key =
+                template_builder::compute_template_cache_key(base_cache_seed, &spec.steps);
+
+            // Apply declarative Env / Workdir steps to metadata even when baking is skipped.
+            for step in &spec.steps {
+                match step {
+                    mabox_control::TemplateBuildStep::Env { vars } => {
+                        for (k, v) in vars {
+                            oci_metadata.env.insert(k.clone(), v.clone());
+                        }
+                    }
+                    mabox_control::TemplateBuildStep::Workdir { path } => {
+                        oci_metadata.working_dir = Some(path.clone());
+                    }
+                    _ => {}
+                }
+            }
+
+            let needs_vm_build = spec.bake_snapshot || !spec.steps.is_empty();
+            let mut golden_snapshot = None;
+            if needs_vm_build {
+                let bake_sandbox_name =
+                    format!("tmpl-{}-v{version}", template_id.replace('.', "-"));
+                let bake_id = SandboxId::new(bake_sandbox_name.clone())
+                    .map_err(|e| FirecrackerRuntimeError::Policy(e.to_string()))?;
+                let checkpoint_id = format!("golden-v{version}");
+                let checkpoint_ref = CheckpointRef::new(checkpoint_id.clone());
+                let build_spec = SandboxSpec {
+                    image_ref: format_cas_ref(&base_blob.digest),
+                    vcpu_count: spec.vcpu_count,
+                    memory_mib: spec.memory_mib,
+                    hard_ttl: Some(Duration::from_secs(3600)),
+                    lease_ttl: Some(Duration::from_secs(600)),
+                    renewal_window: Duration::from_secs(30),
+                };
+                let build_policy =
+                    template_builder::build_isolated_build_policy(spec, init_path.clone());
+
+                // Temporarily bypass default profile golden snapshot during template cold boot.
+                let saved_default_golden = self
+                    .config
+                    .profiles
+                    .get("default")
+                    .and_then(|p| p.golden_snapshot.clone());
+                if saved_default_golden.is_some()
+                    && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
+                {
+                    default_profile.golden_snapshot = None;
+                    let _ = self.config.profiles.upsert(default_profile);
+                }
+                let launch_res = self.launch_with_policy(&bake_id, &build_spec, &build_policy);
+                if let Some(golden) = saved_default_golden
+                    && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
+                {
+                    default_profile.golden_snapshot = Some(golden);
+                    let _ = self.config.profiles.upsert(default_profile);
+                }
+                launch_res?;
+
+                let run_res: Result<GoldenSnapshotRef, FirecrackerRuntimeError> = (|| {
+                    let mut req_id = 1_u64;
+                    template_builder::wait_for_build_sandbox_ready(
+                        self,
+                        &bake_id,
+                        &mut req_id,
+                        template_builder::default_build_ready_timeout(),
+                    )
+                    .map_err(FirecrackerRuntimeError::Policy)?;
+                    template_builder::run_build_steps_on_runtime(
+                        self,
+                        &bake_id,
+                        &spec.steps,
+                        &mut oci_metadata,
+                        &mut req_id,
+                        &mut logs,
+                    )
+                    .map_err(FirecrackerRuntimeError::Policy)?;
+                    self.pause(&bake_id)?;
+                    self.snapshot(&bake_id, &checkpoint_ref)?;
+                    logs.push(format!(
+                        "committed golden snapshot {bake_sandbox_name}/{checkpoint_id}"
+                    ));
+                    Ok(GoldenSnapshotRef {
+                        source_sandbox: bake_sandbox_name.clone(),
+                        checkpoint_id: checkpoint_id.clone(),
+                    })
+                })(
+                );
+                let destroy_res = self.destroy(&bake_id);
+                let baked = run_res?;
+                destroy_res?;
+                golden_snapshot = Some(baked);
+            }
+
+            Ok(TemplateBuildOutcome {
+                resolved_oci_digest,
+                rootfs_digest: Some(rootfs_digest),
+                golden_snapshot,
+                init_path,
+                oci_metadata,
+                cache_key: Some(cache_key),
+                logs,
+            })
+        })();
+
+        template_builder::cleanup_staging_dir(&staging_dir);
+        result
+    }
+
+    /// Removes a template's durable Golden Snapshot manifest so `LayerStore::gc`
+    /// and `gc_remote` can reclaim unreferenced blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Storage`] when manifest removal fails.
+    pub fn remove_template_checkpoint(
+        &self,
+        golden: &GoldenSnapshotRef,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        self.storage
+            .remove_checkpoint(&golden.source_sandbox, &golden.checkpoint_id)
+            .map_err(FirecrackerRuntimeError::Storage)
+    }
+
     /// Returns a lock-free [`FirecrackerExecHandle`] backed by the sandbox's
     /// pooled guest-agent vsock channel so concurrent `exec` calls run in
     /// parallel without holding the runtime mutex.
@@ -1721,10 +2033,13 @@ impl FirecrackerRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        let mut base_env = record.policy.template_env.clone();
+        base_env.extend(record.proxy_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         Ok(FirecrackerExecHandle {
             sandbox_id: id.clone(),
             guest_agent: record.guest_agent.clone(),
-            proxy_env: record.proxy_env.clone(),
+            proxy_env: base_env,
+            default_cwd: record.policy.template_workdir.clone(),
         })
     }
 
@@ -1732,6 +2047,80 @@ impl FirecrackerRuntime {
     #[must_use]
     pub fn storage(&self) -> &LayerStore {
         &self.storage
+    }
+
+    /// Removes one durable checkpoint manifest (remote and local) and runs an
+    /// immediate best-effort GC pass to reclaim unreferenced CAS blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Storage`] when removing the manifest
+    /// fails or GC encounters a fatal storage error (concurrent GC passes are
+    /// tolerated and return `Ok(None)`).
+    pub fn remove_checkpoint(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, FirecrackerRuntimeError> {
+        self.storage
+            .remove_checkpoint(source_sandbox, checkpoint_id)
+            .map_err(FirecrackerRuntimeError::Storage)?;
+        match self.storage.gc(SystemTime::now()) {
+            Ok(report) => Ok(Some(report)),
+            Err(StorageError::GcInProgress) => Ok(None),
+            Err(error) => Err(FirecrackerRuntimeError::Storage(error)),
+        }
+    }
+
+    /// Removes one persistent volume's local backing image and runs a
+    /// best-effort GC pass to reclaim unreferenced CAS blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Storage`] on fatal I/O or GC error.
+    pub fn remove_volume(
+        &self,
+        volume_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, FirecrackerRuntimeError> {
+        storage_mounts::remove_volume_storage(&self.storage, volume_id)
+            .map_err(FirecrackerRuntimeError::Storage)
+    }
+
+    /// Takes any `(volume_id, storage_digest_hex)` sync outcomes captured when
+    /// `id` paused or was destroyed so the worker can report them to
+    /// `POST /v1/volumes/event`.
+    #[must_use]
+    pub fn take_last_volume_syncs(&mut self, id: &SandboxId) -> Vec<(String, String)> {
+        self.last_volume_syncs.remove(id).unwrap_or_default()
+    }
+
+    fn sync_and_record_volumes(
+        &mut self,
+        id: &SandboxId,
+        volumes: &[storage_mounts::AttachedWritableVolume],
+    ) {
+        if volumes.is_empty() {
+            return;
+        }
+        let mut synced = Vec::new();
+        for (volume_id, result) in storage_mounts::sync_writable_volumes(&self.storage, volumes) {
+            match result {
+                Ok(digest) => synced.push((volume_id, digest)),
+                Err(error) => {
+                    eprintln!(
+                        "mabox volume sync warning sandbox_id={} volume_id={} error={error}",
+                        id.as_str(),
+                        volume_id
+                    );
+                }
+            }
+        }
+        if !synced.is_empty() {
+            self.last_volume_syncs
+                .entry(id.clone())
+                .or_default()
+                .extend(synced);
+        }
     }
 
     /// Returns a point-in-time snapshot of `userfaultfd` lazy-memory counters
@@ -2012,18 +2401,54 @@ impl FirecrackerRuntime {
         policy: &SandboxPolicy,
         spec: Option<&SandboxSpec>,
     ) -> EffectiveVmSettings {
-        let Some(profile_name) = policy.profile.as_deref() else {
-            let default_golden = self.config.profiles.get("default").and_then(|profile| {
-                let golden = profile.golden_snapshot.as_ref()?;
-                if let Some(spec) = spec
-                    && (spec.vcpu_count != profile.default_vcpu_count
-                        || spec.memory_mib != profile.default_memory_mib)
-                {
-                    return None;
-                }
-                Some(golden.clone())
-            });
-            return EffectiveVmSettings {
+        let mut settings = if let Some(profile_name) = policy.profile.as_deref()
+            && let Some(profile) = self.config.profiles.get(profile_name)
+        {
+            let kernel_image = profile
+                .kernel_ref
+                .as_deref()
+                .map_or_else(|| self.config.kernel_image.clone(), PathBuf::from);
+            let boot_args = profile
+                .boot_args
+                .clone()
+                .unwrap_or_else(|| self.config.boot_args.clone());
+            let balloon = if profile.balloon_mib.is_some() || profile.free_page_reporting {
+                Some(BalloonConfig {
+                    amount_mib: profile.balloon_mib.unwrap_or(0),
+                    deflate_on_oom: true,
+                    stats_polling_interval_s: 0,
+                    free_page_reporting: profile.free_page_reporting.then_some(true),
+                })
+            } else if profile.name == "default" {
+                self.config.balloon.clone()
+            } else {
+                None
+            };
+            EffectiveVmSettings {
+                kernel_image,
+                boot_args,
+                track_dirty_pages: profile.track_dirty_pages,
+                evict_on_pause: profile.evict_on_pause,
+                prefer_uffd: self.config.uffd_lazy_memory && profile.prefer_uffd,
+                balloon,
+                golden_snapshot: profile.golden_snapshot.clone(),
+            }
+        } else {
+            let default_golden = if policy.profile.is_none() && policy.template.is_none() {
+                self.config.profiles.get("default").and_then(|profile| {
+                    let golden = profile.golden_snapshot.as_ref()?;
+                    if let Some(spec) = spec
+                        && (spec.vcpu_count != profile.default_vcpu_count
+                            || spec.memory_mib != profile.default_memory_mib)
+                    {
+                        return None;
+                    }
+                    Some(golden.clone())
+                })
+            } else {
+                None
+            };
+            EffectiveVmSettings {
                 kernel_image: self.config.kernel_image.clone(),
                 boot_args: self.config.boot_args.clone(),
                 track_dirty_pages: self.config.incremental_snapshots,
@@ -2031,48 +2456,35 @@ impl FirecrackerRuntime {
                 prefer_uffd: self.config.uffd_lazy_memory,
                 balloon: self.config.balloon.clone(),
                 golden_snapshot: default_golden,
-            };
+            }
         };
-        let Some(profile) = self.config.profiles.get(profile_name) else {
-            return EffectiveVmSettings {
-                kernel_image: self.config.kernel_image.clone(),
-                boot_args: self.config.boot_args.clone(),
-                track_dirty_pages: self.config.incremental_snapshots,
-                evict_on_pause: self.config.evict_on_pause,
-                prefer_uffd: self.config.uffd_lazy_memory,
-                balloon: self.config.balloon.clone(),
-                golden_snapshot: None,
-            };
-        };
-        let kernel_image = profile
-            .kernel_ref
-            .as_deref()
-            .map_or_else(|| self.config.kernel_image.clone(), PathBuf::from);
-        let boot_args = profile
-            .boot_args
-            .clone()
-            .unwrap_or_else(|| self.config.boot_args.clone());
-        let balloon = if profile.balloon_mib.is_some() || profile.free_page_reporting {
-            Some(BalloonConfig {
-                amount_mib: profile.balloon_mib.unwrap_or(0),
-                deflate_on_oom: true,
-                stats_polling_interval_s: 0,
-                free_page_reporting: profile.free_page_reporting.then_some(true),
-            })
-        } else if profile.name == "default" {
-            self.config.balloon.clone()
-        } else {
-            None
-        };
-        EffectiveVmSettings {
-            kernel_image,
-            boot_args,
-            track_dirty_pages: profile.track_dirty_pages,
-            evict_on_pause: profile.evict_on_pause,
-            prefer_uffd: self.config.uffd_lazy_memory && profile.prefer_uffd,
-            balloon,
-            golden_snapshot: profile.golden_snapshot.clone(),
+        if let Some(tmpl_golden) = &policy.template_snapshot {
+            settings.golden_snapshot = Some(tmpl_golden.clone());
         }
+        if let Some(init_path) = &policy.template_init_path {
+            settings.boot_args =
+                template_builder::apply_init_to_boot_args(&settings.boot_args, init_path);
+        }
+        settings
+    }
+
+    fn golden_snapshot_satisfies_disk_mib(
+        &self,
+        golden: &GoldenSnapshotRef,
+        requested_mib: u32,
+    ) -> bool {
+        let requested_bytes = u64::from(requested_mib).saturating_mul(1024 * 1024);
+        let Ok(manifest) = self
+            .storage
+            .load_checkpoint(&golden.source_sandbox, &golden.checkpoint_id)
+        else {
+            return false;
+        };
+        let golden_bytes = manifest
+            .writable_delta
+            .as_ref()
+            .map_or(manifest.writable_layer.bytes, |delta| delta.logical_bytes);
+        golden_bytes >= requested_bytes
     }
 
     fn resolve_vm_settings(&self, policy: &SandboxPolicy) -> EffectiveVmSettings {
@@ -2097,6 +2509,10 @@ impl FirecrackerRuntime {
         let mut cleaned = 0_u32;
         for entry in fs::read_dir(root).map_err(FirecrackerRuntimeError::Io)? {
             let entry = entry.map_err(FirecrackerRuntimeError::Io)?;
+            tap_network::cleanup_orphaned_tap_in_dir(
+                &entry.path(),
+                self.config.tap_network.backend,
+            );
             let pid_path = entry.path().join("firecracker.pid");
             if !pid_path.is_file() {
                 continue;
@@ -2186,6 +2602,15 @@ impl FirecrackerRuntime {
             emit_proxy_stats(id.as_str(), "evict_on_pause", proxy.stats());
             proxy.shutdown();
         }
+        let sandbox_dir = self.sandbox_dir(id);
+        if let Some(att) = record.tap_attachment.take() {
+            tap_network::teardown_tap_network(
+                &mut self.tap_allocator,
+                &self.config.tap_network,
+                &att,
+                &sandbox_dir,
+            );
+        }
         if let (Some(provider), Some(lease)) = (
             record.lazy_memory_provider.as_ref(),
             record.lazy_memory_lease.as_ref(),
@@ -2197,7 +2622,6 @@ impl FirecrackerRuntime {
             );
         }
         let _ = self.storage.unpin_owner(id.as_str());
-        let sandbox_dir = self.sandbox_dir(id);
         let _ = remove_file_if_exists(&record.socket_path);
         let _ = remove_file_if_exists(&sandbox_dir.join("guest.vsock"));
         let _ = remove_file_if_exists(
@@ -2423,11 +2847,40 @@ impl FirecrackerRuntime {
         Ok((Some(handle), proxy_env))
     }
 
+    #[cfg(test)]
     fn apply_policy_hooks(
         id: &SandboxId,
         sandbox_dir: &Path,
         rootfs: &Path,
         policy: &SandboxPolicy,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        let mount_hook_required = policy
+            .mounts
+            .iter()
+            .any(|m| m.kind == mabox_control::MountKind::HostPath);
+        let vault_hook_required = policy
+            .vaults
+            .iter()
+            .any(|v| !v.secret_ref.starts_with("env://") && !v.secret_ref.starts_with("file://"));
+        Self::apply_policy_hooks_with_requirements(
+            id,
+            sandbox_dir,
+            rootfs,
+            policy,
+            mount_hook_required,
+            vault_hook_required,
+            false,
+        )
+    }
+
+    fn apply_policy_hooks_with_requirements(
+        id: &SandboxId,
+        sandbox_dir: &Path,
+        rootfs: &Path,
+        policy: &SandboxPolicy,
+        mount_hook_required: bool,
+        vault_hook_required: bool,
+        tap_network_handled: bool,
     ) -> Result<(), FirecrackerRuntimeError> {
         let mut sanitized_policy = policy.clone();
         sanitized_policy.ensure_secret_placeholders();
@@ -2441,35 +2894,43 @@ impl FirecrackerRuntime {
             .map_err(|error| FirecrackerRuntimeError::Policy(error.to_string()))?;
         fs::write(&manifest_path, bytes).map_err(FirecrackerRuntimeError::Io)?;
 
-        let network_requires_external_hook = !sanitized_policy.network.rules.is_empty()
-            || (!Self::policy_uses_builtin_proxy(&sanitized_policy)
-                && sanitized_policy.network != mabox_control::NetworkPolicy::default());
+        let network_requires_external_hook = !tap_network_handled
+            && (sanitized_policy.network.uses_tap_networking()
+                || (!Self::policy_uses_builtin_proxy(&sanitized_policy)
+                    && sanitized_policy.network != mabox_control::NetworkPolicy::default()));
         let hooks = [
             (
                 "network",
+                network_requires_external_hook,
                 network_requires_external_hook,
                 "MABOX_NETWORK_HOOK",
             ),
             (
                 "vault",
+                vault_hook_required,
                 !sanitized_policy.vaults.is_empty(),
                 "MABOX_VAULT_HOOK",
             ),
             (
                 "mount",
+                mount_hook_required,
                 !sanitized_policy.mounts.is_empty(),
                 "MABOX_MOUNT_HOOK",
             ),
         ];
-        for (kind, required, variable) in hooks {
-            if !required {
-                continue;
-            }
-            let hook = std::env::var_os(variable).ok_or_else(|| {
-                FirecrackerRuntimeError::Policy(format!(
-                    "sandbox policy requires {variable} for {kind} enforcement"
-                ))
-            })?;
+        for (kind, required, invoke_if_set, variable) in hooks {
+            let hook = match std::env::var_os(variable) {
+                Some(h) if invoke_if_set => h,
+                None if required => {
+                    let hint = if kind == "network" {
+                        "sandbox policy requires MABOX_TAP_NETWORKING=true (built-in virtio-net/TAP + nftables) or MABOX_NETWORK_HOOK for network enforcement".to_owned()
+                    } else {
+                        format!("sandbox policy requires {variable} for {kind} enforcement")
+                    };
+                    return Err(FirecrackerRuntimeError::Policy(hint));
+                }
+                Some(_) | None => continue,
+            };
             let mut child = Command::new(&hook)
                 .env("MABOX_SANDBOX_ID", id.as_str())
                 .env("MABOX_SANDBOX_DIR", sandbox_dir)
@@ -2522,9 +2983,12 @@ impl FirecrackerRuntime {
             vsock_path,
             spec,
             &settings,
+            &[],
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn configure_new_vm_with_settings(
         &self,
         socket_path: &Path,
@@ -2532,6 +2996,8 @@ impl FirecrackerRuntime {
         vsock_path: &Path,
         spec: &SandboxSpec,
         settings: &EffectiveVmSettings,
+        extra_drives: &[storage_mounts::PreparedDrive],
+        network_interface: Option<&NetworkInterface>,
     ) -> Result<FirecrackerSession, FirecrackerRuntimeError> {
         let mut session = self.wait_for_session(socket_path)?;
         session
@@ -2560,14 +3026,30 @@ impl FirecrackerRuntime {
                 is_read_only: false,
             })
             .map_err(FirecrackerRuntimeError::Api)?;
+        for drive in extra_drives {
+            session
+                .put_drive(&Drive {
+                    drive_id: drive.drive_id.clone(),
+                    path_on_host: drive.relative_path.clone(),
+                    is_root_device: false,
+                    is_read_only: drive.is_read_only,
+                })
+                .map_err(FirecrackerRuntimeError::Api)?;
+        }
         session
             .put_machine_config(&MachineConfig {
                 vcpu_count: spec.vcpu_count,
                 mem_size_mib: spec.memory_mib,
                 smt: Some(false),
                 track_dirty_pages: Some(settings.track_dirty_pages),
+                cpu_template: self.config.cpu_template,
             })
             .map_err(FirecrackerRuntimeError::Api)?;
+        if let Some(cpu_cfg) = self.config.cpu_config_json.as_deref() {
+            session
+                .put_cpu_config(cpu_cfg)
+                .map_err(FirecrackerRuntimeError::Api)?;
+        }
         session
             .put_vsock(&Vsock {
                 vsock_id: "vsock0".to_owned(),
@@ -2578,6 +3060,11 @@ impl FirecrackerRuntime {
                     .to_string(),
             })
             .map_err(FirecrackerRuntimeError::Api)?;
+        if let Some(nic) = network_interface {
+            session
+                .put_network_interface(nic)
+                .map_err(FirecrackerRuntimeError::Api)?;
+        }
         if let Some(balloon) = &settings.balloon {
             let mut clamped = balloon.clone();
             if clamped.amount_mib >= spec.memory_mib {
@@ -2613,8 +3100,16 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
         }
         self.check_overcommit_admission(Some(spec), detect_host_memory())?;
-        let settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
-        if let Some(golden) = &settings.golden_snapshot {
+        let mut settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
+        let mounts_and_vaults_ok = policy.mounts.is_empty()
+            && policy.vaults.is_empty()
+            && !policy.network.uses_tap_networking();
+        if mounts_and_vaults_ok
+            && let Some(golden) = &settings.golden_snapshot
+            && policy.disk_size_mib.is_none_or(|requested_mib| {
+                self.golden_snapshot_satisfies_disk_mib(golden, requested_mib)
+            })
+        {
             let golden_ref = CheckpointRef::from_source(
                 golden.source_sandbox.clone(),
                 golden.checkpoint_id.clone(),
@@ -2646,16 +3141,25 @@ impl RuntimeControl for FirecrackerRuntime {
                 Err(error) => return Err(error),
             }
         }
-        let rootfs = Path::new(&spec.image_ref);
-        if !rootfs.is_absolute() {
-            return Err(FirecrackerRuntimeError::RootfsMustBeAbsolute(
-                spec.image_ref.clone(),
-            ));
-        }
-        if !rootfs.is_file() {
-            return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
-        }
-        let base_blob = self.resolve_or_import_base_rootfs(rootfs)?;
+        let base_blob = if let Some(parsed) = parse_cas_ref(&spec.image_ref) {
+            let digest = parsed.map_err(FirecrackerRuntimeError::Storage)?;
+            let (blob, _cached_path) = self
+                .storage
+                .ensure_blob_local(&digest)
+                .map_err(FirecrackerRuntimeError::Storage)?;
+            blob
+        } else {
+            let rootfs = Path::new(&spec.image_ref);
+            if !rootfs.is_absolute() {
+                return Err(FirecrackerRuntimeError::RootfsMustBeAbsolute(
+                    spec.image_ref.clone(),
+                ));
+            }
+            if !rootfs.is_file() {
+                return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
+            }
+            self.resolve_or_import_base_rootfs(rootfs)?
+        };
         let writable = self
             .storage
             .create_writable_layer(id.as_str(), &base_blob.digest)
@@ -2668,20 +3172,113 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
         let writable_rootfs = writable.path;
+        let mut needs_online_grow = false;
+        if let Some(target_disk_mib) = policy.disk_size_mib {
+            match storage_mounts::expand_ext4_disk_image(&writable_rootfs, target_disk_mib) {
+                Ok(report) => {
+                    needs_online_grow = report.needs_online_grow;
+                }
+                Err(error) => {
+                    let _ = self.storage.unpin_owner(id.as_str());
+                    self.cleanup_writable_rootfs(&writable_rootfs);
+                    return Err(FirecrackerRuntimeError::Io(error));
+                }
+            }
+        }
         let mut normalized_policy = policy.clone();
         normalized_policy.ensure_secret_placeholders();
-        if let Err(error) =
-            Self::apply_policy_hooks(id, &sandbox_dir, &writable_rootfs, &normalized_policy)
-        {
+        let prepared_mounts = match storage_mounts::prepare_firecracker_mounts(
+            &self.storage,
+            &sandbox_dir,
+            &normalized_policy,
+            &self.config.secret_overrides,
+            &storage_mounts::PrepareMountsOptions::default(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = self.storage.unpin_owner(id.as_str());
+                self.cleanup_writable_rootfs(&writable_rootfs);
+                return Err(FirecrackerRuntimeError::Policy(error));
+            }
+        };
+        let mut tap_attachment =
+            if normalized_policy.network.uses_tap_networking() && self.config.tap_network.enabled {
+                match tap_network::provision_tap_network(
+                    &mut self.tap_allocator,
+                    &self.config.tap_network,
+                    &normalized_policy.network,
+                    &sandbox_dir,
+                ) {
+                    Ok(att) => Some(att),
+                    Err(error) => {
+                        let _ = self.storage.unpin_owner(id.as_str());
+                        self.cleanup_writable_rootfs(&writable_rootfs);
+                        return Err(FirecrackerRuntimeError::Policy(error));
+                    }
+                }
+            } else {
+                None
+            };
+        if let Err(error) = Self::apply_policy_hooks_with_requirements(
+            id,
+            &sandbox_dir,
+            &writable_rootfs,
+            &normalized_policy,
+            prepared_mounts.needs_external_mount_hook,
+            prepared_mounts.needs_external_vault_hook,
+            tap_attachment.is_some(),
+        ) {
+            if let Some(att) = tap_attachment.take() {
+                tap_network::teardown_tap_network(
+                    &mut self.tap_allocator,
+                    &self.config.tap_network,
+                    &att,
+                    &sandbox_dir,
+                );
+            }
             let _ = self.storage.unpin_owner(id.as_str());
             let _ = fs::remove_file(sandbox_dir.join("policy.json"));
             self.cleanup_writable_rootfs(&writable_rootfs);
             return Err(error);
         }
+        let extra_boot_args = match storage_mounts::encode_guest_mount_boot_args(
+            &prepared_mounts.directives,
+            needs_online_grow,
+        ) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                if let Some(att) = tap_attachment.take() {
+                    tap_network::teardown_tap_network(
+                        &mut self.tap_allocator,
+                        &self.config.tap_network,
+                        &att,
+                        &sandbox_dir,
+                    );
+                }
+                let _ = self.storage.unpin_owner(id.as_str());
+                let _ = fs::remove_file(sandbox_dir.join("policy.json"));
+                self.cleanup_writable_rootfs(&writable_rootfs);
+                return Err(FirecrackerRuntimeError::Policy(error));
+            }
+        };
+        settings.boot_args =
+            storage_mounts::append_boot_args(&settings.boot_args, &extra_boot_args);
+        if let Some(att) = &tap_attachment {
+            let net_arg = att.to_guest_boot_arg();
+            settings.boot_args = storage_mounts::append_boot_args(&settings.boot_args, &net_arg);
+        }
         let (mut egress_proxy, proxy_env) =
             match self.start_builtin_egress_proxy(id, &sandbox_dir, &normalized_policy) {
                 Ok(result) => result,
                 Err(error) => {
+                    if let Some(att) = tap_attachment.take() {
+                        tap_network::teardown_tap_network(
+                            &mut self.tap_allocator,
+                            &self.config.tap_network,
+                            &att,
+                            &sandbox_dir,
+                        );
+                    }
                     let _ = self.storage.unpin_owner(id.as_str());
                     let _ = fs::remove_file(sandbox_dir.join("policy.json"));
                     self.cleanup_writable_rootfs(&writable_rootfs);
@@ -2696,6 +3293,14 @@ impl RuntimeControl for FirecrackerRuntime {
         if let Err(error) = link_sandbox_rootfs(&sandbox_dir, &writable_rootfs) {
             if let Some(mut proxy) = egress_proxy.take() {
                 proxy.shutdown();
+            }
+            if let Some(att) = tap_attachment.take() {
+                tap_network::teardown_tap_network(
+                    &mut self.tap_allocator,
+                    &self.config.tap_network,
+                    &att,
+                    &sandbox_dir,
+                );
             }
             let _ = self.storage.unpin_owner(id.as_str());
             self.cleanup_writable_rootfs(&writable_rootfs);
@@ -2719,6 +3324,14 @@ impl RuntimeControl for FirecrackerRuntime {
                 if let Some(mut proxy) = egress_proxy.take() {
                     proxy.shutdown();
                 }
+                if let Some(att) = tap_attachment.take() {
+                    tap_network::teardown_tap_network(
+                        &mut self.tap_allocator,
+                        &self.config.tap_network,
+                        &att,
+                        &sandbox_dir,
+                    );
+                }
                 let _ = self.storage.unpin_owner(id.as_str());
                 self.cleanup_writable_rootfs(&writable_rootfs);
                 return Err(FirecrackerRuntimeError::Io(error));
@@ -2729,23 +3342,44 @@ impl RuntimeControl for FirecrackerRuntime {
             if let Some(mut proxy) = egress_proxy.take() {
                 proxy.shutdown();
             }
+            if let Some(att) = tap_attachment.take() {
+                tap_network::teardown_tap_network(
+                    &mut self.tap_allocator,
+                    &self.config.tap_network,
+                    &att,
+                    &sandbox_dir,
+                );
+            }
             let _ = self.storage.unpin_owner(id.as_str());
             self.cleanup_writable_rootfs(&writable_rootfs);
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
+        let fc_nic = tap_attachment
+            .as_ref()
+            .map(|att| att.to_firecracker_interface(&self.config.tap_network));
         let session = match self.configure_new_vm_with_settings(
             &socket_path,
             &writable_rootfs,
             &vsock_path,
             spec,
             &settings,
+            &prepared_mounts.drives,
+            fc_nic.as_ref(),
         ) {
             Ok(session) => session,
             Err(error) => {
                 Self::cleanup_failed_child(&mut child, &socket_path);
                 if let Some(mut proxy) = egress_proxy.take() {
                     proxy.shutdown();
+                }
+                if let Some(att) = tap_attachment.take() {
+                    tap_network::teardown_tap_network(
+                        &mut self.tap_allocator,
+                        &self.config.tap_network,
+                        &att,
+                        &sandbox_dir,
+                    );
                 }
                 let _ = self.storage.unpin_owner(id.as_str());
                 let _ = fs::remove_file(&pid_path);
@@ -2785,6 +3419,8 @@ impl RuntimeControl for FirecrackerRuntime {
                 last_checkpoint: None,
                 spec: Some(spec.clone()),
                 policy: normalized_policy,
+                attached_writable_volumes: prepared_mounts.writable_volumes,
+                tap_attachment,
             },
         );
         Ok(())
@@ -2800,20 +3436,30 @@ impl RuntimeControl for FirecrackerRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
-        let mut merged_env = record.proxy_env.clone();
+        let mut merged_env = record.policy.template_env.clone();
+        merged_env.extend(
+            record
+                .proxy_env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         merged_env.extend(
             request
                 .env
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
+        let effective_cwd = request
+            .cwd
+            .clone()
+            .or_else(|| record.policy.template_workdir.clone());
         let result = record
             .guest_agent
             .exec_with_options(
                 request.request_id,
                 request.program.clone(),
                 request.args.clone(),
-                request.cwd.clone(),
+                effective_cwd,
                 merged_env,
                 request.timeout_ms,
             )
@@ -2964,6 +3610,11 @@ impl RuntimeControl for FirecrackerRuntime {
             }
         }
         snapshot_result?;
+        let writable_volumes = self
+            .sandboxes
+            .get(id)
+            .map_or_default(|r| r.attached_writable_volumes.clone());
+        self.sync_and_record_volumes(id, &writable_volumes);
         if settings.evict_on_pause {
             self.evict_paused_sandbox(id, checkpoint)?;
         }
@@ -3029,15 +3680,55 @@ impl RuntimeControl for FirecrackerRuntime {
         let snapshot_path = prepared.snapshot_path.clone();
         let writable_rootfs = prepared.writable_rootfs.clone();
         let base_layer = prepared.manifest.base_layer.digest.clone();
+        let checkpoint_compat = prepared.manifest.runtime_compat.clone();
 
         let sandbox_dir = self.sandbox_dir(id);
         if let Err(error) = fs::create_dir_all(&sandbox_dir) {
             let _ = self.storage.abort_prepared_checkpoint(&prepared);
             return Err(FirecrackerRuntimeError::Io(error));
         }
-        if let Err(error) =
-            Self::apply_policy_hooks(id, &sandbox_dir, &writable_rootfs, &normalized_policy)
-        {
+        let mut tap_attachment =
+            if normalized_policy.network.uses_tap_networking() && self.config.tap_network.enabled {
+                match tap_network::provision_tap_network(
+                    &mut self.tap_allocator,
+                    &self.config.tap_network,
+                    &normalized_policy.network,
+                    &sandbox_dir,
+                ) {
+                    Ok(att) => Some(att),
+                    Err(error) => {
+                        let _ = self.storage.abort_prepared_checkpoint(&prepared);
+                        return Err(FirecrackerRuntimeError::Policy(error));
+                    }
+                }
+            } else {
+                None
+            };
+        let mount_hook_required = normalized_policy
+            .mounts
+            .iter()
+            .any(|m| m.kind == mabox_control::MountKind::HostPath);
+        let vault_hook_required = normalized_policy
+            .vaults
+            .iter()
+            .any(|v| !v.secret_ref.starts_with("env://") && !v.secret_ref.starts_with("file://"));
+        if let Err(error) = Self::apply_policy_hooks_with_requirements(
+            id,
+            &sandbox_dir,
+            &writable_rootfs,
+            &normalized_policy,
+            mount_hook_required,
+            vault_hook_required,
+            tap_attachment.is_some(),
+        ) {
+            if let Some(att) = tap_attachment.take() {
+                tap_network::teardown_tap_network(
+                    &mut self.tap_allocator,
+                    &self.config.tap_network,
+                    &att,
+                    &sandbox_dir,
+                );
+            }
             let _ = self.storage.abort_prepared_checkpoint(&prepared);
             let _ = fs::remove_file(sandbox_dir.join("policy.json"));
             return Err(error);
@@ -3046,6 +3737,14 @@ impl RuntimeControl for FirecrackerRuntime {
             match self.start_builtin_egress_proxy(id, &sandbox_dir, &normalized_policy) {
                 Ok(result) => result,
                 Err(error) => {
+                    if let Some(att) = tap_attachment.take() {
+                        tap_network::teardown_tap_network(
+                            &mut self.tap_allocator,
+                            &self.config.tap_network,
+                            &att,
+                            &sandbox_dir,
+                        );
+                    }
                     let _ = self.storage.abort_prepared_checkpoint(&prepared);
                     let _ = fs::remove_file(sandbox_dir.join("policy.json"));
                     return Err(error);
@@ -3243,8 +3942,24 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
+        let selected_fc_bin = checkpoint_compat
+            .as_ref()
+            .and_then(|compat| {
+                self.config.runtime_slots_dir.as_ref().and_then(|dir| {
+                    mabox_storage::RuntimeSlotRegistry::open(
+                        dir,
+                        mabox_storage::DEFAULT_RETAINED_RUNTIME_SLOTS,
+                    )
+                    .ok()
+                    .and_then(|reg| {
+                        reg.resolve(&compat.compat_class_id)
+                            .map(|slot| slot.firecracker_bin.clone())
+                    })
+                })
+            })
+            .unwrap_or_else(|| self.config.firecracker_bin.clone());
         let firecracker_bin =
-            absolutize_path(&self.config.firecracker_bin).map_err(FirecrackerRuntimeError::Io)?;
+            absolutize_path(&selected_fc_bin).map_err(FirecrackerRuntimeError::Io)?;
         let abs_socket_path = absolutize_path(&socket_path).map_err(FirecrackerRuntimeError::Io)?;
         let mut child = match Command::new(&firecracker_bin)
             .current_dir(&sandbox_dir)
@@ -3262,6 +3977,14 @@ impl RuntimeControl for FirecrackerRuntime {
                 }
                 if let Some(mut proxy) = egress_proxy.take() {
                     proxy.shutdown();
+                }
+                if let Some(att) = tap_attachment.take() {
+                    tap_network::teardown_tap_network(
+                        &mut self.tap_allocator,
+                        &self.config.tap_network,
+                        &att,
+                        &sandbox_dir,
+                    );
                 }
                 if let (Some(provider), Some(lease)) =
                     (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
@@ -3283,6 +4006,14 @@ impl RuntimeControl for FirecrackerRuntime {
             }
             if let Some(mut proxy) = egress_proxy.take() {
                 proxy.shutdown();
+            }
+            if let Some(att) = tap_attachment.take() {
+                tap_network::teardown_tap_network(
+                    &mut self.tap_allocator,
+                    &self.config.tap_network,
+                    &att,
+                    &sandbox_dir,
+                );
             }
             if let (Some(provider), Some(lease)) =
                 (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
@@ -3344,6 +4075,14 @@ impl RuntimeControl for FirecrackerRuntime {
                     emit_proxy_stats(id.as_str(), "restore_failed", proxy.stats());
                     proxy.shutdown();
                 }
+                if let Some(att) = tap_attachment.take() {
+                    tap_network::teardown_tap_network(
+                        &mut self.tap_allocator,
+                        &self.config.tap_network,
+                        &att,
+                        &sandbox_dir,
+                    );
+                }
                 if let (Some(provider), Some(lease)) =
                     (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
                 {
@@ -3391,6 +4130,8 @@ impl RuntimeControl for FirecrackerRuntime {
                 last_checkpoint: Some(checkpoint.clone()),
                 spec: None,
                 policy: normalized_policy,
+                attached_writable_volumes: Vec::new(),
+                tap_attachment,
             },
         );
         Ok(())
@@ -3531,12 +4272,21 @@ impl RuntimeControl for FirecrackerRuntime {
         self.storage
             .unpin_owner(id.as_str())
             .map_err(FirecrackerRuntimeError::Storage)?;
-        let record = self
+        let mut record = self
             .sandboxes
             .remove(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
-        remove_file_if_exists(&record.socket_path).map_err(FirecrackerRuntimeError::Io)?;
         let sandbox_dir = self.sandbox_dir(id);
+        if let Some(att) = record.tap_attachment.take() {
+            tap_network::teardown_tap_network(
+                &mut self.tap_allocator,
+                &self.config.tap_network,
+                &att,
+                &sandbox_dir,
+            );
+        }
+        self.sync_and_record_volumes(id, &record.attached_writable_volumes);
+        remove_file_if_exists(&record.socket_path).map_err(FirecrackerRuntimeError::Io)?;
         let _ = remove_file_if_exists(&sandbox_dir.join("guest.vsock"));
         let _ = remove_file_if_exists(
             &sandbox_dir.join(format!("guest.vsock_{GUEST_EGRESS_PROXY_PORT}")),
@@ -3938,6 +4688,7 @@ pub struct FirecrackerExecHandle {
     sandbox_id: SandboxId,
     guest_agent: GuestAgentClient,
     proxy_env: BTreeMap<String, String>,
+    default_cwd: Option<String>,
 }
 
 impl FirecrackerExecHandle {
@@ -3961,7 +4712,7 @@ impl FirecrackerExecHandle {
                 request.request_id,
                 request.program.clone(),
                 request.args.clone(),
-                request.cwd.clone(),
+                request.cwd.clone().or_else(|| self.default_cwd.clone()),
                 merged_env,
                 request.timeout_ms,
             )
@@ -4730,6 +5481,19 @@ where
             .ok_or_else(|| NodeError::NotFound(id.clone()))
     }
 
+    fn clear_existing_for_restore(&mut self, id: &SandboxId) -> Result<(), NodeError<R::Error>> {
+        let Some(state) = self.sandboxes.get(id).map(|record| record.state) else {
+            return Ok(());
+        };
+        if matches!(state, SandboxState::Running | SandboxState::Paused) {
+            self.destroy(id)?;
+        } else {
+            let _ = self.runtime.destroy(id);
+            self.sandboxes.remove(id);
+        }
+        Ok(())
+    }
+
     /// Renews a lease without exceeding its hard deadline.
     ///
     /// A request received after the soft or hard deadline is rejected. A
@@ -5079,17 +5843,19 @@ where
                 .pause(&id, CheckpointRef::new(checkpoint_id.clone())),
             NodeCommandKind::Restore { checkpoint } => {
                 let source_sandbox = checkpoint.source_sandbox.as_str();
-                self.agent.restore_at_from_with_policy(
-                    &id,
-                    spec,
-                    source_sandbox,
-                    CheckpointRef::from_source(
-                        source_sandbox.to_owned(),
-                        checkpoint.checkpoint_id.clone(),
-                    ),
-                    policy,
-                    unix_now_ms(),
-                )
+                self.agent.clear_existing_for_restore(&id).and_then(|()| {
+                    self.agent.restore_at_from_with_policy(
+                        &id,
+                        spec,
+                        source_sandbox,
+                        CheckpointRef::from_source(
+                            source_sandbox.to_owned(),
+                            checkpoint.checkpoint_id.clone(),
+                        ),
+                        policy,
+                        unix_now_ms(),
+                    )
+                })
             }
             NodeCommandKind::Destroy => {
                 let res = self.agent.destroy(&id);
@@ -5415,6 +6181,7 @@ mod tests {
             memory: blob,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            runtime_compat: None,
             created_at_unix_ms: 1,
         };
         let lease = provider
@@ -5465,6 +6232,7 @@ mod tests {
             memory: blob,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            runtime_compat: None,
             created_at_unix_ms: 1,
         };
         let result = provider.acquire("sandbox-a", "checkpoint-1", &manifest);
@@ -6527,6 +7295,8 @@ mod tests {
                 last_checkpoint: None,
                 spec: Some(spec()),
                 policy: SandboxPolicy::default(),
+                attached_writable_volumes: Vec::new(),
+                tap_attachment: None,
             },
         );
 
@@ -6673,6 +7443,8 @@ mod tests {
                 last_checkpoint: None,
                 spec: Some(spec()),
                 policy: SandboxPolicy::default(),
+                attached_writable_volumes: Vec::new(),
+                tap_attachment: None,
             },
         );
 
@@ -6802,6 +7574,7 @@ mod tests {
             memory: blob.clone(),
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            runtime_compat: None,
         };
 
         // Local full Golden Snapshot + policy enabled -> share OS page cache via File!
@@ -6847,5 +7620,480 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert_eq!(s1.used_pct_since(s0), Some(80));
         assert_eq!(s0.used_pct_since(s0), None);
         assert_eq!(super::parse_proc_stat_cpu("intr 123\n"), None);
+    }
+
+    #[test]
+    fn loopback_node_in_place_restore_replaces_paused_sandbox_with_historical_checkpoint() {
+        let mut node = LoopbackNode::new(NodeAgent::new(crate::InMemoryRuntime::default()));
+        let policy = SandboxPolicy::default();
+        let sb_spec = spec();
+
+        let started = node
+            .apply_with_policy(
+                &NodeCommand {
+                    operation_id: "op-start".to_owned(),
+                    sandbox: "sb-rollback".to_owned(),
+                    generation: 1,
+                    fence_token: 1,
+                    kind: NodeCommandKind::Start,
+                },
+                &sb_spec,
+                &policy,
+            )
+            .expect("start");
+        assert_eq!(started.observed, mabox_control::SandboxStateWire::Running);
+
+        let cp1 = node
+            .apply_with_policy(
+                &NodeCommand {
+                    operation_id: "op-cp1".to_owned(),
+                    sandbox: "sb-rollback".to_owned(),
+                    generation: 1,
+                    fence_token: 1,
+                    kind: NodeCommandKind::Snapshot {
+                        checkpoint_id: "cp-1".to_owned(),
+                    },
+                },
+                &sb_spec,
+                &policy,
+            )
+            .expect("cp-1");
+        assert_eq!(cp1.observed, mabox_control::SandboxStateWire::Paused);
+
+        node.apply_with_policy(
+            &NodeCommand {
+                operation_id: "op-resume".to_owned(),
+                sandbox: "sb-rollback".to_owned(),
+                generation: 1,
+                fence_token: 1,
+                kind: NodeCommandKind::Resume,
+            },
+            &sb_spec,
+            &policy,
+        )
+        .expect("resume");
+
+        let cp2 = node
+            .apply_with_policy(
+                &NodeCommand {
+                    operation_id: "op-cp2".to_owned(),
+                    sandbox: "sb-rollback".to_owned(),
+                    generation: 1,
+                    fence_token: 1,
+                    kind: NodeCommandKind::Snapshot {
+                        checkpoint_id: "cp-2".to_owned(),
+                    },
+                },
+                &sb_spec,
+                &policy,
+            )
+            .expect("cp-2");
+        assert_eq!(cp2.observed, mabox_control::SandboxStateWire::Paused);
+
+        // In-place rollback on the same LoopbackNode from paused cp-2 back to cp-1!
+        let restored = node
+            .apply_with_policy(
+                &NodeCommand {
+                    operation_id: "op-restore-cp1".to_owned(),
+                    sandbox: "sb-rollback".to_owned(),
+                    generation: 2,
+                    fence_token: 2,
+                    kind: NodeCommandKind::Restore {
+                        checkpoint: mabox_control::CheckpointRef {
+                            source_sandbox: "sb-rollback".to_owned(),
+                            checkpoint_id: "cp-1".to_owned(),
+                        },
+                    },
+                },
+                &sb_spec,
+                &policy,
+            )
+            .expect("in-place historical restore must destroy stale instance and succeed");
+        assert_eq!(restored.observed, mabox_control::SandboxStateWire::Running);
+        assert_eq!(
+            restored
+                .checkpoint
+                .as_ref()
+                .map(|c| c.checkpoint_id.as_str()),
+            Some("cp-1")
+        );
+    }
+
+    #[test]
+    fn firecracker_remove_checkpoint_reclaims_unreferenced_cas_blobs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mabox-fc-remove-cp-gc-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let kernel = root.join("vmlinux");
+        let rootfs = root.join("rootfs.ext4");
+        let fc_bin = root.join("firecracker");
+        let vmstate = root.join("vmstate.bin");
+        let mem1 = root.join("mem1.bin");
+        let mem2 = root.join("mem2.bin");
+        std::fs::write(&kernel, b"kernel").expect("kernel");
+        std::fs::write(&rootfs, b"shared-base-rootfs-bytes").expect("rootfs");
+        std::fs::write(&fc_bin, b"fc").expect("fc");
+        std::fs::write(&vmstate, b"shared-vmstate-bytes").expect("vmstate");
+        std::fs::write(&mem1, b"unique-checkpoint-1-memory-bytes").expect("mem1");
+        std::fs::write(&mem2, b"unique-checkpoint-2-memory-bytes").expect("mem2");
+
+        let cfg = super::FirecrackerRuntimeConfig::new(&fc_bin, &kernel, &root);
+        let mut runtime = FirecrackerRuntime::new(cfg);
+        runtime.storage = mabox_storage::LayerStore::with_config(
+            root.join("storage"),
+            mabox_storage::LayerStoreConfig {
+                gc_grace: Duration::ZERO,
+                ..mabox_storage::LayerStoreConfig::default()
+            },
+        );
+
+        let base_blob = runtime
+            .storage()
+            .put_file(&rootfs)
+            .expect("put shared base rootfs");
+        let m1 = runtime
+            .storage()
+            .commit_checkpoint("sb-gc", "cp-1", &base_blob.digest, &rootfs, &vmstate, &mem1)
+            .expect("commit cp-1");
+        let m2 = runtime
+            .storage()
+            .commit_checkpoint("sb-gc", "cp-2", &base_blob.digest, &rootfs, &vmstate, &mem2)
+            .expect("commit cp-2");
+
+        // Deleting cp-1 must remove its manifest and reclaim unique mem1 while retaining shared blobs and cp-2!
+        let gc = runtime
+            .remove_checkpoint("sb-gc", "cp-1")
+            .expect("remove cp-1")
+            .expect("gc report");
+        assert!(gc.deleted_blobs >= 1);
+        assert!(runtime.storage().load_checkpoint("sb-gc", "cp-1").is_err());
+        assert!(runtime.storage().load_checkpoint("sb-gc", "cp-2").is_ok());
+        assert!(runtime.storage().verify(&base_blob.digest).is_ok());
+        assert!(runtime.storage().verify(&m2.memory.digest).is_ok());
+        assert!(runtime.storage().verify(&m1.memory.digest).is_err());
+
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn layer_store_cache_env_parser_and_golden_disk_size_compatibility() {
+        let defaults = super::parse_layer_store_config(None, None);
+        assert_eq!(defaults, mabox_storage::LayerStoreConfig::default());
+
+        let custom = super::parse_layer_store_config(Some("2048"), Some("16384"));
+        assert_eq!(custom.hot_cache_capacity_bytes, 2048 * 1024 * 1024);
+        assert_eq!(custom.warm_cache_capacity_bytes, 16384 * 1024 * 1024);
+
+        let invalid = super::parse_layer_store_config(Some("0"), Some("not-a-num"));
+        assert_eq!(invalid, mabox_storage::LayerStoreConfig::default());
+
+        // Verify Golden Snapshot disk_size_mib compatibility check: a 2 MiB golden
+        // rootfs satisfies <= 2 MiB requests and falls back to cold boot for 4 MiB.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mabox-fc-golden-disk-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let kernel = root.join("vmlinux");
+        let rootfs = root.join("rootfs.ext4");
+        let fc_bin = root.join("firecracker");
+        let vmstate = root.join("vmstate.bin");
+        let mem = root.join("mem.bin");
+        std::fs::write(&kernel, b"kernel").expect("kernel");
+        std::fs::write(&rootfs, vec![0u8; 2 * 1024 * 1024]).expect("2 MiB rootfs");
+        std::fs::write(&fc_bin, b"fc").expect("fc");
+        std::fs::write(&vmstate, b"vmstate").expect("vmstate");
+        std::fs::write(&mem, b"mem").expect("mem");
+
+        let mut cfg = super::FirecrackerRuntimeConfig::new(&fc_bin, &kernel, &root);
+        cfg.storage_config = custom;
+        let runtime = FirecrackerRuntime::new(cfg);
+
+        let base_blob = runtime
+            .storage()
+            .put_file(&rootfs)
+            .expect("put 2 MiB base rootfs");
+        runtime
+            .storage()
+            .commit_checkpoint(
+                "tmpl-sized-v1",
+                "golden-v1",
+                &base_blob.digest,
+                &rootfs,
+                &vmstate,
+                &mem,
+            )
+            .expect("commit golden");
+
+        let golden = mabox_control::GoldenSnapshotRef {
+            source_sandbox: "tmpl-sized-v1".to_owned(),
+            checkpoint_id: "golden-v1".to_owned(),
+        };
+        assert!(runtime.golden_snapshot_satisfies_disk_mib(&golden, 1));
+        assert!(runtime.golden_snapshot_satisfies_disk_mib(&golden, 2));
+        assert!(!runtime.golden_snapshot_satisfies_disk_mib(&golden, 4));
+        assert!(!runtime.golden_snapshot_satisfies_disk_mib(
+            &mabox_control::GoldenSnapshotRef {
+                source_sandbox: "missing".to_owned(),
+                checkpoint_id: "v1".to_owned(),
+            },
+            1
+        ));
+
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn firecracker_runtime_tap_mode_attaches_virtio_net_and_airgapped_stays_zero_nic() {
+        use std::io::Read as _;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root =
+            short_unix_temp_dir().join(format!("mabox-fc-tap-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create root");
+        let kernel = root.join("vmlinux");
+        let rootfs = root.join("rootfs.ext4");
+        let fc_bin = root.join("firecracker");
+        std::fs::write(&kernel, b"kernel").expect("kernel");
+        std::fs::write(&rootfs, b"rootfs").expect("rootfs");
+        std::fs::write(&fc_bin, b"fc").expect("fc");
+
+        let mut cfg = super::FirecrackerRuntimeConfig::new(&fc_bin, &kernel, &root);
+        cfg.tap_network = super::TapNetworkConfig {
+            enabled: true,
+            subnet_cidr: "172.18.0.0/16".to_owned(),
+            backend: super::TapBackendKind::DryRun,
+            rx_rate_mib_s: Some(50),
+            tx_rate_mib_s: Some(25),
+            ..super::TapNetworkConfig::default()
+        };
+        cfg.secret_overrides.insert(
+            "env://GH_TEST_TOKEN".to_owned(),
+            "ghp_real_secret".to_owned(),
+        );
+        let mut runtime = FirecrackerRuntime::new(cfg);
+
+        // Helper: mock Firecracker UDS server capturing all HTTP PUT paths & JSON bodies.
+        let spawn_mock_fc = |sock: PathBuf, expected_reqs: usize| {
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).expect("bind mock fc sock");
+            thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accept fc session");
+                let mut reader = BufReader::new(stream);
+                let mut seen: Vec<(String, serde_json::Value)> = Vec::new();
+                for _ in 0..expected_reqs {
+                    let mut req_line = String::new();
+                    reader.read_line(&mut req_line).expect("req line");
+                    let mut content_len = 0_usize;
+                    loop {
+                        let mut hdr = String::new();
+                        reader.read_line(&mut hdr).expect("hdr");
+                        if hdr == "\r\n" || hdr == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = hdr.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().expect("len");
+                        }
+                    }
+                    let mut body = vec![0_u8; content_len];
+                    reader.read_exact(&mut body).expect("body");
+                    let json: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                    seen.push((req_line.trim().to_owned(), json));
+                    reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n")
+                        .expect("write 204");
+                }
+                seen
+            })
+        };
+
+        let spec = SandboxSpec {
+            image_ref: rootfs.display().to_string(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+
+        // 1. Air-gapped default sends ZERO /network-interfaces/* requests and NO mabox.net= boot arg.
+        let air_api_socket = root.join("fc-air.sock");
+        let air_vsock_path = root.join("air.vsock");
+        let air_server = spawn_mock_fc(air_api_socket.clone(), 5); // boot, rootfs, machine, vsock, start
+        let air_settings = runtime.resolve_vm_settings(&SandboxPolicy::default());
+        let _air_session = runtime
+            .configure_new_vm_with_settings(
+                &air_api_socket,
+                &rootfs,
+                &air_vsock_path,
+                &spec,
+                &air_settings,
+                &[],
+                None,
+            )
+            .expect("air-gapped configure");
+        let air_reqs = air_server.join().expect("air server join");
+        assert!(
+            !air_reqs
+                .iter()
+                .any(|(line, _)| line.contains("/network-interfaces/")),
+            "air-gapped VM must attach zero virtio-net NICs"
+        );
+        assert!(
+            !air_reqs[0].1["boot_args"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("mabox.net="),
+            "air-gapped VM must not inject mabox.net boot arg"
+        );
+
+        // 2. TAP mode with L3 CIDR rules + L7 secret binding provisions TAP + nftables,
+        //    skips MABOX_NETWORK_HOOK, sends PUT /network-interfaces/eth0 + mabox.net=,
+        //    and concurrently runs L7 mabox-proxy for secret injection!
+        let tap_dir = root.join("sandboxes").join("sb-tap-1");
+        std::fs::create_dir_all(&tap_dir).expect("mkdir tap_dir");
+        let mut tap_policy = SandboxPolicy {
+            network: NetworkPolicy {
+                default_ingress: NetworkAction::Deny,
+                default_egress: NetworkAction::Deny,
+                mode: mabox_control::NetworkMode::Tap,
+                rules: vec![mabox_control::NetworkRule {
+                    direction: mabox_control::NetworkDirection::Egress,
+                    action: NetworkAction::Allow,
+                    cidr: "140.82.112.0/20".to_owned(),
+                    port_start: 22,
+                    port_end: 22,
+                    protocol: "tcp".to_owned(),
+                }],
+                allowed_hosts: vec!["api.github.com".to_owned()],
+                ..NetworkPolicy::default()
+            },
+            secrets: vec![mabox_control::SecretBinding {
+                env_name: "GH_TOKEN".to_owned(),
+                placeholder: String::new(),
+                allowed_hosts: vec!["api.github.com".to_owned()],
+                secret_ref: "env://GH_TEST_TOKEN".to_owned(),
+            }],
+            ..SandboxPolicy::default()
+        };
+        tap_policy.ensure_secret_placeholders();
+        let sb_id = SandboxId::new("sb-tap-1").expect("id");
+
+        let att = super::tap_network::provision_tap_network(
+            &mut runtime.tap_allocator,
+            &runtime.config.tap_network,
+            &tap_policy.network,
+            &tap_dir,
+        )
+        .expect("provision tap");
+        FirecrackerRuntime::apply_policy_hooks_with_requirements(
+            &sb_id,
+            &tap_dir,
+            &rootfs,
+            &tap_policy,
+            false,
+            false,
+            true,
+        )
+        .expect("built-in TAP must satisfy network enforcement without MABOX_NETWORK_HOOK");
+
+        let (mut proxy, proxy_env) = runtime
+            .start_builtin_egress_proxy(&sb_id, &tap_dir, &tap_policy)
+            .expect("L7 proxy alongside TAP");
+        assert!(proxy.is_some());
+        assert!(proxy_env.contains_key("HTTPS_PROXY"));
+        assert!(
+            proxy_env
+                .get("GH_TOKEN")
+                .is_some_and(|v| v.starts_with("mabox_secret_")),
+            "real secret must stay out of guest env"
+        );
+        if let Some(mut handle) = proxy.take() {
+            handle.shutdown();
+        }
+
+        let mut tap_settings = runtime.resolve_vm_settings(&tap_policy);
+        let net_arg = att.to_guest_boot_arg();
+        tap_settings.boot_args =
+            super::storage_mounts::append_boot_args(&tap_settings.boot_args, &net_arg);
+        let fc_nic = att.to_firecracker_interface(&runtime.config.tap_network);
+
+        let tap_api_socket = root.join("fc-tap.sock");
+        let tap_vsock_path = root.join("tap.vsock");
+        let tap_server = spawn_mock_fc(tap_api_socket.clone(), 6); // boot, rootfs, machine, vsock, net, start
+        let _tap_session = runtime
+            .configure_new_vm_with_settings(
+                &tap_api_socket,
+                &rootfs,
+                &tap_vsock_path,
+                &spec,
+                &tap_settings,
+                &[],
+                Some(&fc_nic),
+            )
+            .expect("tap configure");
+        let tap_reqs = tap_server.join().expect("tap server join");
+        assert!(
+            tap_reqs[0].1["boot_args"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("mabox.net=172.18.0.6/30:172.18.0.5:1.1.1.1,8.8.8.8:1500")
+        );
+        let nic_req = tap_reqs
+            .iter()
+            .find(|(line, _)| line.starts_with("PUT /network-interfaces/eth0 "))
+            .expect("PUT /network-interfaces/eth0 must be issued");
+        assert_eq!(nic_req.1["host_dev_name"], "mbxtap1");
+        assert_eq!(nic_req.1["guest_mac"], "06:00:ac:12:00:06");
+        assert!(nic_req.1.get("rx_rate_limiter").is_some());
+        assert!(nic_req.1.get("tx_rate_limiter").is_some());
+
+        // Verify nftables.conf + tap-network.json exist and orphan cleanup cleans them!
+        assert!(
+            tap_dir
+                .join(super::tap_network::TAP_METADATA_FILENAME)
+                .is_file()
+        );
+        assert!(
+            tap_dir
+                .join(super::tap_network::NFTABLES_RULESET_FILENAME)
+                .is_file()
+        );
+        runtime
+            .cleanup_orphaned_processes()
+            .expect("orphan cleanup");
+        assert!(
+            !tap_dir
+                .join(super::tap_network::TAP_METADATA_FILENAME)
+                .exists()
+        );
+        assert!(
+            !tap_dir
+                .join(super::tap_network::NFTABLES_RULESET_FILENAME)
+                .exists()
+        );
+        runtime.tap_allocator.release(att.slot);
+        assert_eq!(runtime.tap_allocator.active_count(), 0);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

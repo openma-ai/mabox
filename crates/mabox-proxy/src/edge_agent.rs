@@ -45,7 +45,9 @@ use crate::edge_proxy::{
 };
 use crate::preview_token::{PreviewTokenError, verify_agent_token};
 
+const GUEST_PROTOCOL_MIN_VERSION: u16 = 1;
 const GUEST_PROTOCOL_VERSION: u16 = 1;
+const GUEST_PROTOCOL_MAX_VERSION: u16 = 2;
 const MAX_GUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AGENT_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
@@ -1344,10 +1346,13 @@ async fn read_guest_frame_untimed<R: AsyncRead + Unpin>(reader: &mut R) -> io::R
     reader.read_exact(&mut buf).await?;
     let frame: GuestFrame = serde_json::from_slice(&buf)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-    if frame.version != GUEST_PROTOCOL_VERSION {
+    if !(GUEST_PROTOCOL_MIN_VERSION..=GUEST_PROTOCOL_MAX_VERSION).contains(&frame.version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "unsupported guest protocol version",
+            format!(
+                "unsupported guest protocol version {} (supported: {}..={})",
+                frame.version, GUEST_PROTOCOL_MIN_VERSION, GUEST_PROTOCOL_MAX_VERSION
+            ),
         ));
     }
     Ok(frame)

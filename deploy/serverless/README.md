@@ -306,8 +306,55 @@ set +a
 mabox-edge-proxy
 ```
 
+### 9. Native Zero-Downtime Releases & Rollouts (ADR-012)
+
+`mabox` natively coordinates zero-downtime multi-plane rollouts across Cloud Run,
+`mabox-edge-proxy`, and GCE KVM workers (see [ADR-012](../../docs/adr/ADR-012-native-release-and-sla-architecture.md)):
+
+1. **Schema Expand & Cloud Run Cutover**:
+   - Run `mabox-control-server migrate --apply` (one-off Cloud Run Job or CI step)
+     to apply additive Expand DDL safely while `v_old` replicas keep serving.
+   - Deploy the new Cloud Run revision using [`cloud-run-control.yaml`](./cloud-run-control.yaml)
+     with `--no-traffic`, verify `GET /v1/version` and `GET /readyz`, then shift
+     traffic (`10% -> 50% -> 100%`). `cloud-run-control.yaml` pins
+     `MABOX_CONTROL_DRAIN_PRE_STOP_MS=1500` and `MABOX_CONTROL_DRAIN_TIMEOUT_MS=7000`
+     to fit cleanly inside Cloud Run's 10-second `SIGTERM` shutdown window.
+2. **Active-Active Edge Rolling Drain**:
+   - Rolling-restart `mabox-edge-proxy` replicas one at a time. On `SIGTERM`,
+     each edge flips `/readyz` to `503`, calls `POST /v1/edge/{edge_id}/deregister`
+     so workers stop opening new streams to it, and waits up to
+     `MABOX_EDGE_DRAIN_TIMEOUT_SECS` (default `120s`) for active VNC/PTY/WebSocket
+     streams to finish cleanly.
+3. **Dual-Track GCE KVM Worker Upgrades**:
+   - **Track A (`mabox-node-agent` hot upgrade, 0 ms VM pause)**:
+     [`gce-worker-startup.sh`](./gce-worker-startup.sh) stages `mabox-vm-shim`
+     and configures `mabox-node-agent.service` with `KillMode=process` and
+     `ExecReload=/bin/kill -USR2 $MAINPID` so `v_old` hands over live microVMs
+     via `shim.sock` and drains existing `MaboxMux` streams while `v_new` takes
+     all new traffic immediately.
+   - **Track B (`Firecracker` / kernel / host-OS immutable Surge-and-Drain)**:
+     The embedded autoscaler is release-aware: during an active `SurgeAndDrain`
+     rollout it surges new `v_new` GCE workers (even rotating a Tier B
+     `min_nodes=max_nodes=1` warm seed via `1 -> 2 -> 1`), waits for Golden
+     Snapshot re-bake, drains `v_old` sandboxes per `SandboxPolicy.disruption`
+     (with fenced `POST /v1/node/emergency-checkpoint` on Spot preemption), and
+     terminates empty `Drained` `v_old` VMs immediately without waiting for
+     `IDLE_COOLDOWN_SECS`.
+
+```bash
+# Register an immutable release manifest and execute a progressive rollout:
+mabox release register --file release-v0.2.0.json
+mabox rollout start --pool default --to v0.2.0 --strategy auto
+mabox rollout status <rollout-id>
+mabox rollout promote <rollout-id>      # auto-rolls back in <10s on SLO breach
+mabox rollout rollback <rollout-id>     # manual emergency rollback
+mabox node ls                           # inspect release_id & lifecycle_state
+mabox node drain <node-id> --deadline-ms 300000
+```
+
 ## Related Documentation
 
+- [ADR-012: Native Release Management, Live Upgrades & Day-1 SLA Architecture](../../docs/adr/ADR-012-native-release-and-sla-architecture.md)
 - [Kubernetes deployment, GCP machine selection, XFS CoW & GCS best practices](../../docs/deployment.md)
 - [Strict 1:1 non-overcommit Helm overlay](../helm/mabox/values.cloud-strict-1to1.yaml)
 - [Native control server API & environment reference](../../docs/control-server.md)

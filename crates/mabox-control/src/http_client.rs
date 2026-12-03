@@ -1,18 +1,21 @@
-//! Minimal lock-free HTTP/1.1 + HTTPS/TLS client shared by `mabox-autoscaler`
-//! and `mabox-node-agent`.
+//! Minimal lock-free HTTP/1.1 + HTTPS/TLS (`rustls`) client shared by
+//! `mabox-autoscaler` and `mabox-node-agent`.
 //!
-//! Built directly on `std::net::TcpStream` and workspace-existing `openssl`
-//! with zero additional crate dependencies, full SNI + certificate verification,
-//! and optional `MABOX_TLS_CA_FILE` custom CA bundle support for private CAs and
-//! loopback TLS tests.
+//! Built directly on `std::net::TcpStream` and native `rustls` with full SNI,
+//! certificate verification, optional `MABOX_TLS_CA_FILE` custom CA bundles,
+//! and optional mTLS client certificates (`MABOX_TLS_CLIENT_CERT_FILE` /
+//! `MABOX_TLS_CLIENT_KEY_FILE`).
 
-use std::env;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
-use openssl::ssl::{SslConnector, SslMethod, SslStream};
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use rustls_pki_types::ServerName;
+
+use crate::tls::{TlsClientOptions, build_rustls_client_config};
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -134,10 +137,10 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
     Ok((authority.to_owned(), default_port))
 }
 
-/// Unified plain TCP or OpenSSL TLS stream supporting HTTP/1.1 keep-alive.
+/// Unified plain TCP or native `rustls` TLS/mTLS stream supporting HTTP/1.1 keep-alive.
 pub enum TransportStream {
     Plain(TcpStream),
-    Tls(Box<SslStream<TcpStream>>),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
 impl TransportStream {
@@ -149,7 +152,7 @@ impl TransportStream {
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Plain(stream) => stream.peer_addr(),
-            Self::Tls(stream) => stream.get_ref().peer_addr(),
+            Self::Tls(stream) => stream.sock.peer_addr(),
         }
     }
 
@@ -161,7 +164,7 @@ impl TransportStream {
     pub fn nodelay(&self) -> io::Result<bool> {
         match self {
             Self::Plain(stream) => stream.nodelay(),
-            Self::Tls(stream) => stream.get_ref().nodelay(),
+            Self::Tls(stream) => stream.sock.nodelay(),
         }
     }
 }
@@ -200,41 +203,69 @@ impl Write for TransportStream {
     }
 }
 
-/// Builds an OpenSSL TLS client connector honoring `ca_file` (or `MABOX_TLS_CA_FILE`).
+/// Builds a native `rustls` [`ClientConfig`] honoring `ca_file` (or `MABOX_TLS_CA_FILE`)
+/// and optional mTLS client certificates (`MABOX_TLS_CLIENT_CERT_FILE` / `MABOX_TLS_CLIENT_KEY_FILE`).
 ///
 /// # Errors
 ///
-/// Returns an `io::Error` if OpenSSL fails to initialize or load the CA bundle.
-pub fn build_tls_connector_with_ca(ca_file: Option<&std::path::Path>) -> io::Result<SslConnector> {
-    let mut builder = SslConnector::builder(SslMethod::tls_client())
-        .map_err(|error| io::Error::other(format!("TLS connector init failed: {error}")))?;
-    if let Some(path) = ca_file {
-        builder.set_ca_file(path).map_err(|error| {
-            io::Error::other(format!(
-                "failed to load TLS CA file {}: {error}",
-                path.display()
-            ))
-        })?;
-    } else if let Ok(ca_env) = env::var("MABOX_TLS_CA_FILE") {
-        let trimmed = ca_env.trim();
-        if !trimmed.is_empty() {
-            builder.set_ca_file(trimmed).map_err(|error| {
-                io::Error::other(format!(
-                    "failed to load MABOX_TLS_CA_FILE {trimmed:?}: {error}"
-                ))
-            })?;
-        }
+/// Returns an `io::Error` if CA or client certificate files cannot be loaded.
+pub fn build_tls_connector_with_ca(
+    ca_file: Option<&std::path::Path>,
+) -> io::Result<Arc<ClientConfig>> {
+    let mut opts = TlsClientOptions::from_env().map_err(io::Error::other)?;
+    if let Some(ca) = ca_file {
+        opts.ca_file = Some(ca.to_path_buf());
     }
-    Ok(builder.build())
+    build_rustls_client_config(&opts).map_err(io::Error::other)
 }
 
-/// Builds an OpenSSL TLS client connector honoring `MABOX_TLS_CA_FILE` when set.
+/// Builds a native `rustls` [`ClientConfig`] honoring `MABOX_TLS_*` environment variables.
 ///
 /// # Errors
 ///
-/// Returns an `io::Error` if OpenSSL fails to initialize or load the CA bundle.
-pub fn build_tls_connector() -> io::Result<SslConnector> {
+/// Returns an `io::Error` if TLS configuration fails.
+pub fn build_tls_connector() -> io::Result<Arc<ClientConfig>> {
     build_tls_connector_with_ca(None)
+}
+
+/// Opens a connected [`TransportStream`] (plain TCP or verified `rustls` TLS/mTLS
+/// with SNI) using explicit [`TlsClientOptions`].
+///
+/// # Errors
+///
+/// Returns an `io::Error` on TCP connect, timeout configuration, or TLS/mTLS handshake failure.
+pub fn connect_transport_with_tls(
+    host: &str,
+    use_tls: bool,
+    addr: SocketAddr,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    tls_options: &TlsClientOptions,
+) -> io::Result<TransportStream> {
+    let tcp = TcpStream::connect_timeout(&addr, connect_timeout)?;
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(read_timeout));
+    let _ = tcp.set_write_timeout(Some(write_timeout));
+    if !use_tls {
+        return Ok(TransportStream::Plain(tcp));
+    }
+    let config = build_rustls_client_config(tls_options).map_err(io::Error::other)?;
+    let server_name = ServerName::try_from(host.to_owned()).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid TLS host {host:?}: {err}"),
+        )
+    })?;
+    let conn = ClientConnection::new(config, server_name)
+        .map_err(|err| io::Error::other(format!("rustls client init failed for {host}: {err}")))?;
+    let mut tls = StreamOwned::new(conn, tcp);
+    while tls.conn.is_handshaking() {
+        tls.conn
+            .complete_io(&mut tls.sock)
+            .map_err(|err| io::Error::other(format!("TLS handshake with {host} failed: {err}")))?;
+    }
+    Ok(TransportStream::Tls(Box::new(tls)))
 }
 
 /// Opens a connected [`TransportStream`] (plain TCP or verified TLS with SNI)
@@ -252,18 +283,19 @@ pub fn connect_transport_with_ca(
     write_timeout: Duration,
     ca_file: Option<&std::path::Path>,
 ) -> io::Result<TransportStream> {
-    let tcp = TcpStream::connect_timeout(&addr, connect_timeout)?;
-    let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(Some(read_timeout));
-    let _ = tcp.set_write_timeout(Some(write_timeout));
-    if !use_tls {
-        return Ok(TransportStream::Plain(tcp));
+    let mut opts = TlsClientOptions::from_env().map_err(io::Error::other)?;
+    if let Some(ca) = ca_file {
+        opts.ca_file = Some(ca.to_path_buf());
     }
-    let connector = build_tls_connector_with_ca(ca_file)?;
-    let tls = connector
-        .connect(host, tcp)
-        .map_err(|error| io::Error::other(format!("TLS handshake with {host} failed: {error}")))?;
-    Ok(TransportStream::Tls(Box::new(tls)))
+    connect_transport_with_tls(
+        host,
+        use_tls,
+        addr,
+        connect_timeout,
+        read_timeout,
+        write_timeout,
+        &opts,
+    )
 }
 
 /// Opens a connected [`TransportStream`] (plain TCP or verified TLS with SNI)
@@ -414,6 +446,70 @@ pub fn request_with_ca(
     )
 }
 
+/// Executes a one-shot HTTP/1.1 or HTTPS/TLS/mTLS request with explicit [`TlsClientOptions`].
+///
+/// # Errors
+///
+/// Returns a descriptive error on DNS resolution, TCP connect, TLS/mTLS handshake,
+/// I/O, or HTTP framing failure.
+#[allow(clippy::too_many_arguments)]
+pub fn request_with_headers_and_tls(
+    endpoint: &HttpEndpoint,
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+    tls_options: &TlsClientOptions,
+) -> Result<(u16, Vec<u8>), String> {
+    let addr_str = endpoint.socket_addr_string();
+    let addrs: Vec<SocketAddr> = addr_str
+        .to_socket_addrs()
+        .map_err(|error| format!("failed to resolve {addr_str}: {error}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("DNS returned no addresses for {addr_str}"));
+    }
+
+    let mut last_err = None;
+    let mut stream = None;
+    for addr in addrs {
+        match connect_transport_with_tls(
+            &endpoint.host,
+            endpoint.use_tls,
+            addr,
+            timeout,
+            timeout,
+            timeout,
+            tls_options,
+        ) {
+            Ok(connected) => {
+                stream = Some(connected);
+                break;
+            }
+            Err(error) => {
+                last_err = Some(error);
+            }
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        format!(
+            "failed to connect to {addr_str}: {}",
+            last_err.map_or_else(|| "unknown error".to_owned(), |e| e.to_string())
+        )
+    })?;
+    send_request_on_stream(
+        &mut stream,
+        endpoint,
+        bearer_token,
+        extra_headers,
+        method,
+        path,
+        body,
+    )
+}
+
 /// Executes a one-shot HTTP/1.1 or HTTPS/TLS request with custom headers and an optional CA bundle.
 ///
 /// # Errors
@@ -431,43 +527,31 @@ pub fn request_with_headers_and_ca(
     timeout: Duration,
     ca_file: Option<&std::path::Path>,
 ) -> Result<(u16, Vec<u8>), String> {
-    let addr_str = endpoint.socket_addr_string();
-    let addrs: Vec<SocketAddr> = addr_str
-        .to_socket_addrs()
-        .map_err(|error| format!("failed to resolve {addr_str}: {error}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("DNS returned no addresses for {addr_str}"));
+    let mut opts = TlsClientOptions::from_env()?;
+    if let Some(ca) = ca_file {
+        opts.ca_file = Some(ca.to_path_buf());
     }
+    request_with_headers_and_tls(
+        endpoint,
+        bearer_token,
+        extra_headers,
+        method,
+        path,
+        body,
+        timeout,
+        &opts,
+    )
+}
 
-    let mut last_err = None;
-    let mut stream = None;
-    for addr in addrs {
-        match connect_transport_with_ca(
-            &endpoint.host,
-            endpoint.use_tls,
-            addr,
-            timeout,
-            timeout,
-            timeout,
-            ca_file,
-        ) {
-            Ok(connected) => {
-                stream = Some(connected);
-                break;
-            }
-            Err(error) => {
-                last_err = Some(error);
-            }
-        }
-    }
-    let mut stream = stream.ok_or_else(|| {
-        format!(
-            "failed to connect to {addr_str}: {}",
-            last_err.map_or_else(|| "unknown error".to_owned(), |e| e.to_string())
-        )
-    })?;
-
+fn send_request_on_stream(
+    stream: &mut TransportStream,
+    endpoint: &HttpEndpoint,
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), String> {
     let full_path = format!("{}{}", endpoint.base_path, path);
     let payload = body.unwrap_or(&[]);
     let mut req = format!(

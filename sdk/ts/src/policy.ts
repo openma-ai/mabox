@@ -1,5 +1,6 @@
 export type NetworkAction = "Allow" | "Deny";
 export type NetworkDirection = "Ingress" | "Egress";
+export type NetworkMode = "airgapped" | "tap";
 
 export interface NetworkRule {
   direction: NetworkDirection;
@@ -17,6 +18,7 @@ export interface NetworkPolicyWire {
   allowed_hosts?: string[];
   blocked_hosts?: string[];
   allow_private_ips?: boolean;
+  mode?: NetworkMode;
 }
 
 export interface SecretBindingWire {
@@ -26,7 +28,7 @@ export interface SecretBindingWire {
   secret_ref: string;
 }
 
-export type MountKind = "host_path" | "memory" | "shadow";
+export type MountKind = "host_path" | "memory" | "shadow" | "volume";
 export type MountWriteMode = "read_write" | "read_only" | "ephemeral";
 
 export interface MountSpecWire {
@@ -37,6 +39,8 @@ export interface MountSpecWire {
   kind?: MountKind;
   write_mode?: MountWriteMode;
   hide_paths?: string[];
+  volume_size_mib?: number;
+  volume_digest?: string;
 }
 
 export interface AutopausePolicyWire {
@@ -55,11 +59,19 @@ export interface VaultRefWire {
 export interface SandboxPolicyWire {
   profile?: string;
   pool?: string;
+  disk_size_mib?: number;
+  template?: string;
+  template_snapshot?: { source_sandbox: string; checkpoint_id: string };
+  template_env?: Record<string, string>;
+  template_workdir?: string;
+  template_init_path?: string;
   autopause?: AutopausePolicyWire;
   network?: NetworkPolicyWire;
   secrets?: SecretBindingWire[];
   vaults?: VaultRefWire[];
   mounts?: MountSpecWire[];
+  disruption?: "migrate_when_idle" | "wait_until_expiry" | "immediate_checkpoint";
+  required_compat_class?: string;
 }
 
 export interface SecretConfig {
@@ -127,6 +139,55 @@ export function allowAllNetwork(options?: {
   };
 }
 
+/** Builds a validated L3 CIDR firewall rule for built-in `virtio-net`/TAP networking. */
+export function netRule(input: {
+  direction?: NetworkDirection;
+  action?: NetworkAction;
+  cidr: string;
+  protocol?: "tcp" | "udp" | "icmp" | "icmpv6" | "any";
+  port?: number;
+  portStart?: number;
+  portEnd?: number;
+}): NetworkRule {
+  const portStart = input.port ?? input.portStart ?? 0;
+  const portEnd = input.port ?? input.portEnd ?? portStart;
+  return {
+    direction: input.direction ?? "Egress",
+    action: input.action ?? "Allow",
+    cidr: input.cidr,
+    port_start: portStart,
+    port_end: portEnd,
+    protocol: input.protocol ?? "any",
+  };
+}
+
+/**
+ * Enables built-in Firecracker `virtio-net`/TAP L3 networking with native
+ * `nftables` CIDR/port firewalling and anti-SSRF private-IP protection.
+ * Can be combined with `allowedHosts`/`blockedHosts` and `secrets` to run L7
+ * `mabox-proxy` TLS MITM secret injection concurrently.
+ */
+export function tapNetwork(options?: {
+  defaultEgress?: NetworkAction;
+  defaultIngress?: NetworkAction;
+  rules?: readonly NetworkRule[];
+  allowedHosts?: readonly string[];
+  blockedHosts?: readonly string[];
+  allowPrivateIps?: boolean;
+}): NetworkPolicyWire {
+  const rules = options?.rules ? [...options.rules] : [];
+  const defaultEgress = options?.defaultEgress ?? (rules.length > 0 ? "Deny" : "Allow");
+  return {
+    default_ingress: options?.defaultIngress ?? "Deny",
+    default_egress: defaultEgress,
+    mode: "tap",
+    rules,
+    ...(options?.allowedHosts?.length ? { allowed_hosts: [...options.allowedHosts] } : {}),
+    ...(options?.blockedHosts?.length ? { blocked_hosts: [...options.blockedHosts] } : {}),
+    ...(options?.allowPrivateIps ? { allow_private_ips: true } : {}),
+  };
+}
+
 /** Declarative Gondolin-style filesystem mount builders. */
 export const Mount = {
   /** Pure ephemeral tmpfs/memory workspace discarded on sandbox destroy. */
@@ -183,6 +244,21 @@ export const Mount = {
       hidePaths: options?.hide ? [...options.hide] : [],
     };
   },
+
+  /**
+   * Durable persistent volume managed by the control plane (`/v1/volumes`)
+   * that survives sandbox destroy and re-attaches across sandboxes in the same pool.
+   */
+  volume(volumeId: string, options?: { readOnly?: boolean }): MountConfig {
+    const readOnly = options?.readOnly ?? false;
+    return {
+      kind: "volume",
+      source: volumeId,
+      readOnly,
+      writeMode: readOnly ? "read_only" : "read_write",
+      hidePaths: [],
+    };
+  },
 } as const;
 
 /** Helper for defining placeholder-injected secrets bound to explicit hosts. */
@@ -203,6 +279,7 @@ export const Secret = {
 export function buildPolicyWire(input: {
   profile?: string;
   pool?: string;
+  diskSizeMib?: number;
   network?: NetworkPolicyWire;
   secrets?: Record<string, SecretConfig>;
   mounts?: Record<string, MountConfig>;
@@ -214,6 +291,9 @@ export function buildPolicyWire(input: {
   }
   if (input.pool) {
     policy.pool = input.pool;
+  }
+  if (input.diskSizeMib !== undefined) {
+    policy.disk_size_mib = input.diskSizeMib;
   }
   if (input.autopause) {
     policy.autopause = {

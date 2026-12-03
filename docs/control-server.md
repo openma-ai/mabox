@@ -136,17 +136,19 @@ and `MABOX_MOUNT_HOOK`. `autopause` is a controller decision. The
 runtime only receives the resulting pause command.
 
 The cloud node path polls `/v1/node/poll`, applies returned lifecycle commands
-and guest commands,
-and posts the resulting event to `/v1/event`. The current HTTP and node TCP
-listeners are plain transport vertical slices. They must stay on a private
-network or behind an mTLS gateway before production exposure. The chart's
-cloud profile keeps node execution and control metadata as separate workloads.
-The first successful poll after a node-agent restart asks the control plane to
-fail closed for runtimes that have no reattach protocol.
+and guest commands, and posts the resulting event to `/v1/event`. Native `rustls`
+TLS 1.2/1.3 and mutual-TLS (mTLS) are built directly into `mabox-control-server`,
+`mabox-node-agent` (`serve-control` and `serve-tcp`), and the `mabox` CLI via
+`MABOX_TLS_*` environment variables (see below). The chart's cloud profile keeps
+node execution and control metadata as separate workloads. The first successful
+poll after a node-agent restart asks the control plane to fail closed for
+runtimes that have no reattach protocol.
 
 When `MABOX_NODE_REGISTRATION_TOKEN` is configured, node poll and event
-requests must include the same token. This is a lightweight bootstrap check
-and does not replace TLS or workload identity.
+requests without a verified mTLS client certificate must include the same token
+(compared in constant time). For zero-trust worker identity, configure
+`MABOX_TLS_CLIENT_CA_FILE`, `MABOX_NODE_REQUIRE_MTLS=true`, and
+`MABOX_NODE_BIND_CERT_CN=true`.
 
 `PostgresStore` (`MABOX_DATABASE_SCHEMA=jsonb`) persists the
 complete control state as one JSONB document with an optimistic BIGINT
@@ -177,4 +179,220 @@ existing `control-state.json` upgrades). The Helm chart's in-cluster PostgreSQL
 is intended for an inexpensive validation cluster. Production deployments should
 point `MABOX_DATABASE_DSN` at a managed PostgreSQL service or an independently
 operated HA database.
+
+## Dynamic OCI Templates (`/v1/templates`)
+
+See [ADR-011](adr/ADR-011-oci-template-builder.md). The control plane persists
+per-tenant dynamic templates across all `ControlRepository` backends and exposes:
+
+- `POST /v1/templates[?wait_ms=...]` to enqueue a pure-Rust OCI template build
+  (or register a pre-built `cas://<sha256>` / Golden Snapshot template).
+- `GET /v1/templates[?tenant=...]` and `GET /v1/templates/{id_or_alias}[?tenant=...&wait_ms=...]`.
+- `DELETE /v1/templates/{id_or_alias}[?tenant=...]`.
+- `POST /v1/templates/event` for authenticated worker build state updates.
+
+Worker nodes claim queued builds via `/v1/node/poll`, pull and convert OCI
+images to CAS `ext4` rootfs blobs with `/sbin/mabox-init` injected (zero Docker
+/ BuildKit), run declarative build steps inside an isolated build microVM using
+only `build_network_allowed_hosts`, and optionally bake a Golden Snapshot.
+`POST /v1/command` (`op: "create"`) accepts `"template": "<id_or_alias>"` to
+launch directly from `cas://<rootfs_digest>` and the template's Golden Snapshot
+while keeping runtime `policy` strictly decoupled, and `op: "fork"` accepts
+optional `policy_override`.
+
+## Snapshot & Checkpoint Management (`/v1/checkpoints`)
+
+Every successful `pause` / `snapshot` transition records a durable
+`CheckpointRecord` per `(tenant, sandbox, checkpoint_id)` across all
+`ControlRepository` backends (PostgreSQL, SQLite, LSM, and File/Memory),
+retaining full checkpoint history even after newer checkpoints are created:
+
+- `GET /v1/checkpoints[?tenant=...&sandbox=...]` lists checkpoints across a
+  tenant (or filtered to one sandbox).
+- `GET /v1/sandboxes/{sandbox}/checkpoints[?tenant=...]` lists all checkpoints
+  belonging to one sandbox, newest first.
+- `GET /v1/sandboxes/{sandbox}/checkpoints/{checkpoint_id}[?tenant=...&wait_ms=...]`
+  inspects one checkpoint (optionally long-polling when `status == "deleting"`).
+- `DELETE /v1/sandboxes/{sandbox}/checkpoints/{checkpoint_id}[?tenant=...&wait_ms=...]`
+  fails closed with `409 Conflict` if the checkpoint is still pinned by any
+  active template's `golden_snapshot`, any non-`Stopped` sandbox, or any
+  in-flight `Restore` operation. Otherwise it transitions the record to
+  `deleting`, dispatches `checkpoint_deletes` to workers on `/v1/node/poll`,
+  and returns `200 OK` (`deleted: true`) once reclaimed within `wait_ms` (or
+  `202 Accepted` while deletion completes asynchronously).
+- `POST /v1/checkpoints/event` receives authenticated worker deletion + GC
+  reports, removes the `deleting` catalog entry, appends a `checkpoint.deleted`
+  audit event, and wakes `?wait_ms=` waiters.
+
+Both `POST /v1/command` `op: "restore"` and `op: "fork"` accept an optional
+`"checkpoint_id"` field to roll back in place or branch from any retained
+historical `active` checkpoint (rather than only the sandbox's latest pointer).
+
+## Persistent Volumes, Native Cloud Mounts & Disk Sizing (`/v1/volumes`)
+
+The control plane manages durable per-tenant `VolumeRecord` resources across all
+`ControlRepository` backends (PostgreSQL `mabox_volumes`, SQLite `mabox_volumes`,
+LSM `volumes`, and File/Memory) and enforces per-sandbox rootfs sizing plus
+aggregate tenant storage quotas:
+
+- `POST /v1/volumes` provisions a volume (`tenant`, `volume_id`, `size_mib` in
+  `64..=1_048_576`, optional `pool`), enforcing `MABOX_MAX_DISK_SIZE_MIB` and
+  `MABOX_MAX_TENANT_DISK_MIB`.
+- `GET /v1/volumes[?tenant=...]` lists volumes; `GET /v1/volumes/{volume_id}[?tenant=...&wait_ms=...]`
+  inspects one volume (long-polling while `status == "deleting"`).
+- `POST /v1/volumes/{volume_id}/attach` and `POST /v1/volumes/{volume_id}/detach`
+  manage explicit bindings while enforcing pool alignment and single-writer
+  exclusivity (1 read-write sandbox OR multiple concurrent read-only sandboxes;
+  conflicts return `409 Conflict`).
+- `DELETE /v1/volumes/{volume_id}[?tenant=...&wait_ms=...]` fails closed with
+  `409 Conflict` if attached or pinned by any non-`Stopped` sandbox; otherwise
+  transitions to `deleting`, dispatches `volume_deletes` on `/v1/node/poll`, and
+  wakes waiters when the worker posts `POST /v1/volumes/event` (`deleted: true`).
+- `POST /v1/command` (`op: "create"`) accepts `spec.disk_size_mib` (inheriting
+  from template, profile `default_disk_size_mib`, or `MABOX_DEFAULT_DISK_SIZE_MIB`,
+  bounded by profile `max_disk_size_mib`, `MABOX_MAX_DISK_SIZE_MIB`, and
+  `MABOX_MAX_TENANT_DISK_MIB`), auto-attaches any `kind: "volume"` mounts, and
+  auto-detaches them when the sandbox transitions to `Stopped` or `Failed`.
+- On cloud Firecracker workers, `MountKind::Memory` (tmpfs), `MountKind::Shadow`
+  (CoW `.ext4` or directory packed with `hide_paths` stripped + guest overlayfs),
+  `MountKind::Volume` (durable `.ext4` synced back to CAS on `pause`/`destroy`),
+  built-in `env://`/`file://` `VaultRef` secrets (read-only secret drive), and
+  `disk_size_mib` expansion (offline `resize2fs` or online PID 1 `mabox.grow_root=1`)
+  run natively via `mabox-guest-agent` PID 1 without requiring external
+  `MABOX_MOUNT_HOOK` or `MABOX_VAULT_HOOK` scripts (`MountKind::HostPath` and
+  external vault URIs such as `vault://` continue to fail closed unless their
+  respective hooks are configured).
+
+## Multi-Tenant Auth, RBAC, Quotas & Native TLS/mTLS (`/v1/keys`, `/v1/quotas`)
+
+`mabox-control-server` supports multi-tenant scoped API keys, stateless HS256
+JWT authentication, fail-closed RBAC roles, lock-free per-tenant rate limiting,
+multi-resource tenant quotas, and native `rustls` TLS/mTLS:
+
+- **API keys (`/v1/keys`, admin-only)**:
+  - `POST /v1/keys` mints a CSPRNG token (`mbx_<key_id>.<secret>`) and stores
+    only its SHA-256 hash across all `ControlRepository` backends (PostgreSQL
+    `mabox_api_keys`, SQLite `mabox_api_keys`, LSM `api_keys`, File/Memory).
+  - `GET /v1/keys[?tenant=...]` lists non-secret key metadata (never exposing
+    `key_hash` or plaintext tokens).
+  - `DELETE /v1/keys/{key_id}` revokes a key immediately and appends an
+    `api_key.revoked` audit event.
+  - `MABOX_API_KEYS_JSON` optionally bootstraps static/GitOps keys on startup.
+- **Stateless HS256 JWTs**: configure `MABOX_JWT_SECRET` (plus optional
+  `MABOX_JWT_ISSUER` and `MABOX_JWT_AUDIENCE`). Verification enforces
+  `alg == "HS256"`, constant-time HMAC validation, `exp`/`nbf`, and a mandatory
+  non-empty `tenant` claim for every non-`admin` role.
+- **RBAC roles & strict server-side tenant binding**:
+  - `admin`: full cluster, node, edge, autoscaler, and `/v1/keys` access.
+  - `tenant`: sandbox, template, checkpoint, volume, metering, audit, and quota
+    operations strictly bound to the credential's tenant (`403 Forbidden` on
+    cross-tenant requests or foreign operation/route lookups).
+  - `builder`: template CRUD (`/v1/templates*`) plus `/v1/profiles` and
+    `/v1/quotas` within its bound tenant.
+  - `read_only`: read-only `GET` endpoints and `POST /v1/command` (`op: "get"`)
+    within its bound tenant.
+- **Per-tenant rate limiting & multi-resource quotas (`GET /v1/quotas`)**:
+  - `MABOX_TENANT_RATE_LIMIT_RPS` / `MABOX_TENANT_RATE_LIMIT_BURST`: lock-free
+    per-tenant token-bucket rate limiter returning `429 Too Many Requests` with
+    `Retry-After`.
+  - `MABOX_MAX_CONCURRENT_BUILDS_PER_TENANT`: caps concurrent `Pending` +
+    `Building` template builds per tenant (`429`).
+  - `MABOX_MAX_STORAGE_BYTES_PER_TENANT`: caps aggregate checkpoint + persistent
+    volume storage bytes per tenant (`429`).
+  - `MABOX_MAX_EGRESS_BYTES_PER_TENANT` & `MABOX_EGRESS_QUOTA_WINDOW_MS`
+    (default 24h): caps rolling proxy egress bytes per tenant (`429`).
+  - `GET /v1/quotas[?tenant=...]` returns configured ceilings alongside live
+    per-tenant resource consumption.
+- **Native `rustls` TLS / mTLS**:
+  - Server (`mabox-control-server`, `mabox-node-agent serve-tcp`):
+    `MABOX_TLS_CERT_FILE`, `MABOX_TLS_KEY_FILE`, optional
+    `MABOX_TLS_CLIENT_CA_FILE` (strict mTLS by default, or mixed mode with
+    `MABOX_TLS_ALLOW_OPTIONAL_CLIENT_CERT=true`), `MABOX_NODE_REQUIRE_MTLS=true`,
+    and `MABOX_NODE_BIND_CERT_CN=true` (binds worker `node_id` / `edge_id` to
+    verified client cert CN/DNS SAN).
+  - Clients (`mabox-node-agent serve-control`, `mabox` CLI):
+    `MABOX_TLS_CA_FILE`, `MABOX_TLS_CLIENT_CERT_FILE`, and
+    `MABOX_TLS_CLIENT_KEY_FILE`.
+
+## Native Release Management, Live Upgrades & Expand-Contract Migrations
+
+See [ADR-012](adr/ADR-012-native-release-and-sla-architecture.md). `mabox-control-server`
+embeds native release coordination, node draining, compatibility-aware scheduling,
+and zero-downtime Expand-Contract schema migrations across all four persistence
+backends (PostgreSQL 17, SQLite, Fjall LSM, and File/Memory):
+
+- **Expand-Contract Schema Migrations (`mabox-control-server migrate`)**:
+  Run `mabox-control-server migrate --check` or `mabox-control-server migrate --apply`
+  before deploying a new control-plane revision. Migrations are tracked in
+  `mabox_schema_migrations` with SHA-256 verification and PostgreSQL advisory
+  locking so `N` and `N+1` replicas coexist safely during rolling/canary upgrades.
+  Set `MABOX_AUTO_MIGRATE=false` in production when a dedicated migration Job runs
+  ahead of rollout.
+- **Version Discovery & Two-Phase Graceful Drain**:
+  `GET /v1/version` reports `release_id`, supported schema & protocol ranges, and
+  `draining` status; all HTTP responses emit `X-Mabox-Release` and
+  `X-Mabox-Protocol` headers. On `SIGTERM`/`SIGINT`, `mabox-control-server` flips
+  `/readyz` to `503` (keeping `/healthz` `200`), releases its autoscaler CAS lease
+  immediately, wakes all `/v1/node/poll` long-polls with `X-Mabox-Draining: 1`
+  and `Connection: close`, honors `MABOX_CONTROL_DRAIN_PRE_STOP_MS` (default `5000`,
+  set `1500` on Cloud Run), and drains in-flight requests within
+  `MABOX_CONTROL_DRAIN_TIMEOUT_MS` (default `25000`, set `7000` on Cloud Run).
+- **Node Lifecycle FSM, Compatibility Scheduling & Emergency Preemption Checkpointing**:
+  - `POST /v1/nodes/{node_id}/cordon`, `/uncordon`, and `/drain` drive
+    `Active -> Cordoned -> Draining -> Drained -> Retired`, respecting per-sandbox
+    `policy.disruption` (`migrate_when_idle` default, `wait_until_expiry`, or
+    `immediate_checkpoint`) and protecting active `Exec` / ingress streams until
+    drain deadline.
+  - `POST /v1/node/emergency-checkpoint` commits fenced Spot-preemption
+    checkpoints (`(generation, fence_token)` verified) durably during node shutdown.
+  - `POST /v1/node/poll` supports `reattach_mode: "verified_shims"` for Track A
+    `mabox-vm-shim` zero-pause agent handover, preserving live sandboxes with exact
+    `(generation, fence_token)` while failing closed on any unverified sandbox.
+  - `POST /v1/schedule` and `assign` enforce `required_compat_class` matching
+    against each worker's `supported_compat_classes` multi-slot inventory.
+- **Native Releases & Progressive Rollouts**:
+  - `POST /v1/releases`, `GET /v1/releases`, `GET /v1/releases/{release_id}`
+    persist immutable, SHA-256 validated `ReleaseManifest` bundles.
+  - `POST /v1/rollouts`, `GET /v1/rollouts[?pool=...]`, `GET /v1/rollouts/{id}`,
+    and `POST /v1/rollouts/{id}/promote|pause|resume|rollback` execute the strict
+    multi-plane DAG (`schema_expand -> control_plane -> edge_plane -> canary_worker -> worker_waves -> finalize`),
+    automatically selecting Track A (`in_place_reattach`) vs Track B
+    (`surge_and_drain`), gating Canary exit on multi-compat Golden Snapshot re-bake
+    (`golden_snapshots_by_compat`), and auto-rolling back in `<10s` on cohort SLO
+    guardrail breaches (`max_start_restore_error_bps`, `max_unexpected_restarts`).
+
+## Built-In `virtio-net`/TAP Networking & Native L3 CIDR Firewalling
+
+By default, cloud `FirecrackerRuntime` microVMs run in **air-gapped zero-NIC
+mode** (`network.mode = "airgapped"`, empty `network.rules`), routing HTTP/HTTPS
+egress exclusively through `mabox-proxy` over `virtio-vsock`.
+
+For workloads that require raw TCP/UDP protocols (`git` over SSH, database
+drivers, custom runtimes) or explicit L3 CIDR rules (`network.rules`):
+
+- Enable built-in host TAP + `nftables` networking on Linux workers via
+  `MABOX_TAP_NETWORKING=true` (optional overrides: `MABOX_TAP_SUBNET` default
+  `172.16.0.0/16`, `MABOX_TAP_DNS` default `1.1.1.1,8.8.8.8`,
+  `MABOX_TAP_UPSTREAM_IFACE`, `MABOX_TAP_MTU` default `1500`, `MABOX_TAP_NAT`
+  default `true`, `MABOX_TAP_RX_RATE_MIB_S`, `MABOX_TAP_TX_RATE_MIB_S`).
+- Each TAP-enabled sandbox receives a disjoint `/30` point-to-point subnet,
+  deterministic locally-administered MAC, Firecracker `PUT /network-interfaces/eth0`
+  (with optional token-bucket rate limiters), guest PID 1 `mabox.net=...`
+  autoconfiguration (`eth0`, default route, `/etc/resolv.conf`), and an atomic
+  per-sandbox `nftables` table (`mbx_fw_<slot>`) enforcing:
+  - source-IP anti-spoofing (`ip saddr != <guest_ip> drop`),
+  - host input isolation (`iifname "<tap>" drop`),
+  - anti-SSRF & sibling-sandbox private/metadata IP blocking (RFC1918,
+    `169.254.0.0/16` cloud IMDS, loopback, CGNAT, multicast, IPv6 ULA/link-local)
+    whenever `allow_private_ips == false` (default),
+  - ordered L3 CIDR/protocol/port `Allow`/`Deny` rules for both `Egress` and
+    `Ingress`, plus default verdicts and NAT masquerade.
+- L7 `mabox-proxy` TLS MITM secret injection (`policy.secrets`, `allowed_hosts`,
+  `blocked_hosts`) runs concurrently alongside `virtio-net`/TAP whenever
+  configured, keeping real credentials strictly in host memory.
+- Air-gapped sandboxes (`mode = "airgapped"`, empty `rules`) continue to attach
+  zero guest NICs even when `MABOX_TAP_NETWORKING=true` is enabled on the node.
+
+
+
 

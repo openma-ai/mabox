@@ -568,6 +568,54 @@ impl WslRuntime {
         )
     }
 
+    /// Removes a persisted WSL checkpoint directory (host metadata and guest
+    /// directory) and its CAS manifest, then runs best-effort GC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WslRuntimeError`] when removing host metadata or storage
+    /// fails.
+    pub fn remove_checkpoint(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, WslRuntimeError> {
+        let host_dir = self.checkpoint_dir_host(source_sandbox, checkpoint_id);
+        let existed = host_dir.exists();
+        match fs::remove_dir_all(&host_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(WslRuntimeError::Io(error)),
+        }
+        if existed {
+            let cp_guest = self.checkpoint_dir_guest(source_sandbox, checkpoint_id);
+            let _ = self.run_wsl_sh(&format!("rm -rf '{cp_guest}'"));
+        }
+        self.config
+            .storage
+            .remove_checkpoint(source_sandbox, checkpoint_id)
+            .map_err(|error| WslRuntimeError::CommandFailed(error.to_string()))?;
+        match self.config.storage.gc(SystemTime::now()) {
+            Ok(report) => Ok(Some(report)),
+            Err(mabox_storage::StorageError::GcInProgress) => Ok(None),
+            Err(error) => Err(WslRuntimeError::CommandFailed(error.to_string())),
+        }
+    }
+
+    /// Removes a local persistent volume directory and any cached volume image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WslRuntimeError`] if deletion or GC fails.
+    pub fn remove_volume(
+        &self,
+        volume_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, WslRuntimeError> {
+        crate::storage_mounts::remove_local_volume_dir(&self.config.work_dir, volume_id)?;
+        crate::storage_mounts::remove_volume_storage(&self.config.storage, volume_id)
+            .map_err(|error| WslRuntimeError::CommandFailed(error.to_string()))
+    }
+
     fn restore_internal(
         &mut self,
         id: &SandboxId,

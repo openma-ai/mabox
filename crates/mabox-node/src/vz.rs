@@ -28,18 +28,20 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use mabox_control::{
     GoldenSnapshotRef, MountKind, MountWriteMode, NetworkAction, ProfileCatalog, SandboxPolicy,
+    TemplateOciMetadata, TemplateSpec,
 };
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_proxy::{
     AuditCallback, EgressProxyPolicy, EgressProxyServer, ProxyAuditEvent, ProxyDecision,
     ProxyError, ProxySecretBinding, ProxyServerHandle,
 };
-use mabox_storage::{LayerStore, StorageError, clone_file_cow};
+use mabox_storage::{LayerStore, StorageError, clone_file_cow, format_cas_ref, parse_cas_ref};
 use serde::{Deserialize, Serialize};
 
 use super::{
     CheckpointRef, ExecRequest, GUEST_AGENT_PORT, GUEST_EGRESS_PROXY_PORT, GUEST_PROXY_ENV_URL,
     GuestAgentClient, GuestAgentError, GuestExecResult, RuntimeControl, SandboxTelemetrySnapshot,
+    TemplateBuildOutcome, template_builder,
 };
 
 #[cfg(target_os = "macos")]
@@ -280,7 +282,10 @@ impl AppleVzRuntimeConfig {
         default_rootfs_image: impl Into<PathBuf>,
     ) -> Self {
         let work_dir = work_dir.into();
-        let storage = LayerStore::open_local_fs(work_dir.join("storage"));
+        let storage = LayerStore::open_local_fs_with_config(
+            work_dir.join("storage"),
+            crate::layer_store_config_from_env(),
+        );
         let helper_bin = env::var_os("MABOX_VZ_HELPER_BIN")
             .map(PathBuf::from)
             .filter(|path| path.is_file());
@@ -469,6 +474,8 @@ struct VzCtlReply {
 pub struct VzExecHandle {
     guest_agent: GuestAgentClient,
     proxy_env: BTreeMap<String, String>,
+    template_env: BTreeMap<String, String>,
+    template_workdir: Option<String>,
 }
 
 impl VzExecHandle {
@@ -479,16 +486,23 @@ impl VzExecHandle {
     ///
     /// Returns [`AppleVzRuntimeError::GuestAgent`] on vsock/protocol failure.
     pub fn exec(&self, request: &ExecRequest) -> Result<GuestExecResult, AppleVzRuntimeError> {
-        let mut env_map = self.proxy_env.clone();
+        let mut env_map = self.template_env.clone();
+        for (k, v) in &self.proxy_env {
+            env_map.insert(k.clone(), v.clone());
+        }
         for (k, v) in &request.env {
             env_map.insert(k.clone(), v.clone());
         }
+        let cwd = request
+            .cwd
+            .clone()
+            .or_else(|| self.template_workdir.clone());
         self.guest_agent
             .exec_with_options(
                 request.request_id,
                 &request.program,
                 request.args.clone(),
-                request.cwd.clone(),
+                cwd,
                 env_map,
                 request.timeout_ms,
             )
@@ -581,6 +595,8 @@ impl AppleVzRuntime {
         Ok(VzExecHandle {
             guest_agent: sandbox.guest_agent.clone(),
             proxy_env: sandbox.proxy_env.clone(),
+            template_env: sandbox.policy.template_env.clone(),
+            template_workdir: sandbox.policy.template_workdir.clone(),
         })
     }
 
@@ -643,17 +659,58 @@ impl AppleVzRuntime {
         spec: &SandboxSpec,
     ) -> EffectiveVzSettings {
         let effective_memory_mib = u64::from(spec.memory_mib.max(128));
-        let Some(profile_name) = policy.profile.as_deref() else {
-            let default_golden = self.config.profiles.get("default").and_then(|profile| {
-                let golden = profile.golden_snapshot.as_ref()?;
-                if spec.vcpu_count != profile.default_vcpu_count
-                    || spec.memory_mib != profile.default_memory_mib
-                {
+        let mut settings = if let Some(profile_name) = policy.profile.as_deref()
+            && let Some(profile) = self.config.profiles.get(profile_name)
+        {
+            let (kernel_image, initrd_image) = if let Some(kernel_ref) = &profile.kernel_ref {
+                let custom_kernel = PathBuf::from(kernel_ref);
+                let initrd = discover_sibling_initrd(&custom_kernel);
+                (custom_kernel, initrd)
+            } else {
+                (
+                    self.config.kernel_image.clone(),
+                    self.config.initrd_image.clone(),
+                )
+            };
+            let rootfs_override = profile.rootfs_ref.as_deref().map(PathBuf::from);
+            let boot_args = profile
+                .boot_args
+                .clone()
+                .unwrap_or_else(|| self.config.boot_args.clone());
+            let initial_balloon_target_mib = profile.balloon_mib.and_then(|reclaim_mib| {
+                if reclaim_mib == 0 {
                     return None;
                 }
-                Some(golden.clone())
+                let floor = self.config.min_balloon_mib.max(64);
+                let target = effective_memory_mib
+                    .saturating_sub(u64::from(reclaim_mib))
+                    .max(floor);
+                (target < effective_memory_mib).then_some(target)
             });
-            return EffectiveVzSettings {
+            EffectiveVzSettings {
+                kernel_image,
+                initrd_image,
+                rootfs_override,
+                boot_args,
+                evict_on_pause: self.config.evict_on_pause && profile.evict_on_pause,
+                initial_balloon_target_mib,
+                golden_snapshot: profile.golden_snapshot.clone(),
+            }
+        } else {
+            let default_golden = if policy.profile.is_none() && policy.template.is_none() {
+                self.config.profiles.get("default").and_then(|profile| {
+                    let golden = profile.golden_snapshot.as_ref()?;
+                    if spec.vcpu_count != profile.default_vcpu_count
+                        || spec.memory_mib != profile.default_memory_mib
+                    {
+                        return None;
+                    }
+                    Some(golden.clone())
+                })
+            } else {
+                None
+            };
+            EffectiveVzSettings {
                 kernel_image: self.config.kernel_image.clone(),
                 initrd_image: self.config.initrd_image.clone(),
                 rootfs_override: None,
@@ -661,56 +718,16 @@ impl AppleVzRuntime {
                 evict_on_pause: self.config.evict_on_pause,
                 initial_balloon_target_mib: None,
                 golden_snapshot: default_golden,
-            };
-        };
-        let Some(profile) = self.config.profiles.get(profile_name) else {
-            return EffectiveVzSettings {
-                kernel_image: self.config.kernel_image.clone(),
-                initrd_image: self.config.initrd_image.clone(),
-                rootfs_override: None,
-                boot_args: self.config.boot_args.clone(),
-                evict_on_pause: self.config.evict_on_pause,
-                initial_balloon_target_mib: None,
-                golden_snapshot: None,
-            };
-        };
-
-        let (kernel_image, initrd_image) = if let Some(kernel_ref) = &profile.kernel_ref {
-            let custom_kernel = PathBuf::from(kernel_ref);
-            // A trimmed custom kernel without a sibling initramfs boots direct
-            // to ext4 (matching cloud Firecracker), eliminating initramfs cost.
-            let initrd = discover_sibling_initrd(&custom_kernel);
-            (custom_kernel, initrd)
-        } else {
-            (
-                self.config.kernel_image.clone(),
-                self.config.initrd_image.clone(),
-            )
-        };
-        let rootfs_override = profile.rootfs_ref.as_deref().map(PathBuf::from);
-        let boot_args = profile
-            .boot_args
-            .clone()
-            .unwrap_or_else(|| self.config.boot_args.clone());
-        let initial_balloon_target_mib = profile.balloon_mib.and_then(|reclaim_mib| {
-            if reclaim_mib == 0 {
-                return None;
             }
-            let floor = self.config.min_balloon_mib.max(64);
-            let target = effective_memory_mib
-                .saturating_sub(u64::from(reclaim_mib))
-                .max(floor);
-            (target < effective_memory_mib).then_some(target)
-        });
-        EffectiveVzSettings {
-            kernel_image,
-            initrd_image,
-            rootfs_override,
-            boot_args,
-            evict_on_pause: self.config.evict_on_pause && profile.evict_on_pause,
-            initial_balloon_target_mib,
-            golden_snapshot: profile.golden_snapshot.clone(),
+        };
+        if let Some(tmpl_golden) = &policy.template_snapshot {
+            settings.golden_snapshot = Some(tmpl_golden.clone());
         }
+        if let Some(init_path) = &policy.template_init_path {
+            settings.boot_args =
+                template_builder::apply_init_to_boot_args(&settings.boot_args, init_path);
+        }
+        settings
     }
 
     fn golden_dir(
@@ -986,6 +1003,15 @@ impl AppleVzRuntime {
         spec: &SandboxSpec,
         settings: &EffectiveVzSettings,
     ) -> Result<PathBuf, AppleVzRuntimeError> {
+        if let Some(parsed) = parse_cas_ref(&spec.image_ref) {
+            let digest = parsed.map_err(AppleVzRuntimeError::Storage)?;
+            let (_blob, path) = self
+                .config
+                .storage
+                .ensure_blob_local(&digest)
+                .map_err(AppleVzRuntimeError::Storage)?;
+            return Ok(path);
+        }
         let candidate = Path::new(&spec.image_ref);
         if candidate.is_file() {
             return Ok(candidate.to_path_buf());
@@ -1003,6 +1029,143 @@ impl AppleVzRuntime {
             spec.image_ref,
             self.config.default_rootfs_image.display()
         )))
+    }
+
+    /// Builds an OCI-backed dynamic template on Apple `Virtualization.framework`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError`] if OCI pull, `ext4` packing, CAS import,
+    /// VM step execution, or snapshot creation fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_template(
+        &mut self,
+        _tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+    ) -> Result<TemplateBuildOutcome, AppleVzRuntimeError> {
+        let mut logs = Vec::new();
+        let staging_dir = self
+            .config
+            .work_dir
+            .join("template-builds")
+            .join(format!("{template_id}-v{version}"));
+        let _ = fs::remove_dir_all(&staging_dir);
+        fs::create_dir_all(&staging_dir).map_err(AppleVzRuntimeError::Io)?;
+
+        let res: Result<TemplateBuildOutcome, AppleVzRuntimeError> = (|| {
+            let mut resolved_oci_digest = None;
+            let mut oci_metadata = TemplateOciMetadata::default();
+            let mut init_path = None;
+
+            let base_blob = if template_builder::is_oci_base_image(&spec.base_image) {
+                logs.push(format!("apple-vz: pulling OCI image {}", spec.base_image));
+                let cache_dir = self.config.work_dir.join("oci-cache");
+                let built = template_builder::prepare_oci_rootfs_blocking(
+                    spec,
+                    &staging_dir,
+                    Some(cache_dir),
+                    true,
+                )
+                .map_err(AppleVzRuntimeError::Control)?;
+                let ext4_path = built.ext4_path.as_ref().ok_or_else(|| {
+                    AppleVzRuntimeError::Control("OCI builder did not produce rootfs.ext4".into())
+                })?;
+                resolved_oci_digest = Some(built.resolved_manifest_digest.clone());
+                oci_metadata = template_builder::oci_config_to_metadata(&built.config);
+                init_path = Some(template_builder::default_oci_init_path());
+                self.config
+                    .storage
+                    .put_file(ext4_path)
+                    .map_err(AppleVzRuntimeError::Storage)?
+            } else if let Some(parsed) = parse_cas_ref(&spec.base_image) {
+                let digest = parsed.map_err(AppleVzRuntimeError::Storage)?;
+                self.config
+                    .storage
+                    .ensure_blob_local(&digest)
+                    .map_err(AppleVzRuntimeError::Storage)?
+                    .0
+            } else {
+                let path = if Path::new(&spec.base_image).is_file() {
+                    PathBuf::from(&spec.base_image)
+                } else {
+                    self.config.default_rootfs_image.clone()
+                };
+                self.config
+                    .storage
+                    .put_file(&path)
+                    .map_err(AppleVzRuntimeError::Storage)?
+            };
+
+            let rootfs_digest = base_blob.digest.as_str().to_owned();
+            let cache_seed = resolved_oci_digest
+                .as_deref()
+                .unwrap_or(rootfs_digest.as_str());
+            let cache_key = template_builder::compute_template_cache_key(cache_seed, &spec.steps);
+
+            let mut golden_snapshot = None;
+            if spec.bake_snapshot || !spec.steps.is_empty() {
+                let bake_sandbox_name =
+                    format!("tmpl-{}-v{version}", template_id.replace('.', "-"));
+                let bake_id = SandboxId::new(bake_sandbox_name.clone())
+                    .map_err(|e| AppleVzRuntimeError::Control(e.to_string()))?;
+                let checkpoint_id = format!("golden-v{version}");
+                let checkpoint_ref = CheckpointRef::new(checkpoint_id.clone());
+                let build_spec = SandboxSpec {
+                    image_ref: format_cas_ref(&base_blob.digest),
+                    vcpu_count: spec.vcpu_count,
+                    memory_mib: spec.memory_mib,
+                    hard_ttl: Some(Duration::from_secs(3600)),
+                    lease_ttl: Some(Duration::from_secs(600)),
+                    renewal_window: Duration::from_secs(30),
+                };
+                let build_policy =
+                    template_builder::build_isolated_build_policy(spec, init_path.clone());
+                self.launch_with_policy(&bake_id, &build_spec, &build_policy)?;
+                let run_res: Result<GoldenSnapshotRef, AppleVzRuntimeError> = (|| {
+                    let mut req_id = 1_u64;
+                    template_builder::wait_for_build_sandbox_ready(
+                        self,
+                        &bake_id,
+                        &mut req_id,
+                        template_builder::default_build_ready_timeout(),
+                    )
+                    .map_err(AppleVzRuntimeError::Control)?;
+                    template_builder::run_build_steps_on_runtime(
+                        self,
+                        &bake_id,
+                        &spec.steps,
+                        &mut oci_metadata,
+                        &mut req_id,
+                        &mut logs,
+                    )
+                    .map_err(AppleVzRuntimeError::Control)?;
+                    self.pause(&bake_id)?;
+                    self.snapshot(&bake_id, &checkpoint_ref)?;
+                    Ok(GoldenSnapshotRef {
+                        source_sandbox: bake_sandbox_name.clone(),
+                        checkpoint_id: checkpoint_id.clone(),
+                    })
+                })();
+                let destroy_res = self.destroy(&bake_id);
+                let baked = run_res?;
+                destroy_res?;
+                golden_snapshot = Some(baked);
+            }
+
+            Ok(TemplateBuildOutcome {
+                resolved_oci_digest,
+                rootfs_digest: Some(rootfs_digest),
+                golden_snapshot,
+                init_path,
+                oci_metadata,
+                cache_key: Some(cache_key),
+                logs,
+            })
+        })();
+        template_builder::cleanup_staging_dir(&staging_dir);
+        res
     }
 
     fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
@@ -1142,6 +1305,7 @@ impl AppleVzRuntime {
 
     #[allow(clippy::type_complexity)]
     fn prepare_host_shares(
+        &self,
         sandbox_dir: &Path,
         policy: &SandboxPolicy,
     ) -> Result<(Vec<VzShareConfig>, Vec<(usize, String, bool)>), AppleVzRuntimeError> {
@@ -1190,6 +1354,19 @@ impl AppleVzRuntime {
                     copy_dir_cow_with_hides(&source, &staged, &mount.hide_paths)?;
                     let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
                     shadow_copies.push((idx, mount.mount_path.clone(), read_only));
+                }
+                MountKind::Volume => {
+                    let vol_dir = crate::storage_mounts::ensure_local_volume_dir(
+                        &self.config.work_dir,
+                        &mount.source,
+                    )
+                    .map_err(AppleVzRuntimeError::Policy)?;
+                    let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                    shares.push(VzShareConfig {
+                        tag: format!("mabox_v{idx}"),
+                        host_path: vol_dir.display().to_string(),
+                        read_only,
+                    });
                 }
                 MountKind::Memory => {}
             }
@@ -1277,7 +1454,7 @@ impl AppleVzRuntime {
             };
             (shares, restored_shadows)
         } else {
-            Self::prepare_host_shares(&sandbox_dir, policy)?
+            self.prepare_host_shares(&sandbox_dir, policy)?
         };
 
         let effective_memory_mib = spec.memory_mib.max(128);
@@ -1394,6 +1571,48 @@ impl AppleVzRuntime {
             .join("checkpoints")
             .join(sanitize_component(source_sandbox))
             .join(sanitize_component(checkpoint_id))
+    }
+
+    /// Removes a persisted `AppleVz` checkpoint directory and CAS manifest, then
+    /// runs best-effort local/remote GC to reclaim unreferenced blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError`] when removing the checkpoint files or
+    /// running storage GC fails with a non-contention error.
+    pub fn remove_checkpoint(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, AppleVzRuntimeError> {
+        let cp_dir = self.checkpoint_dir(source_sandbox, checkpoint_id);
+        match fs::remove_dir_all(&cp_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(AppleVzRuntimeError::Io(error)),
+        }
+        self.config
+            .storage
+            .remove_checkpoint(source_sandbox, checkpoint_id)?;
+        match self.config.storage.gc(std::time::SystemTime::now()) {
+            Ok(report) => Ok(Some(report)),
+            Err(StorageError::GcInProgress) => Ok(None),
+            Err(error) => Err(AppleVzRuntimeError::Storage(error)),
+        }
+    }
+
+    /// Removes a local persistent volume directory and any cached volume image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError`] if deletion or GC fails.
+    pub fn remove_volume(
+        &self,
+        volume_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, AppleVzRuntimeError> {
+        crate::storage_mounts::remove_local_volume_dir(&self.config.work_dir, volume_id)?;
+        crate::storage_mounts::remove_volume_storage(&self.config.storage, volume_id)
+            .map_err(AppleVzRuntimeError::Storage)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1553,14 +1772,28 @@ impl RuntimeControl for AppleVzRuntime {
         if self.sandboxes.contains_key(id) || self.evicted.contains_key(id) {
             return Err(AppleVzRuntimeError::AlreadyExists(id.clone()));
         }
-        let settings = self.resolve_vz_settings(policy, spec);
+        let mut settings = self.resolve_vz_settings(policy, spec);
+
+        let mounts_ok = !policy
+            .mounts
+            .iter()
+            .any(|m| matches!(m.kind, MountKind::HostPath | MountKind::Volume));
+        let disk_satisfies = |rootfs_file: &Path| -> bool {
+            policy.disk_size_mib.is_none_or(|requested_mib| {
+                fs::metadata(rootfs_file).is_ok_and(|meta| {
+                    meta.len() >= u64::from(requested_mib).saturating_mul(1024 * 1024)
+                })
+            })
+        };
 
         // Mirror cloud FirecrackerRuntime: if the resolved profile references an
         // explicit Golden Snapshot checkpoint that exists locally, restore from it.
-        if let Some(golden_ref) = &settings.golden_snapshot {
+        if mounts_ok && let Some(golden_ref) = &settings.golden_snapshot {
             let cp_ref = CheckpointRef::new(golden_ref.checkpoint_id.clone());
             let cp_dir = self.checkpoint_dir(&golden_ref.source_sandbox, &golden_ref.checkpoint_id);
-            if cp_dir.join("checkpoint.json").is_file() {
+            if cp_dir.join("checkpoint.json").is_file()
+                && disk_satisfies(&cp_dir.join("rootfs.ext4"))
+            {
                 return self.restore_internal(
                     id,
                     &golden_ref.source_sandbox,
@@ -1581,10 +1814,6 @@ impl RuntimeControl for AppleVzRuntime {
         let rootfs_path = sandbox_dir.join("rootfs.ext4");
         let machine_id_path = sandbox_dir.join("machine-id.bin");
 
-        let has_host_path_mounts = policy
-            .mounts
-            .iter()
-            .any(|mount| mount.kind == MountKind::HostPath);
         let golden_dir = self.golden_dir(
             &settings,
             &base_rootfs,
@@ -1593,8 +1822,9 @@ impl RuntimeControl for AppleVzRuntime {
         );
 
         let (managed, storage_bytes) = if self.config.golden_snapshots
-            && !has_host_path_mounts
+            && mounts_ok
             && Self::golden_is_ready(&golden_dir)
+            && disk_satisfies(&golden_dir.join("rootfs.ext4"))
         {
             let clone_outcome = clone_file_cow(&golden_dir.join("rootfs.ext4"), &rootfs_path)?;
             let staged_vmstate = sandbox_dir.join("restore.vz");
@@ -1638,6 +1868,16 @@ impl RuntimeControl for AppleVzRuntime {
             }
         } else {
             let clone_outcome = clone_file_cow(&base_rootfs, &rootfs_path)?;
+            if let Some(target_disk_mib) = policy.disk_size_mib {
+                let report =
+                    crate::storage_mounts::expand_ext4_disk_image(&rootfs_path, target_disk_mib)?;
+                if report.needs_online_grow {
+                    settings.boot_args = crate::storage_mounts::append_boot_args(
+                        &settings.boot_args,
+                        "mabox.grow_root=1",
+                    );
+                }
+            }
             let managed = self.boot_vm_instance(
                 id,
                 spec,
@@ -1927,6 +2167,18 @@ fn build_guest_mount_script(
             MountKind::HostPath => {
                 let mp = shell_single_quote(&mount.mount_path);
                 let tag = format!("mabox_m{idx}");
+                let opts = if mount.read_only || mount.write_mode == MountWriteMode::ReadOnly {
+                    "-o ro"
+                } else {
+                    ""
+                };
+                script_lines.push(format!(
+                    "mkdir -p {mp} && mount -t virtiofs {opts} {tag} {mp}"
+                ));
+            }
+            MountKind::Volume => {
+                let mp = shell_single_quote(&mount.mount_path);
+                let tag = format!("mabox_v{idx}");
                 let opts = if mount.read_only || mount.write_mode == MountWriteMode::ReadOnly {
                     "-o ro"
                 } else {

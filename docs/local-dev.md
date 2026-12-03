@@ -101,10 +101,14 @@ mabox cp ./notes.txt dev-agent:/tmp/notes.txt
 mabox shell dev-agent --cwd /repo
 mabox port-forward dev-agent 8080:3000
 
-# Pause -> Checkpoint -> Fork -> Resume -> Destroy
+# Pause -> Checkpoint -> Fork -> Rollback -> Snapshot GC -> Destroy
 mabox pause dev-agent --checkpoint cp-1
-mabox fork dev-agent --id dev-agent-branch
 mabox resume dev-agent
+mabox pause dev-agent --checkpoint cp-2
+mabox snapshot ls dev-agent
+mabox fork dev-agent --checkpoint cp-1 --id dev-agent-branch
+mabox restore dev-agent --checkpoint cp-1
+mabox snapshot rm dev-agent cp-2
 mabox rm dev-agent-branch
 mabox rm dev-agent
 ```
@@ -188,3 +192,88 @@ console.log(out.text());
   Colima / remote Docker daemons without host bind-mount sharing and are
   captured automatically by `checkpoint()`, `fork()`, and `transaction()`
   rollbacks.
+
+## Dynamic OCI Templates (`mabox template`)
+
+`mabox dev` shares the exact same `/v1/templates` registry and sharded worker
+dispatch loop as cloud `mabox-control-server` + `mabox-node-agent` (via
+in-process `DirectControlTransport`):
+
+```bash
+# Build a template from any OCI image (public or private)
+mabox template build py-ds \
+  --from python:3.12-slim \
+  --allow-build-host pypi.org \
+  --allow-build-host files.pythonhosted.org \
+  --run "pip install --no-cache-dir numpy" \
+  --workdir /workspace
+
+# Inspect and list templates
+mabox template ls
+mabox template inspect py-ds
+
+# Launch a runtime sandbox with completely isolated (air-gapped) network policy
+mabox run --template py-ds --deny-network -- python3 -c "import numpy; print(numpy.__version__)"
+```
+
+See [ADR-011](adr/ADR-011-oci-template-builder.md) for the full design.
+
+## Persistent Volumes & Per-Sandbox Disk Sizing (`mabox volume`)
+
+Provision durable volumes that survive `mabox rm` and re-attach across sandboxes
+with single-writer safety, and configure per-sandbox writable rootfs sizes:
+
+```bash
+# Provision a 2 GiB persistent volume
+mabox volume create shared-cache --size-mib 2048
+mabox volume ls
+
+# Launch a sandbox with a 4 GiB rootfs and the persistent volume mounted at /data
+mabox create --id agent-a --disk-size-mib 4096 --volume shared-cache:/data
+mabox exec agent-a -- sh -c "echo persisted > /data/state.txt"
+mabox rm agent-a
+
+# Re-attach the same volume read-only to another sandbox, then clean up
+mabox run --volume shared-cache:/data:ro -- cat /data/state.txt
+mabox volume rm shared-cache
+```
+
+## Multi-Tenant API Keys, Quotas & Native TLS/mTLS (`mabox key`, `mabox quotas`)
+
+Admin tokens can mint tenant-scoped RBAC API keys (`admin`, `tenant`, `builder`,
+`readonly`), inspect live tenant quotas, and connect over custom-CA HTTPS or
+mutual TLS:
+
+```bash
+# Mint a tenant-scoped builder key and inspect tenant quota consumption
+mabox key create --tenant acme --role builder --id acme-ci --expires-in-secs 86400
+mabox key ls --tenant acme
+mabox quotas --tenant acme
+mabox key rm acme-ci
+
+# Connect to a native rustls TLS/mTLS control server
+export MABOX_ENDPOINT=https://mabox-control.example.com:8443
+export MABOX_TLS_CA_FILE=/etc/mabox/ca.pem
+export MABOX_TLS_CLIENT_CERT_FILE=/etc/mabox/client.pem
+export MABOX_TLS_CLIENT_KEY_FILE=/etc/mabox/client.key
+mabox quotas
+```
+
+## Optional `virtio-net`/TAP L3 Networking (`--network-mode tap`, `--net-rule`)
+
+Sandboxes default to air-gapped zero-NIC mode (HTTP/HTTPS via `mabox-proxy` over
+`virtio-vsock`). On Linux Firecracker workers with `MABOX_TAP_NETWORKING=true`,
+opt individual sandboxes into raw L3 TCP/UDP networking with native `nftables`
+CIDR/port firewalling and anti-SSRF blocking:
+
+```bash
+# Allow git-over-SSH to GitHub CIDR + DNS while blocking all other L3 egress and private/IMDS IPs
+mabox create --id ssh-agent \
+  --network-mode tap \
+  --net-rule egress:allow:140.82.112.0/20:tcp:22 \
+  --net-rule egress:allow:1.1.1.1/32:udp:53 \
+  --allow-host api.github.com \
+  --secret GITHUB_TOKEN=env://GITHUB_TOKEN@api.github.com
+```
+
+

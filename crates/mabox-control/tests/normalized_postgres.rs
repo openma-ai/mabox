@@ -159,6 +159,7 @@ fn rich_policy(autopause_enabled: bool, idle_ttl_ms: u64, grace_period_ms: u64) 
             ..MountSpec::default()
         }],
         secrets: Vec::new(),
+        ..SandboxPolicy::default()
     }
 }
 
@@ -171,6 +172,19 @@ fn strip_dynamic_timestamps(mut state: ControlState) -> ControlState {
     for sandbox in &mut state.sandboxes {
         if sandbox.last_activity_unix_ms > 1_000_000_000_000 {
             sandbox.last_activity_unix_ms = 0;
+        }
+    }
+    for checkpoint in &mut state.checkpoints {
+        if checkpoint.created_unix_ms > 1_000_000_000_000 {
+            checkpoint.created_unix_ms = 0;
+        }
+    }
+    for volume in &mut state.volumes {
+        if volume.created_unix_ms > 1_000_000_000_000 {
+            volume.created_unix_ms = 0;
+        }
+        if volume.updated_unix_ms > 1_000_000_000_000 {
+            volume.updated_unix_ms = 0;
         }
     }
     state
@@ -1220,6 +1234,8 @@ fn normalized_postgres_wave8_multi_pool_isolation_active_ingress_and_route_looku
             pool: "gcp-us".to_owned(),
             active_ingress_sandboxes: vec!["pg-sb-vnc".to_owned()],
             recent_activity_sandboxes: Vec::new(),
+            cached_artifacts: vec!["cp:tmpl-py-v1/golden-v1".to_owned()],
+            ..mabox_control::NodeHeartbeatMetrics::default()
         },
         1_000,
     ))
@@ -1237,6 +1253,8 @@ fn normalized_postgres_wave8_multi_pool_isolation_active_ingress_and_route_looku
             pool: "hetzner-eu".to_owned(),
             active_ingress_sandboxes: Vec::new(),
             recent_activity_sandboxes: Vec::new(),
+            cached_artifacts: Vec::new(),
+            ..mabox_control::NodeHeartbeatMetrics::default()
         },
         1_000,
     ))

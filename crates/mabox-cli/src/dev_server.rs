@@ -29,7 +29,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mabox_control::http_server::{ControlServer, TypedNodePoll, serve_on_listener_with_shutdown};
-use mabox_control::{NodeEvent, NodeExecResult, ProfileCatalog};
+use mabox_control::{
+    CheckpointDeleteEvent, NodeEvent, NodeExecResult, ProfileCatalog, TemplateBuildEvent,
+    VolumeSyncEvent,
+};
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
     ControlTransport, DEFAULT_WORKER_SHARDS, FirecrackerRuntime, FirecrackerRuntimeConfig,
@@ -183,9 +186,9 @@ impl DirectControlTransport {
 
 impl ControlTransport for DirectControlTransport {
     async fn poll(&self, request: WorkerPollRequest) -> Result<WorkerPollResponse, String> {
-        let (commands, execs) = self
+        let out = self
             .server
-            .poll_node_typed(TypedNodePoll {
+            .poll_node_all_typed(TypedNodePoll {
                 node_id: request.node_id,
                 capacity_cpu: request.capacity_cpu,
                 capacity_memory_mib: request.capacity_memory_mib,
@@ -200,13 +203,23 @@ impl ControlTransport for DirectControlTransport {
                 pool: request.pool,
                 active_ingress_sandboxes: request.active_ingress_sandboxes,
                 recent_activity_sandboxes: request.recent_activity_sandboxes,
+                cached_artifacts: request.cached_artifacts,
+                release_id: request.release_id,
+                agent_version: request.agent_version,
+                supported_compat_classes: request.supported_compat_classes,
+                reattach_capable: request.reattach_capable,
+                reattach_mode: request.reattach_mode,
+                reattached_sandboxes: request.reattached_sandboxes,
             })
             .await
             .map_err(|error| error.to_string())?;
         Ok(WorkerPollResponse {
-            commands,
-            execs,
+            commands: out.commands,
+            execs: out.execs,
             edge_tunnel_addrs: Vec::new(),
+            template_builds: out.template_builds,
+            checkpoint_deletes: out.checkpoint_deletes,
+            volume_deletes: out.volume_deletes,
         })
     }
 
@@ -238,6 +251,44 @@ impl ControlTransport for DirectControlTransport {
     ) -> Result<(), String> {
         self.server
             .apply_exec_result_typed(&tenant, &sandbox, &result)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn post_template_event(&self, event: TemplateBuildEvent) -> Result<(), String> {
+        self.server
+            .apply_template_build_event_typed(&event)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn post_checkpoint_delete_event(
+        &self,
+        event: CheckpointDeleteEvent,
+    ) -> Result<(), String> {
+        self.server
+            .apply_checkpoint_delete_event_typed(&event)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn post_volume_event(&self, event: VolumeSyncEvent) -> Result<(), String> {
+        self.server
+            .apply_volume_event_typed(&event)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn post_emergency_checkpoint(
+        &self,
+        report: mabox_control::EmergencyCheckpointReport,
+    ) -> Result<(), String> {
+        self.server
+            .apply_emergency_checkpoint_typed(&report)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -402,6 +453,12 @@ pub async fn start_dev_server(
         preemption_checker: None,
         ingress_registry: None,
         on_edge_tunnel_addrs: None,
+        release_id: env!("CARGO_PKG_VERSION").to_owned(),
+        agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+        supported_compat_classes: Vec::new(),
+        reattach_capable: false,
+        initial_reattached_sandboxes: Vec::new(),
+        handover_flag: None,
     };
     let (advertised_cpu, advertised_memory_mib) =
         compute_worker_advertised_capacity(&worker_config, detect_local_host_memory_info());
@@ -573,6 +630,7 @@ fn build_managed_runtime(
             cfg.chunked_lazy_memory = true;
             cfg.overcommit = options.overcommit_config();
             cfg.profiles = profiles;
+            cfg.storage_config = mabox_node::layer_store_config_from_env();
             Ok((
                 ManagedRuntime::Firecracker(Box::new(FirecrackerRuntime::new(cfg))),
                 None,
@@ -923,6 +981,385 @@ mod tests {
         while let Some(res) = set.join_next().await {
             res.expect("burst task succeeded");
         }
+
+        running.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn dev_server_supports_checkpoint_list_rollback_and_delete_end_to_end() {
+        let dir = TempDir::new("dev-snapshots");
+        let mut opts = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            dir.0.clone(),
+            "local-snap-node".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Sqlite,
+        );
+        opts.capacity_cpu = Some(8);
+        opts.capacity_memory_mib = Some(4096);
+        opts.max_host_memory_pct = 0;
+        let running = start_dev_server(opts).await.expect("start dev server");
+        let client = ApiClient::new(&format!("http://{}", running.addr), None).expect("client");
+
+        // 1. Create & start sb-snap.
+        let created: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "create",
+                    "tenant": "default",
+                    "sandbox": "sb-snap",
+                    "spec": {
+                        "image_ref": "/rootfs.ext4",
+                        "vcpu_count": 1,
+                        "memory_mib": 128,
+                        "renewal_window_ms": 10000
+                    },
+                    "idempotency_key": "snap-e2e-create",
+                    "now_unix_ms": unix_now_ms()
+                }),
+            )
+            .await
+            .expect("create");
+        let assign: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "assign",
+                    "tenant": "default",
+                    "sandbox": "sb-snap",
+                    "node_id": "local-snap-node",
+                    "expected_revision": created["sandbox"]["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "snap-e2e-assign"
+                }),
+            )
+            .await
+            .expect("assign");
+        let assign_op = assign["operation_id"].as_str().expect("op");
+        let assign_done: Value = client
+            .get_json(&format!("/v1/operation/{assign_op}?wait_ms=5000"))
+            .await
+            .expect("wait assign");
+        assert_eq!(assign_done["operation"]["phase"], "Succeeded");
+
+        // 2. Pause cp-1 -> Resume -> Pause cp-2.
+        let sb: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({ "op": "get", "tenant": "default", "sandbox": "sb-snap" }),
+            )
+            .await
+            .expect("get");
+        let p1: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "pause",
+                    "tenant": "default",
+                    "sandbox": "sb-snap",
+                    "expected_revision": sb["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "snap-e2e-p1",
+                    "checkpoint_id": "cp-1"
+                }),
+            )
+            .await
+            .expect("p1");
+        let p1_done: Value = client
+            .get_json(&format!(
+                "/v1/operation/{}?wait_ms=5000",
+                p1["operation_id"].as_str().expect("p1 op")
+            ))
+            .await
+            .expect("wait p1");
+        assert_eq!(p1_done["operation"]["phase"], "Succeeded");
+
+        let sb: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({ "op": "get", "tenant": "default", "sandbox": "sb-snap" }),
+            )
+            .await
+            .expect("get");
+        let res: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "resume",
+                    "tenant": "default",
+                    "sandbox": "sb-snap",
+                    "expected_revision": sb["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "snap-e2e-res"
+                }),
+            )
+            .await
+            .expect("resume");
+        let res_done: Value = client
+            .get_json(&format!(
+                "/v1/operation/{}?wait_ms=5000",
+                res["operation_id"].as_str().expect("res op")
+            ))
+            .await
+            .expect("wait res");
+        assert_eq!(res_done["operation"]["phase"], "Succeeded");
+
+        let sb: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({ "op": "get", "tenant": "default", "sandbox": "sb-snap" }),
+            )
+            .await
+            .expect("get");
+        let p2: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "pause",
+                    "tenant": "default",
+                    "sandbox": "sb-snap",
+                    "expected_revision": sb["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "snap-e2e-p2",
+                    "checkpoint_id": "cp-2"
+                }),
+            )
+            .await
+            .expect("p2");
+        let p2_done: Value = client
+            .get_json(&format!(
+                "/v1/operation/{}?wait_ms=5000",
+                p2["operation_id"].as_str().expect("p2 op")
+            ))
+            .await
+            .expect("wait p2");
+        assert_eq!(p2_done["operation"]["phase"], "Succeeded");
+
+        // 3. List checkpoints -> both cp-1 and cp-2 exist.
+        let listed: Value = client
+            .get_json("/v1/sandboxes/sb-snap/checkpoints?tenant=default")
+            .await
+            .expect("list checkpoints");
+        assert_eq!(listed["checkpoints"].as_array().expect("arr").len(), 2);
+
+        // 4. Roll back sb-snap in-place from paused cp-2 back to cp-1 on the same local worker!
+        let sb: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({ "op": "get", "tenant": "default", "sandbox": "sb-snap" }),
+            )
+            .await
+            .expect("get");
+        let restored: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "restore",
+                    "tenant": "default",
+                    "sandbox": "sb-snap",
+                    "node_id": "local-snap-node",
+                    "checkpoint_id": "cp-1",
+                    "expected_revision": sb["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "snap-e2e-restore-cp1"
+                }),
+            )
+            .await
+            .expect("restore cp-1");
+        let restore_done: Value = client
+            .get_json(&format!(
+                "/v1/operation/{}?wait_ms=5000",
+                restored["operation_id"].as_str().expect("restore op")
+            ))
+            .await
+            .expect("wait restore");
+        assert_eq!(restore_done["operation"]["phase"], "Succeeded");
+
+        // 5. Pinned cp-1 rejects DELETE (409), while unpinned cp-2 completes deletion end-to-end!
+        let pinned_err = client
+            .delete_json::<Value>("/v1/sandboxes/sb-snap/checkpoints/cp-1?tenant=default")
+            .await
+            .expect_err("pinned cp-1 must be rejected");
+        assert!(
+            pinned_err.to_string().contains("409"),
+            "expected 409 conflict, got {pinned_err}"
+        );
+
+        let deleted: Value = client
+            .delete_json("/v1/sandboxes/sb-snap/checkpoints/cp-2?tenant=default&wait_ms=5000")
+            .await
+            .expect("delete unpinned cp-2");
+        assert_eq!(deleted["deleted"], true);
+
+        let remaining: Value = client
+            .get_json("/v1/sandboxes/sb-snap/checkpoints?tenant=default")
+            .await
+            .expect("list remaining");
+        let cps = remaining["checkpoints"].as_array().expect("arr");
+        assert_eq!(cps.len(), 1);
+        assert_eq!(cps[0]["checkpoint_id"], "cp-1");
+
+        running.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn embedded_dev_server_manages_persistent_volumes_and_disk_sizing() {
+        let dir = TempDir::new("dev-volumes");
+        let mut opts = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            dir.0.clone(),
+            "local-vol-node".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Sqlite,
+        );
+        opts.capacity_cpu = Some(4);
+        opts.capacity_memory_mib = Some(4096);
+        opts.max_host_memory_pct = 0;
+        let running = start_dev_server(opts).await.expect("start dev server");
+        let client = ApiClient::new(&format!("http://{}", running.addr), None).expect("client");
+
+        // Wait for local worker registration.
+        for _ in 0..50 {
+            let state: Value = client.get_json("/v1/state").await.expect("state");
+            if state["nodes"]
+                .as_array()
+                .is_some_and(|nodes| !nodes.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 1. Provision persistent volume via POST /v1/volumes.
+        let created_vol: Value = client
+            .post_json(
+                "/v1/volumes",
+                &json!({
+                    "tenant": "default",
+                    "volume_id": "vol-dev-1",
+                    "size_mib": 1024
+                }),
+            )
+            .await
+            .expect("create volume");
+        assert_eq!(created_vol["volume_id"], "vol-dev-1");
+        assert_eq!(created_vol["status"], "available");
+
+        // 2. Launch sandbox with explicit disk_size_mib and MountKind::Volume.
+        let created_sb: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "create",
+                    "tenant": "default",
+                    "sandbox": "sb-vol-dev",
+                    "spec": {
+                        "image_ref": "/rootfs.ext4",
+                        "vcpu_count": 1,
+                        "memory_mib": 256,
+                        "disk_size_mib": 2048,
+                        "renewal_window_ms": 30_000
+                    },
+                    "policy": {
+                        "mounts": [{
+                            "name": "data",
+                            "source": "vol-dev-1",
+                            "mount_path": "/data",
+                            "read_only": false,
+                            "kind": "volume"
+                        }]
+                    },
+                    "idempotency_key": "vol-dev-create",
+                    "now_unix_ms": 1_000
+                }),
+            )
+            .await
+            .expect("create sb");
+        assert_eq!(created_sb["sandbox"]["policy"]["disk_size_mib"], 2048);
+        assert_eq!(
+            created_sb["sandbox"]["policy"]["mounts"][0]["volume_size_mib"],
+            1024
+        );
+
+        let assign: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "assign",
+                    "tenant": "default",
+                    "sandbox": "sb-vol-dev",
+                    "node_id": "local-vol-node",
+                    "expected_revision": 1,
+                    "idempotency_key": "vol-dev-assign"
+                }),
+            )
+            .await
+            .expect("assign");
+        let done: Value = client
+            .get_json(&format!(
+                "/v1/operation/{}?wait_ms=5000",
+                assign["operation_id"].as_str().expect("op")
+            ))
+            .await
+            .expect("wait assign");
+        assert_eq!(done["operation"]["phase"], "Succeeded");
+
+        // 3. Volume is attached -> DELETE rejects with 409 Conflict!
+        let pinned_err = client
+            .delete_json::<Value>("/v1/volumes/vol-dev-1?tenant=default")
+            .await
+            .expect_err("attached volume delete must fail");
+        assert!(
+            pinned_err.to_string().contains("409"),
+            "expected 409 conflict, got {pinned_err}"
+        );
+
+        // 4. Destroy sandbox -> Stopped auto-detaches volume!
+        let sb: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({ "op": "get", "tenant": "default", "sandbox": "sb-vol-dev" }),
+            )
+            .await
+            .expect("get sb");
+        let destroy: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "destroy",
+                    "tenant": "default",
+                    "sandbox": "sb-vol-dev",
+                    "expected_revision": sb["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "vol-dev-destroy"
+                }),
+            )
+            .await
+            .expect("destroy");
+        let destroy_done: Value = client
+            .get_json(&format!(
+                "/v1/operation/{}?wait_ms=5000",
+                destroy["operation_id"].as_str().expect("op")
+            ))
+            .await
+            .expect("wait destroy");
+        assert_eq!(destroy_done["operation"]["phase"], "Succeeded");
+
+        let vol_after: Value = client
+            .get_json("/v1/volumes/vol-dev-1?tenant=default")
+            .await
+            .expect("inspect volume");
+        assert_eq!(vol_after["status"], "available");
+
+        // 5. Delete volume with ?wait_ms=5000 -> worker reclaims & wakes client cleanly!
+        let deleted: Value = client
+            .delete_json("/v1/volumes/vol-dev-1?tenant=default&wait_ms=5000")
+            .await
+            .expect("delete volume");
+        assert_eq!(deleted["deleted"], true);
+
+        let listed: Value = client
+            .get_json("/v1/volumes?tenant=default")
+            .await
+            .expect("list volumes");
+        assert_eq!(listed["volumes"].as_array().expect("arr").len(), 0);
 
         running.shutdown().await;
     }

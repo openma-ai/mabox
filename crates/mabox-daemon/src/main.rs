@@ -43,9 +43,9 @@ enum Request {
     Create {
         tenant: String,
         sandbox: String,
-        spec: NodeSpec,
+        spec: Box<NodeSpec>,
         #[serde(default)]
-        policy: SandboxPolicy,
+        policy: Box<SandboxPolicy>,
         idempotency_key: String,
         now_unix_ms: u64,
     },
@@ -65,7 +65,7 @@ enum Request {
     Apply {
         tenant: String,
         sandbox: String,
-        spec: NodeSpec,
+        spec: Box<NodeSpec>,
         command: NodeCommand,
     },
     Pause {
@@ -505,10 +505,10 @@ impl Daemon {
                 now_unix_ms,
             } => {
                 let key = key(&tenant, &sandbox).map_err(display_error)?;
-                let mut effective_policy = if policy == SandboxPolicy::default() {
+                let mut effective_policy = if *policy == SandboxPolicy::default() {
                     spec.policy.clone()
                 } else {
-                    policy
+                    *policy
                 };
                 effective_policy.ensure_secret_placeholders();
                 let result = self

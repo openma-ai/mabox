@@ -25,13 +25,16 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    AuditEvent, ControlError, ControlPlane, ControlState, ControlStore, CreateRequest,
-    DefragConfig, DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest,
-    IdempotencyKey, LsmDurability, LsmStore, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
-    NodeExecDispatch, NodeExecResult, NodeHeartbeatMetrics, NodeId, NormalizedPostgresStore,
-    OperationKind, OperationRef, PersistedEdge, PersistedExecResult, PersistedOperation,
-    PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport, SandboxKey,
-    SandboxPolicy, SandboxRecord, SchedulerStrategy, SqliteDurability, SqliteStore, StoreError,
+    ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointRecord, ControlError, ControlPlane,
+    ControlState, ControlStore, CreateRequest, DefragConfig, DefragExecutionReport, DesiredState,
+    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LsmDurability, LsmStore,
+    NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
+    NodeExecDispatch, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeTemplateBuildDispatch,
+    NodeVolumeDeleteDispatch, NormalizedPostgresStore, OperationKind, OperationRef, PersistedEdge,
+    PersistedExecResult, PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig,
+    RebalanceExecutionReport, SandboxKey, SandboxPolicy, SandboxRecord, SchedulerStrategy,
+    SqliteDurability, SqliteStore, StoreError, TemplateBuildEvent, TemplateRecord,
+    VolumeAttachment, VolumeRecord, VolumeSyncEvent,
 };
 
 const LEGACY_REPO_CHANNEL_CAPACITY: usize = 1024;
@@ -173,6 +176,20 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<OperationRef, ControlError>>;
 
+    /// Forks a new child sandbox from `source`'s latest durable checkpoint,
+    /// optionally applying a clean runtime [`SandboxPolicy`] override.
+    fn fork_with_policy<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        let _ = policy_override;
+        self.fork(source, child, idempotency_key, now_unix_ms)
+    }
+
     /// Renews a sandbox's lease window.
     fn renew_lease<'a>(
         &'a self,
@@ -201,6 +218,15 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         &'a self,
         node: &'a NodeId,
     ) -> RepoFuture<'a, Result<u64, ControlError>>;
+
+    /// Selectively reconciles a Track A zero-pause worker restart (ADR-012):
+    /// preserves verified live shims and fails closed unverified sandboxes.
+    fn reconcile_node_reattach<'a>(
+        &'a self,
+        node: &'a NodeId,
+        reattached: &'a [crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ReattachReconciliationReport, ControlError>>;
 
     /// Reconciles idle sandboxes eligible for autopause.
     fn reconcile_autopause(
@@ -306,6 +332,257 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
     ) -> RepoFuture<'a, Result<Option<Vec<PersistedEdge>>, StoreError>> {
         Box::pin(std::future::ready(Ok(None)))
     }
+
+    /// Persists or updates a dynamic template record.
+    fn upsert_template<'a>(
+        &'a self,
+        record: &'a TemplateRecord,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>>;
+
+    /// Looks up a template by `(tenant, template_id_or_alias)`.
+    fn get_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>>;
+
+    /// Lists durable templates, optionally filtered by `tenant`.
+    fn list_templates<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<TemplateRecord>, ControlError>>;
+
+    /// Deletes a template by `(tenant, template_id_or_alias)` and returns the
+    /// removed record when present.
+    fn delete_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>>;
+
+    /// Atomically claims up to `max_claims` `Pending` template builds in `pool`
+    /// for builder worker `node_id`.
+    fn claim_pending_template_builds<'a>(
+        &'a self,
+        node_id: &'a str,
+        pool: &'a str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<NodeTemplateBuildDispatch>, ControlError>>;
+
+    /// Applies a worker [`TemplateBuildEvent`] onto the matching durable template.
+    fn apply_template_build_event<'a>(
+        &'a self,
+        event: &'a TemplateBuildEvent,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>>;
+
+    /// Restores a sandbox from either its latest checkpoint (`None`) or a
+    /// specific historical `checkpoint_id` (`Some(...)`).
+    fn restore_checkpoint<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>>;
+
+    /// Forks a child sandbox from either the latest checkpoint (`None`) or a
+    /// specific historical `checkpoint_id` (`Some(...)`), with optional policy override.
+    fn fork_from_checkpoint<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>>;
+
+    /// Persists or updates a durable checkpoint metadata record.
+    fn upsert_checkpoint<'a>(
+        &'a self,
+        record: &'a CheckpointRecord,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>>;
+
+    /// Fetches a single tracked checkpoint by `(tenant, sandbox, checkpoint_id)`.
+    fn get_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>>;
+
+    /// Lists tracked checkpoints filtered by optional `tenant` and `sandbox`.
+    fn list_checkpoints<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+        sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<CheckpointRecord>, ControlError>>;
+
+    /// Marks a checkpoint `Deleting` after fail-closed pin safety checks.
+    fn request_delete_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>>;
+
+    /// Returns up to `max_items` pending `Deleting` checkpoints for `pool`.
+    fn pending_checkpoint_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeCheckpointDeleteDispatch>, ControlError>>;
+
+    /// Commits a worker [`CheckpointDeleteEvent`].
+    fn apply_checkpoint_delete_event<'a>(
+        &'a self,
+        event: &'a CheckpointDeleteEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>>;
+
+    /// Creates a new durable persistent volume.
+    fn create_volume<'a>(
+        &'a self,
+        record: &'a VolumeRecord,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>>;
+
+    /// Fetches one persistent volume by `(tenant, volume_id)`.
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>>;
+
+    /// Lists persistent volumes, optionally filtered to one tenant.
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<VolumeRecord>, ControlError>>;
+
+    /// Attaches a sandbox to a persistent volume while enforcing exclusivity and pool checks.
+    fn attach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        attachment: &'a VolumeAttachment,
+        sandbox_pool: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>>;
+
+    /// Detaches a sandbox from a persistent volume and optionally updates `storage_digest`.
+    fn detach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        sandbox: &'a str,
+        storage_digest: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>>;
+
+    /// Marks an unattached persistent volume `Deleting` after fail-closed pin checks.
+    fn request_delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>>;
+
+    /// Returns up to `max_items` pending `Deleting` volumes for `pool`.
+    fn pending_volume_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeVolumeDeleteDispatch>, ControlError>>;
+
+    /// Commits a worker [`VolumeSyncEvent`].
+    fn apply_volume_event<'a>(
+        &'a self,
+        event: &'a VolumeSyncEvent,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>>;
+
+    /// Persists a new scoped API key record (hash-only).
+    fn create_api_key<'a>(
+        &'a self,
+        record: &'a ApiKeyRecord,
+    ) -> RepoFuture<'a, Result<ApiKeyRecord, ControlError>>;
+
+    /// Looks up one API key record by `key_id`.
+    fn get_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>>;
+
+    /// Lists persisted API key records, optionally filtered by `tenant`.
+    fn list_api_keys<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<ApiKeyRecord>, ControlError>>;
+
+    /// Revokes and removes a persisted API key record by `key_id`.
+    fn revoke_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>>;
+
+    /// Transitions a worker node's native release/maintenance lifecycle state
+    /// (`Active -> Cordoned -> Draining -> Drained -> Retired`) (ADR-012).
+    fn set_node_lifecycle_state<'a>(
+        &'a self,
+        node: &'a NodeId,
+        state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::NodeCapacityView, ControlError>>;
+
+    /// Commits a fenced emergency preemption checkpoint uploaded by a shutting-down
+    /// worker during unplanned `SIGTERM` / Spot preemption (ADR-012).
+    fn apply_emergency_checkpoint<'a>(
+        &'a self,
+        report: &'a crate::EmergencyCheckpointReport,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>>;
+
+    /// Registers an immutable release manifest (ADR-012).
+    fn register_release<'a>(
+        &'a self,
+        manifest: &'a crate::ReleaseManifest,
+    ) -> RepoFuture<'a, Result<crate::ReleaseManifest, ControlError>>;
+
+    /// Fetches one registered release manifest by `release_id`.
+    fn get_release<'a>(
+        &'a self,
+        release_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ReleaseManifest>, ControlError>>;
+
+    /// Lists all registered release manifests newest first.
+    fn list_releases(&self) -> RepoFuture<'_, Result<Vec<crate::ReleaseManifest>, ControlError>>;
+
+    /// Creates a new native rollout record (ADR-012).
+    fn create_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>>;
+
+    /// Fetches one rollout record by `rollout_id`.
+    fn get_rollout<'a>(
+        &'a self,
+        rollout_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::RolloutRecord>, ControlError>>;
+
+    /// Lists rollout records, optionally filtered by `pool`.
+    fn list_rollouts<'a>(
+        &'a self,
+        pool: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::RolloutRecord>, ControlError>>;
+
+    /// Updates an existing rollout record (phase/wave/status/SLO/rollback).
+    fn update_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -499,6 +776,15 @@ impl ControlRepository for NormalizedPostgresStore {
         Box::pin(self.reconcile_node_restart_async(node))
     }
 
+    fn reconcile_node_reattach<'a>(
+        &'a self,
+        node: &'a NodeId,
+        reattached: &'a [crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ReattachReconciliationReport, ControlError>> {
+        Box::pin(self.reconcile_node_reattach_async(node, reattached, at_unix_ms))
+    }
+
     fn reconcile_autopause(
         &self,
         now_unix_ms: u64,
@@ -610,6 +896,322 @@ impl ControlRepository for NormalizedPostgresStore {
                 .await
                 .map(Some)
         })
+    }
+
+    fn fork_with_policy<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        Box::pin(self.fork_with_policy_async(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+        ))
+    }
+
+    fn upsert_template<'a>(
+        &'a self,
+        record: &'a TemplateRecord,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        Box::pin(self.upsert_template_async(record))
+    }
+
+    fn get_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        Box::pin(self.get_template_async(tenant, id_or_alias))
+    }
+
+    fn list_templates<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<TemplateRecord>, ControlError>> {
+        Box::pin(self.list_templates_async(tenant))
+    }
+
+    fn delete_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        Box::pin(self.delete_template_async(tenant, id_or_alias))
+    }
+
+    fn claim_pending_template_builds<'a>(
+        &'a self,
+        node_id: &'a str,
+        pool: &'a str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<NodeTemplateBuildDispatch>, ControlError>> {
+        Box::pin(self.claim_pending_template_builds_async(node_id, pool, max_claims, now_unix_ms))
+    }
+
+    fn apply_template_build_event<'a>(
+        &'a self,
+        event: &'a TemplateBuildEvent,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        Box::pin(self.apply_template_build_event_async(event))
+    }
+
+    fn restore_checkpoint<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        Box::pin(self.restore_checkpoint_async(
+            key,
+            node,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+        ))
+    }
+
+    fn fork_from_checkpoint<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        Box::pin(self.fork_from_checkpoint_async(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            checkpoint_id,
+        ))
+    }
+
+    fn upsert_checkpoint<'a>(
+        &'a self,
+        record: &'a CheckpointRecord,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        Box::pin(self.upsert_checkpoint_async(record))
+    }
+
+    fn get_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        Box::pin(self.get_checkpoint_async(tenant, sandbox, checkpoint_id))
+    }
+
+    fn list_checkpoints<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+        sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<CheckpointRecord>, ControlError>> {
+        Box::pin(self.list_checkpoints_async(tenant, sandbox))
+    }
+
+    fn request_delete_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        Box::pin(self.request_delete_checkpoint_async(tenant, sandbox, checkpoint_id, now_unix_ms))
+    }
+
+    fn pending_checkpoint_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeCheckpointDeleteDispatch>, ControlError>> {
+        Box::pin(self.pending_checkpoint_deletes_async(pool, max_items))
+    }
+
+    fn apply_checkpoint_delete_event<'a>(
+        &'a self,
+        event: &'a CheckpointDeleteEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        Box::pin(self.apply_checkpoint_delete_event_async(event))
+    }
+
+    fn create_volume<'a>(
+        &'a self,
+        record: &'a VolumeRecord,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        Box::pin(self.create_volume_async(record))
+    }
+
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        Box::pin(self.get_volume_async(tenant, volume_id))
+    }
+
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<VolumeRecord>, ControlError>> {
+        Box::pin(self.list_volumes_async(tenant))
+    }
+
+    fn attach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        attachment: &'a VolumeAttachment,
+        sandbox_pool: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        Box::pin(self.attach_volume_async(tenant, volume_id, attachment, sandbox_pool, now_unix_ms))
+    }
+
+    fn detach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        sandbox: &'a str,
+        storage_digest: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        Box::pin(self.detach_volume_async(tenant, volume_id, sandbox, storage_digest, now_unix_ms))
+    }
+
+    fn request_delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        Box::pin(self.request_delete_volume_async(tenant, volume_id, now_unix_ms))
+    }
+
+    fn pending_volume_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeVolumeDeleteDispatch>, ControlError>> {
+        Box::pin(self.pending_volume_deletes_async(pool, max_items))
+    }
+
+    fn apply_volume_event<'a>(
+        &'a self,
+        event: &'a VolumeSyncEvent,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        Box::pin(self.apply_volume_event_async(event))
+    }
+
+    fn create_api_key<'a>(
+        &'a self,
+        record: &'a ApiKeyRecord,
+    ) -> RepoFuture<'a, Result<ApiKeyRecord, ControlError>> {
+        Box::pin(self.create_api_key_async(record))
+    }
+
+    fn get_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        Box::pin(self.get_api_key_async(key_id))
+    }
+
+    fn list_api_keys<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<ApiKeyRecord>, ControlError>> {
+        Box::pin(self.list_api_keys_async(tenant))
+    }
+
+    fn revoke_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        Box::pin(self.revoke_api_key_async(key_id, now_unix_ms))
+    }
+
+    fn set_node_lifecycle_state<'a>(
+        &'a self,
+        node: &'a NodeId,
+        state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::NodeCapacityView, ControlError>> {
+        Box::pin(self.set_node_lifecycle_state_async(
+            node,
+            state,
+            reason,
+            deadline_unix_ms,
+            now_unix_ms,
+        ))
+    }
+
+    fn apply_emergency_checkpoint<'a>(
+        &'a self,
+        report: &'a crate::EmergencyCheckpointReport,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        Box::pin(self.apply_emergency_checkpoint_async(report))
+    }
+
+    fn register_release<'a>(
+        &'a self,
+        manifest: &'a crate::ReleaseManifest,
+    ) -> RepoFuture<'a, Result<crate::ReleaseManifest, ControlError>> {
+        Box::pin(self.register_release_async(manifest))
+    }
+
+    fn get_release<'a>(
+        &'a self,
+        release_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(self.get_release_async(release_id))
+    }
+
+    fn list_releases(&self) -> RepoFuture<'_, Result<Vec<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(self.list_releases_async())
+    }
+
+    fn create_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        Box::pin(self.create_rollout_async(rollout))
+    }
+
+    fn get_rollout<'a>(
+        &'a self,
+        rollout_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::RolloutRecord>, ControlError>> {
+        Box::pin(self.get_rollout_async(rollout_id))
+    }
+
+    fn list_rollouts<'a>(
+        &'a self,
+        pool: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::RolloutRecord>, ControlError>> {
+        Box::pin(self.list_rollouts_async(pool))
+    }
+
+    fn update_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        Box::pin(self.update_rollout_async(rollout))
     }
 }
 
@@ -960,6 +1562,24 @@ impl ControlRepository for LsmStore {
         }))
     }
 
+    fn reconcile_node_reattach<'a>(
+        &'a self,
+        node: &'a NodeId,
+        reattached: &'a [crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ReattachReconciliationReport, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.reconcile_node_reattach(node, reattached, at_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        let reattached = reattached.to_vec();
+        Box::pin(run_embedded_write(false, move || {
+            store.reconcile_node_reattach(&node, &reattached, at_unix_ms)
+        }))
+    }
+
     fn reconcile_autopause(
         &self,
         now_unix_ms: u64,
@@ -1127,6 +1747,560 @@ impl ControlRepository for LsmStore {
         sandbox_id: &'a str,
     ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
         Box::pin(std::future::ready(Ok(self.find_sandbox_by_id(sandbox_id))))
+    }
+
+    fn fork_with_policy<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result =
+                self.fork_with_policy(source, child, idempotency_key, now_unix_ms, policy_override);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned();
+        Box::pin(run_embedded_write(false, move || {
+            store.fork_with_policy(
+                &source,
+                &child,
+                &idempotency_key,
+                now_unix_ms,
+                policy_override.as_ref(),
+            )
+        }))
+    }
+
+    fn upsert_template<'a>(
+        &'a self,
+        record: &'a TemplateRecord,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.upsert_template(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.upsert_template(&record)
+        }))
+    }
+
+    fn get_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.get_template(tenant, id_or_alias)
+        )))
+    }
+
+    fn list_templates<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<TemplateRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_templates(tenant))))
+    }
+
+    fn delete_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.delete_template(tenant, id_or_alias),
+            ));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let id_or_alias = id_or_alias.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.delete_template(&tenant, &id_or_alias)
+        }))
+    }
+
+    fn claim_pending_template_builds<'a>(
+        &'a self,
+        node_id: &'a str,
+        pool: &'a str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<NodeTemplateBuildDispatch>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.claim_pending_template_builds(
+                node_id,
+                pool,
+                max_claims,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let node_id = node_id.to_owned();
+        let pool = pool.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.claim_pending_template_builds(&node_id, &pool, max_claims, now_unix_ms)
+        }))
+    }
+
+    fn apply_template_build_event<'a>(
+        &'a self,
+        event: &'a TemplateBuildEvent,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.apply_template_build_event(event)));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_template_build_event(&event)
+        }))
+    }
+
+    fn restore_checkpoint<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.restore_checkpoint(
+                key,
+                node,
+                expected_revision,
+                idempotency_key,
+                checkpoint_id,
+            )));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let node = node.clone();
+        let idempotency_key = idempotency_key.clone();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.restore_checkpoint(
+                &key,
+                &node,
+                expected_revision,
+                &idempotency_key,
+                checkpoint_id.as_deref(),
+            )
+        }))
+    }
+
+    fn fork_from_checkpoint<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.fork_from_checkpoint(
+                source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override,
+                checkpoint_id,
+            )));
+        }
+        let store = self.clone();
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.fork_from_checkpoint(
+                &source,
+                &child,
+                &idempotency_key,
+                now_unix_ms,
+                policy_override.as_ref(),
+                checkpoint_id.as_deref(),
+            )
+        }))
+    }
+
+    fn upsert_checkpoint<'a>(
+        &'a self,
+        record: &'a CheckpointRecord,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.upsert_checkpoint(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.upsert_checkpoint(&record)
+        }))
+    }
+
+    fn get_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_checkpoint(
+            tenant,
+            sandbox,
+            checkpoint_id,
+        ))))
+    }
+
+    fn list_checkpoints<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+        sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<CheckpointRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.list_checkpoints(tenant, sandbox)
+        )))
+    }
+
+    fn request_delete_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.request_delete_checkpoint(
+                tenant,
+                sandbox,
+                checkpoint_id,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let sandbox = sandbox.to_owned();
+        let checkpoint_id = checkpoint_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.request_delete_checkpoint(&tenant, &sandbox, &checkpoint_id, now_unix_ms)
+        }))
+    }
+
+    fn pending_checkpoint_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeCheckpointDeleteDispatch>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.pending_checkpoint_deletes(pool, max_items)
+        )))
+    }
+
+    fn apply_checkpoint_delete_event<'a>(
+        &'a self,
+        event: &'a CheckpointDeleteEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.apply_checkpoint_delete_event(event),
+            ));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_checkpoint_delete_event(&event)
+        }))
+    }
+
+    fn create_volume<'a>(
+        &'a self,
+        record: &'a VolumeRecord,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_volume(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_volume(&record)
+        }))
+    }
+
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_volume(tenant, volume_id))))
+    }
+
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<VolumeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_volumes(tenant))))
+    }
+
+    fn attach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        attachment: &'a VolumeAttachment,
+        sandbox_pool: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.attach_volume(
+                tenant,
+                volume_id,
+                attachment,
+                sandbox_pool,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        let attachment = attachment.clone();
+        let sandbox_pool = sandbox_pool.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.attach_volume(&tenant, &volume_id, &attachment, &sandbox_pool, now_unix_ms)
+        }))
+    }
+
+    fn detach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        sandbox: &'a str,
+        storage_digest: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.detach_volume(
+                tenant,
+                volume_id,
+                sandbox,
+                storage_digest,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        let sandbox = sandbox.to_owned();
+        let storage_digest = storage_digest.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.detach_volume(
+                &tenant,
+                &volume_id,
+                &sandbox,
+                storage_digest.as_deref(),
+                now_unix_ms,
+            )
+        }))
+    }
+
+    fn request_delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.request_delete_volume(
+                tenant,
+                volume_id,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.request_delete_volume(&tenant, &volume_id, now_unix_ms)
+        }))
+    }
+
+    fn pending_volume_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeVolumeDeleteDispatch>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.pending_volume_deletes(pool, max_items)
+        )))
+    }
+
+    fn apply_volume_event<'a>(
+        &'a self,
+        event: &'a VolumeSyncEvent,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.apply_volume_event(event)));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_volume_event(&event)
+        }))
+    }
+
+    fn create_api_key<'a>(
+        &'a self,
+        record: &'a ApiKeyRecord,
+    ) -> RepoFuture<'a, Result<ApiKeyRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_api_key(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_api_key(&record)
+        }))
+    }
+
+    fn get_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_api_key(key_id))))
+    }
+
+    fn list_api_keys<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<ApiKeyRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_api_keys(tenant))))
+    }
+
+    fn revoke_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.revoke_api_key(key_id, now_unix_ms)));
+        }
+        let store = self.clone();
+        let key_id = key_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.revoke_api_key(&key_id, now_unix_ms)
+        }))
+    }
+
+    fn set_node_lifecycle_state<'a>(
+        &'a self,
+        node: &'a NodeId,
+        state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::NodeCapacityView, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.set_node_lifecycle_state(
+                node,
+                state,
+                reason,
+                deadline_unix_ms,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.set_node_lifecycle_state(&node, state, reason, deadline_unix_ms, now_unix_ms)
+        }))
+    }
+
+    fn apply_emergency_checkpoint<'a>(
+        &'a self,
+        report: &'a crate::EmergencyCheckpointReport,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.apply_emergency_checkpoint(report)));
+        }
+        let store = self.clone();
+        let report = report.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_emergency_checkpoint(&report)
+        }))
+    }
+
+    fn register_release<'a>(
+        &'a self,
+        manifest: &'a crate::ReleaseManifest,
+    ) -> RepoFuture<'a, Result<crate::ReleaseManifest, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.register_release(manifest)));
+        }
+        let store = self.clone();
+        let manifest = manifest.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.register_release(&manifest)
+        }))
+    }
+
+    fn get_release<'a>(
+        &'a self,
+        release_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_release(release_id))))
+    }
+
+    fn list_releases(&self) -> RepoFuture<'_, Result<Vec<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_releases())))
+    }
+
+    fn create_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_rollout(rollout)));
+        }
+        let store = self.clone();
+        let rollout = rollout.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_rollout(&rollout)
+        }))
+    }
+
+    fn get_rollout<'a>(
+        &'a self,
+        rollout_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::RolloutRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_rollout(rollout_id))))
+    }
+
+    fn list_rollouts<'a>(
+        &'a self,
+        pool: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::RolloutRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_rollouts(pool))))
+    }
+
+    fn update_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.update_rollout(rollout)));
+        }
+        let store = self.clone();
+        let rollout = rollout.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.update_rollout(&rollout)
+        }))
     }
 }
 
@@ -1449,6 +2623,24 @@ impl ControlRepository for SqliteStore {
         }))
     }
 
+    fn reconcile_node_reattach<'a>(
+        &'a self,
+        node: &'a NodeId,
+        reattached: &'a [crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ReattachReconciliationReport, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.reconcile_node_reattach(node, reattached, at_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        let reattached = reattached.to_vec();
+        Box::pin(run_embedded_write(false, move || {
+            store.reconcile_node_reattach(&node, &reattached, at_unix_ms)
+        }))
+    }
+
     fn reconcile_autopause(
         &self,
         now_unix_ms: u64,
@@ -1617,6 +2809,560 @@ impl ControlRepository for SqliteStore {
     ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
         Box::pin(std::future::ready(Ok(self.find_sandbox_by_id(sandbox_id))))
     }
+
+    fn fork_with_policy<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result =
+                self.fork_with_policy(source, child, idempotency_key, now_unix_ms, policy_override);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned();
+        Box::pin(run_embedded_write(false, move || {
+            store.fork_with_policy(
+                &source,
+                &child,
+                &idempotency_key,
+                now_unix_ms,
+                policy_override.as_ref(),
+            )
+        }))
+    }
+
+    fn upsert_template<'a>(
+        &'a self,
+        record: &'a TemplateRecord,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.upsert_template(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.upsert_template(&record)
+        }))
+    }
+
+    fn get_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.get_template(tenant, id_or_alias)
+        )))
+    }
+
+    fn list_templates<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<TemplateRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_templates(tenant))))
+    }
+
+    fn delete_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.delete_template(tenant, id_or_alias),
+            ));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let id_or_alias = id_or_alias.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.delete_template(&tenant, &id_or_alias)
+        }))
+    }
+
+    fn claim_pending_template_builds<'a>(
+        &'a self,
+        node_id: &'a str,
+        pool: &'a str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<NodeTemplateBuildDispatch>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.claim_pending_template_builds(
+                node_id,
+                pool,
+                max_claims,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let node_id = node_id.to_owned();
+        let pool = pool.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.claim_pending_template_builds(&node_id, &pool, max_claims, now_unix_ms)
+        }))
+    }
+
+    fn apply_template_build_event<'a>(
+        &'a self,
+        event: &'a TemplateBuildEvent,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.apply_template_build_event(event)));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_template_build_event(&event)
+        }))
+    }
+
+    fn restore_checkpoint<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.restore_checkpoint(
+                key,
+                node,
+                expected_revision,
+                idempotency_key,
+                checkpoint_id,
+            )));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let node = node.clone();
+        let idempotency_key = idempotency_key.clone();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.restore_checkpoint(
+                &key,
+                &node,
+                expected_revision,
+                &idempotency_key,
+                checkpoint_id.as_deref(),
+            )
+        }))
+    }
+
+    fn fork_from_checkpoint<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.fork_from_checkpoint(
+                source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override,
+                checkpoint_id,
+            )));
+        }
+        let store = self.clone();
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.fork_from_checkpoint(
+                &source,
+                &child,
+                &idempotency_key,
+                now_unix_ms,
+                policy_override.as_ref(),
+                checkpoint_id.as_deref(),
+            )
+        }))
+    }
+
+    fn upsert_checkpoint<'a>(
+        &'a self,
+        record: &'a CheckpointRecord,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.upsert_checkpoint(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.upsert_checkpoint(&record)
+        }))
+    }
+
+    fn get_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_checkpoint(
+            tenant,
+            sandbox,
+            checkpoint_id,
+        ))))
+    }
+
+    fn list_checkpoints<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+        sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<CheckpointRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.list_checkpoints(tenant, sandbox)
+        )))
+    }
+
+    fn request_delete_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.request_delete_checkpoint(
+                tenant,
+                sandbox,
+                checkpoint_id,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let sandbox = sandbox.to_owned();
+        let checkpoint_id = checkpoint_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.request_delete_checkpoint(&tenant, &sandbox, &checkpoint_id, now_unix_ms)
+        }))
+    }
+
+    fn pending_checkpoint_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeCheckpointDeleteDispatch>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.pending_checkpoint_deletes(pool, max_items)
+        )))
+    }
+
+    fn apply_checkpoint_delete_event<'a>(
+        &'a self,
+        event: &'a CheckpointDeleteEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.apply_checkpoint_delete_event(event),
+            ));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_checkpoint_delete_event(&event)
+        }))
+    }
+
+    fn create_volume<'a>(
+        &'a self,
+        record: &'a VolumeRecord,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_volume(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_volume(&record)
+        }))
+    }
+
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_volume(tenant, volume_id))))
+    }
+
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<VolumeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_volumes(tenant))))
+    }
+
+    fn attach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        attachment: &'a VolumeAttachment,
+        sandbox_pool: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.attach_volume(
+                tenant,
+                volume_id,
+                attachment,
+                sandbox_pool,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        let attachment = attachment.clone();
+        let sandbox_pool = sandbox_pool.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.attach_volume(&tenant, &volume_id, &attachment, &sandbox_pool, now_unix_ms)
+        }))
+    }
+
+    fn detach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        sandbox: &'a str,
+        storage_digest: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.detach_volume(
+                tenant,
+                volume_id,
+                sandbox,
+                storage_digest,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        let sandbox = sandbox.to_owned();
+        let storage_digest = storage_digest.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.detach_volume(
+                &tenant,
+                &volume_id,
+                &sandbox,
+                storage_digest.as_deref(),
+                now_unix_ms,
+            )
+        }))
+    }
+
+    fn request_delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.request_delete_volume(
+                tenant,
+                volume_id,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.request_delete_volume(&tenant, &volume_id, now_unix_ms)
+        }))
+    }
+
+    fn pending_volume_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeVolumeDeleteDispatch>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.pending_volume_deletes(pool, max_items)
+        )))
+    }
+
+    fn apply_volume_event<'a>(
+        &'a self,
+        event: &'a VolumeSyncEvent,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.apply_volume_event(event)));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_volume_event(&event)
+        }))
+    }
+
+    fn create_api_key<'a>(
+        &'a self,
+        record: &'a ApiKeyRecord,
+    ) -> RepoFuture<'a, Result<ApiKeyRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_api_key(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_api_key(&record)
+        }))
+    }
+
+    fn get_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_api_key(key_id))))
+    }
+
+    fn list_api_keys<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<ApiKeyRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_api_keys(tenant))))
+    }
+
+    fn revoke_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.revoke_api_key(key_id, now_unix_ms)));
+        }
+        let store = self.clone();
+        let key_id = key_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.revoke_api_key(&key_id, now_unix_ms)
+        }))
+    }
+
+    fn set_node_lifecycle_state<'a>(
+        &'a self,
+        node: &'a NodeId,
+        state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::NodeCapacityView, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.set_node_lifecycle_state(
+                node,
+                state,
+                reason,
+                deadline_unix_ms,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.set_node_lifecycle_state(&node, state, reason, deadline_unix_ms, now_unix_ms)
+        }))
+    }
+
+    fn apply_emergency_checkpoint<'a>(
+        &'a self,
+        report: &'a crate::EmergencyCheckpointReport,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.apply_emergency_checkpoint(report)));
+        }
+        let store = self.clone();
+        let report = report.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_emergency_checkpoint(&report)
+        }))
+    }
+
+    fn register_release<'a>(
+        &'a self,
+        manifest: &'a crate::ReleaseManifest,
+    ) -> RepoFuture<'a, Result<crate::ReleaseManifest, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.register_release(manifest)));
+        }
+        let store = self.clone();
+        let manifest = manifest.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.register_release(&manifest)
+        }))
+    }
+
+    fn get_release<'a>(
+        &'a self,
+        release_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_release(release_id))))
+    }
+
+    fn list_releases(&self) -> RepoFuture<'_, Result<Vec<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_releases())))
+    }
+
+    fn create_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_rollout(rollout)));
+        }
+        let store = self.clone();
+        let rollout = rollout.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_rollout(&rollout)
+        }))
+    }
+
+    fn get_rollout<'a>(
+        &'a self,
+        rollout_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::RolloutRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_rollout(rollout_id))))
+    }
+
+    fn list_rollouts<'a>(
+        &'a self,
+        pool: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::RolloutRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_rollouts(pool))))
+    }
+
+    fn update_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.update_rollout(rollout)));
+        }
+        let store = self.clone();
+        let rollout = rollout.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.update_rollout(&rollout)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1722,6 +3468,12 @@ enum ActorRequest {
         reply: oneshot::Sender<Result<AuditEvent, ControlError>>,
     },
     ReconcileNodeRestart(NodeId, oneshot::Sender<Result<u64, ControlError>>),
+    ReconcileNodeReattach(
+        NodeId,
+        Vec<crate::ReattachedSandbox>,
+        u64,
+        oneshot::Sender<Result<crate::ReattachReconciliationReport, ControlError>>,
+    ),
     ReconcileAutopause(
         u64,
         oneshot::Sender<Result<Vec<OperationRef>, ControlError>>,
@@ -1774,6 +3526,189 @@ enum ActorRequest {
     FindSandboxById(
         String,
         oneshot::Sender<Result<Option<PersistedSandbox>, StoreError>>,
+    ),
+    ForkWithPolicy(
+        SandboxKey,
+        SandboxKey,
+        IdempotencyKey,
+        u64,
+        Option<Box<SandboxPolicy>>,
+        oneshot::Sender<Result<OperationRef, ControlError>>,
+    ),
+    UpsertTemplate(
+        Box<TemplateRecord>,
+        oneshot::Sender<Result<TemplateRecord, ControlError>>,
+    ),
+    GetTemplate(
+        String,
+        String,
+        oneshot::Sender<Result<Option<TemplateRecord>, ControlError>>,
+    ),
+    ListTemplates(
+        Option<String>,
+        oneshot::Sender<Result<Vec<TemplateRecord>, ControlError>>,
+    ),
+    DeleteTemplate(
+        String,
+        String,
+        oneshot::Sender<Result<Option<TemplateRecord>, ControlError>>,
+    ),
+    ClaimPendingTemplateBuilds(
+        String,
+        String,
+        usize,
+        u64,
+        oneshot::Sender<Result<Vec<NodeTemplateBuildDispatch>, ControlError>>,
+    ),
+    ApplyTemplateBuildEvent(
+        Box<TemplateBuildEvent>,
+        oneshot::Sender<Result<TemplateRecord, ControlError>>,
+    ),
+    RestoreCheckpoint(
+        SandboxKey,
+        NodeId,
+        u64,
+        IdempotencyKey,
+        Option<String>,
+        oneshot::Sender<Result<NodeCommand, ControlError>>,
+    ),
+    ForkFromCheckpoint(
+        SandboxKey,
+        SandboxKey,
+        IdempotencyKey,
+        u64,
+        Option<Box<SandboxPolicy>>,
+        Option<String>,
+        oneshot::Sender<Result<OperationRef, ControlError>>,
+    ),
+    UpsertCheckpoint(
+        Box<CheckpointRecord>,
+        oneshot::Sender<Result<CheckpointRecord, ControlError>>,
+    ),
+    GetCheckpoint(
+        String,
+        String,
+        String,
+        oneshot::Sender<Result<Option<CheckpointRecord>, ControlError>>,
+    ),
+    ListCheckpoints(
+        Option<String>,
+        Option<String>,
+        oneshot::Sender<Result<Vec<CheckpointRecord>, ControlError>>,
+    ),
+    RequestDeleteCheckpoint(
+        String,
+        String,
+        String,
+        u64,
+        oneshot::Sender<Result<CheckpointRecord, ControlError>>,
+    ),
+    PendingCheckpointDeletes(
+        String,
+        usize,
+        oneshot::Sender<Result<Vec<NodeCheckpointDeleteDispatch>, ControlError>>,
+    ),
+    ApplyCheckpointDeleteEvent(
+        Box<CheckpointDeleteEvent>,
+        oneshot::Sender<Result<Option<CheckpointRecord>, ControlError>>,
+    ),
+    CreateVolume(
+        Box<VolumeRecord>,
+        oneshot::Sender<Result<VolumeRecord, ControlError>>,
+    ),
+    GetVolume(
+        String,
+        String,
+        oneshot::Sender<Result<Option<VolumeRecord>, ControlError>>,
+    ),
+    ListVolumes(
+        Option<String>,
+        oneshot::Sender<Result<Vec<VolumeRecord>, ControlError>>,
+    ),
+    AttachVolume(
+        String,
+        String,
+        Box<VolumeAttachment>,
+        String,
+        u64,
+        oneshot::Sender<Result<VolumeRecord, ControlError>>,
+    ),
+    DetachVolume(
+        String,
+        String,
+        String,
+        Option<String>,
+        u64,
+        oneshot::Sender<Result<Option<VolumeRecord>, ControlError>>,
+    ),
+    RequestDeleteVolume(
+        String,
+        String,
+        u64,
+        oneshot::Sender<Result<VolumeRecord, ControlError>>,
+    ),
+    PendingVolumeDeletes(
+        String,
+        usize,
+        oneshot::Sender<Result<Vec<NodeVolumeDeleteDispatch>, ControlError>>,
+    ),
+    ApplyVolumeEvent(
+        Box<VolumeSyncEvent>,
+        oneshot::Sender<Result<Option<VolumeRecord>, ControlError>>,
+    ),
+    CreateApiKey(
+        Box<ApiKeyRecord>,
+        oneshot::Sender<Result<ApiKeyRecord, ControlError>>,
+    ),
+    GetApiKey(
+        String,
+        oneshot::Sender<Result<Option<ApiKeyRecord>, ControlError>>,
+    ),
+    ListApiKeys(
+        Option<String>,
+        oneshot::Sender<Result<Vec<ApiKeyRecord>, ControlError>>,
+    ),
+    RevokeApiKey(
+        String,
+        u64,
+        oneshot::Sender<Result<Option<ApiKeyRecord>, ControlError>>,
+    ),
+    SetNodeLifecycleState(
+        NodeId,
+        crate::NodeLifecycleState,
+        Option<String>,
+        Option<u64>,
+        u64,
+        oneshot::Sender<Result<crate::NodeCapacityView, ControlError>>,
+    ),
+    ApplyEmergencyCheckpoint(
+        Box<crate::EmergencyCheckpointReport>,
+        oneshot::Sender<Result<SandboxRecord, ControlError>>,
+    ),
+    RegisterRelease(
+        Box<crate::ReleaseManifest>,
+        oneshot::Sender<Result<crate::ReleaseManifest, ControlError>>,
+    ),
+    GetRelease(
+        String,
+        oneshot::Sender<Result<Option<crate::ReleaseManifest>, ControlError>>,
+    ),
+    ListReleases(oneshot::Sender<Result<Vec<crate::ReleaseManifest>, ControlError>>),
+    CreateRollout(
+        Box<crate::RolloutRecord>,
+        oneshot::Sender<Result<crate::RolloutRecord, ControlError>>,
+    ),
+    GetRollout(
+        String,
+        oneshot::Sender<Result<Option<crate::RolloutRecord>, ControlError>>,
+    ),
+    ListRollouts(
+        Option<String>,
+        oneshot::Sender<Result<Vec<crate::RolloutRecord>, ControlError>>,
+    ),
+    UpdateRollout(
+        Box<crate::RolloutRecord>,
+        oneshot::Sender<Result<crate::RolloutRecord, ControlError>>,
     ),
 }
 
@@ -1969,6 +3904,9 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         ActorRequest::ReconcileNodeRestart(node, reply) => {
             let _ = reply.send(plane.reconcile_node_restart(&node));
         }
+        ActorRequest::ReconcileNodeReattach(node, reattached, at_unix_ms, reply) => {
+            let _ = reply.send(plane.reconcile_node_reattach(&node, &reattached, at_unix_ms));
+        }
         ActorRequest::ReconcileAutopause(now, reply) => {
             let _ = reply.send(plane.reconcile_autopause(now));
         }
@@ -2011,6 +3949,184 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
                     .find(|sb| sb.sandbox == sandbox_id)
             });
             let _ = reply.send(res);
+        }
+        ActorRequest::ForkWithPolicy(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            reply,
+        ) => {
+            let _ = reply.send(plane.fork_with_policy(
+                &source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override.map(|p| *p),
+            ));
+        }
+        ActorRequest::UpsertTemplate(record, reply) => {
+            let _ = reply.send(plane.upsert_template(&record));
+        }
+        ActorRequest::GetTemplate(tenant, id_or_alias, reply) => {
+            let _ = reply.send(plane.get_template(&tenant, &id_or_alias));
+        }
+        ActorRequest::ListTemplates(tenant, reply) => {
+            let _ = reply.send(plane.list_templates(tenant.as_deref()));
+        }
+        ActorRequest::DeleteTemplate(tenant, id_or_alias, reply) => {
+            let _ = reply.send(plane.delete_template(&tenant, &id_or_alias));
+        }
+        ActorRequest::ClaimPendingTemplateBuilds(node_id, pool, max_claims, now_unix_ms, reply) => {
+            let _ = reply.send(plane.claim_pending_template_builds(
+                &node_id,
+                &pool,
+                max_claims,
+                now_unix_ms,
+            ));
+        }
+        ActorRequest::ApplyTemplateBuildEvent(event, reply) => {
+            let _ = reply.send(plane.apply_template_build_event(&event));
+        }
+        ActorRequest::RestoreCheckpoint(
+            key,
+            node,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+            reply,
+        ) => {
+            let _ = reply.send(plane.restore_checkpoint(
+                &key,
+                &node,
+                expected_revision,
+                idempotency_key,
+                checkpoint_id.as_deref(),
+            ));
+        }
+        ActorRequest::ForkFromCheckpoint(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            checkpoint_id,
+            reply,
+        ) => {
+            let _ = reply.send(plane.fork_from_checkpoint(
+                &source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override.map(|p| *p),
+                checkpoint_id.as_deref(),
+            ));
+        }
+        ActorRequest::UpsertCheckpoint(record, reply) => {
+            let _ = reply.send(plane.upsert_checkpoint(&record));
+        }
+        ActorRequest::GetCheckpoint(tenant, sandbox, checkpoint_id, reply) => {
+            let _ = reply.send(plane.get_checkpoint(&tenant, &sandbox, &checkpoint_id));
+        }
+        ActorRequest::ListCheckpoints(tenant, sandbox, reply) => {
+            let _ = reply.send(plane.list_checkpoints(tenant.as_deref(), sandbox.as_deref()));
+        }
+        ActorRequest::RequestDeleteCheckpoint(
+            tenant,
+            sandbox,
+            checkpoint_id,
+            now_unix_ms,
+            reply,
+        ) => {
+            let _ = reply.send(plane.request_delete_checkpoint(
+                &tenant,
+                &sandbox,
+                &checkpoint_id,
+                now_unix_ms,
+            ));
+        }
+        ActorRequest::PendingCheckpointDeletes(pool, max_items, reply) => {
+            let _ = reply.send(plane.pending_checkpoint_deletes(&pool, max_items));
+        }
+        ActorRequest::ApplyCheckpointDeleteEvent(event, reply) => {
+            let _ = reply.send(plane.apply_checkpoint_delete_event(&event));
+        }
+        ActorRequest::CreateVolume(record, reply) => {
+            let _ = reply.send(plane.create_volume(*record));
+        }
+        ActorRequest::GetVolume(tenant, volume_id, reply) => {
+            let _ = reply.send(plane.get_volume(&tenant, &volume_id));
+        }
+        ActorRequest::ListVolumes(tenant, reply) => {
+            let _ = reply.send(plane.list_volumes(tenant.as_deref()));
+        }
+        ActorRequest::AttachVolume(tenant, volume_id, attachment, pool, now_unix_ms, reply) => {
+            let _ = reply.send(plane.attach_volume(
+                &tenant,
+                &volume_id,
+                *attachment,
+                &pool,
+                now_unix_ms,
+            ));
+        }
+        ActorRequest::DetachVolume(tenant, volume_id, sandbox, digest, now_unix_ms, reply) => {
+            let _ = reply.send(plane.detach_volume(
+                &tenant,
+                &volume_id,
+                &sandbox,
+                digest.as_deref(),
+                now_unix_ms,
+            ));
+        }
+        ActorRequest::RequestDeleteVolume(tenant, volume_id, now_unix_ms, reply) => {
+            let _ = reply.send(plane.request_delete_volume(&tenant, &volume_id, now_unix_ms));
+        }
+        ActorRequest::PendingVolumeDeletes(pool, max_items, reply) => {
+            let _ = reply.send(plane.pending_volume_deletes(&pool, max_items));
+        }
+        ActorRequest::ApplyVolumeEvent(event, reply) => {
+            let _ = reply.send(plane.apply_volume_event(&event));
+        }
+        ActorRequest::CreateApiKey(record, reply) => {
+            let _ = reply.send(plane.create_api_key(*record));
+        }
+        ActorRequest::GetApiKey(key_id, reply) => {
+            let _ = reply.send(plane.get_api_key(&key_id));
+        }
+        ActorRequest::ListApiKeys(tenant, reply) => {
+            let _ = reply.send(plane.list_api_keys(tenant.as_deref()));
+        }
+        ActorRequest::RevokeApiKey(key_id, now_unix_ms, reply) => {
+            let _ = reply.send(plane.revoke_api_key(&key_id, now_unix_ms));
+        }
+        ActorRequest::SetNodeLifecycleState(node, state, reason, deadline, now_ms, reply) => {
+            let _ =
+                reply.send(plane.set_node_lifecycle_state(&node, state, reason, deadline, now_ms));
+        }
+        ActorRequest::ApplyEmergencyCheckpoint(report, reply) => {
+            let _ = reply.send(plane.apply_emergency_checkpoint(&report));
+        }
+        ActorRequest::RegisterRelease(manifest, reply) => {
+            let _ = reply.send(plane.register_release(&manifest));
+        }
+        ActorRequest::GetRelease(release_id, reply) => {
+            let _ = reply.send(plane.get_release(&release_id));
+        }
+        ActorRequest::ListReleases(reply) => {
+            let _ = reply.send(plane.list_releases());
+        }
+        ActorRequest::CreateRollout(rollout, reply) => {
+            let _ = reply.send(plane.create_rollout(&rollout));
+        }
+        ActorRequest::GetRollout(rollout_id, reply) => {
+            let _ = reply.send(plane.get_rollout(&rollout_id));
+        }
+        ActorRequest::ListRollouts(pool, reply) => {
+            let _ = reply.send(plane.list_rollouts(pool.as_deref()));
+        }
+        ActorRequest::UpdateRollout(rollout, reply) => {
+            let _ = reply.send(plane.update_rollout(&rollout));
         }
     }
 }
@@ -2252,6 +4368,19 @@ impl ControlRepository for ControlStoreRepository {
         Box::pin(self.call_ctrl(move |reply| ActorRequest::ReconcileNodeRestart(node, reply)))
     }
 
+    fn reconcile_node_reattach<'a>(
+        &'a self,
+        node: &'a NodeId,
+        reattached: &'a [crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ReattachReconciliationReport, ControlError>> {
+        let node = node.clone();
+        let reattached = reattached.to_vec();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::ReconcileNodeReattach(node, reattached, at_unix_ms, reply)
+        }))
+    }
+
     fn reconcile_autopause(
         &self,
         now_unix_ms: u64,
@@ -2371,5 +4500,438 @@ impl ControlRepository for ControlStoreRepository {
     ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
         let sandbox_id = sandbox_id.to_owned();
         Box::pin(self.call_store(move |reply| ActorRequest::FindSandboxById(sandbox_id, reply)))
+    }
+
+    fn fork_with_policy<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned().map(Box::new);
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::ForkWithPolicy(
+                source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override,
+                reply,
+            )
+        }))
+    }
+
+    fn upsert_template<'a>(
+        &'a self,
+        record: &'a TemplateRecord,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        let record = Box::new(record.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::UpsertTemplate(record, reply)))
+    }
+
+    fn get_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let id_or_alias = id_or_alias.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetTemplate(tenant, id_or_alias, reply)))
+    }
+
+    fn list_templates<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<TemplateRecord>, ControlError>> {
+        let tenant = tenant.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListTemplates(tenant, reply)))
+    }
+
+    fn delete_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let id_or_alias = id_or_alias.to_owned();
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::DeleteTemplate(tenant, id_or_alias, reply)),
+        )
+    }
+
+    fn claim_pending_template_builds<'a>(
+        &'a self,
+        node_id: &'a str,
+        pool: &'a str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<NodeTemplateBuildDispatch>, ControlError>> {
+        let node_id = node_id.to_owned();
+        let pool = pool.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::ClaimPendingTemplateBuilds(node_id, pool, max_claims, now_unix_ms, reply)
+        }))
+    }
+
+    fn apply_template_build_event<'a>(
+        &'a self,
+        event: &'a TemplateBuildEvent,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        let event = Box::new(event.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ApplyTemplateBuildEvent(event, reply)))
+    }
+
+    fn restore_checkpoint<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        let key = key.clone();
+        let node = node.clone();
+        let idempotency_key = idempotency_key.clone();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::RestoreCheckpoint(
+                key,
+                node,
+                expected_revision,
+                idempotency_key,
+                checkpoint_id,
+                reply,
+            )
+        }))
+    }
+
+    fn fork_from_checkpoint<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned().map(Box::new);
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::ForkFromCheckpoint(
+                source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override,
+                checkpoint_id,
+                reply,
+            )
+        }))
+    }
+
+    fn upsert_checkpoint<'a>(
+        &'a self,
+        record: &'a CheckpointRecord,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        let record = Box::new(record.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::UpsertCheckpoint(record, reply)))
+    }
+
+    fn get_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let sandbox = sandbox.to_owned();
+        let checkpoint_id = checkpoint_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::GetCheckpoint(tenant, sandbox, checkpoint_id, reply)
+        }))
+    }
+
+    fn list_checkpoints<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+        sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<CheckpointRecord>, ControlError>> {
+        let tenant = tenant.map(ToOwned::to_owned);
+        let sandbox = sandbox.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListCheckpoints(tenant, sandbox, reply)))
+    }
+
+    fn request_delete_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        let tenant = tenant.to_owned();
+        let sandbox = sandbox.to_owned();
+        let checkpoint_id = checkpoint_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::RequestDeleteCheckpoint(
+                tenant,
+                sandbox,
+                checkpoint_id,
+                now_unix_ms,
+                reply,
+            )
+        }))
+    }
+
+    fn pending_checkpoint_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeCheckpointDeleteDispatch>, ControlError>> {
+        let pool = pool.to_owned();
+        Box::pin(
+            self.call_ctrl(move |reply| {
+                ActorRequest::PendingCheckpointDeletes(pool, max_items, reply)
+            }),
+        )
+    }
+
+    fn apply_checkpoint_delete_event<'a>(
+        &'a self,
+        event: &'a CheckpointDeleteEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        let event = Box::new(event.clone());
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::ApplyCheckpointDeleteEvent(event, reply)),
+        )
+    }
+
+    fn create_volume<'a>(
+        &'a self,
+        record: &'a VolumeRecord,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        let record = Box::new(record.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::CreateVolume(record, reply)))
+    }
+
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetVolume(tenant, volume_id, reply)))
+    }
+
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<VolumeRecord>, ControlError>> {
+        let tenant = tenant.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListVolumes(tenant, reply)))
+    }
+
+    fn attach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        attachment: &'a VolumeAttachment,
+        sandbox_pool: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        let attachment = Box::new(attachment.clone());
+        let sandbox_pool = sandbox_pool.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::AttachVolume(
+                tenant,
+                volume_id,
+                attachment,
+                sandbox_pool,
+                now_unix_ms,
+                reply,
+            )
+        }))
+    }
+
+    fn detach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        sandbox: &'a str,
+        storage_digest: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        let sandbox = sandbox.to_owned();
+        let storage_digest = storage_digest.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::DetachVolume(
+                tenant,
+                volume_id,
+                sandbox,
+                storage_digest,
+                now_unix_ms,
+                reply,
+            )
+        }))
+    }
+
+    fn request_delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::RequestDeleteVolume(tenant, volume_id, now_unix_ms, reply)
+        }))
+    }
+
+    fn pending_volume_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeVolumeDeleteDispatch>, ControlError>> {
+        let pool = pool.to_owned();
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::PendingVolumeDeletes(pool, max_items, reply)),
+        )
+    }
+
+    fn apply_volume_event<'a>(
+        &'a self,
+        event: &'a VolumeSyncEvent,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        let event = Box::new(event.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ApplyVolumeEvent(event, reply)))
+    }
+
+    fn create_api_key<'a>(
+        &'a self,
+        record: &'a ApiKeyRecord,
+    ) -> RepoFuture<'a, Result<ApiKeyRecord, ControlError>> {
+        let record = Box::new(record.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::CreateApiKey(record, reply)))
+    }
+
+    fn get_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        let key_id = key_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetApiKey(key_id, reply)))
+    }
+
+    fn list_api_keys<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<ApiKeyRecord>, ControlError>> {
+        let tenant = tenant.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListApiKeys(tenant, reply)))
+    }
+
+    fn revoke_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        let key_id = key_id.to_owned();
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::RevokeApiKey(key_id, now_unix_ms, reply)),
+        )
+    }
+
+    fn set_node_lifecycle_state<'a>(
+        &'a self,
+        node: &'a NodeId,
+        state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::NodeCapacityView, ControlError>> {
+        let node = node.clone();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::SetNodeLifecycleState(
+                node,
+                state,
+                reason,
+                deadline_unix_ms,
+                now_unix_ms,
+                reply,
+            )
+        }))
+    }
+
+    fn apply_emergency_checkpoint<'a>(
+        &'a self,
+        report: &'a crate::EmergencyCheckpointReport,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        let report = Box::new(report.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ApplyEmergencyCheckpoint(report, reply)))
+    }
+
+    fn register_release<'a>(
+        &'a self,
+        manifest: &'a crate::ReleaseManifest,
+    ) -> RepoFuture<'a, Result<crate::ReleaseManifest, ControlError>> {
+        let manifest = Box::new(manifest.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::RegisterRelease(manifest, reply)))
+    }
+
+    fn get_release<'a>(
+        &'a self,
+        release_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ReleaseManifest>, ControlError>> {
+        let release_id = release_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetRelease(release_id, reply)))
+    }
+
+    fn list_releases(&self) -> RepoFuture<'_, Result<Vec<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(self.call_ctrl(ActorRequest::ListReleases))
+    }
+
+    fn create_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        let rollout = Box::new(rollout.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::CreateRollout(rollout, reply)))
+    }
+
+    fn get_rollout<'a>(
+        &'a self,
+        rollout_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::RolloutRecord>, ControlError>> {
+        let rollout_id = rollout_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetRollout(rollout_id, reply)))
+    }
+
+    fn list_rollouts<'a>(
+        &'a self,
+        pool: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::RolloutRecord>, ControlError>> {
+        let pool = pool.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListRollouts(pool, reply)))
+    }
+
+    fn update_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        let rollout = Box::new(rollout.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::UpdateRollout(rollout, reply)))
     }
 }

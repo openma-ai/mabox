@@ -67,11 +67,19 @@ gcloud compute ssh "$BUILDER_VM" \
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends xfsprogs curl ca-certificates
-install -d -m 0755 /usr/local/bin /opt/mabox/artifacts /etc/mabox /var/lib/mabox
+install -d -m 0755 /usr/local/bin /opt/mabox/artifacts /opt/mabox/slots /etc/mabox /var/lib/mabox
 gcloud storage cp \"${PREFIX}/mabox-node-agent\" /usr/local/bin/mabox-node-agent
+if gcloud storage cp \"${PREFIX}/mabox-vm-shim\" /usr/local/bin/mabox-vm-shim 2>/dev/null; then
+    chmod 0755 /usr/local/bin/mabox-vm-shim
+fi
 gcloud storage cp \"${PREFIX}/firecracker\" /opt/mabox/artifacts/firecracker
 gcloud storage cp \"${PREFIX}/vmlinux\" /opt/mabox/artifacts/vmlinux
 gcloud storage cp \"${PREFIX}/rootfs.ext4\" /opt/mabox/artifacts/rootfs.ext4
+if [[ -n \"${VERIFY_SHA256SUMS:-}\" ]]; then
+    gcloud storage cp \"${PREFIX}/SHA256SUMS\" /tmp/mabox.SHA256SUMS
+    (cd /opt/mabox/artifacts && sha256sum -c --ignore-missing /tmp/mabox.SHA256SUMS)
+    rm -f /tmp/mabox.SHA256SUMS
+fi
 chmod 0755 /usr/local/bin/mabox-node-agent /opt/mabox/artifacts/firecracker
 ln -sfn /opt/mabox/artifacts/rootfs.ext4 /rootfs.ext4
 apt-get clean

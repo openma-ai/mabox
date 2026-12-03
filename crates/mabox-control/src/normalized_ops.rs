@@ -24,12 +24,13 @@ use crate::normalized_postgres::{
     operation_kind_to_str, operation_phase_to_str, sandbox_state_to_str, u64_to_i64,
 };
 use crate::{
-    AuditEvent, CheckpointRef, ControlError, CreateRequest, DesiredState, ExecOperationRef,
-    ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeCommand, NodeCommandKind, NodeEvent,
-    NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId, Operation, OperationKind,
-    OperationPhase, OperationRef, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats,
-    SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError,
-    command_is_valid_for_state, requested_audit_action, unix_now_ms,
+    AuditEvent, CheckpointRecord, CheckpointRef, CheckpointStatus, ControlError, CreateRequest,
+    DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord,
+    NodeCommand, NodeCommandKind, NodeEvent, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics,
+    NodeId, Operation, OperationKind, OperationPhase, OperationRef, PersistedOperation,
+    PersistedSandbox, PersistedSpec, PruneStats, SandboxKey, SandboxPolicy, SandboxRecord,
+    SandboxStateWire, StoreError, VolumeRecord, VolumeStatus, command_is_valid_for_state,
+    is_default_pool_id, requested_audit_action, unix_now_ms, validate_checkpoint_id,
 };
 
 fn is_unique_violation(error: &tokio_postgres::Error, constraint: &str) -> bool {
@@ -213,6 +214,12 @@ pub(crate) async fn op_heartbeat(
     let preempting = metrics.preempting;
     let pool = crate::normalize_pool_id(&metrics.pool);
     let active_ingress = Json(&metrics.active_ingress_sandboxes);
+    let normalized_cached = crate::normalize_cached_artifacts(metrics.cached_artifacts);
+    let cached_artifacts = Json(&normalized_cached);
+    let release_id = metrics.release_id.as_str();
+    let agent_version = metrics.agent_version.as_str();
+    let supported_compat = Json(&metrics.supported_compat_classes);
+    let reattach_capable = metrics.reattach_capable;
     let node_id = node.0.as_str();
     let stmt = client
         .prepare_cached(
@@ -220,8 +227,9 @@ pub(crate) async fn op_heartbeat(
                  INSERT INTO mabox_nodes (\
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
-                     host_memory_used_pct, host_cpu_used_pct, preempting, pool, active_ingress_sandboxes, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nextval('mabox_order_seq')) \
+                     host_memory_used_pct, host_cpu_used_pct, preempting, pool, active_ingress_sandboxes, \
+                     cached_artifacts, release_id, agent_version, supported_compat_classes, reattach_capable, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -232,7 +240,12 @@ pub(crate) async fn op_heartbeat(
                      host_cpu_used_pct = EXCLUDED.host_cpu_used_pct, \
                      preempting = EXCLUDED.preempting, \
                      pool = EXCLUDED.pool, \
-                     active_ingress_sandboxes = EXCLUDED.active_ingress_sandboxes \
+                     active_ingress_sandboxes = EXCLUDED.active_ingress_sandboxes, \
+                     cached_artifacts = EXCLUDED.cached_artifacts, \
+                     release_id = CASE WHEN EXCLUDED.release_id <> '' THEN EXCLUDED.release_id ELSE mabox_nodes.release_id END, \
+                     agent_version = CASE WHEN EXCLUDED.agent_version <> '' THEN EXCLUDED.agent_version ELSE mabox_nodes.agent_version END, \
+                     supported_compat_classes = CASE WHEN jsonb_array_length(EXCLUDED.supported_compat_classes) > 0 THEN EXCLUDED.supported_compat_classes ELSE mabox_nodes.supported_compat_classes END, \
+                     reattach_capable = EXCLUDED.reattach_capable \
                  RETURNING 1\
              ) \
              SELECT nextval('mabox_revision_seq') FROM upserted",
@@ -254,6 +267,11 @@ pub(crate) async fn op_heartbeat(
                 &preempting,
                 &pool,
                 &active_ingress,
+                &cached_artifacts,
+                &release_id,
+                &agent_version,
+                &supported_compat,
+                &reattach_capable,
             ],
         )
         .await
@@ -610,12 +628,35 @@ pub(crate) async fn op_assign_node(
     idempotency_key: &IdempotencyKey,
     require_checkpoint: bool,
 ) -> Result<NodeCommand, ControlError> {
+    op_assign_node_with_checkpoint(
+        client,
+        key,
+        node,
+        expected_revision,
+        idempotency_key,
+        require_checkpoint,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn op_assign_node_with_checkpoint(
+    client: &Client,
+    key: &SandboxKey,
+    node: &NodeId,
+    expected_revision: u64,
+    idempotency_key: &IdempotencyKey,
+    require_checkpoint: bool,
+    override_checkpoint: Option<&CheckpointRef>,
+) -> Result<NodeCommand, ControlError> {
     let tenant = key.tenant.as_str();
     let sandbox_id = key.sandbox.as_str();
     let node_id = node.0.as_str();
     let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
     let idem_key = idempotency_key.0.as_str();
     let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let override_cp_json = override_checkpoint.map(Json);
 
     let cte_stmt = client
         .prepare_cached(
@@ -625,6 +666,7 @@ pub(crate) async fn op_assign_node(
                      pending_assignment = FALSE, \
                      desired = 'Running', \
                      observed = 'Creating', \
+                     checkpoint = COALESCE($8, checkpoint), \
                      runtime_generation = CASE \
                          WHEN fence_token > 0 THEN runtime_generation + 1 \
                          ELSE runtime_generation \
@@ -634,7 +676,7 @@ pub(crate) async fn op_assign_node(
                  WHERE tenant_id = $1 \
                    AND sandbox_id = $2 \
                    AND revision = $4 \
-                   AND (NOT $7 OR checkpoint IS NOT NULL) \
+                   AND (NOT $7 OR COALESCE($8, checkpoint) IS NOT NULL) \
                    AND EXISTS (\
                        SELECT 1 FROM mabox_nodes \
                        WHERE node_id = $3 \
@@ -704,6 +746,7 @@ pub(crate) async fn op_assign_node(
                     &idem_key,
                     &audit_at,
                     &require_checkpoint,
+                    &override_cp_json,
                 ],
             )
             .await
@@ -1114,7 +1157,106 @@ pub(crate) async fn op_apply_node_event_at(
         )
         .await
     {
-        Ok(Some(row)) => return decode_sandbox(&row, 0)?.to_public(),
+        Ok(Some(row)) => {
+            let persisted = decode_sandbox(&row, 0)?;
+            if event.observed == SandboxStateWire::Paused
+                && event.error.is_none()
+                && let Some(cp) = &event.checkpoint
+            {
+                let cp_rec = CheckpointRecord {
+                    tenant: persisted.tenant.clone(),
+                    sandbox: cp.source_sandbox.clone(),
+                    checkpoint_id: cp.checkpoint_id.clone(),
+                    status: CheckpointStatus::Active,
+                    pool: persisted.pool_id().to_owned(),
+                    node_id: persisted.assigned_node.clone(),
+                    storage_bytes: None,
+                    compat_class_id: persisted.policy.required_compat_class.clone(),
+                    created_unix_ms: at_unix_ms,
+                    deleted_unix_ms: None,
+                    error: None,
+                };
+                let created_i64 = u64_to_i64(at_unix_ms, "checkpoint.created_unix_ms")?;
+                let cp_stmt = client
+                    .prepare_cached(
+                        "INSERT INTO mabox_checkpoints \
+                         (tenant_id, sandbox_id, checkpoint_id, status, pool, created_unix_ms, payload) \
+                         VALUES ($1, $2, $3, 'active', $4, $5, $6) \
+                         ON CONFLICT (tenant_id, sandbox_id, checkpoint_id) DO UPDATE SET \
+                             status = 'active', \
+                             pool = EXCLUDED.pool, \
+                             payload = jsonb_set(\
+                                 jsonb_set(EXCLUDED.payload, '{created_unix_ms}', to_jsonb(LEAST(mabox_checkpoints.created_unix_ms, EXCLUDED.created_unix_ms))), \
+                                 '{storage_bytes}', COALESCE(mabox_checkpoints.payload->'storage_bytes', 'null'::jsonb)\
+                             )",
+                    )
+                    .await
+                    .map_err(backend_err)?;
+                client
+                    .execute(
+                        &cp_stmt,
+                        &[
+                            &cp_rec.tenant,
+                            &cp_rec.sandbox,
+                            &cp_rec.checkpoint_id,
+                            &cp_rec.pool,
+                            &created_i64,
+                            &Json(&cp_rec),
+                        ],
+                    )
+                    .await
+                    .map_err(backend_err)?;
+            }
+            if matches!(
+                event.observed,
+                SandboxStateWire::Stopped | SandboxStateWire::Failed
+            ) {
+                let vol_sel = client
+                    .prepare_cached(
+                        "SELECT volume_id, payload FROM mabox_volumes \
+                         WHERE tenant_id = $1 AND status = 'attached'",
+                    )
+                    .await
+                    .map_err(backend_err)?;
+                let vol_rows = client
+                    .query(&vol_sel, &[&persisted.tenant])
+                    .await
+                    .map_err(backend_err)?;
+                let vol_upd = client
+                    .prepare_cached(
+                        "UPDATE mabox_volumes SET status = $3, updated_unix_ms = $4, payload = $5 \
+                         WHERE tenant_id = $1 AND volume_id = $2",
+                    )
+                    .await
+                    .map_err(backend_err)?;
+                let upd_i64 = u64_to_i64(at_unix_ms, "volume.updated_unix_ms")?;
+                for vrow in vol_rows {
+                    let vid: String = vrow.try_get(0).map_err(backend_err)?;
+                    let mut vrec: VolumeRecord = vrow
+                        .try_get::<_, Json<VolumeRecord>>(1)
+                        .map_err(backend_err)?
+                        .0;
+                    let before = vrec.attachments.len();
+                    vrec.attachments
+                        .retain(|att| att.sandbox != persisted.sandbox);
+                    if vrec.attachments.len() != before {
+                        if vrec.attachments.is_empty() && vrec.status == VolumeStatus::Attached {
+                            vrec.status = VolumeStatus::Available;
+                        }
+                        vrec.updated_unix_ms = at_unix_ms;
+                        let status_s = vrec.status.as_str();
+                        client
+                            .execute(
+                                &vol_upd,
+                                &[&persisted.tenant, &vid, &status_s, &upd_i64, &Json(&vrec)],
+                            )
+                            .await
+                            .map_err(backend_err)?;
+                    }
+                }
+            }
+            return persisted.to_public();
+        }
         Ok(None) => {}
         Err(error) if is_division_by_zero(&error) => {}
         Err(error) => return Err(ControlError::Store(backend_err(error))),
@@ -1508,6 +1650,192 @@ pub(crate) async fn op_apply_node_exec_result(
 }
 
 #[allow(clippy::too_many_lines)]
+pub(crate) async fn op_fork_from_checkpoint(
+    client: &Client,
+    source: &SandboxKey,
+    child: &SandboxKey,
+    idempotency_key: &IdempotencyKey,
+    now_unix_ms: u64,
+    policy_override: Option<&SandboxPolicy>,
+    checkpoint_id: Option<&str>,
+) -> Result<OperationRef, ControlError> {
+    if let Some(cp_id) = checkpoint_id {
+        validate_checkpoint_id(cp_id)?;
+    }
+    let normalized_override = match policy_override {
+        Some(override_policy) => {
+            let mut normalized = override_policy.clone();
+            normalized.validate()?;
+            normalized.ensure_secret_placeholders();
+            Some(normalized)
+        }
+        None => None,
+    };
+
+    // Resolve and validate requested checkpoint (rejects missing or Deleting).
+    let resolved_cp = if fetch_idempotency(client, &child.tenant, &idempotency_key.0)
+        .await?
+        .is_some()
+    {
+        None
+    } else {
+        let src_sb = fetch_sandbox(client, source)
+            .await?
+            .ok_or_else(|| ControlError::NotFound(source.clone()))?;
+        let cp = resolve_pg_checkpoint(client, source, src_sb.checkpoint.as_ref(), checkpoint_id)
+            .await?;
+        Some(cp)
+    };
+
+    let mut op_ref = op_fork(client, source, child, idempotency_key, now_unix_ms).await?;
+    if !op_ref.replayed {
+        if let Some(cp) = resolved_cp.filter(|_| checkpoint_id.is_some()) {
+            let stmt = client
+                .prepare_cached(
+                    "UPDATE mabox_sandboxes SET checkpoint = $3 \
+                     WHERE tenant_id = $1 AND sandbox_id = $2",
+                )
+                .await
+                .map_err(backend_err)?;
+            client
+                .execute(&stmt, &[&child.tenant, &child.sandbox.as_str(), &Json(&cp)])
+                .await
+                .map_err(backend_err)?;
+            op_ref.sandbox.checkpoint = Some(cp);
+        }
+        if let Some(mut normalized) = normalized_override {
+            if normalized.pool.trim().is_empty() || is_default_pool_id(&normalized.pool) {
+                normalized.pool.clone_from(&op_ref.sandbox.policy.pool);
+            }
+            let ap_enabled = normalized.autopause.enabled;
+            let ap_idle = u64_to_i64(normalized.autopause.idle_ttl_ms, "autopause_idle_ttl_ms")?;
+            let ap_grace = u64_to_i64(
+                normalized.autopause.grace_period_ms,
+                "autopause_grace_period_ms",
+            )?;
+            let ap_due = if normalized.autopause.enabled {
+                now_unix_ms
+                    .checked_add(normalized.autopause.idle_ttl_ms)
+                    .and_then(|v| i64::try_from(v).ok())
+            } else {
+                None
+            };
+            let stmt = client
+                .prepare_cached(
+                    "UPDATE mabox_sandboxes \
+                     SET policy = $3, \
+                         autopause_enabled = $4, \
+                         autopause_idle_ttl_ms = $5, \
+                         autopause_grace_period_ms = $6, \
+                         autopause_due_at_unix_ms = $7 \
+                     WHERE tenant_id = $1 AND sandbox_id = $2",
+                )
+                .await
+                .map_err(backend_err)?;
+            client
+                .execute(
+                    &stmt,
+                    &[
+                        &child.tenant,
+                        &child.sandbox.as_str(),
+                        &Json(&normalized),
+                        &ap_enabled,
+                        &ap_idle,
+                        &ap_grace,
+                        &ap_due,
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+            op_ref.sandbox.policy = normalized;
+        }
+    }
+    Ok(op_ref)
+}
+
+pub(crate) async fn resolve_pg_checkpoint(
+    client: &Client,
+    key: &SandboxKey,
+    current_checkpoint: Option<&CheckpointRef>,
+    requested_checkpoint_id: Option<&str>,
+) -> Result<CheckpointRef, ControlError> {
+    if let Some(req_id) = requested_checkpoint_id {
+        validate_checkpoint_id(req_id)?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT status, sandbox_id, checkpoint_id FROM mabox_checkpoints \
+                 WHERE tenant_id = $1 AND sandbox_id = $2 AND checkpoint_id = $3",
+            )
+            .await
+            .map_err(backend_err)?;
+        if let Some(row) = client
+            .query_opt(&stmt, &[&key.tenant, &key.sandbox.as_str(), &req_id])
+            .await
+            .map_err(backend_err)?
+        {
+            let status: String = row.try_get(0).map_err(backend_err)?;
+            if status == "deleting" {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "checkpoint {}/{req_id} is being deleted",
+                    key.sandbox
+                )));
+            }
+            return Ok(CheckpointRef {
+                source_sandbox: row.try_get(1).map_err(backend_err)?,
+                checkpoint_id: row.try_get(2).map_err(backend_err)?,
+            });
+        }
+        if let Some(cur) = current_checkpoint
+            && cur.checkpoint_id == req_id
+        {
+            let del_stmt = client
+                .prepare_cached(
+                    "SELECT 1 FROM mabox_checkpoints \
+                     WHERE sandbox_id = $1 AND checkpoint_id = $2 AND status = 'deleting' LIMIT 1",
+                )
+                .await
+                .map_err(backend_err)?;
+            if client
+                .query_opt(&del_stmt, &[&cur.source_sandbox, &cur.checkpoint_id])
+                .await
+                .map_err(backend_err)?
+                .is_some()
+            {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "checkpoint {}/{} is being deleted",
+                    cur.source_sandbox, cur.checkpoint_id
+                )));
+            }
+            return Ok(cur.clone());
+        }
+        return Err(ControlError::MissingCheckpoint(key.clone()));
+    }
+
+    let Some(cur) = current_checkpoint else {
+        return Err(ControlError::MissingCheckpoint(key.clone()));
+    };
+    let del_stmt = client
+        .prepare_cached(
+            "SELECT 1 FROM mabox_checkpoints \
+             WHERE sandbox_id = $1 AND checkpoint_id = $2 AND status = 'deleting' LIMIT 1",
+        )
+        .await
+        .map_err(backend_err)?;
+    if client
+        .query_opt(&del_stmt, &[&cur.source_sandbox, &cur.checkpoint_id])
+        .await
+        .map_err(backend_err)?
+        .is_some()
+    {
+        return Err(ControlError::InvalidNodeState(format!(
+            "checkpoint {}/{} is being deleted",
+            cur.source_sandbox, cur.checkpoint_id
+        )));
+    }
+    Ok(cur.clone())
+}
+
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn op_fork(
     client: &Client,
     source: &SandboxKey,
@@ -1788,6 +2116,159 @@ pub(crate) async fn op_reconcile_node_restart_at(
     let affected = row.try_get::<_, i64>(0).map_err(backend_err)?;
     u64::try_from(affected)
         .map_err(|_| ControlError::Store(StoreError::Backend("negative reconcile count".into())))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn op_reconcile_node_reattach_at(
+    client: &Client,
+    node: &NodeId,
+    reattached: &[crate::ReattachedSandbox],
+    at_unix_ms: u64,
+) -> Result<crate::ReattachReconciliationReport, ControlError> {
+    let node_id = node.0.as_str();
+    let err_msg = "node restarted without verified shim reattach";
+    let audit_at = u64_to_i64(at_unix_ms, "audit_event.at_unix_ms")?;
+    let audit_details = json!({"phase": OperationPhase::Failed, "error": err_msg});
+    let verified_rows: Vec<serde_json::Value> = reattached
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.observed,
+                SandboxStateWire::Running | SandboxStateWire::Paused
+            )
+        })
+        .map(|r| {
+            json!({
+                "tenant_id": r.tenant,
+                "sandbox_id": r.sandbox,
+                "generation": i64::try_from(r.generation).unwrap_or(i64::MAX),
+                "fence_token": i64::try_from(r.fence_token).unwrap_or(i64::MAX),
+            })
+        })
+        .collect();
+    let verified_json = serde_json::Value::Array(verified_rows);
+
+    let stmt = client
+        .prepare_cached(
+            "WITH verified AS MATERIALIZED (\
+                 SELECT tenant_id, sandbox_id, generation, fence_token \
+                 FROM jsonb_to_recordset($5) AS x(tenant_id text, sandbox_id text, generation bigint, fence_token bigint)\
+             ), preserved AS MATERIALIZED (\
+                 SELECT s.tenant_id, s.sandbox_id \
+                 FROM mabox_sandboxes s \
+                 JOIN verified v \
+                   ON s.tenant_id = v.tenant_id \
+                  AND s.sandbox_id = v.sandbox_id \
+                  AND s.runtime_generation = v.generation \
+                  AND s.fence_token = v.fence_token \
+                 WHERE s.assigned_node = $1 \
+                   AND s.observed NOT IN ('Stopped', 'Failed')\
+             ), updated_sb AS (\
+                 UPDATE mabox_sandboxes s \
+                 SET observed = 'Failed', \
+                     desired = 'Stopped', \
+                     assigned_node = NULL, \
+                     runtime_generation = s.runtime_generation + 1, \
+                     fence_token = s.fence_token + 1, \
+                     revision = s.revision + 1, \
+                     autopause_due_at_unix_ms = NULL \
+                 WHERE s.assigned_node = $1 \
+                   AND s.observed NOT IN ('Stopped', 'Failed') \
+                   AND NOT EXISTS (\
+                       SELECT 1 FROM preserved p \
+                       WHERE p.tenant_id = s.tenant_id AND p.sandbox_id = s.sandbox_id\
+                   ) \
+                 RETURNING s.tenant_id, s.sandbox_id, s.spec, s.runtime_generation, s.fence_token, s.insert_order\
+             ), ordered_sb AS MATERIALIZED (\
+                 SELECT tenant_id, sandbox_id, spec, runtime_generation, fence_token \
+                 FROM updated_sb \
+                 ORDER BY insert_order ASC\
+             ), updated_ops AS (\
+                 UPDATE mabox_operations o \
+                 SET phase = 'Failed', error = $2 \
+                 FROM updated_sb s \
+                 WHERE o.tenant_id = s.tenant_id \
+                   AND o.sandbox_id = s.sandbox_id \
+                   AND o.phase IN ('Pending', 'Running') \
+                 RETURNING o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.insert_order\
+             ), ordered_ops AS MATERIALIZED (\
+                 SELECT operation_id, kind, tenant_id, sandbox_id \
+                 FROM updated_ops \
+                 ORDER BY insert_order ASC\
+             ), ins_audits AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                        $3, o.tenant_id, o.sandbox_id, \
+                        'operation.' || lower(o.kind) || '.transitioned', \
+                        'control-plane', o.operation_id, $4, nextval('mabox_order_seq') \
+                 FROM ordered_ops o \
+                 RETURNING event_id\
+             ), ins_metering_audits AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                        $3, s.tenant_id, s.sandbox_id, \
+                        'metering.state_transition', \
+                        'control-plane', NULL, \
+                        jsonb_build_object(\
+                            'observed', 'Failed', \
+                            'vcpu_count', s.spec->'vcpu_count', \
+                            'memory_mib', s.spec->'memory_mib', \
+                            'generation', s.runtime_generation, \
+                            'fence_token', s.fence_token\
+                        ), \
+                        nextval('mabox_order_seq') \
+                 FROM ordered_sb s \
+                 CROSS JOIN (SELECT count(*) FROM ins_audits) AS _after_ops\
+                 RETURNING event_id\
+             ), counts AS (\
+                 SELECT (SELECT count(*)::bigint FROM preserved) AS p_cnt, \
+                        (SELECT count(*)::bigint FROM updated_sb) AS f_cnt\
+             ), ins_reattach_audit AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                        $3, '_system', $1, 'node.reattach_reconciled', $1, NULL, \
+                        jsonb_build_object('node_id', $1, 'preserved_count', c.p_cnt, 'failed_closed_count', c.f_cnt), \
+                        nextval('mabox_order_seq') \
+                 FROM counts c \
+                 CROSS JOIN (SELECT count(*) FROM ins_metering_audits) AS _after_m \
+                 WHERE c.p_cnt > 0 OR c.f_cnt > 0\
+             ) \
+             SELECT c.p_cnt, c.f_cnt, nextval('mabox_revision_seq') FROM counts c",
+        )
+        .await
+        .map_err(backend_err)?;
+    let row = client
+        .query_one(
+            &stmt,
+            &[
+                &node_id,
+                &err_msg,
+                &audit_at,
+                &audit_details,
+                &verified_json,
+            ],
+        )
+        .await
+        .map_err(backend_err)?;
+    let preserved = u64::try_from(row.try_get::<_, i64>(0).map_err(backend_err)?)
+        .map_err(|_| ControlError::Store(StoreError::Backend("negative preserved count".into())))?;
+    let failed_closed =
+        u64::try_from(row.try_get::<_, i64>(1).map_err(backend_err)?).map_err(|_| {
+            ControlError::Store(StoreError::Backend("negative failed_closed count".into()))
+        })?;
+    Ok(crate::ReattachReconciliationReport {
+        preserved_count: preserved,
+        failed_closed_count: failed_closed,
+    })
 }
 
 #[allow(clippy::too_many_lines)]

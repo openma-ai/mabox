@@ -7,10 +7,12 @@ members = [
     "crates/mabox-firecracker",
     "crates/mabox-guest-agent",
     "crates/mabox-node",
+    "crates/mabox-oci",
     "crates/mabox-protocol",
     "crates/mabox-proxy",
     "crates/mabox-storage",
     "crates/mabox-uffd",
+    "crates/mabox-vm-shim",
 ]
 resolver = "2"
 

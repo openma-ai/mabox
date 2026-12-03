@@ -23,8 +23,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mabox_control::{
-    MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkPolicy, ProfileCatalog,
-    SandboxPolicy,
+    GoldenSnapshotRef, MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkPolicy,
+    ProfileCatalog, SandboxPolicy, TemplateOciMetadata, TemplateSpec,
 };
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_proxy::{
@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CheckpointRef, ExecRequest, GuestExecResult, RuntimeControl, SandboxTelemetrySnapshot,
+    TemplateBuildOutcome, template_builder,
 };
 
 /// Default OCI image used when a sandbox spec references a Firecracker raw
@@ -529,6 +530,51 @@ impl ContainerRuntime {
             .join(format!("{checkpoint_id}.json")))
     }
 
+    /// Removes a persisted container checkpoint metadata file and best-effort
+    /// deletes its committed image tag from the container engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] when path validation fails or removing
+    /// the metadata file encounters a fatal I/O error.
+    pub fn remove_checkpoint(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), ContainerRuntimeError> {
+        let checkpoint_path = self.checkpoint_path(source_sandbox, checkpoint_id)?;
+        let image_tag = fs::read(&checkpoint_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<PersistedContainerCheckpoint>(&raw).ok())
+            .map_or_else(
+                || checkpoint_image_tag(source_sandbox, checkpoint_id),
+                |meta| meta.image_tag,
+            );
+        match fs::remove_file(&checkpoint_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ContainerRuntimeError::Io(error)),
+        }
+        let mut rmi = Command::new(&self.config.engine_bin);
+        rmi.arg("rmi").arg("-f").arg(&image_tag);
+        let _ = rmi
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        Ok(())
+    }
+
+    /// Removes a local persistent volume directory managed by the container runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError::Io`] on deletion failure.
+    pub fn remove_volume(&self, volume_id: &str) -> Result<(), ContainerRuntimeError> {
+        crate::storage_mounts::remove_local_volume_dir(&self.config.state_dir, volume_id)
+            .map_err(ContainerRuntimeError::Io)
+    }
+
     fn resolve_image(
         &self,
         image_ref: &str,
@@ -793,6 +839,7 @@ impl ContainerRuntime {
     }
 
     fn prepare_mounts(
+        state_dir: &Path,
         sandbox_dir: &Path,
         mounts: &[MountSpec],
         stage_shadow_copies: bool,
@@ -864,6 +911,23 @@ impl ContainerRuntime {
                         mount_path: mount.mount_path.clone(),
                         read_only,
                     });
+                }
+                MountKind::Volume => {
+                    let vol_dir =
+                        crate::storage_mounts::ensure_local_volume_dir(state_dir, &mount.source)
+                            .map_err(ContainerRuntimeError::Mount)?;
+                    let canonical = fs::canonicalize(&vol_dir).unwrap_or(vol_dir);
+                    let readonly = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                    args.push("--mount".to_owned());
+                    let mut spec = format!(
+                        "type=bind,source={},destination={}",
+                        canonical.display(),
+                        mount.mount_path
+                    );
+                    if readonly {
+                        spec.push_str(",readonly");
+                    }
+                    args.push(spec);
                 }
             }
         }
@@ -957,6 +1021,98 @@ impl ContainerRuntime {
     }
 
     #[allow(clippy::too_many_lines)]
+    /// Builds a dynamic template inside an ephemeral isolated container from
+    /// `spec.base_image`, executes all `TemplateBuildStep`s, commits a local
+    /// container checkpoint image, and cleans up the temporary container.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] if container start, step execution,
+    /// snapshot commit, or cleanup fails.
+    pub fn build_template(
+        &mut self,
+        _tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+    ) -> Result<TemplateBuildOutcome, ContainerRuntimeError> {
+        let mut logs = vec![format!(
+            "container builder: base_image={} steps={}",
+            spec.base_image,
+            spec.steps.len()
+        )];
+        let bake_sandbox_name = format!("tmpl-{}-v{version}", template_id.replace('.', "-"));
+        let bake_id = SandboxId::new(bake_sandbox_name.clone())
+            .map_err(|e| ContainerRuntimeError::Policy(e.to_string()))?;
+        let checkpoint_id = format!("golden-v{version}");
+        let checkpoint_ref = CheckpointRef::new(checkpoint_id.clone());
+        let build_spec = SandboxSpec {
+            image_ref: spec.base_image.clone(),
+            vcpu_count: spec.vcpu_count,
+            memory_mib: spec.memory_mib,
+            hard_ttl: Some(Duration::from_secs(3600)),
+            lease_ttl: Some(Duration::from_secs(600)),
+            renewal_window: Duration::from_secs(30),
+        };
+        let build_policy = template_builder::build_isolated_build_policy(spec, None);
+        self.launch_with_policy(&bake_id, &build_spec, &build_policy)?;
+
+        let mut oci_metadata = TemplateOciMetadata::default();
+        let run_res: Result<GoldenSnapshotRef, ContainerRuntimeError> = (|| {
+            let mut req_id = 1_u64;
+            template_builder::run_build_steps_on_runtime(
+                self,
+                &bake_id,
+                &spec.steps,
+                &mut oci_metadata,
+                &mut req_id,
+                &mut logs,
+            )
+            .map_err(ContainerRuntimeError::Policy)?;
+            self.pause(&bake_id)?;
+            self.snapshot(&bake_id, &checkpoint_ref)?;
+            logs.push(format!(
+                "committed container template snapshot {bake_sandbox_name}/{checkpoint_id}"
+            ));
+            Ok(GoldenSnapshotRef {
+                source_sandbox: bake_sandbox_name.clone(),
+                checkpoint_id: checkpoint_id.clone(),
+            })
+        })();
+        let destroy_res = self.destroy(&bake_id);
+        let golden = run_res?;
+        destroy_res?;
+
+        let cache_key = template_builder::compute_template_cache_key(&spec.base_image, &spec.steps);
+        Ok(TemplateBuildOutcome {
+            resolved_oci_digest: None,
+            rootfs_digest: None,
+            golden_snapshot: Some(golden),
+            init_path: None,
+            oci_metadata,
+            cache_key: Some(cache_key),
+            logs,
+        })
+    }
+
+    fn launch_with_policy_inner(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Result<(), ContainerRuntimeError> {
+        if let Some(golden) = &policy.template_snapshot {
+            let cp = CheckpointRef::from_source(
+                golden.source_sandbox.clone(),
+                golden.checkpoint_id.clone(),
+            );
+            return self.restore_from_with_policy(id, &golden.source_sandbox, &cp, policy);
+        }
+        let image = self.resolve_image(&spec.image_ref, policy)?;
+        self.start_container(id, &image, spec.vcpu_count, spec.memory_mib, policy, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn start_container(
         &mut self,
         id: &SandboxId,
@@ -984,6 +1140,7 @@ impl ContainerRuntime {
         }
 
         let (mount_args, staged_shadows) = match Self::prepare_mounts(
+            &self.config.state_dir,
             &sandbox_dir,
             &effective_policy.mounts,
             populate_shadow_mounts,
@@ -1125,8 +1282,7 @@ impl RuntimeControl for ContainerRuntime {
         spec: &SandboxSpec,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
-        let image = self.resolve_image(&spec.image_ref, policy)?;
-        self.start_container(id, &image, spec.vcpu_count, spec.memory_mib, policy, true)
+        self.launch_with_policy_inner(id, spec, policy)
     }
 
     fn exec(
@@ -1141,13 +1297,20 @@ impl RuntimeControl for ContainerRuntime {
 
         let mut command = Command::new(&self.config.engine_bin);
         command.arg("exec");
-        if let Some(cwd) = &request.cwd {
+        if let Some(cwd) = request
+            .cwd
+            .as_deref()
+            .or(record.policy.template_workdir.as_deref())
+        {
             command.arg("-w").arg(cwd);
         }
 
-        // Merge proxy + placeholder secret env first, then caller overrides
+        // Merge template OCI env, proxy + placeholder secret env, then caller overrides
         // (matching FirecrackerRuntime's env precedence).
-        let mut merged_env = record.proxy_env.clone();
+        let mut merged_env = record.policy.template_env.clone();
+        for (key, value) in &record.proxy_env {
+            merged_env.insert(key.clone(), value.clone());
+        }
         for (key, value) in &request.env {
             merged_env.insert(key.clone(), value.clone());
         }
@@ -1778,6 +1941,7 @@ mod tests {
             kind: MountKind::Shadow,
             write_mode: MountWriteMode::Ephemeral,
             hide_paths: vec![".env".to_owned()],
+            ..MountSpec::default()
         });
 
         runtime

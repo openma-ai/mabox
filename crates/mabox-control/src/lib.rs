@@ -19,20 +19,71 @@ use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+pub mod auth;
 pub mod autoscaler;
+pub mod checkpoints;
 pub mod http_client;
 pub mod http_server;
+pub mod k8s_rollout;
 mod lsm_store;
+pub mod migrations;
 mod normalized_ops;
 mod normalized_postgres;
+pub mod quotas;
+pub mod releases;
 pub mod repository;
 mod sqlite_store;
+pub mod templates;
+pub mod tls;
+pub mod volumes;
+pub use auth::{
+    API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuthError, AuthPrincipal,
+    BootstrapApiKeySpec, CreatedApiKey, JwtClaims, JwtConfig, Role, authorize_route,
+    constant_time_eq, generate_api_key, hash_api_key_token, parse_bootstrap_api_keys,
+    sign_jwt_hs256, validate_api_key_id, validate_api_key_record, verify_api_key_against_records,
+    verify_jwt_hs256,
+};
+pub use checkpoints::{
+    CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, NodeCheckpointDeleteDispatch,
+    check_checkpoint_delete_safety, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
+};
 pub use lsm_store::{LsmDurability, LsmStore};
+pub use migrations::{
+    AppliedMigration, CURRENT_SCHEMA_VERSION, MAX_SUPPORTED_SCHEMA_VERSION,
+    MIN_SUPPORTED_SCHEMA_VERSION, MigrationPhase, MigrationStatusReport, SchemaMigration,
+    apply_postgres_migrations, apply_sqlite_migrations, check_postgres_migrations,
+    check_sqlite_migrations, migration_catalog, validate_migration_catalog,
+};
 pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
+pub use quotas::{
+    DEFAULT_EGRESS_QUOTA_WINDOW_MS, RateLimitExceeded, TenantQuotaLimits, TenantQuotaUsage,
+    TenantQuotaView, TenantRateLimiter, compute_tenant_quota_usage,
+};
+pub use releases::{
+    DEFAULT_WAVE_PERCENTS, ReleaseArtifacts, ReleaseCompatSpec, ReleaseImages, ReleaseManifest,
+    RolloutActionOutcome, RolloutPhase, RolloutRecord, RolloutRollbackOutcome, RolloutStatus,
+    RolloutStrategy, RolloutWave, SloEvaluationReport, SloGuardrails, StartRolloutRequest,
+    VerifiedArtifactRef, evaluate_rollout_slo, pause_rollout, promote_rollout,
+    resolve_effective_strategy, resume_rollout, rollback_rollout, select_wave_drain_nodes,
+    start_rollout,
+};
 pub use repository::{
     ControlRepository, ControlStoreRepository, OperationLookup, PendingNodeDispatches, RepoFuture,
 };
 pub use sqlite_store::{SqliteDurability, SqliteStore};
+pub use templates::{
+    NodeTemplateBuildDispatch, TemplateBuildEvent, TemplateBuildStep, TemplateOciMetadata,
+    TemplateRecord, TemplateSpec, TemplateStatus, apply_template_build_event, validate_template_id,
+};
+pub use tls::{
+    PeerTlsIdentity, TlsClientOptions, TlsServerOptions, build_rustls_client_config,
+    build_rustls_server_config, extract_peer_identity, install_rustls_crypto_provider,
+};
+pub use volumes::{
+    MAX_DISK_SIZE_MIB, MIN_DISK_SIZE_MIB, NodeVolumeDeleteDispatch, VolumeAttachment, VolumeRecord,
+    VolumeStatus, VolumeSyncEvent, check_volume_attach_allowed, check_volume_delete_safety,
+    tenant_allocated_disk_mib, validate_disk_size_mib, validate_volume_id,
+};
 
 pub const METERING_STATE_TRANSITION_ACTION: &str = "metering.state_transition";
 pub const METERING_TELEMETRY_ACTION: &str = "metering.telemetry";
@@ -251,6 +302,8 @@ pub struct NodeSpec {
     pub image_ref: String,
     pub vcpu_count: u8,
     pub memory_mib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_size_mib: Option<u32>,
     pub hard_ttl_ms: Option<u64>,
     pub lease_ttl_ms: Option<u64>,
     pub renewal_window_ms: u64,
@@ -272,6 +325,7 @@ impl NodeSpec {
             image_ref: spec.image_ref.clone(),
             vcpu_count: spec.vcpu_count,
             memory_mib: spec.memory_mib,
+            disk_size_mib: policy.disk_size_mib,
             hard_ttl_ms: spec.hard_ttl.map(duration_ms),
             lease_ttl_ms: spec.lease_ttl.map(duration_ms),
             renewal_window_ms: duration_ms(spec.renewal_window),
@@ -386,6 +440,146 @@ pub struct SandboxPolicy {
     pub mounts: Vec<MountSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<SecretBinding>,
+    /// Optional dynamic template identifier/alias resolved from the control
+    /// plane's durable template registry at sandbox creation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// Optional Golden Snapshot checkpoint resolved from a dynamic template for
+    /// sub-50ms clone launches (decoupled from build-time network policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_snapshot: Option<GoldenSnapshotRef>,
+    /// Default guest environment variables inherited from the template's OCI
+    /// Image Config and `Env` build steps (overridden by per-exec env & proxy).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub template_env: BTreeMap<String, String>,
+    /// Default working directory inherited from the template's OCI Image Config
+    /// or `Workdir` build step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_workdir: Option<String>,
+    /// Optional guest PID 1 init binary path inside rootfs (e.g.
+    /// `"/sbin/mabox-init"` for OCI-converted rootfs images).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_init_path: Option<String>,
+    /// Optional per-sandbox writable rootfs target capacity in MiB (`64..=1_048_576`).
+    /// When larger than the base ext4 image, the runtime sparse-expands the writable
+    /// disk and grows the ext4 filesystem before or during boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_size_mib: Option<u32>,
+    /// Release-drain disruption policy governing how planned node upgrades
+    /// handle this sandbox (ADR-012).
+    #[serde(default)]
+    pub disruption: DisruptionPolicy,
+    /// Optional runtime compatibility class required when scheduling/restoring
+    /// this sandbox onto a worker node (ADR-012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_compat_class: Option<String>,
+}
+
+/// First-class native worker node lifecycle state for zero-downtime releases
+/// and maintenance independent of Kubernetes (ADR-012).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeLifecycleState {
+    /// Healthy and eligible for new sandbox creates, restores, and builds.
+    #[default]
+    Active,
+    /// Cordoned: no new creates/restores; existing sandboxes keep running.
+    Cordoned,
+    /// Actively draining sandboxes to compatible peer workers.
+    Draining,
+    /// Zero active sandboxes/operations; safe to upgrade or terminate.
+    Drained,
+    /// Retired tombstone awaiting cleanup.
+    Retired,
+}
+
+impl NodeLifecycleState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Cordoned => "cordoned",
+            Self::Draining => "draining",
+            Self::Drained => "drained",
+            Self::Retired => "retired",
+        }
+    }
+
+    /// Parses a wire/SQL string into [`NodeLifecycleState`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on unrecognized values.
+    pub fn parse(raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "active" => Ok(Self::Active),
+            "cordoned" => Ok(Self::Cordoned),
+            "draining" => Ok(Self::Draining),
+            "drained" => Ok(Self::Drained),
+            "retired" => Ok(Self::Retired),
+            other => Err(ControlError::InvalidSpec(format!(
+                "invalid node lifecycle state: {other:?}"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_schedulable(self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+/// Per-sandbox disruption policy enforced during planned release drains (ADR-012).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisruptionPolicy {
+    /// Migrate cleanly as soon as no exec or ingress stream is active; if still
+    /// busy past the node's drain deadline, checkpoint-migrate after warning.
+    #[default]
+    MigrateWhenIdle,
+    /// Never forcefully pause during planned release drains; wait for natural
+    /// pause/stop or lease expiry (still evacuated on unplanned Spot preemption).
+    WaitUntilExpiry,
+    /// Eligible for immediate checkpoint+migrate during drains even if busy.
+    ImmediateCheckpoint,
+}
+
+/// Fenced emergency checkpoint submitted by a worker during unplanned host
+/// preemption / `SIGTERM` shutdown so paused state is never orphaned (ADR-012).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EmergencyCheckpointReport {
+    pub tenant: String,
+    pub sandbox: String,
+    pub node_id: String,
+    pub generation: u64,
+    pub fence_token: u64,
+    pub checkpoint: CheckpointRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat_class_id: Option<String>,
+    pub at_unix_ms: u64,
+}
+
+/// Live sandbox verified by `mabox-node-agent` via `mabox-vm-shim` UDS
+/// handshake during zero-pause Track A hot restart (ADR-012).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReattachedSandbox {
+    pub tenant: String,
+    pub sandbox: String,
+    pub generation: u64,
+    pub fence_token: u64,
+    pub observed: SandboxStateWire,
+}
+
+/// Result summary from [`ControlPlane::reconcile_node_reattach`] and
+/// [`ControlRepository::reconcile_node_reattach`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReattachReconciliationReport {
+    /// Active sandboxes on the node whose `(generation, fence_token)` matched
+    /// a verified live `mabox-vm-shim` and therefore remained untouched.
+    pub preserved_count: u64,
+    /// Sandboxes on the node missing from the verified reattach list (or with
+    /// mismatched fence) that failed closed safely.
+    pub failed_closed_count: u64,
 }
 
 impl Default for SandboxPolicy {
@@ -398,6 +592,14 @@ impl Default for SandboxPolicy {
             vaults: Vec::new(),
             mounts: Vec::new(),
             secrets: Vec::new(),
+            template: None,
+            template_snapshot: None,
+            template_env: BTreeMap::new(),
+            template_workdir: None,
+            template_init_path: None,
+            disk_size_mib: None,
+            disruption: DisruptionPolicy::default(),
+            required_compat_class: None,
         }
     }
 }
@@ -509,8 +711,43 @@ impl SandboxPolicy {
         if let Some(profile) = &self.profile {
             validate_profile_name(profile)?;
         }
+        if let Some(template) = &self.template {
+            validate_template_id(template)?;
+        }
+        if let Some(golden) = &self.template_snapshot
+            && (golden.source_sandbox.trim().is_empty()
+                || golden.checkpoint_id.trim().is_empty()
+                || golden.source_sandbox.contains('/')
+                || golden.source_sandbox.contains("..")
+                || golden.checkpoint_id.contains('/')
+                || golden.checkpoint_id.contains(".."))
+        {
+            return Err(ControlError::InvalidSpec(
+                "policy template_snapshot reference is invalid".into(),
+            ));
+        }
+        if let Some(workdir) = &self.template_workdir
+            && (!workdir.starts_with('/') || workdir.contains('\0'))
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "policy template_workdir must be an absolute path: {workdir:?}"
+            )));
+        }
+        if let Some(init_path) = &self.template_init_path
+            && (!init_path.starts_with('/')
+                || init_path.contains("..")
+                || init_path.contains('\0')
+                || init_path.chars().any(char::is_whitespace))
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "policy template_init_path must be a clean absolute path: {init_path:?}"
+            )));
+        }
         if !self.pool.trim().is_empty() {
             validate_pool_name(&self.pool)?;
+        }
+        if let Some(disk_size_mib) = self.disk_size_mib {
+            validate_disk_size_mib(disk_size_mib)?;
         }
         if self.autopause.enabled && self.autopause.idle_ttl_ms == 0 {
             return Err(ControlError::InvalidSpec(
@@ -518,16 +755,7 @@ impl SandboxPolicy {
             ));
         }
         for rule in &self.network.rules {
-            if rule.cidr.trim().is_empty() {
-                return Err(ControlError::InvalidSpec(
-                    "network rule cidr must not be empty".into(),
-                ));
-            }
-            if rule.port_start > rule.port_end {
-                return Err(ControlError::InvalidSpec(
-                    "network rule port_start must not exceed port_end".into(),
-                ));
-            }
+            validate_network_rule(rule)?;
         }
         for host in &self.network.allowed_hosts {
             validate_host_pattern("network.allowed_hosts", host)?;
@@ -609,6 +837,9 @@ fn validate_mount_specs(mounts: &[MountSpec]) -> Result<(), ControlError> {
                 "mount source must not be empty".into(),
             ));
         }
+        if mount.kind == MountKind::Volume {
+            validate_volume_id(&mount.source)?;
+        }
         for hidden in &mount.hide_paths {
             if hidden.trim().is_empty()
                 || hidden.chars().any(char::is_control)
@@ -640,6 +871,103 @@ impl Default for AutopausePolicy {
     }
 }
 
+/// Validates a single L3 [`NetworkRule`] (IPv4/IPv6 CIDR syntax, protocol, and port range).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when the CIDR, protocol, or port range is invalid.
+pub fn validate_network_rule(rule: &NetworkRule) -> Result<(), ControlError> {
+    let cidr = rule.cidr.trim();
+    if cidr.is_empty() || cidr.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(ControlError::InvalidSpec(format!(
+            "network rule cidr {cidr:?} must be a valid IPv4/IPv6 CIDR"
+        )));
+    }
+    let (ip_str, prefix_opt) = match cidr.split_once('/') {
+        Some((ip, prefix)) => (ip, Some(prefix)),
+        None => (cidr, None),
+    };
+    let ip: std::net::IpAddr = ip_str.parse().map_err(|_| {
+        ControlError::InvalidSpec(format!(
+            "network rule cidr {cidr:?} contains invalid IP address {ip_str:?}"
+        ))
+    })?;
+    if let Some(prefix_raw) = prefix_opt {
+        let prefix: u8 = prefix_raw.parse().map_err(|_| {
+            ControlError::InvalidSpec(format!(
+                "network rule cidr {cidr:?} contains invalid prefix length {prefix_raw:?}"
+            ))
+        })?;
+        let max_prefix = match ip {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return Err(ControlError::InvalidSpec(format!(
+                "network rule cidr {cidr:?} prefix /{prefix} exceeds /{max_prefix}"
+            )));
+        }
+    }
+    if rule.port_start > rule.port_end {
+        return Err(ControlError::InvalidSpec(
+            "network rule port_start must not exceed port_end".into(),
+        ));
+    }
+    let proto = rule.protocol.trim().to_ascii_lowercase();
+    if !matches!(
+        proto.as_str(),
+        "" | "any" | "all" | "tcp" | "udp" | "icmp" | "icmpv6"
+    ) {
+        return Err(ControlError::InvalidSpec(format!(
+            "unsupported network rule protocol {:?}; use tcp, udp, icmp, icmpv6, or any",
+            rule.protocol
+        )));
+    }
+    if matches!(proto.as_str(), "icmp" | "icmpv6") && (rule.port_start != 0 || rule.port_end != 0) {
+        return Err(ControlError::InvalidSpec(format!(
+            "network rule protocol {proto} does not support port range {}..={}",
+            rule.port_start, rule.port_end
+        )));
+    }
+    Ok(())
+}
+
+/// Guest network transport mode attached to a Firecracker microVM.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    /// Air-gapped zero-NIC mode (default): no guest NIC is attached; HTTP/HTTPS
+    /// egress routes strictly through `mabox-proxy` over `virtio-vsock`.
+    #[default]
+    Airgapped,
+    /// Built-in TAP + `virtio-net` L3 networking with native `nftables` CIDR/port
+    /// firewalling, NAT masquerade, anti-SSRF private-IP blocking, and optional
+    /// concurrent L7 `mabox-proxy` secret injection.
+    Tap,
+}
+
+impl NetworkMode {
+    /// Parses a network mode string (`airgapped` or `tap`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on unrecognized values.
+    pub fn parse(raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "airgapped" | "none" | "vsock" => Ok(Self::Airgapped),
+            "tap" | "virtio-net" | "virtio_net" | "l3" => Ok(Self::Tap),
+            other => Err(ControlError::InvalidSpec(format!(
+                "invalid network mode {other:?}; use airgapped or tap"
+            ))),
+        }
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_network_mode(mode: &NetworkMode) -> bool {
+    matches!(mode, NetworkMode::Airgapped)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NetworkPolicy {
     pub default_ingress: NetworkAction,
@@ -652,6 +980,18 @@ pub struct NetworkPolicy {
     pub blocked_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_private_ips: bool,
+    #[serde(default, skip_serializing_if = "is_default_network_mode")]
+    pub mode: NetworkMode,
+}
+
+impl NetworkPolicy {
+    /// Returns `true` when this policy requests a guest `virtio-net`/TAP
+    /// interface (either explicitly via `mode = NetworkMode::Tap` or implicitly
+    /// by specifying L3 CIDR [`NetworkRule`]s).
+    #[must_use]
+    pub fn uses_tap_networking(&self) -> bool {
+        self.mode == NetworkMode::Tap || !self.rules.is_empty()
+    }
 }
 
 impl Default for NetworkPolicy {
@@ -663,6 +1003,7 @@ impl Default for NetworkPolicy {
             allowed_hosts: Vec::new(),
             blocked_hosts: Vec::new(),
             allow_private_ips: false,
+            mode: NetworkMode::Airgapped,
         }
     }
 }
@@ -705,6 +1046,7 @@ pub enum MountKind {
     HostPath,
     Memory,
     Shadow,
+    Volume,
 }
 
 /// Write semantics enforced for a sandbox mount.
@@ -731,6 +1073,12 @@ pub struct MountSpec {
     pub write_mode: MountWriteMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hide_paths: Vec<String>,
+    /// Hydrated by the control plane for `MountKind::Volume`: provisioned size in MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_size_mib: Option<u32>,
+    /// Hydrated by the control plane for `MountKind::Volume`: latest committed CAS digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_digest: Option<String>,
 }
 
 /// Checkpoint reference identifying a pre-warmed Golden Snapshot template
@@ -782,6 +1130,10 @@ pub struct RuntimeProfile {
     pub max_vcpu_count: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_memory_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_disk_size_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_disk_size_mib: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_hard_ttl_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -845,6 +1197,20 @@ impl RuntimeProfile {
                 "profile {} max_memory_mib must be >= default_memory_mib",
                 self.name
             )));
+        }
+        if let Some(default_disk) = self.default_disk_size_mib {
+            validate_disk_size_mib(default_disk)?;
+        }
+        if let Some(max_disk) = self.max_disk_size_mib {
+            validate_disk_size_mib(max_disk)?;
+            if let Some(default_disk) = self.default_disk_size_mib
+                && max_disk < default_disk
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "profile {} max_disk_size_mib must be >= default_disk_size_mib",
+                    self.name
+                )));
+            }
         }
         if let Some(rootfs) = &self.rootfs_ref
             && !is_safe_absolute_artifact_path(rootfs)
@@ -934,6 +1300,8 @@ impl ProfileCatalog {
                 default_memory_mib: 256,
                 max_vcpu_count: None,
                 max_memory_mib: None,
+                default_disk_size_mib: None,
+                max_disk_size_mib: None,
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: None,
                 track_dirty_pages: true,
@@ -960,6 +1328,8 @@ impl ProfileCatalog {
                 default_memory_mib: 256,
                 max_vcpu_count: Some(2),
                 max_memory_mib: Some(512),
+                default_disk_size_mib: None,
+                max_disk_size_mib: Some(2048),
                 default_hard_ttl_ms: Some(300_000),
                 default_autopause_idle_ttl_ms: None,
                 track_dirty_pages: false,
@@ -985,6 +1355,8 @@ impl ProfileCatalog {
                 default_memory_mib: 2048,
                 max_vcpu_count: Some(8),
                 max_memory_mib: Some(16_384),
+                default_disk_size_mib: None,
+                max_disk_size_mib: Some(65_536),
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: Some(600_000),
                 track_dirty_pages: true,
@@ -1014,6 +1386,8 @@ impl ProfileCatalog {
                 default_memory_mib: 2048,
                 max_vcpu_count: Some(4),
                 max_memory_mib: Some(8192),
+                default_disk_size_mib: None,
+                max_disk_size_mib: Some(32_768),
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: Some(300_000),
                 track_dirty_pages: true,
@@ -1042,6 +1416,8 @@ impl ProfileCatalog {
                 default_memory_mib: 4096,
                 max_vcpu_count: Some(16),
                 max_memory_mib: Some(32_768),
+                default_disk_size_mib: None,
+                max_disk_size_mib: Some(131_072),
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: Some(900_000),
                 track_dirty_pages: false,
@@ -1727,6 +2103,7 @@ pub trait ControlStore {
             && is_default_pool_id(&metrics.pool)
             && metrics.active_ingress_sandboxes.is_empty()
             && metrics.recent_activity_sandboxes.is_empty()
+            && metrics.cached_artifacts.is_empty()
         {
             return self.try_heartbeat(
                 node,
@@ -2491,6 +2868,7 @@ impl ControlStore for MemoryStore {
     ) -> Result<Option<()>, ControlError> {
         self.ensure_indexes();
         let pool = normalize_pool_id(&metrics.pool).to_owned();
+        let cached_artifacts = normalize_cached_artifacts(metrics.cached_artifacts);
         if let Some(&index) = self.indexes.node_by_id.get(&node.0) {
             let existing = &mut self.state.nodes[index];
             existing.last_heartbeat_unix_ms = now_unix_ms;
@@ -2503,6 +2881,17 @@ impl ControlStore for MemoryStore {
             existing.preempting = metrics.preempting;
             existing.pool = pool;
             existing.active_ingress_sandboxes = metrics.active_ingress_sandboxes;
+            existing.cached_artifacts = cached_artifacts;
+            if !metrics.release_id.is_empty() {
+                existing.release_id = metrics.release_id;
+            }
+            if !metrics.agent_version.is_empty() {
+                existing.agent_version = metrics.agent_version;
+            }
+            if !metrics.supported_compat_classes.is_empty() {
+                existing.supported_compat_classes = metrics.supported_compat_classes;
+            }
+            existing.reattach_capable = metrics.reattach_capable;
         } else {
             let index = self.state.nodes.len();
             self.state.nodes.push(PersistedNode {
@@ -2517,6 +2906,14 @@ impl ControlStore for MemoryStore {
                 preempting: metrics.preempting,
                 pool,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
+                cached_artifacts,
+                release_id: metrics.release_id,
+                agent_version: metrics.agent_version,
+                supported_compat_classes: metrics.supported_compat_classes,
+                lifecycle_state: NodeLifecycleState::Active,
+                drain_reason: None,
+                drain_deadline_unix_ms: None,
+                reattach_capable: metrics.reattach_capable,
             });
             self.indexes.node_by_id.insert(node.0.clone(), index);
         }
@@ -2650,6 +3047,18 @@ pub struct ControlState {
     pub audit_events: Vec<AuditEvent>,
     #[serde(default)]
     pub autoscaler: autoscaler::PersistedAutoscalerState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub templates: Vec<TemplateRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<CheckpointRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VolumeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_keys: Vec<ApiKeyRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub releases: Vec<ReleaseManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollouts: Vec<RolloutRecord>,
     next_sequence: u64,
 }
 
@@ -2717,6 +3126,137 @@ pub struct PersistedIdempotency {
     pub operation_id: String,
 }
 
+/// Maximum number of locally cached artifact affinity keys persisted per node.
+pub const MAX_NODE_CACHED_ARTIFACTS: usize = 256;
+const MAX_AFFINITY_KEY_BYTES: usize = 256;
+
+/// Formats a canonical checkpoint/Golden Snapshot cache-affinity key.
+#[must_use]
+pub fn format_checkpoint_affinity_key(source_sandbox: &str, checkpoint_id: &str) -> String {
+    format!("cp:{source_sandbox}/{checkpoint_id}")
+}
+
+/// Formats a canonical CAS blob cache-affinity key (`cas:<64-lower-hex>`) from
+/// a raw digest, `sha256:<hex>`, or `cas://<hex>` image reference.
+#[must_use]
+pub fn format_cas_affinity_key(image_or_digest: &str) -> Option<String> {
+    let trimmed = image_or_digest.trim();
+    let rest = trimmed
+        .strip_prefix("cas://")
+        .or_else(|| trimmed.strip_prefix("cas:"))
+        .unwrap_or(trimmed);
+    let hex = rest.strip_prefix("sha256:").unwrap_or(rest);
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("cas:{}", hex.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
+/// Sanitizes, sorts, deduplicates, and bounds a node's reported cached artifact
+/// affinity keys for deterministic heartbeat equality and bounded storage.
+#[must_use]
+pub fn normalize_cached_artifacts(keys: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = keys
+        .into_iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_AFFINITY_KEY_BYTES
+                || trimmed.bytes().any(|b| b.is_ascii_control())
+            {
+                return None;
+            }
+            Some(trimmed.to_owned())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(MAX_NODE_CACHED_ARTIFACTS);
+    out
+}
+
+/// Derives priority-ordered cache-affinity keys for placing `sandbox`.
+///
+/// Earlier keys carry higher preference:
+/// 1. Exact target checkpoint (explicit restore `checkpoint_id` or persisted
+///    `sandbox.checkpoint`)
+/// 2. Template or profile Golden Snapshot (`cp:<source>/<checkpoint>`)
+/// 3. Content-addressed base rootfs (`cas:<sha256>`)
+#[must_use]
+pub fn sandbox_preferred_artifacts(
+    sandbox: &PersistedSandbox,
+    override_checkpoint_id: Option<&str>,
+    profiles: Option<&ProfileCatalog>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut push_unique = |key: String| {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    };
+
+    if let Some(cp_id) = override_checkpoint_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let source = sandbox
+            .checkpoint
+            .as_ref()
+            .filter(|cp| cp.checkpoint_id == cp_id)
+            .map_or(sandbox.sandbox.as_str(), |cp| cp.source_sandbox.as_str());
+        push_unique(format_checkpoint_affinity_key(source, cp_id));
+    } else if let Some(cp) = &sandbox.checkpoint {
+        push_unique(format_checkpoint_affinity_key(
+            &cp.source_sandbox,
+            &cp.checkpoint_id,
+        ));
+    } else if let Some(golden) = &sandbox.policy.template_snapshot {
+        push_unique(format_checkpoint_affinity_key(
+            &golden.source_sandbox,
+            &golden.checkpoint_id,
+        ));
+    } else if let Some(catalog) = profiles {
+        if let Some(profile_name) = sandbox.policy.profile.as_deref() {
+            if let Some(golden) = catalog
+                .get(profile_name)
+                .and_then(|profile| profile.golden_snapshot.as_ref())
+            {
+                push_unique(format_checkpoint_affinity_key(
+                    &golden.source_sandbox,
+                    &golden.checkpoint_id,
+                ));
+            }
+        } else if sandbox.policy.template.is_none()
+            && let Some(default_profile) = catalog.get("default")
+            && let Some(golden) = &default_profile.golden_snapshot
+            && sandbox.spec.vcpu_count == default_profile.default_vcpu_count
+            && sandbox.spec.memory_mib == default_profile.default_memory_mib
+        {
+            push_unique(format_checkpoint_affinity_key(
+                &golden.source_sandbox,
+                &golden.checkpoint_id,
+            ));
+        }
+    }
+
+    if let Some(cas_key) = format_cas_affinity_key(&sandbox.spec.image_ref) {
+        push_unique(cas_key);
+    }
+
+    keys
+}
+
+pub(crate) struct PendingAssignmentCandidate {
+    pub(crate) tenant: String,
+    pub(crate) sandbox: String,
+    pub(crate) vcpu_count: u8,
+    pub(crate) memory_mib: u32,
+    pub(crate) revision: u64,
+    pub(crate) pool: String,
+    pub(crate) preferred_artifacts: Vec<String>,
+}
+
 /// Extended worker-node capacity, pool membership, pressure, preemption, and live
 /// ingress telemetry sent on heartbeats.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2751,6 +3291,22 @@ pub struct NodeHeartbeatMetrics {
     /// without per-request control-plane writes.
     #[serde(default)]
     pub recent_activity_sandboxes: Vec<String>,
+    /// Sorted, deduplicated local cache-affinity keys (`cp:<sandbox>/<id>`, `cas:<sha256>`)
+    /// ready on this host for zero-download template launches and checkpoint restores.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_artifacts: Vec<String>,
+    /// Immutable release identifier currently running on this worker (ADR-012).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_id: String,
+    /// Semantic version / build identifier of `mabox-node-agent`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_version: String,
+    /// Staged runtime compatibility classes (`compat_class_id`) loadable on this worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_compat_classes: Vec<String>,
+    /// Whether this worker runs `mabox-vm-shim` and supports zero-pause agent reattach.
+    #[serde(default)]
+    pub reattach_capable: bool,
 }
 
 impl Default for NodeHeartbeatMetrics {
@@ -2766,6 +3322,11 @@ impl Default for NodeHeartbeatMetrics {
             pool: default_pool_id(),
             active_ingress_sandboxes: Vec::new(),
             recent_activity_sandboxes: Vec::new(),
+            cached_artifacts: Vec::new(),
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
         }
     }
 }
@@ -2790,6 +3351,22 @@ pub struct PersistedNode {
     pub pool: String,
     #[serde(default)]
     pub active_ingress_sandboxes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_compat_classes: Vec<String>,
+    #[serde(default)]
+    pub lifecycle_state: NodeLifecycleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_deadline_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub reattach_capable: bool,
 }
 
 impl PersistedNode {
@@ -2818,6 +3395,7 @@ impl SandboxRecord {
 
 /// Real-time oversubscription-aware scheduling view for one registered worker node.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct NodeCapacityView {
     pub id: String,
     #[serde(default = "default_pool_id")]
@@ -2861,8 +3439,40 @@ pub struct NodeCapacityView {
     /// into the mild overcommit sponge zone.
     #[serde(default)]
     pub overcommitted: bool,
-    /// Whether the node is accepting new placements (`capacity > 0 && !preempting`).
+    /// Whether the node is accepting new placements (`capacity > 0 && !preempting && lifecycle_state == Active`).
     pub schedulable: bool,
+    /// Locally cached template/checkpoint artifact keys reported by this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_compat_classes: Vec<String>,
+    #[serde(default)]
+    pub lifecycle_state: NodeLifecycleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_deadline_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub reattach_capable: bool,
+}
+
+impl NodeCapacityView {
+    /// Returns whether this worker supports `required_compat_class` (fail-closed
+    /// when a non-empty compatibility class is required).
+    #[must_use]
+    pub fn supports_compat(&self, required_compat_class: Option<&str>) -> bool {
+        let Some(req) = required_compat_class
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return true;
+        };
+        self.supported_compat_classes.iter().any(|c| c == req)
+    }
 }
 
 impl ControlState {
@@ -3024,16 +3634,33 @@ impl ControlState {
                     overcommitted,
                     schedulable: node.capacity_cpu > 0
                         && node.capacity_memory_mib > 0
-                        && !node.preempting,
+                        && !node.preempting
+                        && node.lifecycle_state.is_schedulable(),
+                    cached_artifacts: node.cached_artifacts.clone(),
+                    release_id: node.release_id.clone(),
+                    agent_version: node.agent_version.clone(),
+                    supported_compat_classes: node.supported_compat_classes.clone(),
+                    lifecycle_state: if node.lifecycle_state == NodeLifecycleState::Draining
+                        && active_sandboxes == 0
+                    {
+                        NodeLifecycleState::Drained
+                    } else {
+                        node.lifecycle_state
+                    },
+                    drain_reason: node.drain_reason.clone(),
+                    drain_deadline_unix_ms: node.drain_deadline_unix_ms,
+                    reattach_capable: node.reattach_capable,
                 }
             })
             .collect()
     }
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
-    /// the requested [`SchedulerStrategy`], optionally restricted to `pool`.
+    /// the requested [`SchedulerStrategy`], optionally restricted to `pool` and
+    /// `required_compat_class` (ADR-012).
     #[must_use]
-    pub fn select_node_for_spec_with_strategy_in_pool(
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_node_for_spec_with_strategy_in_pool_and_compat(
         &self,
         vcpu_count: u32,
         memory_mib: u64,
@@ -3041,6 +3668,72 @@ impl ControlState {
         max_heartbeat_age_ms: u64,
         strategy: SchedulerStrategy,
         pool: Option<&str>,
+        required_compat_class: Option<&str>,
+    ) -> Option<NodeCapacityView> {
+        self.select_node_for_spec_with_affinity_in_pool_and_compat(
+            vcpu_count,
+            memory_mib,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            pool,
+            &[],
+            required_compat_class,
+        )
+    }
+
+    /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
+    /// the requested [`SchedulerStrategy`], optionally restricted to `pool`, with
+    /// **soft cache affinity** toward nodes already holding `preferred_artifacts`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_node_for_spec_with_affinity_in_pool(
+        &self,
+        vcpu_count: u32,
+        memory_mib: u64,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        pool: Option<&str>,
+        preferred_artifacts: &[String],
+    ) -> Option<NodeCapacityView> {
+        self.select_node_for_spec_with_affinity_in_pool_and_compat(
+            vcpu_count,
+            memory_mib,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            pool,
+            preferred_artifacts,
+            None,
+        )
+    }
+
+    /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
+    /// the requested [`SchedulerStrategy`], optionally restricted to `pool` and
+    /// `required_compat_class` (ADR-012), with **soft cache affinity** toward nodes
+    /// already holding `preferred_artifacts`.
+    ///
+    /// Soft affinity never overrides physical capacity health or compat class:
+    /// 1. Nodes that fit inside the 1:1 physical comfort zone always beat
+    ///    overcommitted sponge nodes.
+    /// 2. Inside the 1:1 comfort zone, nodes matching an earlier (higher-priority)
+    ///    key in `preferred_artifacts` beat colder nodes, then tie-break via
+    ///    `strategy` (`MostLoaded` / `LeastLoaded`).
+    /// 3. Inside the overcommit sponge zone, lower `host_memory_used_pct` comes
+    ///    first to protect against host OOM, followed by `preferred_artifacts`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn select_node_for_spec_with_affinity_in_pool_and_compat(
+        &self,
+        vcpu_count: u32,
+        memory_mib: u64,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        pool: Option<&str>,
+        preferred_artifacts: &[String],
+        required_compat_class: Option<&str>,
     ) -> Option<NodeCapacityView> {
         let target_pool = pool.map(normalize_pool_id);
         let candidates = self.node_capacities().into_iter().filter(|node| {
@@ -3050,6 +3743,9 @@ impl ControlState {
             if let Some(expected_pool) = target_pool
                 && node.pool != expected_pool
             {
+                return false;
+            }
+            if !node.supports_compat(required_compat_class) {
                 return false;
             }
             if max_heartbeat_age_ms > 0
@@ -3063,14 +3759,41 @@ impl ControlState {
             node.allocated_cpu.saturating_add(vcpu_count) <= node.physical_cpu
                 && node.allocated_memory_mib.saturating_add(memory_mib) <= node.physical_memory_mib
         };
+        let affinity_rank = |node: &NodeCapacityView| -> usize {
+            if preferred_artifacts.is_empty() || node.cached_artifacts.is_empty() {
+                return 0;
+            }
+            for (idx, wanted) in preferred_artifacts.iter().enumerate() {
+                if node.cached_artifacts.iter().any(|cached| cached == wanted) {
+                    return preferred_artifacts.len().saturating_sub(idx);
+                }
+            }
+            0
+        };
         match strategy {
             SchedulerStrategy::LeastLoaded => candidates.max_by(|left, right| {
                 let left_comfort = fits_comfort(left);
                 let right_comfort = fits_comfort(right);
+                let left_affinity = affinity_rank(left);
+                let right_affinity = affinity_rank(right);
                 left_comfort
                     .cmp(&right_comfort)
-                    .then_with(|| right.host_memory_used_pct.cmp(&left.host_memory_used_pct))
-                    .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
+                    .then_with(|| {
+                        if left_comfort {
+                            left_affinity
+                                .cmp(&right_affinity)
+                                .then_with(|| {
+                                    right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
+                                })
+                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
+                        } else {
+                            right
+                                .host_memory_used_pct
+                                .cmp(&left.host_memory_used_pct)
+                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
+                                .then_with(|| left_affinity.cmp(&right_affinity))
+                        }
+                    })
                     .then_with(|| left.available_memory_mib.cmp(&right.available_memory_mib))
                     .then_with(|| left.available_cpu.cmp(&right.available_cpu))
                     .then_with(|| right.id.cmp(&left.id))
@@ -3078,27 +3801,31 @@ impl ControlState {
             SchedulerStrategy::MostLoaded => candidates.max_by(|left, right| {
                 let left_comfort = fits_comfort(left);
                 let right_comfort = fits_comfort(right);
+                let left_affinity = affinity_rank(left);
+                let right_affinity = affinity_rank(right);
                 let left_active = left.active_sandboxes > 0;
                 let right_active = right.active_sandboxes > 0;
                 left_comfort
                     .cmp(&right_comfort)
                     .then_with(|| {
                         if left_comfort {
-                            // Inside 1:1 comfort zone: bin-pack onto active nodes with tightest
-                            // remaining physical/effective headroom.
-                            left_active
-                                .cmp(&right_active)
+                            // Inside 1:1 comfort zone: prefer warm cache hits first, then
+                            // bin-pack onto active nodes with tightest physical headroom.
+                            left_affinity
+                                .cmp(&right_affinity)
+                                .then_with(|| left_active.cmp(&right_active))
                                 .then_with(|| {
                                     right.available_memory_mib.cmp(&left.available_memory_mib)
                                 })
                                 .then_with(|| right.available_cpu.cmp(&left.available_cpu))
                         } else {
                             // Inside mild overcommit sponge zone: prefer lower host RAM/CPU
-                            // pressure and more remaining sponge headroom so bursts spread safely.
+                            // pressure first so bursts spread safely, then warm cache hits.
                             right
                                 .host_memory_used_pct
                                 .cmp(&left.host_memory_used_pct)
                                 .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
+                                .then_with(|| left_affinity.cmp(&right_affinity))
                                 .then_with(|| {
                                     left.available_memory_mib.cmp(&right.available_memory_mib)
                                 })
@@ -3115,14 +3842,17 @@ impl ControlState {
                 // prefer lower physical pressure before tightest memory fit.
                 let left_cool = left.host_memory_used_pct < 75 && left.host_cpu_used_pct < 75;
                 let right_cool = right.host_memory_used_pct < 75 && right.host_cpu_used_pct < 75;
+                let left_affinity = affinity_rank(left);
+                let right_affinity = affinity_rank(right);
                 let left_active = left.active_sandboxes > 0;
                 let right_active = right.active_sandboxes > 0;
                 left_cool
                     .cmp(&right_cool)
                     .then_with(|| {
                         if left_cool {
-                            left_active
-                                .cmp(&right_active)
+                            left_affinity
+                                .cmp(&right_affinity)
+                                .then_with(|| left_active.cmp(&right_active))
                                 .then_with(|| {
                                     right.available_memory_mib.cmp(&left.available_memory_mib)
                                 })
@@ -3141,6 +3871,7 @@ impl ControlState {
                                 .then_with(|| {
                                     right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
                                 })
+                                .then_with(|| left_affinity.cmp(&right_affinity))
                                 .then_with(|| {
                                     left.available_memory_mib.cmp(&right.available_memory_mib)
                                 })
@@ -3150,6 +3881,29 @@ impl ControlState {
                     .then_with(|| right.id.cmp(&left.id))
             }),
         }
+    }
+
+    /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
+    /// the requested [`SchedulerStrategy`], optionally restricted to `pool`.
+    #[must_use]
+    pub fn select_node_for_spec_with_strategy_in_pool(
+        &self,
+        vcpu_count: u32,
+        memory_mib: u64,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        pool: Option<&str>,
+    ) -> Option<NodeCapacityView> {
+        self.select_node_for_spec_with_strategy_in_pool_and_compat(
+            vcpu_count,
+            memory_mib,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            pool,
+            None,
+        )
     }
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
@@ -3414,6 +4168,9 @@ impl ControlState {
             if node.preempting {
                 return Some(RebalanceReason::Preempting);
             }
+            if node.lifecycle_state == NodeLifecycleState::Draining {
+                return Some(RebalanceReason::Draining);
+            }
             if config.max_host_memory_used_pct > 0
                 && node.host_memory_used_pct >= config.max_host_memory_used_pct
             {
@@ -3436,9 +4193,10 @@ impl ControlState {
                 let reason = classify_source(node)?;
                 let priority = match reason {
                     RebalanceReason::Preempting => 0,
-                    RebalanceReason::HostMemoryPressure => 1,
-                    RebalanceReason::HostCpuPressure => 2,
-                    RebalanceReason::Overcommitted => 3,
+                    RebalanceReason::Draining => 1,
+                    RebalanceReason::HostMemoryPressure => 2,
+                    RebalanceReason::HostCpuPressure => 3,
+                    RebalanceReason::Overcommitted => 4,
                 };
                 Some((priority, reason, node.id.clone()))
             })
@@ -3448,11 +4206,20 @@ impl ControlState {
         let busy_sandboxes = self.busy_sandbox_keys();
         let source_ids: HashSet<String> = sources.iter().map(|(_, _, id)| id.clone()).collect();
         let mut plans = Vec::new();
+        let eval_now = if config.now_unix_ms > 0 {
+            config.now_unix_ms
+        } else {
+            unix_now_ms()
+        };
 
         for (_, reason, source_id) in sources {
             if plans.len() >= config.max_migrations {
                 break;
             }
+            let drain_deadline_passed = sim_nodes
+                .get(&source_id)
+                .and_then(|n| n.drain_deadline_unix_ms)
+                .is_some_and(|dl| eval_now >= dl);
             let mut candidates: Vec<(bool, &PersistedSandbox)> = self
                 .sandboxes
                 .iter()
@@ -3464,6 +4231,22 @@ impl ControlState {
                 .filter_map(|sandbox| {
                     let is_busy = busy_sandboxes
                         .contains(&(sandbox.tenant.as_str(), sandbox.sandbox.as_str()));
+                    if reason == RebalanceReason::Draining {
+                        return match sandbox.policy.disruption {
+                            DisruptionPolicy::WaitUntilExpiry => None,
+                            DisruptionPolicy::ImmediateCheckpoint => Some((is_busy, sandbox)),
+                            DisruptionPolicy::MigrateWhenIdle => {
+                                if !is_busy
+                                    || !config.protect_busy_sandboxes
+                                    || drain_deadline_passed
+                                {
+                                    Some((is_busy, sandbox))
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                    }
                     if is_busy && config.protect_busy_sandboxes {
                         if reason == RebalanceReason::Preempting && config.allow_busy_on_preempting
                         {
@@ -3499,7 +4282,7 @@ impl ControlState {
                     break;
                 };
                 match reason {
-                    RebalanceReason::Preempting => {}
+                    RebalanceReason::Preempting | RebalanceReason::Draining => {}
                     RebalanceReason::Overcommitted => {
                         if source_sim.allocated_cpu <= source_sim.physical_cpu
                             && source_sim.allocated_memory_mib <= source_sim.physical_memory_mib
@@ -3520,6 +4303,7 @@ impl ControlState {
                 let source_pool = source_sim.pool.clone();
                 let need_cpu = u32::from(sandbox.spec.vcpu_count);
                 let need_mem = u64::from(sandbox.spec.memory_mib);
+                let req_compat = sandbox.policy.required_compat_class.as_deref();
 
                 let best_target_id = sim_nodes
                     .values()
@@ -3537,6 +4321,7 @@ impl ControlState {
                             && !source_ids.contains(&candidate.id)
                             && candidate.schedulable
                             && !candidate.preempting
+                            && candidate.supports_compat(req_compat)
                             && (config.max_host_memory_used_pct == 0
                                 || candidate.host_memory_used_pct < config.max_host_memory_used_pct)
                             && (config.max_host_cpu_used_pct == 0
@@ -4139,6 +4924,7 @@ pub enum RebalanceReason {
     HostMemoryPressure,
     /// Node reported live host physical CPU utilization at or above `max_host_cpu_used_pct`.
     HostCpuPressure,
+    Draining,
     Preempting,
 }
 
@@ -4149,6 +4935,7 @@ impl RebalanceReason {
             Self::Overcommitted => "overcommitted",
             Self::HostMemoryPressure => "host_memory_pressure",
             Self::HostCpuPressure => "host_cpu_pressure",
+            Self::Draining => "draining",
             Self::Preempting => "preempting",
         }
     }
@@ -4240,6 +5027,10 @@ pub struct RebalanceExecutionReport {
     pub restored_operations: Vec<String>,
     pub overcommitted_nodes: Vec<String>,
     pub preempting_nodes: Vec<String>,
+    #[serde(default)]
+    pub draining_nodes: Vec<String>,
+    #[serde(default)]
+    pub drained_nodes: Vec<String>,
 }
 
 /// Per-sandbox billable compute, storage, and egress metering totals.
@@ -4399,6 +5190,10 @@ pub enum ControlError {
     LeaseHardExpired,
     MissingCheckpoint(SandboxKey),
     InvalidNodeState(String),
+    IncompatibleRuntimeClass {
+        node: String,
+        required_compat_class: String,
+    },
 }
 
 impl fmt::Display for ControlError {
@@ -4431,6 +5226,13 @@ impl fmt::Display for ControlError {
                 write!(formatter, "sandbox {} has no checkpoint", key.sandbox)
             }
             Self::InvalidNodeState(message) => formatter.write_str(message),
+            Self::IncompatibleRuntimeClass {
+                node,
+                required_compat_class,
+            } => write!(
+                formatter,
+                "node {node} does not support required runtime compatibility class {required_compat_class}"
+            ),
         }
     }
 }
@@ -4803,6 +5605,7 @@ impl<S: ControlStore> ControlPlane<S> {
             return Ok(());
         }
         let pool = normalize_pool_id(&metrics.pool).to_owned();
+        let cached_artifacts = normalize_cached_artifacts(metrics.cached_artifacts);
         self.mutate(|state| {
             if let Some(existing) = state.nodes.iter_mut().find(|entry| entry.id == node.0) {
                 existing.last_heartbeat_unix_ms = now_unix_ms;
@@ -4817,6 +5620,19 @@ impl<S: ControlStore> ControlPlane<S> {
                 existing
                     .active_ingress_sandboxes
                     .clone_from(&metrics.active_ingress_sandboxes);
+                existing.cached_artifacts.clone_from(&cached_artifacts);
+                if !metrics.release_id.is_empty() {
+                    existing.release_id.clone_from(&metrics.release_id);
+                }
+                if !metrics.agent_version.is_empty() {
+                    existing.agent_version.clone_from(&metrics.agent_version);
+                }
+                if !metrics.supported_compat_classes.is_empty() {
+                    existing
+                        .supported_compat_classes
+                        .clone_from(&metrics.supported_compat_classes);
+                }
+                existing.reattach_capable = metrics.reattach_capable;
             } else {
                 state.nodes.push(PersistedNode {
                     id: node.0.clone(),
@@ -4830,6 +5646,14 @@ impl<S: ControlStore> ControlPlane<S> {
                     preempting: metrics.preempting,
                     pool: pool.clone(),
                     active_ingress_sandboxes: metrics.active_ingress_sandboxes.clone(),
+                    cached_artifacts: cached_artifacts.clone(),
+                    release_id: metrics.release_id.clone(),
+                    agent_version: metrics.agent_version.clone(),
+                    supported_compat_classes: metrics.supported_compat_classes.clone(),
+                    lifecycle_state: NodeLifecycleState::Active,
+                    drain_reason: None,
+                    drain_deadline_unix_ms: None,
+                    reattach_capable: metrics.reattach_capable,
                 });
             }
             if !metrics.recent_activity_sandboxes.is_empty() {
@@ -5270,6 +6094,143 @@ impl<S: ControlStore> ControlPlane<S> {
         self.reconcile_node_restart_at(node, at_unix_ms)
     }
 
+    /// Selectively reconciles a Track A zero-pause worker restart (ADR-012).
+    ///
+    /// Any active sandbox assigned to `node` whose `(tenant, sandbox,
+    /// runtime_generation, fence_token)` matches an entry in `reattached` stays
+    /// uninterrupted with zero generation bump; any sandbox missing from
+    /// `reattached` (or with a mismatched fence) fails closed cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the reconciliation cannot be committed.
+    #[allow(clippy::too_many_lines)]
+    pub fn reconcile_node_reattach(
+        &mut self,
+        node: &NodeId,
+        reattached: &[ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> Result<ReattachReconciliationReport, ControlError> {
+        let verified: HashSet<(&str, &str, u64, u64)> = reattached
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.observed,
+                    SandboxStateWire::Running | SandboxStateWire::Paused
+                )
+            })
+            .map(|r| {
+                (
+                    r.tenant.as_str(),
+                    r.sandbox.as_str(),
+                    r.generation,
+                    r.fence_token,
+                )
+            })
+            .collect();
+        self.mutate(|state| {
+            let mut preserved_count = 0_u64;
+            let mut failed_closed_count = 0_u64;
+            let mut failed_keys = HashSet::new();
+            let mut metering_transitions = Vec::new();
+
+            for sandbox in &mut state.sandboxes {
+                if sandbox.assigned_node.as_deref() != Some(node.0.as_str())
+                    || matches!(
+                        sandbox.observed,
+                        SandboxStateWire::Stopped | SandboxStateWire::Failed
+                    )
+                {
+                    continue;
+                }
+                if verified.contains(&(
+                    sandbox.tenant.as_str(),
+                    sandbox.sandbox.as_str(),
+                    sandbox.runtime_generation,
+                    sandbox.fence_token,
+                )) {
+                    preserved_count = preserved_count.saturating_add(1);
+                    continue;
+                }
+                failed_keys.insert((sandbox.tenant.clone(), sandbox.sandbox.clone()));
+                sandbox.observed = SandboxStateWire::Failed;
+                sandbox.desired = DesiredState::Stopped;
+                sandbox.assigned_node = None;
+                sandbox.runtime_generation = sandbox.runtime_generation.saturating_add(1);
+                sandbox.fence_token = sandbox.fence_token.saturating_add(1);
+                sandbox.revision = sandbox.revision.saturating_add(1);
+                metering_transitions.push((
+                    sandbox.tenant.clone(),
+                    sandbox.sandbox.clone(),
+                    sandbox.spec.vcpu_count,
+                    sandbox.spec.memory_mib,
+                    sandbox.runtime_generation,
+                    sandbox.fence_token,
+                ));
+                failed_closed_count = failed_closed_count.saturating_add(1);
+            }
+
+            if !failed_keys.is_empty() {
+                let mut transitioned = Vec::new();
+                for operation in &mut state.operations {
+                    if matches!(
+                        operation.phase,
+                        OperationPhase::Pending | OperationPhase::Running
+                    ) && failed_keys
+                        .contains(&(operation.tenant.clone(), operation.sandbox.clone()))
+                    {
+                        operation.phase = OperationPhase::Failed;
+                        operation.error =
+                            Some("node restarted without verified shim reattach".into());
+                        transitioned.push(operation.clone());
+                    }
+                }
+                for operation in &transitioned {
+                    push_operation_transitioned_audit_at(state, operation, at_unix_ms);
+                }
+                for (tenant, sandbox, vcpu_count, memory_mib, generation, fence_token) in
+                    metering_transitions
+                {
+                    push_metering_state_transition_audit(
+                        state,
+                        &tenant,
+                        &sandbox,
+                        None,
+                        SandboxStateWire::Failed,
+                        vcpu_count,
+                        memory_mib,
+                        generation,
+                        fence_token,
+                        at_unix_ms,
+                    );
+                }
+            }
+
+            if preserved_count > 0 || failed_closed_count > 0 {
+                state.next_sequence = state.next_sequence.saturating_add(1);
+                state.audit_events.push(AuditEvent {
+                    event_id: format!("audit-{}", state.next_sequence),
+                    at_unix_ms,
+                    tenant: "_system".to_owned(),
+                    sandbox: node.as_str().to_owned(),
+                    action: "node.reattach_reconciled".to_owned(),
+                    actor: node.as_str().to_owned(),
+                    operation_id: None,
+                    details: json!({
+                        "node_id": node.as_str(),
+                        "preserved_count": preserved_count,
+                        "failed_closed_count": failed_closed_count,
+                    }),
+                });
+            }
+
+            Ok(ReattachReconciliationReport {
+                preserved_count,
+                failed_closed_count,
+            })
+        })
+    }
+
     /// Assigns a sandbox to a registered node and advances its fencing token.
     ///
     /// # Errors
@@ -5423,10 +6384,156 @@ impl<S: ControlStore> ControlPlane<S> {
         expected_revision: u64,
         idempotency_key: IdempotencyKey,
     ) -> Result<NodeCommand, ControlError> {
-        if self.get(key)?.checkpoint.is_none() {
-            return Err(ControlError::MissingCheckpoint(key.clone()));
+        self.restore_checkpoint(key, node, expected_revision, idempotency_key, None)
+    }
+
+    /// Assigns a sandbox to restore either its latest checkpoint (`None`) or a
+    /// specific historical `checkpoint_id` (`Some(...)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::MissingCheckpoint`] when the requested checkpoint
+    /// does not exist, [`ControlError::InvalidNodeState`] when the checkpoint is
+    /// being deleted or pool constraints fail, or revision/idempotency errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn restore_checkpoint(
+        &mut self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+        checkpoint_id: Option<&str>,
+    ) -> Result<NodeCommand, ControlError> {
+        if let Some(cp_id) = checkpoint_id {
+            validate_checkpoint_id(cp_id)?;
         }
-        self.assign_node(key, node, expected_revision, idempotency_key)
+        let state = self.store.load()?;
+        if state
+            .idempotency
+            .iter()
+            .any(|entry| entry.tenant == key.tenant && entry.key == idempotency_key.0)
+        {
+            return self.assign_node(key, node, expected_revision, idempotency_key);
+        }
+        let current_sb = find_sandbox(&state, key)?;
+        let resolved = resolve_sandbox_checkpoint_in_state(
+            &state,
+            &key.tenant,
+            key.sandbox.as_str(),
+            current_sb.checkpoint.as_ref(),
+            checkpoint_id,
+        )?;
+        if checkpoint_id.is_none() {
+            return self.assign_node(key, node, expected_revision, idempotency_key);
+        }
+        // Atomically update sandbox.checkpoint + assign + emit Restore command.
+        self.mutate(|state| {
+            if let Some(existing) = state
+                .idempotency
+                .iter()
+                .find(|entry| entry.tenant == key.tenant && entry.key == idempotency_key.0)
+            {
+                let operation = state
+                    .operations
+                    .iter()
+                    .find(|operation| operation.id == existing.operation_id)
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState("idempotency record has no operation".into())
+                    })?;
+                if operation.kind != OperationKind::Restore {
+                    return Err(ControlError::IdempotencyConflict);
+                }
+                let command_kind = operation.command.clone().ok_or_else(|| {
+                    ControlError::InvalidNodeState("restore operation has no command".into())
+                })?;
+                return Ok(NodeCommand {
+                    operation_id: operation.id.clone(),
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation: operation.generation,
+                    fence_token: operation.fence_token,
+                    kind: command_kind,
+                });
+            }
+            let target_pool = state
+                .nodes
+                .iter()
+                .find(|entry| entry.id == node.0)
+                .map(|entry| entry.pool_id().to_owned())
+                .ok_or_else(|| ControlError::NodeNotFound(node.clone()))?;
+            let sandbox_index = state
+                .sandboxes
+                .iter()
+                .position(|sandbox| {
+                    sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str()
+                })
+                .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            let sandbox_pool = state.sandboxes[sandbox_index].pool_id();
+            if target_pool != sandbox_pool {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cross-pool restore rejected: sandbox {} requires pool {sandbox_pool}, node {} belongs to pool {target_pool}",
+                    key.sandbox, node.0
+                )));
+            }
+            if state.sandboxes[sandbox_index].revision != expected_revision {
+                return Err(ControlError::RevisionConflict {
+                    expected: expected_revision,
+                    actual: state.sandboxes[sandbox_index].revision,
+                });
+            }
+            let resolved_cp = resolve_sandbox_checkpoint_in_state(
+                state,
+                &key.tenant,
+                key.sandbox.as_str(),
+                state.sandboxes[sandbox_index].checkpoint.as_ref(),
+                Some(resolved.checkpoint_id.as_str()),
+            )?;
+            let (generation, fence_token, command_kind) = {
+                let sandbox = &mut state.sandboxes[sandbox_index];
+                if sandbox.fence_token > 0 {
+                    sandbox.runtime_generation = sandbox.runtime_generation.saturating_add(1);
+                }
+                sandbox.desired = DesiredState::Running;
+                sandbox.assigned_node = Some(node.0.clone());
+                sandbox.pending_assignment = false;
+                sandbox.observed = SandboxStateWire::Creating;
+                sandbox.checkpoint = Some(resolved_cp.clone());
+                sandbox.fence_token = sandbox.fence_token.saturating_add(1);
+                sandbox.revision = sandbox.revision.saturating_add(1);
+                (
+                    sandbox.runtime_generation,
+                    sandbox.fence_token,
+                    NodeCommandKind::Restore {
+                        checkpoint: resolved_cp,
+                    },
+                )
+            };
+            let operation_id = state.next_operation_id();
+            let operation = PersistedOperation {
+                id: operation_id.clone(),
+                kind: OperationKind::Restore,
+                tenant: key.tenant.clone(),
+                sandbox: key.sandbox.as_str().to_owned(),
+                phase: OperationPhase::Running,
+                generation,
+                fence_token,
+                command: Some(command_kind.clone()),
+                error: None,
+            };
+            push_operation_requested_audit(state, &operation);
+            state.operations.push(operation);
+            state.idempotency.push(PersistedIdempotency {
+                tenant: key.tenant.clone(),
+                key: idempotency_key.0,
+                operation_id: operation_id.clone(),
+            });
+            Ok(NodeCommand {
+                operation_id,
+                sandbox: key.sandbox.as_str().to_owned(),
+                generation,
+                fence_token,
+                kind: command_kind,
+            })
+        })
     }
 
     /// Requests a pause plus memory-and-disk checkpoint on the assigned node.
@@ -5609,8 +6716,62 @@ impl<S: ControlStore> ControlPlane<S> {
             if checkpoint.is_some() {
                 updated_sandbox.checkpoint.clone_from(&checkpoint);
             }
+            if observed == SandboxStateWire::Paused
+                && error.is_none()
+                && let Some(cp) = &checkpoint
+            {
+                let pool = updated_sandbox.pool_id().to_owned();
+                let node_id = updated_sandbox.assigned_node.clone();
+                if let Some(existing) = state.checkpoints.iter_mut().find(|entry| {
+                    entry.tenant == key.tenant
+                        && entry.sandbox == cp.source_sandbox
+                        && entry.checkpoint_id == cp.checkpoint_id
+                }) {
+                    existing.status = CheckpointStatus::Active;
+                    existing.deleted_unix_ms = None;
+                    existing.error = None;
+                    if existing.node_id.is_none() {
+                        existing.node_id = node_id;
+                    }
+                } else {
+                    state.checkpoints.push(CheckpointRecord {
+                        tenant: key.tenant.clone(),
+                        sandbox: cp.source_sandbox.clone(),
+                        checkpoint_id: cp.checkpoint_id.clone(),
+                        status: CheckpointStatus::Active,
+                        pool,
+                        node_id,
+                        storage_bytes: None,
+                        compat_class_id: updated_sandbox.policy.required_compat_class.clone(),
+                        created_unix_ms: at_unix_ms,
+                        deleted_unix_ms: None,
+                        error: None,
+                    });
+                }
+            }
             if observed == SandboxStateWire::Stopped && operation.kind == OperationKind::Destroy {
                 updated_sandbox.assigned_node = None;
+            }
+            if matches!(
+                observed,
+                SandboxStateWire::Stopped | SandboxStateWire::Failed
+            ) {
+                for volume in &mut state.volumes {
+                    if volume.tenant == key.tenant {
+                        let before = volume.attachments.len();
+                        volume
+                            .attachments
+                            .retain(|att| att.sandbox != key.sandbox.as_str());
+                        if volume.attachments.len() != before {
+                            volume.updated_unix_ms = at_unix_ms;
+                            if volume.attachments.is_empty()
+                                && volume.status == VolumeStatus::Attached
+                            {
+                                volume.status = VolumeStatus::Available;
+                            }
+                        }
+                    }
+                }
             }
             updated_sandbox.revision = updated_sandbox.revision.saturating_add(1);
             let vcpu_count = updated_sandbox.spec.vcpu_count;
@@ -5819,9 +6980,70 @@ impl<S: ControlStore> ControlPlane<S> {
         idempotency_key: IdempotencyKey,
         now_unix_ms: u64,
     ) -> Result<OperationRef, ControlError> {
-        if let Some(op_ref) = self
-            .store
-            .try_fork(source, &child, &idempotency_key, now_unix_ms)?
+        self.fork_with_policy(source, child, idempotency_key, now_unix_ms, None)
+    }
+
+    /// Creates a metadata-only child from a checkpoint, optionally overriding
+    /// the child's runtime [`SandboxPolicy`] so build-time network rules or
+    /// parent secrets are never leaked across forks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source has no checkpoint, the child exists,
+    /// the policy override is invalid, or metadata cannot be committed.
+    pub fn fork_with_policy(
+        &mut self,
+        source: &SandboxKey,
+        child: SandboxKey,
+        idempotency_key: IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<SandboxPolicy>,
+    ) -> Result<OperationRef, ControlError> {
+        self.fork_from_checkpoint(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            None,
+        )
+    }
+
+    /// Creates a metadata-only child from either the source sandbox's latest
+    /// checkpoint (`None`) or a specific historical `checkpoint_id` (`Some(...)`),
+    /// optionally overriding the child's runtime [`SandboxPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the requested checkpoint does not exist or is being
+    /// deleted, the child exists, the policy override is invalid, or metadata
+    /// cannot be committed.
+    #[allow(clippy::too_many_lines)]
+    pub fn fork_from_checkpoint(
+        &mut self,
+        source: &SandboxKey,
+        child: SandboxKey,
+        idempotency_key: IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<SandboxPolicy>,
+        checkpoint_id: Option<&str>,
+    ) -> Result<OperationRef, ControlError> {
+        if let Some(cp_id) = checkpoint_id {
+            validate_checkpoint_id(cp_id)?;
+        }
+        let normalized_override = match policy_override {
+            Some(mut policy) => {
+                policy.validate()?;
+                policy.ensure_secret_placeholders();
+                Some(policy)
+            }
+            None => None,
+        };
+        if normalized_override.is_none()
+            && checkpoint_id.is_none()
+            && let Some(op_ref) =
+                self.store
+                    .try_fork(source, &child, &idempotency_key, now_unix_ms)?
         {
             return Ok(op_ref);
         }
@@ -5881,10 +7103,13 @@ impl<S: ControlStore> ControlPlane<S> {
                 return Err(ControlError::AlreadyExists(child.clone()));
             }
             let source_record = find_sandbox(state, source)?.clone();
-            let checkpoint = source_record
-                .checkpoint
-                .clone()
-                .ok_or_else(|| ControlError::MissingCheckpoint(source.clone()))?;
+            let checkpoint = resolve_sandbox_checkpoint_in_state(
+                state,
+                &source.tenant,
+                source.sandbox.as_str(),
+                source_record.checkpoint.as_ref(),
+                checkpoint_id,
+            )?;
             let mut child_record = source_record;
             child.tenant.clone_into(&mut child_record.tenant);
             child.sandbox.as_str().clone_into(&mut child_record.sandbox);
@@ -5895,6 +7120,15 @@ impl<S: ControlStore> ControlPlane<S> {
             child_record.assigned_node = None;
             child_record.revision = 1;
             child_record.checkpoint = Some(checkpoint);
+            if let Some(mut override_policy) = normalized_override.clone() {
+                // Keep pool affinity consistent with the checkpoint's object store pool.
+                if override_policy.pool.trim().is_empty()
+                    || is_default_pool_id(&override_policy.pool)
+                {
+                    override_policy.pool.clone_from(&child_record.policy.pool);
+                }
+                child_record.policy = override_policy;
+            }
             child_record.lease = LeaseRecord::from_spec(&child_record.spec.to_spec()?, now_unix_ms);
             child_record.last_activity_unix_ms = now_unix_ms;
             let public_sandbox = child_record.to_public()?;
@@ -5929,6 +7163,720 @@ impl<S: ControlStore> ControlPlane<S> {
                 command: None,
                 replayed: false,
             })
+        })
+    }
+
+    /// Upserts a durable [`TemplateRecord`] into control state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when template id or spec is invalid,
+    /// or [`ControlError::Store`] on persistence failure.
+    pub fn upsert_template(
+        &mut self,
+        record: &TemplateRecord,
+    ) -> Result<TemplateRecord, ControlError> {
+        validate_template_id(&record.template_id)?;
+        if let Some(alias) = &record.alias {
+            validate_template_id(alias)?;
+        }
+        record.spec.validate()?;
+        self.mutate(|state| {
+            if let Some(existing) = state
+                .templates
+                .iter_mut()
+                .find(|t| t.tenant == record.tenant && t.template_id == record.template_id)
+            {
+                *existing = record.clone();
+            } else {
+                state.templates.push(record.clone());
+            }
+            Ok(record.clone())
+        })
+    }
+
+    /// Looks up a template by `(tenant, template_id_or_alias)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be loaded.
+    pub fn get_template(
+        &self,
+        tenant: &str,
+        id_or_alias: &str,
+    ) -> Result<Option<TemplateRecord>, ControlError> {
+        let state = self.store.load()?;
+        Ok(state.templates.into_iter().find(|t| {
+            t.tenant == tenant
+                && (t.template_id == id_or_alias || t.alias.as_deref() == Some(id_or_alias))
+        }))
+    }
+
+    /// Lists all templates, optionally filtered by tenant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be loaded.
+    pub fn list_templates(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<TemplateRecord>, ControlError> {
+        let state = self.store.load()?;
+        Ok(state
+            .templates
+            .into_iter()
+            .filter(|t| tenant.is_none_or(|want| t.tenant == want))
+            .collect())
+    }
+
+    /// Deletes a template by `(tenant, template_id_or_alias)` and returns the
+    /// removed record if it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be committed.
+    pub fn delete_template(
+        &mut self,
+        tenant: &str,
+        id_or_alias: &str,
+    ) -> Result<Option<TemplateRecord>, ControlError> {
+        self.mutate(|state| {
+            let pos = state.templates.iter().position(|t| {
+                t.tenant == tenant
+                    && (t.template_id == id_or_alias || t.alias.as_deref() == Some(id_or_alias))
+            });
+            Ok(pos.map(|idx| state.templates.remove(idx)))
+        })
+    }
+
+    /// Atomically claims up to `max_claims` `Pending` template builds belonging
+    /// to `pool` for `node_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be committed.
+    pub fn claim_pending_template_builds(
+        &mut self,
+        node_id: &str,
+        pool: &str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> Result<Vec<NodeTemplateBuildDispatch>, ControlError> {
+        let target_pool = normalize_pool_id(pool);
+        self.mutate(|state| {
+            let mut claimed = Vec::new();
+            for tmpl in &mut state.templates {
+                if claimed.len() >= max_claims {
+                    break;
+                }
+                if tmpl.status == TemplateStatus::Pending && tmpl.pool() == target_pool {
+                    tmpl.status = TemplateStatus::Building;
+                    tmpl.assigned_builder_node = Some(node_id.to_owned());
+                    tmpl.updated_unix_ms = now_unix_ms;
+                    claimed.push(NodeTemplateBuildDispatch {
+                        tenant: tmpl.tenant.clone(),
+                        template_id: tmpl.template_id.clone(),
+                        version: tmpl.version,
+                        spec: tmpl.spec.clone(),
+                    });
+                }
+            }
+            Ok(claimed)
+        })
+    }
+
+    /// Applies a worker [`TemplateBuildEvent`] onto the matching durable template.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when the template does not exist,
+    /// or [`ControlError::Store`] on persistence failure.
+    pub fn apply_template_build_event(
+        &mut self,
+        event: &TemplateBuildEvent,
+    ) -> Result<TemplateRecord, ControlError> {
+        self.mutate(|state| {
+            let tmpl = state
+                .templates
+                .iter_mut()
+                .find(|t| t.tenant == event.tenant && t.template_id == event.template_id)
+                .ok_or_else(|| {
+                    ControlError::InvalidSpec(format!(
+                        "template {}/{} not found",
+                        event.tenant, event.template_id
+                    ))
+                })?;
+            apply_template_build_event(tmpl, event);
+            Ok(tmpl.clone())
+        })
+    }
+
+    /// Upserts a durable [`CheckpointRecord`] into control state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when `checkpoint_id` is invalid,
+    /// or [`ControlError::Store`] on persistence failure.
+    pub fn upsert_checkpoint(
+        &mut self,
+        record: &CheckpointRecord,
+    ) -> Result<CheckpointRecord, ControlError> {
+        validate_checkpoint_id(&record.checkpoint_id)?;
+        self.mutate(|state| {
+            if let Some(existing) = state.checkpoints.iter_mut().find(|cp| {
+                cp.tenant == record.tenant
+                    && cp.sandbox == record.sandbox
+                    && cp.checkpoint_id == record.checkpoint_id
+            }) {
+                let created = existing.created_unix_ms.min(record.created_unix_ms);
+                *existing = record.clone();
+                existing.created_unix_ms = created;
+                Ok(existing.clone())
+            } else {
+                state.checkpoints.push(record.clone());
+                Ok(record.clone())
+            }
+        })
+    }
+
+    /// Lists tracked checkpoints filtered by optional `tenant` and `sandbox`,
+    /// ordered newest-first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be loaded.
+    pub fn list_checkpoints(
+        &self,
+        tenant: Option<&str>,
+        sandbox: Option<&str>,
+    ) -> Result<Vec<CheckpointRecord>, ControlError> {
+        let state = self.store.load()?;
+        let mut out: Vec<CheckpointRecord> = state
+            .checkpoints
+            .into_iter()
+            .filter(|cp| {
+                tenant.is_none_or(|t| cp.tenant == t) && sandbox.is_none_or(|s| cp.sandbox == s)
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.checkpoint_id.cmp(&b.checkpoint_id))
+        });
+        Ok(out)
+    }
+
+    /// Fetches one tracked checkpoint by `(tenant, sandbox, checkpoint_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be loaded.
+    pub fn get_checkpoint(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        let state = self.store.load()?;
+        Ok(state.checkpoints.into_iter().find(|cp| {
+            cp.tenant == tenant && cp.sandbox == sandbox && cp.checkpoint_id == checkpoint_id
+        }))
+    }
+
+    /// Marks a checkpoint `Deleting` after verifying fail-closed pin safety
+    /// (rejects if pinned by any active template, non-`Stopped` sandbox, or
+    /// in-flight `Restore` operation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`], [`ControlError::MissingCheckpoint`],
+    /// [`ControlError::InvalidNodeState`] (pinned), or [`ControlError::Store`].
+    pub fn request_delete_checkpoint(
+        &mut self,
+        tenant: &str,
+        sandbox: &str,
+        checkpoint_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<CheckpointRecord, ControlError> {
+        validate_checkpoint_id(checkpoint_id)?;
+        self.mutate(|state| {
+            check_checkpoint_delete_safety(state, sandbox, checkpoint_id)?;
+            let cp = state
+                .checkpoints
+                .iter_mut()
+                .find(|entry| {
+                    entry.tenant == tenant
+                        && entry.sandbox == sandbox
+                        && entry.checkpoint_id == checkpoint_id
+                })
+                .ok_or_else(|| {
+                    SandboxId::new(sandbox.to_owned())
+                        .ok()
+                        .and_then(|sb_id| SandboxKey::new(tenant, sb_id).ok())
+                        .map_or_else(
+                            || {
+                                ControlError::InvalidSpec(format!(
+                                    "checkpoint {tenant}/{sandbox}/{checkpoint_id} not found"
+                                ))
+                            },
+                            ControlError::MissingCheckpoint,
+                        )
+                })?;
+            cp.status = CheckpointStatus::Deleting;
+            cp.deleted_unix_ms = Some(now_unix_ms);
+            cp.error = None;
+            Ok(cp.clone())
+        })
+    }
+
+    /// Returns up to `max_items` checkpoints in `Deleting` status belonging to
+    /// `pool` so a worker node can remove their manifests and trigger GC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be loaded.
+    pub fn pending_checkpoint_deletes(
+        &self,
+        pool: &str,
+        max_items: usize,
+    ) -> Result<Vec<NodeCheckpointDeleteDispatch>, ControlError> {
+        let target_pool = normalize_pool_id(pool);
+        let state = self.store.load()?;
+        Ok(state
+            .checkpoints
+            .into_iter()
+            .filter(|cp| {
+                cp.status == CheckpointStatus::Deleting
+                    && normalize_pool_id(&cp.pool) == target_pool
+            })
+            .take(max_items)
+            .map(|cp| NodeCheckpointDeleteDispatch {
+                tenant: cp.tenant,
+                source_sandbox: cp.sandbox,
+                checkpoint_id: cp.checkpoint_id,
+                pool: cp.pool,
+            })
+            .collect())
+    }
+
+    /// Commits a worker [`CheckpointDeleteEvent`]: removes the `Deleting` record
+    /// when `event.deleted` is true (plus writes an audit event), or records the
+    /// worker error when deletion failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn apply_checkpoint_delete_event(
+        &mut self,
+        event: &CheckpointDeleteEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        self.mutate(|state| {
+            let Some(pos) = state.checkpoints.iter().position(|cp| {
+                cp.tenant == event.tenant
+                    && cp.sandbox == event.source_sandbox
+                    && cp.checkpoint_id == event.checkpoint_id
+            }) else {
+                return Ok(None);
+            };
+            if event.deleted {
+                let mut removed = state.checkpoints.remove(pos);
+                removed.deleted_unix_ms = Some(event.at_unix_ms);
+                removed.error = None;
+                state.next_sequence = state.next_sequence.saturating_add(1);
+                state.audit_events.push(AuditEvent {
+                    event_id: format!("audit-{}", state.next_sequence),
+                    at_unix_ms: event.at_unix_ms,
+                    tenant: event.tenant.clone(),
+                    sandbox: event.source_sandbox.clone(),
+                    action: "checkpoint.deleted".to_owned(),
+                    actor: event.node_id.clone(),
+                    operation_id: None,
+                    details: json!({
+                        "checkpoint_id": event.checkpoint_id,
+                        "gc_deleted_blobs": event.gc_deleted_blobs,
+                    }),
+                });
+                Ok(Some(removed))
+            } else {
+                let cp = &mut state.checkpoints[pos];
+                cp.error.clone_from(&event.error);
+                Ok(Some(cp.clone()))
+            }
+        })
+    }
+
+    /// Creates a new durable persistent volume for `(tenant, volume_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when the identifier or size is
+    /// invalid, or [`ControlError::InvalidNodeState`] when a volume with the
+    /// same `(tenant, volume_id)` already exists.
+    pub fn create_volume(&mut self, record: VolumeRecord) -> Result<VolumeRecord, ControlError> {
+        validate_volume_id(&record.volume_id)?;
+        validate_disk_size_mib(record.size_mib)?;
+        if !record.pool.trim().is_empty() {
+            validate_pool_name(&record.pool)?;
+        }
+        self.mutate(|state| {
+            if state
+                .volumes
+                .iter()
+                .any(|v| v.tenant == record.tenant && v.volume_id == record.volume_id)
+            {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "volume {} already exists",
+                    record.volume_id
+                )));
+            }
+            state.volumes.push(record.clone());
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: record.created_unix_ms,
+                tenant: record.tenant.clone(),
+                sandbox: record.volume_id.clone(),
+                action: "volume.created".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "volume_id": record.volume_id,
+                    "size_mib": record.size_mib,
+                    "pool": normalize_pool_id(&record.pool),
+                }),
+            });
+            Ok(record)
+        })
+    }
+
+    /// Fetches one durable volume by `(tenant, volume_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn get_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        let state = self.store.load()?;
+        Ok(state
+            .volumes
+            .into_iter()
+            .find(|v| v.tenant == tenant && v.volume_id == volume_id))
+    }
+
+    /// Lists durable volumes, optionally filtered to one tenant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn list_volumes(&self, tenant: Option<&str>) -> Result<Vec<VolumeRecord>, ControlError> {
+        let state = self.store.load()?;
+        let mut out: Vec<VolumeRecord> = state
+            .volumes
+            .into_iter()
+            .filter(|v| tenant.is_none_or(|t| v.tenant == t))
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.volume_id.cmp(&b.volume_id))
+        });
+        Ok(out)
+    }
+
+    /// Attaches a volume to a sandbox while enforcing pool alignment and
+    /// single-writer exclusivity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidNodeState`] when the volume is missing,
+    /// deleting, in another pool, or has a conflicting attachment.
+    pub fn attach_volume(
+        &mut self,
+        tenant: &str,
+        volume_id: &str,
+        attachment: VolumeAttachment,
+        sandbox_pool: &str,
+        now_unix_ms: u64,
+    ) -> Result<VolumeRecord, ControlError> {
+        validate_volume_id(volume_id)?;
+        self.mutate(|state| {
+            let Some(vol) = state
+                .volumes
+                .iter_mut()
+                .find(|v| v.tenant == tenant && v.volume_id == volume_id)
+            else {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "volume {volume_id} not found"
+                )));
+            };
+            check_volume_attach_allowed(
+                vol,
+                &attachment.sandbox,
+                attachment.read_only,
+                sandbox_pool,
+            )?;
+            if let Some(existing) = vol
+                .attachments
+                .iter_mut()
+                .find(|a| a.sandbox == attachment.sandbox)
+            {
+                *existing = attachment;
+            } else {
+                vol.attachments.push(attachment);
+            }
+            vol.status = VolumeStatus::Attached;
+            vol.updated_unix_ms = now_unix_ms;
+            Ok(vol.clone())
+        })
+    }
+
+    /// Detaches a sandbox from a volume and optionally records an updated
+    /// durable CAS `storage_digest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn detach_volume(
+        &mut self,
+        tenant: &str,
+        volume_id: &str,
+        sandbox: &str,
+        storage_digest: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        self.mutate(|state| {
+            let Some(vol) = state
+                .volumes
+                .iter_mut()
+                .find(|v| v.tenant == tenant && v.volume_id == volume_id)
+            else {
+                return Ok(None);
+            };
+            vol.attachments.retain(|a| a.sandbox != sandbox);
+            if let Some(digest) = storage_digest {
+                vol.storage_digest = Some(digest.to_owned());
+            }
+            if vol.attachments.is_empty() && vol.status == VolumeStatus::Attached {
+                vol.status = VolumeStatus::Available;
+            }
+            vol.updated_unix_ms = now_unix_ms;
+            Ok(Some(vol.clone()))
+        })
+    }
+
+    /// Requests deletion of an unattached volume. Fails closed if any active
+    /// sandbox or attachment still pins the volume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidNodeState`] when missing or still attached.
+    pub fn request_delete_volume(
+        &mut self,
+        tenant: &str,
+        volume_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<VolumeRecord, ControlError> {
+        validate_volume_id(volume_id)?;
+        self.mutate(|state| {
+            let Some(pos) = state
+                .volumes
+                .iter()
+                .position(|v| v.tenant == tenant && v.volume_id == volume_id)
+            else {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "volume {volume_id} not found"
+                )));
+            };
+            let candidate = state.volumes[pos].clone();
+            check_volume_delete_safety(&candidate, state)?;
+            let vol = &mut state.volumes[pos];
+            vol.status = VolumeStatus::Deleting;
+            vol.updated_unix_ms = now_unix_ms;
+            vol.error = None;
+            Ok(vol.clone())
+        })
+    }
+
+    /// Lists `Deleting` volumes matching `pool` for worker cleanup dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn pending_volume_deletes(
+        &self,
+        pool: &str,
+        max_items: usize,
+    ) -> Result<Vec<NodeVolumeDeleteDispatch>, ControlError> {
+        let target_pool = normalize_pool_id(pool);
+        let state = self.store.load()?;
+        Ok(state
+            .volumes
+            .into_iter()
+            .filter(|v| {
+                v.status == VolumeStatus::Deleting && normalize_pool_id(&v.pool) == target_pool
+            })
+            .take(max_items)
+            .map(|v| NodeVolumeDeleteDispatch {
+                tenant: v.tenant,
+                volume_id: v.volume_id,
+                pool: v.pool,
+                storage_digest: v.storage_digest,
+            })
+            .collect())
+    }
+
+    /// Commits a worker [`VolumeSyncEvent`]: updates `storage_digest` on volume
+    /// sync, or removes the `Deleting` volume record when `event.deleted` is true.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn apply_volume_event(
+        &mut self,
+        event: &VolumeSyncEvent,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        self.mutate(|state| {
+            let Some(pos) = state
+                .volumes
+                .iter()
+                .position(|v| v.tenant == event.tenant && v.volume_id == event.volume_id)
+            else {
+                return Ok(None);
+            };
+            if event.deleted {
+                let mut removed = state.volumes.remove(pos);
+                removed.updated_unix_ms = event.at_unix_ms;
+                removed.error = None;
+                state.next_sequence = state.next_sequence.saturating_add(1);
+                state.audit_events.push(AuditEvent {
+                    event_id: format!("audit-{}", state.next_sequence),
+                    at_unix_ms: event.at_unix_ms,
+                    tenant: event.tenant.clone(),
+                    sandbox: event.volume_id.clone(),
+                    action: "volume.deleted".to_owned(),
+                    actor: event.node_id.clone(),
+                    operation_id: None,
+                    details: json!({
+                        "volume_id": event.volume_id,
+                    }),
+                });
+                Ok(Some(removed))
+            } else {
+                let vol = &mut state.volumes[pos];
+                if let Some(digest) = &event.storage_digest {
+                    vol.storage_digest = Some(digest.clone());
+                }
+                if let Some(err) = &event.error {
+                    vol.error = Some(err.clone());
+                } else {
+                    vol.error = None;
+                }
+                vol.updated_unix_ms = event.at_unix_ms;
+                Ok(Some(vol.clone()))
+            }
+        })
+    }
+
+    /// Creates a new scoped API key record (hash-only) and appends an audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation failure, duplicate `key_id`, or store error.
+    pub fn create_api_key(&mut self, record: ApiKeyRecord) -> Result<ApiKeyRecord, ControlError> {
+        validate_api_key_record(&record)?;
+        self.mutate(|state| {
+            if state.api_keys.iter().any(|k| k.key_id == record.key_id) {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "api key {} already exists",
+                    record.key_id
+                )));
+            }
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: record.created_unix_ms,
+                tenant: record.tenant.clone(),
+                sandbox: record.key_id.clone(),
+                action: "api_key.created".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "key_id": record.key_id,
+                    "role": record.role.as_str(),
+                    "tenant": record.tenant,
+                }),
+            });
+            state.api_keys.push(record.clone());
+            Ok(record)
+        })
+    }
+
+    /// Looks up one persisted API key record by `key_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if loading state fails.
+    pub fn get_api_key(&self, key_id: &str) -> Result<Option<ApiKeyRecord>, ControlError> {
+        let state = self.store.load()?;
+        Ok(state.api_keys.into_iter().find(|k| k.key_id == key_id))
+    }
+
+    /// Lists persisted API keys, optionally filtered by `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if loading state fails.
+    pub fn list_api_keys(&self, tenant: Option<&str>) -> Result<Vec<ApiKeyRecord>, ControlError> {
+        let state = self.store.load()?;
+        let mut list: Vec<ApiKeyRecord> = state
+            .api_keys
+            .into_iter()
+            .filter(|k| tenant.is_none_or(|t| k.tenant == t))
+            .collect();
+        list.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.key_id.cmp(&b.key_id))
+        });
+        Ok(list)
+    }
+
+    /// Revokes and removes a persisted API key by `key_id` and appends an audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or store error.
+    pub fn revoke_api_key(
+        &mut self,
+        key_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<Option<ApiKeyRecord>, ControlError> {
+        validate_api_key_id(key_id)?;
+        self.mutate(|state| {
+            let Some(pos) = state.api_keys.iter().position(|k| k.key_id == key_id) else {
+                return Ok(None);
+            };
+            let mut removed = state.api_keys.remove(pos);
+            removed.revoked = true;
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: now_unix_ms,
+                tenant: removed.tenant.clone(),
+                sandbox: removed.key_id.clone(),
+                action: "api_key.revoked".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "key_id": removed.key_id,
+                    "role": removed.role.as_str(),
+                    "tenant": removed.tenant,
+                }),
+            });
+            Ok(Some(removed))
         })
     }
 
@@ -6325,6 +8273,18 @@ impl<S: ControlStore> ControlPlane<S> {
             .map(|node| node.id.clone())
             .collect();
         preempting_nodes.sort();
+        let mut draining_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.lifecycle_state == NodeLifecycleState::Draining)
+            .map(|node| node.id.clone())
+            .collect();
+        draining_nodes.sort();
+        let mut drained_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.lifecycle_state == NodeLifecycleState::Drained)
+            .map(|node| node.id.clone())
+            .collect();
+        drained_nodes.sort();
 
         Ok(RebalanceExecutionReport {
             planned,
@@ -6332,7 +8292,410 @@ impl<S: ControlStore> ControlPlane<S> {
             restored_operations,
             overcommitted_nodes,
             preempting_nodes,
+            draining_nodes,
+            drained_nodes,
         })
+    }
+
+    /// Transitions a worker node's native release/maintenance lifecycle state
+    /// (`Active -> Cordoned -> Draining -> Drained -> Retired`) and persists an
+    /// audit record (ADR-012).
+    ///
+    /// If transitioning to `Draining` while the node already has zero active
+    /// sandboxes, the node transitions directly to `Drained`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NodeNotFound`] if the node is unknown or
+    /// [`ControlError::Store`] on persistence failure.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn set_node_lifecycle_state(
+        &mut self,
+        node: &NodeId,
+        requested_state: NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> Result<NodeCapacityView, ControlError> {
+        let mut updated_view: Option<NodeCapacityView> = None;
+        self.mutate(|state| {
+            let active_on_node = state
+                .sandboxes
+                .iter()
+                .filter(|sb| {
+                    sb.assigned_node.as_deref() == Some(node.as_str())
+                        && matches!(
+                            sb.observed,
+                            SandboxStateWire::Creating | SandboxStateWire::Running
+                        )
+                })
+                .count();
+            let effective_state =
+                if requested_state == NodeLifecycleState::Draining && active_on_node == 0 {
+                    NodeLifecycleState::Drained
+                } else {
+                    requested_state
+                };
+            let Some(entry) = state.nodes.iter_mut().find(|n| n.id == node.0) else {
+                return Err(ControlError::NodeNotFound(node.clone()));
+            };
+            entry.lifecycle_state = effective_state;
+            if effective_state == NodeLifecycleState::Active {
+                entry.drain_reason = None;
+                entry.drain_deadline_unix_ms = None;
+            } else {
+                if reason.is_some() {
+                    entry.drain_reason.clone_from(&reason);
+                }
+                if deadline_unix_ms.is_some() {
+                    entry.drain_deadline_unix_ms = deadline_unix_ms;
+                }
+            }
+            let action = format!("node.{}", effective_state.as_str());
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: now_unix_ms,
+                tenant: "_system".to_owned(),
+                sandbox: node.as_str().to_owned(),
+                action,
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "node_id": node.as_str(),
+                    "lifecycle_state": effective_state.as_str(),
+                    "reason": reason,
+                    "drain_deadline_unix_ms": deadline_unix_ms,
+                    "active_sandboxes": active_on_node,
+                }),
+            });
+            updated_view = state.node_capacities().into_iter().find(|v| v.id == node.0);
+            Ok(())
+        })?;
+        updated_view.ok_or_else(|| ControlError::NodeNotFound(node.clone()))
+    }
+
+    /// Atomically commits a fenced emergency preemption checkpoint uploaded by
+    /// a shutting-down worker during `SIGTERM` / Spot preemption (ADR-012).
+    ///
+    /// Validates monotonic `(generation, fence_token)` fencing, records the
+    /// checkpoint in `sandbox.checkpoint` and the durable checkpoint catalog,
+    /// clears `assigned_node` so edge auto-resume or scheduler can restore on
+    /// any compatible healthy node, and appends an audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NotFound`] if the sandbox does not exist or
+    /// [`ControlError::StaleFence`] if `(generation, fence_token)` does not match.
+    pub fn apply_emergency_checkpoint(
+        &mut self,
+        report: &EmergencyCheckpointReport,
+    ) -> Result<SandboxRecord, ControlError> {
+        let key = SandboxKey::new(
+            report.tenant.clone(),
+            SandboxId::new(report.sandbox.clone())
+                .map_err(|e| ControlError::InvalidIdentity(e.to_string()))?,
+        )?;
+        let mut out: Option<SandboxRecord> = None;
+        self.mutate(|state| {
+            let Some(sb) = state
+                .sandboxes
+                .iter_mut()
+                .find(|s| s.tenant == key.tenant && s.sandbox == key.sandbox.as_str())
+            else {
+                return Err(ControlError::NotFound(key.clone()));
+            };
+            if sb.runtime_generation != report.generation || sb.fence_token != report.fence_token {
+                return Err(ControlError::StaleFence {
+                    expected_generation: sb.runtime_generation,
+                    expected_fence: sb.fence_token,
+                });
+            }
+            sb.desired = DesiredState::Paused;
+            sb.observed = SandboxStateWire::Paused;
+            sb.checkpoint = Some(report.checkpoint.clone());
+            sb.assigned_node = None;
+            sb.pending_assignment = false;
+            if let Some(compat) = report.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
+                sb.policy.required_compat_class = Some(compat.to_owned());
+            }
+            sb.revision = sb.revision.saturating_add(1);
+            sb.last_activity_unix_ms = report.at_unix_ms;
+            let pool = sb.pool_id().to_owned();
+            let compat_id = report
+                .compat_class_id
+                .clone()
+                .or_else(|| sb.policy.required_compat_class.clone());
+            let public = sb.to_public()?;
+            if let Some(existing) = state.checkpoints.iter_mut().find(|c| {
+                c.tenant == key.tenant
+                    && c.sandbox == report.checkpoint.source_sandbox
+                    && c.checkpoint_id == report.checkpoint.checkpoint_id
+            }) {
+                existing.status = CheckpointStatus::Active;
+                existing.compat_class_id = compat_id;
+                existing.deleted_unix_ms = None;
+                existing.error = None;
+            } else {
+                state.checkpoints.push(CheckpointRecord {
+                    tenant: key.tenant.clone(),
+                    sandbox: report.checkpoint.source_sandbox.clone(),
+                    checkpoint_id: report.checkpoint.checkpoint_id.clone(),
+                    status: CheckpointStatus::Active,
+                    pool,
+                    node_id: Some(report.node_id.clone()),
+                    storage_bytes: None,
+                    compat_class_id: compat_id,
+                    created_unix_ms: report.at_unix_ms,
+                    deleted_unix_ms: None,
+                    error: None,
+                });
+            }
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: report.at_unix_ms,
+                tenant: key.tenant.clone(),
+                sandbox: key.sandbox.as_str().to_owned(),
+                action: "sandbox.emergency_checkpoint".to_owned(),
+                actor: report.node_id.clone(),
+                operation_id: None,
+                details: json!({
+                    "node_id": report.node_id,
+                    "generation": report.generation,
+                    "fence_token": report.fence_token,
+                    "checkpoint_id": report.checkpoint.checkpoint_id,
+                    "compat_class_id": report.compat_class_id,
+                }),
+            });
+            out = Some(public);
+            Ok(())
+        })?;
+        out.ok_or(ControlError::NotFound(key))
+    }
+
+    /// Registers an immutable release manifest (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on invalid manifest or conflicting duplicate.
+    pub fn register_release(
+        &mut self,
+        manifest: &ReleaseManifest,
+    ) -> Result<ReleaseManifest, ControlError> {
+        manifest.validate()?;
+        let mut out: Option<ReleaseManifest> = None;
+        self.mutate(|state| {
+            if let Some(existing) = state
+                .releases
+                .iter()
+                .find(|r| r.release_id == manifest.release_id)
+            {
+                if existing == manifest {
+                    out = Some(existing.clone());
+                    return Ok(());
+                }
+                return Err(ControlError::InvalidSpec(format!(
+                    "release_id {:?} already registered with a different immutable manifest",
+                    manifest.release_id
+                )));
+            }
+            state.releases.push(manifest.clone());
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: manifest.created_unix_ms,
+                tenant: "_system".to_owned(),
+                sandbox: manifest.release_id.clone(),
+                action: "release.registered".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "release_id": manifest.release_id,
+                    "git_sha": manifest.git_sha,
+                    "compat_class_id": manifest.runtime_compat.compat_class_id,
+                }),
+            });
+            out = Some(manifest.clone());
+            Ok(())
+        })?;
+        Ok(out.unwrap_or_else(|| manifest.clone()))
+    }
+
+    /// Fetches one registered release manifest by `release_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn get_release(&self, release_id: &str) -> Result<Option<ReleaseManifest>, ControlError> {
+        let state = self.state()?;
+        Ok(state
+            .releases
+            .into_iter()
+            .find(|r| r.release_id == release_id))
+    }
+
+    /// Lists all registered release manifests newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn list_releases(&self) -> Result<Vec<ReleaseManifest>, ControlError> {
+        let mut out = self.state()?.releases;
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.release_id.cmp(&b.release_id))
+        });
+        Ok(out)
+    }
+
+    /// Creates a new native rollout record (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on missing release, duplicate id, or active pool rollout.
+    pub fn create_rollout(
+        &mut self,
+        rollout: &RolloutRecord,
+    ) -> Result<RolloutRecord, ControlError> {
+        let norm_pool = normalize_pool_id(&rollout.pool).to_owned();
+        self.mutate(|state| {
+            if !state
+                .releases
+                .iter()
+                .any(|r| r.release_id == rollout.target_release_id)
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "target release {:?} is not registered",
+                    rollout.target_release_id
+                )));
+            }
+            if state
+                .rollouts
+                .iter()
+                .any(|r| r.rollout_id == rollout.rollout_id)
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "rollout_id {:?} already exists",
+                    rollout.rollout_id
+                )));
+            }
+            if state
+                .rollouts
+                .iter()
+                .any(|r| normalize_pool_id(&r.pool) == norm_pool && !r.status.is_terminal())
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "pool {norm_pool:?} already has an active non-terminal rollout"
+                )));
+            }
+            state.rollouts.push(rollout.clone());
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: rollout.created_unix_ms,
+                tenant: "_system".to_owned(),
+                sandbox: rollout.rollout_id.clone(),
+                action: "rollout.created".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "rollout_id": rollout.rollout_id,
+                    "pool": norm_pool,
+                    "from_release_id": rollout.from_release_id,
+                    "target_release_id": rollout.target_release_id,
+                    "effective_strategy": rollout.effective_strategy.as_str(),
+                }),
+            });
+            Ok(())
+        })?;
+        Ok(rollout.clone())
+    }
+
+    /// Fetches one rollout record by `rollout_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn get_rollout(&self, rollout_id: &str) -> Result<Option<RolloutRecord>, ControlError> {
+        let state = self.state()?;
+        Ok(state
+            .rollouts
+            .into_iter()
+            .find(|r| r.rollout_id == rollout_id))
+    }
+
+    /// Lists rollout records, optionally filtered by `pool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn list_rollouts(&self, pool: Option<&str>) -> Result<Vec<RolloutRecord>, ControlError> {
+        let target_pool = pool.map(normalize_pool_id);
+        let mut out: Vec<RolloutRecord> = self
+            .state()?
+            .rollouts
+            .into_iter()
+            .filter(|r| target_pool.is_none_or(|p| normalize_pool_id(&r.pool) == p))
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.rollout_id.cmp(&b.rollout_id))
+        });
+        Ok(out)
+    }
+
+    /// Persists an updated rollout record and appends an audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when the rollout does not exist.
+    pub fn update_rollout(
+        &mut self,
+        rollout: &RolloutRecord,
+    ) -> Result<RolloutRecord, ControlError> {
+        self.mutate(|state| {
+            let Some(existing) = state
+                .rollouts
+                .iter_mut()
+                .find(|r| r.rollout_id == rollout.rollout_id)
+            else {
+                return Err(ControlError::InvalidSpec(format!(
+                    "rollout {:?} not found",
+                    rollout.rollout_id
+                )));
+            };
+            *existing = rollout.clone();
+            let action = if rollout.status == RolloutStatus::RolledBack {
+                "rollout.rolled_back"
+            } else if rollout.status == RolloutStatus::Succeeded {
+                "rollout.succeeded"
+            } else {
+                "rollout.updated"
+            };
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: rollout.updated_unix_ms,
+                tenant: "_system".to_owned(),
+                sandbox: rollout.rollout_id.clone(),
+                action: action.to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "rollout_id": rollout.rollout_id,
+                    "pool": rollout.pool,
+                    "phase": rollout.phase.as_str(),
+                    "status": rollout.status.as_str(),
+                    "current_wave_index": rollout.current_wave_index,
+                    "rollback_reason": rollout.rollback_reason,
+                }),
+            });
+            Ok(())
+        })?;
+        Ok(rollout.clone())
     }
 
     /// Marks an unassigned `Creating` sandbox as durably queued for automatic
@@ -6383,7 +8746,7 @@ impl<S: ControlStore> ControlPlane<S> {
         max_heartbeat_age_ms: u64,
     ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
         let mut assigned = Vec::new();
-        let mut pending: Vec<(String, String, u8, u32, u64, String)> = self
+        let mut pending: Vec<PendingAssignmentCandidate> = self
             .state()?
             .sandboxes
             .into_iter()
@@ -6395,38 +8758,48 @@ impl<S: ControlStore> ControlPlane<S> {
             })
             .map(|sb| {
                 let pool = sb.pool_id().to_owned();
-                (
-                    sb.tenant,
-                    sb.sandbox,
-                    sb.spec.vcpu_count,
-                    sb.spec.memory_mib,
-                    sb.revision,
+                let preferred_artifacts = sandbox_preferred_artifacts(&sb, None, None);
+                PendingAssignmentCandidate {
+                    tenant: sb.tenant,
+                    sandbox: sb.sandbox,
+                    vcpu_count: sb.spec.vcpu_count,
+                    memory_mib: sb.spec.memory_mib,
+                    revision: sb.revision,
                     pool,
-                )
+                    preferred_artifacts,
+                }
             })
             .collect();
-        pending.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        pending.sort_by(|left, right| {
+            left.tenant
+                .cmp(&right.tenant)
+                .then_with(|| left.sandbox.cmp(&right.sandbox))
+        });
 
-        for (tenant, sandbox, vcpu_count, memory_mib, revision, pool) in pending {
+        for candidate in pending {
             let state = self.state()?;
-            let Some(target) = state.select_node_for_spec_with_strategy_in_pool(
-                u32::from(vcpu_count),
-                u64::from(memory_mib),
+            let Some(target) = state.select_node_for_spec_with_affinity_in_pool(
+                u32::from(candidate.vcpu_count),
+                u64::from(candidate.memory_mib),
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
-                Some(pool.as_str()),
+                Some(candidate.pool.as_str()),
+                &candidate.preferred_artifacts,
             ) else {
                 continue;
             };
             let key = SandboxKey::new(
-                tenant,
-                SandboxId::new(sandbox.clone())
+                candidate.tenant,
+                SandboxId::new(candidate.sandbox.clone())
                     .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
             )?;
             let node_id = NodeId::new(target.id)?;
-            let idem = IdempotencyKey::new(format!("auto-claim-{sandbox}-r{revision}"))?;
-            match self.assign_node(&key, &node_id, revision, idem) {
+            let idem = IdempotencyKey::new(format!(
+                "auto-claim-{}-r{}",
+                candidate.sandbox, candidate.revision
+            ))?;
+            match self.assign_node(&key, &node_id, candidate.revision, idem) {
                 Ok(cmd) => assigned.push((node_id, cmd)),
                 Err(ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_)) => {}
                 Err(error) => return Err(error),
@@ -6962,6 +9335,7 @@ mod tests {
                 ..MountSpec::default()
             }],
             secrets: Vec::new(),
+            ..SandboxPolicy::default()
         };
         let created = plane
             .create_with_policy(
@@ -7861,6 +10235,55 @@ mod tests {
         assert!(!legacy_reencoded.contains("allowed_hosts"));
         assert!(!legacy_reencoded.contains("blocked_hosts"));
         assert!(!legacy_reencoded.contains("allow_private_ips"));
+        assert!(!legacy_reencoded.contains("\"mode\""));
+        assert!(!legacy.uses_tap_networking());
+
+        // Tap mode & L3 CIDR rule validation (including injection rejection).
+        let mut tap_policy = SandboxPolicy::default();
+        tap_policy.network.mode = NetworkMode::Tap;
+        tap_policy.network.rules = vec![
+            NetworkRule {
+                direction: NetworkDirection::Egress,
+                action: NetworkAction::Allow,
+                cidr: "140.82.112.0/20".to_owned(),
+                port_start: 22,
+                port_end: 22,
+                protocol: "tcp".to_owned(),
+            },
+            NetworkRule {
+                direction: NetworkDirection::Egress,
+                action: NetworkAction::Allow,
+                cidr: "2001:db8::/32".to_owned(),
+                port_start: 0,
+                port_end: 0,
+                protocol: "icmpv6".to_owned(),
+            },
+        ];
+        assert!(tap_policy.network.uses_tap_networking());
+        tap_policy.validate().expect("valid tap network policy");
+
+        for (bad_cidr, bad_proto, p_start, p_end) in [
+            ("not-an-ip/24", "tcp", 443, 443),
+            ("1.2.3.4/33", "tcp", 443, 443),
+            ("1.2.3.4/24; drop", "tcp", 443, 443),
+            ("1.2.3.4/32", "gre", 0, 0),
+            ("1.2.3.4/32", "icmp", 80, 80),
+            ("1.2.3.4/32", "tcp", 443, 80),
+        ] {
+            let mut bad_p = SandboxPolicy::default();
+            bad_p.network.rules = vec![NetworkRule {
+                direction: NetworkDirection::Egress,
+                action: NetworkAction::Allow,
+                cidr: bad_cidr.to_owned(),
+                port_start: p_start,
+                port_end: p_end,
+                protocol: bad_proto.to_owned(),
+            }];
+            assert!(
+                bad_p.validate().is_err(),
+                "expected invalid network rule ({bad_cidr}, {bad_proto}, {p_start}..={p_end}) to fail"
+            );
+        }
 
         for bad in [
             "",
@@ -8020,6 +10443,7 @@ mod tests {
             kind: MountKind::Memory,
             write_mode: MountWriteMode::ReadWrite,
             hide_paths: Vec::new(),
+            ..MountSpec::default()
         });
         policy.mounts.push(MountSpec {
             name: "repo".into(),
@@ -8029,6 +10453,7 @@ mod tests {
             kind: MountKind::Shadow,
             write_mode: MountWriteMode::Ephemeral,
             hide_paths: vec![".env".into(), "secrets/prod.key".into()],
+            ..MountSpec::default()
         });
         policy.validate().expect("memory and shadow mounts valid");
 
@@ -8046,6 +10471,7 @@ mod tests {
             kind: MountKind::Shadow,
             write_mode: MountWriteMode::Ephemeral,
             hide_paths: Vec::new(),
+            ..MountSpec::default()
         });
         assert!(bad_shadow.validate().is_err());
 
@@ -8059,6 +10485,7 @@ mod tests {
             kind: MountKind::Shadow,
             write_mode: MountWriteMode::ReadOnly,
             hide_paths: vec!["../escape".into()],
+            ..MountSpec::default()
         });
         assert!(bad_hide.validate().is_err());
 
@@ -9452,5 +11879,171 @@ mod tests {
         // Stale heartbeat (t=70_000, age=67s > 60s): dead node's ingress no longer blocks autopause.
         let ap2 = plane.reconcile_autopause(70_000).expect("ap2");
         assert_eq!(ap2.len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn soft_cache_affinity_prefers_warm_nodes_within_comfort_and_spills_safely() {
+        let mut control = ControlPlane::new(MemoryStore::default());
+        let cp_key = format_checkpoint_affinity_key("tmpl-py-v1", "golden-v1");
+        let cas_digest = "a".repeat(64);
+        let cas_key = format_cas_affinity_key(&format!("cas://{cas_digest}")).expect("cas key");
+
+        // node-cold: emptiest (8C/16G, 10% RAM), no cached template
+        // node-cas: 4C/8G, 30% RAM, caches base CAS rootfs only
+        // node-golden: 4C/8G (6C/12G sponge), 40% RAM, caches exact Golden Snapshot
+        // node-wrong-pool: caches exact Golden Snapshot in a different pool
+        control
+            .heartbeat_with_metrics(
+                NodeId::new("node-cold").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    host_memory_used_pct: 10,
+                    pool: "gcp-us".to_owned(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb cold");
+        control
+            .heartbeat_with_metrics(
+                NodeId::new("node-cas").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8_192,
+                    physical_cpu: 4,
+                    physical_memory_mib: 8_192,
+                    host_memory_used_pct: 30,
+                    pool: "gcp-us".to_owned(),
+                    cached_artifacts: vec![cas_key.clone()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb cas");
+        control
+            .heartbeat_with_metrics(
+                NodeId::new("node-golden").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 6,
+                    capacity_memory_mib: 12_288,
+                    physical_cpu: 4,
+                    physical_memory_mib: 8_192,
+                    host_memory_used_pct: 40,
+                    pool: "gcp-us".to_owned(),
+                    cached_artifacts: vec![cp_key.clone(), cas_key.clone()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb golden");
+        control
+            .heartbeat_with_metrics(
+                NodeId::new("node-wrong-pool").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    host_memory_used_pct: 5,
+                    pool: "eu-west".to_owned(),
+                    cached_artifacts: vec![cp_key.clone(), cas_key.clone()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb wrong pool");
+
+        let state = control.state().expect("state");
+        let preferred = vec![cp_key.clone(), cas_key.clone()];
+
+        // 1) Inside 1:1 comfort zone, exact checkpoint affinity beats cas-only and cold
+        //    under BOTH LeastLoaded and MostLoaded, while strictly honoring pool isolation.
+        for strategy in [
+            SchedulerStrategy::LeastLoaded,
+            SchedulerStrategy::MostLoaded,
+        ] {
+            let picked = state
+                .select_node_for_spec_with_affinity_in_pool(
+                    2,
+                    2_048,
+                    1_500,
+                    60_000,
+                    strategy,
+                    Some("gcp-us"),
+                    &preferred,
+                )
+                .expect("picked");
+            assert_eq!(picked.id, "node-golden", "strategy={strategy:?}");
+        }
+
+        // 2) Fill node-golden's 1:1 physical comfort zone (4 vCPU allocated -> 0 physical left,
+        //    only 2 vCPU sponge left). Next 2-vCPU placement MUST spill to comfort-zone node-cas
+        //    instead of pushing node-golden into overcommit!
+        let fill_key = SandboxKey::new("t1", SandboxId::new("sb-fill").expect("id")).expect("key");
+        let fill_policy = SandboxPolicy {
+            pool: "gcp-us".to_owned(),
+            ..SandboxPolicy::default()
+        };
+        let created = control
+            .create_with_policy(
+                CreateRequest {
+                    key: fill_key.clone(),
+                    spec: SandboxSpec {
+                        image_ref: format!("cas://{cas_digest}"),
+                        vcpu_count: 4,
+                        memory_mib: 4_096,
+                        hard_ttl: None,
+                        lease_ttl: Some(Duration::from_secs(60)),
+                        renewal_window: Duration::from_secs(10),
+                    },
+                    idempotency_key: IdempotencyKey::new("fill-create").expect("idem"),
+                    now_unix_ms: 1_500,
+                },
+                fill_policy,
+            )
+            .expect("create fill");
+        control
+            .assign_node(
+                &fill_key,
+                &NodeId::new("node-golden").expect("node"),
+                created.sandbox.revision,
+                IdempotencyKey::new("fill-assign").expect("idem"),
+            )
+            .expect("assign fill");
+
+        let state_after_fill = control.state().expect("state after fill");
+        let spilled = state_after_fill
+            .select_node_for_spec_with_affinity_in_pool(
+                2,
+                2_048,
+                1_600,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                Some("gcp-us"),
+                &preferred,
+            )
+            .expect("spilled");
+        assert_eq!(
+            spilled.id, "node-cas",
+            "soft affinity must never push warm node into overcommit while a comfort-zone node fits"
+        );
+
+        // 3) Requesting 6 vCPU (fits only node-cold in comfort zone) cleanly picks node-cold.
+        let big = state_after_fill
+            .select_node_for_spec_with_affinity_in_pool(
+                6,
+                4_096,
+                1_600,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                Some("gcp-us"),
+                &preferred,
+            )
+            .expect("big");
+        assert_eq!(big.id, "node-cold");
     }
 }

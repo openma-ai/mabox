@@ -636,8 +636,10 @@ fn profile_trimming_dispatches_per_workload_vmm_and_golden_snapshot() {
         boot_args: None,
         default_vcpu_count: 1,
         default_memory_mib: 256,
+        default_disk_size_mib: None,
         max_vcpu_count: Some(4),
         max_memory_mib: Some(2048),
+        max_disk_size_mib: None,
         default_hard_ttl_ms: None,
         default_autopause_idle_ttl_ms: None,
         track_dirty_pages: true,
@@ -955,8 +957,10 @@ fn chaos_corrupted_blob_and_missing_golden_fail_closed() {
         boot_args: None,
         default_vcpu_count: 1,
         default_memory_mib: 256,
+        default_disk_size_mib: None,
         max_vcpu_count: None,
         max_memory_mib: None,
+        max_disk_size_mib: None,
         default_hard_ttl_ms: None,
         default_autopause_idle_ttl_ms: None,
         track_dirty_pages: true,
@@ -1442,6 +1446,7 @@ fn vsock_egress_proxy_secret_injection_and_exfil_oracle() {
             blocked_hosts: vec!["blocked.allowed.test".to_owned()],
             allow_private_ips: true,
             rules: Vec::new(),
+            ..NetworkPolicy::default()
         },
         secrets: vec![SecretBinding {
             env_name: "OPENAI_API_KEY".to_owned(),
@@ -3460,6 +3465,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 pool: "gcp-us".to_owned(),
                 active_ingress_sandboxes: Vec::new(),
                 recent_activity_sandboxes: Vec::new(),
+                ..NodeHeartbeatMetrics::default()
             },
             1_000,
         )
@@ -3478,6 +3484,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 pool: "gcp-us".to_owned(),
                 active_ingress_sandboxes: Vec::new(),
                 recent_activity_sandboxes: Vec::new(),
+                ..NodeHeartbeatMetrics::default()
             },
             1_000,
         )
@@ -3496,6 +3503,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 pool: "hetzner-eu".to_owned(),
                 active_ingress_sandboxes: Vec::new(),
                 recent_activity_sandboxes: Vec::new(),
+                ..NodeHeartbeatMetrics::default()
             },
             1_000,
         )
@@ -4006,6 +4014,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                     pool: "gcp-us".to_owned(),
                     active_ingress_sandboxes: active_live,
                     recent_activity_sandboxes: Vec::new(),
+                    ..NodeHeartbeatMetrics::default()
                 },
                 10_000,
             )
@@ -4065,6 +4074,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                     pool: "gcp-us".to_owned(),
                     active_ingress_sandboxes: Vec::new(),
                     recent_activity_sandboxes: Vec::new(),
+                    ..NodeHeartbeatMetrics::default()
                 },
                 21_000,
             )

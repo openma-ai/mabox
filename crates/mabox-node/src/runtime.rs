@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
-use mabox_control::SandboxPolicy;
+use mabox_control::{SandboxPolicy, TemplateSpec};
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_storage::GcReport;
 use mabox_uffd::is_supported as uffd_is_supported;
@@ -34,9 +34,9 @@ use super::{
     FirecrackerRuntime, FirecrackerRuntimeError, GuestExecResult, HostCapabilities, HostMemoryInfo,
     InMemoryRuntime, InMemoryRuntimeError, LazyMemoryCapabilities, LinuxNamespaceCapabilities,
     LinuxNamespaceError, LinuxNamespaceRuntime, RuntimeControl, SandboxTelemetrySnapshot,
-    VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError, probe_apple_vz_capabilities,
-    probe_container_capabilities, probe_host_capabilities, probe_lazy_memory_capabilities,
-    probe_linux_namespace_capabilities, probe_wsl_capabilities,
+    TemplateBuildOutcome, VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError,
+    probe_apple_vz_capabilities, probe_container_capabilities, probe_host_capabilities,
+    probe_lazy_memory_capabilities, probe_linux_namespace_capabilities, probe_wsl_capabilities,
 };
 
 /// Active execution backend selected for a node or local dev server.
@@ -651,7 +651,38 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => Some(runtime.storage().clone()),
             Self::AppleVz(runtime) => Some(runtime.storage().clone()),
             Self::LinuxNamespace(runtime) => Some(runtime.storage().clone()),
-            Self::Wsl(_) | Self::Container(_) | Self::InMemory(_) => None,
+            Self::Wsl(runtime) => Some(runtime.storage().clone()),
+            Self::Container(_) | Self::InMemory(_) => None,
+        }
+    }
+
+    /// Returns the backing `LayerStore` root directory for lock-free
+    /// cache-affinity scanning when the backend uses CAS storage.
+    #[must_use]
+    pub fn storage_root(&self) -> Option<PathBuf> {
+        match self {
+            Self::Firecracker(runtime) => Some(runtime.storage().root().to_path_buf()),
+            Self::AppleVz(runtime) => Some(runtime.storage().root().to_path_buf()),
+            Self::LinuxNamespace(runtime) => Some(runtime.storage().root().to_path_buf()),
+            Self::Wsl(runtime) => Some(runtime.storage().root().to_path_buf()),
+            Self::Container(_) | Self::InMemory(_) => None,
+        }
+    }
+
+    /// Returns the local hardware checkpoint directory when running on `AppleVz`.
+    #[must_use]
+    pub fn vz_checkpoints_root(&self) -> Option<PathBuf> {
+        match self {
+            Self::AppleVz(runtime) => runtime
+                .storage()
+                .root()
+                .parent()
+                .map(|work_dir| work_dir.join("checkpoints")),
+            Self::Firecracker(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
         }
     }
 
@@ -677,6 +708,91 @@ impl ManagedRuntime {
         }
     }
 
+    /// Removes one durable checkpoint from the active backend and runs an
+    /// immediate best-effort GC pass to reclaim unreferenced CAS blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] when removing the checkpoint or running
+    /// storage GC fails.
+    pub fn remove_checkpoint(
+        &mut self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<GcReport>, ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .remove_checkpoint(source_sandbox, checkpoint_id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .remove_checkpoint(source_sandbox, checkpoint_id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::LinuxNamespace(runtime) => runtime
+                .remove_checkpoint(source_sandbox, checkpoint_id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            Self::Wsl(runtime) => runtime
+                .remove_checkpoint(source_sandbox, checkpoint_id)
+                .map_err(ManagedRuntimeError::Wsl),
+            Self::Container(runtime) => runtime
+                .remove_checkpoint(source_sandbox, checkpoint_id)
+                .map(|()| None)
+                .map_err(ManagedRuntimeError::Container),
+            Self::InMemory(runtime) => {
+                runtime.remove_checkpoint(source_sandbox, checkpoint_id);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Removes one persistent volume's backing storage from the active backend
+    /// and runs a best-effort GC pass to reclaim unreferenced blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] when removing the volume or running
+    /// storage GC fails.
+    pub fn remove_volume(
+        &mut self,
+        volume_id: &str,
+    ) -> Result<Option<GcReport>, ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .remove_volume(volume_id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .remove_volume(volume_id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::LinuxNamespace(runtime) => runtime
+                .remove_volume(volume_id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            Self::Wsl(runtime) => runtime
+                .remove_volume(volume_id)
+                .map_err(ManagedRuntimeError::Wsl),
+            Self::Container(runtime) => runtime
+                .remove_volume(volume_id)
+                .map(|()| None)
+                .map_err(ManagedRuntimeError::Container),
+            Self::InMemory(runtime) => {
+                runtime.remove_volume(volume_id);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Takes any `(volume_id, storage_digest_hex)` volume sync results captured
+    /// when `id` paused or was destroyed.
+    #[must_use]
+    pub fn take_last_volume_syncs(&mut self, id: &SandboxId) -> Vec<(String, String)> {
+        match self {
+            Self::Firecracker(runtime) => runtime.take_last_volume_syncs(id),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => Vec::new(),
+        }
+    }
+
     /// Returns the container name for `id` when running on [`ContainerRuntime`].
     #[must_use]
     pub fn container_name(&self, id: &SandboxId) -> Option<String> {
@@ -687,6 +803,68 @@ impl ManagedRuntime {
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::InMemory(_) => None,
+        }
+    }
+
+    /// Executes a dynamic OCI/rootfs template build on the active backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] when the active backend does not support
+    /// template building or the build fails.
+    pub fn build_template(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+    ) -> Result<TemplateBuildOutcome, ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::LinuxNamespace(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            Self::Container(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::Container),
+            Self::InMemory(_) => {
+                let mut oci_metadata = mabox_control::TemplateOciMetadata::default();
+                for step in &spec.steps {
+                    match step {
+                        mabox_control::TemplateBuildStep::Env { vars } => {
+                            for (k, v) in vars {
+                                oci_metadata.env.insert(k.clone(), v.clone());
+                            }
+                        }
+                        mabox_control::TemplateBuildStep::Workdir { path } => {
+                            oci_metadata.working_dir = Some(path.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                let cache_key = crate::template_builder::compute_template_cache_key(
+                    &spec.base_image,
+                    &spec.steps,
+                );
+                Ok(TemplateBuildOutcome {
+                    resolved_oci_digest: Some(format!("sha256:{cache_key}")),
+                    rootfs_digest: Some(cache_key.clone()),
+                    golden_snapshot: None,
+                    init_path: Some(crate::template_builder::default_oci_init_path()),
+                    oci_metadata,
+                    cache_key: Some(cache_key),
+                    logs: vec![format!("in-memory template build ok for {template_id}")],
+                })
+            }
+            Self::Wsl(_) => Err(ManagedRuntimeError::Wsl(WslRuntimeError::CommandFailed(
+                "template builds on Windows require WSL2 Firecracker or --runtime container"
+                    .to_owned(),
+            ))),
         }
     }
 

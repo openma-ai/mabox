@@ -23,31 +23,35 @@ pub use client::{
     TemplateInfo, WorkspaceControlClient, WorkspaceMountSpec, WorkspaceSecretBinding,
 };
 pub use config::{
-    DEFAULT_BASE_SPEC, DEFAULT_HIDE_PATHS, DEFAULT_IDLE_EVICT_SECS, DEFAULT_MAX_PATCH_BYTES,
-    DEFAULT_PUBLISH_BRANCH_PREFIX, DEFAULT_WORKDIR, NetworkConfig, RuntimeConfig, SecretSpec,
-    ShadowConfig, WORKSPACE_CONFIG_REL_PATH, WorkspaceConfig, default_mabox_home,
-    default_worktrees_dir, parse_workspace_toml, render_workspace_toml, repo_id,
+    DEFAULT_BASE_DISK_BYTES, DEFAULT_BASE_SPEC, DEFAULT_HIDE_PATHS, DEFAULT_IDLE_EVICT_SECS,
+    DEFAULT_MAX_PATCH_BYTES, DEFAULT_PUBLISH_BRANCH_PREFIX, DEFAULT_WORKDIR, NetworkConfig,
+    RuntimeConfig, SecretSpec, ShadowConfig, StorageBackend, WORKSPACE_CONFIG_REL_PATH,
+    WorkspaceConfig, default_mabox_home, default_worktrees_dir, parse_workspace_toml,
+    render_workspace_toml, repo_id,
 };
 pub use daemon::{
     DEFAULT_AUTO_DEV_IDLE_EXIT_SECS, ensure_local_dev, is_local_endpoint, local_bind_addr,
 };
 pub use engine::{
     DiffOptions, DiffResult, EngineSettings, ForkOptions, ForkResult, InitOptions, InitResult,
-    MergeResult, MergeStatus, PublishMode, PublishOptions, PublishResult, WorkspaceEngine,
-    WorktreeStatusView,
+    MergeResult, MergeStatus, PublishMode, PublishOptions, PublishResult, RefreshBaseOptions,
+    RefreshBaseResult, WorkspaceEngine, WorktreeStatusView,
 };
 pub use git::{
-    HostBranchPublishResult, StageStore, StagedEntry, discover_repo_root, export_commit_delta,
-    export_host_working_tree_delta, fetch_remote_ref, freeze_cow_directory,
+    HostBranchPublishResult, StageStore, StagedEntry, clone_disk_image_cow,
+    create_sparse_disk_image, discover_repo_root, export_commit_delta,
+    export_host_working_tree_delta, export_incremental_bundle, fetch_remote_ref,
+    freeze_cow_directory, has_ext4_superblock, host_working_tree_is_dirty, is_commit_ancestor,
     publish_patch_to_host_branch, publish_patch_to_host_working_tree, resolve_commit,
+    supports_file_reflink,
 };
 pub use patch::{
     PatchSummary, is_path_hidden, validate_patch, validate_repo_relative_path,
     validate_symlink_target,
 };
 pub use registry::{
-    REGISTRY_SCHEMA_VERSION, StepRecord, WorktreeMode, WorktreeRecord, WorktreeRegistry,
-    WorktreeState, validate_worktree_name,
+    BaseDiskMeta, REGISTRY_SCHEMA_VERSION, StepRecord, WorktreeMode, WorktreeRecord,
+    WorktreeRegistry, WorktreeState, validate_worktree_name,
 };
 
 /// Errors produced by `mabox-workspace`.

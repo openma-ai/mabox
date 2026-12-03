@@ -1,9 +1,10 @@
 //! Core orchestration engine for Isolated Agent Worktrees (`mabox-workspace`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -13,18 +14,21 @@ use crate::client::{
     WorkspaceControlClient, WorkspaceMountSpec, WorkspaceSecretBinding,
 };
 use crate::config::{
-    DEFAULT_MAX_PATCH_BYTES, SecretSpec, WorkspaceConfig, default_worktrees_dir, repo_id,
+    DEFAULT_BASE_DISK_BYTES, DEFAULT_MAX_PATCH_BYTES, SecretSpec, StorageBackend, WorkspaceConfig,
+    default_worktrees_dir, repo_id,
 };
 use crate::daemon::{ensure_local_dev, is_local_endpoint};
 use crate::git::{
-    HostBranchPublishResult, StageStore, StagedEntry, discover_repo_root, export_commit_delta,
-    export_host_working_tree_delta, fetch_remote_ref, freeze_cow_directory,
+    HostBranchPublishResult, StageStore, StagedEntry, clone_disk_image_cow,
+    create_sparse_disk_image, discover_repo_root, export_commit_delta,
+    export_host_working_tree_delta, export_incremental_bundle, fetch_remote_ref,
+    freeze_cow_directory, has_ext4_superblock, host_working_tree_is_dirty,
     publish_patch_to_host_branch, publish_patch_to_host_working_tree, remove_dir_fast,
-    resolve_commit,
+    resolve_commit, supports_file_reflink,
 };
 use crate::patch::{PatchSummary, validate_patch};
 use crate::registry::{
-    StepRecord, WorktreeMode, WorktreeRecord, WorktreeRegistry, WorktreeState,
+    BaseDiskMeta, StepRecord, WorktreeMode, WorktreeRecord, WorktreeRegistry, WorktreeState,
     validate_worktree_name,
 };
 
@@ -42,8 +46,32 @@ pub struct InitOptions {
     pub default_base: Option<String>,
     pub publish_branch_prefix: Option<String>,
     pub idle_evict_secs: Option<u64>,
+    pub storage_backend: Option<StorageBackend>,
     pub extra_hide: Vec<String>,
     pub allow_hosts: Vec<String>,
+}
+
+/// Options for [`WorkspaceEngine::refresh_base`].
+#[derive(Clone, Debug, Default)]
+pub struct RefreshBaseOptions {
+    /// Git ref to sync into `base.ext4` (defaults to `HEAD`).
+    pub target_ref: Option<String>,
+    /// Run `git fetch` on the host before syncing commits into `base.ext4`.
+    pub fetch: bool,
+    /// Rebuild `base.ext4` from scratch instead of incremental bundle sync.
+    pub force_rebuild: bool,
+}
+
+/// Result returned by [`WorkspaceEngine::refresh_base`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RefreshBaseResult {
+    pub backend: StorageBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_disk_path: Option<PathBuf>,
+    pub checked_out_commit: String,
+    pub synced_commits: usize,
+    pub rebuilt: bool,
+    pub incremental_updated: bool,
 }
 
 /// Result returned by [`WorkspaceEngine::init`].
@@ -308,6 +336,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         if let Some(idle) = opts.idle_evict_secs {
             config.runtime.idle_evict_secs = idle;
         }
+        if let Some(backend) = opts.storage_backend {
+            config.runtime.storage_backend = backend;
+        }
         if !opts.extra_hide.is_empty() {
             config.shadow.hide = config.effective_hide_paths(true, &opts.extra_hide);
         }
@@ -368,17 +399,42 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 .ok_or_else(|| WorkspaceError::NotFound(parent_name.clone()))?;
 
             let mut child = if parent.state == WorktreeState::Staged {
-                // Both stay zero-RAM until first exec; O(1) clone frozen base + stage store.
-                let child_lower = self.project_dir().join("bases").join(&opts.name);
+                // Both stay zero-RAM until first exec; O(1) clone backing storage + stage store.
                 let child_stage = self.project_dir().join("stages").join(&opts.name);
-                if let Some(parent_lower) = &parent.frozen_lowerdir {
-                    freeze_cow_directory(parent_lower, &child_lower, &effective_hide)?;
-                }
                 if let Some(parent_stage) = &parent.stage_dir
                     && parent_stage.exists()
                 {
                     freeze_cow_directory(parent_stage, &child_stage, &[])?;
                 }
+                let (child_lower, child_disk, child_host_delta) =
+                    if parent.mode == WorktreeMode::LocalBlock {
+                        let child_disk = self
+                            .project_dir()
+                            .join("disks")
+                            .join(format!("{}.ext4", opts.name));
+                        if let Some(parent_disk) = &parent.disk_image {
+                            clone_disk_image_cow(parent_disk, &child_disk)?;
+                        }
+                        let child_delta = if let Some(parent_delta) = &parent.host_delta_patch
+                            && parent_delta.is_file()
+                        {
+                            let dst = child_stage.join("host-delta.patch");
+                            if let Some(p) = dst.parent() {
+                                fs::create_dir_all(p)?;
+                            }
+                            fs::copy(parent_delta, &dst)?;
+                            Some(dst)
+                        } else {
+                            None
+                        };
+                        (None, Some(child_disk), child_delta)
+                    } else {
+                        let child_lower = self.project_dir().join("bases").join(&opts.name);
+                        if let Some(parent_lower) = &parent.frozen_lowerdir {
+                            freeze_cow_directory(parent_lower, &child_lower, &effective_hide)?;
+                        }
+                        (Some(child_lower), None, None)
+                    };
                 WorktreeRecord {
                     name: opts.name.clone(),
                     sandbox_id: None,
@@ -390,7 +446,10 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     mount_path: parent.mount_path.clone(),
                     mode: parent.mode,
                     template: opts.template.clone().or(parent.template.clone()),
-                    frozen_lowerdir: Some(child_lower),
+                    frozen_lowerdir: child_lower,
+                    disk_image: child_disk,
+                    host_delta_patch: child_host_delta,
+                    pending_checkout_commit: parent.pending_checkout_commit.clone(),
                     stage_dir: Some(child_stage),
                     hide_paths: effective_hide,
                     allow_hosts,
@@ -460,6 +519,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     mode: parent.mode,
                     template: opts.template.clone().or(parent.template.clone()),
                     frozen_lowerdir: parent.frozen_lowerdir.clone(),
+                    disk_image: None,
+                    host_delta_patch: None,
+                    pending_checkout_commit: None,
                     stage_dir: None,
                     hide_paths: effective_hide,
                     allow_hosts,
@@ -514,37 +576,151 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let selected_template = opts.template.or(config.template.clone());
 
         if is_local {
-            let frozen_lowerdir = self.project_dir().join("bases").join(&opts.name);
             let stage_dir = self.project_dir().join("stages").join(&opts.name);
-            freeze_cow_directory(&self.settings.repo_root, &frozen_lowerdir, &effective_hide)?;
-
-            // When branching from an explicit Git ref (e.g. `origin/main` or `HEAD`),
-            // reset ONLY tracked files inside the private frozen CoW directory while
-            // preserving warm ignored dependencies (`node_modules`, `target/`, etc.).
-            if base_spec != "working-tree" {
-                reset_frozen_dir_to_commit(&frozen_lowerdir, &base_commit)?;
+            let backend_pref = config.effective_storage_backend();
+            let reflink_ok = supports_file_reflink(&self.project_dir());
+            if backend_pref == StorageBackend::BlockExt4 && !reflink_ok {
+                return Err(WorkspaceError::Config(
+                    "storage_backend = \"block-ext4\" requires a filesystem supporting O(1) file reflinks (macOS APFS, Linux XFS/Btrfs); set storage_backend = \"overlayfs\" on ext4/NTFS".to_owned(),
+                ));
             }
+            let use_block = match backend_pref {
+                StorageBackend::BlockExt4 => true,
+                StorageBackend::OverlayFs => false,
+                StorageBackend::Auto => reflink_ok,
+            };
 
-            let record = WorktreeRecord {
-                name: opts.name.clone(),
-                sandbox_id: None,
-                state: WorktreeState::Staged,
-                parent_worktree: None,
-                base_spec,
-                base_commit,
-                guest_base_commit: None,
-                mount_path: config.workdir.clone(),
-                mode: WorktreeMode::LocalShadow,
-                template: selected_template.clone(),
-                frozen_lowerdir: Some(frozen_lowerdir),
-                stage_dir: Some(stage_dir),
-                hide_paths: effective_hide,
-                allow_hosts,
-                allow_private_ips: config.network.allow_private_ips,
-                steps: Vec::new(),
-                last_checkpoint_id: None,
-                last_activity_unix_ms: now,
-                created_at_unix_ms: now,
+            let record = if use_block {
+                let (base_disk_path, base_meta_path) = self.base_disk_paths();
+                let target_ref_for_base = if base_spec == "working-tree" {
+                    "HEAD"
+                } else {
+                    base_spec.as_str()
+                };
+                let advance_base_wt = base_spec == "working-tree" || base_spec == "HEAD";
+
+                // If `base.ext4` already exists and covers `effective_hide`, clone it
+                // immediately in O(1) (~0.2 ms) — incrementally syncing via `git bundle`
+                // only when `base_commit` is newer than `base.ext4`. When `base.ext4`
+                // has not been built yet, keep `fork` zero-VM and build `base.ext4`
+                // lazily on first `exec` (or eagerly via `wt refresh-base` / `--eager`).
+                let ready_base = if base_disk_path.is_file()
+                    && has_ext4_superblock(&base_disk_path)
+                    && let Ok(Some(meta)) = BaseDiskMeta::load(&base_meta_path)
+                    && hide_paths_covered(&meta.hide_paths, &effective_hide)
+                {
+                    if meta.contains_commit(&base_commit) {
+                        Some((base_disk_path, meta))
+                    } else {
+                        self.try_prepare_base_disk(
+                            &config,
+                            backend_pref,
+                            &effective_hide,
+                            target_ref_for_base,
+                            &base_commit,
+                            advance_base_wt,
+                            false,
+                        )
+                        .await?
+                        .map(|(p, m, _, _)| (p, m))
+                    }
+                } else {
+                    None
+                };
+
+                let (disk_image, pending_checkout_commit) =
+                    if let Some((base_path, meta)) = ready_base {
+                        let wt_disk = self
+                            .project_dir()
+                            .join("disks")
+                            .join(format!("{}.ext4", opts.name));
+                        clone_disk_image_cow(&base_path, &wt_disk)?;
+                        let pending =
+                            (meta.checked_out_commit != base_commit).then(|| base_commit.clone());
+                        (Some(wt_disk), pending)
+                    } else {
+                        (None, None)
+                    };
+
+                let host_delta_patch = if base_spec == "working-tree"
+                    && host_working_tree_is_dirty(&self.settings.repo_root)?
+                {
+                    let delta = export_host_working_tree_delta(
+                        &self.settings.repo_root,
+                        &base_commit,
+                        &effective_hide,
+                    )?;
+                    if delta.is_empty() {
+                        None
+                    } else {
+                        fs::create_dir_all(&stage_dir)?;
+                        let patch_path = stage_dir.join("host-delta.patch");
+                        fs::write(&patch_path, delta)?;
+                        Some(patch_path)
+                    }
+                } else {
+                    None
+                };
+
+                WorktreeRecord {
+                    name: opts.name.clone(),
+                    sandbox_id: None,
+                    state: WorktreeState::Staged,
+                    parent_worktree: None,
+                    base_spec,
+                    base_commit,
+                    guest_base_commit: None,
+                    mount_path: config.workdir.clone(),
+                    mode: WorktreeMode::LocalBlock,
+                    template: selected_template.clone(),
+                    frozen_lowerdir: None,
+                    disk_image,
+                    host_delta_patch,
+                    pending_checkout_commit,
+                    stage_dir: Some(stage_dir),
+                    hide_paths: effective_hide,
+                    allow_hosts,
+                    allow_private_ips: config.network.allow_private_ips,
+                    steps: Vec::new(),
+                    last_checkpoint_id: None,
+                    last_activity_unix_ms: now,
+                    created_at_unix_ms: now,
+                }
+            } else {
+                let frozen_lowerdir = self.project_dir().join("bases").join(&opts.name);
+                freeze_cow_directory(&self.settings.repo_root, &frozen_lowerdir, &effective_hide)?;
+
+                // When branching from an explicit Git ref (e.g. `origin/main` or `HEAD`),
+                // reset ONLY tracked files inside the private frozen CoW directory while
+                // preserving warm ignored dependencies (`node_modules`, `target/`, etc.).
+                if base_spec != "working-tree" {
+                    reset_frozen_dir_to_commit(&frozen_lowerdir, &base_commit)?;
+                }
+
+                WorktreeRecord {
+                    name: opts.name.clone(),
+                    sandbox_id: None,
+                    state: WorktreeState::Staged,
+                    parent_worktree: None,
+                    base_spec,
+                    base_commit,
+                    guest_base_commit: None,
+                    mount_path: config.workdir.clone(),
+                    mode: WorktreeMode::LocalShadow,
+                    template: selected_template.clone(),
+                    frozen_lowerdir: Some(frozen_lowerdir),
+                    disk_image: None,
+                    host_delta_patch: None,
+                    pending_checkout_commit: None,
+                    stage_dir: Some(stage_dir),
+                    hide_paths: effective_hide,
+                    allow_hosts,
+                    allow_private_ips: config.network.allow_private_ips,
+                    steps: Vec::new(),
+                    last_checkpoint_id: None,
+                    last_activity_unix_ms: now,
+                    created_at_unix_ms: now,
+                }
             };
 
             registry.worktrees.insert(opts.name.clone(), record.clone());
@@ -681,6 +857,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             mode: WorktreeMode::CloudTemplate,
             template: selected_template,
             frozen_lowerdir: None,
+            disk_image: None,
+            host_delta_patch: None,
+            pending_checkout_commit: None,
             stage_dir: None,
             hide_paths: effective_hide,
             allow_hosts,
@@ -887,10 +1066,16 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let record = self.get_worktree(name, false).await?;
         if record.state == WorktreeState::Staged
             && let Some(rel) = to_repo_relative_if_inside(path, &record.mount_path)
-            && let (Some(lower), Some(stage_dir)) = (&record.frozen_lowerdir, &record.stage_dir)
+            && let Some(stage_dir) = &record.stage_dir
         {
             let store = StageStore::new(stage_dir.clone());
-            return store.read_file(lower, &rel, &record.hide_paths);
+            if let Some(lower) = &record.frozen_lowerdir {
+                return store.read_file(lower, &rel, &record.hide_paths);
+            }
+            // In `LocalBlock` staged mode (no frozen directory copy), serve
+            // directly from `StageStore` or the host repo (enforcing hide_paths)
+            // with 0 MiB VM RAM.
+            return store.read_file(&self.settings.repo_root, &rel, &record.hide_paths);
         }
 
         let running = self.get_worktree(name, true).await?;
@@ -948,8 +1133,12 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             && let Some(rel) = to_repo_relative_if_inside(path, &record.mount_path)
             && let Some(stage_dir) = &record.stage_dir
         {
+            let lower = record
+                .frozen_lowerdir
+                .as_deref()
+                .unwrap_or(self.settings.repo_root.as_path());
             let store = StageStore::new(stage_dir.clone());
-            store.delete_file(record.frozen_lowerdir.as_deref(), &rel, &record.hide_paths)?;
+            store.delete_file(Some(lower), &rel, &record.hide_paths)?;
             self.touch_activity(name)?;
             return Ok(());
         }
@@ -996,11 +1185,29 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         env.insert("MABOX_WT_REF".to_owned(), format!("refs/mabox/wt/{name}"));
         let script = concat!(
             "set -e; ",
-            "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A; ",
-            "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c gc.auto=0 -c maintenance.auto=false -c user.name=mabox-worktree -c user.email=worktree@mabox.local ",
-            "commit -q --allow-empty -m \"$MABOX_STEP_MSG\"; ",
-            "sha=$(git -c safe.directory='*' rev-parse HEAD); ",
-            "git -c safe.directory='*' update-ref \"$MABOX_WT_REF\" \"$sha\"; ",
+            "staged=0; ",
+            "if [ -d /var/mabox/ovl/0/upper ] ",
+            "  && [ -z \"$(find /var/mabox/ovl/0/upper -type c -print -quit 2>/dev/null)\" ] ",
+            "  && [ -z \"$(find /var/mabox/ovl/0/upper -mindepth 4 -maxdepth 4 -type d -not -path '*/.git*' -print -quit 2>/dev/null)\" ] ",
+            "  && [ -z \"$(git -c safe.directory='*' ls-files -u 2>/dev/null)\" ]; then ",
+            "  u_list=$( (cd /var/mabox/ovl/0/upper && find . -mindepth 1 -maxdepth 4 -not -path './.git' -not -path './.git/*' ! -type d | sed 's|^\\./||' ; git -c safe.directory='*' diff-tree --no-commit-id --name-only -r refs/mabox/base HEAD 2>/dev/null || true) | sort -u ); ",
+            "  cnt=$(printf '%s\\n' \"$u_list\" | sed '/^$/d' | wc -l); ",
+            "  if [ \"$cnt\" -eq 0 ]; then staged=1; ",
+            "  elif [ \"$cnt\" -le 128 ]; then ",
+            "    printf '%s\\n' \"$u_list\" | sed '/^$/d' | tr '\\n' '\\0' | xargs -0 -r git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A -- && staged=1; ",
+            "  fi; ",
+            "fi; ",
+            "if [ \"$staged\" -eq 0 ]; then ",
+            "  git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A; ",
+            "fi; ",
+            "tree=$(git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none write-tree); ",
+            "parent=$(git -c safe.directory='*' rev-parse --verify HEAD 2>/dev/null || true); ",
+            "if [ -n \"$parent\" ]; then ",
+            "  sha=$(git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none -c gc.auto=0 -c maintenance.auto=false -c user.name=mabox-worktree -c user.email=worktree@mabox.local commit-tree \"$tree\" -p \"$parent\" -m \"$MABOX_STEP_MSG\"); ",
+            "else ",
+            "  sha=$(git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none -c gc.auto=0 -c maintenance.auto=false -c user.name=mabox-worktree -c user.email=worktree@mabox.local commit-tree \"$tree\" -m \"$MABOX_STEP_MSG\"); ",
+            "fi; ",
+            "printf 'update HEAD %s\\nupdate %s %s\\n' \"$sha\" \"$MABOX_WT_REF\" \"$sha\" | git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none update-ref --stdin; ",
             "printf '%s' \"$sha\""
         );
         let out = self
@@ -1188,8 +1395,12 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
 
         if record.state == WorktreeState::Staged
             && opts.base.is_none()
-            && let (Some(lower), Some(stage_dir)) = (&record.frozen_lowerdir, &record.stage_dir)
+            && let Some(stage_dir) = &record.stage_dir
         {
+            let lower = record
+                .frozen_lowerdir
+                .as_deref()
+                .unwrap_or(self.settings.repo_root.as_path());
             let store = StageStore::new(stage_dir.clone());
             let raw_patch = store.build_unified_diff(lower)?;
             let summary = validate_patch(&raw_patch, &record.hide_paths, max_bytes)?;
@@ -1289,7 +1500,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let merge_msg = format!("merge worktree `{source}`");
         let mut apply_env = BTreeMap::new();
         let apply_script = if verify {
-            "trap 'rm -f /tmp/mabox-merge.patch' EXIT; git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A && git -c safe.directory='*' -c core.hooksPath=/dev/null apply --3way --whitespace=nowarn /tmp/mabox-merge.patch"
+            "trap 'rm -f /tmp/mabox-merge.patch' EXIT; git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A && git -c safe.directory='*' -c core.hooksPath=/dev/null apply --3way --whitespace=nowarn /tmp/mabox-merge.patch"
         } else {
             apply_env.insert("MABOX_MERGE_MSG".to_owned(), merge_msg.clone());
             apply_env.insert("MABOX_WT_REF".to_owned(), format!("refs/mabox/wt/{target}"));
@@ -1297,12 +1508,13 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             // `git add -A` pass and extra HTTP roundtrip on large repos.
             concat!(
                 "trap 'rm -f /tmp/mabox-merge.patch' EXIT; ",
-                "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A && ",
+                "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A && ",
                 "git -c safe.directory='*' -c core.hooksPath=/dev/null apply --3way --whitespace=nowarn /tmp/mabox-merge.patch || exit $?; ",
-                "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A && ",
-                "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c gc.auto=0 -c maintenance.auto=false -c user.name=mabox-worktree -c user.email=worktree@mabox.local commit -q --allow-empty -m \"$MABOX_MERGE_MSG\" && ",
-                "sha=$(git -c safe.directory='*' rev-parse HEAD) && ",
-                "git -c safe.directory='*' update-ref \"$MABOX_WT_REF\" \"$sha\" && ",
+                "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A && ",
+                "tree=$(git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none write-tree) && ",
+                "parent=$(git -c safe.directory='*' rev-parse --verify HEAD 2>/dev/null || true) && ",
+                "sha=$(if [ -n \"$parent\" ]; then git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none -c user.name=mabox-worktree -c user.email=worktree@mabox.local commit-tree \"$tree\" -p \"$parent\" -m \"$MABOX_MERGE_MSG\"; else git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none -c user.name=mabox-worktree -c user.email=worktree@mabox.local commit-tree \"$tree\" -m \"$MABOX_MERGE_MSG\"; fi) && ",
+                "printf 'update HEAD %s\\nupdate %s %s\\n' \"$sha\" \"$MABOX_WT_REF\" \"$sha\" | git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none update-ref --stdin && ",
                 "printf '%s' \"$sha\""
             )
         };
@@ -1676,6 +1888,16 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         {
             remove_dir_fast(&project_dir, stage_dir);
         }
+        if let Some(patch_path) = &record.host_delta_patch
+            && patch_path.exists()
+        {
+            let _ = fs::remove_file(patch_path);
+        }
+        if let Some(disk_path) = &record.disk_image
+            && disk_path.exists()
+        {
+            let _ = fs::remove_file(disk_path);
+        }
 
         // Remove frozen lowerdir only if no other remaining worktree shares it.
         registry.worktrees.remove(name);
@@ -1723,6 +1945,528 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         self.client
             .rebuild_template(&self.settings.tenant, &template_id, existing.spec)
             .await
+    }
+
+    /// Initializes or incrementally updates the repository's shared `base.ext4`
+    /// block image so subsequent `wt fork` calls run in O(1) (~0.2 ms) via
+    /// single-file `CoW` cloning (`APFS clonefile` / `XFS & Btrfs FICLONE`).
+    ///
+    /// When `opts.fetch` is true, runs `git fetch` on the host (reusing host
+    /// credentials without exposing SSH keys or tokens to the VM) and transfers
+    /// only the incremental `git bundle` delta into `base.ext4` atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Git resolution/fetching fails, the filesystem does
+    /// not support reflinks when `storage_backend = "block-ext4"` is explicitly
+    /// configured, or the builder VM fails.
+    pub async fn refresh_base(
+        &self,
+        opts: RefreshBaseOptions,
+    ) -> Result<RefreshBaseResult, WorkspaceError> {
+        let config = self.load_config()?;
+        let backend_pref = config.effective_storage_backend();
+        let target_ref = opts.target_ref.unwrap_or_else(|| {
+            if config.default_base == "working-tree" {
+                "HEAD".to_owned()
+            } else {
+                config.default_base.clone()
+            }
+        });
+        if opts.fetch && target_ref != "HEAD" && target_ref != "working-tree" {
+            fetch_remote_ref(&self.settings.repo_root, &target_ref)?;
+        }
+        let resolve_target = if target_ref == "working-tree" {
+            "HEAD"
+        } else {
+            target_ref.as_str()
+        };
+        let target_commit = resolve_commit(&self.settings.repo_root, resolve_target)?;
+        let effective_hide = config.effective_hide_paths(true, &[]);
+
+        if !is_local_endpoint(&self.settings.endpoint) || backend_pref == StorageBackend::OverlayFs
+        {
+            return Ok(RefreshBaseResult {
+                backend: StorageBackend::OverlayFs,
+                base_disk_path: None,
+                checked_out_commit: target_commit,
+                synced_commits: 0,
+                rebuilt: false,
+                incremental_updated: false,
+            });
+        }
+
+        let reflink_ok = supports_file_reflink(&self.project_dir());
+        if !reflink_ok {
+            if backend_pref == StorageBackend::BlockExt4 {
+                return Err(WorkspaceError::Config(
+                    "storage_backend = \"block-ext4\" requires a filesystem supporting O(1) file reflinks (macOS APFS, Linux XFS/Btrfs)".to_owned(),
+                ));
+            }
+            return Ok(RefreshBaseResult {
+                backend: StorageBackend::OverlayFs,
+                base_disk_path: None,
+                checked_out_commit: target_commit,
+                synced_commits: 0,
+                rebuilt: false,
+                incremental_updated: false,
+            });
+        }
+
+        let Some((disk_path, meta, rebuilt, incremental_updated)) = self
+            .try_prepare_base_disk(
+                &config,
+                backend_pref,
+                &effective_hide,
+                resolve_target,
+                &target_commit,
+                true,
+                opts.force_rebuild,
+            )
+            .await?
+        else {
+            return Ok(RefreshBaseResult {
+                backend: StorageBackend::OverlayFs,
+                base_disk_path: None,
+                checked_out_commit: target_commit,
+                synced_commits: 0,
+                rebuilt: false,
+                incremental_updated: false,
+            });
+        };
+
+        Ok(RefreshBaseResult {
+            backend: StorageBackend::BlockExt4,
+            base_disk_path: Some(disk_path),
+            checked_out_commit: meta.checked_out_commit,
+            synced_commits: meta.synced_commits.len(),
+            rebuilt,
+            incremental_updated,
+        })
+    }
+
+    fn base_disk_paths(&self) -> (PathBuf, PathBuf) {
+        let dir = self.project_dir().join("base-disk");
+        (dir.join("base.ext4"), dir.join("base-meta.json"))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn try_prepare_base_disk(
+        &self,
+        config: &WorkspaceConfig,
+        backend_pref: StorageBackend,
+        hide_paths: &[String],
+        target_ref: &str,
+        target_commit: &str,
+        advance_checked_out: bool,
+        force_rebuild: bool,
+    ) -> Result<Option<(PathBuf, BaseDiskMeta, bool, bool)>, WorkspaceError> {
+        let (base_disk, base_meta_path) = self.base_disk_paths();
+        let base_dir = self.project_dir().join("base-disk");
+        fs::create_dir_all(&base_dir)?;
+        let _lock = acquire_base_disk_lock(&base_dir.join("base.lock"))?;
+
+        let existing = if !force_rebuild
+            && base_disk.is_file()
+            && has_ext4_superblock(&base_disk)
+            && let Ok(Some(meta)) = BaseDiskMeta::load(&base_meta_path)
+            && meta.disk_size_bytes == DEFAULT_BASE_DISK_BYTES
+            && hide_paths_covered(&meta.hide_paths, hide_paths)
+        {
+            Some(meta)
+        } else {
+            None
+        };
+
+        if let Some(mut meta) = existing {
+            if meta.contains_commit(target_commit)
+                && (!advance_checked_out || meta.checked_out_commit == target_commit)
+            {
+                return Ok(Some((base_disk, meta, false, false)));
+            }
+            let updated = self
+                .sync_commit_into_base_disk(
+                    config,
+                    &base_dir,
+                    &base_disk,
+                    &base_meta_path,
+                    &mut meta,
+                    target_ref,
+                    target_commit,
+                    advance_checked_out,
+                )
+                .await?;
+            return Ok(Some((base_disk, meta, false, updated)));
+        }
+
+        match self
+            .build_base_disk_fresh(
+                config,
+                &base_dir,
+                &base_disk,
+                &base_meta_path,
+                hide_paths,
+                target_commit,
+            )
+            .await
+        {
+            Ok(Some(meta)) => Ok(Some((base_disk, meta, true, false))),
+            Ok(None) => {
+                if backend_pref == StorageBackend::BlockExt4 {
+                    return Err(WorkspaceError::Config(
+                        "guest image lacks `mkfs.ext4` (`e2fsprogs`) required for storage_backend = \"block-ext4\"; rebuild local artifacts with `mabox init --force` or set storage_backend = \"overlayfs\"".to_owned(),
+                    ));
+                }
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn build_base_disk_fresh(
+        &self,
+        config: &WorkspaceConfig,
+        base_dir: &Path,
+        base_disk: &Path,
+        base_meta_path: &Path,
+        hide_paths: &[String],
+        base_commit: &str,
+    ) -> Result<Option<BaseDiskMeta>, WorkspaceError> {
+        self.ensure_daemon_ready().await?;
+        let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let clean_src = base_dir.join(format!("clean-src-{pid}-{seq}"));
+        let staging_disk = base_dir.join(format!("base.staging-{pid}-{seq}.ext4"));
+
+        freeze_cow_directory(&self.settings.repo_root, &clean_src, hide_paths)?;
+        create_sparse_disk_image(&staging_disk, DEFAULT_BASE_DISK_BYTES)?;
+
+        let builder_sb_id = self.make_sandbox_id("base-init");
+        let mounts = vec![
+            WorkspaceMountSpec {
+                name: "import".to_owned(),
+                source: clean_src.to_string_lossy().into_owned(),
+                mount_path: "/mnt/import".to_owned(),
+                read_only: true,
+                kind: "shadow".to_owned(),
+                write_mode: "read_only".to_owned(),
+                hide_paths: Vec::new(),
+            },
+            WorkspaceMountSpec {
+                name: "base_out".to_owned(),
+                source: staging_disk.to_string_lossy().into_owned(),
+                mount_path: "/dev/vdb".to_owned(),
+                read_only: false,
+                kind: "block".to_owned(),
+                write_mode: "read_write".to_owned(),
+                hide_paths: Vec::new(),
+            },
+        ];
+
+        let create_res = self
+            .client
+            .create_and_start_sandbox(CreateSandboxRequest {
+                tenant: self.settings.tenant.clone(),
+                sandbox_id: builder_sb_id.clone(),
+                template: config.template.clone(),
+                image_ref: "/rootfs.ext4".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 512,
+                mounts,
+                allowed_hosts: Vec::new(),
+                allow_private_ips: false,
+                secrets: Vec::new(),
+                idle_evict_secs: 60,
+            })
+            .await;
+
+        if let Err(err) = create_res {
+            remove_dir_fast(&self.project_dir(), &clean_src);
+            let _ = fs::remove_file(&staging_disk);
+            return Err(err);
+        }
+
+        let mut env = BTreeMap::new();
+        let host_secs = unix_now_ms() / 1000;
+        env.insert("MABOX_BASE_COMMIT".to_owned(), base_commit.to_owned());
+        env.insert(
+            "MABOX_FILE_SECS".to_owned(),
+            host_secs.saturating_sub(120).to_string(),
+        );
+        env.insert(
+            "MABOX_INDEX_SECS".to_owned(),
+            host_secs.saturating_sub(1).to_string(),
+        );
+        let script = concat!(
+            "set -e; ",
+            "if ! command -v git >/dev/null 2>&1; then echo 'MABOX_GUEST_MISSING_GIT' >&2; exit 127; fi; ",
+            "if ! command -v mkfs.ext4 >/dev/null 2>&1; then echo 'MABOX_GUEST_MISSING_MKFS_EXT4' >&2; exit 126; fi; ",
+            "blockdev --flushbufs /dev/vdb 2>/dev/null || true; ",
+            "echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; ",
+            "mkfs.ext4 -q -F -m 0 -O ^has_journal -E lazy_itable_init=1 /dev/vdb; ",
+            "mkdir -p /mnt/base_out; ",
+            "mount -t ext4 -o noatime,nodiratime /dev/vdb /mnt/base_out; ",
+            "date -u -s \"@$MABOX_FILE_SECS\" >/dev/null 2>&1 || true; ",
+            "src=/mnt/mabox_stage; [ -d /mnt/import ] && [ ! -d /mnt/mabox_stage/.git ] && src=/mnt/import; ",
+            "(cp -dR --preserve=mode,links \"$src\"/. /mnt/base_out/ 2>/dev/null || cp -a \"$src\"/. /mnt/base_out/); ",
+            "cd /mnt/base_out; ",
+            "git config --global --add safe.directory '*' 2>/dev/null || true; ",
+            "if [ -d .git ]; then ",
+            "  git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none reset --hard --quiet \"$MABOX_BASE_COMMIT\"; ",
+            "  git -c safe.directory='*' -c core.hooksPath=/dev/null clean -fd --quiet; ",
+            "  git -c safe.directory='*' config core.untrackedCache true; ",
+            "  git -c safe.directory='*' config core.looseCompression 0; ",
+            "  git -c safe.directory='*' config core.fsync none; ",
+            "  git -c safe.directory='*' config gc.auto 0; ",
+            "  git -c safe.directory='*' config maintenance.auto false; ",
+            // Advance clock strictly past all copied file mtimes (and <= host - 1s
+            // when copy finishes within 118s), eliminating Racy-Git re-hashing on
+            // the very first `git status` / `wt step` even for 10k+ file repos!
+            "  cur_s=$(date -u +%s); target_s=$MABOX_INDEX_SECS; [ \"$cur_s\" -ge \"$target_s\" ] && target_s=$((cur_s + 2)); ",
+            "  date -u -s \"@$target_s\" >/dev/null 2>&1 || true; ",
+            "  git -c safe.directory='*' -c core.hooksPath=/dev/null update-index -q --refresh >/dev/null 2>&1 || true; ",
+            "  git -c safe.directory='*' -c core.hooksPath=/dev/null status --porcelain >/dev/null 2>&1 || true; ",
+            "  git -c safe.directory='*' update-ref refs/mabox/base \"$MABOX_BASE_COMMIT\"; ",
+            "fi; ",
+            "cd /; ",
+            "sync; ",
+            "umount /mnt/base_out"
+        );
+
+        let exec_res = self
+            .client
+            .exec(ExecRequest {
+                tenant: self.settings.tenant.clone(),
+                sandbox_id: builder_sb_id.clone(),
+                command: vec!["/bin/sh".to_owned(), "-lc".to_owned(), script.to_owned()],
+                cwd: Some("/".to_owned()),
+                env,
+                timeout_ms: Some(120_000),
+            })
+            .await;
+
+        let _ = self
+            .client
+            .destroy_sandbox(&self.settings.tenant, &builder_sb_id)
+            .await;
+        remove_dir_fast(&self.project_dir(), &clean_src);
+
+        let out = match exec_res {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = fs::remove_file(&staging_disk);
+                return Err(err);
+            }
+        };
+
+        if out.exit_code != 0 {
+            let stderr = out.stderr_lossy();
+            let _ = fs::remove_file(&staging_disk);
+            if stderr.contains("MABOX_GUEST_MISSING_GIT") {
+                return Err(WorkspaceError::Git(
+                    "guest image does not contain `git` (required by `mabox worktree`); rebuild local artifacts with `mabox init --force` or configure a template/image that includes `git`".to_owned(),
+                ));
+            }
+            if out.exit_code == 126 || stderr.contains("MABOX_GUEST_MISSING_MKFS_EXT4") {
+                return Ok(None);
+            }
+            return Err(WorkspaceError::Git(format!(
+                "building base.ext4 failed (exit={}): {stderr}",
+                out.exit_code
+            )));
+        }
+
+        if !has_ext4_superblock(&staging_disk) {
+            let _ = fs::remove_file(&staging_disk);
+            return Ok(None);
+        }
+
+        fs::rename(&staging_disk, base_disk)?;
+        let meta = BaseDiskMeta {
+            checked_out_commit: base_commit.to_owned(),
+            synced_commits: vec![base_commit.to_owned()],
+            hide_paths: hide_paths.to_vec(),
+            disk_size_bytes: DEFAULT_BASE_DISK_BYTES,
+            updated_at_unix_ms: unix_now_ms(),
+        };
+        meta.save(base_meta_path)?;
+        Ok(Some(meta))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn sync_commit_into_base_disk(
+        &self,
+        config: &WorkspaceConfig,
+        base_dir: &Path,
+        base_disk: &Path,
+        base_meta_path: &Path,
+        meta: &mut BaseDiskMeta,
+        target_ref: &str,
+        target_commit: &str,
+        advance_checked_out: bool,
+    ) -> Result<bool, WorkspaceError> {
+        let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let bundle_path = base_dir.join(format!("delta-{pid}-{seq}.bundle"));
+
+        let mut exclude = meta.synced_commits.clone();
+        if !exclude.iter().any(|c| c == &meta.checked_out_commit) {
+            exclude.push(meta.checked_out_commit.clone());
+        }
+        let has_bundle = export_incremental_bundle(
+            &self.settings.repo_root,
+            target_ref,
+            target_commit,
+            &exclude,
+            &bundle_path,
+        )?;
+
+        if !has_bundle && !advance_checked_out {
+            meta.record_commit(target_commit);
+            meta.updated_at_unix_ms = unix_now_ms();
+            meta.save(base_meta_path)?;
+            return Ok(false);
+        }
+
+        self.ensure_daemon_ready().await?;
+        let staging_disk = base_dir.join(format!("base.staging-{pid}-{seq}.ext4"));
+        clone_disk_image_cow(base_disk, &staging_disk)?;
+
+        let sync_sb_id = self.make_sandbox_id("base-sync");
+        let mounts = vec![WorkspaceMountSpec {
+            name: "base".to_owned(),
+            source: staging_disk.to_string_lossy().into_owned(),
+            mount_path: "/repo".to_owned(),
+            read_only: false,
+            kind: "block".to_owned(),
+            write_mode: "read_write".to_owned(),
+            hide_paths: Vec::new(),
+        }];
+
+        let create_res = self
+            .client
+            .create_and_start_sandbox(CreateSandboxRequest {
+                tenant: self.settings.tenant.clone(),
+                sandbox_id: sync_sb_id.clone(),
+                template: config.template.clone(),
+                image_ref: "/rootfs.ext4".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 512,
+                mounts,
+                allowed_hosts: Vec::new(),
+                allow_private_ips: false,
+                secrets: Vec::new(),
+                idle_evict_secs: 60,
+            })
+            .await;
+        if let Err(err) = create_res {
+            let _ = fs::remove_file(&staging_disk);
+            let _ = fs::remove_file(&bundle_path);
+            return Err(err);
+        }
+
+        let sync_res: Result<(), WorkspaceError> = async {
+            if has_bundle {
+                let bytes = fs::read(&bundle_path)?;
+                self.client
+                    .write_guest_file(
+                        &self.settings.tenant,
+                        &sync_sb_id,
+                        "/tmp/mabox-delta.bundle",
+                        &bytes,
+                    )
+                    .await?;
+            }
+            let mut env = BTreeMap::new();
+            let host_secs = unix_now_ms() / 1000;
+            env.insert("MABOX_TARGET_COMMIT".to_owned(), target_commit.to_owned());
+            env.insert(
+                "MABOX_FILE_SECS".to_owned(),
+                host_secs.saturating_sub(120).to_string(),
+            );
+            env.insert(
+                "MABOX_INDEX_SECS".to_owned(),
+                host_secs.saturating_sub(1).to_string(),
+            );
+            env.insert(
+                "MABOX_HAS_BUNDLE".to_owned(),
+                if has_bundle { "1" } else { "0" }.to_owned(),
+            );
+            env.insert(
+                "MABOX_ADVANCE_WT".to_owned(),
+                if advance_checked_out { "1" } else { "0" }.to_owned(),
+            );
+            if target_ref.contains('/') {
+                env.insert(
+                    "MABOX_REMOTE_REF".to_owned(),
+                    format!("refs/remotes/{target_ref}"),
+                );
+            }
+            let script = concat!(
+                "set -e; ",
+                "cd /repo; ",
+                "if [ \"$MABOX_HAS_BUNDLE\" = \"1\" ]; then ",
+                "  git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none fetch --quiet --force /tmp/mabox-delta.bundle '+*:refs/mabox/synced/*'; ",
+                "  rm -f /tmp/mabox-delta.bundle; ",
+                "fi; ",
+                "if [ -n \"$MABOX_REMOTE_REF\" ]; then ",
+                "  git -c safe.directory='*' update-ref \"$MABOX_REMOTE_REF\" \"$MABOX_TARGET_COMMIT\" 2>/dev/null || true; ",
+                "fi; ",
+                "if [ \"$MABOX_ADVANCE_WT\" = \"1\" ]; then ",
+                "  date -u -s \"@$MABOX_FILE_SECS\" >/dev/null 2>&1 || true; ",
+                "  git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none reset --hard --quiet \"$MABOX_TARGET_COMMIT\"; ",
+                "  git -c safe.directory='*' -c core.hooksPath=/dev/null clean -fd --quiet; ",
+                "  cur_s=$(date -u +%s); target_s=$MABOX_INDEX_SECS; [ \"$cur_s\" -ge \"$target_s\" ] && target_s=$((cur_s + 2)); ",
+                "  date -u -s \"@$target_s\" >/dev/null 2>&1 || true; ",
+                "  git -c safe.directory='*' -c core.hooksPath=/dev/null update-index -q --refresh >/dev/null 2>&1 || true; ",
+                "  git -c safe.directory='*' -c core.hooksPath=/dev/null status --porcelain >/dev/null 2>&1 || true; ",
+                "  git -c safe.directory='*' update-ref refs/mabox/base \"$MABOX_TARGET_COMMIT\"; ",
+                "fi; ",
+                "cd /; ",
+                "sync; ",
+                "umount /repo"
+            );
+            let out = self
+                .client
+                .exec(ExecRequest {
+                    tenant: self.settings.tenant.clone(),
+                    sandbox_id: sync_sb_id.clone(),
+                    command: vec!["/bin/sh".to_owned(), "-lc".to_owned(), script.to_owned()],
+                    cwd: Some("/".to_owned()),
+                    env,
+                    timeout_ms: Some(120_000),
+                })
+                .await?;
+            if out.exit_code != 0 {
+                return Err(WorkspaceError::Git(format!(
+                    "incremental base.ext4 sync failed: {}",
+                    out.stderr_lossy()
+                )));
+            }
+            Ok(())
+        }
+        .await;
+
+        let _ = self
+            .client
+            .destroy_sandbox(&self.settings.tenant, &sync_sb_id)
+            .await;
+        let _ = fs::remove_file(&bundle_path);
+
+        if let Err(err) = sync_res {
+            let _ = fs::remove_file(&staging_disk);
+            return Err(err);
+        }
+
+        fs::rename(&staging_disk, base_disk)?;
+        meta.record_commit(target_commit);
+        if advance_checked_out {
+            target_commit.clone_into(&mut meta.checked_out_commit);
+        }
+        meta.updated_at_unix_ms = unix_now_ms();
+        meta.save(base_meta_path)?;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1784,23 +2528,93 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             WorktreeState::Staged => {}
         }
 
-        // Materialize a `Staged` local shadow worktree into a real microVM.
+        // Materialize a `Staged` local worktree (either `LocalBlock` `/dev/vdb`
+        // or `LocalShadow` `VirtioFS + overlayfs`) into a real microVM.
         self.ensure_daemon_ready().await?;
         let config = self.load_config()?;
-        let frozen_lower = record.frozen_lowerdir.as_ref().ok_or_else(|| {
-            WorkspaceError::InvalidState(format!(
-                "staged worktree `{name}` is missing frozen_lowerdir"
-            ))
-        })?;
+
+        // If `LocalBlock` was deferred without a pre-existing `base.ext4`, build
+        // `base.ext4` once now and O(1)-clone `disks/<name>.ext4`; in `Auto`
+        // mode, seamlessly fall back to `LocalShadow` if the guest lacks `mkfs.ext4`.
+        if record.mode == WorktreeMode::LocalBlock && record.disk_image.is_none() {
+            let backend_pref = config.effective_storage_backend();
+            let target_ref = if record.base_spec == "working-tree" {
+                "HEAD"
+            } else {
+                record.base_spec.as_str()
+            };
+            let advance_wt = record.base_spec == "working-tree" || record.base_spec == "HEAD";
+            if let Some((base_path, meta, _, _)) = self
+                .try_prepare_base_disk(
+                    &config,
+                    backend_pref,
+                    &record.hide_paths,
+                    target_ref,
+                    &record.base_commit,
+                    advance_wt,
+                    false,
+                )
+                .await?
+            {
+                let wt_disk = self
+                    .project_dir()
+                    .join("disks")
+                    .join(format!("{name}.ext4"));
+                clone_disk_image_cow(&base_path, &wt_disk)?;
+                record.disk_image = Some(wt_disk);
+                record.pending_checkout_commit = (meta.checked_out_commit != record.base_commit)
+                    .then(|| record.base_commit.clone());
+            } else {
+                let frozen_lowerdir = self.project_dir().join("bases").join(name);
+                freeze_cow_directory(
+                    &self.settings.repo_root,
+                    &frozen_lowerdir,
+                    &record.hide_paths,
+                )?;
+                if record.base_spec != "working-tree" {
+                    reset_frozen_dir_to_commit(&frozen_lowerdir, &record.base_commit)?;
+                }
+                record.mode = WorktreeMode::LocalShadow;
+                record.frozen_lowerdir = Some(frozen_lowerdir);
+                record.host_delta_patch = None;
+                record.pending_checkout_commit = None;
+            }
+        }
+
         let sandbox_id = self.make_sandbox_id(name);
-        let mount = WorkspaceMountSpec {
-            name: "repo".to_owned(),
-            source: frozen_lower.to_string_lossy().into_owned(),
-            mount_path: record.mount_path.clone(),
-            read_only: false,
-            kind: "shadow".to_owned(),
-            write_mode: "ephemeral".to_owned(),
-            hide_paths: record.hide_paths.clone(),
+        let mount = if record.mode == WorktreeMode::LocalBlock {
+            let disk_path = record.disk_image.as_ref().ok_or_else(|| {
+                WorkspaceError::InvalidState(format!(
+                    "block worktree `{name}` is missing disk_image"
+                ))
+            })?;
+            WorkspaceMountSpec {
+                name: "repo".to_owned(),
+                source: disk_path.to_string_lossy().into_owned(),
+                mount_path: record.mount_path.clone(),
+                read_only: false,
+                kind: "block".to_owned(),
+                write_mode: "read_write".to_owned(),
+                hide_paths: Vec::new(),
+            }
+        } else {
+            let frozen_lower = record.frozen_lowerdir.as_ref().ok_or_else(|| {
+                WorkspaceError::InvalidState(format!(
+                    "staged worktree `{name}` is missing frozen_lowerdir"
+                ))
+            })?;
+            // `frozen_lowerdir` is already scrubbed by `freeze_cow_directory`, so
+            // passing empty `hide_paths` enables the runtime's zero-clone direct
+            // read-only VirtioFS lowerdir path.
+            WorkspaceMountSpec {
+                name: "repo".to_owned(),
+                source: frozen_lower.to_string_lossy().into_owned(),
+                mount_path: record.mount_path.clone(),
+                read_only: false,
+                kind: "shadow".to_owned(),
+                write_mode: "ephemeral".to_owned(),
+                hide_paths: Vec::new(),
+            }
         };
 
         let _ = self
@@ -1820,16 +2634,33 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             })
             .await?;
 
-        // Anchor `refs/mabox/base` inside the guest VM's private overlay BEFORE
-        // replaying any staged agent writes, so `wt diff` isolates strictly
-        // agent edits even when the host working tree was dirty at fork time.
-        // Destroy the newly created VM if post-boot setup fails so no VM leaks.
+        // Anchor `refs/mabox/base` inside the guest VM BEFORE replaying any
+        // staged agent writes, so `wt diff` isolates strictly agent edits even
+        // when the host working tree was dirty at fork time. Destroy the VM on
+        // any setup failure so no VM leaks.
         let setup_res: Result<String, WorkspaceError> = async {
-            let guest_base_commit = self
-                .anchor_guest_base(&sandbox_id, &record.mount_path, &record.base_commit)
-                .await?;
+            let guest_base_commit = if record.mode == WorktreeMode::LocalBlock {
+                if record.pending_checkout_commit.is_none() && record.host_delta_patch.is_none() {
+                    // Zero-exec fast path: `base.ext4` already contains exact
+                    // Linux ext4 `.git/index`, tuned `.git/config`, and
+                    // `refs/mabox/base == base_commit`!
+                    record.base_commit.clone()
+                } else {
+                    self.finalize_block_guest_base(
+                        &sandbox_id,
+                        &record.mount_path,
+                        record.pending_checkout_commit.as_deref(),
+                        record.host_delta_patch.as_deref(),
+                        &record.base_commit,
+                    )
+                    .await?
+                }
+            } else {
+                self.anchor_guest_base(&sandbox_id, &record.mount_path, &record.base_commit)
+                    .await?
+            };
 
-            // Replay pre-VM staged writes/deletes into guest ext4 upperdir.
+            // Replay pre-VM staged writes/deletes into guest ext4 filesystem.
             if let Some(stage_dir) = &record.stage_dir {
                 let store = StageStore::new(stage_dir.clone());
                 let entries = store.entries()?;
@@ -1870,6 +2701,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 }
                 store.clear()?;
             }
+            if let Some(patch_path) = &record.host_delta_patch {
+                let _ = fs::remove_file(patch_path);
+            }
             Ok(guest_base_commit)
         }
         .await;
@@ -1888,11 +2722,93 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         record.state = WorktreeState::Running;
         record.guest_base_commit = Some(guest_base_commit);
         record.stage_dir = None;
+        record.host_delta_patch = None;
+        record.pending_checkout_commit = None;
         record.last_activity_unix_ms = unix_now_ms();
         registry.worktrees.insert(name.to_owned(), record.clone());
         self.save_registry(&registry)?;
 
         Ok(record)
+    }
+
+    async fn finalize_block_guest_base(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+        pending_checkout_commit: Option<&str>,
+        host_delta_patch: Option<&Path>,
+        fallback_commit: &str,
+    ) -> Result<String, WorkspaceError> {
+        let mut has_patch = false;
+        if let Some(patch_path) = host_delta_patch
+            && patch_path.is_file()
+        {
+            let bytes = fs::read(patch_path)?;
+            if !bytes.is_empty() {
+                self.client
+                    .write_guest_file(
+                        &self.settings.tenant,
+                        sandbox_id,
+                        "/tmp/mabox-host-delta.patch",
+                        &bytes,
+                    )
+                    .await?;
+                has_patch = true;
+            }
+        }
+
+        let mut env = BTreeMap::new();
+        env.insert("MABOX_FALLBACK".to_owned(), fallback_commit.to_owned());
+        if let Some(target) = pending_checkout_commit {
+            env.insert("MABOX_CHECKOUT_COMMIT".to_owned(), target.to_owned());
+        }
+        env.insert(
+            "MABOX_HAS_PATCH".to_owned(),
+            if has_patch { "1" } else { "0" }.to_owned(),
+        );
+        let script = concat!(
+            "set -e; ",
+            "trap 'rm -f /tmp/mabox-host-delta.patch' EXIT; ",
+            "if [ -n \"$MABOX_CHECKOUT_COMMIT\" ]; then ",
+            "  git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none reset --hard --quiet \"$MABOX_CHECKOUT_COMMIT\"; ",
+            "fi; ",
+            "if [ \"$MABOX_HAS_PATCH\" = \"1\" ]; then ",
+            "  git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none apply --whitespace=nowarn /tmp/mabox-host-delta.patch; ",
+            "  tmp_idx=/tmp/mabox-base-$$.idx; ",
+            "  cp .git/index \"$tmp_idx\" 2>/dev/null || true; ",
+            "  GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A; ",
+            "  tree=$(GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none write-tree); ",
+            "  rm -f \"$tmp_idx\"; ",
+            "  base=$(git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none -c user.name=mabox -c user.email=mabox@local commit-tree \"$tree\" -p HEAD -m 'mabox base snapshot'); ",
+            "else ",
+            "  base=$(git -c safe.directory='*' rev-parse HEAD); ",
+            "fi; ",
+            "git -c safe.directory='*' -c core.fsync=none update-ref refs/mabox/base \"$base\"; ",
+            "printf '%s' \"$base\""
+        );
+        let out = self
+            .client
+            .exec(ExecRequest {
+                tenant: self.settings.tenant.clone(),
+                sandbox_id: sandbox_id.to_owned(),
+                command: vec!["/bin/sh".to_owned(), "-lc".to_owned(), script.to_owned()],
+                cwd: Some(workdir.to_owned()),
+                env,
+                timeout_ms: Some(60_000),
+            })
+            .await?;
+        if out.exit_code != 0 {
+            return Err(WorkspaceError::Git(format!(
+                "failed to finalize block guest base: {}",
+                out.stderr_lossy()
+            )));
+        }
+        let sha = out.stdout_lossy().trim().to_owned();
+        if sha.is_empty() {
+            Ok(fallback_commit.to_owned())
+        } else {
+            Ok(sha)
+        }
     }
 
     async fn anchor_guest_base(
@@ -1993,7 +2909,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             "tmp_idx=/tmp/mabox-export-$$.idx; ",
             "trap 'rm -f \"$tmp_idx\"' EXIT; ",
             "cp .git/index \"$tmp_idx\" 2>/dev/null || GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null read-tree \"$MABOX_DIFF_BASE\"; ",
-            "GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A; ",
+            "GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A; ",
             "GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null diff --cached --binary \"$MABOX_DIFF_BASE\""
         );
         let out = self
@@ -2152,6 +3068,57 @@ fn extract_conflict_paths(unmerged_stdout: &str, apply_stderr: &str) -> Vec<Stri
 fn next_unique_id(prefix: &str) -> String {
     let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{}-{seq}", unix_now_ms())
+}
+
+fn hide_paths_covered(existing: &[String], required: &[String]) -> bool {
+    required
+        .iter()
+        .all(|req| existing.iter().any(|item| item == req))
+}
+
+struct BaseDiskLockGuard(PathBuf);
+
+impl Drop for BaseDiskLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn acquire_base_disk_lock(lock_path: &Path) -> Result<BaseDiskLockGuard, WorkspaceError> {
+    let deadline = SystemTime::now() + Duration::from_secs(60);
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                let _ = writeln!(file, "{}", std::process::id());
+                return Ok(BaseDiskLockGuard(lock_path.to_path_buf()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Reclaim stale lock files older than 120 seconds.
+                if let Ok(meta) = fs::metadata(lock_path)
+                    && let Ok(modified) = meta.modified()
+                    && modified
+                        .elapsed()
+                        .is_ok_and(|age| age > Duration::from_secs(120))
+                {
+                    let _ = fs::remove_file(lock_path);
+                    continue;
+                }
+                if SystemTime::now() >= deadline {
+                    return Err(WorkspaceError::InvalidState(format!(
+                        "timed out waiting for base disk lock {}",
+                        lock_path.display()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        }
+    }
 }
 
 fn unix_now_ms() -> u64 {

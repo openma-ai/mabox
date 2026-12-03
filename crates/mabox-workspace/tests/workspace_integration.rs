@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use mabox_workspace::{
     BoxFuture, CreateSandboxRequest, DEFAULT_HIDE_PATHS, DEFAULT_MAX_PATCH_BYTES, DiffOptions,
     EngineSettings, ExecOutput, ExecRequest, ForkOptions, ForkSandboxRequest, InitOptions,
-    MergeStatus, PublishMode, PublishOptions, SandboxInfo, SecretSpec, TemplateInfo,
-    WorkspaceConfig, WorkspaceControlClient, WorkspaceEngine, WorkspaceError, WorktreeState,
+    MergeStatus, PublishMode, PublishOptions, SandboxInfo, SecretSpec, StorageBackend,
+    TemplateInfo, WorkspaceConfig, WorkspaceControlClient, WorkspaceEngine, WorkspaceError,
+    WorktreeState, discover_repo_root, export_incremental_bundle, has_ext4_superblock,
     parse_workspace_toml, render_workspace_toml, validate_patch,
 };
 use serde_json::Value;
@@ -575,7 +576,12 @@ async fn deferred_staging_case_sensitive_then_transparent_materialization() {
         },
     );
 
-    let init = engine.init(InitOptions::default()).expect("init");
+    let init = engine
+        .init(InitOptions {
+            storage_backend: Some(StorageBackend::OverlayFs),
+            ..InitOptions::default()
+        })
+        .expect("init");
     assert!(init.config_path.is_file());
 
     // Fork starts in Staged state with ZERO microVM spawned.
@@ -992,4 +998,55 @@ async fn publish_branch_on_dirty_host_never_runs_hooks_and_supports_merge_steps_
     engine.remove("feat-ui", true).await.expect("force remove");
     let list = engine.list(false).await.expect("list");
     assert!(!list.iter().any(|w| w.name == "feat-ui"));
+}
+
+#[test]
+fn block_disk_helpers_and_storage_backend_toml_roundtrip() {
+    let mut cfg = WorkspaceConfig::default();
+    assert_eq!(cfg.runtime.storage_backend, StorageBackend::Auto);
+    cfg.runtime.storage_backend = StorageBackend::BlockExt4;
+    let rendered = render_workspace_toml(&cfg);
+    assert!(rendered.contains("storage_backend = \"block-ext4\""));
+    let parsed = parse_workspace_toml(&rendered).expect("parse block-ext4");
+    assert_eq!(parsed.runtime.storage_backend, StorageBackend::BlockExt4);
+
+    let tmp = TempDir::new("block-helpers");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    let c1 = init_sample_repo(&repo);
+
+    // Pure-Rust ancestor walk finds repo root from nested directory.
+    let nested = repo.join("src");
+    assert_eq!(
+        discover_repo_root(&nested).expect("discover from nested"),
+        fs::canonicalize(&repo).expect("canon repo")
+    );
+
+    // Ext4 superblock magic detection (0xEF53 little-endian at offset 1080).
+    let fake_disk = tmp.path().join("fake.ext4");
+    let mut buf = vec![0u8; 2048];
+    fs::write(&fake_disk, &buf).expect("write zeros");
+    assert!(!has_ext4_superblock(&fake_disk));
+    buf[1024 + 56] = 0x53;
+    buf[1024 + 57] = 0xEF;
+    fs::write(&fake_disk, &buf).expect("write magic");
+    assert!(has_ext4_superblock(&fake_disk));
+
+    // Incremental bundle is empty when target == excluded commit, and non-empty after a new commit.
+    let bundle_path = tmp.path().join("delta.bundle");
+    assert!(
+        !export_incremental_bundle(&repo, "HEAD", &c1, std::slice::from_ref(&c1), &bundle_path)
+            .expect("empty bundle check")
+    );
+
+    fs::write(repo.join("src/extra.rs"), "pub fn two() -> u32 { 2 }\n").expect("write extra");
+    git(&repo, &["add", "src/extra.rs"]);
+    git(&repo, &["commit", "-m", "second"]);
+    let c2 = git(&repo, &["rev-parse", "HEAD"]);
+    assert!(
+        export_incremental_bundle(&repo, "HEAD", &c2, &[c1], &bundle_path)
+            .expect("incremental bundle")
+    );
+    assert!(bundle_path.is_file());
+    assert!(fs::metadata(&bundle_path).expect("meta").len() > 0);
 }

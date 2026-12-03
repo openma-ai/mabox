@@ -12,8 +12,8 @@ use std::process::ExitCode;
 use mabox_workspace::{
     BoxFuture, CreateSandboxRequest, DiffOptions, EngineSettings, ExecOutput, ExecRequest,
     ForkOptions, ForkSandboxRequest, InitOptions, MergeStatus, PublishMode, PublishOptions,
-    SandboxInfo, SecretSpec, TemplateInfo, WorkspaceControlClient, WorkspaceEngine, WorkspaceError,
-    is_local_endpoint,
+    RefreshBaseOptions, SandboxInfo, SecretSpec, StorageBackend, TemplateInfo,
+    WorkspaceControlClient, WorkspaceEngine, WorkspaceError, is_local_endpoint,
 };
 use serde_json::{Value, json};
 
@@ -684,7 +684,7 @@ pub async fn cmd_worktree(globals: &mut GlobalOpts, args: &[String]) -> Result<E
             Ok(ExitCode::SUCCESS)
         }
         "init" => {
-            cmd_wt_init(globals, rest)?;
+            cmd_wt_init(globals, rest).await?;
             Ok(ExitCode::SUCCESS)
         }
         "fork" | "create" => cmd_wt_fork(globals, rest).await,
@@ -728,6 +728,10 @@ pub async fn cmd_worktree(globals: &mut GlobalOpts, args: &[String]) -> Result<E
             cmd_wt_refresh(globals, rest).await?;
             Ok(ExitCode::SUCCESS)
         }
+        "refresh-base" => {
+            cmd_wt_refresh_base(globals, rest).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         other => Err(format!(
             "unknown subcommand `mabox worktree {other}`; run `mabox wt --help`"
         )),
@@ -756,13 +760,16 @@ SUBCOMMANDS
   publish <NAME>            Promote validated changes (--mode branch|working-tree|patch, --branch B)
   sync <NAME>               Sync newer host/remote commits (--from HEAD|origin/main) into warm VM
   rm <NAME>                 Destroy worktree and clean frozen base (--all, --force)
-  refresh                   Re-bake warm OCI template Golden Snapshot (--template ID)"
+  refresh                   Re-bake warm OCI template Golden Snapshot (--template ID)
+  refresh-base              Build or incrementally git-fetch update shared base.ext4 (--base REF, --fetch, --force)"
     );
 }
 
-fn cmd_wt_init(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+#[allow(clippy::too_many_lines)]
+async fn cmd_wt_init(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let mut dir: Option<PathBuf> = None;
     let mut opts = InitOptions::default();
+    let mut prepare_base = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -788,6 +795,15 @@ fn cmd_wt_init(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> 
                         .map_err(|e| format!("invalid --idle-evict-secs: {e}"))?,
                 );
             }
+            "--storage-backend" => {
+                let raw = take_value(args, &mut i, "--storage-backend")?;
+                opts.storage_backend =
+                    Some(StorageBackend::parse(&raw).map_err(|e| e.to_string())?);
+            }
+            "--prepare-base" => {
+                prepare_base = true;
+                i += 1;
+            }
             "--hide" => opts.extra_hide.push(take_value(args, &mut i, "--hide")?),
             "--allow-host" => {
                 opts.allow_hosts
@@ -803,18 +819,54 @@ fn cmd_wt_init(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> 
 
     let engine = build_engine(globals, dir.as_ref())?;
     let res = engine.init(opts).map_err(|e| e.to_string())?;
+    let base_res = if prepare_base {
+        Some(
+            engine
+                .refresh_base(RefreshBaseOptions::default())
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     if globals.json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-        );
+        if let Some(base) = base_res {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "init": res,
+                    "base": base,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            );
+        }
     } else {
         println!(
-            "initialized worktree config at {} (default_base={}, publish_prefix={})",
+            "initialized worktree config at {} (default_base={}, publish_prefix={}, storage_backend={})",
             res.config_path.display(),
             res.config.default_base,
-            res.config.publish_branch_prefix
+            res.config.publish_branch_prefix,
+            res.config.runtime.storage_backend.as_str()
         );
+        if let Some(base) = base_res {
+            if let Some(path) = &base.base_disk_path {
+                println!(
+                    "prepared base.ext4 at {} (commit={})",
+                    path.display(),
+                    &base.checked_out_commit[..base.checked_out_commit.len().min(12)]
+                );
+            } else {
+                println!(
+                    "storage backend resolved to {} (no base.ext4 disk needed)",
+                    base.backend.as_str()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -1725,6 +1777,64 @@ async fn cmd_wt_refresh(globals: &mut GlobalOpts, args: &[String]) -> Result<(),
         println!(
             "refreshed template `{}` v{} (status={})",
             info.template_id, info.version, info.status
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_wt_refresh_base(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut opts = RefreshBaseOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--base" => opts.target_ref = Some(take_value(args, &mut i, "--base")?),
+            "--fetch" => {
+                opts.fetch = true;
+                i += 1;
+            }
+            "--force" => {
+                opts.force_rebuild = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown option for `mabox wt refresh-base`: {other}"
+                ));
+            }
+        }
+    }
+    let engine = build_engine(globals, None)?;
+    let res = engine.refresh_base(opts).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+        );
+    } else if let Some(path) = &res.base_disk_path {
+        let action = if res.rebuilt {
+            "built"
+        } else if res.incremental_updated {
+            "incrementally updated"
+        } else {
+            "up-to-date"
+        };
+        println!(
+            "base.ext4 {action} at {} (commit={}, synced_commits={})",
+            path.display(),
+            &res.checked_out_commit[..res.checked_out_commit.len().min(12)],
+            res.synced_commits
+        );
+    } else {
+        println!(
+            "storage backend resolved to {} (no base.ext4 disk needed)",
+            res.backend.as_str()
         );
     }
     Ok(())

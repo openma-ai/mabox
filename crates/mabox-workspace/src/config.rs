@@ -36,6 +36,55 @@ pub const DEFAULT_HIDE_PATHS: &[&str] = &[".env", ".env.*", ".git/hooks", "*.pem
 /// Default maximum exported patch size accepted by the host validator (32 MiB).
 pub const DEFAULT_MAX_PATCH_BYTES: usize = 32 * 1024 * 1024;
 
+/// Fixed logical size (64 GiB sparse) for per-repo `base.ext4` and cloned
+/// per-worktree block disks so they match Apple VZ Golden Snapshot geometry.
+pub const DEFAULT_BASE_DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Local worktree storage backend selection under `[runtime]`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageBackend {
+    /// Automatically uses `BlockExt4` on filesystems supporting O(1) file
+    /// reflinks (macOS APFS, Linux XFS/Btrfs) and transparently falls back to
+    /// `OverlayFs` on non-reflink filesystems (Linux ext4, NTFS) or when the
+    /// guest image lacks `mkfs.ext4`.
+    #[default]
+    Auto,
+    /// Persistent per-repo sparse `base.ext4` block disk cloned O(1) per
+    /// worktree and attached directly as `/dev/vdb`.
+    BlockExt4,
+    /// Zero-redundancy read-only `VirtioFS` + Linux `overlayfs (redirect_dir=on)`.
+    OverlayFs,
+}
+
+impl StorageBackend {
+    /// Parses a storage backend name (`auto`, `block-ext4`, `overlayfs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError::Config`] if the string is unrecognized.
+    pub fn parse(raw: &str) -> Result<Self, WorkspaceError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "block-ext4" | "block_ext4" | "block" | "ext4" => Ok(Self::BlockExt4),
+            "overlayfs" | "overlay" | "shadow" => Ok(Self::OverlayFs),
+            other => Err(WorkspaceError::Config(format!(
+                "unsupported storage_backend `{other}`; expected `auto`, `block-ext4`, or `overlayfs`"
+            ))),
+        }
+    }
+
+    /// Canonical kebab-case string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::BlockExt4 => "block-ext4",
+            Self::OverlayFs => "overlayfs",
+        }
+    }
+}
+
 /// Top-level `.mabox/workspace.toml` configuration.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
@@ -57,6 +106,8 @@ pub struct WorkspaceConfig {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeConfig {
     pub idle_evict_secs: u64,
+    #[serde(default)]
+    pub storage_backend: StorageBackend,
 }
 
 /// Shadow mount settings under `[shadow]`.
@@ -94,6 +145,7 @@ impl Default for WorkspaceConfig {
             test_cmd: None,
             runtime: RuntimeConfig {
                 idle_evict_secs: DEFAULT_IDLE_EVICT_SECS,
+                storage_backend: StorageBackend::Auto,
             },
             shadow: ShadowConfig {
                 hide: DEFAULT_HIDE_PATHS.iter().map(|s| (*s).to_owned()).collect(),
@@ -131,6 +183,18 @@ impl WorkspaceConfig {
             push_unique(item);
         }
         out
+    }
+
+    /// Returns the effective storage backend, honoring `MABOX_WT_STORAGE_BACKEND`
+    /// if set in the process environment.
+    #[must_use]
+    pub fn effective_storage_backend(&self) -> StorageBackend {
+        if let Ok(raw) = env::var("MABOX_WT_STORAGE_BACKEND")
+            && let Ok(parsed) = StorageBackend::parse(&raw)
+        {
+            return parsed;
+        }
+        self.runtime.storage_backend
     }
 
     /// Loads `.mabox/workspace.toml` from `repo_root` if present, otherwise
@@ -233,6 +297,13 @@ pub fn render_workspace_toml(config: &WorkspaceConfig) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "[runtime]");
     let _ = writeln!(out, "idle_evict_secs = {}", config.runtime.idle_evict_secs);
+    if config.runtime.storage_backend != StorageBackend::Auto {
+        let _ = writeln!(
+            out,
+            "storage_backend = {}",
+            toml_quote(config.runtime.storage_backend.as_str())
+        );
+    }
 
     let _ = writeln!(out);
     let _ = writeln!(out, "[shadow]");
@@ -393,6 +464,10 @@ pub fn parse_workspace_toml(input: &str) -> Result<WorkspaceConfig, WorkspaceErr
                 config.runtime.idle_evict_secs = value_buf.parse::<u64>().map_err(|e| {
                     WorkspaceError::Config(format!("invalid idle_evict_secs `{value_buf}`: {e}"))
                 })?;
+            }
+            ("runtime", "storage_backend") => {
+                let raw = parse_toml_string(&value_buf)?;
+                config.runtime.storage_backend = StorageBackend::parse(&raw)?;
             }
             ("shadow", "hide") => {
                 config.shadow.hide = parse_toml_string_array(&value_buf)?;

@@ -1104,10 +1104,11 @@ export class Workspace {
   ): Promise<WorkspaceStepView> {
     const script = [
       "set -e",
-      "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A",
-      'git -c safe.directory=\'*\' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c gc.auto=0 -c maintenance.auto=false -c user.name=mabox-worktree -c user.email=worktree@mabox.local commit -q --allow-empty -m "$MABOX_STEP_MSG"',
-      "sha=$(git -c safe.directory='*' rev-parse HEAD)",
-      'git -c safe.directory=\'*\' update-ref "$MABOX_WT_REF" "$sha"',
+      "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A",
+      "tree=$(git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none write-tree)",
+      "parent=$(git -c safe.directory='*' rev-parse --verify HEAD 2>/dev/null || true)",
+      'if [ -n "$parent" ]; then sha=$(git -c safe.directory=\'*\' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none -c gc.auto=0 -c maintenance.auto=false -c user.name=mabox-worktree -c user.email=worktree@mabox.local commit-tree "$tree" -p "$parent" -m "$MABOX_STEP_MSG"); else sha=$(git -c safe.directory=\'*\' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none -c gc.auto=0 -c maintenance.auto=false -c user.name=mabox-worktree -c user.email=worktree@mabox.local commit-tree "$tree" -m "$MABOX_STEP_MSG"); fi',
+      'printf "update HEAD %s\\nupdate %s %s\\n" "$sha" "$MABOX_WT_REF" "$sha" | git -c safe.directory=\'*\' -c core.hooksPath=/dev/null -c core.fsync=none update-ref --stdin',
       'printf "%s" "$sha"',
     ].join("; ");
     const res = await this.exec(script, {
@@ -1176,7 +1177,7 @@ export class Workspace {
       "tmp_idx=/tmp/mabox-export-$$.idx",
       'trap \'rm -f "$tmp_idx"\' EXIT',
       'cp .git/index "$tmp_idx" 2>/dev/null || GIT_INDEX_FILE="$tmp_idx" git -c safe.directory=\'*\' -c core.hooksPath=/dev/null read-tree "$MABOX_DIFF_BASE"',
-      'GIT_INDEX_FILE="$tmp_idx" git -c safe.directory=\'*\' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A',
+      'GIT_INDEX_FILE="$tmp_idx" git -c safe.directory=\'*\' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A',
       'GIT_INDEX_FILE="$tmp_idx" git -c safe.directory=\'*\' -c core.hooksPath=/dev/null diff --cached --binary "$MABOX_DIFF_BASE"',
     ].join("; ");
     const out = await this.exec(script, {

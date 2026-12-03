@@ -812,6 +812,9 @@ pub enum MountKind {
     Memory,
     Shadow,
     Volume,
+    /// Raw ext4 block disk image attached as an extra `virtio-blk` device
+    /// (`/dev/vdb`) for O(1) `CoW` cloning and native Linux block I/O.
+    Block,
 }
 
 /// Write semantics enforced for a sandbox mount.

@@ -35,8 +35,80 @@ pub enum WorktreeState {
 pub enum WorktreeMode {
     /// Local `MountKind::Shadow` over a frozen `CoW` lowerdir (`VirtioFS + overlayfs`).
     LocalShadow,
+    /// Local `MountKind::Block` backed by an O(1) `CoW`-cloned per-repo `base.ext4`
+    /// disk attached natively as `/dev/vdb`.
+    LocalBlock,
     /// Cloud or template-backed sandbox (`ADR-011` Golden Snapshot).
     CloudTemplate,
+}
+
+/// Persistent metadata describing a repository's shared `base.ext4` block image.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BaseDiskMeta {
+    /// Commit currently checked out in `base.ext4`'s working tree.
+    pub checked_out_commit: String,
+    /// Commits guaranteed to exist inside `base.ext4`'s `.git/objects`.
+    #[serde(default)]
+    pub synced_commits: Vec<String>,
+    /// Effective `hide_paths` stripped when `base.ext4` was built.
+    #[serde(default)]
+    pub hide_paths: Vec<String>,
+    /// Logical disk size in bytes.
+    #[serde(default)]
+    pub disk_size_bytes: u64,
+    #[serde(default)]
+    pub updated_at_unix_ms: u64,
+}
+
+impl BaseDiskMeta {
+    /// Loads `base-meta.json` if it exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file exists but cannot be parsed.
+    pub fn load(path: &Path) -> Result<Option<Self>, WorkspaceError> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(path)?;
+        let parsed: Self = serde_json::from_str(&raw).map_err(|e| {
+            WorkspaceError::Registry(format!(
+                "corrupt base disk metadata {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(Some(parsed))
+    }
+
+    /// Saves `base-meta.json` atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing fails.
+    pub fn save(&self, path: &Path) -> Result<(), WorkspaceError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let encoded = serde_json::to_vec_pretty(self)
+            .map_err(|e| WorkspaceError::Registry(format!("encode base disk metadata: {e}")))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, encoded)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Returns true if `commit` is already known to be inside `base.ext4`.
+    #[must_use]
+    pub fn contains_commit(&self, commit: &str) -> bool {
+        self.checked_out_commit == commit || self.synced_commits.iter().any(|c| c == commit)
+    }
+
+    /// Records `commit` in `synced_commits` if not already tracked.
+    pub fn record_commit(&mut self, commit: &str) {
+        if !self.synced_commits.iter().any(|c| c == commit) {
+            self.synced_commits.push(commit.to_owned());
+        }
+    }
 }
 
 /// Lightweight code savepoint recorded via `mabox wt step`.
@@ -74,6 +146,17 @@ pub struct WorktreeRecord {
     pub template: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_lowerdir: Option<PathBuf>,
+    /// Per-worktree `CoW`-cloned `ext4` disk image when `mode == WorktreeMode::LocalBlock`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_image: Option<PathBuf>,
+    /// Optional host working-tree delta patch captured at fork time when
+    /// `mode == WorktreeMode::LocalBlock` and the host had uncommitted edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_delta_patch: Option<PathBuf>,
+    /// When `mode == WorktreeMode::LocalBlock` and `base_commit` differs from
+    /// `base.ext4`'s checked-out commit, records the commit to reset to on boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_checkout_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_dir: Option<PathBuf>,
     #[serde(default)]

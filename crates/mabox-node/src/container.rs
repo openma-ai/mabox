@@ -929,6 +929,12 @@ impl ContainerRuntime {
                     }
                     args.push(spec);
                 }
+                MountKind::Block => {
+                    return Err(ContainerRuntimeError::Mount(format!(
+                        "block mount {} is only supported on microVM runtimes",
+                        mount.mount_path
+                    )));
+                }
             }
         }
         Ok((args, shadows))

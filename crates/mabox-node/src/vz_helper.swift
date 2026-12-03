@@ -11,11 +11,17 @@ struct ShareConfig: Decodable {
     let read_only: Bool
 }
 
+struct ExtraDiskConfig: Decodable {
+    let path: String
+    let read_only: Bool
+}
+
 struct VmConfig: Decodable {
     let kernel_path: String
     let initrd_path: String?
     let boot_args: String
     let rootfs_path: String
+    let extra_disks: [ExtraDiskConfig]?
     let console_log_path: String
     let ctl_socket_path: String
     let vsock_socket_path: String
@@ -386,17 +392,30 @@ func main() {
     }
     vzConfig.bootLoader = bootLoader
 
-    // Rootfs Virtio block device
+    // Rootfs + optional extra Virtio block devices (/dev/vda, /dev/vdb, ...)
     do {
+        var storageDevices: [VZStorageDeviceConfiguration] = []
         let diskAttachment = try VZDiskImageStorageDeviceAttachment(
             url: URL(fileURLWithPath: config.rootfs_path),
             readOnly: false,
             cachingMode: .cached,
             synchronizationMode: .none
         )
-        vzConfig.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)]
+        storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: diskAttachment))
+        if let extraDisks = config.extra_disks {
+            for extra in extraDisks {
+                let extraAttachment = try VZDiskImageStorageDeviceAttachment(
+                    url: URL(fileURLWithPath: extra.path),
+                    readOnly: extra.read_only,
+                    cachingMode: .cached,
+                    synchronizationMode: .none
+                )
+                storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: extraAttachment))
+            }
+        }
+        vzConfig.storageDevices = storageDevices
     } catch {
-        fputs("mabox-vz-helper: failed to attach rootfs: \(error.localizedDescription)\n", stderr)
+        fputs("mabox-vz-helper: failed to attach block storage: \(error.localizedDescription)\n", stderr)
         exit(1)
     }
 

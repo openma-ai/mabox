@@ -750,6 +750,12 @@ pub fn prepare_firecracker_mounts(
                     });
                 }
             }
+            MountKind::Block => {
+                return Err(format!(
+                    "mount {} uses MountKind::Block which is only supported on local Apple VZ microVMs (use MountKind::Shadow or MountKind::Volume on Firecracker)",
+                    mount.name
+                ));
+            }
         }
     }
 

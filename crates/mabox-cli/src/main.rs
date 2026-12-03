@@ -2889,8 +2889,6 @@ async fn run_exec_capture(
     env_vars: BTreeMap<String, String>,
     timeout_ms: Option<u64>,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
-    let latest = get_sandbox(client, tenant, sandbox_id).await?;
-    let rev = latest["revision"].as_u64().unwrap_or(0);
     let program = &command[0];
     let args = &command[1..];
     let wait_ms = timeout_ms.map_or(DEFAULT_WAIT_MS, |t| t.min(30_000));
@@ -2898,7 +2896,6 @@ async fn run_exec_capture(
     let mut payload = json!({
         "tenant": tenant,
         "sandbox": sandbox_id,
-        "expected_revision": rev,
         "idempotency_key": next_id("exec"),
         "request_id": ID_SEQ.fetch_add(1, Ordering::Relaxed),
         "program": program,
@@ -3045,6 +3042,7 @@ async fn destroy_sandbox(
         .map_err(|e| e.to_string())?;
     if let Some(op_id) = destroyed["operation_id"].as_str() {
         wait_for_operation(client, op_id, READY_TIMEOUT_MS).await?;
+        return Ok(destroyed);
     }
     wait_for_observed(client, tenant, sandbox_id, "Stopped").await
 }

@@ -192,6 +192,78 @@ fn grow_root_ext4_online() {
 }
 
 #[cfg(target_os = "linux")]
+fn mount_guest_blk_directive(idx: usize, device: &str, mount_path: &str, mode: GuestBlkMode) {
+    use nix::mount::MsFlags;
+
+    match mode {
+        GuestBlkMode::ReadOnly => {
+            let _ = std::fs::create_dir_all(mount_path);
+            if let Err(err) = nix::mount::mount(
+                Some(device),
+                mount_path,
+                Some("ext4"),
+                MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                Option::<&str>::None,
+            ) && err != nix::errno::Errno::EBUSY
+            {
+                eprintln!(
+                    "mabox guest-agent PID 1 blk ro mount {device} -> {mount_path} warning: {err}"
+                );
+            }
+        }
+        GuestBlkMode::ReadWrite => {
+            let _ = std::fs::create_dir_all(mount_path);
+            if let Err(err) = nix::mount::mount(
+                Some(device),
+                mount_path,
+                Some("ext4"),
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                Option::<&str>::None,
+            ) && err != nix::errno::Errno::EBUSY
+            {
+                eprintln!(
+                    "mabox guest-agent PID 1 blk rw mount {device} -> {mount_path} warning: {err}"
+                );
+            }
+        }
+        GuestBlkMode::Ephemeral => {
+            let lower = format!("/run/mabox-mounts/lower_{idx}");
+            let upper = format!("/run/mabox-mounts/upper_{idx}");
+            let work = format!("/run/mabox-mounts/work_{idx}");
+            for dir in [lower.as_str(), upper.as_str(), work.as_str(), mount_path] {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Err(err) = nix::mount::mount(
+                Some(device),
+                lower.as_str(),
+                Some("ext4"),
+                MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                Option::<&str>::None,
+            ) && err != nix::errno::Errno::EBUSY
+            {
+                eprintln!(
+                    "mabox guest-agent PID 1 ephemeral lower mount {device} -> {lower} warning: {err}"
+                );
+                return;
+            }
+            let ovl_opts = format!("lowerdir={lower},upperdir={upper},workdir={work}");
+            if let Err(err) = nix::mount::mount(
+                Some("overlay"),
+                mount_path,
+                Some("overlay"),
+                MsFlags::empty(),
+                Some(ovl_opts.as_str()),
+            ) && err != nix::errno::Errno::EBUSY
+            {
+                eprintln!(
+                    "mabox guest-agent PID 1 ephemeral overlay mount -> {mount_path} warning: {err}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn apply_guest_boot_directives() {
     use nix::mount::MsFlags;
 
@@ -218,72 +290,7 @@ fn apply_guest_boot_directives() {
                 device,
                 mount_path,
                 mode,
-            } => match mode {
-                GuestBlkMode::ReadOnly => {
-                    let _ = std::fs::create_dir_all(mount_path);
-                    if let Err(err) = nix::mount::mount(
-                        Some(device.as_str()),
-                        mount_path.as_str(),
-                        Some("ext4"),
-                        MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-                        Option::<&str>::None,
-                    ) && err != nix::errno::Errno::EBUSY
-                    {
-                        eprintln!(
-                            "mabox guest-agent PID 1 blk ro mount {device} -> {mount_path} warning: {err}"
-                        );
-                    }
-                }
-                GuestBlkMode::ReadWrite => {
-                    let _ = std::fs::create_dir_all(mount_path);
-                    if let Err(err) = nix::mount::mount(
-                        Some(device.as_str()),
-                        mount_path.as_str(),
-                        Some("ext4"),
-                        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-                        Option::<&str>::None,
-                    ) && err != nix::errno::Errno::EBUSY
-                    {
-                        eprintln!(
-                            "mabox guest-agent PID 1 blk rw mount {device} -> {mount_path} warning: {err}"
-                        );
-                    }
-                }
-                GuestBlkMode::Ephemeral => {
-                    let lower = format!("/run/mabox-mounts/lower_{idx}");
-                    let upper = format!("/run/mabox-mounts/upper_{idx}");
-                    let work = format!("/run/mabox-mounts/work_{idx}");
-                    for dir in [&lower, &upper, &work, mount_path] {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                    if let Err(err) = nix::mount::mount(
-                        Some(device.as_str()),
-                        lower.as_str(),
-                        Some("ext4"),
-                        MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-                        Option::<&str>::None,
-                    ) && err != nix::errno::Errno::EBUSY
-                    {
-                        eprintln!(
-                            "mabox guest-agent PID 1 ephemeral lower mount {device} -> {lower} warning: {err}"
-                        );
-                        continue;
-                    }
-                    let ovl_opts = format!("lowerdir={lower},upperdir={upper},workdir={work}");
-                    if let Err(err) = nix::mount::mount(
-                        Some("overlay"),
-                        mount_path.as_str(),
-                        Some("overlay"),
-                        MsFlags::empty(),
-                        Some(ovl_opts.as_str()),
-                    ) && err != nix::errno::Errno::EBUSY
-                    {
-                        eprintln!(
-                            "mabox guest-agent PID 1 ephemeral overlay mount -> {mount_path} warning: {err}"
-                        );
-                    }
-                }
-            },
+            } => mount_guest_blk_directive(idx, device, mount_path, *mode),
             GuestBootMount::VaultBind {
                 source_path,
                 target_path,

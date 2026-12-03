@@ -1770,8 +1770,7 @@ impl FirecrackerRuntime {
     ///
     /// Returns [`FirecrackerRuntimeError::NotFound`] if the sandbox is not
     /// running or [`FirecrackerRuntimeError::Proxy`] if the TCP listener cannot
-    /// be bound.
-    #[cfg(unix)]
+    /// be bound or the host does not support Firecracker Unix sockets.
     pub fn open_ingress(
         &self,
         id: &SandboxId,

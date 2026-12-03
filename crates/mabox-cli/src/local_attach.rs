@@ -245,6 +245,9 @@ pub fn extract_artifacts_tar_gz(archive_bytes: &[u8], dest_dir: &Path) -> Result
         let src = stage_dir.join(&file_name);
         let dst = dest_dir.join(&file_name);
         if src.is_file() {
+            if cfg!(windows) && dst.exists() {
+                let _ = fs::remove_file(&dst);
+            }
             fs::rename(&src, &dst)
                 .map_err(|e| format!("failed installing {}: {e}", dst.display()))?;
         }

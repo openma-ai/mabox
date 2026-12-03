@@ -1456,6 +1456,7 @@ impl LsmStore {
             .get(&node.0)
             .map_or_else(|| self.inner.alloc_order(), |existing| existing.order);
         let pool = crate::normalize_pool_id(&metrics.pool).to_owned();
+        let recent_activity = metrics.recent_activity_sandboxes;
         let persisted = Arc::new(Ordered {
             order,
             item: PersistedNode {
@@ -1475,6 +1476,38 @@ impl LsmStore {
         let _ = self.inner.bump_store_revision();
         let mut batch = self.inner.new_batch();
         batch.put_node(&node.0, persisted.as_ref())?;
+        if !recent_activity.is_empty() {
+            let touched: HashSet<&str> = recent_activity.iter().map(String::as_str).collect();
+            let sb_g = self.inner.sandboxes.pin();
+            let target_keys: Vec<SandboxKey> = sb_g
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.item.observed == SandboxStateWire::Running
+                        && touched.contains(entry.item.sandbox.as_str())
+                        && entry.item.last_activity_unix_ms < now_unix_ms
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in target_keys {
+                let res = sb_g.compute(key.clone(), |entry| match entry {
+                    Some((_, current))
+                        if current.item.observed == SandboxStateWire::Running
+                            && current.item.last_activity_unix_ms < now_unix_ms =>
+                    {
+                        let mut updated = current.item.clone();
+                        updated.last_activity_unix_ms = now_unix_ms;
+                        Operation::Insert(Arc::new(Ordered {
+                            order: current.order,
+                            item: updated,
+                        }))
+                    }
+                    _ => Operation::Abort(()),
+                });
+                if let Compute::Updated { new, .. } = res {
+                    batch.put_sandbox(&key, new.1.as_ref())?;
+                }
+            }
+        }
         self.inner.commit_batch(batch)?;
         node_g.insert(node.0.clone(), persisted);
         Ok(())
@@ -2203,6 +2236,10 @@ impl LsmStore {
         drop(op_g);
 
         let is_destroy = new_op.item.kind == OperationKind::Destroy;
+        let is_wake = matches!(
+            new_op.item.kind,
+            OperationKind::Resume | OperationKind::Restore
+        );
         let sb_g = self.inner.sandboxes.pin();
         let sb_compute = sb_g.compute(key.clone(), |entry| match entry {
             None => Operation::Abort(ControlError::NotFound(key.clone())),
@@ -2217,6 +2254,9 @@ impl LsmStore {
                 }
                 let mut updated = current.item.clone();
                 updated.observed = event.observed;
+                if event.observed == SandboxStateWire::Running && is_wake {
+                    updated.last_activity_unix_ms = at_unix_ms;
+                }
                 if event.checkpoint.is_some() {
                     updated.checkpoint.clone_from(&event.checkpoint);
                 }
@@ -3430,11 +3470,28 @@ impl LsmStore {
                 .flat_map(|(_, entry)| entry.item.active_ingress_sandboxes.iter().cloned())
                 .collect()
         };
+        let busy_execs: HashSet<(String, String)> = {
+            let op_g = self.inner.operations.pin();
+            op_g.iter()
+                .filter(|(_, entry)| {
+                    entry.item.kind == OperationKind::Exec
+                        && matches!(
+                            entry.item.phase,
+                            OperationPhase::Pending | OperationPhase::Running
+                        )
+                })
+                .map(|(_, entry)| (entry.item.tenant.clone(), entry.item.sandbox.clone()))
+                .collect()
+        };
         let candidates = self.autopause_due_records(now_unix_ms)?;
         let mut operations = Vec::new();
         for sandbox in candidates {
             if sandbox.assigned_node.is_none()
                 || active_ingress.contains(sandbox.key.sandbox.as_str())
+                || busy_execs.contains(&(
+                    sandbox.key.tenant.clone(),
+                    sandbox.key.sandbox.as_str().to_owned(),
+                ))
             {
                 continue;
             }
@@ -4493,5 +4550,228 @@ mod tests {
         let decoded_json: AuditEvent = decode_lsm_record(&legacy_json).expect("json decode");
         assert_eq!(decoded_json, event);
         assert!(encoded.len() < legacy_json.len());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lsm_autopause_resets_activity_on_resume_skips_active_exec_and_tracks_recent_activity() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        use crate::{AutopausePolicy, CheckpointRef};
+        use mabox_core::{SandboxId, SandboxSpec};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-lsm-autopause-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let store = LsmStore::open(&dir).expect("open lsm");
+        let node = NodeId::new("lsm-node-1").expect("node");
+        store
+            .heartbeat_with_metrics(
+                &node,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8_192,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb");
+
+        let sb_key = SandboxKey::new("t-lsm", SandboxId::new("sb-lsm").expect("id")).expect("key");
+        let spec = SandboxSpec {
+            image_ref: "oci://example/base".into(),
+            vcpu_count: 2,
+            memory_mib: 1_024,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(5),
+        };
+        let policy = SandboxPolicy {
+            autopause: AutopausePolicy {
+                enabled: true,
+                idle_ttl_ms: 5_000,
+                grace_period_ms: 1_000,
+            },
+            ..SandboxPolicy::default()
+        };
+        let created = store
+            .create_with_policy(
+                &CreateRequest {
+                    key: sb_key.clone(),
+                    spec,
+                    idempotency_key: IdempotencyKey::new("lsm-create").expect("k"),
+                    now_unix_ms: 1_000,
+                },
+                &policy,
+            )
+            .expect("create");
+        let assigned = store
+            .assign_node(
+                &sb_key,
+                &node,
+                created.sandbox.revision,
+                &IdempotencyKey::new("lsm-assign").expect("k"),
+            )
+            .expect("assign");
+        store
+            .apply_node_event_at(
+                &sb_key,
+                &NodeEvent {
+                    operation_id: assigned.operation_id,
+                    sandbox: "sb-lsm".into(),
+                    generation: assigned.generation,
+                    fence_token: assigned.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                1_100,
+            )
+            .expect("running");
+
+        // Active Exec exempts sandbox from autopause.
+        let running = store.find_sandbox_by_id("sb-lsm").expect("sb");
+        let exec_op = store
+            .exec(
+                &sb_key,
+                running.revision,
+                &IdempotencyKey::new("lsm-exec").expect("k"),
+                &ExecRequest {
+                    request_id: 1,
+                    program: "/bin/sleep".into(),
+                    args: vec!["10".into()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
+                },
+            )
+            .expect("exec");
+        let exec_activity = store
+            .find_sandbox_by_id("sb-lsm")
+            .expect("sb")
+            .last_activity_unix_ms;
+        let past_ttl = exec_activity.saturating_add(20_000);
+        assert_eq!(
+            store
+                .reconcile_autopause(past_ttl)
+                .expect("skip busy exec")
+                .len(),
+            0
+        );
+
+        store
+            .apply_node_exec_result(
+                &sb_key,
+                &NodeExecResult {
+                    operation_id: exec_op.operation_id,
+                    sandbox: "sb-lsm".into(),
+                    generation: exec_op.request.generation,
+                    fence_token: exec_op.request.fence_token,
+                    request_id: 1,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exit_code: 0,
+                    error: None,
+                },
+            )
+            .expect("finish exec");
+
+        // Heartbeat with `recent_activity_sandboxes` bumps activity without bumping revision.
+        let rev_before = store.find_sandbox_by_id("sb-lsm").expect("sb").revision;
+        store
+            .heartbeat_with_metrics(
+                &node,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8_192,
+                    recent_activity_sandboxes: vec!["sb-lsm".into()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                past_ttl,
+            )
+            .expect("hb recent activity");
+        let refreshed = store.find_sandbox_by_id("sb-lsm").expect("sb");
+        assert_eq!(refreshed.last_activity_unix_ms, past_ttl);
+        assert_eq!(refreshed.revision, rev_before);
+        assert_eq!(
+            store
+                .reconcile_autopause(past_ttl + 5_999)
+                .expect("not due yet")
+                .len(),
+            0
+        );
+
+        // Autopause fires once silent past idle_ttl + grace, then resume resets activity.
+        let pause_at = past_ttl + 6_000;
+        let paused = store.reconcile_autopause(pause_at).expect("autopause");
+        assert_eq!(paused.len(), 1);
+        store
+            .apply_node_event_at(
+                &sb_key,
+                &NodeEvent {
+                    operation_id: paused[0].operation_id.clone(),
+                    sandbox: "sb-lsm".into(),
+                    generation: paused[0].sandbox.runtime_generation,
+                    fence_token: paused[0].sandbox.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "sb-lsm".into(),
+                        checkpoint_id: "lsm-cp-1".into(),
+                    }),
+                    error: None,
+                },
+                pause_at + 200,
+            )
+            .expect("paused");
+        let paused_sb = store.find_sandbox_by_id("sb-lsm").expect("sb");
+        let resumed = store
+            .request_node_command(
+                &sb_key,
+                paused_sb.revision,
+                &IdempotencyKey::new("lsm-resume").expect("k"),
+                OperationKind::Resume,
+                DesiredState::Running,
+                &NodeCommandKind::Resume,
+            )
+            .expect("resume");
+        let resumed_at = past_ttl + 90_000;
+        store
+            .apply_node_event_at(
+                &sb_key,
+                &NodeEvent {
+                    operation_id: resumed.operation_id,
+                    sandbox: "sb-lsm".into(),
+                    generation: resumed.sandbox.runtime_generation,
+                    fence_token: resumed.sandbox.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                resumed_at,
+            )
+            .expect("running after resume");
+        let resumed_sb = store.find_sandbox_by_id("sb-lsm").expect("sb");
+        assert_eq!(resumed_sb.last_activity_unix_ms, resumed_at);
+        assert_eq!(
+            store
+                .reconcile_autopause(resumed_at + 5_999)
+                .expect("must not immediately re-pause")
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .reconcile_autopause(resumed_at + 6_000)
+                .expect("pauses after post-resume idle window")
+                .len(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

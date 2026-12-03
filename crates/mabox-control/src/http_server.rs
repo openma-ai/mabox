@@ -319,6 +319,8 @@ enum CommandRequest {
         pool: String,
         #[serde(default)]
         active_ingress_sandboxes: Vec<String>,
+        #[serde(default)]
+        recent_activity_sandboxes: Vec<String>,
     },
     Assign {
         tenant: String,
@@ -544,6 +546,8 @@ struct NodePollRequest {
     pool: String,
     #[serde(default)]
     active_ingress_sandboxes: Vec<String>,
+    #[serde(default)]
+    recent_activity_sandboxes: Vec<String>,
 }
 
 impl NodePollRequest {
@@ -558,6 +562,7 @@ impl NodePollRequest {
             preempting: self.preempting,
             pool: crate::normalize_pool_id(&self.pool).to_owned(),
             active_ingress_sandboxes: self.active_ingress_sandboxes.clone(),
+            recent_activity_sandboxes: self.recent_activity_sandboxes.clone(),
         }
     }
 }
@@ -567,6 +572,7 @@ struct IngressRouteResponse {
     tenant: String,
     sandbox: String,
     pool: String,
+    desired: &'static str,
     observed: &'static str,
     assigned_node: Option<String>,
     revision: u64,
@@ -575,20 +581,32 @@ struct IngressRouteResponse {
 }
 
 impl IngressRouteResponse {
-    fn from_persisted(sb: &crate::PersistedSandbox) -> Self {
-        let observed = match sb.observed {
+    const fn desired_label(state: crate::DesiredState) -> &'static str {
+        match state {
+            crate::DesiredState::Running => "running",
+            crate::DesiredState::Paused => "paused",
+            crate::DesiredState::Stopped => "stopped",
+        }
+    }
+
+    const fn observed_label(state: SandboxStateWire) -> &'static str {
+        match state {
             SandboxStateWire::Creating => "creating",
             SandboxStateWire::Running => "running",
             SandboxStateWire::Paused => "paused",
             SandboxStateWire::Stopping => "stopping",
             SandboxStateWire::Stopped => "stopped",
             SandboxStateWire::Failed => "failed",
-        };
+        }
+    }
+
+    fn from_persisted(sb: &crate::PersistedSandbox) -> Self {
         Self {
             tenant: sb.tenant.clone(),
             sandbox: sb.sandbox.clone(),
             pool: sb.pool_id().to_owned(),
-            observed,
+            desired: Self::desired_label(sb.desired),
+            observed: Self::observed_label(sb.observed),
             assigned_node: sb.assigned_node.clone(),
             revision: sb.revision,
             runtime_generation: sb.runtime_generation,
@@ -1294,6 +1312,7 @@ pub struct TypedNodePoll {
     pub preempting: bool,
     pub pool: String,
     pub active_ingress_sandboxes: Vec<String>,
+    pub recent_activity_sandboxes: Vec<String>,
 }
 
 /// Shared lock-free native HTTP control-plane server.
@@ -1496,6 +1515,7 @@ impl ControlServer {
             preempting: req.preempting,
             pool: req.pool,
             active_ingress_sandboxes: req.active_ingress_sandboxes,
+            recent_activity_sandboxes: req.recent_activity_sandboxes,
         };
         poll_repository_async(self.repo.as_ref(), &self.config, &self.runtime, poll).await
     }
@@ -3291,6 +3311,7 @@ async fn command_repository_async(
             preempting,
             pool,
             active_ingress_sandboxes,
+            recent_activity_sandboxes,
         } => repo
             .heartbeat_with_metrics(
                 &NodeId::new(node_id)?,
@@ -3304,6 +3325,7 @@ async fn command_repository_async(
                     preempting,
                     pool,
                     active_ingress_sandboxes,
+                    recent_activity_sandboxes,
                 },
                 now_unix_ms,
             )

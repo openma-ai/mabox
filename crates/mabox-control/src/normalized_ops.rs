@@ -258,6 +258,30 @@ pub(crate) async fn op_heartbeat(
         )
         .await
         .map_err(backend_err)?;
+    if !metrics.recent_activity_sandboxes.is_empty() {
+        let touch_stmt = client
+            .prepare_cached(
+                "UPDATE mabox_sandboxes \
+                 SET last_activity_unix_ms = GREATEST(last_activity_unix_ms, $2::bigint), \
+                     autopause_due_at_unix_ms = CASE \
+                         WHEN NOT autopause_enabled THEN NULL \
+                         WHEN (GREATEST(last_activity_unix_ms, $2::bigint)::numeric + autopause_idle_ttl_ms::numeric) > 9223372036854775807 THEN NULL \
+                         ELSE GREATEST(last_activity_unix_ms, $2::bigint) + autopause_idle_ttl_ms \
+                     END \
+                 WHERE sandbox_id = ANY($1) \
+                   AND observed = 'Running' \
+                   AND last_activity_unix_ms < $2::bigint",
+            )
+            .await
+            .map_err(backend_err)?;
+        client
+            .execute(
+                &touch_stmt,
+                &[&metrics.recent_activity_sandboxes, &heartbeat],
+            )
+            .await
+            .map_err(backend_err)?;
+    }
     Ok(())
 }
 
@@ -990,6 +1014,19 @@ pub(crate) async fn op_apply_node_event_at(
                      assigned_node = CASE \
                          WHEN $6 = 'Stopped' AND o.kind = 'Destroy' THEN NULL \
                          ELSE s.assigned_node \
+                     END, \
+                     last_activity_unix_ms = CASE \
+                         WHEN $6 = 'Running' AND o.kind IN ('Resume', 'Restore') THEN $10 \
+                         ELSE s.last_activity_unix_ms \
+                     END, \
+                     autopause_due_at_unix_ms = CASE \
+                         WHEN $6 = 'Running' AND o.kind IN ('Resume', 'Restore') THEN \
+                             CASE \
+                                 WHEN NOT s.autopause_enabled THEN NULL \
+                                 WHEN ($10::bigint::numeric + s.autopause_idle_ttl_ms::numeric) > 9223372036854775807 THEN NULL \
+                                 ELSE $10::bigint + s.autopause_idle_ttl_ms \
+                             END \
+                         ELSE s.autopause_due_at_unix_ms \
                      END, \
                      revision = s.revision + 1 \
                  FROM updated_op o \

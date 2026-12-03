@@ -1683,25 +1683,43 @@ impl NormalizedPostgresStore {
         &self,
         now_unix_ms: u64,
     ) -> Result<Vec<OperationRef>, ControlError> {
-        let active_ingress: HashSet<String> = {
+        let (active_ingress, busy_execs): (HashSet<String>, HashSet<(String, String)>) = {
             let client = self.get_client().await?;
             let stmt = client
                 .prepare_cached("SELECT active_ingress_sandboxes FROM mabox_nodes")
                 .await
                 .map_err(backend_err)?;
             let rows = client.query(&stmt, &[]).await.map_err(backend_err)?;
-            let mut set = HashSet::new();
+            let mut ingress_set = HashSet::new();
             for row in rows {
                 let ids: Json<Vec<String>> = row.try_get(0).map_err(backend_err)?;
-                set.extend(ids.0);
+                ingress_set.extend(ids.0);
             }
-            set
+            let exec_stmt = client
+                .prepare_cached(
+                    "SELECT tenant_id, sandbox_id FROM mabox_operations \
+                     WHERE kind = 'Exec' AND phase IN ('Pending', 'Running')",
+                )
+                .await
+                .map_err(backend_err)?;
+            let exec_rows = client.query(&exec_stmt, &[]).await.map_err(backend_err)?;
+            let mut exec_set = HashSet::new();
+            for row in exec_rows {
+                let tenant: String = row.try_get(0).map_err(backend_err)?;
+                let sandbox: String = row.try_get(1).map_err(backend_err)?;
+                exec_set.insert((tenant, sandbox));
+            }
+            (ingress_set, exec_set)
         };
         let candidates = self.autopause_due_records_async(now_unix_ms).await?;
         let mut operations = Vec::new();
         for sandbox in candidates {
             if sandbox.assigned_node.is_none()
                 || active_ingress.contains(sandbox.key.sandbox.as_str())
+                || busy_execs.contains(&(
+                    sandbox.key.tenant.clone(),
+                    sandbox.key.sandbox.as_str().to_owned(),
+                ))
             {
                 continue;
             }

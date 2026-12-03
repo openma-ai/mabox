@@ -11,7 +11,7 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
@@ -46,11 +46,37 @@ pub struct SandboxRouteInfo {
     pub sandbox: String,
     #[serde(default = "default_pool")]
     pub pool: String,
+    #[serde(default)]
+    pub desired: Option<String>,
     pub observed: String,
     pub assigned_node: Option<String>,
     pub revision: u64,
     pub runtime_generation: u64,
     pub fence_token: u64,
+}
+
+impl SandboxRouteInfo {
+    /// Returns `true` when the sandbox is actively transitioning into `Paused`
+    /// (either reported explicitly as `"pausing"` or with `observed == "running"`
+    /// while `desired == "paused"` during snapshot/upload).
+    #[must_use]
+    pub fn is_pausing(&self) -> bool {
+        self.observed.eq_ignore_ascii_case("pausing")
+            || (self.observed.eq_ignore_ascii_case("running")
+                && self
+                    .desired
+                    .as_deref()
+                    .is_some_and(|desired| desired.eq_ignore_ascii_case("paused")))
+    }
+
+    /// Returns `true` when the sandbox is steadily running on an assigned worker
+    /// and safe to receive live ingress streams.
+    #[must_use]
+    pub fn is_accepting_ingress(&self) -> bool {
+        self.observed.eq_ignore_ascii_case("running")
+            && self.assigned_node.is_some()
+            && !self.is_pausing()
+    }
 }
 
 fn default_pool() -> String {
@@ -502,12 +528,26 @@ struct CachedRoute {
     cached_at: Instant,
 }
 
+struct ResumingEntry {
+    done: AtomicBool,
+    notify: Notify,
+}
+
+impl ResumingEntry {
+    fn new() -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+}
+
 pub(crate) struct EdgeProxyState {
     pub(crate) config: EdgeProxyConfig,
     pub(crate) tunnels: Arc<EdgeTunnelRegistry>,
     resolver: Arc<dyn EdgeRouteResolver>,
     route_cache: ConcurrentHashMap<String, CachedRoute>,
-    resuming: ConcurrentHashMap<String, Arc<Notify>>,
+    resuming: ConcurrentHashMap<String, Arc<ResumingEntry>>,
     pub(crate) stats: EdgeProxyStats,
 }
 
@@ -1147,8 +1187,7 @@ async fn resolve_active_route(
     if !force_refresh
         && let Some(cached) = state.route_cache.pin().get(sandbox_id).cloned()
         && now.duration_since(cached.cached_at) <= state.config.route_cache_ttl
-        && cached.info.observed.eq_ignore_ascii_case("running")
-        && cached.info.assigned_node.is_some()
+        && cached.info.is_accepting_ingress()
     {
         return Ok(cached.info);
     }
@@ -1172,7 +1211,7 @@ async fn resolve_active_route(
             )
         })?;
 
-    if route.observed.eq_ignore_ascii_case("running") && route.assigned_node.is_some() {
+    if route.is_accepting_ingress() {
         state.route_cache.pin().insert(
             sandbox_id.to_owned(),
             CachedRoute {
@@ -1183,7 +1222,9 @@ async fn resolve_active_route(
         return Ok(route);
     }
 
-    if route.observed.eq_ignore_ascii_case("paused") && state.config.auto_resume {
+    if (route.observed.eq_ignore_ascii_case("paused") || route.is_pausing())
+        && state.config.auto_resume
+    {
         return coalesce_auto_resume(state, route).await;
     }
 
@@ -1197,86 +1238,167 @@ async fn resolve_active_route(
     ))
 }
 
+fn cache_active_route(state: &EdgeProxyState, sandbox_id: &str, route: &SandboxRouteInfo) {
+    state.route_cache.pin().insert(
+        sandbox_id.to_owned(),
+        CachedRoute {
+            info: route.clone(),
+            cached_at: Instant::now(),
+        },
+    );
+}
+
+fn is_terminal_route_state(observed: &str) -> bool {
+    observed.eq_ignore_ascii_case("failed")
+        || observed.eq_ignore_ascii_case("stopped")
+        || observed.eq_ignore_ascii_case("stopping")
+}
+
+async fn wait_for_pause_settlement(
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    mut current: SandboxRouteInfo,
+    deadline: Instant,
+) -> Result<SandboxRouteInfo, (u16, &'static str, String)> {
+    while current.is_pausing() {
+        if Instant::now() >= deadline {
+            return Err((
+                504,
+                "Gateway Timeout",
+                format!("timed out waiting for sandbox {sandbox_id} to finish pausing"),
+            ));
+        }
+        tokio::time::sleep(AUTO_RESUME_POLL_INTERVAL).await;
+        if let Ok(Some(fresh)) = state.resolver.lookup_route(sandbox_id).await {
+            if fresh.is_accepting_ingress() {
+                cache_active_route(state, sandbox_id, &fresh);
+                return Ok(fresh);
+            }
+            if is_terminal_route_state(&fresh.observed) {
+                return Err((
+                    503,
+                    "Service Unavailable",
+                    format!(
+                        "sandbox {sandbox_id} entered {} state while pausing",
+                        fresh.observed
+                    ),
+                ));
+            }
+            current = fresh;
+        }
+    }
+    Ok(current)
+}
+
+async fn wait_for_resume_ready(
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    deadline: Instant,
+) -> Result<SandboxRouteInfo, (u16, &'static str, String)> {
+    loop {
+        if let Ok(Some(fresh)) = state.resolver.lookup_route(sandbox_id).await {
+            if fresh.is_accepting_ingress() {
+                cache_active_route(state, sandbox_id, &fresh);
+                return Ok(fresh);
+            }
+            if is_terminal_route_state(&fresh.observed) {
+                return Err((
+                    503,
+                    "Service Unavailable",
+                    format!(
+                        "sandbox {sandbox_id} entered {} state during auto-resume",
+                        fresh.observed
+                    ),
+                ));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err((
+                504,
+                "Gateway Timeout",
+                format!("timed out waiting for sandbox {sandbox_id} to resume"),
+            ));
+        }
+        tokio::time::sleep(AUTO_RESUME_POLL_INTERVAL).await;
+    }
+}
+
+async fn drive_auto_resume_leader(
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    initial_route: SandboxRouteInfo,
+) -> Result<SandboxRouteInfo, (u16, &'static str, String)> {
+    let deadline = Instant::now() + state.config.auto_resume_timeout;
+    let current = wait_for_pause_settlement(state, sandbox_id, initial_route, deadline).await?;
+    if current.is_accepting_ingress() {
+        cache_active_route(state, sandbox_id, &current);
+        return Ok(current);
+    }
+    if !current.observed.eq_ignore_ascii_case("paused") {
+        return Err((
+            503,
+            "Service Unavailable",
+            format!(
+                "sandbox {sandbox_id} entered {} state before auto-resume",
+                current.observed
+            ),
+        ));
+    }
+
+    let already_resuming = current
+        .desired
+        .as_deref()
+        .is_some_and(|desired| desired.eq_ignore_ascii_case("running"));
+    if !already_resuming {
+        state
+            .resolver
+            .trigger_resume(&current)
+            .await
+            .map_err(|err| (502, "Bad Gateway", format!("auto-resume failed: {err}")))?;
+    }
+
+    wait_for_resume_ready(state, sandbox_id, deadline).await
+}
+
 async fn coalesce_auto_resume(
     state: &EdgeProxyState,
-    paused_route: SandboxRouteInfo,
+    initial_route: SandboxRouteInfo,
 ) -> Result<SandboxRouteInfo, (u16, &'static str, String)> {
-    let sandbox_id = paused_route.sandbox.clone();
-    let new_notify = Arc::new(Notify::new());
+    let sandbox_id = initial_route.sandbox.clone();
+    let new_entry = Arc::new(ResumingEntry::new());
     let winner_or_waiter = {
         let guard = state.resuming.pin();
-        match guard.try_insert(sandbox_id.clone(), Arc::clone(&new_notify)) {
-            Ok(_) => Ok(new_notify),
+        match guard.try_insert(sandbox_id.clone(), Arc::clone(&new_entry)) {
+            Ok(_) => Ok(new_entry),
             Err(occupied) => Err(Arc::clone(occupied.current)),
         }
     };
 
     match winner_or_waiter {
-        Ok(notify) => {
+        Ok(entry) => {
             state
                 .stats
                 .auto_resume_triggers
                 .fetch_add(1, Ordering::Relaxed);
-            let result = async {
-                state
-                    .resolver
-                    .trigger_resume(&paused_route)
-                    .await
-                    .map_err(|err| (502, "Bad Gateway", format!("auto-resume failed: {err}")))?;
-
-                let deadline = Instant::now() + state.config.auto_resume_timeout;
-                loop {
-                    if let Ok(Some(fresh)) = state.resolver.lookup_route(&sandbox_id).await {
-                        if fresh.observed.eq_ignore_ascii_case("running")
-                            && fresh.assigned_node.is_some()
-                        {
-                            state.route_cache.pin().insert(
-                                sandbox_id.clone(),
-                                CachedRoute {
-                                    info: fresh.clone(),
-                                    cached_at: Instant::now(),
-                                },
-                            );
-                            return Ok(fresh);
-                        }
-                        if fresh.observed.eq_ignore_ascii_case("failed")
-                            || fresh.observed.eq_ignore_ascii_case("stopped")
-                        {
-                            return Err((
-                                503,
-                                "Service Unavailable",
-                                format!(
-                                    "sandbox {sandbox_id} entered {} state during auto-resume",
-                                    fresh.observed
-                                ),
-                            ));
-                        }
-                    }
-                    if Instant::now() >= deadline {
-                        return Err((
-                            504,
-                            "Gateway Timeout",
-                            format!("timed out waiting for sandbox {sandbox_id} to resume"),
-                        ));
-                    }
-                    tokio::time::sleep(AUTO_RESUME_POLL_INTERVAL).await;
-                }
-            }
-            .await;
-
+            let result = drive_auto_resume_leader(state, &sandbox_id, initial_route).await;
             state.resuming.pin().remove(&sandbox_id);
-            notify.notify_waiters();
+            entry.done.store(true, Ordering::Release);
+            entry.notify.notify_waiters();
             result
         }
-        Err(existing_notify) => {
+        Err(existing) => {
             state
                 .stats
                 .auto_resume_coalesced
                 .fetch_add(1, Ordering::Relaxed);
-            let _ = timeout(state.config.auto_resume_timeout, existing_notify.notified()).await;
+            let notified = existing.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !existing.done.load(Ordering::Acquire) {
+                let _ = timeout(state.config.auto_resume_timeout, notified).await;
+            }
             if let Some(cached) = state.route_cache.pin().get(&sandbox_id).cloned()
-                && cached.info.observed.eq_ignore_ascii_case("running")
-                && cached.info.assigned_node.is_some()
+                && cached.info.is_accepting_ingress()
             {
                 return Ok(cached.info);
             }
@@ -1286,7 +1408,7 @@ async fn coalesce_auto_resume(
                 .await
                 .map_err(|err| (502, "Bad Gateway", format!("route refresh failed: {err}")))?
                 .ok_or_else(|| (404, "Not Found", format!("sandbox {sandbox_id} not found")))?;
-            if fresh.observed.eq_ignore_ascii_case("running") && fresh.assigned_node.is_some() {
+            if fresh.is_accepting_ingress() {
                 Ok(fresh)
             } else {
                 Err((
@@ -1641,6 +1763,7 @@ mod tests {
             tenant: "t1".to_owned(),
             sandbox: "sb-1".to_owned(),
             pool: "gcp-us".to_owned(),
+            desired: Some("paused".to_owned()),
             observed: "paused".to_owned(),
             assigned_node: Some("gcp-us-kvm-1".to_owned()),
             revision: 6,
@@ -1663,5 +1786,118 @@ mod tests {
 
         let seen_ops = server.await.expect("server join");
         assert_eq!(seen_ops, vec!["resume".to_owned(), "restore".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn coalesce_auto_resume_waits_for_pausing_settlement_and_triggers_once() {
+        struct PausingThenResumingResolver {
+            current: std::sync::Mutex<SandboxRouteInfo>,
+            lookups: AtomicU64,
+            resume_calls: AtomicU64,
+            resume_seen_revision: AtomicU64,
+        }
+
+        impl EdgeRouteResolver for PausingThenResumingResolver {
+            fn lookup_route<'a>(
+                &'a self,
+                _sandbox_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    let count = self.lookups.fetch_add(1, Ordering::AcqRel);
+                    let mut guard = self.current.lock().expect("lock route");
+                    // Simulate snapshot upload finishing on the 4th lookup:
+                    // `observed=running, desired=paused (rev 4, worker-1)`
+                    // -> `observed=paused, desired=paused (rev 5, unassigned)`.
+                    if count == 3 && guard.is_pausing() {
+                        guard.observed = "paused".to_owned();
+                        guard.desired = Some("paused".to_owned());
+                        guard.assigned_node = None;
+                        guard.revision = 5;
+                    }
+                    Ok(Some(guard.clone()))
+                })
+            }
+
+            fn trigger_resume<'a>(
+                &'a self,
+                route: &'a SandboxRouteInfo,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async move {
+                    self.resume_calls.fetch_add(1, Ordering::AcqRel);
+                    self.resume_seen_revision
+                        .store(route.revision, Ordering::Release);
+                    assert_eq!(route.observed, "paused");
+                    assert_eq!(route.assigned_node, None);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let mut guard = self.current.lock().expect("lock route");
+                    guard.observed = "running".to_owned();
+                    guard.desired = Some("running".to_owned());
+                    guard.assigned_node = Some("worker-2".to_owned());
+                    guard.revision = 6;
+                    Ok(())
+                })
+            }
+        }
+
+        let resolver = Arc::new(PausingThenResumingResolver {
+            current: std::sync::Mutex::new(SandboxRouteInfo {
+                tenant: "t1".to_owned(),
+                sandbox: "sb-race".to_owned(),
+                pool: "gcp-us".to_owned(),
+                desired: Some("paused".to_owned()),
+                observed: "running".to_owned(),
+                assigned_node: Some("worker-1".to_owned()),
+                revision: 4,
+                runtime_generation: 1,
+                fence_token: 1,
+            }),
+            lookups: AtomicU64::new(0),
+            resume_calls: AtomicU64::new(0),
+            resume_seen_revision: AtomicU64::new(0),
+        });
+
+        let state = Arc::new(EdgeProxyState {
+            config: EdgeProxyConfig {
+                pool: "gcp-us".to_owned(),
+                auto_resume: true,
+                auto_resume_timeout: Duration::from_secs(5),
+                ..EdgeProxyConfig::default()
+            },
+            tunnels: Arc::new(EdgeTunnelRegistry::new()),
+            resolver: resolver.clone(),
+            route_cache: ConcurrentHashMap::new(),
+            resuming: ConcurrentHashMap::new(),
+            stats: EdgeProxyStats::default(),
+        });
+
+        // Fire 6 concurrent callers while the sandbox is mid-pause.
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let st = Arc::clone(&state);
+            handles.push(tokio::spawn(async move {
+                resolve_active_route(&st, "sb-race", false).await
+            }));
+        }
+        for handle in handles {
+            let route = handle
+                .await
+                .expect("join")
+                .expect("pausing sandbox must settle and auto-resume cleanly");
+            assert_eq!(route.observed, "running");
+            assert_eq!(route.desired.as_deref(), Some("running"));
+            assert_eq!(route.assigned_node.as_deref(), Some("worker-2"));
+            assert_eq!(route.revision, 6);
+        }
+        assert_eq!(
+            resolver.resume_calls.load(Ordering::Acquire),
+            1,
+            "concurrent callers hitting a pausing sandbox must coalesce into one resume"
+        );
+        assert_eq!(
+            resolver.resume_seen_revision.load(Ordering::Acquire),
+            5,
+            "trigger_resume must receive the fresh post-pause revision and node assignment"
+        );
     }
 }

@@ -1719,6 +1719,7 @@ pub trait ControlStore {
             && !metrics.preempting
             && is_default_pool_id(&metrics.pool)
             && metrics.active_ingress_sandboxes.is_empty()
+            && metrics.recent_activity_sandboxes.is_empty()
         {
             return self.try_heartbeat(
                 node,
@@ -2512,6 +2513,21 @@ impl ControlStore for MemoryStore {
             });
             self.indexes.node_by_id.insert(node.0.clone(), index);
         }
+        if !metrics.recent_activity_sandboxes.is_empty() {
+            let touched: HashSet<&str> = metrics
+                .recent_activity_sandboxes
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for sb in &mut self.state.sandboxes {
+                if sb.observed == SandboxStateWire::Running
+                    && touched.contains(sb.sandbox.as_str())
+                    && sb.last_activity_unix_ms < now_unix_ms
+                {
+                    sb.last_activity_unix_ms = now_unix_ms;
+                }
+            }
+        }
         self.bump_meta();
         Ok(Some(()))
     }
@@ -2723,6 +2739,11 @@ pub struct NodeHeartbeatMetrics {
     /// Sandbox IDs currently serving active ingress streams (HTTP/WS/VNC/PTY) on this host.
     #[serde(default)]
     pub active_ingress_sandboxes: Vec<String>,
+    /// Sandbox IDs that observed real data-plane I/O (`exec`/`fs`/`pty`/HTTP/WS bytes) since
+    /// the previous worker heartbeat, used to refresh `last_activity_unix_ms` in one batch
+    /// without per-request control-plane writes.
+    #[serde(default)]
+    pub recent_activity_sandboxes: Vec<String>,
 }
 
 impl Default for NodeHeartbeatMetrics {
@@ -2737,6 +2758,7 @@ impl Default for NodeHeartbeatMetrics {
             preempting: false,
             pool: default_pool_id(),
             active_ingress_sandboxes: Vec::new(),
+            recent_activity_sandboxes: Vec::new(),
         }
     }
 }
@@ -4662,6 +4684,21 @@ impl<S: ControlStore> ControlPlane<S> {
                     active_ingress_sandboxes: metrics.active_ingress_sandboxes.clone(),
                 });
             }
+            if !metrics.recent_activity_sandboxes.is_empty() {
+                let touched: HashSet<&str> = metrics
+                    .recent_activity_sandboxes
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                for sb in &mut state.sandboxes {
+                    if sb.observed == SandboxStateWire::Running
+                        && touched.contains(sb.sandbox.as_str())
+                        && sb.last_activity_unix_ms < now_unix_ms
+                    {
+                        sb.last_activity_unix_ms = now_unix_ms;
+                    }
+                }
+            }
             Ok(())
         })
     }
@@ -5388,6 +5425,14 @@ impl<S: ControlStore> ControlPlane<S> {
             let prev_observed = sandbox.observed;
             let mut updated_sandbox = sandbox.clone();
             updated_sandbox.observed = observed;
+            if observed == SandboxStateWire::Running
+                && matches!(
+                    operation.kind,
+                    OperationKind::Resume | OperationKind::Restore
+                )
+            {
+                updated_sandbox.last_activity_unix_ms = at_unix_ms;
+            }
             if checkpoint.is_some() {
                 updated_sandbox.checkpoint.clone_from(&checkpoint);
             }
@@ -5757,17 +5802,20 @@ impl<S: ControlStore> ControlPlane<S> {
         &mut self,
         now_unix_ms: u64,
     ) -> Result<Vec<OperationRef>, ControlError> {
-        let active_ingress: HashSet<String> = self
-            .state()?
-            .active_ingress_sandbox_ids()
+        let state_snapshot = self.state()?;
+        let busy_sandboxes: HashSet<(String, String)> = state_snapshot
+            .busy_sandbox_keys()
             .into_iter()
-            .map(str::to_owned)
+            .map(|(tenant, sandbox)| (tenant.to_owned(), sandbox.to_owned()))
             .collect();
         let candidates = self.autopause_due(now_unix_ms)?;
         let mut operations = Vec::new();
         for sandbox in candidates {
             if sandbox.assigned_node.is_none()
-                || active_ingress.contains(sandbox.key.sandbox.as_str())
+                || busy_sandboxes.contains(&(
+                    sandbox.key.tenant.clone(),
+                    sandbox.key.sandbox.as_str().to_owned(),
+                ))
             {
                 continue;
             }
@@ -8660,5 +8708,249 @@ mod tests {
         assert_ne!(cpu_plans.len(), 0);
         assert_eq!(cpu_plans[0].reason, RebalanceReason::HostCpuPressure);
         assert_eq!(cpu_plans[0].migration.target_node, "node-b");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn autopause_resets_activity_on_resume_skips_active_exec_and_refreshes_data_plane_activity() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let node = NodeId::new("node-ap").expect("node");
+        plane
+            .heartbeat(node.clone(), 4, 8_192, 1_000)
+            .expect("heartbeat");
+
+        let policy = SandboxPolicy {
+            autopause: AutopausePolicy {
+                enabled: true,
+                idle_ttl_ms: 5_000,
+                grace_period_ms: 1_000,
+            },
+            ..SandboxPolicy::default()
+        };
+        let sb_key = key("t-ap", "sb-ap");
+        let created = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: sb_key.clone(),
+                    spec: SandboxSpec {
+                        hard_ttl: None,
+                        lease_ttl: None,
+                        ..spec()
+                    },
+                    idempotency_key: IdempotencyKey::new("ap-create").expect("key"),
+                    now_unix_ms: 1_000,
+                },
+                policy,
+            )
+            .expect("create");
+        let assigned = plane
+            .assign_node(
+                &sb_key,
+                &node,
+                created.sandbox.revision,
+                IdempotencyKey::new("ap-assign").expect("key"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: assigned.operation_id,
+                    sandbox: "sb-ap".into(),
+                    generation: assigned.generation,
+                    fence_token: assigned.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                1_100,
+            )
+            .expect("running");
+
+        // Bug #2: an in-flight Exec must prevent autopause even well past idle_ttl + grace.
+        let running_rev = plane
+            .state()
+            .expect("state")
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-ap")
+            .expect("sb-ap")
+            .revision;
+        let exec_op = plane
+            .exec(
+                &sb_key,
+                running_rev,
+                IdempotencyKey::new("ap-exec").expect("key"),
+                ExecRequest {
+                    request_id: 1,
+                    program: "/bin/sleep".into(),
+                    args: vec!["30".into()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
+                },
+            )
+            .expect("exec");
+        // `exec()` records wall-clock `last_activity_unix_ms`; advance strictly past
+        // `exec_activity + idle_ttl_ms + grace_period_ms` so autopause would fire if
+        // active `Exec` operations were not guarded.
+        let exec_activity = plane
+            .state()
+            .expect("state")
+            .sandboxes
+            .into_iter()
+            .find(|s| s.sandbox == "sb-ap")
+            .expect("sb-ap")
+            .last_activity_unix_ms;
+        let past_ttl = exec_activity.saturating_add(20_000);
+        assert_eq!(
+            plane
+                .reconcile_autopause(past_ttl)
+                .expect("skip while exec active")
+                .len(),
+            0,
+            "in-flight Exec must exempt sandbox from autopause"
+        );
+
+        // Once the Exec finishes, autopause can proceed unless Wave 9 data-plane activity arrived.
+        plane
+            .apply_node_exec_result(
+                &sb_key,
+                NodeExecResult {
+                    operation_id: exec_op.operation_id,
+                    sandbox: "sb-ap".into(),
+                    generation: exec_op.request.generation,
+                    fence_token: exec_op.request.fence_token,
+                    request_id: 1,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exit_code: 0,
+                    error: None,
+                },
+            )
+            .expect("exec finish");
+
+        // Bug #3: heartbeat carrying Wave 9 `recent_activity_sandboxes` bumps
+        // `last_activity_unix_ms` WITHOUT incrementing `revision`.
+        let rev_before_hb = plane
+            .state()
+            .expect("state")
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-ap")
+            .expect("sb-ap")
+            .revision;
+        plane
+            .heartbeat_with_metrics(
+                node.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8_192,
+                    recent_activity_sandboxes: vec!["sb-ap".into()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                past_ttl,
+            )
+            .expect("hb with recent activity");
+        let after_hb = plane
+            .state()
+            .expect("state")
+            .sandboxes
+            .into_iter()
+            .find(|s| s.sandbox == "sb-ap")
+            .expect("sb-ap");
+        assert_eq!(after_hb.last_activity_unix_ms, past_ttl);
+        assert_eq!(
+            after_hb.revision, rev_before_hb,
+            "data-plane activity refresh must not disturb optimistic concurrency revision"
+        );
+        assert_eq!(
+            plane
+                .reconcile_autopause(past_ttl + 5_999)
+                .expect("still fresh after data-plane activity")
+                .len(),
+            0
+        );
+
+        // After 6_000ms of silence (idle_ttl 5_000 + grace 1_000), autopause triggers.
+        let pause_at = past_ttl + 6_000;
+        let paused_ops = plane
+            .reconcile_autopause(pause_at)
+            .expect("autopause fires");
+        assert_eq!(paused_ops.len(), 1);
+        plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: paused_ops[0].operation_id.clone(),
+                    sandbox: "sb-ap".into(),
+                    generation: paused_ops[0].sandbox.runtime_generation,
+                    fence_token: paused_ops[0].sandbox.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "sb-ap".into(),
+                        checkpoint_id: "cp-26000".into(),
+                    }),
+                    error: None,
+                },
+                pause_at + 200,
+            )
+            .expect("paused");
+
+        // Bug #1: resuming much later MUST reset `last_activity_unix_ms` to the resume
+        // completion timestamp so the sandbox is NOT re-paused immediately.
+        let paused_rev = plane
+            .state()
+            .expect("state")
+            .sandboxes
+            .into_iter()
+            .find(|s| s.sandbox == "sb-ap")
+            .expect("sb-ap")
+            .revision;
+        let resume_op = plane
+            .resume(
+                &sb_key,
+                paused_rev,
+                IdempotencyKey::new("ap-resume").expect("key"),
+            )
+            .expect("resume");
+        let resumed_at = past_ttl + 100_000;
+        plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: resume_op.operation_id,
+                    sandbox: "sb-ap".into(),
+                    generation: resume_op.sandbox.runtime_generation,
+                    fence_token: resume_op.sandbox.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                resumed_at,
+            )
+            .expect("resumed running");
+        let resumed = plane
+            .state()
+            .expect("state")
+            .sandboxes
+            .into_iter()
+            .find(|s| s.sandbox == "sb-ap")
+            .expect("sb-ap");
+        assert_eq!(resumed.last_activity_unix_ms, resumed_at);
+        assert_eq!(
+            plane
+                .reconcile_autopause(resumed_at + 5_999)
+                .expect("must not re-pause right after resume")
+                .len(),
+            0
+        );
+        assert_eq!(
+            plane
+                .reconcile_autopause(resumed_at + 6_000)
+                .expect("re-pauses after full idle window post-resume")
+                .len(),
+            1
+        );
     }
 }

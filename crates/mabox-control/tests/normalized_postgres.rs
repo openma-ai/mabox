@@ -1219,6 +1219,7 @@ fn normalized_postgres_wave8_multi_pool_isolation_active_ingress_and_route_looku
             preempting: false,
             pool: "gcp-us".to_owned(),
             active_ingress_sandboxes: vec!["pg-sb-vnc".to_owned()],
+            recent_activity_sandboxes: Vec::new(),
         },
         1_000,
     ))
@@ -1235,6 +1236,7 @@ fn normalized_postgres_wave8_multi_pool_isolation_active_ingress_and_route_looku
             preempting: false,
             pool: "hetzner-eu".to_owned(),
             active_ingress_sandboxes: Vec::new(),
+            recent_activity_sandboxes: Vec::new(),
         },
         1_000,
     ))

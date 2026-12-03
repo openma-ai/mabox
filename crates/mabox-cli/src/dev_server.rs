@@ -199,6 +199,7 @@ impl ControlTransport for DirectControlTransport {
                 preempting: request.preempting,
                 pool: request.pool,
                 active_ingress_sandboxes: request.active_ingress_sandboxes,
+                recent_activity_sandboxes: request.recent_activity_sandboxes,
             })
             .await
             .map_err(|error| error.to_string())?;

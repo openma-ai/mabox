@@ -3459,6 +3459,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 preempting: false,
                 pool: "gcp-us".to_owned(),
                 active_ingress_sandboxes: Vec::new(),
+                recent_activity_sandboxes: Vec::new(),
             },
             1_000,
         )
@@ -3476,6 +3477,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 preempting: false,
                 pool: "gcp-us".to_owned(),
                 active_ingress_sandboxes: Vec::new(),
+                recent_activity_sandboxes: Vec::new(),
             },
             1_000,
         )
@@ -3493,6 +3495,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 preempting: false,
                 pool: "hetzner-eu".to_owned(),
                 active_ingress_sandboxes: Vec::new(),
+                recent_activity_sandboxes: Vec::new(),
             },
             1_000,
         )
@@ -3805,6 +3808,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 tenant: "t-w8".to_owned(),
                 sandbox: "sb-us-vnc".to_owned(),
                 pool: "gcp-us".to_owned(),
+                desired: None,
                 observed: "running".to_owned(),
                 assigned_node: Some("us-worker-1".to_owned()),
                 revision: 2,
@@ -3818,6 +3822,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 tenant: "t-w8".to_owned(),
                 sandbox: "sb-us-idle".to_owned(),
                 pool: "gcp-us".to_owned(),
+                desired: None,
                 observed: "paused".to_owned(),
                 assigned_node: None,
                 revision: 3,
@@ -4000,6 +4005,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                     preempting: false,
                     pool: "gcp-us".to_owned(),
                     active_ingress_sandboxes: active_live,
+                    recent_activity_sandboxes: Vec::new(),
                 },
                 10_000,
             )
@@ -4058,6 +4064,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                     preempting: false,
                     pool: "gcp-us".to_owned(),
                     active_ingress_sandboxes: Vec::new(),
+                    recent_activity_sandboxes: Vec::new(),
                 },
                 21_000,
             )
@@ -4173,6 +4180,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 tenant: "t-w8".to_owned(),
                 sandbox: "sb-us-idle".to_owned(),
                 pool: "gcp-us".to_owned(),
+                desired: None,
                 observed: "running".to_owned(),
                 assigned_node: Some("us-worker-2".to_owned()),
                 revision: 5,
@@ -4403,6 +4411,7 @@ fn wave9_zero_db_edge_dataplane_dynamic_edge_discovery_and_bulk_insert_oracle() 
                 tenant: "t-w9".to_owned(),
                 sandbox: "sb-w9".to_owned(),
                 pool: "gcp-us".to_owned(),
+                desired: None,
                 observed: "running".to_owned(),
                 assigned_node: Some("worker-w9-1".to_owned()),
                 revision: 2,

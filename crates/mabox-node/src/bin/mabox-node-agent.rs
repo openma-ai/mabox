@@ -298,6 +298,7 @@ impl ControlTransport for HttpControlTransport {
             host_cpu_used_pct: request.host_cpu_used_pct,
             preempting: request.preempting,
             active_ingress_sandboxes: request.active_ingress_sandboxes,
+            recent_activity_sandboxes: request.recent_activity_sandboxes,
         };
         let mut guard = self.poll_client.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -1056,6 +1057,8 @@ struct NodePollRequest {
     preempting: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     active_ingress_sandboxes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recent_activity_sandboxes: Vec<String>,
 }
 
 fn parse_edge_tunnel_addrs(addrs_csv: Option<&str>, single_addr: Option<&str>) -> Vec<String> {
@@ -2724,6 +2727,7 @@ MemAvailable:   12000000 kB
             host_cpu_used_pct: 0,
             preempting: false,
             active_ingress_sandboxes: Vec::new(),
+            recent_activity_sandboxes: Vec::new(),
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
@@ -2976,10 +2980,12 @@ MemAvailable:   12000000 kB
             host_cpu_used_pct: 64,
             preempting: false,
             active_ingress_sandboxes: vec!["sb-vnc".to_owned()],
+            recent_activity_sandboxes: vec!["sb-exec".to_owned()],
         };
         let encoded = serde_json::to_value(&req).expect("serialize poll");
         assert_eq!(encoded["pool"], "gcp-us");
         assert_eq!(encoded["host_cpu_used_pct"], 64);
         assert_eq!(encoded["active_ingress_sandboxes"][0], "sb-vnc");
+        assert_eq!(encoded["recent_activity_sandboxes"][0], "sb-exec");
     }
 }

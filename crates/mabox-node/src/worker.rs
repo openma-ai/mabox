@@ -54,6 +54,7 @@ pub struct WorkerPollRequest {
     pub host_cpu_used_pct: u8,
     pub preempting: bool,
     pub active_ingress_sandboxes: Vec<String>,
+    pub recent_activity_sandboxes: Vec<String>,
     pub now_unix_ms: u64,
     pub restarted: bool,
     pub wait_ms: Option<u64>,
@@ -413,10 +414,16 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             config.long_poll_ms
         };
 
-        let active_ingress_sandboxes = shared
-            .ingress_registry
-            .as_ref()
-            .map_or_else(Vec::new, |reg| reg.active_sandbox_ids());
+        let (active_ingress_sandboxes, recent_activity_sandboxes) =
+            shared.ingress_registry.as_ref().map_or_else(
+                || (Vec::new(), Vec::new()),
+                |reg| {
+                    (
+                        reg.active_sandbox_ids(),
+                        reg.take_recent_activity_sandbox_ids(),
+                    )
+                },
+            );
         let poll_req = WorkerPollRequest {
             node_id: config.node_id.clone(),
             pool: node_pool.clone(),
@@ -428,6 +435,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             host_cpu_used_pct,
             preempting,
             active_ingress_sandboxes,
+            recent_activity_sandboxes,
             now_unix_ms: unix_now_ms(),
             restarted,
             wait_ms,

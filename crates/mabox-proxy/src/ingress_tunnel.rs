@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use papaya::HashMap as ConcurrentHashMap;
@@ -265,87 +265,92 @@ impl AsyncWrite for MuxStream {
 }
 
 #[allow(clippy::too_many_lines)]
+const DEFAULT_INGRESS_IDLE_STREAM_TIMEOUT_MS: u64 = 300_000;
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+struct SandboxStreamTracker {
+    open_streams: AtomicU64,
+    last_io_unix_ms: AtomicU64,
+    dirty_activity: AtomicBool,
+}
+
+impl SandboxStreamTracker {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            open_streams: AtomicU64::new(0),
+            last_io_unix_ms: AtomicU64::new(now_ms),
+            dirty_activity: AtomicBool::new(false),
+        }
+    }
+
+    fn touch(&self, now_ms: u64) {
+        self.last_io_unix_ms.store(now_ms, Ordering::Release);
+        self.dirty_activity.store(true, Ordering::Release);
+    }
+}
+
 fn spawn_stream_pumps(
     stream_id: u32,
     slot: Arc<StreamSlot>,
-    mut inbound_rx: mpsc::UnboundedReceiver<InboundEvent>,
+    inbound_rx: mpsc::UnboundedReceiver<InboundEvent>,
     outbound_tx: mpsc::Sender<MuxFrame>,
     streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
     mux_side: DuplexStream,
+    activity_tracker: Option<Arc<SandboxStreamTracker>>,
 ) {
-    let (mut mux_read, mut mux_write) = tokio::io::split(mux_side);
+    let (mux_read, mux_write) = tokio::io::split(mux_side);
     let active_halves = Arc::new(std::sync::atomic::AtomicU8::new(2));
 
-    // Pump inbound mux frames -> DuplexStream write half, replenishing window credits.
-    let inbound_slot = Arc::clone(&slot);
-    let inbound_out_tx = outbound_tx.clone();
-    let inbound_streams = Arc::clone(&streams);
-    let inbound_halves = Arc::clone(&active_halves);
-    tokio::spawn(async move {
-        let mut unacked: u32 = 0;
-        while let Some(event) = inbound_rx.recv().await {
-            match event {
-                InboundEvent::Data(data) => {
-                    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
-                    if mux_write.write_all(&data).await.is_err() {
-                        let _ = inbound_out_tx
-                            .send(MuxFrame {
-                                frame_type: FRAME_RST,
-                                stream_id,
-                                payload: Bytes::new(),
-                            })
-                            .await;
-                        break;
-                    }
-                    unacked = unacked.saturating_add(len);
-                    if unacked >= WINDOW_UPDATE_THRESHOLD {
-                        let credit = unacked;
-                        unacked = 0;
-                        inbound_slot.replenish_recv_credit(credit);
-                        let _ = inbound_out_tx
-                            .send(MuxFrame {
-                                frame_type: FRAME_WINDOW_UPDATE,
-                                stream_id,
-                                payload: Bytes::copy_from_slice(&credit.to_be_bytes()),
-                            })
-                            .await;
-                    }
-                }
-                InboundEvent::Fin => {
-                    let _ = mux_write.shutdown().await;
-                    break;
-                }
-                InboundEvent::Rst => {
-                    inbound_slot.closed.store(true, Ordering::Release);
-                    inbound_slot.window_notify.notify_waiters();
-                    break;
-                }
-            }
-        }
-        drop(mux_write);
-        if inbound_halves.fetch_sub(1, Ordering::AcqRel) == 1 {
-            inbound_streams.pin().remove(&stream_id);
-        }
-    });
+    tokio::spawn(run_inbound_stream_pump(
+        stream_id,
+        Arc::clone(&slot),
+        inbound_rx,
+        outbound_tx.clone(),
+        Arc::clone(&streams),
+        Arc::clone(&active_halves),
+        mux_write,
+        activity_tracker.clone(),
+    ));
 
-    // Pump DuplexStream read half -> outbound mux Data frames respecting per-stream credit window.
-    tokio::spawn(async move {
-        let mut buf = vec![0_u8; MAX_MUX_PAYLOAD_BYTES];
-        loop {
-            let read_len = match mux_read.read(&mut buf).await {
-                Ok(0) => {
-                    let _ = outbound_tx
-                        .send(MuxFrame {
-                            frame_type: FRAME_FIN,
-                            stream_id,
-                            payload: Bytes::new(),
-                        })
-                        .await;
-                    break;
+    tokio::spawn(run_outbound_stream_pump(
+        stream_id,
+        slot,
+        outbound_tx,
+        streams,
+        active_halves,
+        mux_read,
+        activity_tracker,
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_inbound_stream_pump(
+    stream_id: u32,
+    inbound_slot: Arc<StreamSlot>,
+    mut inbound_rx: mpsc::UnboundedReceiver<InboundEvent>,
+    inbound_out_tx: mpsc::Sender<MuxFrame>,
+    inbound_streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
+    inbound_halves: Arc<std::sync::atomic::AtomicU8>,
+    mut mux_write: tokio::io::WriteHalf<DuplexStream>,
+    inbound_tracker: Option<Arc<SandboxStreamTracker>>,
+) {
+    let mut unacked: u32 = 0;
+    while let Some(event) = inbound_rx.recv().await {
+        match event {
+            InboundEvent::Data(data) => {
+                if !data.is_empty()
+                    && let Some(tracker) = &inbound_tracker
+                {
+                    tracker.touch(unix_now_ms());
                 }
-                Ok(n) => n,
-                Err(_) => {
-                    let _ = outbound_tx
+                let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+                if mux_write.write_all(&data).await.is_err() {
+                    let _ = inbound_out_tx
                         .send(MuxFrame {
                             frame_type: FRAME_RST,
                             stream_id,
@@ -354,49 +359,119 @@ fn spawn_stream_pumps(
                         .await;
                     break;
                 }
-            };
-
-            let mut offset = 0;
-            while offset < read_len {
-                if slot.closed.load(Ordering::Acquire) {
-                    break;
-                }
-                // Register waiter BEFORE checking send_window to prevent lost wakeups!
-                let notified = slot.window_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-
-                let grant = slot.take_credit(read_len - offset);
-                if grant == 0 {
-                    if slot.closed.load(Ordering::Acquire) {
-                        break;
-                    }
-                    notified.await;
-                    continue;
-                }
-                let chunk = Bytes::copy_from_slice(&buf[offset..offset + grant]);
-                offset += grant;
-                if outbound_tx
-                    .send(MuxFrame {
-                        frame_type: FRAME_DATA,
-                        stream_id,
-                        payload: chunk,
-                    })
-                    .await
-                    .is_err()
-                {
-                    slot.closed.store(true, Ordering::Release);
-                    break;
+                unacked = unacked.saturating_add(len);
+                if unacked >= WINDOW_UPDATE_THRESHOLD {
+                    let credit = unacked;
+                    unacked = 0;
+                    inbound_slot.replenish_recv_credit(credit);
+                    let _ = inbound_out_tx
+                        .send(MuxFrame {
+                            frame_type: FRAME_WINDOW_UPDATE,
+                            stream_id,
+                            payload: Bytes::copy_from_slice(&credit.to_be_bytes()),
+                        })
+                        .await;
                 }
             }
-            if slot.closed.load(Ordering::Acquire) {
+            InboundEvent::Fin => {
+                let _ = mux_write.shutdown().await;
+                break;
+            }
+            InboundEvent::Rst => {
+                inbound_slot.closed.store(true, Ordering::Release);
+                inbound_slot.window_notify.notify_waiters();
                 break;
             }
         }
-        if active_halves.fetch_sub(1, Ordering::AcqRel) == 1 {
-            streams.pin().remove(&stream_id);
+    }
+    drop(mux_write);
+    if inbound_halves.fetch_sub(1, Ordering::AcqRel) == 1 {
+        inbound_streams.pin().remove(&stream_id);
+    }
+}
+
+async fn run_outbound_stream_pump(
+    stream_id: u32,
+    slot: Arc<StreamSlot>,
+    outbound_tx: mpsc::Sender<MuxFrame>,
+    streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
+    active_halves: Arc<std::sync::atomic::AtomicU8>,
+    mut mux_read: tokio::io::ReadHalf<DuplexStream>,
+    activity_tracker: Option<Arc<SandboxStreamTracker>>,
+) {
+    let mut buf = vec![0_u8; MAX_MUX_PAYLOAD_BYTES];
+    loop {
+        let read_len = match mux_read.read(&mut buf).await {
+            Ok(0) => {
+                let _ = outbound_tx
+                    .send(MuxFrame {
+                        frame_type: FRAME_FIN,
+                        stream_id,
+                        payload: Bytes::new(),
+                    })
+                    .await;
+                break;
+            }
+            Ok(n) => {
+                if n > 0
+                    && let Some(tracker) = &activity_tracker
+                {
+                    tracker.touch(unix_now_ms());
+                }
+                n
+            }
+            Err(_) => {
+                let _ = outbound_tx
+                    .send(MuxFrame {
+                        frame_type: FRAME_RST,
+                        stream_id,
+                        payload: Bytes::new(),
+                    })
+                    .await;
+                break;
+            }
+        };
+
+        let mut offset = 0;
+        while offset < read_len {
+            if slot.closed.load(Ordering::Acquire) {
+                break;
+            }
+            // Register waiter BEFORE checking send_window to prevent lost wakeups!
+            let notified = slot.window_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let grant = slot.take_credit(read_len - offset);
+            if grant == 0 {
+                if slot.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                notified.await;
+                continue;
+            }
+            let chunk = Bytes::copy_from_slice(&buf[offset..offset + grant]);
+            offset += grant;
+            if outbound_tx
+                .send(MuxFrame {
+                    frame_type: FRAME_DATA,
+                    stream_id,
+                    payload: chunk,
+                })
+                .await
+                .is_err()
+            {
+                slot.closed.store(true, Ordering::Release);
+                break;
+            }
         }
-    });
+        if slot.closed.load(Ordering::Acquire) {
+            break;
+        }
+    }
+    if active_halves.fetch_sub(1, Ordering::AcqRel) == 1 {
+        streams.pin().remove(&stream_id);
+    }
 }
 
 /// Active edge-side multiplexed session to one authenticated worker node.
@@ -534,6 +609,7 @@ impl EdgeNodeSession {
                     self.outbound_tx.clone(),
                     Arc::clone(&self.streams),
                     mux_side,
+                    None,
                 );
                 Ok(MuxStream::new(client_side))
             }
@@ -894,18 +970,49 @@ impl SandboxIngressTarget {
     }
 }
 
-/// Lock-free worker-side registry of local sandboxes and their live ingress stream counts.
-#[derive(Default)]
+/// Lock-free worker-side registry of local sandboxes, live ingress stream counts,
+/// and per-sandbox byte-level data-plane I/O activity timestamps.
 pub struct WorkerIngressRegistry {
     targets: ConcurrentHashMap<String, SandboxIngressTarget>,
-    active_streams: ConcurrentHashMap<String, Arc<AtomicU64>>,
+    active_streams: ConcurrentHashMap<String, Arc<SandboxStreamTracker>>,
+    /// Maximum silent idle period on an open stream before it stops exempting the
+    /// sandbox from `autopause` (`0` disables idle-stream expiration). Prevents
+    /// forgotten preview browser tabs or hung `WebSockets` from leaking compute forever.
+    idle_stream_timeout_ms: u64,
+}
+
+impl Default for WorkerIngressRegistry {
+    fn default() -> Self {
+        let idle_timeout_ms = std::env::var("MABOX_INGRESS_IDLE_STREAM_TIMEOUT_SECS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_INGRESS_IDLE_STREAM_TIMEOUT_MS, |secs| {
+                secs.saturating_mul(1_000)
+            });
+        Self {
+            targets: ConcurrentHashMap::new(),
+            active_streams: ConcurrentHashMap::new(),
+            idle_stream_timeout_ms: idle_timeout_ms,
+        }
+    }
 }
 
 impl WorkerIngressRegistry {
-    /// Creates an empty worker ingress registry.
+    /// Creates an empty worker ingress registry with the default idle-stream cutoff.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a worker ingress registry with an explicit silent-stream cutoff
+    /// (`Duration::ZERO` disables idle-stream expiration).
+    #[must_use]
+    pub fn with_idle_stream_timeout(idle_timeout: Duration) -> Self {
+        Self {
+            targets: ConcurrentHashMap::new(),
+            active_streams: ConcurrentHashMap::new(),
+            idle_stream_timeout_ms: u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX),
+        }
     }
 
     /// Registers or replaces the ingress backend for `sandbox_id`.
@@ -913,12 +1020,19 @@ impl WorkerIngressRegistry {
         self.targets.pin().insert(sandbox_id.clone(), target);
         self.active_streams
             .pin()
-            .get_or_insert_with(sandbox_id, || Arc::new(AtomicU64::new(0)));
+            .get_or_insert_with(sandbox_id, || Arc::new(SandboxStreamTracker::new(0)));
     }
 
     /// Unregisters `sandbox_id` when paused or stopped.
     pub fn unregister(&self, sandbox_id: &str) {
         self.targets.pin().remove(sandbox_id);
+        let guard = self.active_streams.pin();
+        if let Some(tracker) = guard.get(sandbox_id)
+            && tracker.open_streams.load(Ordering::Acquire) == 0
+            && !tracker.dirty_activity.load(Ordering::Acquire)
+        {
+            guard.remove(sandbox_id);
+        }
     }
 
     /// Looks up the ingress target for `sandbox_id`.
@@ -927,17 +1041,60 @@ impl WorkerIngressRegistry {
         self.targets.pin().get(sandbox_id).cloned()
     }
 
+    /// Explicitly marks `sandbox_id` as having observed data-plane I/O at `now_unix_ms`.
+    pub fn record_activity_at(&self, sandbox_id: &str, now_unix_ms: u64) {
+        let tracker = self
+            .active_streams
+            .pin()
+            .get_or_insert_with(sandbox_id.to_owned(), || {
+                Arc::new(SandboxStreamTracker::new(now_unix_ms))
+            })
+            .clone();
+        tracker.touch(now_unix_ms);
+    }
+
     /// Returns the sorted list of sandbox IDs that currently have at least one
-    /// active ingress stream (HTTP, WebSocket, noVNC, PTY, or raw TCP).
+    /// non-idle active ingress stream (HTTP, WebSocket, noVNC, PTY, or raw TCP).
     ///
-    /// Reported on worker heartbeats so `plan_rebalance`, `plan_defrag`, and
-    /// `reconcile_autopause` never interrupt live user sessions.
+    /// Streams with zero byte flow beyond `idle_stream_timeout_ms` (default 5 min)
+    /// are excluded so forgotten browser tabs or zombie sockets cannot block
+    /// `autopause` indefinitely.
     #[must_use]
     pub fn active_sandbox_ids(&self) -> Vec<String> {
+        self.active_sandbox_ids_at(unix_now_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::active_sandbox_ids`].
+    #[must_use]
+    pub fn active_sandbox_ids_at(&self, now_unix_ms: u64) -> Vec<String> {
         let guard = self.active_streams.pin();
         let mut out: Vec<String> = guard
             .iter()
-            .filter(|(_, count)| count.load(Ordering::Acquire) > 0)
+            .filter(|(_, tracker)| {
+                if tracker.open_streams.load(Ordering::Acquire) == 0 {
+                    return false;
+                }
+                if self.idle_stream_timeout_ms == 0 {
+                    return true;
+                }
+                let last_io = tracker.last_io_unix_ms.load(Ordering::Acquire);
+                now_unix_ms.saturating_sub(last_io) <= self.idle_stream_timeout_ms
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Atomically drains and returns the sorted list of sandbox IDs that observed
+    /// real data-plane I/O (including short-lived Wave 9 `exec`/`fs`/`pty` streams
+    /// that already closed) since the previous heartbeat.
+    #[must_use]
+    pub fn take_recent_activity_sandbox_ids(&self) -> Vec<String> {
+        let guard = self.active_streams.pin();
+        let mut out: Vec<String> = guard
+            .iter()
+            .filter(|(_, tracker)| tracker.dirty_activity.swap(false, Ordering::AcqRel))
             .map(|(id, _)| id.clone())
             .collect();
         out.sort();
@@ -945,23 +1102,27 @@ impl WorkerIngressRegistry {
     }
 
     fn acquire_stream_guard(&self, sandbox_id: &str) -> ActiveStreamGuard {
-        let counter = self
+        let now_ms = unix_now_ms();
+        let tracker = self
             .active_streams
             .pin()
-            .get_or_insert_with(sandbox_id.to_owned(), || Arc::new(AtomicU64::new(0)))
+            .get_or_insert_with(sandbox_id.to_owned(), || {
+                Arc::new(SandboxStreamTracker::new(now_ms))
+            })
             .clone();
-        counter.fetch_add(1, Ordering::AcqRel);
-        ActiveStreamGuard { counter }
+        tracker.open_streams.fetch_add(1, Ordering::AcqRel);
+        tracker.touch(now_ms);
+        ActiveStreamGuard { tracker }
     }
 }
 
 struct ActiveStreamGuard {
-    counter: Arc<AtomicU64>,
+    tracker: Arc<SandboxStreamTracker>,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        self.tracker.open_streams.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1480,9 +1641,17 @@ async fn spawn_worker_backend_splice(
         return;
     }
 
-    let _active_guard = registry.acquire_stream_guard(&sandbox_id);
+    let active_guard = registry.acquire_stream_guard(&sandbox_id);
     let (mut local_side, mux_side) = tokio::io::duplex(INITIAL_STREAM_WINDOW as usize);
-    spawn_stream_pumps(stream_id, slot, inbound_rx, outbound_tx, streams, mux_side);
+    spawn_stream_pumps(
+        stream_id,
+        slot,
+        inbound_rx,
+        outbound_tx,
+        streams,
+        mux_side,
+        Some(Arc::clone(&active_guard.tracker)),
+    );
 
     match backend {
         BackendStream::Tcp(mut tcp) => {
@@ -1728,5 +1897,48 @@ mod tests {
         assert_eq!(&buf, b"ping-b1");
         drop(stream_b);
         pool.shutdown();
+    }
+
+    #[test]
+    fn worker_ingress_registry_drains_short_lived_activity_and_expires_idle_zombie_streams() {
+        let reg = WorkerIngressRegistry::with_idle_stream_timeout(Duration::from_secs(300));
+        // Short-lived Wave 9 exec/fs request opens a stream, exchanges bytes, and closes
+        // BEFORE the worker's next heartbeat poll.
+        let guard = reg.acquire_stream_guard("sb-short");
+        reg.record_activity_at("sb-short", 10_000);
+        drop(guard);
+
+        assert!(
+            reg.active_sandbox_ids_at(10_500).is_empty(),
+            "closed stream must not remain in active_sandbox_ids"
+        );
+        assert_eq!(
+            reg.take_recent_activity_sandbox_ids(),
+            vec!["sb-short".to_owned()],
+            "closed short-lived stream must still surface once in recent_activity"
+        );
+        assert!(
+            reg.take_recent_activity_sandbox_ids().is_empty(),
+            "dirty activity flag must clear after drain"
+        );
+
+        // Long-lived open stream (e.g., forgotten browser tab) stays active within the
+        // idle timeout window, expires once silent beyond 300s, and revives on new I/O.
+        let zombie_guard = reg.acquire_stream_guard("sb-tab");
+        reg.record_activity_at("sb-tab", 50_000);
+        assert_eq!(
+            reg.active_sandbox_ids_at(350_000),
+            vec!["sb-tab".to_owned()]
+        );
+        assert!(
+            reg.active_sandbox_ids_at(350_001).is_empty(),
+            "silent zombie stream beyond idle timeout must stop blocking autopause"
+        );
+        reg.record_activity_at("sb-tab", 355_000);
+        assert_eq!(
+            reg.active_sandbox_ids_at(360_000),
+            vec!["sb-tab".to_owned()]
+        );
+        drop(zombie_guard);
     }
 }

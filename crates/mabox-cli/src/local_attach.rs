@@ -5,23 +5,31 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
+#[cfg(unix)]
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
+#[cfg(unix)]
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 use flate2::read::GzDecoder;
 use mabox_node::RuntimeBackendKind;
+#[cfg(unix)]
 use mabox_protocol::{
     GUEST_INGRESS_VSOCK_PORT, GUEST_PTY_VSOCK_PORT, PtyFrame, PtyOpenRequest, read_pty_frame_opt,
     write_pty_frame,
 };
 use sha2::{Digest, Sha256};
 use tar::Archive;
+#[cfg(unix)]
 use tokio::net::TcpListener;
+#[cfg(unix)]
 use tokio::sync::watch;
 
 /// One local-to-guest TCP port mapping (`local_port:guest_port`).
@@ -263,10 +271,12 @@ fn parse_sha256_sidecar(text: &str) -> Option<String> {
     }
 }
 
+#[cfg(unix)]
 struct RawModeGuard {
     active: bool,
 }
 
+#[cfg(unix)]
 impl RawModeGuard {
     fn enter() -> Self {
         let active = enable_raw_mode().is_ok();
@@ -274,6 +284,7 @@ impl RawModeGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         if self.active {
@@ -571,6 +582,7 @@ pub async fn run_vsock_port_forward(
     Err("VSOCK port-forward requires a Unix host (macOS or Linux); on Windows WSL2 localhost ports are forwarded natively by WSL2".to_owned())
 }
 
+#[cfg(unix)]
 async fn wait_shutdown() {
     #[cfg(unix)]
     {

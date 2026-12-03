@@ -1,0 +1,162 @@
+# Lightweight OpenTelemetry Collector Contrib configuration for the GCP Always Free
+# e2-micro anchor VM (GOMEMLIMIT=64MiB, ~45 MiB RSS).
+#
+# Replaces PLACEHOLDER_PROJECT_ID (or export PROJECT_ID in /etc/otelcol-contrib/otelcol.env).
+#
+# Cost-guard design:
+#   - Traces: receives OTLP/HTTP JSON from Cloud Run (mabox-control-server) and Spot
+#     workers on VPC-internal :4318 and exports via 2027-ready GCP Telemetry OTLP API
+#     (`https://telemetry.googleapis.com/v1/traces`, 2.5M spans/mo free tier).
+#   - Metrics: scrapes local `mabox-edge-proxy` (/_mabox/metrics), dynamically discovers
+#     running `mabox-worker.*` GCE VMs on :9100 (0 workers = 0 scrapes), and reads local
+#     PG17 cluster gauges via Unix socket peer auth. NEVER scrapes Cloud Run `/metrics`
+#     so Cloud Run stays at minScale: 0 when idle.
+#   - Filter: drops all non-`mabox_*` metrics to stay comfortably inside GCP Cloud
+#     Monitoring's 150 MiB/mo free chargeable-metrics allotment.
+#   - Logs: tails `/var/log/mabox/edge-proxy.jsonl` (NDJSON) to Cloud Logging.
+extensions:
+  googleclientauth:
+    project: "${env:GCP_PROJECT_ID}"
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: "0.0.0.0:4318"
+
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: mabox-edge
+          scrape_interval: 60s
+          scrape_timeout: 5s
+          metrics_path: /_mabox/metrics
+          static_configs:
+            - targets: ["127.0.0.1:8080"]
+              labels:
+                service: mabox-edge-proxy
+                pool: default
+
+        - job_name: mabox-workers
+          scrape_interval: 60s
+          scrape_timeout: 5s
+          metrics_path: /metrics
+          gce_sd_configs:
+            - project: "${env:GCP_PROJECT_ID}"
+              zone: "us-central1-a"
+              port: 9100
+              refresh_interval: 60s
+            - project: "${env:GCP_PROJECT_ID}"
+              zone: "us-central1-b"
+              port: 9100
+              refresh_interval: 60s
+            - project: "${env:GCP_PROJECT_ID}"
+              zone: "us-central1-c"
+              port: 9100
+              refresh_interval: 60s
+          relabel_configs:
+            - source_labels: [__meta_gce_instance_name]
+              regex: "mabox-worker.*"
+              action: keep
+            - source_labels: [__meta_gce_instance_name]
+              target_label: node_id
+            - source_labels: [__meta_gce_zone]
+              target_label: zone
+
+  sqlquery:
+    driver: postgres
+    datasource: "postgres:///mabox?host=/var/run/postgresql&user=otelcol&sslmode=disable"
+    collection_interval: 60s
+    queries:
+      - sql: "SELECT state, count FROM public.mabox_metrics_sandboxes_by_state()"
+        metrics:
+          - metric_name: mabox_db_sandboxes
+            value_column: count
+            attribute_columns: [state]
+            data_type: gauge
+            value_type: int
+      - sql: "SELECT metric, value FROM public.mabox_metrics_cluster_summary()"
+        metrics:
+          - metric_name: mabox_db_cluster_summary
+            value_column: value
+            attribute_columns: [metric]
+            data_type: gauge
+            value_type: int
+
+  filelog/edge:
+    include:
+      - /var/log/mabox/edge-proxy.jsonl
+    start_at: end
+    operators:
+      - type: json_parser
+        id: parse_edge_json
+        severity:
+          parse_from: attributes.level
+          mapping:
+            debug: DEBUG
+            info: INFO
+            warn: WARN
+            error: ERROR
+
+processors:
+  memory_limiter:
+    check_interval: 2s
+    limit_mib: 96
+    spike_limit_mib: 24
+
+  resource/gcp_project:
+    attributes:
+      - key: gcp.project_id
+        value: "${env:GCP_PROJECT_ID}"
+        action: upsert
+
+  resourcedetection/gcp:
+    detectors: [gcp]
+    timeout: 5s
+    override: false
+
+  filter/mabox_metrics:
+    error_mode: ignore
+    metrics:
+      metric:
+        - 'not IsMatch(name, "^mabox_")'
+
+  batch:
+    timeout: 15s
+    send_batch_size: 256
+
+exporters:
+  otlphttp/gcp_traces:
+    endpoint: "https://telemetry.googleapis.com"
+    auth:
+      authenticator: googleclientauth
+
+  googlecloud:
+    project: "${env:GCP_PROJECT_ID}"
+    log:
+      default_log_name: "mabox-anchor"
+    metric:
+      prefix: "workload.googleapis.com"
+      resource_filters:
+        - regex: ".*"
+
+service:
+  extensions: [googleclientauth]
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: none
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/gcp_project, resourcedetection/gcp, batch]
+      exporters: [otlphttp/gcp_traces]
+    metrics:
+      receivers: [prometheus, sqlquery]
+      processors: [memory_limiter, filter/mabox_metrics, resourcedetection/gcp, batch]
+      exporters: [googlecloud]
+    logs:
+      receivers: [filelog/edge]
+      processors: [memory_limiter, resourcedetection/gcp, batch]
+      exporters: [googlecloud]

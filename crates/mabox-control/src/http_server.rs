@@ -45,8 +45,8 @@ use crate::{
     ControlStoreRepository, CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
     DefragConfig, DefragExecutionReport, DesiredState, DirEntry, ExecRequest, ExecSignal,
     FileStore, GoldenSnapshotRef, IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION,
-    MountKind, NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent,
-    NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch,
+    MountKind, MountWriteMode, NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind,
+    NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch,
     NodeVolumeDeleteDispatch, NormalizedPostgresStore, OperationKind, OperationListFilter,
     OperationLookup, OperationPhase, OutputStream, PeerTlsIdentity, PersistedEdge, PostgresStore,
     ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey,
@@ -272,6 +272,8 @@ struct VolumeAttachRequest {
     mount_path: String,
     #[serde(default)]
     read_only: bool,
+    #[serde(default)]
+    ephemeral: bool,
     #[serde(default = "crate::default_pool_id")]
     pool: String,
 }
@@ -5073,6 +5075,7 @@ impl ControlServer {
             sandbox: req.sandbox,
             mount_path: req.mount_path,
             read_only: req.read_only,
+            ephemeral: req.ephemeral,
             attached_unix_ms: now_unix_ms,
         };
         match self
@@ -7092,7 +7095,8 @@ async fn command_repository_async(
                 let attachment = VolumeAttachment {
                     sandbox: sandbox.clone(),
                     mount_path: mount.mount_path.clone(),
-                    read_only: mount.read_only,
+                    read_only: mount.read_only || mount.write_mode == MountWriteMode::ReadOnly,
+                    ephemeral: !mount.read_only && mount.write_mode == MountWriteMode::Ephemeral,
                     attached_unix_ms: now_unix_ms,
                 };
                 if let Err(error) = repo

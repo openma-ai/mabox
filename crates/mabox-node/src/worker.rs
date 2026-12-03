@@ -299,6 +299,7 @@ struct WorkerShared<T> {
     lifecycle_sem: Arc<Semaphore>,
     exec_sem: Arc<Semaphore>,
     in_flight: Arc<StdMutex<HashSet<String>>>,
+    sandbox_tenants: Arc<StdMutex<HashMap<String, String>>>,
     op_done_notify: Arc<Notify>,
     cache_scan_dirty: Arc<AtomicBool>,
     profiles: ProfileCatalog,
@@ -321,6 +322,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
             lifecycle_sem: Arc::clone(&self.lifecycle_sem),
             exec_sem: Arc::clone(&self.exec_sem),
             in_flight: Arc::clone(&self.in_flight),
+            sandbox_tenants: Arc::clone(&self.sandbox_tenants),
             op_done_notify: Arc::clone(&self.op_done_notify),
             cache_scan_dirty: Arc::clone(&self.cache_scan_dirty),
             profiles: self.profiles.clone(),
@@ -508,6 +510,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         lifecycle_sem: Arc::new(Semaphore::new(config.lifecycle_concurrency.max(1))),
         exec_sem: Arc::new(Semaphore::new(config.exec_concurrency.max(1))),
         in_flight: Arc::new(StdMutex::new(HashSet::new())),
+        sandbox_tenants: Arc::new(StdMutex::new(HashMap::new())),
         op_done_notify: Arc::new(Notify::new()),
         cache_scan_dirty: Arc::new(AtomicBool::new(true)),
         profiles: config.profiles.clone(),
@@ -559,6 +562,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         if *shutdown_rx.borrow() {
             break;
         }
+        flush_completed_async_volume_syncs(&shared).await;
 
         if last_pressure_check.elapsed() >= PRESSURE_CHECK_INTERVAL {
             last_pressure_check = Instant::now();
@@ -870,14 +874,73 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         }
     }
 
-    drain_all_shards_with_reporting(
+    let drain_report = drain_all_shards_with_reporting(
         &shared.shards,
         &shared.transport,
         &shared.node_id,
         &shared.active_fences,
         config.log_prefix,
     )
-    .await
+    .await;
+    for node_shard in shared.shards.iter() {
+        let node_shard = Arc::clone(node_shard);
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut guard = node_shard.blocking_lock();
+            guard.agent.runtime_mut().wait_for_pending_volume_syncs();
+        })
+        .await;
+    }
+    flush_completed_async_volume_syncs(&shared).await;
+    drain_report
+}
+
+async fn flush_completed_async_volume_syncs<T: ControlTransport>(ctx: &WorkerShared<T>) {
+    let mut completed = Vec::new();
+    for shard in ctx.shards.iter() {
+        if let Ok(mut guard) = shard.try_lock() {
+            completed.extend(
+                guard
+                    .agent
+                    .runtime_mut()
+                    .drain_completed_async_volume_syncs(),
+            );
+        }
+    }
+    if completed.is_empty() {
+        return;
+    }
+    let sync_now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    for (sandbox_id, volume_id, digest) in completed {
+        let tenant = ctx
+            .sandbox_tenants
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&sandbox_id).cloned())
+            .unwrap_or_default();
+        if tenant.is_empty() {
+            continue;
+        }
+        if let Err(error) = ctx
+            .transport
+            .post_volume_event(VolumeSyncEvent {
+                tenant,
+                volume_id: volume_id.clone(),
+                node_id: ctx.node_id.clone(),
+                storage_digest: Some(digest),
+                deleted: false,
+                error: None,
+                at_unix_ms: sync_now_ms,
+            })
+            .await
+        {
+            eprintln!(
+                "{} failed to report async volume sync sandbox_id={sandbox_id} volume_id={volume_id}: {error}",
+                ctx.log_prefix
+            );
+        }
+    }
 }
 
 /// Reattaches live Firecracker sandboxes across consistent-hash `shards`,
@@ -1631,6 +1694,12 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let command = dispatch.request.command.clone();
     let tenant = dispatch.tenant.clone();
     let sandbox_name = command.sandbox.clone();
+    if let Ok(mut map) = ctx.sandbox_tenants.lock() {
+        if map.len() > 8192 {
+            map.clear();
+        }
+        map.insert(sandbox_name.clone(), tenant.clone());
+    }
     let is_start = matches!(command.kind, NodeCommandKind::Start);
     let required_compat_class = dispatch.request.spec.policy.required_compat_class.clone();
     let shape = (

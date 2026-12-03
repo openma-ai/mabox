@@ -35,6 +35,10 @@ import type {
   StartRolloutOptions,
 } from "./release.ts";
 
+export type ProfileDriveIoEngine = "sync" | "async";
+export type ProfileDriveCacheType = "writeback" | "unsafe";
+export type ProfileHugePages = "none" | "2m";
+
 export interface RuntimeProfileView {
   name: string;
   description: string;
@@ -53,6 +57,14 @@ export interface RuntimeProfileView {
   prefer_uffd: boolean;
   balloon_mib?: number;
   free_page_reporting: boolean;
+  smt?: boolean;
+  drive_io_engine?: ProfileDriveIoEngine;
+  rootfs_cache_type?: ProfileDriveCacheType;
+  huge_pages?: ProfileHugePages;
+  disk_bandwidth_mib_s?: number;
+  disk_iops_limit?: number;
+  async_volume_sync?: boolean;
+  pin_physical_cores?: boolean;
   required_capabilities: string[];
 }
 
@@ -169,6 +181,7 @@ export interface VolumeAttachmentView {
   sandbox: string;
   mount_path: string;
   read_only: boolean;
+  ephemeral?: boolean;
   attached_unix_ms: number;
 }
 

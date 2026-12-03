@@ -1,24 +1,29 @@
 //! Guest-side command execution and native filesystem RPCs for the mabox sandbox runtime.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+#[cfg(unix)]
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_protocol::{
-    DirEntry, Frame, OutputStream, Payload, read_frame, read_frame_opt, write_frame,
+    ActiveExecProcess, DirEntry, ExecSignal, Frame, OutputStream, Payload, read_frame,
+    read_frame_opt, write_frame,
 };
 
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
+const ARCHIVE_CHUNK_BYTES: usize = 64 * 1024;
+const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const EXIT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const INTERACTIVE_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -60,12 +65,23 @@ fn load_guest_image_defaults() -> GuestImageDefaults {
     GuestImageDefaults::default()
 }
 
-/// Guest agent implementation with bounded streaming command output and native
+#[derive(Clone, Debug)]
+struct TrackedExec {
+    request_id: u64,
+    exec_id: Option<String>,
+    pid: u32,
+    program: String,
+    started_unix_ms: u64,
+}
+
+/// Guest agent implementation with bounded streaming command output,
+/// process-group signal tracking, streaming tar archives, and native
 /// filesystem operations.
 #[derive(Clone, Debug)]
 pub struct GuestAgent {
     max_output_bytes: usize,
     exec_reap_lock: Arc<RwLock<()>>,
+    active_execs: Arc<Mutex<HashMap<u64, TrackedExec>>>,
 }
 
 impl Default for GuestAgent {
@@ -73,6 +89,7 @@ impl Default for GuestAgent {
         Self {
             max_output_bytes: 16 * 1024 * 1024,
             exec_reap_lock: Arc::new(RwLock::new(())),
+            active_execs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -84,6 +101,20 @@ struct ExecParams {
     cwd: Option<String>,
     env: BTreeMap<String, String>,
     timeout_ms: Option<u64>,
+    exec_id: Option<String>,
+}
+
+struct ActiveExecGuard {
+    active_execs: Arc<Mutex<HashMap<u64, TrackedExec>>>,
+    request_id: u64,
+}
+
+impl Drop for ActiveExecGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_execs.lock() {
+            guard.remove(&self.request_id);
+        }
+    }
 }
 
 impl GuestAgent {
@@ -93,6 +124,7 @@ impl GuestAgent {
         Self {
             max_output_bytes,
             exec_reap_lock: Arc::new(RwLock::new(())),
+            active_execs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -211,6 +243,7 @@ impl GuestAgent {
                 cwd,
                 env,
                 timeout_ms,
+                exec_id,
             } => self.handle_exec(
                 ExecParams {
                     request_id,
@@ -219,7 +252,35 @@ impl GuestAgent {
                     cwd,
                     env,
                     timeout_ms,
+                    exec_id,
                 },
+                writer,
+            ),
+            Payload::SignalExec {
+                target_request_id,
+                exec_id,
+                signal,
+            } => self.handle_signal_exec(
+                request_id,
+                target_request_id,
+                exec_id.as_deref(),
+                signal,
+                writer,
+            ),
+            Payload::ListProcesses => self.handle_list_processes(request_id, writer),
+            Payload::ArchiveDownload { path, max_bytes } => {
+                handle_archive_download(request_id, &path, max_bytes, writer)
+            }
+            Payload::ArchiveUploadStart {
+                dest_dir,
+                create_parents,
+                max_bytes,
+            } => handle_archive_upload(
+                request_id,
+                &dest_dir,
+                create_parents,
+                max_bytes,
+                reader,
                 writer,
             ),
             Payload::InteractiveStart {
@@ -544,11 +605,99 @@ impl GuestAgent {
         )
     }
 
+    fn handle_signal_exec<W: Write>(
+        &self,
+        request_id: u64,
+        target_request_id: Option<u64>,
+        exec_id: Option<&str>,
+        signal: ExecSignal,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        let target_pid = {
+            let guard = self
+                .active_execs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(eid) = exec_id {
+                guard
+                    .values()
+                    .find(|entry| entry.exec_id.as_deref() == Some(eid))
+                    .map(|entry| entry.pid)
+            } else {
+                target_request_id
+                    .and_then(|rid| guard.get(&rid))
+                    .map(|entry| entry.pid)
+            }
+        };
+
+        let Some(pid) = target_pid else {
+            return write_and_flush(
+                writer,
+                &Frame::new(
+                    request_id,
+                    Payload::ExecSignaled {
+                        delivered: false,
+                        pid: None,
+                    },
+                ),
+            );
+        };
+
+        match deliver_signal_to_process_group(pid, signal) {
+            Ok(delivered) => write_and_flush(
+                writer,
+                &Frame::new(
+                    request_id,
+                    Payload::ExecSignaled {
+                        delivered,
+                        pid: Some(pid),
+                    },
+                ),
+            ),
+            Err(error) => write_and_flush(
+                writer,
+                &Frame::new(
+                    request_id,
+                    Payload::Error {
+                        code: "signal_failed".to_owned(),
+                        message: error,
+                    },
+                ),
+            ),
+        }
+    }
+
+    fn handle_list_processes<W: Write>(&self, request_id: u64, writer: &mut W) -> io::Result<()> {
+        let mut processes: Vec<ActiveExecProcess> = {
+            let guard = self
+                .active_execs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard
+                .values()
+                .map(|entry| ActiveExecProcess {
+                    request_id: entry.request_id,
+                    exec_id: entry.exec_id.clone(),
+                    pid: entry.pid,
+                    program: entry.program.clone(),
+                    started_unix_ms: entry.started_unix_ms,
+                })
+                .collect()
+        };
+        processes.sort_by_key(|p| p.started_unix_ms);
+        write_and_flush(
+            writer,
+            &Frame::new(request_id, Payload::ProcessList { processes }),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn handle_exec<W: Write>(&self, params: ExecParams, writer: &mut W) -> io::Result<()> {
         let request_id = params.request_id;
+        let program_name = params.program.clone();
         write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))?;
 
-        let mut command = Command::new(params.program);
+        let mut command = Command::new(&params.program);
         command.args(params.args);
         let oci_defaults = load_guest_image_defaults();
         if let Some(cwd) = params
@@ -574,6 +723,8 @@ impl GuestAgent {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        command.process_group(0);
 
         let _exec_guard = self
             .exec_reap_lock
@@ -594,6 +745,31 @@ impl GuestAgent {
                     ),
                 );
             }
+        };
+
+        let child_pid = child.id();
+        let started_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        {
+            let mut guard = self
+                .active_execs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.insert(
+                request_id,
+                TrackedExec {
+                    request_id,
+                    exec_id: params.exec_id,
+                    pid: child_pid,
+                    program: program_name,
+                    started_unix_ms,
+                },
+            );
+        }
+        let _active_guard = ActiveExecGuard {
+            active_execs: Arc::clone(&self.active_execs),
+            request_id,
         };
 
         let deadline = params
@@ -637,7 +813,7 @@ impl GuestAgent {
             &Frame::new(
                 request_id,
                 Payload::ExecFinished {
-                    exit_code: status.code().unwrap_or(128),
+                    exit_code: exit_code_from_status(status),
                 },
             ),
         )
@@ -779,7 +955,55 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
     })
 }
 
+fn exit_code_from_status(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    if let Some(sig) = status.signal() {
+        return 128 + sig;
+    }
+    128
+}
+
+#[cfg(unix)]
+fn deliver_signal_to_process_group(pid: u32, signal: ExecSignal) -> Result<bool, String> {
+    use nix::errno::Errno;
+    use nix::sys::signal::{Signal, kill, killpg};
+    use nix::unistd::Pid;
+
+    let raw_pid = i32::try_from(pid).map_err(|_| format!("invalid process id {pid}"))?;
+    let nix_sig = match signal {
+        ExecSignal::Interrupt => Signal::SIGINT,
+        ExecSignal::Terminate => Signal::SIGTERM,
+        ExecSignal::Kill => Signal::SIGKILL,
+        ExecSignal::Hangup => Signal::SIGHUP,
+        ExecSignal::Quit => Signal::SIGQUIT,
+        ExecSignal::Usr1 => Signal::SIGUSR1,
+        ExecSignal::Usr2 => Signal::SIGUSR2,
+    };
+    let group_id = Pid::from_raw(raw_pid);
+    match killpg(group_id, nix_sig) {
+        Ok(()) => Ok(true),
+        Err(Errno::ESRCH) => match kill(group_id, nix_sig) {
+            Ok(()) => Ok(true),
+            Err(Errno::ESRCH) => Ok(false),
+            Err(err) => Err(format!("kill({pid}, {signal}) failed: {err}")),
+        },
+        Err(err) => Err(format!("killpg({pid}, {signal}) failed: {err}")),
+    }
+}
+
+#[cfg(not(unix))]
+fn deliver_signal_to_process_group(_pid: u32, _signal: ExecSignal) -> Result<bool, String> {
+    Err("POSIX process signaling is only supported on Unix guests".to_owned())
+}
+
 fn kill_and_reap(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = deliver_signal_to_process_group(child.id(), ExecSignal::Kill);
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -996,6 +1220,370 @@ fn handle_list_dir<W: Write>(request_id: u64, raw_path: &str, writer: &mut W) ->
     )
 }
 
+fn send_archive_error<W: Write>(
+    writer: &mut W,
+    request_id: u64,
+    message: impl Into<String>,
+) -> io::Result<()> {
+    write_and_flush(
+        writer,
+        &Frame::new(
+            request_id,
+            Payload::Error {
+                code: "archive_error".to_owned(),
+                message: message.into(),
+            },
+        ),
+    )
+}
+
+struct ArchiveChunkWriter<'a, W: Write> {
+    request_id: u64,
+    writer: &'a mut W,
+    buf: Vec<u8>,
+    max_bytes: u64,
+    total_bytes: u64,
+}
+
+impl<'a, W: Write> ArchiveChunkWriter<'a, W> {
+    fn new(request_id: u64, writer: &'a mut W, max_bytes: u64) -> Self {
+        Self {
+            request_id,
+            writer,
+            buf: Vec::with_capacity(ARCHIVE_CHUNK_BYTES),
+            max_bytes,
+            total_bytes: 0,
+        }
+    }
+
+    fn flush_chunk(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let data = std::mem::take(&mut self.buf);
+        self.buf.reserve(ARCHIVE_CHUNK_BYTES);
+        write_and_flush(
+            self.writer,
+            &Frame::new(self.request_id, Payload::ArchiveChunk { data }),
+        )
+    }
+}
+
+impl<W: Write> Write for ArchiveChunkWriter<'_, W> {
+    fn write(&mut self, mut src: &[u8]) -> io::Result<usize> {
+        let written = src.len();
+        let next_total = self.total_bytes.saturating_add(written as u64);
+        if next_total > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "archive exceeds maximum allowed size of {} bytes",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.total_bytes = next_total;
+        while !src.is_empty() {
+            let space = ARCHIVE_CHUNK_BYTES.saturating_sub(self.buf.len());
+            let take = src.len().min(space);
+            self.buf.extend_from_slice(&src[..take]);
+            src = &src[take..];
+            if self.buf.len() >= ARCHIVE_CHUNK_BYTES {
+                self.flush_chunk()?;
+            }
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_chunk()
+    }
+}
+
+fn append_tar_dir_recursive<W: Write>(
+    builder: &mut tar::Builder<W>,
+    base_dir: &Path,
+    rel_prefix: &Path,
+    entries_count: &mut u64,
+) -> io::Result<()> {
+    let mut items: Vec<_> = fs::read_dir(base_dir)?.collect::<io::Result<Vec<_>>>()?;
+    items.sort_by_key(fs::DirEntry::file_name);
+    for item in items {
+        let path = item.path();
+        let rel = if rel_prefix.as_os_str().is_empty() {
+            PathBuf::from(item.file_name())
+        } else {
+            rel_prefix.join(item.file_name())
+        };
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            builder.append_dir(&rel, &path)?;
+            *entries_count = entries_count.saturating_add(1);
+            append_tar_dir_recursive(builder, &path, &rel, entries_count)?;
+        } else {
+            builder.append_path_with_name(&path, &rel)?;
+            *entries_count = entries_count.saturating_add(1);
+        }
+    }
+    Ok(())
+}
+
+fn handle_archive_download<W: Write>(
+    request_id: u64,
+    raw_path: &str,
+    max_bytes: Option<u64>,
+    writer: &mut W,
+) -> io::Result<()> {
+    let path = match validate_fs_path(raw_path) {
+        Ok(path) => path,
+        Err(message) => return send_archive_error(writer, request_id, message),
+    };
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => return send_archive_error(writer, request_id, error.to_string()),
+    };
+    let limit = max_bytes
+        .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
+        .min(DEFAULT_MAX_ARCHIVE_BYTES);
+
+    let result = (|| -> Result<(u64, u64), String> {
+        let chunk_writer = ArchiveChunkWriter::new(request_id, writer, limit);
+        let mut builder = tar::Builder::new(chunk_writer);
+        builder.follow_symlinks(false);
+
+        let mut entries_count = 0_u64;
+        if meta.is_dir() {
+            append_tar_dir_recursive(&mut builder, path, Path::new(""), &mut entries_count)
+                .map_err(|e| e.to_string())?;
+        } else {
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| "path has no filename".to_owned())?;
+            entries_count = 1;
+            builder
+                .append_path_with_name(path, file_name)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut chunk_writer = builder.into_inner().map_err(|e| e.to_string())?;
+        chunk_writer.flush_chunk().map_err(|e| e.to_string())?;
+        Ok((chunk_writer.total_bytes, entries_count))
+    })();
+
+    match result {
+        Ok((total_bytes, entries)) => write_and_flush(
+            writer,
+            &Frame::new(
+                request_id,
+                Payload::ArchiveFinished {
+                    total_bytes,
+                    entries,
+                },
+            ),
+        ),
+        Err(message) => send_archive_error(writer, request_id, message),
+    }
+}
+
+struct ArchiveChunkReader<'a, R: Read> {
+    request_id: u64,
+    reader: &'a mut R,
+    current: Vec<u8>,
+    pos: usize,
+    finished: bool,
+    max_bytes: u64,
+    total_bytes: u64,
+}
+
+impl<'a, R: Read> ArchiveChunkReader<'a, R> {
+    fn new(request_id: u64, reader: &'a mut R, max_bytes: u64) -> Self {
+        Self {
+            request_id,
+            reader,
+            current: Vec::new(),
+            pos: 0,
+            finished: false,
+            max_bytes,
+            total_bytes: 0,
+        }
+    }
+
+    fn drain_until_end(&mut self) {
+        while !self.finished {
+            match read_frame(self.reader) {
+                Ok(frame) if frame.request_id == self.request_id => match frame.payload {
+                    Payload::ArchiveChunk { .. } => {}
+                    Payload::ArchiveUploadEnd => {
+                        self.finished = true;
+                        break;
+                    }
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for ArchiveChunkReader<'_, R> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.pos < self.current.len() {
+                let avail = &self.current[self.pos..];
+                let take = avail.len().min(dst.len());
+                dst[..take].copy_from_slice(&avail[..take]);
+                self.pos += take;
+                return Ok(take);
+            }
+            if self.finished {
+                return Ok(0);
+            }
+            let frame = read_frame(self.reader)?;
+            if frame.request_id != self.request_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected request_id during archive upload",
+                ));
+            }
+            match frame.payload {
+                Payload::ArchiveChunk { data } => {
+                    let next_total = self.total_bytes.saturating_add(data.len() as u64);
+                    if next_total > self.max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "uploaded archive exceeds maximum allowed size of {} bytes",
+                                self.max_bytes
+                            ),
+                        ));
+                    }
+                    self.total_bytes = next_total;
+                    self.current = data;
+                    self.pos = 0;
+                }
+                Payload::ArchiveUploadEnd => {
+                    self.finished = true;
+                    return Ok(0);
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected frame during archive upload",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_archive_rel_path(raw: &Path) -> Result<PathBuf, String> {
+    let mut clean = PathBuf::new();
+    for component in raw.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "unsafe archive entry path {:?} rejected (path traversal/absolute path)",
+                    raw.display()
+                ));
+            }
+        }
+    }
+    Ok(clean)
+}
+
+fn handle_archive_upload<R: Read, W: Write>(
+    request_id: u64,
+    raw_dest_dir: &str,
+    create_parents: bool,
+    max_bytes: Option<u64>,
+    reader: &mut R,
+    writer: &mut W,
+) -> io::Result<()> {
+    let limit = max_bytes
+        .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
+        .min(DEFAULT_MAX_ARCHIVE_BYTES);
+    let mut chunk_reader = ArchiveChunkReader::new(request_id, reader, limit);
+
+    let dest_dir = match validate_fs_path(raw_dest_dir) {
+        Ok(path) => path.to_path_buf(),
+        Err(message) => {
+            chunk_reader.drain_until_end();
+            return send_archive_error(writer, request_id, message);
+        }
+    };
+    if create_parents && let Err(err) = fs::create_dir_all(&dest_dir) {
+        chunk_reader.drain_until_end();
+        return send_archive_error(writer, request_id, err.to_string());
+    }
+    if !dest_dir.is_dir() {
+        chunk_reader.drain_until_end();
+        return send_archive_error(
+            writer,
+            request_id,
+            format!(
+                "destination directory {} does not exist",
+                dest_dir.display()
+            ),
+        );
+    }
+
+    let extract_res = (|| -> Result<u64, String> {
+        let mut archive = tar::Archive::new(&mut chunk_reader);
+        archive.set_preserve_permissions(true);
+        archive.set_overwrite(true);
+        let mut entries_extracted = 0_u64;
+        let entries = archive.entries().map_err(|e| e.to_string())?;
+        for entry_res in entries {
+            let mut entry = entry_res.map_err(|e| e.to_string())?;
+            let entry_path = entry.path().map_err(|e| e.to_string())?.into_owned();
+            let rel = sanitize_archive_rel_path(&entry_path)?;
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let entry_type = entry.header().entry_type();
+            if (entry_type.is_symlink() || entry_type.is_hard_link())
+                && let Ok(Some(link)) = entry.link_name()
+            {
+                let link_path = link.as_ref();
+                if link_path.is_absolute()
+                    || link_path
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir))
+                {
+                    return Err(format!(
+                        "unsafe archive link target {:?} rejected",
+                        link_path.display()
+                    ));
+                }
+            }
+            let target = dest_dir.join(&rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            entry.unpack(&target).map_err(|e| e.to_string())?;
+            entries_extracted = entries_extracted.saturating_add(1);
+        }
+        Ok(entries_extracted)
+    })();
+
+    chunk_reader.drain_until_end();
+    match extract_res {
+        Ok(entries) => write_and_flush(
+            writer,
+            &Frame::new(
+                request_id,
+                Payload::ArchiveFinished {
+                    total_bytes: chunk_reader.total_bytes,
+                    entries,
+                },
+            ),
+        ),
+        Err(message) => send_archive_error(writer, request_id, message),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1067,6 +1655,7 @@ mod tests {
                     cwd: None,
                     env: BTreeMap::new(),
                     timeout_ms: None,
+                    exec_id: None,
                 },
             ),
         );
@@ -1094,6 +1683,7 @@ mod tests {
                     cwd: None,
                     env: BTreeMap::new(),
                     timeout_ms: None,
+                    exec_id: None,
                 },
             ),
         );
@@ -1117,6 +1707,7 @@ mod tests {
                     cwd: None,
                     env: BTreeMap::new(),
                     timeout_ms: None,
+                    exec_id: None,
                 },
             ),
         );
@@ -1174,6 +1765,7 @@ mod tests {
                     cwd: None,
                     env,
                     timeout_ms: Some(5_000),
+                    exec_id: None,
                 },
             ),
         )
@@ -1234,6 +1826,7 @@ mod tests {
                     cwd: None,
                     env: BTreeMap::new(),
                     timeout_ms: Some(150),
+                    exec_id: None,
                 },
             ),
         );
@@ -1588,6 +2181,7 @@ mod tests {
                     cwd: None,
                     env: BTreeMap::new(),
                     timeout_ms: Some(2_000),
+                    exec_id: None,
                 },
             ),
         ];
@@ -1642,5 +2236,301 @@ mod tests {
             .serve_connection(&mut truncated, &mut out)
             .expect_err("truncated header must fail");
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_exec_terminates_process_group_and_list_processes_tracks_active_exec() {
+        use mabox_protocol::ExecSignal;
+
+        let agent = GuestAgent::default();
+        let exec_agent = agent.clone();
+        let started = Instant::now();
+
+        let worker = std::thread::spawn(move || {
+            serve_frames(
+                &exec_agent,
+                &Frame::new(
+                    77,
+                    Payload::Exec {
+                        program: "/bin/sh".to_owned(),
+                        args: vec!["-c".to_owned(), "sleep 30 & wait".to_owned()],
+                        cwd: None,
+                        env: BTreeMap::new(),
+                        timeout_ms: Some(15_000),
+                        exec_id: Some("op-signal-test-77".to_owned()),
+                    },
+                ),
+            )
+        });
+
+        // Wait until ListProcesses observes our running exec.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut observed_pid = None;
+        while Instant::now() < deadline {
+            let list_frames = serve_frames(&agent, &Frame::new(88, Payload::ListProcesses));
+            if let Some(Frame {
+                payload: Payload::ProcessList { processes },
+                ..
+            }) = list_frames.first()
+                && let Some(proc_info) = processes
+                    .iter()
+                    .find(|p| p.exec_id.as_deref() == Some("op-signal-test-77"))
+            {
+                observed_pid = Some(proc_info.pid);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let pid = observed_pid.expect("running exec must appear in ListProcesses");
+
+        // Send SIGTERM by exec_id; entire process group (sh + child sleep) must terminate promptly.
+        let sig_frames = serve_frames(
+            &agent,
+            &Frame::new(
+                89,
+                Payload::SignalExec {
+                    target_request_id: None,
+                    exec_id: Some("op-signal-test-77".to_owned()),
+                    signal: ExecSignal::Terminate,
+                },
+            ),
+        );
+        assert_eq!(
+            sig_frames.first().expect("signal response").payload,
+            Payload::ExecSignaled {
+                delivered: true,
+                pid: Some(pid),
+            }
+        );
+
+        let exec_frames = worker.join().expect("exec thread joins");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "signaled process group must terminate promptly, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(exec_frames[0].payload, Payload::Accepted);
+        assert!(matches!(
+            exec_frames.last().expect("finished").payload,
+            Payload::ExecFinished { exit_code } if exit_code != 0
+        ));
+
+        // After exit, ListProcesses is empty and signaling again returns delivered=false.
+        let after_list = serve_frames(&agent, &Frame::new(90, Payload::ListProcesses));
+        assert_eq!(
+            after_list[0].payload,
+            Payload::ProcessList {
+                processes: Vec::new()
+            }
+        );
+        let after_sig = serve_frames(
+            &agent,
+            &Frame::new(
+                91,
+                Payload::SignalExec {
+                    target_request_id: Some(77),
+                    exec_id: None,
+                    signal: ExecSignal::Kill,
+                },
+            ),
+        );
+        assert_eq!(
+            after_sig[0].payload,
+            Payload::ExecSignaled {
+                delivered: false,
+                pid: None,
+            }
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn streaming_tar_archive_upload_download_round_trip_and_zip_slip_rejection() {
+        let dir = TempDir::new("archive");
+        let agent = GuestAgent::default();
+        let dest = dir.path.join("uploaded");
+
+        // Build a multi-file tar archive in memory (> ARCHIVE_CHUNK_BYTES to test multi-chunk).
+        let big_payload: Vec<u8> = (0..140_000_usize)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut hdr1 = tar::Header::new_gnu();
+            hdr1.set_size(11);
+            hdr1.set_mode(0o644);
+            hdr1.set_cksum();
+            builder
+                .append_data(&mut hdr1, "sub/hello.txt", &b"hello-world"[..])
+                .expect("append hello.txt");
+
+            let mut hdr2 = tar::Header::new_gnu();
+            hdr2.set_size(big_payload.len() as u64);
+            hdr2.set_mode(0o600);
+            hdr2.set_cksum();
+            builder
+                .append_data(&mut hdr2, "blob.bin", big_payload.as_slice())
+                .expect("append blob.bin");
+            builder.finish().expect("finish tar");
+        }
+
+        // Upload across multiple 32 KiB frames.
+        let mut upload_wire = Vec::new();
+        write_frame(
+            &mut upload_wire,
+            &Frame::new(
+                201,
+                Payload::ArchiveUploadStart {
+                    dest_dir: dest.display().to_string(),
+                    create_parents: true,
+                    max_bytes: Some(1024 * 1024),
+                },
+            ),
+        )
+        .expect("encode start");
+        for chunk in tar_bytes.chunks(32 * 1024) {
+            write_frame(
+                &mut upload_wire,
+                &Frame::new(
+                    201,
+                    Payload::ArchiveChunk {
+                        data: chunk.to_vec(),
+                    },
+                ),
+            )
+            .expect("encode chunk");
+        }
+        write_frame(
+            &mut upload_wire,
+            &Frame::new(201, Payload::ArchiveUploadEnd),
+        )
+        .expect("encode end");
+
+        let mut upload_out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(upload_wire), &mut upload_out)
+            .expect("archive upload succeeds");
+        let upload_frames = decode_all_frames(upload_out);
+        assert_eq!(upload_frames.len(), 1);
+        assert!(matches!(
+            upload_frames[0].payload,
+            Payload::ArchiveFinished {
+                entries: 2,
+                total_bytes
+            } if total_bytes == tar_bytes.len() as u64
+        ));
+        assert_eq!(
+            fs::read(dest.join("sub/hello.txt")).expect("read hello.txt"),
+            b"hello-world"
+        );
+        assert_eq!(
+            fs::read(dest.join("blob.bin")).expect("read blob.bin"),
+            big_payload
+        );
+
+        // Download the directory back via streaming ArchiveDownload.
+        let dl_frames = serve_frames(
+            &agent,
+            &Frame::new(
+                202,
+                Payload::ArchiveDownload {
+                    path: dest.display().to_string(),
+                    max_bytes: Some(1024 * 1024),
+                },
+            ),
+        );
+        let mut downloaded_tar = Vec::new();
+        let mut chunk_count = 0_usize;
+        for frame in &dl_frames {
+            if let Payload::ArchiveChunk { data } = &frame.payload {
+                chunk_count += 1;
+                downloaded_tar.extend_from_slice(data);
+            }
+        }
+        assert!(
+            chunk_count >= 2,
+            "expected multi-chunk archive download, got {chunk_count} chunks"
+        );
+        assert!(matches!(
+            dl_frames.last().expect("finished").payload,
+            Payload::ArchiveFinished { entries, .. } if entries >= 2
+        ));
+        let mut decoded_entries = BTreeMap::new();
+        let mut archive = tar::Archive::new(Cursor::new(downloaded_tar));
+        for entry in archive.entries().expect("tar entries") {
+            let mut entry = entry.expect("entry");
+            if entry.header().entry_type().is_file() {
+                let path = entry.path().expect("path").display().to_string();
+                let mut content = Vec::new();
+                io::Read::read_to_end(&mut entry, &mut content).expect("read entry");
+                decoded_entries.insert(path, content);
+            }
+        }
+        assert_eq!(
+            decoded_entries.get("sub/hello.txt").map(Vec::as_slice),
+            Some(b"hello-world".as_slice())
+        );
+        assert_eq!(
+            decoded_entries.get("blob.bin").map(Vec::as_slice),
+            Some(big_payload.as_slice())
+        );
+
+        // Verify Zip-Slip traversal entry (`../escape.txt`) is strictly rejected
+        // AND does not desynchronize subsequent requests on the same persistent connection!
+        let mut evil_tar = Vec::new();
+        {
+            let mut hdr = tar::Header::new_gnu();
+            let raw_name = b"../escape.txt";
+            hdr.as_gnu_mut().expect("gnu").name[..raw_name.len()].copy_from_slice(raw_name);
+            hdr.set_size(4);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            evil_tar.extend_from_slice(hdr.as_bytes());
+            let mut block = [0_u8; 512];
+            block[..4].copy_from_slice(b"evil");
+            evil_tar.extend_from_slice(&block);
+            evil_tar.extend_from_slice(&[0_u8; 1024]);
+        }
+        let mut evil_wire = Vec::new();
+        write_frame(
+            &mut evil_wire,
+            &Frame::new(
+                203,
+                Payload::ArchiveUploadStart {
+                    dest_dir: dest.display().to_string(),
+                    create_parents: false,
+                    max_bytes: None,
+                },
+            ),
+        )
+        .expect("start evil");
+        write_frame(
+            &mut evil_wire,
+            &Frame::new(203, Payload::ArchiveChunk { data: evil_tar }),
+        )
+        .expect("chunk evil");
+        write_frame(&mut evil_wire, &Frame::new(203, Payload::ArchiveUploadEnd)).expect("end evil");
+        // Follow immediately with a Status frame to verify connection stays synchronized!
+        write_frame(&mut evil_wire, &Frame::new(204, Payload::Status)).expect("status");
+
+        let mut evil_out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(evil_wire), &mut evil_out)
+            .expect("persistent connection survives rejected upload");
+        let evil_frames = decode_all_frames(evil_out);
+        assert_eq!(evil_frames.len(), 2);
+        assert!(matches!(
+            &evil_frames[0].payload,
+            Payload::Error { code, .. } if code == "archive_error"
+        ));
+        assert_eq!(
+            evil_frames[1].payload,
+            Payload::StatusReport {
+                state: "running".to_owned()
+            }
+        );
+        assert!(!dir.path.join("escape.txt").exists());
     }
 }

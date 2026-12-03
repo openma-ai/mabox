@@ -30,8 +30,8 @@ use std::time::Duration;
 
 use mabox_control::http_server::{ControlServer, TypedNodePoll, serve_on_listener_with_shutdown};
 use mabox_control::{
-    CheckpointDeleteEvent, NodeEvent, NodeExecResult, ProfileCatalog, TemplateBuildEvent,
-    VolumeSyncEvent,
+    CheckpointDeleteEvent, DataRpcResultPayload, ExecSignalEvent, NodeEvent, NodeExecResult,
+    OutputStream, ProfileCatalog, TemplateBuildEvent, VolumeSyncEvent,
 };
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
@@ -217,6 +217,8 @@ impl ControlTransport for DirectControlTransport {
             template_builds: out.template_builds,
             checkpoint_deletes: out.checkpoint_deletes,
             volume_deletes: out.volume_deletes,
+            exec_signals: out.exec_signals,
+            data_rpcs: out.data_rpcs,
         })
     }
 
@@ -289,6 +291,58 @@ impl ControlTransport for DirectControlTransport {
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+
+    fn post_exec_chunk(
+        &self,
+        operation_id: String,
+        stream: OutputStream,
+        data: Vec<u8>,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        self.server
+            .push_exec_chunk_typed(&operation_id, stream, data);
+        std::future::ready(Ok(()))
+    }
+
+    fn post_exec_signal_event(
+        &self,
+        event: ExecSignalEvent,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        let _ = self.server.apply_exec_signal_event_typed(event);
+        std::future::ready(Ok(()))
+    }
+
+    fn take_data_rpc_upload_body(
+        &self,
+        rpc_id: String,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, String>> + Send {
+        std::future::ready(
+            self.server
+                .take_data_rpc_upload_body_typed(&rpc_id)
+                .map(|b| b.to_vec())
+                .ok_or_else(|| format!("missing upload body for data RPC {rpc_id}")),
+        )
+    }
+
+    async fn post_data_rpc_chunk(&self, rpc_id: String, chunk: Vec<u8>) -> Result<(), String> {
+        if self
+            .server
+            .push_data_rpc_chunk_typed(&rpc_id, chunk.into())
+            .await
+        {
+            Ok(())
+        } else {
+            Err(format!("data RPC download stream {rpc_id} closed"))
+        }
+    }
+
+    fn complete_data_rpc(
+        &self,
+        rpc_id: String,
+        result: DataRpcResultPayload,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        let _ = self.server.complete_data_rpc_typed(&rpc_id, result);
+        std::future::ready(Ok(()))
     }
 
     fn node_notifier(&self, node_id: &str) -> Option<Arc<Notify>> {
@@ -1357,6 +1411,275 @@ mod tests {
             .await
             .expect("list volumes");
         assert_eq!(listed["volumes"].as_array().expect("arr").len(), 0);
+
+        running.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn embedded_dev_server_streams_exec_delivers_signals_and_transfers_fs_and_tar_archives() {
+        use std::io::Read as _;
+        use std::time::Instant;
+
+        let dir = TempDir::new("issue10-e2e");
+        let opts = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            dir.0.clone(),
+            "dev-issue10".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Sqlite,
+        );
+        let running = start_dev_server(opts).await.expect("start dev server");
+        let client = ApiClient::new(&format!("http://{}", running.addr), None).expect("api client");
+
+        // 1. Create and start a running sandbox.
+        let created: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "create",
+                    "tenant": "default",
+                    "sandbox": "sb-issue10",
+                    "spec": {
+                        "image_ref": "/rootfs.ext4",
+                        "vcpu_count": 1,
+                        "memory_mib": 256,
+                        "hard_ttl_ms": 600_000,
+                        "lease_ttl_ms": 300_000,
+                        "renewal_window_ms": 30_000
+                    },
+                    "idempotency_key": "i10-create",
+                    "now_unix_ms": 1_700_000_000_000_u64
+                }),
+            )
+            .await
+            .expect("create");
+        let assign: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "assign",
+                    "tenant": "default",
+                    "sandbox": "sb-issue10",
+                    "node_id": "auto",
+                    "expected_revision": created["sandbox"]["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "i10-assign"
+                }),
+            )
+            .await
+            .expect("assign");
+        let assigned_done: Value = client
+            .get_json(&format!(
+                "/v1/operation/{}?wait_ms=5000",
+                assign["operation_id"].as_str().expect("op")
+            ))
+            .await
+            .expect("wait assign");
+        assert_eq!(assigned_done["operation"]["phase"], "Succeeded");
+
+        // 2. Live streaming exec: `stream-chunks 80 alpha beta` emits chunks incrementally!
+        let sb: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({ "op": "get", "tenant": "default", "sandbox": "sb-issue10" }),
+            )
+            .await
+            .expect("get sb");
+        let exec_live: Value = client
+            .post_json(
+                "/v1/exec",
+                &json!({
+                    "tenant": "default",
+                    "sandbox": "sb-issue10",
+                    "expected_revision": sb["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "i10-stream-1",
+                    "request_id": 1,
+                    "program": "stream-chunks",
+                    "args": ["80", "alpha", "beta"],
+                    "cwd": null,
+                    "wait_ms": 0
+                }),
+            )
+            .await
+            .expect("post exec");
+        let stream_op = exec_live["operation_id"].as_str().expect("op").to_owned();
+
+        let mut chunk_times = Vec::new();
+        let mut streamed_text = String::new();
+        let mut exit_code = None;
+        client
+            .get_ndjson::<Value>(&format!("/v1/exec/{stream_op}/stream?wait_ms=5000"), |ev| {
+                if ev["kind"].as_str() == Some("stdout")
+                    && let Some(arr) = ev["data"].as_array()
+                {
+                    chunk_times.push(Instant::now());
+                    let bytes: Vec<u8> = arr
+                        .iter()
+                        .filter_map(|v| v.as_u64().and_then(|b| u8::try_from(b).ok()))
+                        .collect();
+                    streamed_text.push_str(&String::from_utf8_lossy(&bytes));
+                } else if ev["kind"].as_str() == Some("finished") {
+                    exit_code = ev["exit_code"].as_i64();
+                }
+            })
+            .await
+            .expect("stream ndjson");
+        assert_eq!(exit_code, Some(0));
+        assert_eq!(streamed_text, "alpha\nbeta\n");
+        assert!(
+            chunk_times.len() >= 2,
+            "expected >= 2 live chunks, got {}",
+            chunk_times.len()
+        );
+        assert!(
+            chunk_times[1].saturating_duration_since(chunk_times[0]) >= Duration::from_millis(40),
+            "expected live incremental delivery separation, got {:?}",
+            chunk_times[1].saturating_duration_since(chunk_times[0])
+        );
+
+        // 3. Exec cancel/signal API interrupts `sleep 30` promptly with exit code 143 (SIGTERM)!
+        let sb2: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({ "op": "get", "tenant": "default", "sandbox": "sb-issue10" }),
+            )
+            .await
+            .expect("get sb2");
+        let sleep_started = Instant::now();
+        let sleep_exec: Value = client
+            .post_json(
+                "/v1/exec",
+                &json!({
+                    "tenant": "default",
+                    "sandbox": "sb-issue10",
+                    "expected_revision": sb2["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "i10-sleep-1",
+                    "request_id": 2,
+                    "program": "sleep",
+                    "args": ["30"],
+                    "cwd": null,
+                    "wait_ms": 0
+                }),
+            )
+            .await
+            .expect("start sleep");
+        let sleep_op = sleep_exec["operation_id"].as_str().expect("op").to_owned();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let sig_res: Value = client
+            .post_json(
+                &format!("/v1/exec/{sleep_op}/signal?wait_ms=5000"),
+                &json!({ "signal": "SIGTERM" }),
+            )
+            .await
+            .expect("signal sleep");
+        assert_eq!(sig_res["delivered"], true);
+        assert_eq!(sig_res["signal"], "SIGTERM");
+
+        let sleep_final: Value = client
+            .get_json(&format!("/v1/exec/{sleep_op}?wait_ms=5000"))
+            .await
+            .expect("wait signaled sleep");
+        assert_eq!(sleep_final["phase"], "Succeeded");
+        assert_eq!(sleep_final["result"]["exit_code"], 143);
+        assert!(
+            sleep_started.elapsed() < Duration::from_secs(4),
+            "signaled sleep must terminate immediately, took {:?}",
+            sleep_started.elapsed()
+        );
+
+        // 4. Direct control-plane binary FS (`PUT /fs`, `GET /fs`, `GET /fs/stat`, `GET /fs/list`).
+        let raw_payload: Vec<u8> = vec![0x00, 0x01, 0x7f, 0xff, b'm', b'a', b'b', b'o', b'x'];
+        let written: Value = client
+            .put_bytes_json(
+                "/v1/sandboxes/sb-issue10/fs?tenant=default&path=%2Fworkspace%2Fsub%2Fbin.dat&create_parents=true&mode=420",
+                "application/octet-stream",
+                &raw_payload,
+            )
+            .await
+            .expect("put fs");
+        assert_eq!(written["bytes"], raw_payload.len());
+
+        let read_back = client
+            .get_bytes(
+                "/v1/sandboxes/sb-issue10/fs?tenant=default&path=%2Fworkspace%2Fsub%2Fbin.dat",
+                "application/octet-stream",
+            )
+            .await
+            .expect("get fs");
+        assert_eq!(read_back, raw_payload);
+
+        let stat: Value = client
+            .get_json(
+                "/v1/sandboxes/sb-issue10/fs/stat?tenant=default&path=%2Fworkspace%2Fsub%2Fbin.dat",
+            )
+            .await
+            .expect("stat fs");
+        assert_eq!(stat["exists"], true);
+        assert_eq!(stat["is_file"], true);
+        assert_eq!(stat["size_bytes"], raw_payload.len());
+
+        let list: Value = client
+            .get_json("/v1/sandboxes/sb-issue10/fs/list?tenant=default&path=%2Fworkspace%2Fsub")
+            .await
+            .expect("list fs");
+        assert_eq!(list["entries"][0]["name"], "bin.dat");
+
+        // 5. Streaming tar archive upload & download round-trip!
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_size(5);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            builder
+                .append_data(&mut h1, "dir/a.txt", &b"hello"[..])
+                .expect("append a.txt");
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(5);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            builder
+                .append_data(&mut h2, "b.txt", &b"world"[..])
+                .expect("append b.txt");
+            builder.finish().expect("finish tar");
+        }
+        let uploaded: Value = client
+            .put_bytes_json(
+                "/v1/sandboxes/sb-issue10/archive?tenant=default&path=%2Fworkspace%2Fbundle&create_parents=true",
+                "application/x-tar",
+                &tar_bytes,
+            )
+            .await
+            .expect("put archive");
+        assert_eq!(uploaded["entries"], 2);
+
+        let downloaded = client
+            .get_bytes(
+                "/v1/sandboxes/sb-issue10/archive?tenant=default&path=%2Fworkspace%2Fbundle",
+                "application/x-tar",
+            )
+            .await
+            .expect("get archive");
+        let mut extracted = std::collections::BTreeMap::new();
+        let mut archive = tar::Archive::new(io::Cursor::new(downloaded));
+        for entry in archive.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            if entry.header().entry_type().is_file() {
+                let p = entry.path().expect("path").display().to_string();
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content).expect("read");
+                extracted.insert(p, content);
+            }
+        }
+        assert_eq!(
+            extracted.get("dir/a.txt").map(Vec::as_slice),
+            Some(b"hello".as_slice())
+        );
+        assert_eq!(
+            extracted.get("b.txt").map(Vec::as_slice),
+            Some(b"world".as_slice())
+        );
 
         running.shutdown().await;
     }

@@ -1768,6 +1768,7 @@ impl<S: ObjectStore> ObjectStore for CompressedObjectStore<S> {
                     io::copy(&mut decoder, &mut output).map_err(StorageError::Io)?;
                     output.sync_all().map_err(StorageError::Io)?;
                     let bytes = output.metadata().map_err(StorageError::Io)?.len();
+                    drop(output);
                     fs::rename(&temporary, destination).map_err(StorageError::Io)?;
                     Ok(bytes)
                 })();
@@ -7246,6 +7247,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let mut file = File::create(&temp).map_err(StorageError::Io)?;
     file.write_all(bytes).map_err(StorageError::Io)?;
     file.sync_all().map_err(StorageError::Io)?;
+    drop(file);
     fs::rename(temp, path).map_err(StorageError::Io)?;
     sync_parent(path)
 }
@@ -7258,17 +7260,28 @@ fn write_atomic_ephemeral(path: &Path, bytes: &[u8]) -> Result<(), StorageError>
     let temp = temp_sibling(path);
     let mut file = File::create(&temp).map_err(StorageError::Io)?;
     file.write_all(bytes).map_err(StorageError::Io)?;
+    drop(file);
     fs::rename(temp, path).map_err(StorageError::Io)
 }
 
 fn sync_parent(path: &Path) -> Result<(), StorageError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| StorageError::InvalidPath(path.to_owned()))?;
-    File::open(parent)
-        .map_err(StorageError::Io)?
-        .sync_all()
-        .map_err(StorageError::Io)
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .ok_or_else(|| StorageError::InvalidPath(path.to_owned()))?;
+        File::open(parent)
+            .map_err(StorageError::Io)?
+            .sync_all()
+            .map_err(StorageError::Io)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path
+            .parent()
+            .ok_or_else(|| StorageError::InvalidPath(path.to_owned()))?;
+        Ok(())
+    }
 }
 
 fn temp_sibling(path: &Path) -> PathBuf {

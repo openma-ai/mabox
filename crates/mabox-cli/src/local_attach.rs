@@ -1,6 +1,7 @@
 //! Zero-Docker artifact downloader, interactive VSOCK PTY (`mabox shell`), and
 //! air-gapped VSOCK TCP ingress tunneling (`mabox port-forward`).
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;

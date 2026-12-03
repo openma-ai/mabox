@@ -2589,7 +2589,9 @@ impl ControlStore for FileStore {
         let mut file = options.open(&temporary).map_err(StoreError::Io)?;
         file.write_all(&bytes).map_err(StoreError::Io)?;
         file.sync_all().map_err(StoreError::Io)?;
+        drop(file);
         fs::rename(&temporary, &self.path).map_err(StoreError::Io)?;
+        #[cfg(unix)]
         if let Some(parent) = self
             .path
             .parent()

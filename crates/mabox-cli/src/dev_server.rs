@@ -31,6 +31,7 @@ use std::time::Duration;
 use mabox_control::http_server::{ControlServer, TypedNodePoll, serve_on_listener_with_shutdown};
 use mabox_control::{
     CheckpointDeleteEvent, NodeEvent, NodeExecResult, ProfileCatalog, TemplateBuildEvent,
+    VolumeSyncEvent,
 };
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
@@ -184,7 +185,7 @@ impl DirectControlTransport {
 
 impl ControlTransport for DirectControlTransport {
     async fn poll(&self, request: WorkerPollRequest) -> Result<WorkerPollResponse, String> {
-        let (commands, execs, template_builds, checkpoint_deletes) = self
+        let out = self
             .server
             .poll_node_all_typed(TypedNodePoll {
                 node_id: request.node_id,
@@ -203,11 +204,12 @@ impl ControlTransport for DirectControlTransport {
             .await
             .map_err(|error| error.to_string())?;
         Ok(WorkerPollResponse {
-            commands,
-            execs,
+            commands: out.commands,
+            execs: out.execs,
             edge_tunnel_addrs: Vec::new(),
-            template_builds,
-            checkpoint_deletes,
+            template_builds: out.template_builds,
+            checkpoint_deletes: out.checkpoint_deletes,
+            volume_deletes: out.volume_deletes,
         })
     }
 
@@ -258,6 +260,14 @@ impl ControlTransport for DirectControlTransport {
     ) -> Result<(), String> {
         self.server
             .apply_checkpoint_delete_event_typed(&event)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn post_volume_event(&self, event: VolumeSyncEvent) -> Result<(), String> {
+        self.server
+            .apply_volume_event_typed(&event)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -1157,6 +1167,171 @@ mod tests {
         let cps = remaining["checkpoints"].as_array().expect("arr");
         assert_eq!(cps.len(), 1);
         assert_eq!(cps[0]["checkpoint_id"], "cp-1");
+
+        running.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn embedded_dev_server_manages_persistent_volumes_and_disk_sizing() {
+        let dir = TempDir::new("dev-volumes");
+        let mut opts = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            dir.0.clone(),
+            "local-vol-node".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Sqlite,
+        );
+        opts.capacity_cpu = Some(4);
+        opts.capacity_memory_mib = Some(4096);
+        opts.max_host_memory_pct = 0;
+        let running = start_dev_server(opts).await.expect("start dev server");
+        let client = ApiClient::new(&format!("http://{}", running.addr), None).expect("client");
+
+        // Wait for local worker registration.
+        for _ in 0..50 {
+            let state: Value = client.get_json("/v1/state").await.expect("state");
+            if state["nodes"]
+                .as_array()
+                .is_some_and(|nodes| !nodes.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 1. Provision persistent volume via POST /v1/volumes.
+        let created_vol: Value = client
+            .post_json(
+                "/v1/volumes",
+                &json!({
+                    "tenant": "default",
+                    "volume_id": "vol-dev-1",
+                    "size_mib": 1024
+                }),
+            )
+            .await
+            .expect("create volume");
+        assert_eq!(created_vol["volume_id"], "vol-dev-1");
+        assert_eq!(created_vol["status"], "available");
+
+        // 2. Launch sandbox with explicit disk_size_mib and MountKind::Volume.
+        let created_sb: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "create",
+                    "tenant": "default",
+                    "sandbox": "sb-vol-dev",
+                    "spec": {
+                        "image_ref": "/rootfs.ext4",
+                        "vcpu_count": 1,
+                        "memory_mib": 256,
+                        "disk_size_mib": 2048,
+                        "renewal_window_ms": 30_000
+                    },
+                    "policy": {
+                        "mounts": [{
+                            "name": "data",
+                            "source": "vol-dev-1",
+                            "mount_path": "/data",
+                            "read_only": false,
+                            "kind": "volume"
+                        }]
+                    },
+                    "idempotency_key": "vol-dev-create",
+                    "now_unix_ms": 1_000
+                }),
+            )
+            .await
+            .expect("create sb");
+        assert_eq!(created_sb["sandbox"]["policy"]["disk_size_mib"], 2048);
+        assert_eq!(
+            created_sb["sandbox"]["policy"]["mounts"][0]["volume_size_mib"],
+            1024
+        );
+
+        let assign: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "assign",
+                    "tenant": "default",
+                    "sandbox": "sb-vol-dev",
+                    "node_id": "local-vol-node",
+                    "expected_revision": 1,
+                    "idempotency_key": "vol-dev-assign"
+                }),
+            )
+            .await
+            .expect("assign");
+        let done: Value = client
+            .get_json(&format!(
+                "/v1/operation/{}?wait_ms=5000",
+                assign["operation_id"].as_str().expect("op")
+            ))
+            .await
+            .expect("wait assign");
+        assert_eq!(done["operation"]["phase"], "Succeeded");
+
+        // 3. Volume is attached -> DELETE rejects with 409 Conflict!
+        let pinned_err = client
+            .delete_json::<Value>("/v1/volumes/vol-dev-1?tenant=default")
+            .await
+            .expect_err("attached volume delete must fail");
+        assert!(
+            pinned_err.to_string().contains("409"),
+            "expected 409 conflict, got {pinned_err}"
+        );
+
+        // 4. Destroy sandbox -> Stopped auto-detaches volume!
+        let sb: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({ "op": "get", "tenant": "default", "sandbox": "sb-vol-dev" }),
+            )
+            .await
+            .expect("get sb");
+        let destroy: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "destroy",
+                    "tenant": "default",
+                    "sandbox": "sb-vol-dev",
+                    "expected_revision": sb["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "vol-dev-destroy"
+                }),
+            )
+            .await
+            .expect("destroy");
+        let destroy_done: Value = client
+            .get_json(&format!(
+                "/v1/operation/{}?wait_ms=5000",
+                destroy["operation_id"].as_str().expect("op")
+            ))
+            .await
+            .expect("wait destroy");
+        assert_eq!(destroy_done["operation"]["phase"], "Succeeded");
+
+        let vol_after: Value = client
+            .get_json("/v1/volumes/vol-dev-1?tenant=default")
+            .await
+            .expect("inspect volume");
+        assert_eq!(vol_after["status"], "available");
+
+        // 5. Delete volume with ?wait_ms=5000 -> worker reclaims & wakes client cleanly!
+        let deleted: Value = client
+            .delete_json("/v1/volumes/vol-dev-1?tenant=default&wait_ms=5000")
+            .await
+            .expect("delete volume");
+        assert_eq!(deleted["deleted"], true);
+
+        let listed: Value = client
+            .get_json("/v1/volumes?tenant=default")
+            .await
+            .expect("list volumes");
+        assert_eq!(listed["volumes"].as_array().expect("arr").len(), 0);
 
         running.shutdown().await;
     }

@@ -21,8 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mabox_control::{
     CheckpointDeleteEvent, NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand,
     NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult,
-    NodeTemplateBuildDispatch, ProfileCatalog, SandboxStateWire, TemplateBuildEvent,
-    TemplateStatus, normalize_pool_id,
+    NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, ProfileCatalog, SandboxStateWire,
+    TemplateBuildEvent, TemplateStatus, VolumeSyncEvent, normalize_pool_id,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_proxy::ingress_tunnel::{SandboxIngressTarget, WorkerIngressRegistry};
@@ -68,6 +68,7 @@ pub struct WorkerPollResponse {
     pub edge_tunnel_addrs: Vec<String>,
     pub template_builds: Vec<NodeTemplateBuildDispatch>,
     pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
+    pub volume_deletes: Vec<NodeVolumeDeleteDispatch>,
 }
 
 /// Summary produced when [`run_sharded_worker`] drains active sandboxes on shutdown.
@@ -119,6 +120,14 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
     fn post_checkpoint_delete_event(
         &self,
         _event: CheckpointDeleteEvent,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    /// Reports a persistent volume sync or deletion completion event.
+    fn post_volume_event(
+        &self,
+        _event: VolumeSyncEvent,
     ) -> impl Future<Output = Result<(), String>> + Send {
         std::future::ready(Ok(()))
     }
@@ -664,7 +673,79 @@ fn dispatch_batch<T: ControlTransport>(
         });
     }
 
+    for delete in response.volume_deletes {
+        let op_id = format!("volume-delete:{}:{}", delete.tenant, delete.volume_id);
+        let inserted = shared
+            .in_flight
+            .lock()
+            .is_ok_and(|mut guard| guard.insert(op_id.clone()));
+        if !inserted {
+            continue;
+        }
+        dispatched_new += 1;
+        let ctx = shared.clone();
+        tokio::spawn(async move {
+            execute_volume_delete_dispatch(ctx, delete, op_id).await;
+        });
+    }
+
     dispatched_new
+}
+
+async fn execute_volume_delete_dispatch<T: ControlTransport>(
+    ctx: WorkerShared<T>,
+    delete: NodeVolumeDeleteDispatch,
+    op_id: String,
+) {
+    let shard_idx = worker_shard_index(&delete.volume_id, ctx.shards.len());
+    let shard = Arc::clone(&ctx.shards[shard_idx]);
+    let volume_id = delete.volume_id.clone();
+    let node_id = ctx.node_id.clone();
+
+    let delete_res = match ctx.lifecycle_sem.clone().acquire_owned().await {
+        Ok(_permit) => tokio::task::spawn_blocking(move || {
+            let mut guard = shard.blocking_lock();
+            guard.agent.runtime_mut().remove_volume(&volume_id)
+        })
+        .await
+        .map_err(|e| format!("volume delete task panicked: {e}"))
+        .and_then(|res| res.map_err(|e| e.to_string())),
+        Err(_) => Err("worker shutdown while awaiting volume delete permit".to_owned()),
+    };
+
+    let at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let event = match delete_res {
+        Ok(_report) => VolumeSyncEvent {
+            tenant: delete.tenant,
+            volume_id: delete.volume_id,
+            node_id,
+            storage_digest: None,
+            deleted: true,
+            error: None,
+            at_unix_ms,
+        },
+        Err(error) => VolumeSyncEvent {
+            tenant: delete.tenant,
+            volume_id: delete.volume_id,
+            node_id,
+            storage_digest: None,
+            deleted: false,
+            error: Some(error),
+            at_unix_ms,
+        },
+    };
+    if let Err(err) = ctx.transport.post_volume_event(event).await {
+        eprintln!(
+            "{} failed to report volume delete event {op_id}: {err}",
+            ctx.log_prefix
+        );
+    }
+    if let Ok(mut guard) = ctx.in_flight.lock() {
+        guard.remove(&op_id);
+    }
+    ctx.op_done_notify.notify_one();
 }
 
 async fn execute_checkpoint_delete_dispatch<T: ControlTransport>(
@@ -858,6 +939,7 @@ fn validate_apply_spec(
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_command_dispatch<T: ControlTransport>(
     ctx: WorkerShared<T>,
     dispatch: NodeDispatch,
@@ -880,7 +962,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let cloud_rootfs = ctx.cloud_artifact_rootfs.clone();
     let ingress_registry = ctx.ingress_registry.clone();
 
-    let (event, telemetry) = tokio::task::spawn_blocking(move || {
+    let (event, telemetry, volume_syncs) = tokio::task::spawn_blocking(move || {
         let mut node = owned_guard;
         let event =
             match validate_apply_spec(&dispatch.request, &profiles, cloud_only, &cloud_rootfs) {
@@ -908,17 +990,22 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 registry.unregister(&dispatch.request.command.sandbox);
             }
         }
-        let telemetry = SandboxId::new(dispatch.request.command.sandbox.clone())
-            .ok()
-            .and_then(|id| node.agent_mut().runtime_mut().take_last_telemetry(&id))
+        let sandbox_id = SandboxId::new(dispatch.request.command.sandbox.clone()).ok();
+        let telemetry = sandbox_id
+            .as_ref()
+            .and_then(|id| node.agent_mut().runtime_mut().take_last_telemetry(id))
             .unwrap_or_default();
-        (event, telemetry)
+        let volume_syncs = sandbox_id
+            .as_ref()
+            .map_or_default(|id| node.agent_mut().runtime_mut().take_last_volume_syncs(id));
+        (event, telemetry, volume_syncs)
     })
     .await
     .unwrap_or_else(|err| {
         (
             failed_event(&command, format!("worker task failed: {err}")),
             SandboxTelemetrySnapshot::default(),
+            Vec::new(),
         )
     });
     drop(permit);
@@ -928,6 +1015,32 @@ async fn execute_command_dispatch<T: ControlTransport>(
         && let Some(hook) = &ctx.on_sandbox_started
     {
         hook(shape.0, shape.1);
+    }
+
+    // Report synced volume digests BEFORE reporting the lifecycle event so any
+    // subsequent attach after `Stopped`/`Paused` observes the latest digest.
+    let sync_now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    for (volume_id, digest) in volume_syncs {
+        if let Err(error) = ctx
+            .transport
+            .post_volume_event(VolumeSyncEvent {
+                tenant: tenant.clone(),
+                volume_id: volume_id.clone(),
+                node_id: ctx.node_id.clone(),
+                storage_digest: Some(digest),
+                deleted: false,
+                error: None,
+                at_unix_ms: sync_now_ms,
+            })
+            .await
+        {
+            eprintln!(
+                "{} worker volume sync event delivery failed volume={volume_id}: {error}",
+                ctx.log_prefix
+            );
+        }
     }
 
     if let Err(error) = ctx
@@ -1174,8 +1287,8 @@ mod tests {
         CheckpointDeleteEvent, DEFAULT_POOL_ID, ExecRequest as ControlExecRequest,
         NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch,
         NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeSpec,
-        NodeTemplateBuildDispatch, ProfileCatalog, SandboxPolicy, SandboxStateWire,
-        TemplateBuildEvent, TemplateSpec, TemplateStatus,
+        NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, ProfileCatalog, SandboxPolicy,
+        SandboxStateWire, TemplateBuildEvent, TemplateSpec, TemplateStatus, VolumeSyncEvent,
     };
     use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 
@@ -1195,6 +1308,7 @@ mod tests {
         exec_results: Arc<StdMutex<Vec<NodeExecResult>>>,
         template_events: Arc<StdMutex<Vec<TemplateBuildEvent>>>,
         checkpoint_delete_events: Arc<StdMutex<Vec<CheckpointDeleteEvent>>>,
+        volume_events: Arc<StdMutex<Vec<VolumeSyncEvent>>>,
         notify: Arc<Notify>,
         done_notify: Arc<Notify>,
     }
@@ -1253,6 +1367,18 @@ mod tests {
             self.checkpoint_delete_events
                 .lock()
                 .expect("lock checkpoint delete events")
+                .push(event);
+            self.done_notify.notify_waiters();
+            std::future::ready(Ok(()))
+        }
+
+        fn post_volume_event(
+            &self,
+            event: VolumeSyncEvent,
+        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            self.volume_events
+                .lock()
+                .expect("lock volume events")
                 .push(event);
             self.done_notify.notify_waiters();
             std::future::ready(Ok(()))
@@ -1336,6 +1462,7 @@ mod tests {
                         image_ref: "alpine:latest".to_owned(),
                         vcpu_count: 1,
                         memory_mib: 256,
+                        disk_size_mib: None,
                         hard_ttl_ms: None,
                         lease_ttl_ms: None,
                         renewal_window_ms: 30_000,
@@ -1606,6 +1733,91 @@ mod tests {
             assert_eq!(events[0].source_sandbox, "sb-del-1");
             assert_eq!(events[0].checkpoint_id, "cp-old");
             assert_eq!(events[0].node_id, "gc-node-1");
+        }
+
+        let _ = shutdown_tx.send(true);
+        let drain = worker_handle.await.expect("worker stopped cleanly");
+        assert_eq!(drain.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn unified_sharded_worker_executes_volume_delete_and_reports_completion() {
+        let transport = MockTransport::default();
+        let shards: Arc<Vec<NodeShard>> = Arc::new(
+            (0..2)
+                .map(|_| {
+                    Arc::new(AsyncMutex::new(LoopbackNode::new(NodeAgent::new(
+                        ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+                            InMemoryRuntimeConfig::default(),
+                        ))),
+                    ))))
+                })
+                .collect(),
+        );
+        let config = ShardedWorkerConfig {
+            node_id: "vol-gc-node-1".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(8),
+            explicit_memory_mib: Some(4096),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 4,
+            long_poll_ms: Some(100),
+            idle_poll_initial: Duration::from_millis(20),
+            idle_poll_max: Duration::from_millis(100),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-vol-gc",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker registered");
+
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.volume_deletes.push(NodeVolumeDeleteDispatch {
+                tenant: "acme".to_owned(),
+                volume_id: "vol-reclaim-1".to_owned(),
+                pool: DEFAULT_POOL_ID.to_owned(),
+                storage_digest: None,
+            });
+        }
+        transport.notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !transport.volume_events.lock().expect("events").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("volume delete event delivered");
+
+        {
+            let events = transport.volume_events.lock().expect("events");
+            assert_eq!(events.len(), 1);
+            assert!(events[0].deleted);
+            assert_eq!(events[0].volume_id, "vol-reclaim-1");
+            assert_eq!(events[0].node_id, "vol-gc-node-1");
         }
 
         let _ = shutdown_tx.send(true);

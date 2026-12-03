@@ -114,6 +114,14 @@ fn strip_dynamic_timestamps(mut state: ControlState) -> ControlState {
             checkpoint.created_unix_ms = 0;
         }
     }
+    for volume in &mut state.volumes {
+        if volume.created_unix_ms > 1_000_000_000_000 {
+            volume.created_unix_ms = 0;
+        }
+        if volume.updated_unix_ms > 1_000_000_000_000 {
+            volume.updated_unix_ms = 0;
+        }
+    }
     state
 }
 

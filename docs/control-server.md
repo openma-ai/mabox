@@ -226,5 +226,41 @@ Both `POST /v1/command` `op: "restore"` and `op: "fork"` accept an optional
 `"checkpoint_id"` field to roll back in place or branch from any retained
 historical `active` checkpoint (rather than only the sandbox's latest pointer).
 
+## Persistent Volumes, Native Cloud Mounts & Disk Sizing (`/v1/volumes`)
+
+The control plane manages durable per-tenant `VolumeRecord` resources across all
+`ControlRepository` backends (PostgreSQL `mabox_volumes`, SQLite `mabox_volumes`,
+LSM `volumes`, and File/Memory) and enforces per-sandbox rootfs sizing plus
+aggregate tenant storage quotas:
+
+- `POST /v1/volumes` provisions a volume (`tenant`, `volume_id`, `size_mib` in
+  `64..=1_048_576`, optional `pool`), enforcing `MABOX_MAX_DISK_SIZE_MIB` and
+  `MABOX_MAX_TENANT_DISK_MIB`.
+- `GET /v1/volumes[?tenant=...]` lists volumes; `GET /v1/volumes/{volume_id}[?tenant=...&wait_ms=...]`
+  inspects one volume (long-polling while `status == "deleting"`).
+- `POST /v1/volumes/{volume_id}/attach` and `POST /v1/volumes/{volume_id}/detach`
+  manage explicit bindings while enforcing pool alignment and single-writer
+  exclusivity (1 read-write sandbox OR multiple concurrent read-only sandboxes;
+  conflicts return `409 Conflict`).
+- `DELETE /v1/volumes/{volume_id}[?tenant=...&wait_ms=...]` fails closed with
+  `409 Conflict` if attached or pinned by any non-`Stopped` sandbox; otherwise
+  transitions to `deleting`, dispatches `volume_deletes` on `/v1/node/poll`, and
+  wakes waiters when the worker posts `POST /v1/volumes/event` (`deleted: true`).
+- `POST /v1/command` (`op: "create"`) accepts `spec.disk_size_mib` (inheriting
+  from template, profile `default_disk_size_mib`, or `MABOX_DEFAULT_DISK_SIZE_MIB`,
+  bounded by profile `max_disk_size_mib`, `MABOX_MAX_DISK_SIZE_MIB`, and
+  `MABOX_MAX_TENANT_DISK_MIB`), auto-attaches any `kind: "volume"` mounts, and
+  auto-detaches them when the sandbox transitions to `Stopped` or `Failed`.
+- On cloud Firecracker workers, `MountKind::Memory` (tmpfs), `MountKind::Shadow`
+  (CoW `.ext4` or directory packed with `hide_paths` stripped + guest overlayfs),
+  `MountKind::Volume` (durable `.ext4` synced back to CAS on `pause`/`destroy`),
+  built-in `env://`/`file://` `VaultRef` secrets (read-only secret drive), and
+  `disk_size_mib` expansion (offline `resize2fs` or online PID 1 `mabox.grow_root=1`)
+  run natively via `mabox-guest-agent` PID 1 without requiring external
+  `MABOX_MOUNT_HOOK` or `MABOX_VAULT_HOOK` scripts (`MountKind::HostPath` and
+  external vault URIs such as `vault://` continue to fail closed unless their
+  respective hooks are configured).
+
+
 
 

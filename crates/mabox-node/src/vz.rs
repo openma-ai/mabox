@@ -1302,6 +1302,7 @@ impl AppleVzRuntime {
 
     #[allow(clippy::type_complexity)]
     fn prepare_host_shares(
+        &self,
         sandbox_dir: &Path,
         policy: &SandboxPolicy,
     ) -> Result<(Vec<VzShareConfig>, Vec<(usize, String, bool)>), AppleVzRuntimeError> {
@@ -1350,6 +1351,19 @@ impl AppleVzRuntime {
                     copy_dir_cow_with_hides(&source, &staged, &mount.hide_paths)?;
                     let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
                     shadow_copies.push((idx, mount.mount_path.clone(), read_only));
+                }
+                MountKind::Volume => {
+                    let vol_dir = crate::storage_mounts::ensure_local_volume_dir(
+                        &self.config.work_dir,
+                        &mount.source,
+                    )
+                    .map_err(AppleVzRuntimeError::Policy)?;
+                    let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                    shares.push(VzShareConfig {
+                        tag: format!("mabox_v{idx}"),
+                        host_path: vol_dir.display().to_string(),
+                        read_only,
+                    });
                 }
                 MountKind::Memory => {}
             }
@@ -1437,7 +1451,7 @@ impl AppleVzRuntime {
             };
             (shares, restored_shadows)
         } else {
-            Self::prepare_host_shares(&sandbox_dir, policy)?
+            self.prepare_host_shares(&sandbox_dir, policy)?
         };
 
         let effective_memory_mib = spec.memory_mib.max(128);
@@ -1582,6 +1596,20 @@ impl AppleVzRuntime {
             Err(StorageError::GcInProgress) => Ok(None),
             Err(error) => Err(AppleVzRuntimeError::Storage(error)),
         }
+    }
+
+    /// Removes a local persistent volume directory and any cached volume image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError`] if deletion or GC fails.
+    pub fn remove_volume(
+        &self,
+        volume_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, AppleVzRuntimeError> {
+        crate::storage_mounts::remove_local_volume_dir(&self.config.work_dir, volume_id)?;
+        crate::storage_mounts::remove_volume_storage(&self.config.storage, volume_id)
+            .map_err(AppleVzRuntimeError::Storage)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1741,11 +1769,17 @@ impl RuntimeControl for AppleVzRuntime {
         if self.sandboxes.contains_key(id) || self.evicted.contains_key(id) {
             return Err(AppleVzRuntimeError::AlreadyExists(id.clone()));
         }
-        let settings = self.resolve_vz_settings(policy, spec);
+        let mut settings = self.resolve_vz_settings(policy, spec);
+
+        let golden_compatible = policy.disk_size_mib.is_none()
+            && !policy
+                .mounts
+                .iter()
+                .any(|m| matches!(m.kind, MountKind::HostPath | MountKind::Volume));
 
         // Mirror cloud FirecrackerRuntime: if the resolved profile references an
         // explicit Golden Snapshot checkpoint that exists locally, restore from it.
-        if let Some(golden_ref) = &settings.golden_snapshot {
+        if golden_compatible && let Some(golden_ref) = &settings.golden_snapshot {
             let cp_ref = CheckpointRef::new(golden_ref.checkpoint_id.clone());
             let cp_dir = self.checkpoint_dir(&golden_ref.source_sandbox, &golden_ref.checkpoint_id);
             if cp_dir.join("checkpoint.json").is_file() {
@@ -1769,10 +1803,6 @@ impl RuntimeControl for AppleVzRuntime {
         let rootfs_path = sandbox_dir.join("rootfs.ext4");
         let machine_id_path = sandbox_dir.join("machine-id.bin");
 
-        let has_host_path_mounts = policy
-            .mounts
-            .iter()
-            .any(|mount| mount.kind == MountKind::HostPath);
         let golden_dir = self.golden_dir(
             &settings,
             &base_rootfs,
@@ -1781,7 +1811,7 @@ impl RuntimeControl for AppleVzRuntime {
         );
 
         let (managed, storage_bytes) = if self.config.golden_snapshots
-            && !has_host_path_mounts
+            && golden_compatible
             && Self::golden_is_ready(&golden_dir)
         {
             let clone_outcome = clone_file_cow(&golden_dir.join("rootfs.ext4"), &rootfs_path)?;
@@ -1826,6 +1856,16 @@ impl RuntimeControl for AppleVzRuntime {
             }
         } else {
             let clone_outcome = clone_file_cow(&base_rootfs, &rootfs_path)?;
+            if let Some(target_disk_mib) = policy.disk_size_mib {
+                let report =
+                    crate::storage_mounts::expand_ext4_disk_image(&rootfs_path, target_disk_mib)?;
+                if report.needs_online_grow {
+                    settings.boot_args = crate::storage_mounts::append_boot_args(
+                        &settings.boot_args,
+                        "mabox.grow_root=1",
+                    );
+                }
+            }
             let managed = self.boot_vm_instance(
                 id,
                 spec,
@@ -2115,6 +2155,18 @@ fn build_guest_mount_script(
             MountKind::HostPath => {
                 let mp = shell_single_quote(&mount.mount_path);
                 let tag = format!("mabox_m{idx}");
+                let opts = if mount.read_only || mount.write_mode == MountWriteMode::ReadOnly {
+                    "-o ro"
+                } else {
+                    ""
+                };
+                script_lines.push(format!(
+                    "mkdir -p {mp} && mount -t virtiofs {opts} {tag} {mp}"
+                ));
+            }
+            MountKind::Volume => {
+                let mp = shell_single_quote(&mount.mount_path);
+                let tag = format!("mabox_v{idx}");
                 let opts = if mount.read_only || mount.write_mode == MountWriteMode::ReadOnly {
                     "-o ro"
                 } else {

@@ -29,6 +29,7 @@ mod normalized_postgres;
 pub mod repository;
 mod sqlite_store;
 pub mod templates;
+pub mod volumes;
 pub use checkpoints::{
     CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, NodeCheckpointDeleteDispatch,
     check_checkpoint_delete_safety, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
@@ -42,6 +43,11 @@ pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{
     NodeTemplateBuildDispatch, TemplateBuildEvent, TemplateBuildStep, TemplateOciMetadata,
     TemplateRecord, TemplateSpec, TemplateStatus, apply_template_build_event, validate_template_id,
+};
+pub use volumes::{
+    MAX_DISK_SIZE_MIB, MIN_DISK_SIZE_MIB, NodeVolumeDeleteDispatch, VolumeAttachment, VolumeRecord,
+    VolumeStatus, VolumeSyncEvent, check_volume_attach_allowed, check_volume_delete_safety,
+    tenant_allocated_disk_mib, validate_disk_size_mib, validate_volume_id,
 };
 
 pub const METERING_STATE_TRANSITION_ACTION: &str = "metering.state_transition";
@@ -261,6 +267,8 @@ pub struct NodeSpec {
     pub image_ref: String,
     pub vcpu_count: u8,
     pub memory_mib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_size_mib: Option<u32>,
     pub hard_ttl_ms: Option<u64>,
     pub lease_ttl_ms: Option<u64>,
     pub renewal_window_ms: u64,
@@ -282,6 +290,7 @@ impl NodeSpec {
             image_ref: spec.image_ref.clone(),
             vcpu_count: spec.vcpu_count,
             memory_mib: spec.memory_mib,
+            disk_size_mib: policy.disk_size_mib,
             hard_ttl_ms: spec.hard_ttl.map(duration_ms),
             lease_ttl_ms: spec.lease_ttl.map(duration_ms),
             renewal_window_ms: duration_ms(spec.renewal_window),
@@ -416,6 +425,11 @@ pub struct SandboxPolicy {
     /// `"/sbin/mabox-init"` for OCI-converted rootfs images).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_init_path: Option<String>,
+    /// Optional per-sandbox writable rootfs target capacity in MiB (`64..=1_048_576`).
+    /// When larger than the base ext4 image, the runtime sparse-expands the writable
+    /// disk and grows the ext4 filesystem before or during boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_size_mib: Option<u32>,
 }
 
 impl Default for SandboxPolicy {
@@ -433,6 +447,7 @@ impl Default for SandboxPolicy {
             template_env: BTreeMap::new(),
             template_workdir: None,
             template_init_path: None,
+            disk_size_mib: None,
         }
     }
 }
@@ -579,6 +594,9 @@ impl SandboxPolicy {
         if !self.pool.trim().is_empty() {
             validate_pool_name(&self.pool)?;
         }
+        if let Some(disk_size_mib) = self.disk_size_mib {
+            validate_disk_size_mib(disk_size_mib)?;
+        }
         if self.autopause.enabled && self.autopause.idle_ttl_ms == 0 {
             return Err(ControlError::InvalidSpec(
                 "autopause idle_ttl_ms must be greater than zero".into(),
@@ -676,6 +694,9 @@ fn validate_mount_specs(mounts: &[MountSpec]) -> Result<(), ControlError> {
                 "mount source must not be empty".into(),
             ));
         }
+        if mount.kind == MountKind::Volume {
+            validate_volume_id(&mount.source)?;
+        }
         for hidden in &mount.hide_paths {
             if hidden.trim().is_empty()
                 || hidden.chars().any(char::is_control)
@@ -772,6 +793,7 @@ pub enum MountKind {
     HostPath,
     Memory,
     Shadow,
+    Volume,
 }
 
 /// Write semantics enforced for a sandbox mount.
@@ -798,6 +820,12 @@ pub struct MountSpec {
     pub write_mode: MountWriteMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hide_paths: Vec<String>,
+    /// Hydrated by the control plane for `MountKind::Volume`: provisioned size in MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_size_mib: Option<u32>,
+    /// Hydrated by the control plane for `MountKind::Volume`: latest committed CAS digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_digest: Option<String>,
 }
 
 /// Checkpoint reference identifying a pre-warmed Golden Snapshot template
@@ -849,6 +877,10 @@ pub struct RuntimeProfile {
     pub max_vcpu_count: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_memory_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_disk_size_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_disk_size_mib: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_hard_ttl_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -912,6 +944,20 @@ impl RuntimeProfile {
                 "profile {} max_memory_mib must be >= default_memory_mib",
                 self.name
             )));
+        }
+        if let Some(default_disk) = self.default_disk_size_mib {
+            validate_disk_size_mib(default_disk)?;
+        }
+        if let Some(max_disk) = self.max_disk_size_mib {
+            validate_disk_size_mib(max_disk)?;
+            if let Some(default_disk) = self.default_disk_size_mib
+                && max_disk < default_disk
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "profile {} max_disk_size_mib must be >= default_disk_size_mib",
+                    self.name
+                )));
+            }
         }
         if let Some(rootfs) = &self.rootfs_ref
             && !is_safe_absolute_artifact_path(rootfs)
@@ -1001,6 +1047,8 @@ impl ProfileCatalog {
                 default_memory_mib: 256,
                 max_vcpu_count: None,
                 max_memory_mib: None,
+                default_disk_size_mib: None,
+                max_disk_size_mib: None,
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: None,
                 track_dirty_pages: true,
@@ -1027,6 +1075,8 @@ impl ProfileCatalog {
                 default_memory_mib: 256,
                 max_vcpu_count: Some(2),
                 max_memory_mib: Some(512),
+                default_disk_size_mib: None,
+                max_disk_size_mib: Some(2048),
                 default_hard_ttl_ms: Some(300_000),
                 default_autopause_idle_ttl_ms: None,
                 track_dirty_pages: false,
@@ -1052,6 +1102,8 @@ impl ProfileCatalog {
                 default_memory_mib: 2048,
                 max_vcpu_count: Some(8),
                 max_memory_mib: Some(16_384),
+                default_disk_size_mib: None,
+                max_disk_size_mib: Some(65_536),
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: Some(600_000),
                 track_dirty_pages: true,
@@ -1081,6 +1133,8 @@ impl ProfileCatalog {
                 default_memory_mib: 2048,
                 max_vcpu_count: Some(4),
                 max_memory_mib: Some(8192),
+                default_disk_size_mib: None,
+                max_disk_size_mib: Some(32_768),
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: Some(300_000),
                 track_dirty_pages: true,
@@ -1109,6 +1163,8 @@ impl ProfileCatalog {
                 default_memory_mib: 4096,
                 max_vcpu_count: Some(16),
                 max_memory_mib: Some(32_768),
+                default_disk_size_mib: None,
+                max_disk_size_mib: Some(131_072),
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: Some(900_000),
                 track_dirty_pages: false,
@@ -2695,6 +2751,8 @@ pub struct ControlState {
     pub templates: Vec<TemplateRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoints: Vec<CheckpointRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VolumeRecord>,
     next_sequence: u64,
 }
 
@@ -5553,6 +5611,27 @@ impl<S: ControlStore> ControlPlane<S> {
             if observed == SandboxStateWire::Stopped && operation.kind == OperationKind::Destroy {
                 updated_sandbox.assigned_node = None;
             }
+            if matches!(
+                observed,
+                SandboxStateWire::Stopped | SandboxStateWire::Failed
+            ) {
+                for volume in &mut state.volumes {
+                    if volume.tenant == key.tenant {
+                        let before = volume.attachments.len();
+                        volume
+                            .attachments
+                            .retain(|att| att.sandbox != key.sandbox.as_str());
+                        if volume.attachments.len() != before {
+                            volume.updated_unix_ms = at_unix_ms;
+                            if volume.attachments.is_empty()
+                                && volume.status == VolumeStatus::Attached
+                            {
+                                volume.status = VolumeStatus::Available;
+                            }
+                        }
+                    }
+                }
+            }
             updated_sandbox.revision = updated_sandbox.revision.saturating_add(1);
             let vcpu_count = updated_sandbox.spec.vcpu_count;
             let memory_mib = updated_sandbox.spec.memory_mib;
@@ -6281,6 +6360,281 @@ impl<S: ControlStore> ControlPlane<S> {
                 let cp = &mut state.checkpoints[pos];
                 cp.error.clone_from(&event.error);
                 Ok(Some(cp.clone()))
+            }
+        })
+    }
+
+    /// Creates a new durable persistent volume for `(tenant, volume_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when the identifier or size is
+    /// invalid, or [`ControlError::InvalidNodeState`] when a volume with the
+    /// same `(tenant, volume_id)` already exists.
+    pub fn create_volume(&mut self, record: VolumeRecord) -> Result<VolumeRecord, ControlError> {
+        validate_volume_id(&record.volume_id)?;
+        validate_disk_size_mib(record.size_mib)?;
+        if !record.pool.trim().is_empty() {
+            validate_pool_name(&record.pool)?;
+        }
+        self.mutate(|state| {
+            if state
+                .volumes
+                .iter()
+                .any(|v| v.tenant == record.tenant && v.volume_id == record.volume_id)
+            {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "volume {} already exists",
+                    record.volume_id
+                )));
+            }
+            state.volumes.push(record.clone());
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: record.created_unix_ms,
+                tenant: record.tenant.clone(),
+                sandbox: record.volume_id.clone(),
+                action: "volume.created".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "volume_id": record.volume_id,
+                    "size_mib": record.size_mib,
+                    "pool": normalize_pool_id(&record.pool),
+                }),
+            });
+            Ok(record)
+        })
+    }
+
+    /// Fetches one durable volume by `(tenant, volume_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn get_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        let state = self.store.load()?;
+        Ok(state
+            .volumes
+            .into_iter()
+            .find(|v| v.tenant == tenant && v.volume_id == volume_id))
+    }
+
+    /// Lists durable volumes, optionally filtered to one tenant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn list_volumes(&self, tenant: Option<&str>) -> Result<Vec<VolumeRecord>, ControlError> {
+        let state = self.store.load()?;
+        let mut out: Vec<VolumeRecord> = state
+            .volumes
+            .into_iter()
+            .filter(|v| tenant.is_none_or(|t| v.tenant == t))
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.volume_id.cmp(&b.volume_id))
+        });
+        Ok(out)
+    }
+
+    /// Attaches a volume to a sandbox while enforcing pool alignment and
+    /// single-writer exclusivity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidNodeState`] when the volume is missing,
+    /// deleting, in another pool, or has a conflicting attachment.
+    pub fn attach_volume(
+        &mut self,
+        tenant: &str,
+        volume_id: &str,
+        attachment: VolumeAttachment,
+        sandbox_pool: &str,
+        now_unix_ms: u64,
+    ) -> Result<VolumeRecord, ControlError> {
+        validate_volume_id(volume_id)?;
+        self.mutate(|state| {
+            let Some(vol) = state
+                .volumes
+                .iter_mut()
+                .find(|v| v.tenant == tenant && v.volume_id == volume_id)
+            else {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "volume {volume_id} not found"
+                )));
+            };
+            check_volume_attach_allowed(
+                vol,
+                &attachment.sandbox,
+                attachment.read_only,
+                sandbox_pool,
+            )?;
+            if let Some(existing) = vol
+                .attachments
+                .iter_mut()
+                .find(|a| a.sandbox == attachment.sandbox)
+            {
+                *existing = attachment;
+            } else {
+                vol.attachments.push(attachment);
+            }
+            vol.status = VolumeStatus::Attached;
+            vol.updated_unix_ms = now_unix_ms;
+            Ok(vol.clone())
+        })
+    }
+
+    /// Detaches a sandbox from a volume and optionally records an updated
+    /// durable CAS `storage_digest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn detach_volume(
+        &mut self,
+        tenant: &str,
+        volume_id: &str,
+        sandbox: &str,
+        storage_digest: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        self.mutate(|state| {
+            let Some(vol) = state
+                .volumes
+                .iter_mut()
+                .find(|v| v.tenant == tenant && v.volume_id == volume_id)
+            else {
+                return Ok(None);
+            };
+            vol.attachments.retain(|a| a.sandbox != sandbox);
+            if let Some(digest) = storage_digest {
+                vol.storage_digest = Some(digest.to_owned());
+            }
+            if vol.attachments.is_empty() && vol.status == VolumeStatus::Attached {
+                vol.status = VolumeStatus::Available;
+            }
+            vol.updated_unix_ms = now_unix_ms;
+            Ok(Some(vol.clone()))
+        })
+    }
+
+    /// Requests deletion of an unattached volume. Fails closed if any active
+    /// sandbox or attachment still pins the volume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidNodeState`] when missing or still attached.
+    pub fn request_delete_volume(
+        &mut self,
+        tenant: &str,
+        volume_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<VolumeRecord, ControlError> {
+        validate_volume_id(volume_id)?;
+        self.mutate(|state| {
+            let Some(pos) = state
+                .volumes
+                .iter()
+                .position(|v| v.tenant == tenant && v.volume_id == volume_id)
+            else {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "volume {volume_id} not found"
+                )));
+            };
+            let candidate = state.volumes[pos].clone();
+            check_volume_delete_safety(&candidate, state)?;
+            let vol = &mut state.volumes[pos];
+            vol.status = VolumeStatus::Deleting;
+            vol.updated_unix_ms = now_unix_ms;
+            vol.error = None;
+            Ok(vol.clone())
+        })
+    }
+
+    /// Lists `Deleting` volumes matching `pool` for worker cleanup dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn pending_volume_deletes(
+        &self,
+        pool: &str,
+        max_items: usize,
+    ) -> Result<Vec<NodeVolumeDeleteDispatch>, ControlError> {
+        let target_pool = normalize_pool_id(pool);
+        let state = self.store.load()?;
+        Ok(state
+            .volumes
+            .into_iter()
+            .filter(|v| {
+                v.status == VolumeStatus::Deleting && normalize_pool_id(&v.pool) == target_pool
+            })
+            .take(max_items)
+            .map(|v| NodeVolumeDeleteDispatch {
+                tenant: v.tenant,
+                volume_id: v.volume_id,
+                pool: v.pool,
+                storage_digest: v.storage_digest,
+            })
+            .collect())
+    }
+
+    /// Commits a worker [`VolumeSyncEvent`]: updates `storage_digest` on volume
+    /// sync, or removes the `Deleting` volume record when `event.deleted` is true.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn apply_volume_event(
+        &mut self,
+        event: &VolumeSyncEvent,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        self.mutate(|state| {
+            let Some(pos) = state
+                .volumes
+                .iter()
+                .position(|v| v.tenant == event.tenant && v.volume_id == event.volume_id)
+            else {
+                return Ok(None);
+            };
+            if event.deleted {
+                let mut removed = state.volumes.remove(pos);
+                removed.updated_unix_ms = event.at_unix_ms;
+                removed.error = None;
+                state.next_sequence = state.next_sequence.saturating_add(1);
+                state.audit_events.push(AuditEvent {
+                    event_id: format!("audit-{}", state.next_sequence),
+                    at_unix_ms: event.at_unix_ms,
+                    tenant: event.tenant.clone(),
+                    sandbox: event.volume_id.clone(),
+                    action: "volume.deleted".to_owned(),
+                    actor: event.node_id.clone(),
+                    operation_id: None,
+                    details: json!({
+                        "volume_id": event.volume_id,
+                    }),
+                });
+                Ok(Some(removed))
+            } else {
+                let vol = &mut state.volumes[pos];
+                if let Some(digest) = &event.storage_digest {
+                    vol.storage_digest = Some(digest.clone());
+                }
+                if let Some(err) = &event.error {
+                    vol.error = Some(err.clone());
+                } else {
+                    vol.error = None;
+                }
+                vol.updated_unix_ms = event.at_unix_ms;
+                Ok(Some(vol.clone()))
             }
         })
     }
@@ -8337,6 +8691,7 @@ mod tests {
             kind: MountKind::Memory,
             write_mode: MountWriteMode::ReadWrite,
             hide_paths: Vec::new(),
+            ..MountSpec::default()
         });
         policy.mounts.push(MountSpec {
             name: "repo".into(),
@@ -8346,6 +8701,7 @@ mod tests {
             kind: MountKind::Shadow,
             write_mode: MountWriteMode::Ephemeral,
             hide_paths: vec![".env".into(), "secrets/prod.key".into()],
+            ..MountSpec::default()
         });
         policy.validate().expect("memory and shadow mounts valid");
 
@@ -8363,6 +8719,7 @@ mod tests {
             kind: MountKind::Shadow,
             write_mode: MountWriteMode::Ephemeral,
             hide_paths: Vec::new(),
+            ..MountSpec::default()
         });
         assert!(bad_shadow.validate().is_err());
 
@@ -8376,6 +8733,7 @@ mod tests {
             kind: MountKind::Shadow,
             write_mode: MountWriteMode::ReadOnly,
             hide_paths: vec!["../escape".into()],
+            ..MountSpec::default()
         });
         assert!(bad_hide.validate().is_err());
 

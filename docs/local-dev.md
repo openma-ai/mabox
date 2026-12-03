@@ -218,3 +218,24 @@ mabox run --template py-ds --deny-network -- python3 -c "import numpy; print(num
 
 See [ADR-011](adr/ADR-011-oci-template-builder.md) for the full design.
 
+## Persistent Volumes & Per-Sandbox Disk Sizing (`mabox volume`)
+
+Provision durable volumes that survive `mabox rm` and re-attach across sandboxes
+with single-writer safety, and configure per-sandbox writable rootfs sizes:
+
+```bash
+# Provision a 2 GiB persistent volume
+mabox volume create shared-cache --size-mib 2048
+mabox volume ls
+
+# Launch a sandbox with a 4 GiB rootfs and the persistent volume mounted at /data
+mabox create --id agent-a --disk-size-mib 4096 --volume shared-cache:/data
+mabox exec agent-a -- sh -c "echo persisted > /data/state.txt"
+mabox rm agent-a
+
+# Re-attach the same volume read-only to another sandbox, then clean up
+mabox run --volume shared-cache:/data:ro -- cat /data/state.txt
+mabox volume rm shared-cache
+```
+
+

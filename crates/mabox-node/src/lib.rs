@@ -51,6 +51,7 @@ mod gvisor;
 mod linux_ns;
 mod local;
 mod runtime;
+pub mod storage_mounts;
 pub mod template_builder;
 mod vz;
 mod worker;
@@ -1292,6 +1293,7 @@ struct FirecrackerRecord {
     last_checkpoint: Option<CheckpointRef>,
     spec: Option<SandboxSpec>,
     policy: SandboxPolicy,
+    attached_writable_volumes: Vec<storage_mounts::AttachedWritableVolume>,
 }
 
 #[derive(Clone, Debug)]
@@ -1356,6 +1358,7 @@ pub struct FirecrackerRuntime {
     sandboxes: HashMap<SandboxId, FirecrackerRecord>,
     evicted_paused: HashMap<SandboxId, EvictedPausedRecord>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
+    last_volume_syncs: HashMap<SandboxId, Vec<(String, String)>>,
     rootfs_cache: LockFreeMap<RootfsFingerprint, BlobRef>,
 }
 
@@ -1373,6 +1376,7 @@ impl FirecrackerRuntime {
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
+            last_volume_syncs: HashMap::new(),
             rootfs_cache: LockFreeMap::new(),
         }
     }
@@ -1400,6 +1404,7 @@ impl FirecrackerRuntime {
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
+            last_volume_syncs: HashMap::new(),
             rootfs_cache: LockFreeMap::new(),
         }
     }
@@ -1554,8 +1559,10 @@ impl FirecrackerRuntime {
                 boot_args: None,
                 default_vcpu_count: request.spec.vcpu_count,
                 default_memory_mib: request.spec.memory_mib,
+                default_disk_size_mib: None,
                 max_vcpu_count: Some(request.spec.vcpu_count.max(8)),
                 max_memory_mib: Some(request.spec.memory_mib.max(8192)),
+                max_disk_size_mib: None,
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: None,
                 track_dirty_pages: true,
@@ -1856,6 +1863,57 @@ impl FirecrackerRuntime {
             Ok(report) => Ok(Some(report)),
             Err(StorageError::GcInProgress) => Ok(None),
             Err(error) => Err(FirecrackerRuntimeError::Storage(error)),
+        }
+    }
+
+    /// Removes one persistent volume's local backing image and runs a
+    /// best-effort GC pass to reclaim unreferenced CAS blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Storage`] on fatal I/O or GC error.
+    pub fn remove_volume(
+        &self,
+        volume_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, FirecrackerRuntimeError> {
+        storage_mounts::remove_volume_storage(&self.storage, volume_id)
+            .map_err(FirecrackerRuntimeError::Storage)
+    }
+
+    /// Takes any `(volume_id, storage_digest_hex)` sync outcomes captured when
+    /// `id` paused or was destroyed so the worker can report them to
+    /// `POST /v1/volumes/event`.
+    #[must_use]
+    pub fn take_last_volume_syncs(&mut self, id: &SandboxId) -> Vec<(String, String)> {
+        self.last_volume_syncs.remove(id).unwrap_or_default()
+    }
+
+    fn sync_and_record_volumes(
+        &mut self,
+        id: &SandboxId,
+        volumes: &[storage_mounts::AttachedWritableVolume],
+    ) {
+        if volumes.is_empty() {
+            return;
+        }
+        let mut synced = Vec::new();
+        for (volume_id, result) in storage_mounts::sync_writable_volumes(&self.storage, volumes) {
+            match result {
+                Ok(digest) => synced.push((volume_id, digest)),
+                Err(error) => {
+                    eprintln!(
+                        "mabox volume sync warning sandbox_id={} volume_id={} error={error}",
+                        id.as_str(),
+                        volume_id
+                    );
+                }
+            }
+        }
+        if !synced.is_empty() {
+            self.last_volume_syncs
+                .entry(id.clone())
+                .or_default()
+                .extend(synced);
         }
     }
 
@@ -2558,6 +2616,32 @@ impl FirecrackerRuntime {
         rootfs: &Path,
         policy: &SandboxPolicy,
     ) -> Result<(), FirecrackerRuntimeError> {
+        let mount_hook_required = policy
+            .mounts
+            .iter()
+            .any(|m| m.kind == mabox_control::MountKind::HostPath);
+        let vault_hook_required = policy
+            .vaults
+            .iter()
+            .any(|v| !v.secret_ref.starts_with("env://") && !v.secret_ref.starts_with("file://"));
+        Self::apply_policy_hooks_with_requirements(
+            id,
+            sandbox_dir,
+            rootfs,
+            policy,
+            mount_hook_required,
+            vault_hook_required,
+        )
+    }
+
+    fn apply_policy_hooks_with_requirements(
+        id: &SandboxId,
+        sandbox_dir: &Path,
+        rootfs: &Path,
+        policy: &SandboxPolicy,
+        mount_hook_required: bool,
+        vault_hook_required: bool,
+    ) -> Result<(), FirecrackerRuntimeError> {
         let mut sanitized_policy = policy.clone();
         sanitized_policy.ensure_secret_placeholders();
         let manifest_path = sandbox_dir.join("policy.json");
@@ -2577,28 +2661,32 @@ impl FirecrackerRuntime {
             (
                 "network",
                 network_requires_external_hook,
+                network_requires_external_hook,
                 "MABOX_NETWORK_HOOK",
             ),
             (
                 "vault",
+                vault_hook_required,
                 !sanitized_policy.vaults.is_empty(),
                 "MABOX_VAULT_HOOK",
             ),
             (
                 "mount",
+                mount_hook_required,
                 !sanitized_policy.mounts.is_empty(),
                 "MABOX_MOUNT_HOOK",
             ),
         ];
-        for (kind, required, variable) in hooks {
-            if !required {
-                continue;
-            }
-            let hook = std::env::var_os(variable).ok_or_else(|| {
-                FirecrackerRuntimeError::Policy(format!(
-                    "sandbox policy requires {variable} for {kind} enforcement"
-                ))
-            })?;
+        for (kind, required, invoke_if_set, variable) in hooks {
+            let hook = match std::env::var_os(variable) {
+                Some(h) if invoke_if_set => h,
+                None if required => {
+                    return Err(FirecrackerRuntimeError::Policy(format!(
+                        "sandbox policy requires {variable} for {kind} enforcement"
+                    )));
+                }
+                Some(_) | None => continue,
+            };
             let mut child = Command::new(&hook)
                 .env("MABOX_SANDBOX_ID", id.as_str())
                 .env("MABOX_SANDBOX_DIR", sandbox_dir)
@@ -2651,6 +2739,7 @@ impl FirecrackerRuntime {
             vsock_path,
             spec,
             &settings,
+            &[],
         )
     }
 
@@ -2661,6 +2750,7 @@ impl FirecrackerRuntime {
         vsock_path: &Path,
         spec: &SandboxSpec,
         settings: &EffectiveVmSettings,
+        extra_drives: &[storage_mounts::PreparedDrive],
     ) -> Result<FirecrackerSession, FirecrackerRuntimeError> {
         let mut session = self.wait_for_session(socket_path)?;
         session
@@ -2689,6 +2779,16 @@ impl FirecrackerRuntime {
                 is_read_only: false,
             })
             .map_err(FirecrackerRuntimeError::Api)?;
+        for drive in extra_drives {
+            session
+                .put_drive(&Drive {
+                    drive_id: drive.drive_id.clone(),
+                    path_on_host: drive.relative_path.clone(),
+                    is_root_device: false,
+                    is_read_only: drive.is_read_only,
+                })
+                .map_err(FirecrackerRuntimeError::Api)?;
+        }
         session
             .put_machine_config(&MachineConfig {
                 vcpu_count: spec.vcpu_count,
@@ -2742,8 +2842,10 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
         }
         self.check_overcommit_admission(Some(spec), detect_host_memory())?;
-        let settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
-        if let Some(golden) = &settings.golden_snapshot {
+        let mut settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
+        let golden_compatible =
+            policy.disk_size_mib.is_none() && policy.mounts.is_empty() && policy.vaults.is_empty();
+        if golden_compatible && let Some(golden) = &settings.golden_snapshot {
             let golden_ref = CheckpointRef::from_source(
                 golden.source_sandbox.clone(),
                 golden.checkpoint_id.clone(),
@@ -2806,16 +2908,62 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
         let writable_rootfs = writable.path;
+        let mut needs_online_grow = false;
+        if let Some(target_disk_mib) = policy.disk_size_mib {
+            match storage_mounts::expand_ext4_disk_image(&writable_rootfs, target_disk_mib) {
+                Ok(report) => {
+                    needs_online_grow = report.needs_online_grow;
+                }
+                Err(error) => {
+                    let _ = self.storage.unpin_owner(id.as_str());
+                    self.cleanup_writable_rootfs(&writable_rootfs);
+                    return Err(FirecrackerRuntimeError::Io(error));
+                }
+            }
+        }
         let mut normalized_policy = policy.clone();
         normalized_policy.ensure_secret_placeholders();
-        if let Err(error) =
-            Self::apply_policy_hooks(id, &sandbox_dir, &writable_rootfs, &normalized_policy)
-        {
+        let prepared_mounts = match storage_mounts::prepare_firecracker_mounts(
+            &self.storage,
+            &sandbox_dir,
+            &normalized_policy,
+            &self.config.secret_overrides,
+            &storage_mounts::PrepareMountsOptions::default(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = self.storage.unpin_owner(id.as_str());
+                self.cleanup_writable_rootfs(&writable_rootfs);
+                return Err(FirecrackerRuntimeError::Policy(error));
+            }
+        };
+        if let Err(error) = Self::apply_policy_hooks_with_requirements(
+            id,
+            &sandbox_dir,
+            &writable_rootfs,
+            &normalized_policy,
+            prepared_mounts.needs_external_mount_hook,
+            prepared_mounts.needs_external_vault_hook,
+        ) {
             let _ = self.storage.unpin_owner(id.as_str());
             let _ = fs::remove_file(sandbox_dir.join("policy.json"));
             self.cleanup_writable_rootfs(&writable_rootfs);
             return Err(error);
         }
+        let extra_boot_args = match storage_mounts::encode_guest_mount_boot_args(
+            &prepared_mounts.directives,
+            needs_online_grow,
+        ) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                let _ = self.storage.unpin_owner(id.as_str());
+                let _ = fs::remove_file(sandbox_dir.join("policy.json"));
+                self.cleanup_writable_rootfs(&writable_rootfs);
+                return Err(FirecrackerRuntimeError::Policy(error));
+            }
+        };
+        settings.boot_args =
+            storage_mounts::append_boot_args(&settings.boot_args, &extra_boot_args);
         let (mut egress_proxy, proxy_env) =
             match self.start_builtin_egress_proxy(id, &sandbox_dir, &normalized_policy) {
                 Ok(result) => result,
@@ -2878,6 +3026,7 @@ impl RuntimeControl for FirecrackerRuntime {
             &vsock_path,
             spec,
             &settings,
+            &prepared_mounts.drives,
         ) {
             Ok(session) => session,
             Err(error) => {
@@ -2923,6 +3072,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 last_checkpoint: None,
                 spec: Some(spec.clone()),
                 policy: normalized_policy,
+                attached_writable_volumes: prepared_mounts.writable_volumes,
             },
         );
         Ok(())
@@ -3104,6 +3254,11 @@ impl RuntimeControl for FirecrackerRuntime {
         let _ = fs::remove_file(&snapshot_path);
         let _ = fs::remove_file(&mem_file_path);
         snapshot_result?;
+        let writable_volumes = self
+            .sandboxes
+            .get(id)
+            .map_or_default(|r| r.attached_writable_volumes.clone());
+        self.sync_and_record_volumes(id, &writable_volumes);
         if settings.evict_on_pause {
             self.evict_paused_sandbox(id, checkpoint)?;
         }
@@ -3501,6 +3656,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 last_checkpoint: Some(checkpoint.clone()),
                 spec: None,
                 policy: normalized_policy,
+                attached_writable_volumes: Vec::new(),
             },
         );
         Ok(())
@@ -3626,6 +3782,7 @@ impl RuntimeControl for FirecrackerRuntime {
             .sandboxes
             .remove(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        self.sync_and_record_volumes(id, &record.attached_writable_volumes);
         remove_file_if_exists(&record.socket_path).map_err(FirecrackerRuntimeError::Io)?;
         let sandbox_dir = self.sandbox_dir(id);
         let _ = remove_file_if_exists(&sandbox_dir.join("guest.vsock"));
@@ -6591,6 +6748,7 @@ mod tests {
                 last_checkpoint: None,
                 spec: Some(spec()),
                 policy: SandboxPolicy::default(),
+                attached_writable_volumes: Vec::new(),
             },
         );
 
@@ -6737,6 +6895,7 @@ mod tests {
                 last_checkpoint: None,
                 spec: Some(spec()),
                 policy: SandboxPolicy::default(),
+                attached_writable_volumes: Vec::new(),
             },
         );
 

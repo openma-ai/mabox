@@ -28,13 +28,15 @@ use crate::{
     DefragConfig, DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest,
     IdempotencyKey, LeaseRecord, NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand,
     NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult,
-    NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch, OperationKind,
-    OperationPhase, OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency,
-    PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats,
-    RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy,
-    SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent,
-    TemplateRecord, apply_template_build_event, build_postgres_tls, normalize_pool_id, unix_now_ms,
-    validate_checkpoint_id, validate_template_id,
+    NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch,
+    OperationKind, OperationPhase, OperationRef, PersistedExecRequest, PersistedExecResult,
+    PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec,
+    PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey,
+    SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
+    TemplateBuildEvent, TemplateRecord, VolumeAttachment, VolumeRecord, VolumeStatus,
+    VolumeSyncEvent, apply_template_build_event, build_postgres_tls, check_volume_attach_allowed,
+    normalize_pool_id, unix_now_ms, validate_checkpoint_id, validate_disk_size_mib,
+    validate_pool_name, validate_template_id, validate_volume_id,
 };
 
 const DEFAULT_MAX_POOL_CONNECTIONS: usize = 32;
@@ -197,7 +199,19 @@ CREATE TABLE IF NOT EXISTS mabox_checkpoints (\
     PRIMARY KEY (tenant_id, sandbox_id, checkpoint_id)\
 );\
 CREATE INDEX IF NOT EXISTS idx_mabox_checkpoints_pool_status \
-    ON mabox_checkpoints (pool, status);";
+    ON mabox_checkpoints (pool, status);\
+CREATE TABLE IF NOT EXISTS mabox_volumes (\
+    tenant_id TEXT NOT NULL,\
+    volume_id TEXT NOT NULL,\
+    status TEXT NOT NULL DEFAULT 'available',\
+    pool TEXT NOT NULL DEFAULT 'default',\
+    created_unix_ms BIGINT NOT NULL,\
+    updated_unix_ms BIGINT NOT NULL,\
+    payload JSONB COMPRESSION lz4 NOT NULL,\
+    PRIMARY KEY (tenant_id, volume_id)\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_volumes_pool_status \
+    ON mabox_volumes (pool, status);";
 
 /// Registered pool-local `mabox-edge-proxy` instance stored in `mabox_edges`
 /// (or in-memory lock-free registry on non-PostgreSQL backends).
@@ -2411,6 +2425,472 @@ impl NormalizedPostgresStore {
         }
     }
 
+    /// Creates a new durable persistent volume in `mabox_volumes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, duplicate id, or PostgreSQL error.
+    pub async fn create_volume_async(
+        &self,
+        record: &VolumeRecord,
+    ) -> Result<VolumeRecord, ControlError> {
+        validate_volume_id(&record.volume_id)?;
+        validate_disk_size_mib(record.size_mib)?;
+        if !record.pool.trim().is_empty() {
+            validate_pool_name(&record.pool)?;
+        }
+        let client = self.get_client().await?;
+        let created_i64 = u64_to_i64(record.created_unix_ms, "volume.created_unix_ms")?;
+        let updated_i64 = u64_to_i64(record.updated_unix_ms, "volume.updated_unix_ms")?;
+        let pool = normalize_pool_id(&record.pool);
+        let status = record.status.as_str();
+        let stmt = client
+            .prepare_cached(
+                "INSERT INTO mabox_volumes \
+                 (tenant_id, volume_id, status, pool, created_unix_ms, updated_unix_ms, payload) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .await
+            .map_err(backend_err)?;
+        if let Err(err) = client
+            .execute(
+                &stmt,
+                &[
+                    &record.tenant,
+                    &record.volume_id,
+                    &status,
+                    &pool,
+                    &created_i64,
+                    &updated_i64,
+                    &Json(record),
+                ],
+            )
+            .await
+        {
+            if err
+                .as_db_error()
+                .is_some_and(|db| db.code().code() == "23505")
+            {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "volume {} already exists",
+                    record.volume_id
+                )));
+            }
+            return Err(ControlError::Store(backend_err(err)));
+        }
+        let details = json!({
+            "volume_id": record.volume_id,
+            "size_mib": record.size_mib,
+            "pool": pool,
+        });
+        let _ = self
+            .record_audit_async(
+                &record.tenant,
+                &record.volume_id,
+                "volume.created",
+                "control-plane",
+                record.created_unix_ms,
+                None,
+                &details,
+            )
+            .await?;
+        Ok(record.clone())
+    }
+
+    /// Fetches one durable persistent volume by `(tenant, volume_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on PostgreSQL error.
+    pub async fn get_volume_async(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT payload FROM mabox_volumes WHERE tenant_id = $1 AND volume_id = $2",
+            )
+            .await
+            .map_err(backend_err)?;
+        let row = client
+            .query_opt(&stmt, &[&tenant, &volume_id])
+            .await
+            .map_err(backend_err)?;
+        Ok(match row {
+            Some(row) => Some(
+                row.try_get::<_, Json<VolumeRecord>>(0)
+                    .map_err(backend_err)?
+                    .0,
+            ),
+            None => None,
+        })
+    }
+
+    /// Lists durable persistent volumes, optionally filtered to one tenant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on PostgreSQL error.
+    pub async fn list_volumes_async(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<VolumeRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let rows = if let Some(t) = tenant {
+            let stmt = client
+                .prepare_cached(
+                    "SELECT payload FROM mabox_volumes WHERE tenant_id = $1 \
+                     ORDER BY created_unix_ms DESC, volume_id ASC",
+                )
+                .await
+                .map_err(backend_err)?;
+            client.query(&stmt, &[&t]).await.map_err(backend_err)?
+        } else {
+            let stmt = client
+                .prepare_cached(
+                    "SELECT payload FROM mabox_volumes \
+                     ORDER BY created_unix_ms DESC, volume_id ASC",
+                )
+                .await
+                .map_err(backend_err)?;
+            client.query(&stmt, &[]).await.map_err(backend_err)?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(
+                row.try_get::<_, Json<VolumeRecord>>(0)
+                    .map_err(backend_err)?
+                    .0,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Attaches a sandbox to a persistent volume with pool and exclusivity checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, conflicting, or on PostgreSQL error.
+    pub async fn attach_volume_async(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        attachment: &VolumeAttachment,
+        sandbox_pool: &str,
+        now_unix_ms: u64,
+    ) -> Result<VolumeRecord, ControlError> {
+        validate_volume_id(volume_id)?;
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let sel = tx
+            .prepare_cached(
+                "SELECT payload FROM mabox_volumes \
+                 WHERE tenant_id = $1 AND volume_id = $2 FOR UPDATE",
+            )
+            .await
+            .map_err(backend_err)?;
+        let Some(row) = tx
+            .query_opt(&sel, &[&tenant, &volume_id])
+            .await
+            .map_err(backend_err)?
+        else {
+            return Err(ControlError::InvalidNodeState(format!(
+                "volume {volume_id} not found"
+            )));
+        };
+        let mut vol: VolumeRecord = row
+            .try_get::<_, Json<VolumeRecord>>(0)
+            .map_err(backend_err)?
+            .0;
+        check_volume_attach_allowed(
+            &vol,
+            &attachment.sandbox,
+            attachment.read_only,
+            sandbox_pool,
+        )?;
+        if let Some(existing) = vol
+            .attachments
+            .iter_mut()
+            .find(|a| a.sandbox == attachment.sandbox)
+        {
+            *existing = attachment.clone();
+        } else {
+            vol.attachments.push(attachment.clone());
+        }
+        vol.status = VolumeStatus::Attached;
+        vol.updated_unix_ms = now_unix_ms;
+        let updated_i64 = u64_to_i64(now_unix_ms, "volume.updated_unix_ms")?;
+        let upd = tx
+            .prepare_cached(
+                "UPDATE mabox_volumes SET status = 'attached', updated_unix_ms = $3, payload = $4 \
+                 WHERE tenant_id = $1 AND volume_id = $2",
+            )
+            .await
+            .map_err(backend_err)?;
+        tx.execute(&upd, &[&tenant, &volume_id, &updated_i64, &Json(&vol)])
+            .await
+            .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(vol)
+    }
+
+    /// Detaches a sandbox from a persistent volume and optionally updates its
+    /// durable CAS `storage_digest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on PostgreSQL error.
+    pub async fn detach_volume_async(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        sandbox: &str,
+        storage_digest: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let sel = tx
+            .prepare_cached(
+                "SELECT payload FROM mabox_volumes \
+                 WHERE tenant_id = $1 AND volume_id = $2 FOR UPDATE",
+            )
+            .await
+            .map_err(backend_err)?;
+        let Some(row) = tx
+            .query_opt(&sel, &[&tenant, &volume_id])
+            .await
+            .map_err(backend_err)?
+        else {
+            return Ok(None);
+        };
+        let mut vol: VolumeRecord = row
+            .try_get::<_, Json<VolumeRecord>>(0)
+            .map_err(backend_err)?
+            .0;
+        vol.attachments.retain(|a| a.sandbox != sandbox);
+        if let Some(digest) = storage_digest {
+            vol.storage_digest = Some(digest.to_owned());
+        }
+        if vol.attachments.is_empty() && vol.status == VolumeStatus::Attached {
+            vol.status = VolumeStatus::Available;
+        }
+        vol.updated_unix_ms = now_unix_ms;
+        let status_s = vol.status.as_str();
+        let updated_i64 = u64_to_i64(now_unix_ms, "volume.updated_unix_ms")?;
+        let upd = tx
+            .prepare_cached(
+                "UPDATE mabox_volumes SET status = $3, updated_unix_ms = $4, payload = $5 \
+                 WHERE tenant_id = $1 AND volume_id = $2",
+            )
+            .await
+            .map_err(backend_err)?;
+        tx.execute(
+            &upd,
+            &[&tenant, &volume_id, &status_s, &updated_i64, &Json(&vol)],
+        )
+        .await
+        .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(Some(vol))
+    }
+
+    /// Marks an unattached persistent volume `Deleting` after fail-closed checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, pinned, or on PostgreSQL error.
+    pub async fn request_delete_volume_async(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<VolumeRecord, ControlError> {
+        validate_volume_id(volume_id)?;
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let sel = tx
+            .prepare_cached(
+                "SELECT payload FROM mabox_volumes \
+                 WHERE tenant_id = $1 AND volume_id = $2 FOR UPDATE",
+            )
+            .await
+            .map_err(backend_err)?;
+        let Some(row) = tx
+            .query_opt(&sel, &[&tenant, &volume_id])
+            .await
+            .map_err(backend_err)?
+        else {
+            return Err(ControlError::InvalidNodeState(format!(
+                "volume {volume_id} not found"
+            )));
+        };
+        let mut vol: VolumeRecord = row
+            .try_get::<_, Json<VolumeRecord>>(0)
+            .map_err(backend_err)?
+            .0;
+        if let Some(att) = vol.attachments.first() {
+            return Err(ControlError::InvalidNodeState(format!(
+                "volume {volume_id} is pinned by active attachment on sandbox {}",
+                att.sandbox
+            )));
+        }
+        let sb_stmt = tx
+            .prepare_cached(
+                "SELECT sandbox_id FROM mabox_sandboxes \
+                 WHERE tenant_id = $1 AND observed <> 'Stopped' \
+                   AND EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(policy->'mounts', '[]'::jsonb)) m \
+                               WHERE m->>'kind' = 'volume' AND m->>'source' = $2) \
+                 LIMIT 1",
+            )
+            .await
+            .map_err(backend_err)?;
+        if let Some(sb_row) = tx
+            .query_opt(&sb_stmt, &[&tenant, &volume_id])
+            .await
+            .map_err(backend_err)?
+        {
+            let sb_id: String = sb_row.try_get(0).map_err(backend_err)?;
+            return Err(ControlError::InvalidNodeState(format!(
+                "volume {volume_id} is pinned by active sandbox {sb_id}"
+            )));
+        }
+        vol.status = VolumeStatus::Deleting;
+        vol.updated_unix_ms = now_unix_ms;
+        vol.error = None;
+        let updated_i64 = u64_to_i64(now_unix_ms, "volume.updated_unix_ms")?;
+        let upd = tx
+            .prepare_cached(
+                "UPDATE mabox_volumes SET status = 'deleting', updated_unix_ms = $3, payload = $4 \
+                 WHERE tenant_id = $1 AND volume_id = $2",
+            )
+            .await
+            .map_err(backend_err)?;
+        tx.execute(&upd, &[&tenant, &volume_id, &updated_i64, &Json(&vol)])
+            .await
+            .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(vol)
+    }
+
+    /// Returns up to `max_items` pending `Deleting` volumes for `pool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on PostgreSQL error.
+    pub async fn pending_volume_deletes_async(
+        &self,
+        pool: &str,
+        max_items: usize,
+    ) -> Result<Vec<NodeVolumeDeleteDispatch>, ControlError> {
+        let client = self.get_client().await?;
+        let target_pool = normalize_pool_id(pool);
+        let limit = i64::try_from(max_items).unwrap_or(i64::MAX);
+        let stmt = client
+            .prepare_cached(
+                "SELECT payload FROM mabox_volumes \
+                 WHERE status = 'deleting' AND pool = $1 \
+                 ORDER BY updated_unix_ms ASC LIMIT $2",
+            )
+            .await
+            .map_err(backend_err)?;
+        let rows = client
+            .query(&stmt, &[&target_pool, &limit])
+            .await
+            .map_err(backend_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let rec: VolumeRecord = row
+                .try_get::<_, Json<VolumeRecord>>(0)
+                .map_err(backend_err)?
+                .0;
+            out.push(NodeVolumeDeleteDispatch {
+                tenant: rec.tenant,
+                volume_id: rec.volume_id,
+                pool: rec.pool,
+                storage_digest: rec.storage_digest,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Commits a worker [`VolumeSyncEvent`] onto `mabox_volumes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on PostgreSQL error.
+    pub async fn apply_volume_event_async(
+        &self,
+        event: &VolumeSyncEvent,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        let client = self.get_client().await?;
+        if event.deleted {
+            let del_stmt = client
+                .prepare_cached(
+                    "DELETE FROM mabox_volumes \
+                     WHERE tenant_id = $1 AND volume_id = $2 RETURNING payload",
+                )
+                .await
+                .map_err(backend_err)?;
+            let Some(row) = client
+                .query_opt(&del_stmt, &[&event.tenant, &event.volume_id])
+                .await
+                .map_err(backend_err)?
+            else {
+                return Ok(None);
+            };
+            let mut removed: VolumeRecord = row
+                .try_get::<_, Json<VolumeRecord>>(0)
+                .map_err(backend_err)?
+                .0;
+            removed.updated_unix_ms = event.at_unix_ms;
+            removed.error = None;
+            let details = json!({ "volume_id": event.volume_id });
+            let _ = self
+                .record_audit_async(
+                    &event.tenant,
+                    &event.volume_id,
+                    "volume.deleted",
+                    &event.node_id,
+                    event.at_unix_ms,
+                    None,
+                    &details,
+                )
+                .await?;
+            Ok(Some(removed))
+        } else {
+            let Some(mut rec) = self
+                .get_volume_async(&event.tenant, &event.volume_id)
+                .await?
+            else {
+                return Ok(None);
+            };
+            if let Some(digest) = &event.storage_digest {
+                rec.storage_digest = Some(digest.clone());
+            }
+            rec.error.clone_from(&event.error);
+            rec.updated_unix_ms = event.at_unix_ms;
+            let updated_i64 = u64_to_i64(event.at_unix_ms, "volume.updated_unix_ms")?;
+            let upd = client
+                .prepare_cached(
+                    "UPDATE mabox_volumes SET updated_unix_ms = $3, payload = $4 \
+                     WHERE tenant_id = $1 AND volume_id = $2",
+                )
+                .await
+                .map_err(backend_err)?;
+            client
+                .execute(
+                    &upd,
+                    &[&event.tenant, &event.volume_id, &updated_i64, &Json(&rec)],
+                )
+                .await
+                .map_err(backend_err)?;
+            Ok(Some(rec))
+        }
+    }
+
     /// Async lock-free `reconcile_autopause`.
     ///
     /// # Errors
@@ -3106,6 +3586,16 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     )
     .await?;
 
+    let volumes = query_all(
+        tx,
+        "SELECT payload FROM mabox_volumes ORDER BY created_unix_ms DESC, volume_id ASC",
+        |row| {
+            let payload: Json<VolumeRecord> = row.try_get(0).map_err(backend_err)?;
+            Ok(payload.0)
+        },
+    )
+    .await?;
+
     Ok(ControlState {
         version,
         store_revision: meta_rev.max(rev_seq),
@@ -3119,6 +3609,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         autoscaler,
         templates,
         checkpoints,
+        volumes,
         next_sequence: meta_seq.max(ctrl_seq),
     })
 }

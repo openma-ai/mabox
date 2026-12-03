@@ -700,6 +700,55 @@ impl ManagedRuntime {
         }
     }
 
+    /// Removes one persistent volume's backing storage from the active backend
+    /// and runs a best-effort GC pass to reclaim unreferenced blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] when removing the volume or running
+    /// storage GC fails.
+    pub fn remove_volume(
+        &mut self,
+        volume_id: &str,
+    ) -> Result<Option<GcReport>, ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .remove_volume(volume_id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .remove_volume(volume_id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::LinuxNamespace(runtime) => runtime
+                .remove_volume(volume_id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            Self::Wsl(runtime) => runtime
+                .remove_volume(volume_id)
+                .map_err(ManagedRuntimeError::Wsl),
+            Self::Container(runtime) => runtime
+                .remove_volume(volume_id)
+                .map(|()| None)
+                .map_err(ManagedRuntimeError::Container),
+            Self::InMemory(runtime) => {
+                runtime.remove_volume(volume_id);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Takes any `(volume_id, storage_digest_hex)` volume sync results captured
+    /// when `id` paused or was destroyed.
+    #[must_use]
+    pub fn take_last_volume_syncs(&mut self, id: &SandboxId) -> Vec<(String, String)> {
+        match self {
+            Self::Firecracker(runtime) => runtime.take_last_volume_syncs(id),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => Vec::new(),
+        }
+    }
+
     /// Returns the container name for `id` when running on [`ContainerRuntime`].
     #[must_use]
     pub fn container_name(&self, id: &SandboxId) -> Option<String> {

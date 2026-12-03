@@ -402,6 +402,35 @@ pub fn request_with_ca(
     timeout: Duration,
     ca_file: Option<&std::path::Path>,
 ) -> Result<(u16, Vec<u8>), String> {
+    request_with_headers_and_ca(
+        endpoint,
+        bearer_token,
+        &[],
+        method,
+        path,
+        body,
+        timeout,
+        ca_file,
+    )
+}
+
+/// Executes a one-shot HTTP/1.1 or HTTPS/TLS request with custom headers and an optional CA bundle.
+///
+/// # Errors
+///
+/// Returns a descriptive error on DNS resolution, TCP connect, TLS handshake,
+/// I/O, or HTTP framing failure.
+#[allow(clippy::too_many_arguments)]
+pub fn request_with_headers_and_ca(
+    endpoint: &HttpEndpoint,
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+    ca_file: Option<&std::path::Path>,
+) -> Result<(u16, Vec<u8>), String> {
     let addr_str = endpoint.socket_addr_string();
     let addrs: Vec<SocketAddr> = addr_str
         .to_socket_addrs()
@@ -449,6 +478,9 @@ pub fn request_with_ca(
         req.push_str("Authorization: Bearer ");
         req.push_str(bearer.trim());
         req.push_str("\r\n");
+    }
+    for (name, value) in extra_headers {
+        let _ = write!(req, "{name}: {value}\r\n");
     }
     if body.is_some() {
         req.push_str("Content-Type: application/json\r\n");

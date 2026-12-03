@@ -116,6 +116,24 @@ pub enum Payload {
     DirEntries {
         entries: Vec<DirEntry>,
     },
+    /// Starts a live bidirectional interactive command/shell session whose
+    /// `stdin` is fed by subsequent [`Payload::InteractiveInput`] frames until
+    /// [`Payload::InteractiveEof`] or transport closure.
+    InteractiveStart {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+    },
+    /// Writes raw bytes to an active interactive session's `stdin`.
+    InteractiveInput {
+        data: Vec<u8>,
+    },
+    /// Closes `stdin` cleanly on an active interactive session.
+    InteractiveEof,
 }
 
 /// Identifies the stream for an execution output message.
@@ -274,6 +292,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn round_trips_extended_exec_and_all_fs_variants() {
         let mut env = BTreeMap::new();
         env.insert("FOO".to_owned(), "bar".to_owned());
@@ -337,6 +356,16 @@ mod tests {
                     },
                 ],
             },
+            Payload::InteractiveStart {
+                program: "/bin/sh".to_owned(),
+                args: vec!["-i".to_owned()],
+                cwd: Some("/workspace".to_owned()),
+                env: BTreeMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]),
+            },
+            Payload::InteractiveInput {
+                data: b"echo hi\n".to_vec(),
+            },
+            Payload::InteractiveEof,
         ];
 
         for (idx, payload) in payloads.into_iter().enumerate() {

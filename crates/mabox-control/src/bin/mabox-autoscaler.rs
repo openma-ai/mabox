@@ -208,33 +208,38 @@ fn run_reconcile_cycle(
         }
     }
 
-    for idx in 0..decision.scale_up_count {
-        let role = decision
-            .scale_up_roles
-            .get(idx)
-            .copied()
-            .unwrap_or(ScaleUpRole::Burst);
-        let name = format!(
-            "{}-{}-{}-{idx}",
-            cfg.gce.instance_prefix,
-            role.as_str(),
-            now_ms / 1_000
-        );
+    if decision.scale_up_count > 0 {
+        let batch: Vec<(String, ScaleUpRole)> = (0..decision.scale_up_count)
+            .map(|idx| {
+                let role = decision
+                    .scale_up_roles
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(ScaleUpRole::Burst);
+                let name = format!(
+                    "{}-{}-{}-{idx}",
+                    cfg.gce.instance_prefix,
+                    role.as_str(),
+                    now_ms / 1_000
+                );
+                (name, role)
+            })
+            .collect();
         if cfg.dry_run {
-            eprintln!(
-                "mabox-autoscaler: [dry-run] would create {} worker {name}",
-                role.as_str()
-            );
+            for (name, role) in &batch {
+                eprintln!(
+                    "mabox-autoscaler: [dry-run] would create {} worker {name}",
+                    role.as_str()
+                );
+            }
         } else {
-            let created = driver.create_instance_with_role(&name, role)?;
-            eprintln!(
-                "mabox-autoscaler: created {} worker {} ({}, zone={}, spot={})",
-                role.as_str(),
-                created.name,
-                created.machine_type,
-                created.zone,
-                created.spot
-            );
+            let created_batch = driver.create_instances_batch_dyn(&batch)?;
+            for created in created_batch {
+                eprintln!(
+                    "mabox-autoscaler: created worker {} ({}, zone={}, spot={})",
+                    created.name, created.machine_type, created.zone, created.spot
+                );
+            }
         }
     }
 

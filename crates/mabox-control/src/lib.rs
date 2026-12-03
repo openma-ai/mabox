@@ -25,7 +25,7 @@ mod lsm_store;
 mod normalized_ops;
 mod normalized_postgres;
 pub use lsm_store::{LsmDurability, LsmStore};
-pub use normalized_postgres::NormalizedPostgresStore;
+pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
 
 pub const METERING_STATE_TRANSITION_ACTION: &str = "metering.state_transition";
 pub const METERING_TELEMETRY_ACTION: &str = "metering.telemetry";

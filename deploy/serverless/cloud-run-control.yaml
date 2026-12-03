@@ -129,6 +129,10 @@ spec:
               value: "true"
             - name: MABOX_GCE_SPOT
               value: "true"
+            - name: MABOX_GCE_USE_BULK_INSERT
+              value: "true"
+            - name: MABOX_GCE_NO_EXTERNAL_IP
+              value: "true"
             - name: MABOX_GCE_CPU_OVERCOMMIT_RATIO
               value: "1.5"
             - name: MABOX_GCE_MEMORY_OVERCOMMIT_RATIO

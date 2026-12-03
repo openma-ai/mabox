@@ -16,6 +16,7 @@ use std::time::Duration;
 use deadpool_postgres::{
     Client, Manager, ManagerConfig, Pool, RecyclingMethod, Runtime, Transaction,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_postgres::types::Json;
 use tokio_postgres::{Config, IsolationLevel, Row};
@@ -158,7 +159,31 @@ CREATE TABLE IF NOT EXISTS mabox_autoscaler_state (\
     lease_holder TEXT NOT NULL DEFAULT '',\
     lease_expires_at_unix_ms BIGINT NOT NULL DEFAULT 0,\
     idle_since_ms JSONB NOT NULL DEFAULT '{}'::jsonb\
-);";
+);\
+CREATE UNLOGGED TABLE IF NOT EXISTS mabox_edges (\
+    edge_id TEXT PRIMARY KEY,\
+    pool TEXT NOT NULL DEFAULT 'default',\
+    tunnel_addr TEXT NOT NULL,\
+    public_addr TEXT NOT NULL DEFAULT '',\
+    connected_workers BIGINT NOT NULL DEFAULT 0,\
+    last_heartbeat_unix_ms BIGINT NOT NULL\
+) WITH (fillfactor = 50);\
+CREATE INDEX IF NOT EXISTS idx_mabox_edges_pool_hb \
+    ON mabox_edges (pool, last_heartbeat_unix_ms DESC);";
+
+/// Registered pool-local `mabox-edge-proxy` instance stored in `mabox_edges`
+/// (or in-memory lock-free registry on non-PostgreSQL backends).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PersistedEdge {
+    pub edge_id: String,
+    pub pool: String,
+    pub tunnel_addr: String,
+    #[serde(default)]
+    pub public_addr: String,
+    #[serde(default)]
+    pub connected_workers: u64,
+    pub last_heartbeat_unix_ms: u64,
+}
 
 const OPERATION_COL_COUNT: usize = 9;
 const SANDBOX_COL_COUNT: usize = 16;
@@ -1503,6 +1528,148 @@ impl NormalizedPostgresStore {
             .await
             .map_err(backend_err)?;
         row.as_ref().map(|r| decode_sandbox(r, 0)).transpose()
+    }
+
+    /// Upserts a live `mabox-edge-proxy` registration in `mabox_edges` (lock-free 1-RTT).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL rejects the upsert.
+    pub async fn upsert_edge_async(&self, edge: &PersistedEdge) -> Result<(), StoreError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "INSERT INTO mabox_edges \
+                 (edge_id, pool, tunnel_addr, public_addr, connected_workers, last_heartbeat_unix_ms) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (edge_id) DO UPDATE SET \
+                 pool = EXCLUDED.pool, \
+                 tunnel_addr = EXCLUDED.tunnel_addr, \
+                 public_addr = EXCLUDED.public_addr, \
+                 connected_workers = EXCLUDED.connected_workers, \
+                 last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms",
+            )
+            .await
+            .map_err(backend_err)?;
+        let workers = u64_to_i64(edge.connected_workers, "connected_workers")?;
+        let hb = u64_to_i64(edge.last_heartbeat_unix_ms, "last_heartbeat_unix_ms")?;
+        client
+            .execute(
+                &stmt,
+                &[
+                    &edge.edge_id,
+                    &edge.pool,
+                    &edge.tunnel_addr,
+                    &edge.public_addr,
+                    &workers,
+                    &hb,
+                ],
+            )
+            .await
+            .map_err(backend_err)?;
+        Ok(())
+    }
+
+    /// Removes a `mabox-edge-proxy` registration from `mabox_edges` on graceful shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL rejects the delete.
+    pub async fn delete_edge_async(&self, edge_id: &str) -> Result<bool, StoreError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached("DELETE FROM mabox_edges WHERE edge_id = $1")
+            .await
+            .map_err(backend_err)?;
+        let affected = client
+            .execute(&stmt, &[&edge_id])
+            .await
+            .map_err(backend_err)?;
+        Ok(affected > 0)
+    }
+
+    /// Lists healthy registered edge proxies with `last_heartbeat_unix_ms >= min_heartbeat_unix_ms`,
+    /// optionally filtered to a single `pool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried.
+    pub async fn list_healthy_edges_async(
+        &self,
+        pool: Option<&str>,
+        min_heartbeat_unix_ms: u64,
+    ) -> Result<Vec<PersistedEdge>, StoreError> {
+        let client = self.get_client().await?;
+        let min_hb = u64_to_i64(min_heartbeat_unix_ms, "min_heartbeat_unix_ms")?;
+        let rows = if let Some(pool_filter) = pool.filter(|p| !p.trim().is_empty()) {
+            let stmt = client
+                .prepare_cached(
+                    "SELECT edge_id, pool, tunnel_addr, public_addr, connected_workers, last_heartbeat_unix_ms \
+                     FROM mabox_edges \
+                     WHERE pool = $1 AND last_heartbeat_unix_ms >= $2 \
+                     ORDER BY edge_id ASC",
+                )
+                .await
+                .map_err(backend_err)?;
+            client
+                .query(&stmt, &[&pool_filter, &min_hb])
+                .await
+                .map_err(backend_err)?
+        } else {
+            let stmt = client
+                .prepare_cached(
+                    "SELECT edge_id, pool, tunnel_addr, public_addr, connected_workers, last_heartbeat_unix_ms \
+                     FROM mabox_edges \
+                     WHERE last_heartbeat_unix_ms >= $1 \
+                     ORDER BY edge_id ASC",
+                )
+                .await
+                .map_err(backend_err)?;
+            client.query(&stmt, &[&min_hb]).await.map_err(backend_err)?
+        };
+        let mut edges = Vec::with_capacity(rows.len());
+        for row in rows {
+            edges.push(PersistedEdge {
+                edge_id: row.get(0),
+                pool: row.get(1),
+                tunnel_addr: row.get(2),
+                public_addr: row.get(3),
+                connected_workers: i64_to_u64(row.get(4), "connected_workers")?,
+                last_heartbeat_unix_ms: i64_to_u64(row.get(5), "last_heartbeat_unix_ms")?,
+            });
+        }
+        Ok(edges)
+    }
+
+    /// Blocking convenience wrapper around [`Self::upsert_edge_async`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL rejects the upsert.
+    pub fn upsert_edge(&self, edge: &PersistedEdge) -> Result<(), StoreError> {
+        self.block_on(self.upsert_edge_async(edge))
+    }
+
+    /// Blocking convenience wrapper around [`Self::delete_edge_async`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL rejects the delete.
+    pub fn delete_edge(&self, edge_id: &str) -> Result<bool, StoreError> {
+        self.block_on(self.delete_edge_async(edge_id))
+    }
+
+    /// Blocking convenience wrapper around [`Self::list_healthy_edges_async`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried.
+    pub fn list_healthy_edges(
+        &self,
+        pool: Option<&str>,
+        min_heartbeat_unix_ms: u64,
+    ) -> Result<Vec<PersistedEdge>, StoreError> {
+        self.block_on(self.list_healthy_edges_async(pool, min_heartbeat_unix_ms))
     }
 
     /// Async lock-free `reconcile_autopause`.

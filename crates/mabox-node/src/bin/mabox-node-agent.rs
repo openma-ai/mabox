@@ -239,7 +239,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let node_id = env::var("MABOX_NODE_ID").unwrap_or_else(|_| "node-agent".to_owned());
     let node_pool_raw = env::var("MABOX_NODE_POOL").unwrap_or_default();
     let node_pool = normalize_pool_id(&node_pool_raw).to_owned();
-    let edge_tunnel_addrs = parse_edge_tunnel_addrs(
+    let static_edge_tunnel_addrs = parse_edge_tunnel_addrs(
         env::var("MABOX_EDGE_TUNNEL_ADDRS").ok().as_deref(),
         env::var("MABOX_EDGE_TUNNEL_ADDR").ok().as_deref(),
     );
@@ -306,7 +306,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let profiles = config.profiles.clone();
     let ingress_registry = Arc::new(WorkerIngressRegistry::new());
     let mut tunnel_pool = WorkerTunnelPoolHandle::spawn(
-        edge_tunnel_addrs,
+        static_edge_tunnel_addrs.clone(),
         node_id.clone(),
         node_pool.clone(),
         edge_tunnel_secret,
@@ -401,6 +401,9 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                     registered = true;
                 }
                 restarted = false;
+                let merged_edges =
+                    merge_edge_tunnel_addrs(&static_edge_tunnel_addrs, &response.edge_tunnel_addrs);
+                tunnel_pool.reconcile_endpoints(merged_edges);
                 if is_shutting_down() {
                     break;
                 }
@@ -798,6 +801,8 @@ struct NodePollResponse {
     commands: Vec<mabox_control::NodeDispatch>,
     #[serde(default)]
     execs: Vec<mabox_control::NodeExecDispatch>,
+    #[serde(default)]
+    edge_tunnel_addrs: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -839,6 +844,17 @@ fn parse_edge_tunnel_addrs(addrs_csv: Option<&str>, single_addr: Option<&str>) -
         && let Some(single) = single_addr.map(str::trim).filter(|s| !s.is_empty())
     {
         out.push(single.to_owned());
+    }
+    out
+}
+
+fn merge_edge_tunnel_addrs(static_addrs: &[String], dynamic_addrs: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(static_addrs.len() + dynamic_addrs.len());
+    for raw in static_addrs.iter().chain(dynamic_addrs.iter()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
     }
     out
 }

@@ -15,26 +15,80 @@ use serde::{Deserialize, Serialize};
 /// Default worker pool identifier when none is explicitly configured.
 pub const DEFAULT_POOL_ID: &str = "default";
 
+/// Token scope permitting browser/HTTP/WS/VNC/CONNECT preview ingress only.
+pub const PREVIEW_SCOPE: &str = "preview";
+
+/// Token scope permitting edge data-plane guest-agent RPCs (`exec`, `fs`, `pty`) only.
+pub const AGENT_SCOPE: &str = "agent";
+
 const TOKEN_VERSION_PREFIX: &str = "v1";
 
 fn default_pool_id() -> String {
     DEFAULT_POOL_ID.to_owned()
 }
 
-/// Signed claims embedded inside a preview/ingress URL or scoped cookie token.
+fn default_preview_scope() -> String {
+    PREVIEW_SCOPE.to_owned()
+}
+
+/// Signed claims embedded inside a preview/ingress URL, scoped cookie, or edge agent token.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PreviewTokenClaims {
     pub tenant: String,
     pub sandbox: String,
-    /// Allowed guest TCP port (`0` permits any exposed port on `sandbox`).
+    /// Allowed guest TCP port (`0` permits any exposed port on `sandbox` for preview
+    /// tokens, or marks a scoped guest-agent token when `scope == "agent"`).
     pub port: u16,
     #[serde(default = "default_pool_id")]
     pub pool: String,
+    /// Explicit authorization scope (`"preview"` vs `"agent"`). Defaults to `"preview"`
+    /// for backward compatibility with tokens minted prior to Wave 9.
+    #[serde(default = "default_preview_scope")]
+    pub scope: String,
     /// Expiration timestamp in UNIX seconds.
     pub exp_unix_s: u64,
 }
 
-/// Errors produced while signing or verifying a preview token.
+impl PreviewTokenClaims {
+    /// Builds claims strictly scoped to browser/TCP preview ingress.
+    #[must_use]
+    pub fn preview(
+        tenant: impl Into<String>,
+        sandbox: impl Into<String>,
+        port: u16,
+        pool: impl Into<String>,
+        exp_unix_s: u64,
+    ) -> Self {
+        Self {
+            tenant: tenant.into(),
+            sandbox: sandbox.into(),
+            port,
+            pool: pool.into(),
+            scope: PREVIEW_SCOPE.to_owned(),
+            exp_unix_s,
+        }
+    }
+
+    /// Builds claims strictly scoped to edge data-plane guest-agent RPCs (`exec`, `fs`, `pty`).
+    #[must_use]
+    pub fn agent(
+        tenant: impl Into<String>,
+        sandbox: impl Into<String>,
+        pool: impl Into<String>,
+        exp_unix_s: u64,
+    ) -> Self {
+        Self {
+            tenant: tenant.into(),
+            sandbox: sandbox.into(),
+            port: 0,
+            pool: pool.into(),
+            scope: AGENT_SCOPE.to_owned(),
+            exp_unix_s,
+        }
+    }
+}
+
+/// Errors produced while signing or verifying a preview or agent token.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PreviewTokenError {
     InvalidFormat,
@@ -43,6 +97,7 @@ pub enum PreviewTokenError {
     SandboxMismatch,
     PortMismatch,
     PoolMismatch,
+    ScopeMismatch,
     Crypto(String),
 }
 
@@ -55,6 +110,7 @@ impl fmt::Display for PreviewTokenError {
             Self::SandboxMismatch => formatter.write_str("preview token sandbox mismatch"),
             Self::PortMismatch => formatter.write_str("preview token port mismatch"),
             Self::PoolMismatch => formatter.write_str("preview token pool mismatch"),
+            Self::ScopeMismatch => formatter.write_str("token scope mismatch"),
             Self::Crypto(msg) => write!(formatter, "preview token crypto error: {msg}"),
         }
     }
@@ -87,16 +143,77 @@ pub fn sign_preview_token(
 
 /// Verifies a preview token against `secret`, `now_unix_s`, and target scope.
 ///
+/// Rejects tokens whose scope is not `"preview"` (for example `"agent"` tokens).
+///
 /// # Errors
 ///
-/// Returns [`PreviewTokenError`] when signature, expiry, sandbox, port, or pool
-/// validation fails.
+/// Returns [`PreviewTokenError`] when signature, expiry, scope, sandbox, port,
+/// or pool validation fails.
 pub fn verify_preview_token(
     secret: &str,
     token: &str,
     expected_sandbox: &str,
     expected_port: u16,
     expected_pool: Option<&str>,
+    now_unix_s: u64,
+) -> Result<PreviewTokenClaims, PreviewTokenError> {
+    let claims = decode_and_verify_claims(secret, token, now_unix_s)?;
+    if claims.scope != PREVIEW_SCOPE {
+        return Err(PreviewTokenError::ScopeMismatch);
+    }
+    if claims.sandbox != expected_sandbox {
+        return Err(PreviewTokenError::SandboxMismatch);
+    }
+    if claims.port != 0 && claims.port != expected_port {
+        return Err(PreviewTokenError::PortMismatch);
+    }
+    if let Some(pool) = expected_pool
+        && !pool.is_empty()
+        && !claims.pool.is_empty()
+        && claims.pool != pool
+    {
+        return Err(PreviewTokenError::PoolMismatch);
+    }
+    Ok(claims)
+}
+
+/// Verifies a guest-agent data-plane token (`scope == "agent"`) against `secret`,
+/// `now_unix_s`, `expected_sandbox`, and `expected_pool`.
+///
+/// Strictly rejects `"preview"` tokens so untrusted browser preview sessions can
+/// never invoke guest `exec`, `fs`, or `pty` endpoints.
+///
+/// # Errors
+///
+/// Returns [`PreviewTokenError`] when signature, expiry, scope, sandbox, or pool
+/// validation fails.
+pub fn verify_agent_token(
+    secret: &str,
+    token: &str,
+    expected_sandbox: &str,
+    expected_pool: Option<&str>,
+    now_unix_s: u64,
+) -> Result<PreviewTokenClaims, PreviewTokenError> {
+    let claims = decode_and_verify_claims(secret, token, now_unix_s)?;
+    if claims.scope != AGENT_SCOPE {
+        return Err(PreviewTokenError::ScopeMismatch);
+    }
+    if claims.sandbox != expected_sandbox {
+        return Err(PreviewTokenError::SandboxMismatch);
+    }
+    if let Some(pool) = expected_pool
+        && !pool.is_empty()
+        && !claims.pool.is_empty()
+        && claims.pool != pool
+    {
+        return Err(PreviewTokenError::PoolMismatch);
+    }
+    Ok(claims)
+}
+
+fn decode_and_verify_claims(
+    secret: &str,
+    token: &str,
     now_unix_s: u64,
 ) -> Result<PreviewTokenClaims, PreviewTokenError> {
     let mut parts = token.trim().split('.');
@@ -119,19 +236,6 @@ pub fn verify_preview_token(
         serde_json::from_slice(&payload_bytes).map_err(|_| PreviewTokenError::InvalidFormat)?;
     if now_unix_s > claims.exp_unix_s {
         return Err(PreviewTokenError::Expired);
-    }
-    if claims.sandbox != expected_sandbox {
-        return Err(PreviewTokenError::SandboxMismatch);
-    }
-    if claims.port != 0 && claims.port != expected_port {
-        return Err(PreviewTokenError::PortMismatch);
-    }
-    if let Some(pool) = expected_pool
-        && !pool.is_empty()
-        && !claims.pool.is_empty()
-        && claims.pool != pool
-    {
-        return Err(PreviewTokenError::PoolMismatch);
     }
     Ok(claims)
 }
@@ -258,13 +362,8 @@ mod tests {
     #[test]
     fn preview_token_round_trips_and_enforces_sandbox_port_pool_and_expiry() {
         let secret = "super-secret-preview-signing-key-2026";
-        let claims = PreviewTokenClaims {
-            tenant: "acme".to_owned(),
-            sandbox: "sb-vnc-1".to_owned(),
-            port: 6080,
-            pool: "gcp-us-central1".to_owned(),
-            exp_unix_s: 2_000,
-        };
+        let claims =
+            PreviewTokenClaims::preview("acme", "sb-vnc-1", 6080, "gcp-us-central1", 2_000);
         let token = sign_preview_token(secret, &claims).expect("sign");
         let verified = verify_preview_token(
             secret,
@@ -324,6 +423,48 @@ mod tests {
                 1_500
             ),
             Err(PreviewTokenError::InvalidSignature)
+        );
+
+        // Strict cross-scope isolation: preview token must be rejected by agent verifier,
+        // and agent token must be rejected by preview verifier!
+        assert_eq!(
+            verify_agent_token(secret, &token, "sb-vnc-1", Some("gcp-us-central1"), 1_500),
+            Err(PreviewTokenError::ScopeMismatch)
+        );
+
+        let agent_claims = PreviewTokenClaims::agent("acme", "sb-vnc-1", "gcp-us-central1", 2_000);
+        let agent_tok = sign_preview_token(secret, &agent_claims).expect("sign agent");
+        assert_eq!(
+            verify_agent_token(
+                secret,
+                &agent_tok,
+                "sb-vnc-1",
+                Some("gcp-us-central1"),
+                1_500
+            )
+            .expect("verify agent"),
+            agent_claims
+        );
+        assert_eq!(
+            verify_preview_token(
+                secret,
+                &agent_tok,
+                "sb-vnc-1",
+                6080,
+                Some("gcp-us-central1"),
+                1_500
+            ),
+            Err(PreviewTokenError::ScopeMismatch)
+        );
+        assert_eq!(
+            verify_agent_token(
+                secret,
+                &agent_tok,
+                "sb-other",
+                Some("gcp-us-central1"),
+                1_500
+            ),
+            Err(PreviewTokenError::SandboxMismatch)
         );
     }
 }

@@ -371,6 +371,23 @@ worker pools spanning GCP (`GceWorkerDriver`), AWS/Hetzner/bare-metal
   streams (`active_ingress_sandboxes`) so `rebalance` and `autopause` never
   interrupt active VNC/WebSocket/PTY sessions.
 
+- **Zero-DB Data-Plane `exec`, `fs`, and Interactive `pty` (`/_mabox/agent/*`)**:
+  When `@mabox/sdk` is configured with `edgeEndpoint`, `sandbox.exec()`,
+  streaming NDJSON `exec/stream`, native `sandbox.fs.*`, and bidirectional
+  WebSocket `GET /_mabox/agent/{sandbox}/pty` traverse `Edge -> MaboxMux -> vsock:1024`
+  with **zero PostgreSQL writes** while strictly rejecting untrusted browser
+  `mabox_preview` cookies and `scope="preview"` tokens (requiring either
+  `MABOX_CONTROL_API_TOKEN` or a `scope="agent"` token from
+  `POST /v1/sandboxes/agent-token`).
+- **Dynamic `2→N→2` Edge Discovery & GCE `bulkInsert`**:
+  Setting `MABOX_EDGE_ADVERTISE_TUNNEL_ADDR` registers `mabox-edge-proxy`
+  replicas via `POST /v1/edge/heartbeat` (`mabox_edges` in PG17); workers receive
+  pool-local `edge_tunnel_addrs` on `/v1/node/poll` and dynamically open/close
+  tunnels without interrupting active sessions. Setting
+  `MABOX_GCE_USE_BULK_INSERT=true` (default) scales burst GCE workers via native
+  Compute Engine REST `instances/bulkInsert` with automatic multi-zone and
+  Spot→On-Demand fallback.
+
 ## Validation
 
 ```bash

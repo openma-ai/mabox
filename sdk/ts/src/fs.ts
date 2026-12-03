@@ -29,6 +29,13 @@ type ExecRunner = (
   options?: ExecOptions,
 ) => ExecProcess;
 
+export interface DirectEdgeFsDriver {
+  readFile(path: string, maxBytes?: number): Promise<Uint8Array>;
+  writeFile(path: string, data: Uint8Array, options?: WriteFileOptions): Promise<void>;
+  stat(path: string): Promise<PathStat>;
+  listDir(path: string): Promise<DirEntry[]>;
+}
+
 function assertAbsolutePath(filePath: string): void {
   if (!filePath.startsWith("/") || filePath.includes("\0")) {
     throw new Error(`sandbox path must be a clean absolute path: ${JSON.stringify(filePath)}`);
@@ -38,19 +45,26 @@ function assertAbsolutePath(filePath: string): void {
 /**
  * Injection-safe binary & text file API over a running mabox sandbox.
  *
- * Uses positional arguments (`sh -c ... -- <path>`) and base64 framing so
- * filenames containing spaces, quotes, or shell metacharacters never break,
- * while remaining compatible with both upgraded and legacy guest rootfs images.
+ * When `edgeEndpoint` is configured on the client, `readFile`, `writeFile`,
+ * `stat`, and `listDir` execute natively against `mabox-edge-proxy`
+ * (`/_mabox/agent/{sandbox}/fs/*` -> `vsock:1024`) with zero control-plane DB
+ * writes and no shell spawning. Otherwise falls back cleanly to positional
+ * arguments (`sh -c ... -- <path>`) and base64 framing.
  */
 export class SandboxFS {
   readonly #exec: ExecRunner;
+  readonly #directEdge?: DirectEdgeFsDriver;
 
-  constructor(exec: ExecRunner) {
+  constructor(exec: ExecRunner, directEdge?: DirectEdgeFsDriver) {
     this.#exec = exec;
+    this.#directEdge = directEdge;
   }
 
   async readFile(filePath: string): Promise<Uint8Array> {
     assertAbsolutePath(filePath);
+    if (this.#directEdge) {
+      return this.#directEdge.readFile(filePath);
+    }
     const res = await this.#exec([
       "/bin/sh",
       "-c",
@@ -73,6 +87,10 @@ export class SandboxFS {
   ): Promise<void> {
     assertAbsolutePath(filePath);
     const bytes = typeof data === "string" ? textEncoder.encode(data) : data;
+    if (this.#directEdge) {
+      await this.#directEdge.writeFile(filePath, bytes, options);
+      return;
+    }
     const b64 = Buffer.from(bytes).toString("base64");
     const createParents = options?.createParents ? "1" : "0";
     const modeOctal = options?.mode !== undefined ? options.mode.toString(8) : "";
@@ -93,6 +111,9 @@ export class SandboxFS {
 
   async stat(filePath: string): Promise<PathStat> {
     assertAbsolutePath(filePath);
+    if (this.#directEdge) {
+      return this.#directEdge.stat(filePath);
+    }
     const res = await this.#exec([
       "/bin/sh",
       "-c",
@@ -121,6 +142,9 @@ export class SandboxFS {
 
   async listDir(dirPath: string): Promise<DirEntry[]> {
     assertAbsolutePath(dirPath);
+    if (this.#directEdge) {
+      return this.#directEdge.listDir(dirPath);
+    }
     const res = await this.#exec([
       "/bin/sh",
       "-c",

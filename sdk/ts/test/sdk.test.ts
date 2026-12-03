@@ -194,6 +194,46 @@ async function startMockControlServer() {
       return;
     }
 
+    if (method === "GET" && pathname === "/v1/edges") {
+      const pool = urlObj.searchParams.get("pool") ?? "gcp-us";
+      sendJson(res, 200, {
+        edges: [
+          {
+            edge_id: "edge-us-1",
+            pool,
+            tunnel_addr: "10.0.1.10:9443",
+            public_addr: "https://edge-us-1.mabox.dev",
+            connected_workers: 4,
+            last_heartbeat_unix_ms: Date.now(),
+          },
+        ],
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/sandboxes/agent-token") {
+      const body = await readJson(req);
+      const sandbox = String(body.sandbox);
+      sendJson(res, 200, {
+        token: `v1.agent.${sandbox}`,
+        sandbox,
+        pool: "gcp-us",
+        scope: "agent",
+        expires_at_unix_s: Math.floor(Date.now() / 1000) + Number(body.ttl_secs ?? 3600),
+        edges: [
+          {
+            edge_id: "edge-us-1",
+            pool: "gcp-us",
+            tunnel_addr: "10.0.1.10:9443",
+            public_addr: "https://edge-us-1.mabox.dev",
+            connected_workers: 4,
+            last_heartbeat_unix_ms: Date.now(),
+          },
+        ],
+      });
+      return;
+    }
+
     if (method === "POST" && pathname === "/v1/nodes/rebalance") {
       const body = await readJson(req);
       recordedRequests.push({ method, url: pathname, body });
@@ -532,7 +572,12 @@ async function startMockControlServer() {
     endpoint: `http://127.0.0.1:${address.port}`,
     recordedRequests,
     sandboxes,
-    close: () => new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve()))),
+    close: () => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve, reject) =>
+        server.close((e) => (e ? reject(e) : resolve())),
+      );
+    },
   };
 }
 
@@ -778,5 +823,144 @@ test("Wave 8 multi-pool create, getIngressRoute, getPreviewUrl, and getVncUrl", 
     );
   } finally {
     await mock.close();
+  }
+});
+
+test("Wave 9 zero-DB edge data plane exec, stream, native fs, listEdges, createAgentToken, and getPtyUrl", async () => {
+  const mockControl = await startMockControlServer();
+  const edgeRequests: Array<{ method: string; url: string; auth: string | undefined }> = [];
+  const edgeFs = new Map<string, Buffer>();
+
+  const edgeServer = createServer(async (req, res) => {
+    const method = req.method ?? "GET";
+    const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const pathname = parsedUrl.pathname;
+    edgeRequests.push({ method, url: pathname, auth: req.headers.authorization });
+
+    if (req.headers.authorization !== "Bearer edge-agent-tok") {
+      sendJson(res, 403, { error: "unauthorized" });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/_mabox/agent/sb-edge/exec/stream") {
+      const body = await readJson(req);
+      const program = String(body.program);
+      res.writeHead(200, {
+        "content-type": "application/x-ndjson",
+        "x-mabox-data-plane": "edge-direct",
+      });
+      res.write(`${JSON.stringify({ kind: "accepted", request_id: body.request_id })}\n`);
+      res.write(
+        `${JSON.stringify({ kind: "stdout", data: Array.from(Buffer.from(`edge:${program}:1\n`)) })}\n`,
+      );
+      res.write(
+        `${JSON.stringify({ kind: "stdout", data: Array.from(Buffer.from(`edge:${program}:2\n`)) })}\n`,
+      );
+      res.write(`${JSON.stringify({ kind: "finished", exit_code: 0 })}\n`);
+      res.end();
+      return;
+    }
+    if (method === "POST" && pathname === "/_mabox/agent/sb-edge/fs/write") {
+      const body = await readJson(req);
+      const bytes = Buffer.from(String(body.data_base64 ?? ""), "base64");
+      edgeFs.set(String(body.path), bytes);
+      sendJson(res, 200, { bytes: bytes.length });
+      return;
+    }
+    if (method === "POST" && pathname === "/_mabox/agent/sb-edge/fs/read") {
+      const body = await readJson(req);
+      const bytes = edgeFs.get(String(body.path)) ?? Buffer.alloc(0);
+      sendJson(res, 200, {
+        data: Array.from(bytes),
+        data_base64: bytes.toString("base64"),
+        text: bytes.toString("utf8"),
+        truncated: false,
+      });
+      return;
+    }
+    if (method === "POST" && pathname === "/_mabox/agent/sb-edge/fs/stat") {
+      const body = await readJson(req);
+      const bytes = edgeFs.get(String(body.path));
+      sendJson(res, 200, {
+        exists: Boolean(bytes),
+        is_dir: false,
+        is_file: Boolean(bytes),
+        size_bytes: bytes?.length ?? 0,
+        mode: 0o644,
+      });
+      return;
+    }
+    if (method === "POST" && pathname === "/_mabox/agent/sb-edge/fs/list") {
+      const entries = Array.from(edgeFs.entries()).map(([k, v]) => ({
+        name: k.split("/").pop() ?? k,
+        is_dir: false,
+        is_file: true,
+        size_bytes: v.length,
+        mode: 0o644,
+      }));
+      sendJson(res, 200, { entries });
+      return;
+    }
+    sendJson(res, 404, { error: "not found" });
+  });
+
+  await new Promise<void>((resolve) => edgeServer.listen(0, "127.0.0.1", resolve));
+  const edgeAddress = edgeServer.address() as AddressInfo;
+  const edgeEndpoint = `http://127.0.0.1:${edgeAddress.port}`;
+
+  try {
+    await using sb = await Sandbox.create({
+      endpoint: mockControl.endpoint,
+      token: "test-token",
+      edgeEndpoint,
+      edgeToken: "edge-agent-tok",
+      tenant: "acme",
+      sandboxId: "sb-edge",
+      pool: "gcp-us",
+    });
+
+    const controlExecsBefore = mockControl.recordedRequests.filter((r) => r.url === "/v1/exec").length;
+
+    // 1) Direct edge streaming exec (ZERO control-plane /v1/exec calls!)
+    const lines: string[] = [];
+    for await (const line of sb.exec(["pytest", "-q"]).lines()) {
+      lines.push(line);
+    }
+    assert.deepEqual(lines, ["edge:pytest:1", "edge:pytest:2"]);
+
+    // 2) Await edge exec resolves full ExecResult
+    const awaited = await sb.exec(["echo", "direct"]);
+    assert.equal(awaited.ok, true);
+    assert.equal(awaited.text(), "edge:echo:1\nedge:echo:2\n");
+
+    // 3) Native edge fs write/stat/read/list without spawning /bin/sh!
+    await sb.fs.writeFile("/workspace/hello.txt", "zero-db-edge", { createParents: true });
+    const st = await sb.fs.stat("/workspace/hello.txt");
+    assert.equal(st.exists, true);
+    assert.equal(st.sizeBytes, 12);
+    assert.equal(await sb.fs.readText("/workspace/hello.txt"), "zero-db-edge");
+    const listed = await sb.fs.listDir("/workspace");
+    assert.equal(listed[0]?.name, "hello.txt");
+
+    // Verify ZERO /v1/exec DB writes hit the control plane!
+    const controlExecsAfter = mockControl.recordedRequests.filter((r) => r.url === "/v1/exec").length;
+    assert.equal(controlExecsAfter, controlExecsBefore);
+    assert.ok(edgeRequests.length >= 6);
+
+    // 4) Interactive PTY WebSocket URL builder + dynamic edge discovery & agent token
+    assert.equal(
+      sb.getPtyUrl({ program: "/bin/bash", args: ["-i"], cwd: "/workspace", mode: "text" }),
+      `ws://127.0.0.1:${edgeAddress.port}/_mabox/agent/sb-edge/pty?program=%2Fbin%2Fbash&arg=-i&cwd=%2Fworkspace&mode=text`,
+    );
+    const edges = await sb.client.listEdges("gcp-us");
+    assert.equal(edges.length, 1);
+    assert.equal(edges[0]?.edge_id, "edge-us-1");
+    const agentTok = await sb.client.createAgentToken("sb-edge", { ttlSecs: 300 });
+    assert.equal(agentTok.scope, "agent");
+    assert.equal(agentTok.token, "v1.agent.sb-edge");
+  } finally {
+    edgeServer.closeAllConnections();
+    await new Promise<void>((resolve, reject) => edgeServer.close((e) => (e ? reject(e) : resolve())));
+    await mockControl.close();
   }
 });

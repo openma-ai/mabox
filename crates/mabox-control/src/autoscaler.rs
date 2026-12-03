@@ -13,10 +13,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::http_client::{self, HttpEndpoint};
 use crate::{
     ControlState, DefragConfig, NodeCapacityView, RebalanceConfig, SandboxStateWire, unix_now_ms,
 };
@@ -26,6 +28,11 @@ const DEFAULT_NODE_VCPU: u32 = 8;
 const DEFAULT_NODE_MEMORY_MIB: u64 = 16_384;
 const DEFAULT_SCALE_UP_UTILIZATION_PCT: u8 = 80;
 const DEFAULT_MAX_HOST_MEMORY_USED_PCT: u8 = 80;
+const DEFAULT_GCE_API_BASE: &str = "https://compute.googleapis.com";
+const GCE_METADATA_TOKEN_ENDPOINT: &str = "http://169.254.169.254";
+const GCE_METADATA_TOKEN_PATH: &str = "/computeMetadata/v1/instance/service-accounts/default/token";
+const GCE_API_TIMEOUT: Duration = Duration::from_secs(30);
+const GCE_METADATA_TIMEOUT: Duration = Duration::from_secs(2);
 
 const fn default_true() -> bool {
     true
@@ -159,6 +166,37 @@ pub trait CloudWorkerDriver: Send + Sync {
         _role: ScaleUpRole,
     ) -> Result<CloudWorkerInstance, String> {
         self.create_instance(name)
+    }
+
+    /// Creates a batch of `(name, role)` worker VMs concurrently.
+    ///
+    /// Default implementation fans out [`Self::create_instance_with_role`] across
+    /// scoped OS threads without locks; cloud drivers such as [`GceWorkerDriver`]
+    /// override this to issue a single native `instances/bulkInsert` REST call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first creation error encountered across the batch.
+    fn create_instances_batch(
+        &self,
+        requests: &[(String, ScaleUpRole)],
+    ) -> Result<Vec<CloudWorkerInstance>, String>
+    where
+        Self: Sized,
+    {
+        default_create_instances_batch(self, requests)
+    }
+
+    /// Object-safe dynamic dispatch batch creation helper used via `&dyn CloudWorkerDriver`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first creation error encountered across the batch.
+    fn create_instances_batch_dyn(
+        &self,
+        requests: &[(String, ScaleUpRole)],
+    ) -> Result<Vec<CloudWorkerInstance>, String> {
+        default_create_instances_batch(self, requests)
     }
 
     /// Deletes one idle worker VM by name.
@@ -651,7 +689,9 @@ impl AutoscalerState {
     }
 }
 
-/// Configuration for provisioning GCE nested-KVM worker instances via `gcloud`.
+/// Configuration for provisioning GCE nested-KVM worker instances via `gcloud`
+/// or native Compute Engine REST `instances/bulkInsert`.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GceWorkerConfig {
     pub project: String,
@@ -702,6 +742,21 @@ pub struct GceWorkerConfig {
     /// GCE instance metadata key/value attributes injected via `--metadata`.
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+    /// Use GCE Compute Engine REST `instances/bulkInsert` for batch scale-up
+    /// (creates up to 100 VMs in a single API call without invoking `gcloud` serially).
+    #[serde(default = "default_true")]
+    pub use_bulk_insert: bool,
+    /// Omit public IPv4 addresses on worker VMs (zero-public-IP reverse-tunnel mode).
+    #[serde(default = "default_true")]
+    pub no_external_ip: bool,
+    /// Optional GCE Compute Engine REST API base URL override
+    /// (defaults to `https://compute.googleapis.com`; override for loopback mock tests).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_api_base: Option<String>,
+    /// Optional `OAuth2` access token override for GCE Compute Engine REST calls
+    /// (defaults to GCE metadata server ADC or `gcloud auth print-access-token`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
 }
 
 impl Default for GceWorkerConfig {
@@ -728,6 +783,10 @@ impl Default for GceWorkerConfig {
             boot_disk_size_gb: None,
             boot_disk_type: None,
             metadata: BTreeMap::new(),
+            use_bulk_insert: true,
+            no_external_ip: true,
+            compute_api_base: None,
+            access_token: None,
         }
     }
 }
@@ -901,6 +960,10 @@ impl GceWorkerConfig {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok());
         let boot_disk_type = env_non_empty(&["MABOX_GCE_BOOT_DISK_TYPE"]);
+        let use_bulk_insert = env_bool("MABOX_GCE_USE_BULK_INSERT", true);
+        let no_external_ip = env_bool("MABOX_GCE_NO_EXTERNAL_IP", true);
+        let compute_api_base = env_non_empty(&["MABOX_GCE_API_BASE"]);
+        let access_token = env_non_empty(&["MABOX_GCE_ACCESS_TOKEN"]);
 
         let mut metadata = BTreeMap::new();
         if let Some(ep) = control_endpoint.map(str::trim).filter(|v| !v.is_empty()) {
@@ -957,6 +1020,10 @@ impl GceWorkerConfig {
             boot_disk_size_gb,
             boot_disk_type,
             metadata,
+            use_bulk_insert,
+            no_external_ip,
+            compute_api_base,
+            access_token,
         }
     }
 }
@@ -1267,6 +1334,317 @@ impl GceWorkerDriver {
         Ok(args)
     }
 
+    /// Builds a native GCE Compute Engine v1 `instances/bulkInsert` JSON request
+    /// body provisioning `names` in a single atomic API call with Intel nested
+    /// virtualization, optional Spot pricing, private zero-public-IP networking,
+    /// labels, and startup-script metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `names` is empty, any name is blank, `attempt.machine_type`
+    /// fails Intel nested-virt validation, or `startup_script_path` cannot be read.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_bulk_insert_payload(
+        &self,
+        names: &[String],
+        attempt: &GceProvisionAttempt,
+    ) -> Result<Value, String> {
+        if names.is_empty() {
+            return Err("bulkInsert requires at least one worker instance name".to_owned());
+        }
+        validate_gce_intel_machine_type(&attempt.machine_type)?;
+
+        let mut per_instance = serde_json::Map::with_capacity(names.len());
+        for raw_name in names {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                return Err("worker instance name must not be empty".to_owned());
+            }
+            per_instance.insert(trimmed.to_owned(), json!({}));
+        }
+
+        let source_image = if let Some(img) = self
+            .config
+            .image
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            if img.starts_with("projects/") || img.starts_with("global/") {
+                img.to_owned()
+            } else {
+                format!("projects/{}/global/images/{img}", self.config.project)
+            }
+        } else {
+            let img_project = self
+                .config
+                .image_project
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("debian-cloud");
+            let img_family = self
+                .config
+                .image_family
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("debian-12");
+            format!("projects/{img_project}/global/images/family/{img_family}")
+        };
+
+        let mut init_params = serde_json::Map::new();
+        init_params.insert("sourceImage".to_owned(), json!(source_image));
+        if let Some(size_gb) = self.config.boot_disk_size_gb {
+            init_params.insert("diskSizeGb".to_owned(), json!(size_gb.to_string()));
+        }
+        if let Some(disk_type) = self
+            .config
+            .boot_disk_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            init_params.insert("diskType".to_owned(), json!(disk_type));
+        }
+
+        let mut disks = vec![json!({
+            "boot": true,
+            "autoDelete": true,
+            "type": "PERSISTENT",
+            "initializeParams": Value::Object(init_params),
+        })];
+        for _ in 0..self.config.local_ssd_count {
+            disks.push(json!({
+                "type": "SCRATCH",
+                "interface": "NVME",
+                "autoDelete": true,
+                "initializeParams": {
+                    "diskType": "local-ssd"
+                }
+            }));
+        }
+
+        let mut nic = serde_json::Map::new();
+        if let Some(network) = self
+            .config
+            .network
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let net_ref = if network.contains('/') {
+                network.to_owned()
+            } else {
+                format!("global/networks/{network}")
+            };
+            nic.insert("network".to_owned(), json!(net_ref));
+        }
+        if let Some(subnet) = self
+            .config
+            .subnet
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let sub_ref = if subnet.contains('/') {
+                subnet.to_owned()
+            } else {
+                let region = attempt
+                    .zone
+                    .rsplit_once('-')
+                    .map_or(attempt.zone.as_str(), |(r, _)| r);
+                format!("regions/{region}/subnetworks/{subnet}")
+            };
+            nic.insert("subnetwork".to_owned(), json!(sub_ref));
+        }
+        if !self.config.no_external_ip {
+            nic.insert(
+                "accessConfigs".to_owned(),
+                json!([{ "name": "External NAT", "type": "ONE_TO_ONE_NAT" }]),
+            );
+        }
+
+        let mut metadata_items: Vec<Value> = self
+            .config
+            .metadata
+            .iter()
+            .map(|(k, v)| json!({ "key": k, "value": v }))
+            .collect();
+        if let Some(script_path) = &self.config.startup_script_path {
+            let script = std::fs::read_to_string(script_path).map_err(|err| {
+                format!(
+                    "failed to read GCE startup script {}: {err}",
+                    script_path.display()
+                )
+            })?;
+            metadata_items.push(json!({ "key": "startup-script", "value": script }));
+        }
+
+        let mut labels = self.config.labels.clone();
+        labels
+            .entry("managed-by".to_owned())
+            .or_insert_with(|| "mabox-autoscaler".to_owned());
+        labels.insert("mabox-tier".to_owned(), attempt.role.as_str().to_owned());
+
+        let scheduling = if attempt.spot {
+            json!({
+                "provisioningModel": "SPOT",
+                "instanceTerminationAction": "DELETE",
+                "preemptible": true,
+                "automaticRestart": false,
+                "onHostMaintenance": "TERMINATE"
+            })
+        } else {
+            json!({
+                "provisioningModel": "STANDARD",
+                "automaticRestart": true
+            })
+        };
+
+        let mut source_props = serde_json::Map::new();
+        source_props.insert("machineType".to_owned(), json!(attempt.machine_type));
+        source_props.insert(
+            "advancedMachineFeatures".to_owned(),
+            json!({ "enableNestedVirtualization": true }),
+        );
+        source_props.insert("scheduling".to_owned(), scheduling);
+        source_props.insert("disks".to_owned(), Value::Array(disks));
+        source_props.insert(
+            "networkInterfaces".to_owned(),
+            Value::Array(vec![Value::Object(nic)]),
+        );
+        if let Some(sa) = self
+            .config
+            .service_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            source_props.insert(
+                "serviceAccounts".to_owned(),
+                json!([{
+                    "email": sa,
+                    "scopes": ["https://www.googleapis.com/auth/cloud-platform"]
+                }]),
+            );
+        }
+        if !metadata_items.is_empty() {
+            source_props.insert("metadata".to_owned(), json!({ "items": metadata_items }));
+        }
+        source_props.insert("labels".to_owned(), json!(labels));
+
+        Ok(json!({
+            "count": names.len(),
+            "minCount": names.len(),
+            "perInstanceProperties": Value::Object(per_instance),
+            "sourceInstanceProperties": Value::Object(source_props),
+        }))
+    }
+
+    fn resolve_access_token(&self) -> Result<String, String> {
+        if let Some(token) = self
+            .config
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return Ok(token.to_owned());
+        }
+        if let Ok(endpoint) = HttpEndpoint::parse(GCE_METADATA_TOKEN_ENDPOINT)
+            && let Ok((200, body)) = http_client::request_with_headers_and_ca(
+                &endpoint,
+                None,
+                &[("Metadata-Flavor", "Google")],
+                "GET",
+                GCE_METADATA_TOKEN_PATH,
+                None,
+                GCE_METADATA_TIMEOUT,
+                None,
+            )
+            && let Ok(parsed) = serde_json::from_slice::<Value>(&body)
+            && let Some(tok) = parsed["access_token"].as_str().filter(|v| !v.is_empty())
+        {
+            return Ok(tok.to_owned());
+        }
+        let output = Command::new("gcloud")
+            .args(["auth", "print-access-token"])
+            .output()
+            .map_err(|err| {
+                format!("failed to fetch GCE access token via metadata/gcloud: {err}")
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "failed to fetch GCE access token: {}",
+                stderr.trim()
+            ));
+        }
+        let tok = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if tok.is_empty() {
+            return Err("empty GCE access token returned by gcloud".to_owned());
+        }
+        Ok(tok)
+    }
+
+    fn bulk_insert_role_group(
+        &self,
+        endpoint: &HttpEndpoint,
+        token: &str,
+        names: &[String],
+        role: ScaleUpRole,
+    ) -> Result<Vec<CloudWorkerInstance>, String> {
+        let attempts = self.provision_attempts(role);
+        let mut last_error = String::new();
+        for (idx, attempt) in attempts.iter().enumerate() {
+            let payload = self.build_bulk_insert_payload(names, attempt)?;
+            let encoded = serde_json::to_vec(&payload)
+                .map_err(|err| format!("encode bulkInsert payload: {err}"))?;
+            let path = format!(
+                "/compute/v1/projects/{}/zones/{}/instances/bulkInsert",
+                self.config.project, attempt.zone
+            );
+            let (status, resp_body) = http_client::request(
+                endpoint,
+                Some(token),
+                "POST",
+                &path,
+                Some(&encoded),
+                GCE_API_TIMEOUT,
+            )?;
+            if (200..=299).contains(&status) {
+                let created_at = unix_now_ms();
+                return Ok(names
+                    .iter()
+                    .map(|name| CloudWorkerInstance {
+                        name: name.clone(),
+                        zone: attempt.zone.clone(),
+                        machine_type: attempt.machine_type.clone(),
+                        spot: attempt.spot,
+                        created_unix_ms: created_at,
+                    })
+                    .collect());
+            }
+            let body_text = String::from_utf8_lossy(&resp_body).trim().to_owned();
+            let err_msg = format!(
+                "GCE bulkInsert in zone {} ({}, spot={}) returned HTTP {status}: {body_text}",
+                attempt.zone, attempt.machine_type, attempt.spot
+            );
+            let has_more = idx + 1 < attempts.len();
+            if has_more && is_gce_stockout_error(&body_text) {
+                last_error = err_msg;
+                continue;
+            }
+            return Err(err_msg);
+        }
+        Err(if last_error.is_empty() {
+            "no GCE bulkInsert attempts configured".to_owned()
+        } else {
+            last_error
+        })
+    }
+
     /// Executes creation with automatic Spot stockout fallback using an injectable runner.
     ///
     /// # Errors
@@ -1444,6 +1822,62 @@ impl CloudWorkerDriver for GceWorkerDriver {
         })
     }
 
+    fn create_instances_batch_dyn(
+        &self,
+        requests: &[(String, ScaleUpRole)],
+    ) -> Result<Vec<CloudWorkerInstance>, String> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.config.use_bulk_insert {
+            return default_create_instances_batch(self, requests);
+        }
+        let api_base = self
+            .config
+            .compute_api_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let endpoint = HttpEndpoint::parse(api_base.unwrap_or(DEFAULT_GCE_API_BASE))?;
+        let token = match self.resolve_access_token() {
+            Ok(tok) => tok,
+            Err(err) => {
+                if api_base.is_some() {
+                    return Err(err);
+                }
+                // Local dev environment without ADC/metadata: fall back to concurrent gcloud CLI.
+                return default_create_instances_batch(self, requests);
+            }
+        };
+
+        let mut seed_names = Vec::new();
+        let mut burst_names = Vec::new();
+        for (name, role) in requests {
+            match role {
+                ScaleUpRole::Seed => seed_names.push(name.clone()),
+                ScaleUpRole::Burst => burst_names.push(name.clone()),
+            }
+        }
+        let mut created = Vec::with_capacity(requests.len());
+        if !seed_names.is_empty() {
+            created.extend(self.bulk_insert_role_group(
+                &endpoint,
+                &token,
+                &seed_names,
+                ScaleUpRole::Seed,
+            )?);
+        }
+        if !burst_names.is_empty() {
+            created.extend(self.bulk_insert_role_group(
+                &endpoint,
+                &token,
+                &burst_names,
+                ScaleUpRole::Burst,
+            )?);
+        }
+        Ok(created)
+    }
+
     fn delete_instance(&self, name: &str) -> Result<(), String> {
         // Resolve the actual zone when fallback zones are configured.
         let target_zone = if self.config.fallback_zones.is_empty() {
@@ -1465,6 +1899,33 @@ impl CloudWorkerDriver for GceWorkerDriver {
         }
         Ok(())
     }
+}
+
+fn default_create_instances_batch<D: CloudWorkerDriver + ?Sized>(
+    driver: &D,
+    requests: &[(String, ScaleUpRole)],
+) -> Result<Vec<CloudWorkerInstance>, String> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    if requests.len() == 1 {
+        let (name, role) = &requests[0];
+        return Ok(vec![driver.create_instance_with_role(name, *role)?]);
+    }
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(requests.len());
+        for (name, role) in requests {
+            handles.push(scope.spawn(move || driver.create_instance_with_role(name, *role)));
+        }
+        let mut created = Vec::with_capacity(requests.len());
+        for handle in handles {
+            let instance = handle
+                .join()
+                .map_err(|_| "concurrent worker provisioning thread panicked".to_owned())??;
+            created.push(instance);
+        }
+        Ok(created)
+    })
 }
 
 /// Fixed bare-metal / Hetzner / on-premises worker pool driver.
@@ -1924,6 +2385,7 @@ mod tests {
             boot_disk_size_gb: Some(50),
             boot_disk_type: Some("hyperdisk-balanced".to_owned()),
             metadata,
+            ..GceWorkerConfig::default()
         })
         .expect("valid Intel config");
 
@@ -1990,5 +2452,125 @@ mod tests {
                 "expected AMD/ARM rejection message for {bad}, got {err}"
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gce_bulk_insert_scales_six_vms_in_one_call_and_falls_back_on_zone_stockout() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gce api");
+        let addr = listener.local_addr().expect("mock addr");
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&call_count);
+
+        let server = std::thread::spawn(move || {
+            let mut recorded_paths = Vec::new();
+            let mut recorded_counts = Vec::new();
+            let mut recorded_nested = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut buf).expect("read");
+                    assert!(n > 0);
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + 4 + content_len {
+                    let n = sock.read(&mut buf).expect("read body");
+                    assert!(n > 0);
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_owned();
+                let body: Value =
+                    serde_json::from_slice(&raw[header_end + 4..header_end + 4 + content_len])
+                        .expect("bulkInsert JSON");
+                recorded_paths.push(path);
+                recorded_counts.push(body["count"].as_u64().unwrap_or(0));
+                recorded_nested.push(
+                    body["sourceInstanceProperties"]["advancedMachineFeatures"]
+                        ["enableNestedVirtualization"]
+                        .as_bool()
+                        .unwrap_or(false),
+                );
+                let seq = calls_clone.fetch_add(1, Ordering::SeqCst);
+                if seq == 0 {
+                    let err_body = r#"{"error":{"code":503,"message":"ZONE_RESOURCE_POOL_EXHAUSTED in us-central1-a"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).expect("write 503");
+                } else {
+                    let ok_body = r#"{"name":"op-bulk-123","status":"RUNNING"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                        ok_body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).expect("write 200");
+                }
+            }
+            (recorded_paths, recorded_counts, recorded_nested)
+        });
+
+        let driver = GceWorkerDriver::new(GceWorkerConfig {
+            project: "mabox-prod".to_owned(),
+            zone: "us-central1-a".to_owned(),
+            fallback_zones: vec!["us-central1-b".to_owned()],
+            machine_type: "n4-highcpu-8".to_owned(),
+            spot: true,
+            use_bulk_insert: true,
+            no_external_ip: true,
+            compute_api_base: Some(format!("http://{addr}")),
+            access_token: Some("ya29.test-token".to_owned()),
+            ..GceWorkerConfig::default()
+        })
+        .expect("valid driver");
+
+        let batch: Vec<(String, ScaleUpRole)> = (0..6)
+            .map(|i| (format!("mabox-worker-burst-999-{i}"), ScaleUpRole::Burst))
+            .collect();
+        let created = driver
+            .create_instances_batch_dyn(&batch)
+            .expect("bulkInsert succeeds on fallback zone");
+        assert_eq!(created.len(), 6);
+        assert!(created.iter().all(|c| c.zone == "us-central1-b"));
+        assert!(created.iter().all(|c| c.machine_type == "n4-highcpu-8"));
+        assert!(created.iter().all(|c| c.spot));
+        assert_eq!(call_count.load(Ordering::SeqCst), 2);
+
+        let (paths, counts, nested) = server.join().expect("server join");
+        assert_eq!(
+            paths[0],
+            "/compute/v1/projects/mabox-prod/zones/us-central1-a/instances/bulkInsert"
+        );
+        assert_eq!(
+            paths[1],
+            "/compute/v1/projects/mabox-prod/zones/us-central1-b/instances/bulkInsert"
+        );
+        assert_eq!(counts, vec![6, 6]);
+        assert_eq!(nested, vec![true, true]);
     }
 }

@@ -2,6 +2,7 @@
 //! injection proxy, TCP-to-Firecracker-`vsock` ingress forwarder, multiplexed
 //! worker reverse tunnels, and pool-local edge ingress proxy.
 
+pub mod edge_agent;
 pub mod edge_proxy;
 pub mod ingress_tunnel;
 pub mod preview_token;
@@ -43,6 +44,9 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+
+/// Default Firecracker `vsock` port used for the `mabox-guest-agent` RPC server.
+pub const GUEST_AGENT_VSOCK_PORT: u32 = 1024;
 
 /// Default Firecracker `vsock` port used for multiplexed guest ingress connections.
 pub const MULTIPLEXED_INGRESS_VSOCK_PORT: u32 = 1026;

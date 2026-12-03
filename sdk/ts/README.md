@@ -4,12 +4,15 @@ Zero-dependency TypeScript SDK for **mabox** Firecracker microVMs — combining 
 
 ## Quickstart
 
+Start a local cloud-parity dev server on macOS, Windows, or Linux with
+`mabox dev` (defaults to `http://127.0.0.1:8080`), or set `MABOX_ENDPOINT` and
+`MABOX_CONTROL_API_TOKEN` for a cloud cluster:
+
 ```ts
 import { Sandbox, Mount, Secret, allowHosts } from "@mabox/sdk";
 
 await using sb = await Sandbox.create({
-  endpoint: "http://127.0.0.1:8080",
-  token: process.env.MABOX_CONTROL_API_TOKEN,
+  // Defaults to process.env.MABOX_ENDPOINT ?? "http://127.0.0.1:8080"
   profile: "coding-agent",
   network: allowHosts(["api.github.com", "pypi.org"]),
   secrets: {

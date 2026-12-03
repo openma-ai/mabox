@@ -8,8 +8,12 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::io::BufReader;
+use std::io::{self, BufRead, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -18,11 +22,15 @@ use mabox_control::{
     DesiredState, ExecOperationRef, ExecRecord, ExecRequest as ControlExecRequest, FileStore,
     IdempotencyKey, LsmStore, NodeCommand, NodeCommandKind, NodeEvent, NodeExecResult, NodeId,
     NodeSpec, OperationKind, OperationRef, PersistedExecRequest, PersistedExecResult,
-    PersistedOperation, PersistedSandbox, SandboxKey, SandboxPolicy, SandboxRecord, StoreError,
+    PersistedOperation, PersistedSandbox, ProfileCatalog, SandboxKey, SandboxPolicy, SandboxRecord,
+    SqliteStore, StoreError,
 };
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_node::{
-    ExecRequest, FirecrackerRuntime, FirecrackerRuntimeConfig, LoopbackNode, NodeAgent,
+    AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig, ExecRequest,
+    FirecrackerRuntime, FirecrackerRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig,
+    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent,
+    RuntimeBackendKind, RuntimeSelection, WslRuntime, WslRuntimeConfig, probe_host_runtime_report,
     require_firecracker_host,
 };
 use serde::{Deserialize, Serialize};
@@ -36,6 +44,8 @@ enum Request {
         tenant: String,
         sandbox: String,
         spec: NodeSpec,
+        #[serde(default)]
+        policy: SandboxPolicy,
         idempotency_key: String,
         now_unix_ms: u64,
     },
@@ -116,6 +126,7 @@ struct Response {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DaemonStoreKind {
+    Sqlite,
     Lsm,
     File,
 }
@@ -124,128 +135,104 @@ impl DaemonStoreKind {
     fn from_env(raw: Option<&str>, state_dir: &Path) -> Result<Self, String> {
         match raw.map(str::trim).filter(|value| !value.is_empty()) {
             Some(value)
+                if value.eq_ignore_ascii_case("sqlite")
+                    || value.eq_ignore_ascii_case("sqlite3") =>
+            {
+                Ok(Self::Sqlite)
+            }
+            Some(value)
                 if value.eq_ignore_ascii_case("lsm") || value.eq_ignore_ascii_case("rocksdb") =>
             {
                 Ok(Self::Lsm)
             }
             Some(value) if value.eq_ignore_ascii_case("file") => Ok(Self::File),
             Some(value) => Err(format!(
-                "unsupported MABOX_DAEMON_STORE={value}; use lsm (or rocksdb) or file"
+                "unsupported MABOX_DAEMON_STORE={value}; use sqlite, lsm (or rocksdb), or file"
             )),
             None => {
                 let legacy_file = state_dir.join("control-state.json");
                 let lsm_dir = state_dir.join("control.lsm");
-                if legacy_file.exists() && !lsm_dir.exists() {
+                let sqlite_db = state_dir.join("control.db");
+                if legacy_file.exists() && !lsm_dir.exists() && !sqlite_db.exists() {
                     Ok(Self::File)
-                } else {
+                } else if lsm_dir.exists() && !sqlite_db.exists() {
                     Ok(Self::Lsm)
+                } else {
+                    Ok(Self::Sqlite)
                 }
             }
         }
     }
 }
 
-enum DaemonStore {
-    Lsm(LsmStore),
-    File(FileStore),
+struct DaemonStore {
+    kind: DaemonStoreKind,
+    inner: Box<dyn ControlStore>,
 }
 
 impl DaemonStore {
     fn open(state_dir: &Path, kind: DaemonStoreKind) -> Result<Self, StoreError> {
-        match kind {
-            DaemonStoreKind::Lsm => Ok(Self::Lsm(LsmStore::open(state_dir.join("control.lsm"))?)),
-            DaemonStoreKind::File => Ok(Self::File(FileStore::new(
-                state_dir.join("control-state.json"),
-            ))),
-        }
+        let inner: Box<dyn ControlStore> = match kind {
+            DaemonStoreKind::Sqlite => Box::new(SqliteStore::open(state_dir.join("control.db"))?),
+            DaemonStoreKind::Lsm => Box::new(LsmStore::open(state_dir.join("control.lsm"))?),
+            DaemonStoreKind::File => Box::new(FileStore::new(state_dir.join("control-state.json"))),
+        };
+        Ok(Self { kind, inner })
     }
 
     const fn kind(&self) -> DaemonStoreKind {
-        match self {
-            Self::Lsm(_) => DaemonStoreKind::Lsm,
-            Self::File(_) => DaemonStoreKind::File,
-        }
+        self.kind
     }
 }
 
 impl ControlStore for DaemonStore {
     fn load(&self) -> Result<ControlState, StoreError> {
-        match self {
-            Self::Lsm(store) => store.load(),
-            Self::File(store) => store.load(),
-        }
+        self.inner.load()
     }
 
     fn save(&mut self, state: &ControlState) -> Result<(), StoreError> {
-        match self {
-            Self::Lsm(store) => store.save(state),
-            Self::File(store) => store.save(state),
-        }
+        self.inner.save(state)
     }
 
     fn commit(&mut self, before: &ControlState, after: &ControlState) -> Result<(), StoreError> {
-        match self {
-            Self::Lsm(store) => store.commit(before, after),
-            Self::File(store) => store.commit(before, after),
-        }
+        self.inner.commit(before, after)
     }
 
     fn get_sandbox(&self, key: &SandboxKey) -> Result<Option<PersistedSandbox>, StoreError> {
-        match self {
-            Self::Lsm(store) => store.get_sandbox(key),
-            Self::File(store) => store.get_sandbox(key),
-        }
+        self.inner.get_sandbox(key)
     }
 
     fn autopause_due(&self, now_unix_ms: u64) -> Result<Vec<PersistedSandbox>, StoreError> {
-        match self {
-            Self::Lsm(store) => store.autopause_due(now_unix_ms),
-            Self::File(store) => store.autopause_due(now_unix_ms),
-        }
+        self.inner.autopause_due(now_unix_ms)
     }
 
     fn audit_events(&self) -> Result<Vec<AuditEvent>, StoreError> {
-        match self {
-            Self::Lsm(store) => store.audit_events(),
-            Self::File(store) => store.audit_events(),
-        }
+        self.inner.audit_events()
     }
 
     fn pending_node_commands(
         &self,
         node: &NodeId,
     ) -> Result<Vec<(PersistedOperation, PersistedSandbox)>, StoreError> {
-        match self {
-            Self::Lsm(store) => store.pending_node_commands(node),
-            Self::File(store) => store.pending_node_commands(node),
-        }
+        self.inner.pending_node_commands(node)
     }
 
     fn pending_node_execs(
         &self,
         node: &NodeId,
     ) -> Result<Vec<(PersistedOperation, PersistedSandbox, PersistedExecRequest)>, StoreError> {
-        match self {
-            Self::Lsm(store) => store.pending_node_execs(node),
-            Self::File(store) => store.pending_node_execs(node),
-        }
+        self.inner.pending_node_execs(node)
     }
 
     fn get_operation(
         &self,
         operation_id: &str,
     ) -> Result<Option<(PersistedOperation, Option<PersistedExecResult>)>, StoreError> {
-        match self {
-            Self::Lsm(store) => store.get_operation(operation_id),
-            Self::File(store) => store.get_operation(operation_id),
-        }
+        self.inner.get_operation(operation_id)
     }
 
     fn check_ready(&self) -> Result<(), StoreError> {
-        match self {
-            Self::Lsm(store) => store.check_ready(),
-            Self::File(store) => store.check_ready(),
-        }
+        self.inner.check_ready()
     }
 
     fn try_record_audit(
@@ -258,26 +245,15 @@ impl ControlStore for DaemonStore {
         operation_id: Option<&str>,
         details: &Value,
     ) -> Result<Option<AuditEvent>, ControlError> {
-        match self {
-            Self::Lsm(store) => store.try_record_audit(
-                tenant,
-                sandbox,
-                action,
-                actor,
-                at_unix_ms,
-                operation_id,
-                details,
-            ),
-            Self::File(store) => store.try_record_audit(
-                tenant,
-                sandbox,
-                action,
-                actor,
-                at_unix_ms,
-                operation_id,
-                details,
-            ),
-        }
+        self.inner.try_record_audit(
+            tenant,
+            sandbox,
+            action,
+            actor,
+            at_unix_ms,
+            operation_id,
+            details,
+        )
     }
 
     fn try_create_with_policy(
@@ -285,10 +261,7 @@ impl ControlStore for DaemonStore {
         request: &CreateRequest,
         policy: &SandboxPolicy,
     ) -> Result<Option<OperationRef>, ControlError> {
-        match self {
-            Self::Lsm(store) => store.try_create_with_policy(request, policy),
-            Self::File(store) => store.try_create_with_policy(request, policy),
-        }
+        self.inner.try_create_with_policy(request, policy)
     }
 
     fn try_heartbeat(
@@ -298,14 +271,8 @@ impl ControlStore for DaemonStore {
         capacity_memory_mib: u64,
         now_unix_ms: u64,
     ) -> Result<Option<()>, ControlError> {
-        match self {
-            Self::Lsm(store) => {
-                store.try_heartbeat(node, capacity_cpu, capacity_memory_mib, now_unix_ms)
-            }
-            Self::File(store) => {
-                store.try_heartbeat(node, capacity_cpu, capacity_memory_mib, now_unix_ms)
-            }
-        }
+        self.inner
+            .try_heartbeat(node, capacity_cpu, capacity_memory_mib, now_unix_ms)
     }
 
     fn try_exec(
@@ -315,10 +282,8 @@ impl ControlStore for DaemonStore {
         idempotency_key: &IdempotencyKey,
         request: &ControlExecRequest,
     ) -> Result<Option<ExecOperationRef>, ControlError> {
-        match self {
-            Self::Lsm(store) => store.try_exec(key, expected_revision, idempotency_key, request),
-            Self::File(store) => store.try_exec(key, expected_revision, idempotency_key, request),
-        }
+        self.inner
+            .try_exec(key, expected_revision, idempotency_key, request)
     }
 
     fn try_apply_node_exec_result(
@@ -326,17 +291,11 @@ impl ControlStore for DaemonStore {
         key: &SandboxKey,
         result: &NodeExecResult,
     ) -> Result<Option<ExecRecord>, ControlError> {
-        match self {
-            Self::Lsm(store) => store.try_apply_node_exec_result(key, result),
-            Self::File(store) => store.try_apply_node_exec_result(key, result),
-        }
+        self.inner.try_apply_node_exec_result(key, result)
     }
 
     fn try_reconcile_node_restart(&mut self, node: &NodeId) -> Result<Option<u64>, ControlError> {
-        match self {
-            Self::Lsm(store) => store.try_reconcile_node_restart(node),
-            Self::File(store) => store.try_reconcile_node_restart(node),
-        }
+        self.inner.try_reconcile_node_restart(node)
     }
 
     fn try_assign_node(
@@ -346,14 +305,8 @@ impl ControlStore for DaemonStore {
         expected_revision: u64,
         idempotency_key: &IdempotencyKey,
     ) -> Result<Option<NodeCommand>, ControlError> {
-        match self {
-            Self::Lsm(store) => {
-                store.try_assign_node(key, node, expected_revision, idempotency_key)
-            }
-            Self::File(store) => {
-                store.try_assign_node(key, node, expected_revision, idempotency_key)
-            }
-        }
+        self.inner
+            .try_assign_node(key, node, expected_revision, idempotency_key)
     }
 
     fn try_apply_node_event(
@@ -361,10 +314,7 @@ impl ControlStore for DaemonStore {
         key: &SandboxKey,
         event: &NodeEvent,
     ) -> Result<Option<SandboxRecord>, ControlError> {
-        match self {
-            Self::Lsm(store) => store.try_apply_node_event(key, event),
-            Self::File(store) => store.try_apply_node_event(key, event),
-        }
+        self.inner.try_apply_node_event(key, event)
     }
 
     fn try_request_node_command(
@@ -376,24 +326,14 @@ impl ControlStore for DaemonStore {
         desired: DesiredState,
         command_kind: &NodeCommandKind,
     ) -> Result<Option<OperationRef>, ControlError> {
-        match self {
-            Self::Lsm(store) => store.try_request_node_command(
-                key,
-                expected_revision,
-                idempotency_key,
-                kind,
-                desired,
-                command_kind,
-            ),
-            Self::File(store) => store.try_request_node_command(
-                key,
-                expected_revision,
-                idempotency_key,
-                kind,
-                desired,
-                command_kind,
-            ),
-        }
+        self.inner.try_request_node_command(
+            key,
+            expected_revision,
+            idempotency_key,
+            kind,
+            desired,
+            command_kind,
+        )
     }
 
     fn try_renew_lease(
@@ -403,14 +343,8 @@ impl ControlStore for DaemonStore {
         extension_ms: u64,
         now_unix_ms: u64,
     ) -> Result<Option<SandboxRecord>, ControlError> {
-        match self {
-            Self::Lsm(store) => {
-                store.try_renew_lease(key, expected_revision, extension_ms, now_unix_ms)
-            }
-            Self::File(store) => {
-                store.try_renew_lease(key, expected_revision, extension_ms, now_unix_ms)
-            }
-        }
+        self.inner
+            .try_renew_lease(key, expected_revision, extension_ms, now_unix_ms)
     }
 
     fn try_fork(
@@ -420,43 +354,131 @@ impl ControlStore for DaemonStore {
         idempotency_key: &IdempotencyKey,
         now_unix_ms: u64,
     ) -> Result<Option<OperationRef>, ControlError> {
-        match self {
-            Self::Lsm(store) => store.try_fork(source, child, idempotency_key, now_unix_ms),
-            Self::File(store) => store.try_fork(source, child, idempotency_key, now_unix_ms),
-        }
+        self.inner
+            .try_fork(source, child, idempotency_key, now_unix_ms)
     }
 }
 
 struct Daemon {
     control: ControlPlane<DaemonStore>,
-    node: LoopbackNode<FirecrackerRuntime>,
+    node: LoopbackNode<ManagedRuntime>,
     node_id: NodeId,
 }
 
 impl Daemon {
+    #[allow(clippy::too_many_lines)]
     fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
-        let capabilities = require_firecracker_host()?;
-        eprintln!(
-            "mabox-daemon ready kvm={} vsock={} tun={}",
-            capabilities.kvm, capabilities.vsock, capabilities.tun
-        );
+        let cloud_only = env::var("MABOX_CLOUD_ONLY")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+            || env::var("MABOX_PROFILE").is_ok_and(|value| value.eq_ignore_ascii_case("cloud"));
+        let requested_runtime = match env::var("MABOX_RUNTIME").ok().as_deref() {
+            Some(raw) if !raw.trim().is_empty() => RuntimeSelection::parse(Some(raw))
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+            _ => RuntimeSelection::Firecracker,
+        };
+        let host_report = probe_host_runtime_report();
+        let backend_kind = requested_runtime
+            .resolve(&host_report, cloud_only)
+            .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
         let state_dir = env::var_os("MABOX_STATE_DIR")
             .map_or_else(|| PathBuf::from("/var/lib/mabox"), PathBuf::from);
         fs::create_dir_all(&state_dir)?;
-        let firecracker_bin = required_path("MABOX_FIRECRACKER_BIN")?;
-        let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
         let node_id =
             NodeId::new(env::var("MABOX_NODE_ID").unwrap_or_else(|_| "single-node".to_owned()))?;
         let store_kind =
             DaemonStoreKind::from_env(env::var("MABOX_DAEMON_STORE").ok().as_deref(), &state_dir)?;
         let store = DaemonStore::open(&state_dir, store_kind)?;
+        let profiles = ProfileCatalog::from_env()?;
+        let runtime = match backend_kind {
+            RuntimeBackendKind::Firecracker => {
+                let capabilities = require_firecracker_host()?;
+                eprintln!(
+                    "mabox-daemon ready runtime=firecracker kvm={} vsock={} tun={}",
+                    capabilities.kvm, capabilities.vsock, capabilities.tun
+                );
+                let firecracker_bin = required_path("MABOX_FIRECRACKER_BIN")?;
+                let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
+                let mut config =
+                    FirecrackerRuntimeConfig::new(firecracker_bin, kernel_image, &state_dir);
+                config.incremental_snapshots = parse_bool_env_default(
+                    env::var("MABOX_INCREMENTAL_SNAPSHOTS").ok().as_deref(),
+                    true,
+                );
+                config.evict_on_pause =
+                    parse_bool_env_default(env::var("MABOX_EVICT_ON_PAUSE").ok().as_deref(), false);
+                config.uffd_lazy_memory = parse_bool_env_default(
+                    env::var("MABOX_UFFD_LAZY_MEMORY").ok().as_deref(),
+                    true,
+                );
+                config.chunked_lazy_memory = parse_bool_env_default(
+                    env::var("MABOX_CHUNKED_LAZY_MEMORY").ok().as_deref(),
+                    true,
+                );
+                config.profiles = profiles;
+                ManagedRuntime::Firecracker(Box::new(FirecrackerRuntime::new(config)))
+            }
+            RuntimeBackendKind::AppleVz => {
+                let kernel = host_report.apple_vz.kernel_path.clone().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "apple-vz kernel image missing; run `mabox init`",
+                    )
+                })?;
+                let rootfs = host_report.apple_vz.rootfs_path.clone().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "apple-vz rootfs image missing; run `mabox init`",
+                    )
+                })?;
+                let mut cfg = AppleVzRuntimeConfig::new(state_dir.join("vz"), kernel, rootfs);
+                cfg.profiles = profiles.clone();
+                eprintln!(
+                    "mabox-daemon ready runtime=apple-vz save_restore={}",
+                    host_report.apple_vz.save_restore_supported
+                );
+                ManagedRuntime::AppleVz(Box::new(AppleVzRuntime::new(cfg)))
+            }
+            RuntimeBackendKind::LinuxNamespace => {
+                let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "linux-ns rootfs directory missing; run `mabox init`",
+                    )
+                })?;
+                let cfg = LinuxNamespaceConfig::new(state_dir.join("linux-ns"), rootfs);
+                eprintln!("mabox-daemon ready runtime=linux-ns");
+                ManagedRuntime::LinuxNamespace(Box::new(LinuxNamespaceRuntime::new(cfg)))
+            }
+            RuntimeBackendKind::Wsl => {
+                let cfg = WslRuntimeConfig::new(state_dir.join("wsl"));
+                eprintln!("mabox-daemon ready runtime=wsl");
+                ManagedRuntime::Wsl(Box::new(WslRuntime::new(cfg)))
+            }
+            RuntimeBackendKind::Container => {
+                let engine_bin = host_report
+                    .container
+                    .binary
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("docker"));
+                let mut config = ContainerRuntimeConfig::new(engine_bin, &state_dir)
+                    .with_node_id(node_id.to_string());
+                config.profiles = profiles;
+                eprintln!(
+                    "mabox-daemon ready runtime=container engine={} default_image={}",
+                    config.engine_bin.display(),
+                    config.default_image
+                );
+                ManagedRuntime::Container(Box::new(ContainerRuntime::new(config)))
+            }
+            RuntimeBackendKind::InMemory => {
+                eprintln!("mabox-daemon ready runtime=in-memory");
+                ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+                    InMemoryRuntimeConfig::default(),
+                )))
+            }
+        };
         eprintln!("mabox-daemon control store={:?}", store.kind());
-        let runtime = FirecrackerRuntime::new(FirecrackerRuntimeConfig::new(
-            firecracker_bin,
-            kernel_image,
-            &state_dir,
-        ));
-        runtime.cleanup_orphaned_processes()?;
+        let _ = runtime.cleanup_orphans()?;
         let mut control = ControlPlane::new(store);
         let _ = control.reconcile_node_restart(&node_id)?;
         Ok(Self {
@@ -472,24 +494,35 @@ impl Daemon {
             Request::Health => Ok(json!({
                 "status": "ok",
                 "node_id": self.node_id.to_string(),
+                "runtime": self.node.agent().runtime().backend_kind().to_string(),
             })),
             Request::Create {
                 tenant,
                 sandbox,
                 spec,
+                policy,
                 idempotency_key,
                 now_unix_ms,
             } => {
                 let key = key(&tenant, &sandbox).map_err(display_error)?;
+                let mut effective_policy = if policy == SandboxPolicy::default() {
+                    spec.policy.clone()
+                } else {
+                    policy
+                };
+                effective_policy.ensure_secret_placeholders();
                 let result = self
                     .control
-                    .create(CreateRequest {
-                        key,
-                        spec: spec.to_spec().map_err(display_error)?,
-                        idempotency_key: IdempotencyKey::new(idempotency_key)
-                            .map_err(display_error)?,
-                        now_unix_ms,
-                    })
+                    .create_with_policy(
+                        CreateRequest {
+                            key,
+                            spec: spec.to_spec().map_err(display_error)?,
+                            idempotency_key: IdempotencyKey::new(idempotency_key)
+                                .map_err(display_error)?,
+                            now_unix_ms,
+                        },
+                        effective_policy,
+                    )
                     .map_err(display_error)?;
                 Ok(operation_json(&result))
             }
@@ -533,8 +566,9 @@ impl Daemon {
                 spec,
                 command,
             } => {
+                let policy = spec.policy.clone();
                 let spec = spec.to_spec().map_err(display_error)?;
-                self.apply_command(&tenant, &sandbox, &spec, &command)
+                self.apply_command(&tenant, &sandbox, &spec, &policy, &command)
             }
             Request::Pause {
                 tenant,
@@ -607,6 +641,7 @@ impl Daemon {
                     &child_tenant,
                     &child_sandbox,
                     &forked.sandbox.spec,
+                    &forked.sandbox.policy,
                     &command,
                 )
             }
@@ -676,7 +711,13 @@ impl Daemon {
         let command = operation
             .command
             .ok_or_else(|| "operation did not produce a node command".to_owned())?;
-        self.apply_command(tenant, sandbox, &operation.sandbox.spec, &command)
+        self.apply_command(
+            tenant,
+            sandbox,
+            &operation.sandbox.spec,
+            &operation.sandbox.policy,
+            &command,
+        )
     }
 
     fn apply_command(
@@ -684,11 +725,12 @@ impl Daemon {
         tenant: &str,
         sandbox: &str,
         spec: &SandboxSpec,
+        policy: &SandboxPolicy,
         command: &NodeCommand,
     ) -> Result<Value, String> {
         let event = self
             .node
-            .apply(command, spec)
+            .apply_with_policy(command, spec, policy)
             .map_err(|error| error.to_string())?;
         let record = self
             .control
@@ -734,6 +776,7 @@ fn serve_stdio(mut daemon: Daemon) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn serve_unix(
     mut daemon: Daemon,
     path: &std::path::Path,
@@ -751,6 +794,12 @@ fn serve_unix(
     Ok(())
 }
 
+#[cfg(not(unix))]
+fn serve_unix(_daemon: Daemon, _path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    Err("unix socket mode is only supported on Unix platforms; use `mabox dev` or `stdio`".into())
+}
+
+#[cfg(unix)]
 fn handle_stream(daemon: &mut Daemon, stream: UnixStream) -> io::Result<()> {
     let reader = BufReader::new(stream.try_clone()?);
     let mut writer = io::BufWriter::new(stream);
@@ -768,6 +817,26 @@ fn key(tenant: &str, sandbox: &str) -> Result<SandboxKey, String> {
         SandboxId::new(sandbox.to_owned()).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())
+}
+
+fn parse_bool_env_default(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value)
+            if value.eq_ignore_ascii_case("1")
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        Some(value)
+            if value.eq_ignore_ascii_case("0")
+                || value.eq_ignore_ascii_case("false")
+                || value.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        _ => default,
+    }
 }
 
 fn required_path(name: &str) -> Result<PathBuf, io::Error> {
@@ -826,7 +895,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "-h" | "--help" | "help" => {
             println!(
-                "mabox-daemon\n\n  stdio              Run the JSONL native API on stdin/stdout\n  unix [PATH]        Run the same API on a Unix socket\n\nEnvironment\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ID (default single-node)\n  MABOX_DAEMON_STORE (default lsm, or file if legacy control-state.json exists; accepts lsm, rocksdb, file)"
+                "mabox-daemon\n\n  stdio              Run the JSONL native API on stdin/stdout\n  unix [PATH]        Run the same API on a Unix socket\n\nEnvironment\n  MABOX_RUNTIME (default firecracker; local non-cloud mode also accepts auto, apple-vz, linux-ns, wsl, container, in-memory)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ID (default single-node)\n  MABOX_DAEMON_STORE (default sqlite, preserving existing control.lsm or legacy control-state.json; accepts sqlite, lsm, rocksdb, file)\n  MABOX_UFFD_LAZY_MEMORY (default true)\n  MABOX_INCREMENTAL_SNAPSHOTS (default true)"
             );
             Ok(())
         }
@@ -865,11 +934,15 @@ mod tests {
     }
 
     #[test]
-    fn daemon_store_kind_selects_lsm_by_default_and_preserves_legacy_file_upgrade() {
+    fn daemon_store_kind_selects_sqlite_by_default_and_preserves_existing_stores() {
         let fresh = TempDir::new("fresh");
         assert_eq!(
-            DaemonStoreKind::from_env(None, &fresh.0).expect("default lsm"),
-            DaemonStoreKind::Lsm
+            DaemonStoreKind::from_env(None, &fresh.0).expect("default sqlite"),
+            DaemonStoreKind::Sqlite
+        );
+        assert_eq!(
+            DaemonStoreKind::from_env(Some("sqlite3"), &fresh.0).expect("sqlite3 alias"),
+            DaemonStoreKind::Sqlite
         );
         assert_eq!(
             DaemonStoreKind::from_env(Some("rocksdb"), &fresh.0).expect("rocksdb alias"),
@@ -879,7 +952,7 @@ mod tests {
             DaemonStoreKind::from_env(Some("file"), &fresh.0).expect("explicit file"),
             DaemonStoreKind::File
         );
-        assert!(DaemonStoreKind::from_env(Some("sqlite"), &fresh.0).is_err());
+        assert!(DaemonStoreKind::from_env(Some("mysql"), &fresh.0).is_err());
 
         // Legacy state directory with control-state.json keeps using FileStore unless overridden.
         let legacy = TempDir::new("legacy");
@@ -889,14 +962,26 @@ mod tests {
             DaemonStoreKind::File
         );
         assert_eq!(
-            DaemonStoreKind::from_env(Some("lsm"), &legacy.0).expect("explicit lsm override"),
+            DaemonStoreKind::from_env(Some("sqlite"), &legacy.0).expect("explicit sqlite override"),
+            DaemonStoreKind::Sqlite
+        );
+
+        // Existing control.lsm directory keeps using LsmStore unless overridden.
+        let existing_lsm = TempDir::new("existing-lsm");
+        fs::create_dir_all(existing_lsm.0.join("control.lsm")).expect("create lsm dir");
+        assert_eq!(
+            DaemonStoreKind::from_env(None, &existing_lsm.0).expect("existing lsm"),
             DaemonStoreKind::Lsm
         );
     }
 
     #[test]
-    fn daemon_store_round_trips_both_lsm_and_file_backends() {
-        for kind in [DaemonStoreKind::Lsm, DaemonStoreKind::File] {
+    fn daemon_store_round_trips_sqlite_lsm_and_file_backends() {
+        for kind in [
+            DaemonStoreKind::Sqlite,
+            DaemonStoreKind::Lsm,
+            DaemonStoreKind::File,
+        ] {
             let dir = TempDir::new(&format!("rt-{kind:?}"));
             let store = DaemonStore::open(&dir.0, kind).expect("open store");
             assert_eq!(store.kind(), kind);

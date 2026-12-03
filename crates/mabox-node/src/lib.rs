@@ -8,7 +8,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,15 +38,32 @@ use mabox_uffd::{
     DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer, UffdServerConfig,
     UffdServerHandle, UffdStatsSnapshot,
 };
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::sys::signal::{Signal, kill};
+#[cfg(unix)]
 use nix::unistd::Pid;
 use papaya::HashMap as LockFreeMap;
 
+mod container;
 mod gvisor;
+mod linux_ns;
 mod local;
+mod runtime;
+mod vz;
+mod worker;
+mod wsl;
 
+pub use container::{
+    ContainerCapabilities, ContainerEngineKind, ContainerRuntime, ContainerRuntimeConfig,
+    ContainerRuntimeError, DEFAULT_LOCAL_CONTAINER_IMAGE, probe_container_capabilities,
+};
 pub use gvisor::{GVisorRuntime, GVisorRuntimeConfig, GVisorRuntimeError};
+pub use linux_ns::{
+    LinuxNamespaceCapabilities, LinuxNamespaceConfig, LinuxNamespaceError, LinuxNamespaceRuntime,
+    discover_local_rootfs_dir, probe_linux_namespace_capabilities,
+};
 pub use local::{
     ChaosAction, ChaosReport, InMemoryRuntime, InMemoryRuntimeConfig, InMemoryRuntimeError,
     LocalScaleHarness, LocalScaleReport,
@@ -66,6 +83,26 @@ pub use mabox_proxy::{
 };
 pub use mabox_uffd::{
     UffdServerConfig as LazyUffdServerConfig, UffdStatsSnapshot as LazyUffdStatsSnapshot,
+};
+pub use runtime::{
+    ConcurrentExecHandle, FirecrackerHostReport, HostRuntimeReport, LazyMemoryReport,
+    ManagedRuntime, ManagedRuntimeError, RuntimeBackendKind, RuntimeSelection,
+    detect_local_host_memory_info, detect_local_host_memory_mib, parse_macos_vm_stat,
+    probe_host_runtime_report,
+};
+pub use vz::{
+    AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeConfig, AppleVzRuntimeError,
+    DEFAULT_VZ_BOOT_ARGS, VzExecHandle, default_local_artifacts_dir, discover_local_kernel_image,
+    discover_local_rootfs_image, probe_apple_vz_capabilities,
+};
+pub use worker::{
+    ControlTransport, DEFAULT_WORKER_SHARDS, NodeShard, ShardedWorkerConfig, WorkerDrainReport,
+    WorkerPollRequest, WorkerPollResponse, compute_worker_advertised_capacity,
+    compute_worker_physical_capacity, drain_all_shards, reclaim_across_shards, run_sharded_worker,
+    worker_shard_index,
+};
+pub use wsl::{
+    WslCapabilities, WslRuntime, WslRuntimeConfig, WslRuntimeError, probe_wsl_capabilities,
 };
 
 const LAZY_MEMORY_PROVIDER_PROTOCOL_VERSION: u64 = 1;
@@ -1542,6 +1579,29 @@ impl FirecrackerRuntime {
         })
     }
 
+    /// Returns a lock-free [`FirecrackerExecHandle`] backed by the sandbox's
+    /// pooled guest-agent vsock channel so concurrent `exec` calls run in
+    /// parallel without holding the runtime mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::NotFound`] if the sandbox is absent
+    /// or evicted.
+    pub fn exec_handle(
+        &self,
+        id: &SandboxId,
+    ) -> Result<FirecrackerExecHandle, FirecrackerRuntimeError> {
+        let record = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        Ok(FirecrackerExecHandle {
+            sandbox_id: id.clone(),
+            guest_agent: record.guest_agent.clone(),
+            proxy_env: record.proxy_env.clone(),
+        })
+    }
+
     /// Returns the underlying node-local layer store for cache inspection and GC.
     #[must_use]
     pub fn storage(&self) -> &LayerStore {
@@ -1710,8 +1770,7 @@ impl FirecrackerRuntime {
     ///
     /// Returns [`FirecrackerRuntimeError::NotFound`] if the sandbox is not
     /// running or [`FirecrackerRuntimeError::Proxy`] if the TCP listener cannot
-    /// be bound.
-    #[cfg(unix)]
+    /// be bound or the host does not support Firecracker Unix sockets.
     pub fn open_ingress(
         &self,
         id: &SandboxId,
@@ -2038,26 +2097,40 @@ impl FirecrackerRuntime {
         Ok(())
     }
 
-    fn wait_for_socket(
+    fn wait_for_session(
         &self,
         socket_path: &Path,
-    ) -> Result<std::os::unix::net::UnixStream, FirecrackerRuntimeError> {
-        let deadline = Instant::now() + self.config.startup_timeout;
-        let mut backoff = POLL_BACKOFF_INITIAL;
-        loop {
-            match std::os::unix::net::UnixStream::connect(socket_path) {
-                Ok(stream) => return Ok(stream),
-                Err(error) => {
-                    if error.kind() != io::ErrorKind::NotFound
-                        && error.kind() != io::ErrorKind::ConnectionRefused
-                    {
-                        return Err(FirecrackerRuntimeError::Io(error));
-                    }
-                    if !sleep_with_backoff(&mut backoff, deadline) {
-                        return Err(FirecrackerRuntimeError::Io(error));
+    ) -> Result<FirecrackerSession, FirecrackerRuntimeError> {
+        #[cfg(unix)]
+        {
+            let deadline = Instant::now() + self.config.startup_timeout;
+            let mut backoff = POLL_BACKOFF_INITIAL;
+            let stream = loop {
+                match std::os::unix::net::UnixStream::connect(socket_path) {
+                    Ok(stream) => break stream,
+                    Err(error) => {
+                        if error.kind() != io::ErrorKind::NotFound
+                            && error.kind() != io::ErrorKind::ConnectionRefused
+                        {
+                            return Err(FirecrackerRuntimeError::Io(error));
+                        }
+                        if !sleep_with_backoff(&mut backoff, deadline) {
+                            return Err(FirecrackerRuntimeError::Io(error));
+                        }
                     }
                 }
-            }
+            };
+            FirecrackerClient::new(socket_path)
+                .session_with_stream(stream)
+                .map_err(FirecrackerRuntimeError::Api)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket_path;
+            Err(FirecrackerRuntimeError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Firecracker Unix socket runtime requires Linux/Unix",
+            )))
         }
     }
 
@@ -2204,8 +2277,17 @@ impl FirecrackerRuntime {
         });
 
         let proxy_socket = sandbox_dir.join(format!("guest.vsock_{GUEST_EGRESS_PROXY_PORT}"));
+        #[cfg(unix)]
         let handle = EgressProxyServer::spawn_unix(&proxy_socket, proxy_policy, Some(audit))
             .map_err(FirecrackerRuntimeError::Proxy)?;
+        #[cfg(not(unix))]
+        let handle: ProxyServerHandle = {
+            let _ = (&proxy_socket, proxy_policy, audit);
+            return Err(FirecrackerRuntimeError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Firecracker vsock Unix-socket proxy requires Linux/Unix",
+            )));
+        };
         let ca_path = sandbox_dir.join("proxy-ca.pem");
         if let Err(error) = fs::write(&ca_path, handle.ca_cert_pem()) {
             let mut handle = handle;
@@ -2325,10 +2407,7 @@ impl FirecrackerRuntime {
         spec: &SandboxSpec,
         settings: &EffectiveVmSettings,
     ) -> Result<FirecrackerSession, FirecrackerRuntimeError> {
-        let stream = self.wait_for_socket(socket_path)?;
-        let mut session = FirecrackerClient::new(socket_path)
-            .session_with_stream(stream)
-            .map_err(FirecrackerRuntimeError::Api)?;
+        let mut session = self.wait_for_session(socket_path)?;
         session
             .put_boot_source(&BootSource {
                 kernel_image_path: absolutize_path(&settings.kernel_image)
@@ -2623,12 +2702,12 @@ impl RuntimeControl for FirecrackerRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        self.sandboxes
+        let record = self
+            .sandboxes
             .get_mut(id)
-            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
-            .session
-            .pause()
-            .map_err(FirecrackerRuntimeError::Api)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        record.guest_agent.clear_pool();
+        record.session.pause().map_err(FirecrackerRuntimeError::Api)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3063,10 +3142,7 @@ impl RuntimeControl for FirecrackerRuntime {
             absolutize_path(&memory_backend_path).map_err(FirecrackerRuntimeError::Io)?;
         let abs_vsock_path = absolutize_path(&vsock_path).map_err(FirecrackerRuntimeError::Io)?;
         let restore_started_at = Instant::now();
-        let restore_result = self.wait_for_socket(&socket_path).and_then(|stream| {
-            let mut session = FirecrackerClient::new(&socket_path)
-                .session_with_stream(stream)
-                .map_err(FirecrackerRuntimeError::Api)?;
+        let restore_result = self.wait_for_session(&socket_path).and_then(|mut session| {
             session
                 .load_snapshot(&SnapshotLoad {
                     snapshot_path: abs_snapshot_path.display().to_string(),
@@ -3539,6 +3615,7 @@ fn remove_dir_all_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn raw_pid(pid: u32) -> Option<Pid> {
     i32::try_from(pid)
         .ok()
@@ -3546,6 +3623,7 @@ fn raw_pid(pid: u32) -> Option<Pid> {
         .map(Pid::from_raw)
 }
 
+#[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     let Some(pid) = raw_pid(pid) else {
         return false;
@@ -3554,6 +3632,11 @@ fn process_alive(pid: u32) -> bool {
         Ok(()) | Err(Errno::EPERM) => true,
         Err(_) => false,
     }
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    false
 }
 
 fn comm_or_cmdline_is_firecracker(comm: Option<&str>, cmdline: Option<&[u8]>) -> bool {
@@ -3609,6 +3692,7 @@ fn sleep_with_backoff(backoff: &mut Duration, deadline: Instant) -> bool {
     true
 }
 
+#[cfg(unix)]
 fn terminate_process(pid: u32) {
     let Some(nix_pid) = raw_pid(pid) else {
         return;
@@ -3639,6 +3723,9 @@ fn terminate_process(pid: u32) {
     }
 }
 
+#[cfg(not(unix))]
+fn terminate_process(_pid: u32) {}
+
 fn unix_now_ms() -> u64 {
     u64::try_from(
         SystemTime::now()
@@ -3658,12 +3745,63 @@ fn add_duration_ms(now_unix_ms: u64, duration: Duration) -> u64 {
     now_unix_ms.saturating_add(duration_ms(duration))
 }
 
-/// Host-side client for the guest agent's Firecracker vsock endpoint.
+const DEFAULT_VSOCK_POOL_MAX_IDLE: usize = 4;
+
+/// Lock-free exec handle bound to a running [`FirecrackerRuntime`] microVM's
+/// persistent vsock connection pool so concurrent `exec` calls execute in
+/// parallel without holding the runtime mutex.
+#[derive(Clone, Debug)]
+pub struct FirecrackerExecHandle {
+    sandbox_id: SandboxId,
+    guest_agent: GuestAgentClient,
+    proxy_env: BTreeMap<String, String>,
+}
+
+impl FirecrackerExecHandle {
+    /// Executes one command over the microVM's pooled vsock guest-agent channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Guest`] when guest transport fails.
+    pub fn exec(&self, request: &ExecRequest) -> Result<GuestExecResult, FirecrackerRuntimeError> {
+        let started_at = Instant::now();
+        let mut merged_env = self.proxy_env.clone();
+        merged_env.extend(
+            request
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        let result = self
+            .guest_agent
+            .exec_with_options(
+                request.request_id,
+                request.program.clone(),
+                request.args.clone(),
+                request.cwd.clone(),
+                merged_env,
+                request.timeout_ms,
+            )
+            .map_err(FirecrackerRuntimeError::Guest);
+        emit_checkpoint_timing(
+            self.sandbox_id.as_str(),
+            &format!("exec-{}", request.request_id),
+            "guest_exec",
+            started_at.elapsed(),
+        );
+        result
+    }
+}
+
+/// Host-side client for the guest agent's Firecracker / Apple VZ vsock endpoint,
+/// backed by a bounded persistent keep-alive connection pool.
 #[derive(Clone, Debug)]
 pub struct GuestAgentClient {
     socket_path: PathBuf,
     guest_port: u32,
     timeout: Duration,
+    max_idle: usize,
+    pool: Arc<Mutex<Vec<GuestAgentConnection>>>,
 }
 
 impl GuestAgentClient {
@@ -3674,14 +3812,91 @@ impl GuestAgentClient {
             socket_path: socket_path.into(),
             guest_port,
             timeout: Duration::from_secs(5),
+            max_idle: DEFAULT_VSOCK_POOL_MAX_IDLE,
+            pool: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     /// Overrides the host-side connect and read/write timeout.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        if self.timeout != timeout {
+            self.timeout = timeout;
+            self.pool = Arc::new(Mutex::new(Vec::new()));
+        }
         self
+    }
+
+    /// Overrides the maximum number of idle keep-alive vsock connections kept
+    /// in the client's pool (`0` disables pooling).
+    #[must_use]
+    pub fn with_pool_size(mut self, max_idle: usize) -> Self {
+        self.max_idle = max_idle;
+        if max_idle == 0 {
+            self.clear_pool();
+        }
+        self
+    }
+
+    /// Closes all currently idle pooled connections (for example before pausing
+    /// or snapshotting a microVM).
+    pub fn clear_pool(&self) {
+        if let Ok(mut guard) = self.pool.lock() {
+            guard.clear();
+        }
+    }
+
+    fn checkout(&self) -> Result<(GuestAgentConnection, bool), GuestAgentError> {
+        if self.max_idle > 0
+            && let Ok(mut guard) = self.pool.lock()
+            && let Some(conn) = guard.pop()
+        {
+            return Ok((conn, true));
+        }
+        Ok((self.connect()?, false))
+    }
+
+    fn checkin(&self, connection: GuestAgentConnection) {
+        if self.max_idle == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.pool.lock()
+            && guard.len() < self.max_idle
+        {
+            guard.push(connection);
+        }
+    }
+
+    fn single_round_trip(&self, frame: &Frame) -> Result<Frame, GuestAgentError> {
+        let (mut connection, from_pool) = self.checkout()?;
+        let first_attempt = connection
+            .send_frame(frame)
+            .and_then(|()| connection.recv_frame());
+        let response = match first_attempt {
+            Ok(resp) => {
+                if resp.request_id == frame.request_id {
+                    self.checkin(connection);
+                }
+                resp
+            }
+            Err(error) if from_pool && is_retryable_pooled_error(&error) => {
+                drop(connection);
+                let mut fresh = self.connect()?;
+                fresh.send_frame(frame)?;
+                let resp = fresh.recv_frame()?;
+                if resp.request_id == frame.request_id {
+                    self.checkin(fresh);
+                }
+                resp
+            }
+            Err(error) => return Err(error),
+        };
+        if response.request_id != frame.request_id {
+            return Err(GuestAgentError::Protocol(
+                "guest-agent response request id does not match".to_owned(),
+            ));
+        }
+        Ok(response)
     }
 
     /// Executes one command through the guest-agent protocol.
@@ -3716,17 +3931,6 @@ impl GuestAgentClient {
         env: BTreeMap<String, String>,
         timeout_ms: Option<u64>,
     ) -> Result<GuestExecResult, GuestAgentError> {
-        let mut connection = self.connect()?;
-        if let Some(ms) = timeout_ms {
-            let io_timeout = self
-                .timeout
-                .max(Duration::from_millis(ms).saturating_add(Duration::from_secs(2)));
-            connection
-                .reader
-                .get_ref()
-                .set_read_timeout(Some(io_timeout))
-                .map_err(GuestAgentError::Io)?;
-        }
         let frame = Frame::new(
             request_id,
             Payload::Exec {
@@ -3737,17 +3941,80 @@ impl GuestAgentClient {
                 timeout_ms,
             },
         );
-        write_frame(connection.reader.get_mut(), &frame).map_err(GuestAgentError::Io)?;
+        let (mut connection, from_pool) = self.checkout()?;
+        match self.run_exec_on_connection(&mut connection, &frame, timeout_ms) {
+            ExecAttempt::Done { result, reusable } => {
+                if reusable {
+                    self.checkin(connection);
+                }
+                result
+            }
+            ExecAttempt::FailedBeforeResponse(error)
+                if from_pool && is_retryable_pooled_error(&error) =>
+            {
+                drop(connection);
+                let mut fresh = self.connect()?;
+                match self.run_exec_on_connection(&mut fresh, &frame, timeout_ms) {
+                    ExecAttempt::Done { result, reusable } => {
+                        if reusable {
+                            self.checkin(fresh);
+                        }
+                        result
+                    }
+                    ExecAttempt::FailedBeforeResponse(err) => Err(err),
+                }
+            }
+            ExecAttempt::FailedBeforeResponse(error) => Err(error),
+        }
+    }
 
+    fn run_exec_on_connection(
+        &self,
+        connection: &mut GuestAgentConnection,
+        frame: &Frame,
+        timeout_ms: Option<u64>,
+    ) -> ExecAttempt {
+        let custom_timeout = timeout_ms.map(|ms| {
+            self.timeout
+                .max(Duration::from_millis(ms).saturating_add(Duration::from_secs(2)))
+        });
+        if let Some(io_timeout) = custom_timeout
+            && let Err(error) = connection.set_read_timeout(io_timeout)
+        {
+            return ExecAttempt::FailedBeforeResponse(error);
+        }
+        if let Err(error) = connection.send_frame(frame) {
+            return ExecAttempt::FailedBeforeResponse(error);
+        }
+
+        let mut received_any = false;
         let mut result = GuestExecResult::default();
         loop {
-            let frame = read_frame(&mut connection.reader).map_err(GuestAgentError::Io)?;
-            if frame.request_id != request_id {
-                return Err(GuestAgentError::Protocol(
-                    "guest-agent response request id does not match".to_owned(),
-                ));
+            let response = match connection.recv_frame() {
+                Ok(resp) => {
+                    received_any = true;
+                    resp
+                }
+                Err(error) => {
+                    return if received_any {
+                        ExecAttempt::Done {
+                            result: Err(error),
+                            reusable: false,
+                        }
+                    } else {
+                        ExecAttempt::FailedBeforeResponse(error)
+                    };
+                }
+            };
+            if response.request_id != frame.request_id {
+                return ExecAttempt::Done {
+                    result: Err(GuestAgentError::Protocol(
+                        "guest-agent response request id does not match".to_owned(),
+                    )),
+                    reusable: false,
+                };
             }
-            match frame.payload {
+            match response.payload {
                 Payload::Accepted => {}
                 Payload::ExecOutput { stream, data } => match stream {
                     mabox_protocol::OutputStream::Stdout => result.stdout.extend(data),
@@ -3755,15 +4022,28 @@ impl GuestAgentClient {
                 },
                 Payload::ExecFinished { exit_code } => {
                     result.exit_code = exit_code;
-                    return Ok(result);
+                    let reusable = custom_timeout
+                        .is_none_or(|_| connection.set_read_timeout(self.timeout).is_ok());
+                    return ExecAttempt::Done {
+                        result: Ok(result),
+                        reusable,
+                    };
                 }
                 Payload::Error { code, message } => {
-                    return Err(GuestAgentError::Remote { code, message });
+                    let reusable = custom_timeout
+                        .is_none_or(|_| connection.set_read_timeout(self.timeout).is_ok());
+                    return ExecAttempt::Done {
+                        result: Err(GuestAgentError::Remote { code, message }),
+                        reusable,
+                    };
                 }
                 _ => {
-                    return Err(GuestAgentError::Protocol(
-                        "unexpected guest-agent response".to_owned(),
-                    ));
+                    return ExecAttempt::Done {
+                        result: Err(GuestAgentError::Protocol(
+                            "unexpected guest-agent response".to_owned(),
+                        )),
+                        reusable: false,
+                    };
                 }
             }
         }
@@ -3780,7 +4060,6 @@ impl GuestAgentClient {
         path: impl Into<String>,
         max_bytes: Option<u64>,
     ) -> Result<GuestFileData, GuestAgentError> {
-        let mut connection = self.connect()?;
         let frame = Frame::new(
             request_id,
             Payload::ReadFile {
@@ -3788,13 +4067,7 @@ impl GuestAgentClient {
                 max_bytes,
             },
         );
-        write_frame(connection.reader.get_mut(), &frame).map_err(GuestAgentError::Io)?;
-        let response = read_frame(&mut connection.reader).map_err(GuestAgentError::Io)?;
-        if response.request_id != request_id {
-            return Err(GuestAgentError::Protocol(
-                "guest-agent response request id does not match".to_owned(),
-            ));
-        }
+        let response = self.single_round_trip(&frame)?;
         match response.payload {
             Payload::FileData { data, truncated } => Ok(GuestFileData { data, truncated }),
             Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
@@ -3817,7 +4090,6 @@ impl GuestAgentClient {
         mode: Option<u32>,
         create_parents: bool,
     ) -> Result<u64, GuestAgentError> {
-        let mut connection = self.connect()?;
         let frame = Frame::new(
             request_id,
             Payload::WriteFile {
@@ -3827,13 +4099,7 @@ impl GuestAgentClient {
                 create_parents,
             },
         );
-        write_frame(connection.reader.get_mut(), &frame).map_err(GuestAgentError::Io)?;
-        let response = read_frame(&mut connection.reader).map_err(GuestAgentError::Io)?;
-        if response.request_id != request_id {
-            return Err(GuestAgentError::Protocol(
-                "guest-agent response request id does not match".to_owned(),
-            ));
-        }
+        let response = self.single_round_trip(&frame)?;
         match response.payload {
             Payload::FileWritten { bytes } => Ok(bytes),
             Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
@@ -3853,15 +4119,8 @@ impl GuestAgentClient {
         request_id: u64,
         path: impl Into<String>,
     ) -> Result<GuestPathStat, GuestAgentError> {
-        let mut connection = self.connect()?;
         let frame = Frame::new(request_id, Payload::StatPath { path: path.into() });
-        write_frame(connection.reader.get_mut(), &frame).map_err(GuestAgentError::Io)?;
-        let response = read_frame(&mut connection.reader).map_err(GuestAgentError::Io)?;
-        if response.request_id != request_id {
-            return Err(GuestAgentError::Protocol(
-                "guest-agent response request id does not match".to_owned(),
-            ));
-        }
+        let response = self.single_round_trip(&frame)?;
         match response.payload {
             Payload::PathStat {
                 exists,
@@ -3893,15 +4152,8 @@ impl GuestAgentClient {
         request_id: u64,
         path: impl Into<String>,
     ) -> Result<Vec<DirEntry>, GuestAgentError> {
-        let mut connection = self.connect()?;
         let frame = Frame::new(request_id, Payload::ListDir { path: path.into() });
-        write_frame(connection.reader.get_mut(), &frame).map_err(GuestAgentError::Io)?;
-        let response = read_frame(&mut connection.reader).map_err(GuestAgentError::Io)?;
-        if response.request_id != request_id {
-            return Err(GuestAgentError::Protocol(
-                "guest-agent response request id does not match".to_owned(),
-            ));
-        }
+        let response = self.single_round_trip(&frame)?;
         match response.payload {
             Payload::DirEntries { entries } => Ok(entries),
             Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
@@ -3912,29 +4164,113 @@ impl GuestAgentClient {
     }
 
     fn connect(&self) -> Result<GuestAgentConnection, GuestAgentError> {
-        let mut stream = std::os::unix::net::UnixStream::connect(&self.socket_path)
-            .map_err(GuestAgentError::Io)?;
-        stream
-            .set_read_timeout(Some(self.timeout))
-            .map_err(GuestAgentError::Io)?;
-        stream
-            .set_write_timeout(Some(self.timeout))
-            .map_err(GuestAgentError::Io)?;
-        writeln!(stream, "CONNECT {}", self.guest_port).map_err(GuestAgentError::Io)?;
-        let mut reader = BufReader::new(stream);
-        let mut acknowledgement = String::new();
-        reader
-            .read_line(&mut acknowledgement)
-            .map_err(GuestAgentError::Io)?;
-        if !acknowledgement.starts_with("OK ") {
-            return Err(GuestAgentError::Handshake(acknowledgement));
+        #[cfg(unix)]
+        {
+            let mut stream = std::os::unix::net::UnixStream::connect(&self.socket_path)
+                .map_err(GuestAgentError::Io)?;
+            stream
+                .set_read_timeout(Some(self.timeout))
+                .map_err(GuestAgentError::Io)?;
+            stream
+                .set_write_timeout(Some(self.timeout))
+                .map_err(GuestAgentError::Io)?;
+            writeln!(stream, "CONNECT {}", self.guest_port).map_err(GuestAgentError::Io)?;
+            let mut reader = BufReader::new(stream);
+            let mut acknowledgement = String::new();
+            reader
+                .read_line(&mut acknowledgement)
+                .map_err(GuestAgentError::Io)?;
+            if !acknowledgement.starts_with("OK ") {
+                return Err(GuestAgentError::Handshake(acknowledgement));
+            }
+            Ok(GuestAgentConnection { reader })
         }
-        Ok(GuestAgentConnection { reader })
+        #[cfg(not(unix))]
+        {
+            let _ = (&self.socket_path, self.guest_port, self.timeout);
+            Err(GuestAgentError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Firecracker guest-agent Unix vsock bridge requires Linux/Unix",
+            )))
+        }
     }
 }
 
+enum ExecAttempt {
+    Done {
+        result: Result<GuestExecResult, GuestAgentError>,
+        reusable: bool,
+    },
+    FailedBeforeResponse(GuestAgentError),
+}
+
+fn is_retryable_pooled_error(error: &GuestAgentError) -> bool {
+    match error {
+        GuestAgentError::Io(io_err) => matches!(
+            io_err.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected
+        ),
+        _ => false,
+    }
+}
+
+#[derive(Debug)]
 struct GuestAgentConnection {
+    #[cfg(unix)]
     reader: BufReader<std::os::unix::net::UnixStream>,
+}
+
+impl GuestAgentConnection {
+    fn set_read_timeout(&self, timeout: Duration) -> Result<(), GuestAgentError> {
+        #[cfg(unix)]
+        {
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(timeout))
+                .map_err(GuestAgentError::Io)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = timeout;
+            Err(GuestAgentError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Firecracker guest-agent Unix vsock bridge requires Linux/Unix",
+            )))
+        }
+    }
+
+    fn send_frame(&mut self, frame: &Frame) -> Result<(), GuestAgentError> {
+        #[cfg(unix)]
+        {
+            write_frame(self.reader.get_mut(), frame).map_err(GuestAgentError::Io)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = frame;
+            Err(GuestAgentError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Firecracker guest-agent Unix vsock bridge requires Linux/Unix",
+            )))
+        }
+    }
+
+    fn recv_frame(&mut self) -> Result<Frame, GuestAgentError> {
+        #[cfg(unix)]
+        {
+            read_frame(&mut self.reader).map_err(GuestAgentError::Io)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(GuestAgentError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Firecracker guest-agent Unix vsock bridge requires Linux/Unix",
+            )))
+        }
+    }
 }
 
 /// Combined stdout, stderr, and exit status from a guest command.
@@ -4264,6 +4600,25 @@ where
         Ok(record.lease.status_at(now_unix_ms))
     }
 
+    /// Validates that `id` is currently `Running` and its lease allows work,
+    /// without mutating runtime state (used for lock-free concurrent `exec`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError`] if the sandbox is absent, not running, or expired.
+    pub fn validate_exec_ready(&self, id: &SandboxId) -> Result<(), NodeError<R::Error>> {
+        let record = self.record(id)?;
+        ensure_lease_allows_work(id, record)?;
+        if record.state != SandboxState::Running {
+            return Err(NodeError::InvalidTransition {
+                id: id.clone(),
+                state: record.state,
+                operation: "exec",
+            });
+        }
+        Ok(())
+    }
+
     /// Executes a command in a running sandbox.
     ///
     /// # Errors
@@ -4425,6 +4780,20 @@ where
     }
 }
 
+/// Outcome of preparing a fenced guest `exec` on [`LoopbackNode`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PreparedLoopbackExec {
+    /// Operation was already completed previously; return the cached result.
+    Replayed(NodeExecResult),
+    /// Fencing and sandbox state validated; caller may execute `guest_request`
+    /// concurrently without holding the node lock, then call
+    /// [`LoopbackNode::record_exec_result`].
+    Ready {
+        sandbox_id: SandboxId,
+        guest_request: ExecRequest,
+    },
+}
+
 impl<R> LoopbackNode<R>
 where
     R: RuntimeControl,
@@ -4542,6 +4911,63 @@ where
         Ok(event)
     }
 
+    /// Validates fencing, replay cache, and sandbox readiness for a guest
+    /// `exec` so callers with a lock-free exec handle (such as
+    /// [`ConcurrentExecHandle`]) can run multiple commands in parallel without
+    /// holding the [`LoopbackNode`] lock across guest I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopbackError`] if the sandbox id is invalid, the fence is
+    /// stale, or the sandbox is not running / lease expired.
+    pub fn prepare_exec(
+        &mut self,
+        request: &NodeExecRequest,
+    ) -> Result<PreparedLoopbackExec, LoopbackError<R::Error>> {
+        if let Some(result) = self.completed_execs.get(&request.operation_id) {
+            return Ok(PreparedLoopbackExec::Replayed(result.clone()));
+        }
+        let id = SandboxId::new(request.sandbox.clone())
+            .map_err(|error| LoopbackError::InvalidSandboxId(error.to_string()))?;
+        if let Some((generation, fence)) = self.fences.get(&id).copied()
+            && (request.generation < generation || request.fence_token < fence)
+        {
+            return Err(LoopbackError::StaleFence {
+                expected_generation: generation,
+                expected_fence: fence,
+            });
+        }
+        self.fences
+            .insert(id.clone(), (request.generation, request.fence_token));
+        self.agent
+            .validate_exec_ready(&id)
+            .map_err(LoopbackError::Runtime)?;
+        let guest_request = ExecRequest {
+            request_id: request.request.request_id,
+            program: request.request.program.clone(),
+            args: request.request.args.clone(),
+            cwd: request.request.cwd.clone(),
+            env: request.request.env.clone(),
+            timeout_ms: request.request.timeout_ms,
+        };
+        Ok(PreparedLoopbackExec::Ready {
+            sandbox_id: id,
+            guest_request,
+        })
+    }
+
+    /// Records the result of an externally executed concurrent guest command
+    /// in the bounded replay cache.
+    pub fn record_exec_result(&mut self, operation_id: String, result: NodeExecResult) {
+        insert_bounded(
+            &mut self.completed_execs,
+            &mut self.completed_exec_order,
+            operation_id,
+            result,
+            MAX_COMPLETED_RECORDS,
+        );
+    }
+
     /// Executes one fenced guest command and returns a durable result.
     /// Replaying an operation returns the cached result without running the
     /// guest command twice.
@@ -4647,17 +5073,22 @@ fn ensure_lease_allows_work<E>(id: &SandboxId, record: &SandboxRecord) -> Result
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::io::{BufRead, BufReader, Write};
+    #[cfg(unix)]
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
+    #[cfg(unix)]
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::{
-        CheckpointRef, ExecRequest, FirecrackerRuntime, FirecrackerRuntimeError, GuestAgentClient,
-        GuestExecResult, HostCapabilities, LazyMemoryCapabilities, LoopbackNode, NodeAgent,
-        NodeError, RuntimeControl, UnixLazyMemoryProvider,
+        CheckpointRef, ExecRequest, FirecrackerRuntime, FirecrackerRuntimeError, GuestExecResult,
+        HostCapabilities, LazyMemoryCapabilities, LoopbackNode, NodeAgent, NodeError,
+        RuntimeControl,
     };
+    #[cfg(unix)]
+    use super::{GuestAgentClient, UnixLazyMemoryProvider};
     use mabox_control::{
         CheckpointRef as ControlCheckpointRef, ControlPlane, CreateRequest, IdempotencyKey,
         MemoryStore, NetworkAction, NetworkPolicy, NodeCommand, NodeCommandKind, NodeExecRequest,
@@ -4692,10 +5123,21 @@ mod tests {
         };
     }
 
+    #[cfg(unix)]
+    fn short_unix_temp_dir() -> PathBuf {
+        let tmp = std::env::temp_dir();
+        if tmp.as_os_str().len() > 32 && std::path::Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            tmp
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn unix_lazy_memory_provider_acquires_and_releases_a_lease() {
-        let socket_path =
-            std::env::temp_dir().join(format!("mabox-lazy-provider-{}-a.sock", std::process::id()));
+        let socket_path = short_unix_temp_dir()
+            .join(format!("mabox-lazy-provider-{}-a.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path).expect("provider socket should bind");
         let server = thread::spawn(move || {
@@ -4761,10 +5203,11 @@ mod tests {
         std::fs::remove_file(socket_path).expect("provider socket should be removed");
     }
 
+    #[cfg(unix)]
     #[test]
     fn unix_lazy_memory_provider_rejects_relative_backend_paths() {
-        let socket_path =
-            std::env::temp_dir().join(format!("mabox-lazy-provider-{}-b.sock", std::process::id()));
+        let socket_path = short_unix_temp_dir()
+            .join(format!("mabox-lazy-provider-{}-b.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path).expect("provider socket should bind");
         let server = thread::spawn(move || {
@@ -5161,15 +5604,17 @@ mod tests {
             .expect("destroy remains available for cleanup");
     }
 
+    #[cfg(unix)]
     #[test]
     fn guest_agent_exec_uses_vsock_handshake_and_frames() {
-        let socket_path = std::env::temp_dir().join(format!(
-            "mabox-vsock-test-{}-{}.sock",
+        let socket_path = short_unix_temp_dir().join(format!(
+            "mabox-vsock-{}-{}.sock",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("system clock should be after the epoch")
                 .as_nanos()
+                % 1_000_000
         ));
         let listener = UnixListener::bind(&socket_path).expect("test socket should bind");
         let server = thread::spawn(move || {
@@ -5218,6 +5663,102 @@ mod tests {
         assert_eq!(result.exit_code, 0);
         server.join().expect("guest server should finish");
         std::fs::remove_file(socket_path).expect("test socket should be removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_agent_client_reuses_pooled_connection_and_retries_single_shot_server() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        use mabox_guest_agent::GuestAgent;
+
+        // Part 1: Persistent server (`serve_connection`) reuses 1 connection for 5 requests.
+        let persistent_sock = short_unix_temp_dir().join(format!(
+            "mabox-pool-persist-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&persistent_sock).expect("bind persistent sock");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let server = thread::spawn(move || {
+            let agent = GuestAgent::default();
+            let (stream, _) = listener.accept().expect("accept persistent conn");
+            accepts_bg.fetch_add(1, Ordering::Relaxed);
+            let mut writer = stream.try_clone().expect("clone stream");
+            let mut reader = BufReader::new(stream);
+            let mut handshake = String::new();
+            reader.read_line(&mut handshake).expect("handshake");
+            assert_eq!(handshake, "CONNECT 1024\n");
+            writeln!(writer, "OK 1024").expect("write OK");
+            agent
+                .serve_connection(&mut reader, &mut writer)
+                .expect("persistent serve_connection");
+        });
+
+        let client = GuestAgentClient::new(&persistent_sock, 1024);
+        for req_id in 1..=5 {
+            let res = client
+                .exec(req_id, "/bin/echo", vec![format!("iter-{req_id}")], None)
+                .expect("pooled exec");
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(
+                String::from_utf8_lossy(&res.stdout),
+                format!("iter-{req_id}\n")
+            );
+        }
+        client.clear_pool();
+        server.join().expect("persistent server exit");
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_file(&persistent_sock);
+
+        // Part 2: Legacy single-shot server (`serve_one`) closes after each request;
+        // client transparently reconnects when a pooled connection hits EOF.
+        let single_sock = short_unix_temp_dir().join(format!(
+            "mabox-pool-single-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&single_sock).expect("bind single sock");
+        let single_server = thread::spawn(move || {
+            let agent = GuestAgent::default();
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().expect("accept single-shot conn");
+                let mut writer = stream.try_clone().expect("clone stream");
+                let mut reader = BufReader::new(stream);
+                let mut handshake = String::new();
+                reader.read_line(&mut handshake).expect("handshake");
+                writeln!(writer, "OK 1024").expect("write OK");
+                agent
+                    .serve_one(&mut reader, &mut writer)
+                    .expect("single-shot serve_one");
+            }
+        });
+
+        let single_client = GuestAgentClient::new(&single_sock, 1024);
+        for req_id in 1..=3 {
+            let res = single_client
+                .exec(req_id, "/bin/echo", vec![format!("shot-{req_id}")], None)
+                .expect("single-shot retry exec");
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(
+                String::from_utf8_lossy(&res.stdout),
+                format!("shot-{req_id}\n")
+            );
+        }
+        single_client.clear_pool();
+        single_server.join().expect("single-shot server exit");
+        let _ = std::fs::remove_file(&single_sock);
     }
 
     #[test]
@@ -5387,14 +5928,14 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let socket_path = std::env::temp_dir().join(format!(
+        let socket_path = short_unix_temp_dir().join(format!(
             "mabox-boot-ka-{}-{}.sock",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("clock after epoch")
                 .as_nanos()
-                % 1_000_000_000
+                % 1_000_000
         ));
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path).expect("mock firecracker socket");
@@ -5543,14 +6084,14 @@ mod tests {
         use std::sync::mpsc;
 
         for incremental in [false, true] {
-            let socket_path = std::env::temp_dir().join(format!(
-                "mabox-balloon-cfg-{incremental}-{}-{}.sock",
+            let socket_path = short_unix_temp_dir().join(format!(
+                "mabox-bln-{incremental}-{}-{}.sock",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .expect("clock after epoch")
                     .as_nanos()
-                    % 1_000_000_000
+                    % 1_000_000
             ));
             let _ = std::fs::remove_file(&socket_path);
             let listener = UnixListener::bind(&socket_path).expect("mock firecracker socket");
@@ -5812,13 +6353,14 @@ mod tests {
     fn evict_on_pause_releases_process_and_disk_and_resume_restores_transparently() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = std::env::temp_dir().join(format!(
-            "mabox-evict-pause-{}-{}",
+        let root = short_unix_temp_dir().join(format!(
+            "mabox-evict-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("clock after epoch")
                 .as_nanos()
+                % 1_000_000
         ));
         std::fs::create_dir_all(&root).expect("temp dir");
         let base_rootfs = root.join("base-rootfs.ext4");

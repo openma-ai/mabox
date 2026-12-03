@@ -1,0 +1,926 @@
+//! Single-process embedded local development server (`mabox dev`).
+//!
+//! Combines the exact same [`mabox_control::http_server::ControlServer`]
+//! (backed by embedded SQLite WAL or LSM via [`mabox_control::ControlRepository`])
+//! and the unified consistent-hash sharded parallel [`mabox_node::run_sharded_worker`]
+//! engine (shared verbatim with cloud `mabox-node-agent`), connected via a
+//! zero-JSON typed in-process [`DirectControlTransport`].
+//!
+//! Local scaling features:
+//! - Zero-JSON in-process poll/event dispatch directly against [`ControlServer`].
+//! - Parallel multi-sandbox lifecycle execution across consistent-hash shards
+//!   (bounded by `--concurrency`) so burst creates/forks/pauses never serialize.
+//! - Lock-free concurrent guest `exec` (`ConcurrentExecHandle`) even when
+//!   multiple callers target the exact same running sandbox simultaneously.
+//! - Safe high-density local CPU/memory overcommit (`--cpu-overcommit`,
+//!   `--memory-overcommit`) guarded by live host RAM pressure (`vm_stat` on
+//!   macOS, `/proc/meminfo` on Linux) and automatic `virtio-balloon` reclaim.
+//! - Background golden hardware snapshot pre-warming + `evict_on_pause` on
+//!   macOS Apple `Virtualization.framework`.
+
+use std::collections::HashSet;
+use std::env;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use mabox_control::http_server::{ControlServer, TypedNodePoll, serve_on_listener_with_shutdown};
+use mabox_control::{NodeEvent, NodeExecResult, ProfileCatalog};
+use mabox_node::{
+    AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
+    ControlTransport, DEFAULT_WORKER_SHARDS, FirecrackerRuntime, FirecrackerRuntimeConfig,
+    InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime,
+    LoopbackNode, ManagedRuntime, NodeAgent, NodeShard, OvercommitConfig, RuntimeBackendKind,
+    RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest,
+    WorkerPollResponse, WslRuntime, WslRuntimeConfig, compute_worker_advertised_capacity,
+    detect_local_host_memory_info, probe_host_runtime_report, run_sharded_worker,
+};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+
+const LOCAL_LONG_POLL_WAIT_MS: u64 = 1_500;
+
+/// Default local CPU oversubscription multiplier (maximizes local sandbox density).
+pub const DEFAULT_LOCAL_CPU_OVERCOMMIT: f64 = 8.0;
+/// Default local memory oversubscription multiplier.
+pub const DEFAULT_LOCAL_MEMORY_OVERCOMMIT: f64 = 4.0;
+/// Default hard host physical RAM watermark (%) above which new placement soft-cordons.
+pub const DEFAULT_LOCAL_MAX_HOST_MEM_PCT: u8 = 90;
+/// Default soft host physical RAM watermark (%) that triggers `virtio-balloon` reclaim.
+pub const DEFAULT_LOCAL_BALLOON_RECLAIM_PCT: u8 = 75;
+
+/// Embedded metadata store used by `mabox dev`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocalStoreKind {
+    #[default]
+    Sqlite,
+    Lsm,
+}
+
+impl LocalStoreKind {
+    /// Parses a `--store` or `MABOX_LOCAL_STORE` value (`sqlite` or `lsm`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store selector is unrecognized.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::Sqlite);
+        };
+        match value.to_ascii_lowercase().as_str() {
+            "sqlite" | "sqlite3" => Ok(Self::Sqlite),
+            "lsm" | "rocksdb" | "fjall" => Ok(Self::Lsm),
+            other => Err(format!(
+                "unsupported local store {other:?}; use sqlite or lsm"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for LocalStoreKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite => formatter.write_str("sqlite"),
+            Self::Lsm => formatter.write_str("lsm"),
+        }
+    }
+}
+
+/// Configuration for `mabox dev`.
+#[derive(Clone, Debug)]
+pub struct DevServerOptions {
+    pub addr: String,
+    pub state_dir: PathBuf,
+    pub node_id: String,
+    pub runtime: RuntimeSelection,
+    pub store: LocalStoreKind,
+    pub default_image: Option<String>,
+    pub capacity_cpu: Option<u32>,
+    pub capacity_memory_mib: Option<u64>,
+    pub concurrency: Option<usize>,
+    pub cpu_overcommit: f64,
+    pub memory_overcommit: f64,
+    pub max_host_memory_pct: u8,
+    pub balloon_reclaim_pct: u8,
+    pub golden_snapshots: bool,
+    pub evict_on_pause: bool,
+}
+
+impl DevServerOptions {
+    /// Returns the default high-scaling local configuration.
+    #[must_use]
+    pub fn local_defaults(
+        addr: String,
+        state_dir: PathBuf,
+        node_id: String,
+        runtime: RuntimeSelection,
+        store: LocalStoreKind,
+    ) -> Self {
+        Self {
+            addr,
+            state_dir,
+            node_id,
+            runtime,
+            store,
+            default_image: None,
+            capacity_cpu: None,
+            capacity_memory_mib: None,
+            concurrency: None,
+            cpu_overcommit: DEFAULT_LOCAL_CPU_OVERCOMMIT,
+            memory_overcommit: DEFAULT_LOCAL_MEMORY_OVERCOMMIT,
+            max_host_memory_pct: DEFAULT_LOCAL_MAX_HOST_MEM_PCT,
+            balloon_reclaim_pct: DEFAULT_LOCAL_BALLOON_RECLAIM_PCT,
+            golden_snapshots: true,
+            evict_on_pause: true,
+        }
+    }
+
+    fn overcommit_config(&self) -> OvercommitConfig {
+        OvercommitConfig {
+            cpu_ratio: self.cpu_overcommit.max(1.0),
+            memory_ratio: self.memory_overcommit.max(1.0),
+            host_memory_reserve_mib: 512,
+            max_host_memory_utilization_pct: self.max_host_memory_pct,
+            balloon_reclaim_threshold_pct: self.balloon_reclaim_pct,
+            max_allocated_cpu: 0,
+            max_allocated_memory_mib: 0,
+        }
+    }
+}
+
+/// Metadata written under `<state_dir>/local-node.json` so CLI commands like
+/// `mabox shell` can discover local container engine parameters.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalNodeMetadata {
+    pub endpoint: String,
+    pub node_id: String,
+    pub runtime: RuntimeBackendKind,
+    #[serde(default)]
+    pub store: LocalStoreKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_engine: Option<String>,
+}
+
+/// Zero-JSON in-process [`ControlTransport`] dispatching typed polls, events,
+/// and exec completions directly against an embedded [`ControlServer`].
+#[derive(Clone)]
+struct DirectControlTransport {
+    server: Arc<ControlServer>,
+}
+
+impl DirectControlTransport {
+    fn new(server: Arc<ControlServer>) -> Self {
+        Self { server }
+    }
+}
+
+impl ControlTransport for DirectControlTransport {
+    async fn poll(&self, request: WorkerPollRequest) -> Result<WorkerPollResponse, String> {
+        let (commands, execs) = self
+            .server
+            .poll_node_typed(TypedNodePoll {
+                node_id: request.node_id,
+                capacity_cpu: request.capacity_cpu,
+                capacity_memory_mib: request.capacity_memory_mib,
+                now_unix_ms: request.now_unix_ms,
+                restarted: request.restarted,
+                wait_ms: request.wait_ms,
+                physical_cpu: request.physical_cpu,
+                physical_memory_mib: request.physical_memory_mib,
+                host_memory_used_pct: request.host_memory_used_pct,
+                preempting: request.preempting,
+                pool: request.pool,
+                active_ingress_sandboxes: request.active_ingress_sandboxes,
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(WorkerPollResponse {
+            commands,
+            execs,
+            edge_tunnel_addrs: Vec::new(),
+        })
+    }
+
+    async fn post_event(
+        &self,
+        tenant: String,
+        sandbox: String,
+        event: NodeEvent,
+        telemetry: SandboxTelemetrySnapshot,
+    ) -> Result<(), String> {
+        self.server
+            .apply_node_event_typed(
+                &tenant,
+                &sandbox,
+                &event,
+                telemetry.proxy_egress_bytes,
+                telemetry.paused_storage_bytes,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn post_exec_event(
+        &self,
+        tenant: String,
+        sandbox: String,
+        result: NodeExecResult,
+    ) -> Result<(), String> {
+        self.server
+            .apply_exec_result_typed(&tenant, &sandbox, &result)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn node_notifier(&self, node_id: &str) -> Option<Arc<Notify>> {
+        Some(self.server.node_notifier(node_id))
+    }
+}
+
+/// Handle to a running embedded dev server (used by tests and `mabox dev`).
+pub struct RunningDevServer {
+    pub addr: SocketAddr,
+    pub backend: RuntimeBackendKind,
+    pub store: LocalStoreKind,
+    pub node_id: String,
+    pub concurrency: usize,
+    pub advertised_cpu: u32,
+    pub advertised_memory_mib: u64,
+    shutdown_tx: watch::Sender<bool>,
+    http_task: tokio::task::JoinHandle<io::Result<()>>,
+    worker_task: tokio::task::JoinHandle<()>,
+}
+
+impl RunningDevServer {
+    /// Signals graceful shutdown and waits for both HTTP and worker tasks to drain.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.http_task.await;
+        let _ = self.worker_task.await;
+    }
+}
+
+/// Returns the default per-user state directory (`~/.mabox/state` or temp fallback).
+#[must_use]
+pub fn default_local_state_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("MABOX_STATE_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(home).join(".mabox").join("state");
+    }
+    env::temp_dir().join("mabox-state")
+}
+
+/// Reads the local node metadata written by `mabox dev`, if present.
+#[must_use]
+pub fn read_local_node_metadata(state_dir: &Path) -> Option<LocalNodeMetadata> {
+    let raw = fs::read(state_dir.join("local-node.json")).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+struct GoldenBaker {
+    backend_kind: RuntimeBackendKind,
+    host_report: mabox_node::HostRuntimeReport,
+    options: DevServerOptions,
+    capacity_cpu: u32,
+    capacity_memory_mib: u64,
+    profiles: ProfileCatalog,
+    seen_shapes: StdMutex<HashSet<(u8, u32)>>,
+}
+
+impl GoldenBaker {
+    fn maybe_bake_async(self: &Arc<Self>, vcpu_count: u8, memory_mib: u32) {
+        if self.backend_kind != RuntimeBackendKind::AppleVz || !self.options.golden_snapshots {
+            return;
+        }
+        let shape = (vcpu_count.max(1), memory_mib.max(128));
+        {
+            let Ok(mut seen) = self.seen_shapes.lock() else {
+                return;
+            };
+            if !seen.insert(shape) {
+                return;
+            }
+        }
+        let baker = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            if let Ok((mut runtime, _)) = build_managed_runtime(
+                baker.backend_kind,
+                &baker.host_report,
+                &baker.options,
+                baker.capacity_cpu,
+                baker.capacity_memory_mib,
+                baker.profiles.clone(),
+            ) && let Ok(true) = runtime.prewarm_golden(shape.0, shape.1)
+            {
+                eprintln!(
+                    "mabox dev pre-baked golden hardware snapshot shape={}vCPU/{}MiB",
+                    shape.0, shape.1
+                );
+            }
+        });
+    }
+}
+
+/// Starts the embedded single-process `mabox dev` server on the configured
+/// TCP address and returns a handle once bound and registered.
+///
+/// # Errors
+///
+/// Returns an error if no isolated local runtime is available, the embedded
+/// control store cannot be opened, or binding the HTTP listener fails.
+#[allow(clippy::too_many_lines)]
+pub async fn start_dev_server(
+    options: DevServerOptions,
+) -> Result<RunningDevServer, Box<dyn std::error::Error>> {
+    let host_report = probe_host_runtime_report();
+    let backend_kind = options
+        .runtime
+        .resolve(&host_report, false)
+        .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
+
+    fs::create_dir_all(&options.state_dir)?;
+    let server = match options.store {
+        LocalStoreKind::Sqlite => {
+            let db_path = options.state_dir.join("control.db");
+            Arc::new(ControlServer::open_local_sqlite(&db_path).map_err(io::Error::other)?)
+        }
+        LocalStoreKind::Lsm => {
+            let lsm_dir = options.state_dir.join("control.lsm");
+            Arc::new(ControlServer::open_local_lsm(&lsm_dir).map_err(io::Error::other)?)
+        }
+    };
+
+    let physical_cpu_usize =
+        std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    let physical_cpu = u32::try_from(physical_cpu_usize).unwrap_or(u32::MAX);
+    let overcommit = options.overcommit_config();
+    let default_concurrency = physical_cpu_usize.saturating_mul(2).clamp(16, 32);
+    let concurrency = options.concurrency.unwrap_or(default_concurrency).max(1);
+    let shard_count = if backend_kind == RuntimeBackendKind::InMemory {
+        1
+    } else {
+        DEFAULT_WORKER_SHARDS
+    };
+
+    let profiles = ProfileCatalog::from_env()?;
+    let mut worker_config = ShardedWorkerConfig {
+        node_id: options.node_id.clone(),
+        pool: mabox_control::DEFAULT_POOL_ID.to_owned(),
+        physical_cpu,
+        overcommit,
+        explicit_cpu: options.capacity_cpu,
+        explicit_memory_mib: options.capacity_memory_mib,
+        fallback_memory_mib: None,
+        scale_explicit_with_overcommit: false,
+        lifecycle_concurrency: concurrency,
+        exec_concurrency: concurrency.saturating_mul(4).max(32),
+        long_poll_ms: Some(LOCAL_LONG_POLL_WAIT_MS),
+        idle_poll_initial: Duration::from_millis(25),
+        idle_poll_max: Duration::from_millis(250),
+        local_gc_interval: None,
+        cloud_only: false,
+        cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+        profiles: profiles.clone(),
+        log_prefix: "mabox dev",
+        on_sandbox_started: None,
+        preemption_checker: None,
+        ingress_registry: None,
+        on_edge_tunnel_addrs: None,
+    };
+    let (advertised_cpu, advertised_memory_mib) =
+        compute_worker_advertised_capacity(&worker_config, detect_local_host_memory_info());
+
+    let (first_runtime, container_engine_name) = build_managed_runtime(
+        backend_kind,
+        &host_report,
+        &options,
+        advertised_cpu,
+        advertised_memory_mib,
+        profiles.clone(),
+    )?;
+    let cleaned = first_runtime.cleanup_orphans()?;
+    if cleaned > 0 {
+        eprintln!("mabox dev cleaned up {cleaned} orphaned sandbox runtime(s)");
+    }
+
+    let mut shard_vec: Vec<NodeShard> = Vec::with_capacity(shard_count);
+    shard_vec.push(Arc::new(AsyncMutex::new(LoopbackNode::new(
+        NodeAgent::new(first_runtime),
+    ))));
+    for _ in 1..shard_count {
+        let (rt, _) = build_managed_runtime(
+            backend_kind,
+            &host_report,
+            &options,
+            advertised_cpu,
+            advertised_memory_mib,
+            profiles.clone(),
+        )?;
+        shard_vec.push(Arc::new(AsyncMutex::new(LoopbackNode::new(
+            NodeAgent::new(rt),
+        ))));
+    }
+    let shards = Arc::new(shard_vec);
+
+    let listener = TcpListener::bind(&options.addr).await?;
+    let local_addr = listener.local_addr()?;
+
+    let meta = LocalNodeMetadata {
+        endpoint: format!("http://{local_addr}"),
+        node_id: options.node_id.clone(),
+        runtime: backend_kind,
+        store: options.store,
+        container_engine: container_engine_name.clone(),
+    };
+    if let Ok(encoded) = serde_json::to_vec_pretty(&meta) {
+        let _ = fs::write(options.state_dir.join("local-node.json"), encoded);
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let http_server = Arc::clone(&server);
+    let http_shutdown = shutdown_rx.clone();
+    let http_task = tokio::spawn(async move {
+        serve_on_listener_with_shutdown(http_server, listener, http_shutdown).await
+    });
+
+    if backend_kind == RuntimeBackendKind::AppleVz && options.golden_snapshots {
+        let baker = Arc::new(GoldenBaker {
+            backend_kind,
+            host_report: host_report.clone(),
+            options: options.clone(),
+            capacity_cpu: advertised_cpu,
+            capacity_memory_mib: advertised_memory_mib,
+            profiles: profiles.clone(),
+            seen_shapes: StdMutex::new(HashSet::new()),
+        });
+        // Non-blocking background pre-bake of the default 1 vCPU / 256 MiB
+        // hardware golden snapshot so burst scaling skips kernel boot.
+        baker.maybe_bake_async(1, 256);
+        let baker_hook = Arc::clone(&baker);
+        worker_config.on_sandbox_started = Some(Arc::new(move |vcpu, mem| {
+            baker_hook.maybe_bake_async(vcpu, mem);
+        }));
+    }
+
+    let transport = DirectControlTransport::new(Arc::clone(&server));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let worker_task = tokio::spawn(async move {
+        let _ = run_sharded_worker(
+            transport,
+            shards,
+            worker_config,
+            shutdown_rx,
+            Some(ready_tx),
+        )
+        .await;
+    });
+    let _ = ready_rx.await;
+
+    Ok(RunningDevServer {
+        addr: local_addr,
+        backend: backend_kind,
+        store: options.store,
+        node_id: options.node_id,
+        concurrency,
+        advertised_cpu,
+        advertised_memory_mib,
+        shutdown_tx,
+        http_task,
+        worker_task,
+    })
+}
+
+/// Runs `mabox dev` until `Ctrl-C` / `SIGTERM`, printing connection details.
+///
+/// # Errors
+///
+/// Returns an error if startup fails.
+pub async fn run_dev_foreground(
+    options: DevServerOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let state_dir_display = options.state_dir.display().to_string();
+    let golden_enabled = options.golden_snapshots;
+    let evict_enabled = options.evict_on_pause;
+    let running = start_dev_server(options).await?;
+    eprintln!(
+        "mabox dev ready\n  endpoint:    http://{}\n  runtime:     {} (golden={} evict_on_pause={})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
+        running.addr,
+        running.backend,
+        golden_enabled,
+        evict_enabled,
+        running.store,
+        running.concurrency,
+        running.advertised_cpu,
+        running.advertised_memory_mib,
+        running.node_id,
+        state_dir_display,
+        running.addr
+    );
+    wait_for_shutdown_signal().await;
+    eprintln!("\nmabox dev shutting down and draining active sandboxes...");
+    running.shutdown().await;
+    eprintln!("mabox dev stopped cleanly");
+    Ok(())
+}
+
+fn build_managed_runtime(
+    backend_kind: RuntimeBackendKind,
+    host_report: &mabox_node::HostRuntimeReport,
+    options: &DevServerOptions,
+    capacity_cpu: u32,
+    capacity_memory_mib: u64,
+    profiles: ProfileCatalog,
+) -> Result<(ManagedRuntime, Option<String>), Box<dyn std::error::Error>> {
+    match backend_kind {
+        RuntimeBackendKind::Firecracker => {
+            let firecracker_bin = env::var_os("MABOX_FIRECRACKER_BIN")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "MABOX_FIRECRACKER_BIN is required for Firecracker runtime",
+                    )
+                })?;
+            let kernel_image = env::var_os("MABOX_KERNEL_IMAGE")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "MABOX_KERNEL_IMAGE is required for Firecracker runtime",
+                    )
+                })?;
+            let mut cfg =
+                FirecrackerRuntimeConfig::new(firecracker_bin, kernel_image, &options.state_dir);
+            cfg.incremental_snapshots = true;
+            cfg.evict_on_pause = options.evict_on_pause;
+            cfg.uffd_lazy_memory = true;
+            cfg.chunked_lazy_memory = true;
+            cfg.overcommit = options.overcommit_config();
+            cfg.profiles = profiles;
+            Ok((
+                ManagedRuntime::Firecracker(Box::new(FirecrackerRuntime::new(cfg))),
+                None,
+            ))
+        }
+        RuntimeBackendKind::AppleVz => {
+            let kernel = host_report.apple_vz.kernel_path.clone().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "apple-vz kernel image missing; run `mabox init`",
+                )
+            })?;
+            let rootfs = host_report.apple_vz.rootfs_path.clone().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "apple-vz rootfs image missing; run `mabox init`",
+                )
+            })?;
+            let mut cfg = AppleVzRuntimeConfig::new(options.state_dir.join("vz"), kernel, rootfs);
+            cfg.golden_snapshots = options.golden_snapshots;
+            cfg.evict_on_pause = options.evict_on_pause;
+            cfg.profiles = profiles;
+            Ok((
+                ManagedRuntime::AppleVz(Box::new(AppleVzRuntime::new(cfg))),
+                None,
+            ))
+        }
+        RuntimeBackendKind::LinuxNamespace => {
+            let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "linux-ns rootfs directory missing; run `mabox init`",
+                )
+            })?;
+            let cfg = LinuxNamespaceConfig::new(options.state_dir.join("linux-ns"), rootfs);
+            Ok((
+                ManagedRuntime::LinuxNamespace(Box::new(LinuxNamespaceRuntime::new(cfg))),
+                None,
+            ))
+        }
+        RuntimeBackendKind::Wsl => {
+            let cfg = WslRuntimeConfig::new(options.state_dir.join("wsl"));
+            Ok((ManagedRuntime::Wsl(Box::new(WslRuntime::new(cfg))), None))
+        }
+        RuntimeBackendKind::Container => {
+            let engine_bin = host_report
+                .container
+                .binary
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("docker"));
+            let engine_label = engine_bin.display().to_string();
+            let mut cfg = ContainerRuntimeConfig::new(engine_bin, &options.state_dir)
+                .with_node_id(options.node_id.clone())
+                .with_capacity(capacity_cpu, capacity_memory_mib);
+            if let Some(img) = &options.default_image {
+                cfg.default_image.clone_from(img);
+            }
+            cfg.profiles = profiles;
+            Ok((
+                ManagedRuntime::Container(Box::new(ContainerRuntime::new(cfg))),
+                Some(engine_label),
+            ))
+        }
+        RuntimeBackendKind::InMemory => Ok((
+            ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(InMemoryRuntimeConfig {
+                capacity_vcpus: capacity_cpu,
+                capacity_memory_mib,
+                fail_every: None,
+            }))),
+            None,
+        )),
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        match sigterm.as_mut() {
+            Some(term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            None => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_client::ApiClient;
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unix_now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = env::temp_dir().join(format!(
+                "mabox-cli-dev-{prefix}-{}-{seq}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn embedded_dev_server_exercises_cloud_identical_http_lifecycle() {
+        let dir = TempDir::new("http-parity");
+        let mut opts = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            dir.0.clone(),
+            "local-test-node".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Sqlite,
+        );
+        opts.capacity_cpu = Some(32);
+        opts.capacity_memory_mib = Some(8192);
+        opts.max_host_memory_pct = 0;
+        let running = start_dev_server(opts).await.expect("start dev server");
+        assert_eq!(running.store, LocalStoreKind::Sqlite);
+        assert!(dir.0.join("control.db").is_file());
+
+        let client = ApiClient::new(&format!("http://{}", running.addr), None).expect("client");
+
+        // 1. Verify /v1/nodes advertises our embedded node immediately.
+        let nodes: Value = client.get_json("/v1/nodes").await.expect("get nodes");
+        assert_eq!(nodes["nodes"][0]["id"], "local-test-node");
+        assert_eq!(nodes["nodes"][0]["schedulable"], true);
+        assert_eq!(nodes["nodes"][0]["capacity_cpu"], 32);
+
+        // 2. Create + assign sandbox via exact cloud /v1/command API.
+        let created: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "create",
+                    "tenant": "default",
+                    "sandbox": "sb-dev-1",
+                    "spec": {
+                        "image_ref": "/rootfs.ext4",
+                        "vcpu_count": 1,
+                        "memory_mib": 256,
+                        "renewal_window_ms": 10000
+                    },
+                    "idempotency_key": "create-1",
+                    "now_unix_ms": unix_now_ms()
+                }),
+            )
+            .await
+            .expect("create");
+        let rev = created["sandbox"]["revision"].as_u64().expect("rev");
+
+        let assigned: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "assign",
+                    "tenant": "default",
+                    "sandbox": "sb-dev-1",
+                    "node_id": "local-test-node",
+                    "expected_revision": rev,
+                    "idempotency_key": "assign-1"
+                }),
+            )
+            .await
+            .expect("assign");
+        let op_id = assigned["operation_id"].as_str().expect("op_id");
+        let op_res: Value = client
+            .get_json(&format!("/v1/operation/{op_id}?wait_ms=5000"))
+            .await
+            .expect("wait op");
+        assert_eq!(op_res["operation"]["phase"], "Succeeded");
+
+        // 3. Exec via /v1/exec?wait_ms=5000 (1-RTT fast path!).
+        let get_sb: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({ "op": "get", "tenant": "default", "sandbox": "sb-dev-1" }),
+            )
+            .await
+            .expect("get");
+        assert_eq!(get_sb["observed"], "Running");
+
+        let exec_res: Value = client
+            .post_json(
+                "/v1/exec",
+                &json!({
+                    "tenant": "default",
+                    "sandbox": "sb-dev-1",
+                    "expected_revision": get_sb["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "exec-1",
+                    "request_id": 1,
+                    "program": "/bin/echo",
+                    "args": ["parity-ok"],
+                    "wait_ms": 5000
+                }),
+            )
+            .await
+            .expect("exec");
+        assert_eq!(exec_res["phase"], "Succeeded");
+        assert_eq!(exec_res["result"]["exit_code"], 0);
+        let stdout: Vec<u8> = exec_res["result"]["stdout"]
+            .as_array()
+            .expect("stdout bytes")
+            .iter()
+            .filter_map(|v| v.as_u64().and_then(|b| u8::try_from(b).ok()))
+            .collect();
+        assert_eq!(String::from_utf8_lossy(&stdout), "parity-ok\n");
+
+        // 4. Pause -> Fork -> Destroy cleanly.
+        let paused: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "pause",
+                    "tenant": "default",
+                    "sandbox": "sb-dev-1",
+                    "expected_revision": exec_res["sandbox"]["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "pause-1",
+                    "checkpoint_id": "cp-1"
+                }),
+            )
+            .await
+            .expect("pause");
+        let pause_op = paused["operation_id"].as_str().expect("pause op");
+        let pause_wait: Value = client
+            .get_json(&format!("/v1/operation/{pause_op}?wait_ms=5000"))
+            .await
+            .expect("wait pause");
+        assert_eq!(pause_wait["operation"]["phase"], "Succeeded");
+
+        let forked: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "fork",
+                    "source_tenant": "default",
+                    "source_sandbox": "sb-dev-1",
+                    "child_tenant": "default",
+                    "child_sandbox": "sb-dev-fork",
+                    "idempotency_key": "fork-1",
+                    "now_unix_ms": unix_now_ms()
+                }),
+            )
+            .await
+            .expect("fork");
+        let fork_assign: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "assign",
+                    "tenant": "default",
+                    "sandbox": "sb-dev-fork",
+                    "node_id": "local-test-node",
+                    "expected_revision": forked["sandbox"]["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "fork-assign-1"
+                }),
+            )
+            .await
+            .expect("fork assign");
+        let fa_op = fork_assign["operation_id"].as_str().expect("fa op");
+        let fa_wait: Value = client
+            .get_json(&format!("/v1/operation/{fa_op}?wait_ms=5000"))
+            .await
+            .expect("wait fork assign");
+        assert_eq!(fa_wait["operation"]["phase"], "Succeeded");
+
+        // 5. Parallel burst create of 16 concurrent sandboxes via JoinSet.
+        let mut set = tokio::task::JoinSet::new();
+        for idx in 0..16_u32 {
+            let endpoint = format!("http://{}", running.addr);
+            set.spawn(async move {
+                let c = ApiClient::new(&endpoint, None).expect("client");
+                let sb_name = format!("sb-burst-{idx}");
+                let cr: Value = c
+                    .post_json(
+                        "/v1/command",
+                        &json!({
+                            "op": "create",
+                            "tenant": "default",
+                            "sandbox": sb_name,
+                            "spec": {
+                                "image_ref": "/rootfs.ext4",
+                                "vcpu_count": 1,
+                                "memory_mib": 128,
+                                "renewal_window_ms": 10000
+                            },
+                            "idempotency_key": format!("burst-cr-{idx}"),
+                            "now_unix_ms": unix_now_ms()
+                        }),
+                    )
+                    .await
+                    .expect("burst create");
+                let rev = cr["sandbox"]["revision"].as_u64().expect("rev");
+                let asg: Value = c
+                    .post_json(
+                        "/v1/command",
+                        &json!({
+                            "op": "assign",
+                            "tenant": "default",
+                            "sandbox": sb_name,
+                            "node_id": "local-test-node",
+                            "expected_revision": rev,
+                            "idempotency_key": format!("burst-asg-{idx}")
+                        }),
+                    )
+                    .await
+                    .expect("burst assign");
+                let op = asg["operation_id"].as_str().expect("op");
+                let done: Value = c
+                    .get_json(&format!("/v1/operation/{op}?wait_ms=5000"))
+                    .await
+                    .expect("wait");
+                assert_eq!(done["operation"]["phase"], "Succeeded");
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.expect("burst task succeeded");
+        }
+
+        running.shutdown().await;
+    }
+}

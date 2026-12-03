@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(unix)]
 //! Hard Correctness Oracle & Chaos test suite for Wave 4 kernel/VMM/storage/UFFD layers.
 //!
 //! Covers:
@@ -43,7 +44,15 @@ const REGION_B_BASE: u64 = 0x7000_1000_0000;
 fn unique_temp_dir(label: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("mo-{label}-{}-{seq}", std::process::id()));
+    let base = {
+        let tmp = std::env::temp_dir();
+        if tmp.as_os_str().len() > 32 && Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            tmp
+        }
+    };
+    let dir = base.join(format!("mo-{label}-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     dir

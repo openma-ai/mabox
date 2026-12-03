@@ -1,9 +1,15 @@
 # Native daemon
 
-`mabox-daemon` is the first runnable single-node entry point. It combines the
-durable native control state machine with a Firecracker-backed loopback node.
-It does not create Kubernetes objects and it does not provide a weaker local
-process fallback.
+`mabox-daemon` is the single-node JSONL entry point. It combines the durable
+native control state machine (`SqliteStore` by default, or `LsmStore` /
+`FileStore` via `ControlStore` dependency inversion) with a loopback node
+runtime (`FirecrackerRuntime` by default; local non-cloud setups can opt into
+`MABOX_RUNTIME=auto|apple-vz|linux-ns|wsl|container|in-memory`). It does not
+create Kubernetes objects and never falls back to an unisolated host process.
+
+For interactive local development with the full cloud-identical HTTP API,
+`@mabox/sdk` compatibility, and developer CLI commands, prefer `mabox dev`
+documented in [Local development](local-dev.md).
 
 The daemon requires a Linux host with read/write `/dev/kvm`, a Firecracker
 binary, and a guest kernel image. Runtime state and control metadata are kept

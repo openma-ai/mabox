@@ -1,0 +1,775 @@
+import Darwin
+import Dispatch
+import Foundation
+import Virtualization
+
+// MARK: - Configuration Schema
+
+struct ShareConfig: Decodable {
+    let tag: String
+    let host_path: String
+    let read_only: Bool
+}
+
+struct VmConfig: Decodable {
+    let kernel_path: String
+    let initrd_path: String?
+    let boot_args: String
+    let rootfs_path: String
+    let console_log_path: String
+    let ctl_socket_path: String
+    let vsock_socket_path: String
+    let proxy_vsock_port: UInt32
+    let vcpu_count: Int
+    let memory_mib: UInt64
+    let machine_identifier_path: String
+    let restore_state_path: String?
+    let shares: [ShareConfig]?
+    let enable_nat: Bool?
+    let enable_rosetta: Bool?
+}
+
+struct ControlCommand: Decodable {
+    let cmd: String
+    let state_path: String?
+    let target_bytes: UInt64?
+}
+
+// MARK: - POSIX Unix Domain Socket Helpers
+
+func createUnixListener(path: String) throws -> Int32 {
+    unlink(path)
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else {
+        throw NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(errno),
+            userInfo: [NSLocalizedDescriptionKey: "socket(AF_UNIX) failed: \(String(cString: strerror(errno)))"]
+        )
+    }
+    var noSigPipe: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(path.utf8)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+    guard pathBytes.count <= maxLen else {
+        close(fd)
+        throw NSError(
+            domain: "mabox.vz",
+            code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "unix socket path exceeds \(maxLen) bytes: \(path)"]
+        )
+    }
+    withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+        for (i, byte) in pathBytes.enumerated() {
+            rawBuf[i] = byte
+        }
+        rawBuf[pathBytes.count] = 0
+    }
+
+    let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let bindResult = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+            bind(fd, sockPtr, addrLen)
+        }
+    }
+    guard bindResult == 0 else {
+        let err = errno
+        close(fd)
+        throw NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(err),
+            userInfo: [NSLocalizedDescriptionKey: "bind(\(path)) failed: \(String(cString: strerror(err)))"]
+        )
+    }
+    guard listen(fd, 128) == 0 else {
+        let err = errno
+        close(fd)
+        throw NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(err),
+            userInfo: [NSLocalizedDescriptionKey: "listen(\(path)) failed: \(String(cString: strerror(err)))"]
+        )
+    }
+    return fd
+}
+
+func connectUnixSocket(path: String) -> Int32 {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return -1 }
+    var noSigPipe: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(path.utf8)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+    guard pathBytes.count <= maxLen else {
+        close(fd)
+        return -1
+    }
+    withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+        for (i, byte) in pathBytes.enumerated() {
+            rawBuf[i] = byte
+        }
+        rawBuf[pathBytes.count] = 0
+    }
+    let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let rc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+            connect(fd, sockPtr, addrLen)
+        }
+    }
+    if rc != 0 {
+        close(fd)
+        return -1
+    }
+    return fd
+}
+
+func writeAll(fd: Int32, bytes: UnsafePointer<UInt8>, count: Int) -> Bool {
+    var written = 0
+    while written < count {
+        let n = Darwin.write(fd, bytes.advanced(by: written), count - written)
+        if n < 0 {
+            if errno == EINTR { continue }
+            return false
+        }
+        if n == 0 { return false }
+        written += n
+    }
+    return true
+}
+
+func writeString(fd: Int32, text: String) -> Bool {
+    let data = Array(text.utf8)
+    return data.withUnsafeBufferPointer { buf in
+        guard let base = buf.baseAddress else { return true }
+        return writeAll(fd: fd, bytes: base, count: buf.count)
+    }
+}
+
+func readLine(fd: Int32, maxBytes: Int = 65536) -> String? {
+    var bytes: [UInt8] = []
+    bytes.reserveCapacity(128)
+    var ch: UInt8 = 0
+    while bytes.count < maxBytes {
+        let n = Darwin.read(fd, &ch, 1)
+        if n < 0 {
+            if errno == EINTR { continue }
+            return nil
+        }
+        if n == 0 {
+            if bytes.isEmpty { return nil }
+            break
+        }
+        if ch == 0x0A { // '\n'
+            break
+        }
+        if ch != 0x0D { // skip '\r'
+            bytes.append(ch)
+        }
+    }
+    return String(bytes: bytes, encoding: .utf8)
+}
+
+func copyStream(from srcFd: Int32, to dstFd: Int32) {
+    var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+    while true {
+        let n = buffer.withUnsafeMutableBufferPointer { buf in
+            Darwin.read(srcFd, buf.baseAddress, buf.count)
+        }
+        if n < 0 {
+            if errno == EINTR { continue }
+            break
+        }
+        if n == 0 {
+            break
+        }
+        let ok = buffer.withUnsafeBufferPointer { buf in
+            writeAll(fd: dstFd, bytes: buf.baseAddress!, count: n)
+        }
+        if !ok {
+            break
+        }
+    }
+    _ = Darwin.shutdown(dstFd, SHUT_WR)
+}
+
+let sharedSpliceQueue = DispatchQueue(label: "mabox.vz.splice", attributes: .concurrent)
+
+/// Bidirectionally splices a Unix socket fd and a `VZVirtioSocketConnection`,
+/// retaining the connection object until both directions complete so its fd
+/// stays open for the entire transfer.
+func spliceSocketAndVsock(udsFd: Int32, connection: VZVirtioSocketConnection) {
+    let vzFd = connection.fileDescriptor
+    var noSigPipe: Int32 = 1
+    setsockopt(udsFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    setsockopt(vzFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+    let group = DispatchGroup()
+
+    group.enter()
+    sharedSpliceQueue.async {
+        copyStream(from: udsFd, to: vzFd)
+        group.leave()
+    }
+
+    group.enter()
+    sharedSpliceQueue.async {
+        copyStream(from: vzFd, to: udsFd)
+        group.leave()
+    }
+
+    group.notify(queue: sharedSpliceQueue) {
+        // Retain `connection` explicitly until here so `vzFd` is not closed early.
+        _ = connection.destinationPort
+        close(udsFd)
+    }
+}
+
+// MARK: - Guest->Host Vsock Listener (mabox-proxy egress port 1025)
+
+final class VsockProxyDelegate: NSObject, VZVirtioSocketListenerDelegate {
+    let targetUdsPath: String
+
+    init(targetUdsPath: String) {
+        self.targetUdsPath = targetUdsPath
+    }
+
+    func listener(
+        _ listener: VZVirtioSocketListener,
+        shouldAcceptNewConnection connection: VZVirtioSocketConnection,
+        from socketDevice: VZVirtioSocketDevice
+    ) -> Bool {
+        let udsFd = connectUnixSocket(path: targetUdsPath)
+        guard udsFd >= 0 else {
+            return false
+        }
+        spliceSocketAndVsock(udsFd: udsFd, connection: connection)
+        return true
+    }
+}
+
+// MARK: - VM Delegate
+
+final class VmLifecycleDelegate: NSObject, VZVirtualMachineDelegate {
+    let ctlSocketPath: String
+    let vsockSocketPath: String
+
+    init(ctlSocketPath: String, vsockSocketPath: String) {
+        self.ctlSocketPath = ctlSocketPath
+        self.vsockSocketPath = vsockSocketPath
+    }
+
+    func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        unlink(ctlSocketPath)
+        unlink(vsockSocketPath)
+        exit(0)
+    }
+
+    func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+        fputs("mabox-vz-helper: VM stopped with error: \(error.localizedDescription)\n", stderr)
+        unlink(ctlSocketPath)
+        unlink(vsockSocketPath)
+        exit(1)
+    }
+}
+
+// MARK: - JSON Response Encoding
+
+func jsonResponse(ok: Bool, state: String? = nil, error: String? = nil) -> String {
+    var obj: [String: Any] = ["ok": ok]
+    if let state = state { obj["state"] = state }
+    if let error = error { obj["error"] = error }
+    if let data = try? JSONSerialization.data(withJSONObject: obj),
+       let text = String(data: data, encoding: .utf8) {
+        return text + "\n"
+    }
+    return ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"serialization failure\"}\n"
+}
+
+func vmStateName(_ state: VZVirtualMachine.State) -> String {
+    switch state {
+    case .stopped: return "stopped"
+    case .running: return "running"
+    case .paused: return "paused"
+    case .error: return "error"
+    case .starting: return "starting"
+    case .pausing: return "pausing"
+    case .resuming: return "resuming"
+    case .stopping: return "stopping"
+    case .saving: return "saving"
+    case .restoring: return "restoring"
+    @unknown default: return "unknown"
+    }
+}
+
+// MARK: - Main Entry Point
+
+func parseConfigPath() -> String? {
+    let args = CommandLine.arguments
+    if args.count == 2 && args[1] == "--probe" {
+        let supported = VZVirtualMachine.isSupported
+        var saveRestore = false
+        var rosetta = false
+        #if arch(arm64)
+        if #available(macOS 14.0, *) {
+            saveRestore = supported
+        }
+        if #available(macOS 13.0, *) {
+            rosetta = VZLinuxRosettaDirectoryShare.availability == .installed
+        }
+        #endif
+        print("{\"supported\":\(supported ? "true" : "false"),\"save_restore\":\(saveRestore ? "true" : "false"),\"rosetta\":\(rosetta ? "true" : "false")}")
+        exit(0)
+    }
+    for i in 1..<args.count {
+        if args[i] == "--config" && i + 1 < args.count {
+            return args[i + 1]
+        }
+    }
+    return nil
+}
+
+func main() {
+    signal(SIGPIPE, SIG_IGN)
+
+    guard let configPath = parseConfigPath() else {
+        fputs("usage: mabox-vz-helper [--probe | --config <config.json>]\n", stderr)
+        exit(2)
+    }
+
+    guard VZVirtualMachine.isSupported else {
+        fputs("mabox-vz-helper: Apple Virtualization.framework is not supported on this host\n", stderr)
+        exit(1)
+    }
+
+    let config: VmConfig
+    do {
+        let data = try Data(contentsOf: URL(fileURLWithPath: configPath))
+        config = try JSONDecoder().decode(VmConfig.self, from: data)
+    } catch {
+        fputs("mabox-vz-helper: failed to load config: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+    // Build VZVirtualMachineConfiguration
+    let vzConfig = VZVirtualMachineConfiguration()
+    vzConfig.cpuCount = max(1, min(config.vcpu_count, VZVirtualMachineConfiguration.maximumAllowedCPUCount))
+    let memBytes = max(
+        VZVirtualMachineConfiguration.minimumAllowedMemorySize,
+        min(config.memory_mib * 1024 * 1024, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
+    )
+    vzConfig.memorySize = memBytes
+
+    // Generic platform with persisted machine identifier (required for save/restore parity).
+    let platform = VZGenericPlatformConfiguration()
+    let idURL = URL(fileURLWithPath: config.machine_identifier_path)
+    if let existingData = try? Data(contentsOf: idURL),
+       let existingId = VZGenericMachineIdentifier(dataRepresentation: existingData) {
+        platform.machineIdentifier = existingId
+    } else {
+        let freshId = VZGenericMachineIdentifier()
+        try? freshId.dataRepresentation.write(to: idURL, options: .atomic)
+        platform.machineIdentifier = freshId
+    }
+    vzConfig.platform = platform
+
+    // Linux direct kernel boot
+    let bootLoader = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: config.kernel_path))
+    bootLoader.commandLine = config.boot_args
+    if let initrd = config.initrd_path, !initrd.isEmpty {
+        bootLoader.initialRamdiskURL = URL(fileURLWithPath: initrd)
+    }
+    vzConfig.bootLoader = bootLoader
+
+    // Rootfs Virtio block device
+    do {
+        let diskAttachment = try VZDiskImageStorageDeviceAttachment(
+            url: URL(fileURLWithPath: config.rootfs_path),
+            readOnly: false,
+            cachingMode: .cached,
+            synchronizationMode: .none
+        )
+        vzConfig.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)]
+    } catch {
+        fputs("mabox-vz-helper: failed to attach rootfs: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+    // Virtio serial console to log file
+    do {
+        let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
+        serial.attachment = try VZFileSerialPortAttachment(
+            url: URL(fileURLWithPath: config.console_log_path),
+            append: true
+        )
+        vzConfig.serialPorts = [serial]
+    } catch {
+        fputs("mabox-vz-helper: failed to configure serial log: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+    // Virtio-VSOCK + Entropy + Memory Balloon
+    vzConfig.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+    vzConfig.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+    vzConfig.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
+
+    // Optional VirtioFS directory shares + optional Rosetta 2 for Linux x86_64 binaries
+    var directoryDevices: [VZDirectorySharingDeviceConfiguration] = []
+    if let shares = config.shares, !shares.isEmpty {
+        for share in shares {
+            let sharedDir = VZSharedDirectory(url: URL(fileURLWithPath: share.host_path), readOnly: share.read_only)
+            let fsDev = VZVirtioFileSystemDeviceConfiguration(tag: share.tag)
+            fsDev.share = VZSingleDirectoryShare(directory: sharedDir)
+            directoryDevices.append(fsDev)
+        }
+    }
+    if config.enable_rosetta == true {
+        #if arch(arm64)
+        if #available(macOS 13.0, *) {
+            if VZLinuxRosettaDirectoryShare.availability == .installed,
+               let rosettaShare = try? VZLinuxRosettaDirectoryShare() {
+                let rosettaDev = VZVirtioFileSystemDeviceConfiguration(tag: "rosetta")
+                rosettaDev.share = rosettaShare
+                directoryDevices.append(rosettaDev)
+            }
+        }
+        #endif
+    }
+    if !directoryDevices.isEmpty {
+        vzConfig.directorySharingDevices = directoryDevices
+    }
+
+    // Optional NAT networking (disabled by default: air-gapped VM using vsock mabox-proxy)
+    if config.enable_nat == true {
+        let net = VZVirtioNetworkDeviceConfiguration()
+        net.attachment = VZNATNetworkDeviceAttachment()
+        vzConfig.networkDevices = [net]
+    }
+
+    do {
+        try vzConfig.validate()
+    } catch {
+        fputs("mabox-vz-helper: invalid VM configuration: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+    let vmQueue = DispatchQueue(label: "mabox.vz.vm")
+    let vm = VZVirtualMachine(configuration: vzConfig, queue: vmQueue)
+    let vmDelegate = VmLifecycleDelegate(
+        ctlSocketPath: config.ctl_socket_path,
+        vsockSocketPath: config.vsock_socket_path
+    )
+    vm.delegate = vmDelegate
+
+    // Bind guest->host vsock proxy listener on proxy_vsock_port (default 1025)
+    let proxyUdsPath = "\(config.vsock_socket_path)_\(config.proxy_vsock_port)"
+    let proxyListener = VZVirtioSocketListener()
+    let proxyDelegate = VsockProxyDelegate(targetUdsPath: proxyUdsPath)
+    proxyListener.delegate = proxyDelegate
+
+    let setupSem = DispatchSemaphore(value: 0)
+    var setupError: Error? = nil
+
+    vmQueue.async {
+        if let socketDevice = vm.socketDevices.first as? VZVirtioSocketDevice {
+            socketDevice.setSocketListener(proxyListener, forPort: config.proxy_vsock_port)
+        }
+        if let restorePath = config.restore_state_path, !restorePath.isEmpty {
+            #if arch(arm64)
+            if #available(macOS 14.0, *) {
+                vm.restoreMachineStateFrom(url: URL(fileURLWithPath: restorePath)) { err in
+                    if let err = err {
+                        setupError = err
+                        setupSem.signal()
+                        return
+                    }
+                    vm.resume { resumeResult in
+                        if case .failure(let resumeErr) = resumeResult {
+                            setupError = resumeErr
+                        }
+                        setupSem.signal()
+                    }
+                }
+            } else {
+                setupError = NSError(
+                    domain: "mabox.vz",
+                    code: 10,
+                    userInfo: [NSLocalizedDescriptionKey: "VM state restore requires macOS 14+ on Apple Silicon"]
+                )
+                setupSem.signal()
+            }
+            #else
+            setupError = NSError(
+                domain: "mabox.vz",
+                code: 10,
+                userInfo: [NSLocalizedDescriptionKey: "VM state restore requires Apple Silicon (arm64)"]
+            )
+            setupSem.signal()
+            #endif
+        } else {
+            vm.start { result in
+                if case .failure(let err) = result {
+                    setupError = err
+                }
+                setupSem.signal()
+            }
+        }
+    }
+    setupSem.wait()
+
+    if let err = setupError {
+        fputs("mabox-vz-helper: VM startup failed: \(err.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+    // Create host->guest vsock UDS bridge (Firecracker CONNECT <port> protocol)
+    let vsockListenFd: Int32
+    let ctlListenFd: Int32
+    do {
+        vsockListenFd = try createUnixListener(path: config.vsock_socket_path)
+        ctlListenFd = try createUnixListener(path: config.ctl_socket_path)
+    } catch {
+        fputs("mabox-vz-helper: failed to bind unix sockets: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+    // Accept host->guest vsock CONNECT requests concurrently
+    let vsockAcceptQueue = DispatchQueue(label: "mabox.vz.vsock.accept", attributes: .concurrent)
+    vsockAcceptQueue.async {
+        while true {
+            let clientFd = Darwin.accept(vsockListenFd, nil, nil)
+            if clientFd < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            vsockAcceptQueue.async {
+                guard let line = readLine(fd: clientFd, maxBytes: 256) else {
+                    close(clientFd)
+                    return
+                }
+                let parts = line.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ")
+                guard parts.count == 2, parts[0] == "CONNECT", let port = UInt32(parts[1]) else {
+                    _ = writeString(fd: clientFd, text: "ERR invalid handshake\n")
+                    close(clientFd)
+                    return
+                }
+
+                let connSem = DispatchSemaphore(value: 0)
+                var connected: VZVirtioSocketConnection? = nil
+                var connectError: Error? = nil
+
+                vmQueue.async {
+                    guard let socketDevice = vm.socketDevices.first as? VZVirtioSocketDevice else {
+                        connectError = NSError(
+                            domain: "mabox.vz",
+                            code: 11,
+                            userInfo: [NSLocalizedDescriptionKey: "no virtio socket device"]
+                        )
+                        connSem.signal()
+                        return
+                    }
+                    socketDevice.connect(toPort: port) { result in
+                        switch result {
+                        case .success(let conn):
+                            connected = conn
+                        case .failure(let err):
+                            connectError = err
+                        }
+                        connSem.signal()
+                    }
+                }
+                connSem.wait()
+
+                guard let vzConn = connected else {
+                    let msg = connectError?.localizedDescription ?? "vsock connect failed"
+                    _ = writeString(fd: clientFd, text: "ERR \(msg)\n")
+                    close(clientFd)
+                    return
+                }
+                guard writeString(fd: clientFd, text: "OK \(port)\n") else {
+                    close(clientFd)
+                    return
+                }
+                spliceSocketAndVsock(udsFd: clientFd, connection: vzConn)
+            }
+        }
+    }
+
+    // Control socket accept loop (JSON-line commands)
+    let ctlQueue = DispatchQueue(label: "mabox.vz.ctl")
+    ctlQueue.async {
+        while true {
+            let clientFd = Darwin.accept(ctlListenFd, nil, nil)
+            if clientFd < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            defer { close(clientFd) }
+            guard let line = readLine(fd: clientFd, maxBytes: 65536),
+                  let data = line.data(using: .utf8),
+                  let cmd = try? JSONDecoder().decode(ControlCommand.self, from: data) else {
+                _ = writeString(fd: clientFd, text: jsonResponse(ok: false, error: "invalid command JSON"))
+                continue
+            }
+
+            let sem = DispatchSemaphore(value: 0)
+            var reply = jsonResponse(ok: false, error: "unhandled command")
+            var shouldExit = false
+
+            vmQueue.async {
+                switch cmd.cmd {
+                case "status":
+                    reply = jsonResponse(ok: true, state: vmStateName(vm.state))
+                    sem.signal()
+
+                case "pause":
+                    if vm.state == .paused {
+                        reply = jsonResponse(ok: true, state: "paused")
+                        sem.signal()
+                    } else {
+                        vm.pause { result in
+                            switch result {
+                            case .success:
+                                reply = jsonResponse(ok: true, state: "paused")
+                            case .failure(let err):
+                                reply = jsonResponse(ok: false, error: err.localizedDescription)
+                            }
+                            sem.signal()
+                        }
+                    }
+
+                case "resume":
+                    if vm.state == .running {
+                        reply = jsonResponse(ok: true, state: "running")
+                        sem.signal()
+                    } else {
+                        vm.resume { result in
+                            switch result {
+                            case .success:
+                                reply = jsonResponse(ok: true, state: "running")
+                            case .failure(let err):
+                                reply = jsonResponse(ok: false, error: err.localizedDescription)
+                            }
+                            sem.signal()
+                        }
+                    }
+
+                case "save":
+                    guard let statePath = cmd.state_path, !statePath.isEmpty else {
+                        reply = jsonResponse(ok: false, error: "save requires state_path")
+                        sem.signal()
+                        return
+                    }
+                    #if arch(arm64)
+                    if #available(macOS 14.0, *) {
+                        unlink(statePath)
+                        vm.saveMachineStateTo(url: URL(fileURLWithPath: statePath)) { err in
+                            if let err = err {
+                                reply = jsonResponse(ok: false, error: err.localizedDescription)
+                            } else {
+                                reply = jsonResponse(ok: true, state: vmStateName(vm.state))
+                            }
+                            sem.signal()
+                        }
+                    } else {
+                        reply = jsonResponse(ok: false, error: "saveMachineStateTo requires macOS 14+ on Apple Silicon")
+                        sem.signal()
+                    }
+                    #else
+                    reply = jsonResponse(ok: false, error: "saveMachineStateTo requires Apple Silicon (arm64)")
+                    sem.signal()
+                    #endif
+
+                case "balloon":
+                    guard let targetBytes = cmd.target_bytes else {
+                        reply = jsonResponse(ok: false, error: "balloon requires target_bytes")
+                        sem.signal()
+                        return
+                    }
+                    if let balloon = vm.memoryBalloonDevices.first as? VZVirtioTraditionalMemoryBalloonDevice {
+                        balloon.targetVirtualMachineMemorySize = targetBytes
+                        reply = jsonResponse(ok: true, state: vmStateName(vm.state))
+                    } else {
+                        reply = jsonResponse(ok: false, error: "no virtio memory balloon device")
+                    }
+                    sem.signal()
+
+                case "stop":
+                    shouldExit = true
+                    if vm.canStop {
+                        vm.stop { err in
+                            if let err = err {
+                                reply = jsonResponse(ok: false, error: err.localizedDescription)
+                            } else {
+                                reply = jsonResponse(ok: true, state: "stopped")
+                            }
+                            sem.signal()
+                        }
+                    } else {
+                        reply = jsonResponse(ok: true, state: vmStateName(vm.state))
+                        sem.signal()
+                    }
+
+                default:
+                    reply = jsonResponse(ok: false, error: "unknown cmd: \(cmd.cmd)")
+                    sem.signal()
+                }
+            }
+
+            sem.wait()
+            _ = writeString(fd: clientFd, text: reply)
+            if shouldExit {
+                unlink(config.ctl_socket_path)
+                unlink(config.vsock_socket_path)
+                exit(0)
+            }
+        }
+    }
+
+    // Handle SIGTERM / SIGINT cleanly
+    let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: vmQueue)
+    signal(SIGTERM, SIG_IGN)
+    termSrc.setEventHandler {
+        if vm.canStop {
+            vm.stop { _ in
+                unlink(config.ctl_socket_path)
+                unlink(config.vsock_socket_path)
+                exit(0)
+            }
+        } else {
+            unlink(config.ctl_socket_path)
+            unlink(config.vsock_socket_path)
+            exit(0)
+        }
+    }
+    termSrc.resume()
+
+    let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: vmQueue)
+    signal(SIGINT, SIG_IGN)
+    intSrc.setEventHandler {
+        if vm.canStop {
+            vm.stop { _ in
+                unlink(config.ctl_socket_path)
+                unlink(config.vsock_socket_path)
+                exit(0)
+            }
+        } else {
+            unlink(config.ctl_socket_path)
+            unlink(config.vsock_socket_path)
+            exit(0)
+        }
+    }
+    intSrc.resume()
+
+    // Keep references alive for the process lifetime.
+    withExtendedLifetime((vmDelegate, proxyListener, proxyDelegate, termSrc, intSrc)) {
+        dispatchMain()
+    }
+}
+
+main()

@@ -1,0 +1,487 @@
+//! Dual-architecture Technology Compatibility Kit (TCK) for [`ControlRepository`].
+//!
+//! Runs the exact same behavioral contract across every control-plane
+//! persistence backend (`SqliteStore`, `LsmStore`, `ControlStoreRepository<MemoryStore>`,
+//! `ControlStoreRepository<FileStore>`, and opt-in `NormalizedPostgresStore`
+//! when `MABOX_TEST_PG_DSN` is configured) to guarantee identical state-machine,
+//! fencing, idempotency, binary exec, checkpoint/fork, lease, autopause,
+//! restart-reconciliation, audit, and pruning semantics between local and cloud.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use mabox_control::{
+    CheckpointRef, ControlError, ControlRepository, ControlStoreRepository, CreateRequest,
+    DesiredState, ExecRequest, FileStore, IdempotencyKey, LsmStore, MemoryStore, NodeCommandKind,
+    NodeEvent, NodeExecResult, NodeId, OperationKind, OperationPhase, SandboxKey, SandboxPolicy,
+    SandboxStateWire, SqliteStore,
+};
+use mabox_core::{SandboxId, SandboxSpec, SandboxState};
+use serde_json::json;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = env::temp_dir().join(format!(
+            "mabox-repo-tck-{prefix}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sample_spec(hard_ttl: Option<Duration>, lease_ttl: Option<Duration>) -> SandboxSpec {
+    SandboxSpec {
+        image_ref: "/rootfs.ext4".to_owned(),
+        vcpu_count: 1,
+        memory_mib: 256,
+        hard_ttl,
+        lease_ttl,
+        renewal_window: Duration::from_secs(30),
+    }
+}
+
+fn key(tenant: &str, sandbox: &str) -> SandboxKey {
+    SandboxKey::new(tenant, SandboxId::new(sandbox).expect("valid id")).expect("valid key")
+}
+
+fn idem(raw: &str) -> IdempotencyKey {
+    IdempotencyKey::new(raw).expect("valid idempotency key")
+}
+
+/// Runs the complete `ControlRepository` conformance suite against `repo`.
+#[allow(clippy::too_many_lines)]
+async fn run_repository_tck<R: ControlRepository>(repo: &R) {
+    let backend = repo.backend_name();
+    repo.check_ready()
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] check_ready failed: {e}"));
+
+    // 1. Node heartbeat + capacity registration.
+    let node_a = NodeId::new("tck-node-a").expect("node_a");
+    let node_b = NodeId::new("tck-node-b").expect("node_b");
+    repo.heartbeat(&node_a, 8, 8192, 1_000)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] heartbeat node_a: {e}"));
+    repo.heartbeat(&node_b, 8, 8192, 1_000)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] heartbeat node_b: {e}"));
+
+    // 2. Create with policy + idempotent replay + conflicting payload rejection.
+    let sb1 = key("tenant-tck", "sb-primary");
+    let mut policy1 = SandboxPolicy::default();
+    policy1.autopause.enabled = true;
+    policy1.autopause.idle_ttl_ms = 5_000;
+    policy1.autopause.grace_period_ms = 0;
+    let create_req = CreateRequest {
+        key: sb1.clone(),
+        spec: sample_spec(
+            Some(Duration::from_secs(600)),
+            Some(Duration::from_secs(120)),
+        ),
+        idempotency_key: idem("tck-create-1"),
+        now_unix_ms: 1_000,
+    };
+    let op1 = repo
+        .create_with_policy(&create_req, &policy1)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] create_with_policy: {e}"));
+    assert!(!op1.replayed, "[{backend}] first create must not replay");
+    assert_eq!(op1.sandbox.observed, SandboxState::Creating);
+    assert_eq!(
+        repo.active_sandbox_count("tenant-tck")
+            .await
+            .expect("active count"),
+        1
+    );
+
+    let replay_op1 = repo
+        .create_with_policy(&create_req, &policy1)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] idempotent create replay: {e}"));
+    assert!(replay_op1.replayed, "[{backend}] duplicate key must replay");
+    assert_eq!(replay_op1.operation_id, op1.operation_id);
+
+    let mut conflicting_req = create_req.clone();
+    conflicting_req.spec.memory_mib = 512;
+    let conflict_err = repo
+        .create_with_policy(&conflicting_req, &policy1)
+        .await
+        .expect_err("reusing idempotency key with different payload must fail");
+    assert!(
+        matches!(conflict_err, ControlError::IdempotencyConflict),
+        "[{backend}] expected IdempotencyConflict, got {conflict_err:?}"
+    );
+
+    // 3. Assign node + revision conflict rejection + pending dispatch + stale fence rejection.
+    let stale_rev_err = repo
+        .assign_node(
+            &sb1,
+            &node_a,
+            op1.sandbox.revision + 99,
+            &idem("tck-assign-bad-rev"),
+        )
+        .await
+        .expect_err("stale revision must be rejected");
+    assert!(
+        matches!(stale_rev_err, ControlError::RevisionConflict { .. }),
+        "[{backend}] expected RevisionConflict, got {stale_rev_err:?}"
+    );
+
+    let start_cmd = repo
+        .assign_node(&sb1, &node_a, op1.sandbox.revision, &idem("tck-assign-1"))
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] assign_node: {e}"));
+    assert_eq!(start_cmd.kind, NodeCommandKind::Start);
+    assert_eq!(start_cmd.fence_token, 1);
+
+    let (pending_cmds, pending_execs) = repo
+        .pending_dispatches(&node_a)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] pending_dispatches: {e}"));
+    assert_eq!(pending_cmds.len(), 1, "[{backend}] 1 pending start command");
+    assert_eq!(pending_execs.len(), 0);
+
+    // Stale fence token must fail closed.
+    let stale_event = NodeEvent {
+        operation_id: start_cmd.operation_id.clone(),
+        sandbox: sb1.sandbox.as_str().to_owned(),
+        observed: SandboxStateWire::Running,
+        generation: 1,
+        fence_token: 0,
+        checkpoint: None,
+        error: None,
+    };
+    let fence_err = repo
+        .apply_node_event(&sb1, &stale_event)
+        .await
+        .expect_err("stale fence token must fail");
+    assert!(
+        matches!(fence_err, ControlError::StaleFence { .. }),
+        "[{backend}] expected StaleFence, got {fence_err:?}"
+    );
+
+    let running_event = NodeEvent {
+        operation_id: start_cmd.operation_id.clone(),
+        sandbox: sb1.sandbox.as_str().to_owned(),
+        observed: SandboxStateWire::Running,
+        generation: 1,
+        fence_token: start_cmd.fence_token,
+        checkpoint: None,
+        error: None,
+    };
+    let running = repo
+        .apply_node_event(&sb1, &running_event)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] apply Running event: {e}"));
+    assert_eq!(running.observed, SandboxState::Running);
+    assert_eq!(running.runtime_generation, 1);
+
+    // 4. Durable Exec + binary stdout/stderr round-trip + operation lookup.
+    let mut exec_env = BTreeMap::new();
+    exec_env.insert("MODE".to_owned(), "tck".to_owned());
+    let exec_req = ExecRequest {
+        request_id: 77,
+        program: "/bin/sh".to_owned(),
+        args: vec!["-c".to_owned(), "printf '\\x00\\xffok'".to_owned()],
+        cwd: Some("/workspace".to_owned()),
+        env: exec_env,
+        timeout_ms: Some(5_000),
+    };
+    let exec_op = repo
+        .exec(&sb1, running.revision, &idem("tck-exec-1"), &exec_req)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] enqueue exec: {e}"));
+    assert!(!exec_op.replayed);
+
+    let (_, pending_execs) = repo
+        .pending_dispatches(&node_a)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] pending execs: {e}"));
+    assert_eq!(pending_execs.len(), 1);
+    assert_eq!(pending_execs[0].request.operation_id, exec_op.operation_id);
+
+    let binary_stdout = vec![0x00, 0xff, b'o', b'k'];
+    let binary_stderr = vec![0xfe, 0x01];
+    let exec_result_msg = NodeExecResult {
+        operation_id: exec_op.operation_id.clone(),
+        sandbox: sb1.sandbox.as_str().to_owned(),
+        generation: running.runtime_generation,
+        fence_token: running.fence_token,
+        request_id: 77,
+        stdout: binary_stdout.clone(),
+        stderr: binary_stderr.clone(),
+        exit_code: 0,
+        error: None,
+    };
+    let committed_exec = repo
+        .apply_node_exec_result(&sb1, &exec_result_msg)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] apply exec result: {e}"));
+    assert_eq!(committed_exec.stdout, binary_stdout);
+    assert_eq!(committed_exec.stderr, binary_stderr);
+    assert_eq!(committed_exec.exit_code, Some(0));
+
+    let (persisted_op, persisted_res) = repo
+        .get_operation(&exec_op.operation_id)
+        .await
+        .expect("get_operation")
+        .expect("operation exists");
+    assert_eq!(persisted_op.phase, OperationPhase::Succeeded);
+    let persisted_res = persisted_res.expect("exec result persisted");
+    assert_eq!(persisted_res.stdout, binary_stdout);
+    assert_eq!(persisted_res.stderr, binary_stderr);
+
+    // 5. Pause with checkpoint -> Fork child sandbox -> Resume parent.
+    let current = repo.get_public_sandbox(&sb1).await.expect("get sb1");
+    let cp_ref = CheckpointRef {
+        source_sandbox: sb1.sandbox.as_str().to_owned(),
+        checkpoint_id: "cp-tck-1".to_owned(),
+    };
+    let pause_op = repo
+        .request_node_command(
+            &sb1,
+            current.revision,
+            &idem("tck-pause-1"),
+            OperationKind::Pause,
+            DesiredState::Paused,
+            &NodeCommandKind::Snapshot {
+                checkpoint_id: cp_ref.checkpoint_id.clone(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] request pause: {e}"));
+    let paused = repo
+        .apply_node_event(
+            &sb1,
+            &NodeEvent {
+                operation_id: pause_op.operation_id.clone(),
+                sandbox: sb1.sandbox.as_str().to_owned(),
+                observed: SandboxStateWire::Paused,
+                generation: current.runtime_generation,
+                fence_token: current.fence_token,
+                checkpoint: Some(cp_ref.clone()),
+                error: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] apply Paused event: {e}"));
+    assert_eq!(paused.observed, SandboxState::Paused);
+    assert_eq!(
+        paused.checkpoint.as_ref().map(|c| c.checkpoint_id.as_str()),
+        Some("cp-tck-1")
+    );
+
+    let sb_child = key("tenant-tck", "sb-fork-child");
+    let fork_op = repo
+        .fork(&sb1, &sb_child, &idem("tck-fork-1"), 2_000)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] fork: {e}"));
+    assert_eq!(fork_op.sandbox.observed, SandboxState::Creating);
+    let fork_assign = repo
+        .assign_node(
+            &sb_child,
+            &node_b,
+            fork_op.sandbox.revision,
+            &idem("tck-fork-assign-1"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] assign forked child: {e}"));
+    assert!(
+        matches!(fork_assign.kind, NodeCommandKind::Restore { .. }),
+        "[{backend}] assigning forked child must emit Restore command, got {:?}",
+        fork_assign.kind
+    );
+
+    // Resume parent sandbox back to Running.
+    let resume_op = repo
+        .request_node_command(
+            &sb1,
+            paused.revision,
+            &idem("tck-resume-1"),
+            OperationKind::Resume,
+            DesiredState::Running,
+            &NodeCommandKind::Resume,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] request resume: {e}"));
+    let resumed = repo
+        .apply_node_event(
+            &sb1,
+            &NodeEvent {
+                operation_id: resume_op.operation_id.clone(),
+                sandbox: sb1.sandbox.as_str().to_owned(),
+                observed: SandboxStateWire::Running,
+                generation: paused.runtime_generation,
+                fence_token: paused.fence_token,
+                checkpoint: Some(cp_ref),
+                error: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] apply resumed Running event: {e}"));
+    assert_eq!(resumed.observed, SandboxState::Running);
+
+    // 6. Lease renewal + autopause due detection + node restart reconciliation.
+    let renewed = repo
+        .renew_lease(&sb1, resumed.revision, 60_000, 3_000)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] renew_lease: {e}"));
+    assert!(renewed.revision > resumed.revision);
+
+    let due = repo
+        .autopause_due_records(renewed.last_activity_unix_ms + 10_000)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] autopause_due_records: {e}"));
+    assert!(
+        due.iter().any(|r| r.key == sb1),
+        "[{backend}] sb1 must be eligible for autopause after idle ttl"
+    );
+
+    let autopaused_ops = repo
+        .reconcile_autopause(renewed.last_activity_unix_ms + 10_000)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] reconcile_autopause: {e}"));
+    assert!(
+        !autopaused_ops.is_empty(),
+        "[{backend}] reconcile_autopause must emit pause operation"
+    );
+
+    // Create a short-TTL sandbox and verify reconcile_expired_leases reaps it.
+    let sb_exp = key("tenant-tck", "sb-expiring");
+    let exp_op = repo
+        .create_with_policy(
+            &CreateRequest {
+                key: sb_exp.clone(),
+                spec: sample_spec(Some(Duration::from_secs(40)), Some(Duration::from_secs(40))),
+                idempotency_key: idem("tck-create-exp"),
+                now_unix_ms: 1_000,
+            },
+            &SandboxPolicy::default(),
+        )
+        .await
+        .expect("create expiring sandbox");
+    let exp_cmd = repo
+        .assign_node(
+            &sb_exp,
+            &node_b,
+            exp_op.sandbox.revision,
+            &idem("tck-assign-exp"),
+        )
+        .await
+        .expect("assign expiring sandbox");
+    let _ = repo
+        .apply_node_event(
+            &sb_exp,
+            &NodeEvent {
+                operation_id: exp_cmd.operation_id,
+                sandbox: sb_exp.sandbox.as_str().to_owned(),
+                observed: SandboxStateWire::Running,
+                generation: 1,
+                fence_token: exp_cmd.fence_token,
+                checkpoint: None,
+                error: None,
+            },
+        )
+        .await
+        .expect("mark expiring running");
+    let expired_ops = repo
+        .reconcile_expired_leases(100_000)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] reconcile_expired_leases: {e}"));
+    assert!(
+        expired_ops.iter().any(|op| op.sandbox.key == sb_exp),
+        "[{backend}] expired sandbox must be scheduled for destroy"
+    );
+
+    // Node restart reconciliation fails closed in-flight sandboxes/ops on node_a.
+    let failed_count = repo
+        .reconcile_node_restart(&node_a)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] reconcile_node_restart: {e}"));
+    assert!(
+        failed_count >= 1,
+        "[{backend}] node_a restart must fail closed sb1"
+    );
+
+    // 7. Audit append + history pruning.
+    let audit = repo
+        .record_audit(
+            "tenant-tck",
+            "sb-primary",
+            "tck.probe",
+            "tck-runner",
+            5_000,
+            None,
+            &json!({"backend": backend}),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] record_audit: {e}"));
+    assert_eq!(audit.action, "tck.probe");
+    let events = repo.audit_events().await.expect("audit_events");
+    assert!(events.iter().any(|e| e.action == "tck.probe"));
+
+    let pruned = repo
+        .prune_history(Some(10_000), Some(10_000), 100)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] prune_history: {e}"));
+    assert!(pruned.audit_events_deleted >= 1);
+}
+
+#[tokio::test]
+async fn tck_sqlite_store() {
+    let dir = TempDir::new("sqlite");
+    let store = SqliteStore::open(dir.0.join("control.db")).expect("open sqlite store");
+    run_repository_tck(&store).await;
+}
+
+#[tokio::test]
+async fn tck_lsm_store() {
+    let dir = TempDir::new("lsm");
+    let store = LsmStore::open(dir.0.join("control.lsm")).expect("open lsm store");
+    run_repository_tck(&store).await;
+}
+
+#[tokio::test]
+async fn tck_memory_store_repository() {
+    let repo = ControlStoreRepository::spawn("memory-tck", MemoryStore::default())
+        .expect("spawn memory repo");
+    run_repository_tck(&repo).await;
+}
+
+#[tokio::test]
+async fn tck_file_store_repository() {
+    let dir = TempDir::new("file");
+    let store = FileStore::new(dir.0.join("control-state.json"));
+    let repo = ControlStoreRepository::spawn("file-tck", store).expect("spawn file repo");
+    run_repository_tck(&repo).await;
+}
+
+#[tokio::test]
+async fn tck_normalized_postgres_store_when_configured() {
+    let Ok(dsn) = env::var("MABOX_TEST_PG_DSN") else {
+        return;
+    };
+    if dsn.trim().is_empty() {
+        return;
+    }
+    let store = mabox_control::NormalizedPostgresStore::new(&dsn);
+    run_repository_tck(&store).await;
+}

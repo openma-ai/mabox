@@ -1,0 +1,79 @@
+name: Guest VM Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional GitHub release tag to publish prebuilt guest artifacts to
+        required: false
+        default: ""
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build zero-Docker guest artifacts (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            musl_target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            musl_target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: ${{ matrix.musl_target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Ensure e2fsprogs is installed
+        run: |
+          if ! command -v mke2fs >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y e2fsprogs
+          fi
+      - name: Build zero-Docker Linux guest artifacts tarball
+        env:
+          MABOX_ARTIFACTS_DIR: ${{ runner.temp }}/mabox-artifacts-${{ matrix.arch }}
+          MABOX_OUTPUT_TARBALL: ${{ runner.temp }}/dist/mabox-guest-artifacts-linux-${{ matrix.arch }}.tar.gz
+          MABOX_FORCE_REBUILD: "1"
+        run: ./scripts/build-local-vm-artifacts.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mabox-guest-artifacts-linux-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/dist/mabox-guest-artifacts-linux-${{ matrix.arch }}.tar.gz
+            ${{ runner.temp }}/dist/mabox-guest-artifacts-linux-${{ matrix.arch }}.tar.gz.sha256
+
+  publish:
+    name: Attach prebuilt guest artifacts to GitHub Release
+    needs: build
+    if: github.event_name == 'release' || inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Combine SHA256SUMS
+        run: |
+          cd dist
+          cat mabox-guest-artifacts-linux-*.tar.gz.sha256 > SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          gh release upload "$TAG" \
+            dist/mabox-guest-artifacts-linux-*.tar.gz \
+            dist/mabox-guest-artifacts-linux-*.tar.gz.sha256 \
+            dist/SHA256SUMS \
+            --clobber

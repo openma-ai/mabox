@@ -1,0 +1,681 @@
+//! Zero-Docker artifact downloader, interactive VSOCK PTY (`mabox shell`), and
+//! air-gapped VSOCK TCP ingress tunneling (`mabox port-forward`).
+
+#[cfg(unix)]
+use std::collections::BTreeMap;
+use std::env;
+use std::fmt::Write as _;
+use std::fs;
+#[cfg(unix)]
+use std::io::{self, Read, Write};
+use std::net::IpAddr;
+#[cfg(unix)]
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitCode;
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
+use flate2::read::GzDecoder;
+use mabox_node::RuntimeBackendKind;
+#[cfg(unix)]
+use mabox_protocol::{
+    GUEST_INGRESS_VSOCK_PORT, GUEST_PTY_VSOCK_PORT, PtyFrame, PtyOpenRequest, read_pty_frame_opt,
+    write_pty_frame,
+};
+use sha2::{Digest, Sha256};
+use tar::Archive;
+#[cfg(unix)]
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::sync::watch;
+
+/// One local-to-guest TCP port mapping (`local_port:guest_port`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PortMapping {
+    pub local_port: u16,
+    pub guest_port: u16,
+}
+
+/// Parses `"8080:3000"` or `"3000"` into a [`PortMapping`].
+///
+/// # Errors
+///
+/// Returns an error if either port is missing, non-numeric, or `0`.
+pub fn parse_port_mapping(raw: &str) -> Result<PortMapping, String> {
+    let trimmed = raw.trim();
+    if let Some((local_raw, guest_raw)) = trimmed.split_once(':') {
+        let local_port: u16 = local_raw
+            .parse()
+            .map_err(|_| format!("invalid local port in {raw:?}"))?;
+        let guest_port: u16 = guest_raw
+            .parse()
+            .map_err(|_| format!("invalid guest port in {raw:?}"))?;
+        if local_port == 0 || guest_port == 0 {
+            return Err(format!("ports must be non-zero in {raw:?}"));
+        }
+        Ok(PortMapping {
+            local_port,
+            guest_port,
+        })
+    } else {
+        let port: u16 = trimmed
+            .parse()
+            .map_err(|_| format!("invalid port mapping {raw:?}; expected [LOCAL:]GUEST"))?;
+        if port == 0 {
+            return Err(format!("port must be non-zero in {raw:?}"));
+        }
+        Ok(PortMapping {
+            local_port: port,
+            guest_port: port,
+        })
+    }
+}
+
+/// Resolves the host-side Virtio-VSOCK Unix domain socket path for a running
+/// local `apple-vz` or `firecracker` sandbox.
+#[must_use]
+pub fn resolve_local_vsock_socket(
+    state_dir: &Path,
+    runtime: RuntimeBackendKind,
+    sandbox_id: &str,
+) -> Option<PathBuf> {
+    match runtime {
+        RuntimeBackendKind::AppleVz => {
+            let cfg_path = state_dir
+                .join("vz")
+                .join("sandboxes")
+                .join(sandbox_id)
+                .join("vm-config.json");
+            let raw = fs::read_to_string(cfg_path).ok()?;
+            let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            let path = PathBuf::from(value.get("vsock_socket_path")?.as_str()?);
+            path.exists().then_some(path)
+        }
+        RuntimeBackendKind::Firecracker => {
+            let candidate = state_dir
+                .join("sandboxes")
+                .join(sandbox_id)
+                .join("vsock.sock");
+            candidate.exists().then_some(candidate)
+        }
+        _ => None,
+    }
+}
+
+/// Downloads a prebuilt guest artifacts `.tar.gz` bundle over HTTPS, verifies
+/// its SHA-256 digest (via explicit `expected_sha256` or optional sibling
+/// `<url>.sha256` sidecar), and atomically installs `vmlinux`, `initramfs.img`,
+/// `rootfs.ext4`, and optional `manifest.json` into `dest_dir`.
+///
+/// # Errors
+///
+/// Returns an error on HTTP failure, checksum mismatch, path traversal in the
+/// archive, or missing required files.
+pub async fn download_prebuilt_artifacts(
+    url: &str,
+    expected_sha256: Option<&str>,
+    dest_dir: &Path,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .user_agent("mabox-cli")
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+
+    eprintln!("==> Downloading prebuilt guest artifacts from {url}");
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("failed to download {url}: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "artifact download failed with HTTP {} from {url}",
+            response.status()
+        ));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| format!("failed reading artifact archive body: {e}"))?;
+
+    let expected = if let Some(explicit) = expected_sha256 {
+        Some(explicit.trim().to_ascii_lowercase())
+    } else {
+        let sidecar_url = format!("{url}.sha256");
+        if let Ok(resp) = client.get(&sidecar_url).send().await
+            && resp.status().is_success()
+            && let Ok(text) = resp.text().await
+        {
+            parse_sha256_sidecar(&text)
+        } else {
+            None
+        }
+    };
+
+    let actual = sha256_hex(&bytes);
+    if let Some(expected_hex) = expected {
+        if actual != expected_hex {
+            return Err(format!(
+                "artifact SHA-256 mismatch: expected {expected_hex}, got {actual}"
+            ));
+        }
+        eprintln!("    verified SHA-256: {actual}");
+    }
+
+    extract_artifacts_tar_gz(&bytes, dest_dir)
+}
+
+/// Extracts and atomically installs `vmlinux`, `initramfs.img`, `rootfs.ext4`,
+/// and optional `manifest.json` from a `.tar.gz` byte slice.
+///
+/// # Errors
+///
+/// Returns an error if the archive contains unsafe paths or misses `vmlinux`
+/// or `rootfs.ext4`.
+pub fn extract_artifacts_tar_gz(archive_bytes: &[u8], dest_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("failed to create {}: {e}", dest_dir.display()))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let stage_dir = dest_dir.join(format!(".stage-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&stage_dir)
+        .map_err(|e| format!("failed to create staging dir {}: {e}", stage_dir.display()))?;
+
+    let extract_res = (|| -> Result<Vec<String>, String> {
+        let decoder = GzDecoder::new(archive_bytes);
+        let mut archive = Archive::new(decoder);
+        let mut installed = Vec::new();
+        for entry in archive
+            .entries()
+            .map_err(|e| format!("invalid tar.gz archive: {e}"))?
+        {
+            let mut entry = entry.map_err(|e| format!("corrupt tar entry: {e}"))?;
+            let path = entry
+                .path()
+                .map_err(|e| format!("invalid tar entry path: {e}"))?
+                .into_owned();
+            if path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            }) {
+                return Err(format!(
+                    "refusing archive entry with unsafe path: {}",
+                    path.display()
+                ));
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !matches!(
+                file_name,
+                "vmlinux" | "initramfs.img" | "rootfs.ext4" | "manifest.json"
+            ) {
+                continue;
+            }
+            let out_path = stage_dir.join(file_name);
+            entry
+                .unpack(&out_path)
+                .map_err(|e| format!("failed extracting {file_name}: {e}"))?;
+            installed.push(file_name.to_owned());
+        }
+        if !stage_dir.join("vmlinux").is_file() || !stage_dir.join("rootfs.ext4").is_file() {
+            return Err(
+                "artifact archive must contain at least vmlinux and rootfs.ext4".to_owned(),
+            );
+        }
+        Ok(installed)
+    })();
+
+    let installed = match extract_res {
+        Ok(list) => list,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+    };
+
+    for file_name in installed {
+        let src = stage_dir.join(&file_name);
+        let dst = dest_dir.join(&file_name);
+        if src.is_file() {
+            if cfg!(windows) && dst.exists() {
+                let _ = fs::remove_file(&dst);
+            }
+            fs::rename(&src, &dst)
+                .map_err(|e| format!("failed installing {}: {e}", dst.display()))?;
+        }
+    }
+    let _ = fs::remove_dir_all(&stage_dir);
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn parse_sha256_sidecar(text: &str) -> Option<String> {
+    let token = text.split_whitespace().next()?.trim();
+    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+struct RawModeGuard {
+    active: bool,
+}
+
+#[cfg(unix)]
+impl RawModeGuard {
+    fn enter() -> Self {
+        let active = enable_raw_mode().is_ok();
+        Self { active }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = disable_raw_mode();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn connect_vsock_sync(
+    vsock_socket: &Path,
+    port: u32,
+) -> Result<std::os::unix::net::UnixStream, String> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(vsock_socket).map_err(|e| {
+        format!(
+            "failed to connect to sandbox vsock socket {}: {e}",
+            vsock_socket.display()
+        )
+    })?;
+    let handshake = format!("CONNECT {port}\n");
+    stream
+        .write_all(handshake.as_bytes())
+        .map_err(|e| format!("vsock CONNECT handshake write failed: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("vsock CONNECT handshake flush failed: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("vsock CONNECT handshake reply failed: {e}"))?;
+    let trimmed = line.trim();
+    if !trimmed.starts_with("OK ") {
+        return Err(format!("vsock CONNECT {port} rejected: {trimmed:?}"));
+    }
+    Ok(reader.into_inner())
+}
+
+/// Attaches an interactive terminal (`crossterm` raw mode + `SIGWINCH` resize)
+/// directly to a running guest microVM over Virtio-VSOCK port [`GUEST_PTY_VSOCK_PORT`].
+///
+/// # Errors
+///
+/// Returns an error if the VSOCK connection fails or the guest reports a PTY error.
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+pub async fn attach_vsock_pty(
+    vsock_socket: &Path,
+    program: &str,
+    args: &[String],
+    cwd: Option<String>,
+) -> Result<ExitCode, String> {
+    let mut stream = connect_vsock_sync(vsock_socket, GUEST_PTY_VSOCK_PORT)?;
+    let (cols, rows) = terminal::size().unwrap_or((80, 24));
+    let mut env_map = BTreeMap::new();
+    if let Ok(term) = env::var("TERM")
+        && !term.trim().is_empty()
+    {
+        env_map.insert("TERM".to_owned(), term);
+    } else {
+        env_map.insert("TERM".to_owned(), "xterm-256color".to_owned());
+    }
+    let open = PtyOpenRequest {
+        program: program.to_owned(),
+        args: args.to_vec(),
+        cwd,
+        env: env_map,
+        cols,
+        rows,
+    };
+    let open_json = serde_json::to_string(&open).map_err(|e| format!("encode PTY open: {e}"))?;
+    stream
+        .write_all(open_json.as_bytes())
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("send PTY open failed: {e}"))?;
+
+    let writer_stream = stream
+        .try_clone()
+        .map_err(|e| format!("clone vsock stream failed: {e}"))?;
+    let vsock_writer = Arc::new(Mutex::new(writer_stream));
+    let raw_guard = RawModeGuard::enter();
+
+    let (done_tx, mut done_rx) = watch::channel(false);
+
+    // Forward host terminal resize events (SIGWINCH) to guest PTY.
+    let resize_writer = Arc::clone(&vsock_writer);
+    let resize_task = tokio::spawn(async move {
+        let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+        else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                _ = done_rx.changed() => break,
+                res = sig.recv() => {
+                    if res.is_none() {
+                        break;
+                    }
+                    if let Ok((c, r)) = terminal::size()
+                        && let Ok(mut w) = resize_writer.lock()
+                    {
+                        let _ = write_pty_frame(&mut *w, &PtyFrame::Resize { cols: c, rows: r });
+                    }
+                }
+            }
+        }
+    });
+
+    // Forward host stdin bytes to guest PTY in a detached blocking reader thread.
+    let stdin_writer = Arc::clone(&vsock_writer);
+    let _stdin_thread = std::thread::spawn(move || {
+        let mut stdin = io::stdin();
+        let mut buf = [0_u8; 4096];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    if let Ok(mut w) = stdin_writer.lock() {
+                        let _ = write_pty_frame(&mut *w, &PtyFrame::Eof);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    let Ok(mut w) = stdin_writer.lock() else {
+                        break;
+                    };
+                    if write_pty_frame(&mut *w, &PtyFrame::Data(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Read guest PTY frames and write directly to host stdout until Exit/EOF.
+    let exit_result = tokio::task::spawn_blocking(move || -> Result<i32, String> {
+        let mut reader = io::BufReader::new(stream);
+        let mut stdout = io::stdout();
+        let mut final_code = 0_i32;
+        while let Some(frame) =
+            read_pty_frame_opt(&mut reader).map_err(|e| format!("PTY stream read error: {e}"))?
+        {
+            match frame {
+                PtyFrame::Data(bytes) => {
+                    stdout
+                        .write_all(&bytes)
+                        .and_then(|()| stdout.flush())
+                        .map_err(|e| format!("stdout write error: {e}"))?;
+                }
+                PtyFrame::Exit(code) => {
+                    final_code = code;
+                    break;
+                }
+                PtyFrame::Error(msg) => {
+                    return Err(format!("guest PTY error: {msg}"));
+                }
+                PtyFrame::Resize { .. } | PtyFrame::Eof => {}
+            }
+        }
+        Ok(final_code)
+    })
+    .await
+    .map_err(|e| format!("PTY reader task failed: {e}"))?;
+
+    let _ = done_tx.send(true);
+    let _ = resize_task.await;
+    drop(raw_guard);
+
+    let code = exit_result?;
+    let clamped = u8::try_from(code.clamp(0, 255)).unwrap_or(1);
+    Ok(ExitCode::from(clamped))
+}
+
+#[cfg(not(unix))]
+pub async fn attach_vsock_pty(
+    _vsock_socket: &Path,
+    _program: &str,
+    _args: &[String],
+    _cwd: Option<String>,
+) -> Result<ExitCode, String> {
+    Err("VSOCK PTY attach requires a Unix host (macOS or Linux)".to_owned())
+}
+
+#[cfg(unix)]
+async fn connect_vsock_ingress_async(
+    vsock_socket: &Path,
+    guest_port: u16,
+) -> Result<tokio::net::UnixStream, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let mut stream = UnixStream::connect(vsock_socket)
+        .await
+        .map_err(|e| format!("vsock connect failed ({}): {e}", vsock_socket.display()))?;
+    let handshake = format!("CONNECT {GUEST_INGRESS_VSOCK_PORT}\n");
+    stream
+        .write_all(handshake.as_bytes())
+        .await
+        .map_err(|e| format!("vsock ingress handshake write failed: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .map_err(|e| format!("vsock ingress handshake read failed: {e}"))?;
+    if !line.trim().starts_with("OK ") {
+        return Err(format!("vsock ingress rejected: {:?}", line.trim()));
+    }
+    let mut stream = reader.into_inner();
+    stream
+        .write_all(&guest_port.to_be_bytes())
+        .await
+        .map_err(|e| format!("failed sending guest ingress port {guest_port}: {e}"))?;
+    Ok(stream)
+}
+
+/// Runs one or more local TCP -> guest VSOCK (`1026`) port-forward listeners
+/// until `Ctrl-C` / `SIGTERM`.
+///
+/// # Errors
+///
+/// Returns an error if binding any local TCP listener fails.
+#[cfg(unix)]
+pub async fn run_vsock_port_forward(
+    vsock_socket: PathBuf,
+    bind_ip: IpAddr,
+    mappings: &[PortMapping],
+) -> Result<(), String> {
+    if mappings.is_empty() {
+        return Err("at least one [LOCAL:]GUEST port mapping is required".to_owned());
+    }
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut tasks = Vec::with_capacity(mappings.len());
+
+    for mapping in mappings {
+        let addr = SocketAddr::new(bind_ip, mapping.local_port);
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("failed to bind {addr}: {e}"))?;
+        let bound_addr = listener.local_addr().unwrap_or(addr);
+        eprintln!(
+            "Forwarding {bound_addr} -> guest:127.0.0.1:{} (via Virtio-VSOCK port {GUEST_INGRESS_VSOCK_PORT})",
+            mapping.guest_port
+        );
+        let sock_path = vsock_socket.clone();
+        let guest_port = mapping.guest_port;
+        let mut rx = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut tcp, _peer)) = accepted else {
+                            continue;
+                        };
+                        let _ = tcp.set_nodelay(true);
+                        let sock = sock_path.clone();
+                        tokio::spawn(async move {
+                            match connect_vsock_ingress_async(&sock, guest_port).await {
+                                Ok(mut vsock) => {
+                                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut vsock).await;
+                                }
+                                Err(err) => {
+                                    eprintln!("mabox port-forward guest:{guest_port} error: {err}");
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }));
+    }
+
+    wait_shutdown().await;
+    let _ = shutdown_tx.send(true);
+    for task in tasks {
+        let _ = task.await;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub async fn run_vsock_port_forward(
+    _vsock_socket: PathBuf,
+    _bind_ip: IpAddr,
+    _mappings: &[PortMapping],
+) -> Result<(), String> {
+    Err("VSOCK port-forward requires a Unix host (macOS or Linux); on Windows WSL2 localhost ports are forwarded natively by WSL2".to_owned())
+}
+
+#[cfg(unix)]
+async fn wait_shutdown() {
+    #[cfg(unix)]
+    {
+        let ctrl_c = tokio::signal::ctrl_c();
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    #[test]
+    fn parses_port_mappings_and_rejects_invalid() {
+        assert_eq!(
+            parse_port_mapping("8080:3000").expect("pair"),
+            PortMapping {
+                local_port: 8080,
+                guest_port: 3000
+            }
+        );
+        assert_eq!(
+            parse_port_mapping("5432").expect("single"),
+            PortMapping {
+                local_port: 5432,
+                guest_port: 5432
+            }
+        );
+        assert!(parse_port_mapping("0:3000").is_err());
+        assert!(parse_port_mapping("8080:0").is_err());
+        assert!(parse_port_mapping("abc:3000").is_err());
+    }
+
+    #[test]
+    fn extracts_artifacts_tar_gz_and_verifies_sha256() {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut gz);
+            for (name, data) in [
+                ("vmlinux", b"fake-kernel".as_slice()),
+                ("initramfs.img", b"fake-initrd".as_slice()),
+                ("rootfs.ext4", b"fake-rootfs".as_slice()),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, name, data).expect("append");
+            }
+            builder.finish().expect("finish tar");
+        }
+        let archive_bytes = gz.finish().expect("finish gz");
+        let digest = sha256_hex(&archive_bytes);
+        assert_eq!(
+            parse_sha256_sidecar(&format!("{digest}  mabox-guest-artifacts.tar.gz\n")),
+            Some(digest)
+        );
+
+        let dir = env::temp_dir().join(format!("mabox-extract-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        extract_artifacts_tar_gz(&archive_bytes, &dir).expect("extract");
+        assert_eq!(
+            fs::read(dir.join("vmlinux")).expect("vmlinux"),
+            b"fake-kernel"
+        );
+        assert_eq!(
+            fs::read(dir.join("initramfs.img")).expect("initramfs"),
+            b"fake-initrd"
+        );
+        assert_eq!(
+            fs::read(dir.join("rootfs.ext4")).expect("rootfs"),
+            b"fake-rootfs"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

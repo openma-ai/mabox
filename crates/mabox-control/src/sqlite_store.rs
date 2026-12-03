@@ -1,0 +1,1879 @@
+//! High-performance lock-free embedded SQLite control-plane store.
+//!
+//! Combines a single-file normalized SQLite database (`WAL` journal mode,
+//! 256 MiB memory-mapped I/O, 64 MiB page cache, pre-prepared statements, and
+//! an 8-table relational schema matching cloud [`crate::NormalizedPostgresStore`])
+//! with the lock-free `papaya` in-memory index and a dedicated single-writer
+//! group-commit thread.
+//!
+//! Concurrency architecture (zero `Mutex`, `RwLock`, or `Condvar`):
+//! - Point lookups and indexed queries (`get_sandbox`, `get_operation`,
+//!   `autopause_due`, `pending_node_commands`, `pending_node_execs`,
+//!   `audit_events`) are served wait-free directly from `papaya` memory tables.
+//! - Per-sandbox state transitions use lock-free compare-and-swap via
+//!   `papaya::HashMap::compute` and serialize compact row payloads on the
+//!   calling thread before submitting typed delta operations over an unbounded
+//!   MPSC channel.
+//! - One dedicated writer thread coalesces up to 256 pending commits into a
+//!   single `BEGIN IMMEDIATE ... COMMIT` SQLite WAL transaction using
+//!   pre-prepared statements, completely eliminating `SQLITE_BUSY` contention
+//!   while amortizing `fsync` across concurrent threads.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::thread::{self, JoinHandle, Thread};
+
+use rusqlite::{Connection, OpenFlags, params};
+use serde_json::Value;
+use tokio::sync::mpsc::{self, UnboundedSender};
+
+use crate::autoscaler::PersistedAutoscalerState;
+use crate::lsm_store::{LsmDurability, LsmMeta, LsmStore, Ordered};
+use crate::{
+    AuditEvent, ControlError, ControlState, ControlStore, CreateRequest, DefragConfig,
+    DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey,
+    NodeCommand, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId,
+    OperationKind, OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency,
+    PersistedNode, PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig,
+    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord,
+    SandboxStateWire, SchedulerStrategy, StoreError,
+};
+
+const COMMIT_PENDING: u8 = 0;
+const COMMIT_OK: u8 = 1;
+const COMMIT_ERR: u8 = 2;
+
+const MAX_GROUP_COMMIT_BATCH: usize = 256;
+
+const SQLITE_SCHEMA_DDL: &str = "
+CREATE TABLE IF NOT EXISTS mabox_control_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    version INTEGER NOT NULL,
+    store_revision INTEGER NOT NULL,
+    next_sequence INTEGER NOT NULL,
+    order_seq INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mabox_sandboxes (
+    tenant TEXT NOT NULL,
+    sandbox TEXT NOT NULL,
+    order_seq INTEGER NOT NULL,
+    desired TEXT NOT NULL,
+    observed TEXT NOT NULL,
+    assigned_node TEXT,
+    revision INTEGER NOT NULL,
+    fence_token INTEGER NOT NULL,
+    runtime_generation INTEGER NOT NULL,
+    last_activity_unix_ms INTEGER NOT NULL,
+    autopause_enabled INTEGER NOT NULL,
+    autopause_due_at_unix_ms INTEGER,
+    lease_hard_deadline_unix_ms INTEGER,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (tenant, sandbox)
+);
+CREATE INDEX IF NOT EXISTS idx_mabox_sandboxes_node
+    ON mabox_sandboxes (assigned_node)
+    WHERE assigned_node IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_mabox_sandboxes_autopause_due
+    ON mabox_sandboxes (autopause_due_at_unix_ms)
+    WHERE autopause_due_at_unix_ms IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS mabox_operations (
+    id TEXT PRIMARY KEY,
+    order_seq INTEGER NOT NULL,
+    tenant TEXT NOT NULL,
+    sandbox TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mabox_operations_running
+    ON mabox_operations (tenant, sandbox)
+    WHERE phase = 'running';
+
+CREATE TABLE IF NOT EXISTS mabox_idempotency_keys (
+    tenant TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    order_seq INTEGER NOT NULL,
+    operation_id TEXT NOT NULL,
+    PRIMARY KEY (tenant, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS mabox_nodes (
+    id TEXT PRIMARY KEY,
+    order_seq INTEGER NOT NULL,
+    last_heartbeat_unix_ms INTEGER NOT NULL,
+    capacity_cpu INTEGER NOT NULL,
+    capacity_memory_mib INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mabox_exec_requests (
+    operation_id TEXT PRIMARY KEY,
+    order_seq INTEGER NOT NULL,
+    tenant TEXT NOT NULL,
+    sandbox TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mabox_exec_results (
+    operation_id TEXT PRIMARY KEY,
+    order_seq INTEGER NOT NULL,
+    request_id INTEGER NOT NULL,
+    exit_code INTEGER,
+    stdout BLOB NOT NULL,
+    stderr BLOB NOT NULL,
+    error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS mabox_audit_events (
+    order_seq INTEGER PRIMARY KEY,
+    event_id TEXT NOT NULL,
+    at_unix_ms INTEGER NOT NULL,
+    tenant TEXT NOT NULL,
+    sandbox TEXT NOT NULL,
+    action TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    operation_id TEXT,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mabox_autoscaler_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    payload_json TEXT NOT NULL
+);
+";
+
+/// Durability level applied to SQLite WAL commits.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SqliteDurability {
+    /// `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;` — WAL appends
+    /// are OS page-cache buffered (survives process crashes with maximum
+    /// throughput) and checkpointed cleanly on `flush()` / drop.
+    #[default]
+    Buffered,
+    /// `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;` with lock-free
+    /// group commit coalescing up to 256 concurrent writers per `fsync`.
+    SyncData,
+    /// `PRAGMA journal_mode = WAL; PRAGMA synchronous = EXTRA;` with lock-free
+    /// group commit.
+    SyncAll,
+}
+
+impl SqliteDurability {
+    /// Parses `MABOX_SQLITE_DURABILITY` (`buffered`, `sync-data`, `sync-all`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string when the value is unrecognized.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(Self::Buffered);
+        };
+        if value.eq_ignore_ascii_case("buffered")
+            || value.eq_ignore_ascii_case("buffer")
+            || value.eq_ignore_ascii_case("normal")
+        {
+            Ok(Self::Buffered)
+        } else if value.eq_ignore_ascii_case("sync-data")
+            || value.eq_ignore_ascii_case("sync_data")
+            || value.eq_ignore_ascii_case("full")
+        {
+            Ok(Self::SyncData)
+        } else if value.eq_ignore_ascii_case("sync-all")
+            || value.eq_ignore_ascii_case("sync_all")
+            || value.eq_ignore_ascii_case("extra")
+        {
+            Ok(Self::SyncAll)
+        } else {
+            Err(format!(
+                "unsupported MABOX_SQLITE_DURABILITY={value}; use buffered, sync-data, or sync-all"
+            ))
+        }
+    }
+
+    pub(crate) const fn to_lsm_durability(self) -> LsmDurability {
+        match self {
+            Self::Buffered => LsmDurability::Buffered,
+            Self::SyncData => LsmDurability::SyncData,
+            Self::SyncAll => LsmDurability::SyncAll,
+        }
+    }
+
+    const fn from_lsm_durability(durability: LsmDurability) -> Self {
+        match durability {
+            LsmDurability::Buffered => Self::Buffered,
+            LsmDurability::SyncData => Self::SyncData,
+            LsmDurability::SyncAll => Self::SyncAll,
+        }
+    }
+
+    const fn synchronous_pragma(self) -> &'static str {
+        match self {
+            Self::Buffered => "NORMAL",
+            Self::SyncData => "FULL",
+            Self::SyncAll => "EXTRA",
+        }
+    }
+}
+
+pub(crate) enum SqliteOp {
+    PutMeta(LsmMeta),
+    PutSandbox {
+        tenant: String,
+        sandbox: String,
+        order: u64,
+        desired: &'static str,
+        observed: &'static str,
+        assigned_node: Option<String>,
+        revision: u64,
+        fence_token: u64,
+        runtime_generation: u64,
+        last_activity_unix_ms: u64,
+        autopause_enabled: bool,
+        autopause_due_at_unix_ms: Option<u64>,
+        lease_hard_deadline_unix_ms: Option<u64>,
+        payload_json: String,
+    },
+    DeleteSandbox {
+        tenant: String,
+        sandbox: String,
+    },
+    PutOperation {
+        id: String,
+        order: u64,
+        tenant: String,
+        sandbox: String,
+        kind: &'static str,
+        phase: &'static str,
+        payload_json: String,
+    },
+    DeleteOperation {
+        id: String,
+    },
+    PutIdempotency {
+        tenant: String,
+        key: String,
+        order: u64,
+        operation_id: String,
+    },
+    DeleteIdempotency {
+        tenant: String,
+        key: String,
+    },
+    PutNode {
+        id: String,
+        order: u64,
+        last_heartbeat_unix_ms: u64,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        payload_json: String,
+    },
+    DeleteNode {
+        id: String,
+    },
+    PutExecRequest {
+        operation_id: String,
+        order: u64,
+        tenant: String,
+        sandbox: String,
+        payload_json: String,
+    },
+    DeleteExecRequest {
+        operation_id: String,
+    },
+    PutExecResult {
+        operation_id: String,
+        order: u64,
+        request_id: u64,
+        exit_code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        error: Option<String>,
+    },
+    DeleteExecResult {
+        operation_id: String,
+    },
+    PutAuditEvent {
+        order: u64,
+        event_id: String,
+        at_unix_ms: u64,
+        tenant: String,
+        sandbox: String,
+        action: String,
+        actor: String,
+        operation_id: Option<String>,
+        payload_json: String,
+    },
+    DeleteAuditEvent {
+        order: u64,
+    },
+    PutAutoscalerState {
+        payload_json: String,
+    },
+}
+
+struct CommitWaiter {
+    state: AtomicU8,
+    thread: Thread,
+}
+
+impl CommitWaiter {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(COMMIT_PENDING),
+            thread: thread::current(),
+        }
+    }
+
+    fn wait(&self) -> u8 {
+        loop {
+            let state = self.state.load(Ordering::Acquire);
+            if state != COMMIT_PENDING {
+                return state;
+            }
+            thread::park();
+        }
+    }
+
+    fn complete(&self, code: u8) {
+        self.state.store(code, Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
+enum WriterCommand {
+    Commit {
+        ops: Vec<SqliteOp>,
+        waiter: Arc<CommitWaiter>,
+    },
+    Flush {
+        meta: LsmMeta,
+        waiter: Arc<CommitWaiter>,
+    },
+    Shutdown {
+        meta: LsmMeta,
+    },
+}
+
+pub(crate) struct LoadedSqliteState {
+    pub meta: LsmMeta,
+    pub sandboxes: Vec<Ordered<PersistedSandbox>>,
+    pub operations: Vec<Ordered<PersistedOperation>>,
+    pub idempotency: Vec<Ordered<PersistedIdempotency>>,
+    pub nodes: Vec<Ordered<PersistedNode>>,
+    pub exec_requests: Vec<Ordered<PersistedExecRequest>>,
+    pub exec_results: Vec<Ordered<PersistedExecResult>>,
+    pub audit_events: Vec<(u64, AuditEvent)>,
+    pub autoscaler: Option<PersistedAutoscalerState>,
+}
+
+pub(crate) struct SqliteDriver {
+    writer_tx: Option<UnboundedSender<WriterCommand>>,
+    writer_thread: Option<JoinHandle<()>>,
+}
+
+impl SqliteDriver {
+    pub(crate) fn open(
+        path: &Path,
+        durability: SqliteDurability,
+    ) -> Result<(Self, LoadedSqliteState), StoreError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|error| {
+                StoreError::Backend(format!(
+                    "failed to create sqlite parent directory {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let conn = open_configured_connection(path, durability)?;
+        let loaded = load_initial_state(&conn)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<WriterCommand>();
+        let writer_handle = thread::Builder::new()
+            .name("mabox-sqlite-writer".into())
+            .spawn(move || {
+                run_writer_loop(&conn, &mut rx);
+            })
+            .map_err(|error| {
+                StoreError::Backend(format!("failed to spawn sqlite writer thread: {error}"))
+            })?;
+
+        Ok((
+            Self {
+                writer_tx: Some(tx),
+                writer_thread: Some(writer_handle),
+            },
+            loaded,
+        ))
+    }
+
+    pub(crate) fn commit_ops(&self, ops: Vec<SqliteOp>) -> Result<(), StoreError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let Some(tx) = self.writer_tx.as_ref() else {
+            return Err(StoreError::Backend(
+                "sqlite writer thread is already shut down".into(),
+            ));
+        };
+        let waiter = Arc::new(CommitWaiter::new());
+        tx.send(WriterCommand::Commit {
+            ops,
+            waiter: Arc::clone(&waiter),
+        })
+        .map_err(|_| StoreError::Backend("sqlite writer channel closed".into()))?;
+        if waiter.wait() == COMMIT_OK {
+            Ok(())
+        } else {
+            Err(StoreError::Backend(
+                "sqlite group-commit transaction failed".into(),
+            ))
+        }
+    }
+
+    pub(crate) fn flush_meta(&self, meta: LsmMeta) -> Result<(), StoreError> {
+        let Some(tx) = self.writer_tx.as_ref() else {
+            return Ok(());
+        };
+        let waiter = Arc::new(CommitWaiter::new());
+        tx.send(WriterCommand::Flush {
+            meta,
+            waiter: Arc::clone(&waiter),
+        })
+        .map_err(|_| StoreError::Backend("sqlite writer channel closed".into()))?;
+        if waiter.wait() == COMMIT_OK {
+            Ok(())
+        } else {
+            Err(StoreError::Backend(
+                "sqlite metadata flush and WAL checkpoint failed".into(),
+            ))
+        }
+    }
+
+    pub(crate) fn shutdown(&mut self, meta: LsmMeta) {
+        if let Some(tx) = self.writer_tx.take() {
+            let _ = tx.send(WriterCommand::Shutdown { meta });
+        }
+        if let Some(handle) = self.writer_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn sqlite_err(error: rusqlite::Error) -> StoreError {
+    StoreError::Backend(format!("sqlite store error: {error}"))
+}
+
+fn u64_to_sql(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn sql_to_u64(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+fn open_configured_connection(
+    path: &Path,
+    durability: SqliteDurability,
+) -> Result<Connection, StoreError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags).map_err(sqlite_err)?;
+    let pragmas = format!(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = {};
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 268435456;
+         PRAGMA cache_size = -65536;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA wal_autocheckpoint = 4000;
+         PRAGMA foreign_keys = OFF;",
+        durability.synchronous_pragma()
+    );
+    conn.execute_batch(&pragmas).map_err(sqlite_err)?;
+    conn.execute_batch(SQLITE_SCHEMA_DDL).map_err(sqlite_err)?;
+    Ok(conn)
+}
+
+#[allow(clippy::too_many_lines)]
+fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError> {
+    let meta = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT version, store_revision, next_sequence, order_seq
+                 FROM mabox_control_meta
+                 WHERE id = 1",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        if let Some(row) = rows.next().map_err(sqlite_err)? {
+            let version_raw: i64 = row.get(0).map_err(sqlite_err)?;
+            let version = u32::try_from(version_raw).unwrap_or(STATE_VERSION);
+            LsmMeta {
+                version: if version == 0 { STATE_VERSION } else { version },
+                store_revision: sql_to_u64(row.get(1).map_err(sqlite_err)?),
+                next_sequence: sql_to_u64(row.get(2).map_err(sqlite_err)?),
+                order_seq: sql_to_u64(row.get(3).map_err(sqlite_err)?),
+            }
+        } else {
+            LsmMeta {
+                version: STATE_VERSION,
+                store_revision: 0,
+                next_sequence: 0,
+                order_seq: 0,
+            }
+        }
+    };
+
+    let sandboxes = {
+        let mut stmt = conn
+            .prepare("SELECT order_seq, payload_json FROM mabox_sandboxes ORDER BY order_seq ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let order = sql_to_u64(row.get(0).map_err(sqlite_err)?);
+            let payload: String = row.get(1).map_err(sqlite_err)?;
+            let item: PersistedSandbox =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(Ordered { order, item });
+        }
+        items
+    };
+
+    let operations = {
+        let mut stmt = conn
+            .prepare("SELECT order_seq, payload_json FROM mabox_operations ORDER BY order_seq ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let order = sql_to_u64(row.get(0).map_err(sqlite_err)?);
+            let payload: String = row.get(1).map_err(sqlite_err)?;
+            let item: PersistedOperation =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(Ordered { order, item });
+        }
+        items
+    };
+
+    let idempotency = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT order_seq, tenant, idempotency_key, operation_id
+                 FROM mabox_idempotency_keys
+                 ORDER BY order_seq ASC",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let order = sql_to_u64(row.get(0).map_err(sqlite_err)?);
+            items.push(Ordered {
+                order,
+                item: PersistedIdempotency {
+                    tenant: row.get(1).map_err(sqlite_err)?,
+                    key: row.get(2).map_err(sqlite_err)?,
+                    operation_id: row.get(3).map_err(sqlite_err)?,
+                },
+            });
+        }
+        items
+    };
+
+    let nodes = {
+        let mut stmt = conn
+            .prepare("SELECT order_seq, payload_json FROM mabox_nodes ORDER BY order_seq ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let order = sql_to_u64(row.get(0).map_err(sqlite_err)?);
+            let payload: String = row.get(1).map_err(sqlite_err)?;
+            let item: PersistedNode =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(Ordered { order, item });
+        }
+        items
+    };
+
+    let exec_requests = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT order_seq, payload_json FROM mabox_exec_requests ORDER BY order_seq ASC",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let order = sql_to_u64(row.get(0).map_err(sqlite_err)?);
+            let payload: String = row.get(1).map_err(sqlite_err)?;
+            let item: PersistedExecRequest =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(Ordered { order, item });
+        }
+        items
+    };
+
+    let exec_results = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT order_seq, operation_id, request_id, exit_code, stdout, stderr, error
+                 FROM mabox_exec_results
+                 ORDER BY order_seq ASC",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let order = sql_to_u64(row.get(0).map_err(sqlite_err)?);
+            items.push(Ordered {
+                order,
+                item: PersistedExecResult {
+                    operation_id: row.get(1).map_err(sqlite_err)?,
+                    request_id: sql_to_u64(row.get(2).map_err(sqlite_err)?),
+                    exit_code: row.get(3).map_err(sqlite_err)?,
+                    stdout: row.get(4).map_err(sqlite_err)?,
+                    stderr: row.get(5).map_err(sqlite_err)?,
+                    error: row.get(6).map_err(sqlite_err)?,
+                },
+            });
+        }
+        items
+    };
+
+    let audit_events = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT order_seq, payload_json FROM mabox_audit_events ORDER BY order_seq ASC",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let order = sql_to_u64(row.get(0).map_err(sqlite_err)?);
+            let payload: String = row.get(1).map_err(sqlite_err)?;
+            let event: AuditEvent =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push((order, event));
+        }
+        items
+    };
+
+    let autoscaler = {
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM mabox_autoscaler_state WHERE id = 1")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        if let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            Some(serde_json::from_str(&payload).map_err(StoreError::Serialization)?)
+        } else {
+            None
+        }
+    };
+
+    Ok(LoadedSqliteState {
+        meta,
+        sandboxes,
+        operations,
+        idempotency,
+        nodes,
+        exec_requests,
+        exec_results,
+        audit_events,
+        autoscaler,
+    })
+}
+
+struct PreparedStatements<'conn> {
+    put_meta: rusqlite::Statement<'conn>,
+    put_sandbox: rusqlite::Statement<'conn>,
+    del_sandbox: rusqlite::Statement<'conn>,
+    put_operation: rusqlite::Statement<'conn>,
+    del_operation: rusqlite::Statement<'conn>,
+    put_idempotency: rusqlite::Statement<'conn>,
+    del_idempotency: rusqlite::Statement<'conn>,
+    put_node: rusqlite::Statement<'conn>,
+    del_node: rusqlite::Statement<'conn>,
+    put_exec_request: rusqlite::Statement<'conn>,
+    del_exec_request: rusqlite::Statement<'conn>,
+    put_exec_result: rusqlite::Statement<'conn>,
+    del_exec_result: rusqlite::Statement<'conn>,
+    put_audit_event: rusqlite::Statement<'conn>,
+    del_audit_event: rusqlite::Statement<'conn>,
+    put_autoscaler_state: rusqlite::Statement<'conn>,
+}
+
+impl<'conn> PreparedStatements<'conn> {
+    #[allow(clippy::too_many_lines)]
+    fn prepare(conn: &'conn Connection) -> rusqlite::Result<Self> {
+        Ok(Self {
+            put_meta: conn.prepare(
+                "INSERT INTO mabox_control_meta (id, version, store_revision, next_sequence, order_seq)
+                 VALUES (1, ?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                   version = excluded.version,
+                   store_revision = excluded.store_revision,
+                   next_sequence = excluded.next_sequence,
+                   order_seq = excluded.order_seq",
+            )?,
+            put_sandbox: conn.prepare(
+                "INSERT INTO mabox_sandboxes (
+                   tenant, sandbox, order_seq, desired, observed, assigned_node,
+                   revision, fence_token, runtime_generation, last_activity_unix_ms,
+                   autopause_enabled, autopause_due_at_unix_ms, lease_hard_deadline_unix_ms,
+                   payload_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(tenant, sandbox) DO UPDATE SET
+                   order_seq = excluded.order_seq,
+                   desired = excluded.desired,
+                   observed = excluded.observed,
+                   assigned_node = excluded.assigned_node,
+                   revision = excluded.revision,
+                   fence_token = excluded.fence_token,
+                   runtime_generation = excluded.runtime_generation,
+                   last_activity_unix_ms = excluded.last_activity_unix_ms,
+                   autopause_enabled = excluded.autopause_enabled,
+                   autopause_due_at_unix_ms = excluded.autopause_due_at_unix_ms,
+                   lease_hard_deadline_unix_ms = excluded.lease_hard_deadline_unix_ms,
+                   payload_json = excluded.payload_json",
+            )?,
+            del_sandbox: conn.prepare(
+                "DELETE FROM mabox_sandboxes WHERE tenant = ?1 AND sandbox = ?2",
+            )?,
+            put_operation: conn.prepare(
+                "INSERT INTO mabox_operations (id, order_seq, tenant, sandbox, kind, phase, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                   order_seq = excluded.order_seq,
+                   tenant = excluded.tenant,
+                   sandbox = excluded.sandbox,
+                   kind = excluded.kind,
+                   phase = excluded.phase,
+                   payload_json = excluded.payload_json",
+            )?,
+            del_operation: conn.prepare("DELETE FROM mabox_operations WHERE id = ?1")?,
+            put_idempotency: conn.prepare(
+                "INSERT INTO mabox_idempotency_keys (tenant, idempotency_key, order_seq, operation_id)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(tenant, idempotency_key) DO UPDATE SET
+                   order_seq = excluded.order_seq,
+                   operation_id = excluded.operation_id",
+            )?,
+            del_idempotency: conn.prepare(
+                "DELETE FROM mabox_idempotency_keys WHERE tenant = ?1 AND idempotency_key = ?2",
+            )?,
+            put_node: conn.prepare(
+                "INSERT INTO mabox_nodes (
+                   id, order_seq, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                   order_seq = excluded.order_seq,
+                   last_heartbeat_unix_ms = excluded.last_heartbeat_unix_ms,
+                   capacity_cpu = excluded.capacity_cpu,
+                   capacity_memory_mib = excluded.capacity_memory_mib,
+                   payload_json = excluded.payload_json",
+            )?,
+            del_node: conn.prepare("DELETE FROM mabox_nodes WHERE id = ?1")?,
+            put_exec_request: conn.prepare(
+                "INSERT INTO mabox_exec_requests (operation_id, order_seq, tenant, sandbox, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(operation_id) DO UPDATE SET
+                   order_seq = excluded.order_seq,
+                   tenant = excluded.tenant,
+                   sandbox = excluded.sandbox,
+                   payload_json = excluded.payload_json",
+            )?,
+            del_exec_request: conn
+                .prepare("DELETE FROM mabox_exec_requests WHERE operation_id = ?1")?,
+            put_exec_result: conn.prepare(
+                "INSERT INTO mabox_exec_results (
+                   operation_id, order_seq, request_id, exit_code, stdout, stderr, error
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(operation_id) DO UPDATE SET
+                   order_seq = excluded.order_seq,
+                   request_id = excluded.request_id,
+                   exit_code = excluded.exit_code,
+                   stdout = excluded.stdout,
+                   stderr = excluded.stderr,
+                   error = excluded.error",
+            )?,
+            del_exec_result: conn
+                .prepare("DELETE FROM mabox_exec_results WHERE operation_id = ?1")?,
+            put_audit_event: conn.prepare(
+                "INSERT INTO mabox_audit_events (
+                   order_seq, event_id, at_unix_ms, tenant, sandbox, action, actor, operation_id, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(order_seq) DO UPDATE SET
+                   event_id = excluded.event_id,
+                   at_unix_ms = excluded.at_unix_ms,
+                   tenant = excluded.tenant,
+                   sandbox = excluded.sandbox,
+                   action = excluded.action,
+                   actor = excluded.actor,
+                   operation_id = excluded.operation_id,
+                   payload_json = excluded.payload_json",
+            )?,
+            del_audit_event: conn
+                .prepare("DELETE FROM mabox_audit_events WHERE order_seq = ?1")?,
+            put_autoscaler_state: conn.prepare(
+                "INSERT INTO mabox_autoscaler_state (id, payload_json)
+                 VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
+            )?,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply_op(&mut self, op: &SqliteOp) -> rusqlite::Result<()> {
+        match op {
+            SqliteOp::PutMeta(meta) => {
+                self.put_meta.execute(params![
+                    i64::from(meta.version),
+                    u64_to_sql(meta.store_revision),
+                    u64_to_sql(meta.next_sequence),
+                    u64_to_sql(meta.order_seq),
+                ])?;
+            }
+            SqliteOp::PutSandbox {
+                tenant,
+                sandbox,
+                order,
+                desired,
+                observed,
+                assigned_node,
+                revision,
+                fence_token,
+                runtime_generation,
+                last_activity_unix_ms,
+                autopause_enabled,
+                autopause_due_at_unix_ms,
+                lease_hard_deadline_unix_ms,
+                payload_json,
+            } => {
+                self.put_sandbox.execute(params![
+                    tenant,
+                    sandbox,
+                    u64_to_sql(*order),
+                    desired,
+                    observed,
+                    assigned_node,
+                    u64_to_sql(*revision),
+                    u64_to_sql(*fence_token),
+                    u64_to_sql(*runtime_generation),
+                    u64_to_sql(*last_activity_unix_ms),
+                    i64::from(*autopause_enabled),
+                    autopause_due_at_unix_ms.map(u64_to_sql),
+                    lease_hard_deadline_unix_ms.map(u64_to_sql),
+                    payload_json,
+                ])?;
+            }
+            SqliteOp::DeleteSandbox { tenant, sandbox } => {
+                self.del_sandbox.execute(params![tenant, sandbox])?;
+            }
+            SqliteOp::PutOperation {
+                id,
+                order,
+                tenant,
+                sandbox,
+                kind,
+                phase,
+                payload_json,
+            } => {
+                self.put_operation.execute(params![
+                    id,
+                    u64_to_sql(*order),
+                    tenant,
+                    sandbox,
+                    kind,
+                    phase,
+                    payload_json,
+                ])?;
+            }
+            SqliteOp::DeleteOperation { id } => {
+                self.del_operation.execute(params![id])?;
+            }
+            SqliteOp::PutIdempotency {
+                tenant,
+                key,
+                order,
+                operation_id,
+            } => {
+                self.put_idempotency.execute(params![
+                    tenant,
+                    key,
+                    u64_to_sql(*order),
+                    operation_id,
+                ])?;
+            }
+            SqliteOp::DeleteIdempotency { tenant, key } => {
+                self.del_idempotency.execute(params![tenant, key])?;
+            }
+            SqliteOp::PutNode {
+                id,
+                order,
+                last_heartbeat_unix_ms,
+                capacity_cpu,
+                capacity_memory_mib,
+                payload_json,
+            } => {
+                self.put_node.execute(params![
+                    id,
+                    u64_to_sql(*order),
+                    u64_to_sql(*last_heartbeat_unix_ms),
+                    i64::from(*capacity_cpu),
+                    u64_to_sql(*capacity_memory_mib),
+                    payload_json,
+                ])?;
+            }
+            SqliteOp::DeleteNode { id } => {
+                self.del_node.execute(params![id])?;
+            }
+            SqliteOp::PutExecRequest {
+                operation_id,
+                order,
+                tenant,
+                sandbox,
+                payload_json,
+            } => {
+                self.put_exec_request.execute(params![
+                    operation_id,
+                    u64_to_sql(*order),
+                    tenant,
+                    sandbox,
+                    payload_json,
+                ])?;
+            }
+            SqliteOp::DeleteExecRequest { operation_id } => {
+                self.del_exec_request.execute(params![operation_id])?;
+            }
+            SqliteOp::PutExecResult {
+                operation_id,
+                order,
+                request_id,
+                exit_code,
+                stdout,
+                stderr,
+                error,
+            } => {
+                self.put_exec_result.execute(params![
+                    operation_id,
+                    u64_to_sql(*order),
+                    u64_to_sql(*request_id),
+                    *exit_code,
+                    stdout,
+                    stderr,
+                    error,
+                ])?;
+            }
+            SqliteOp::DeleteExecResult { operation_id } => {
+                self.del_exec_result.execute(params![operation_id])?;
+            }
+            SqliteOp::PutAuditEvent {
+                order,
+                event_id,
+                at_unix_ms,
+                tenant,
+                sandbox,
+                action,
+                actor,
+                operation_id,
+                payload_json,
+            } => {
+                self.put_audit_event.execute(params![
+                    u64_to_sql(*order),
+                    event_id,
+                    u64_to_sql(*at_unix_ms),
+                    tenant,
+                    sandbox,
+                    action,
+                    actor,
+                    operation_id,
+                    payload_json,
+                ])?;
+            }
+            SqliteOp::DeleteAuditEvent { order } => {
+                self.del_audit_event.execute(params![u64_to_sql(*order)])?;
+            }
+            SqliteOp::PutAutoscalerState { payload_json } => {
+                self.put_autoscaler_state.execute(params![payload_json])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn execute_group_commit(
+    conn: &Connection,
+    stmts: &mut PreparedStatements<'_>,
+    batches: &[Vec<SqliteOp>],
+) -> rusqlite::Result<()> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    for ops in batches {
+        for op in ops {
+            if let Err(error) = stmts.apply_op(op) {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(error);
+            }
+        }
+    }
+    if let Err(error) = conn.execute_batch("COMMIT") {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn flush_meta_and_checkpoint(
+    conn: &Connection,
+    stmts: &mut PreparedStatements<'_>,
+    meta: &LsmMeta,
+) -> rusqlite::Result<()> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    if let Err(error) = stmts.apply_op(&SqliteOp::PutMeta(meta.clone())) {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(error);
+    }
+    if let Err(error) = conn.execute_batch("COMMIT") {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(error);
+    }
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    Ok(())
+}
+
+fn run_writer_loop(conn: &Connection, rx: &mut mpsc::UnboundedReceiver<WriterCommand>) {
+    let Ok(mut stmts) = PreparedStatements::prepare(conn) else {
+        while let Some(cmd) = rx.blocking_recv() {
+            match cmd {
+                WriterCommand::Commit { waiter, .. } | WriterCommand::Flush { waiter, .. } => {
+                    waiter.complete(COMMIT_ERR);
+                }
+                WriterCommand::Shutdown { .. } => break,
+            }
+        }
+        return;
+    };
+
+    let mut pending_batches: Vec<Vec<SqliteOp>> = Vec::with_capacity(64);
+    let mut pending_waiters: Vec<Arc<CommitWaiter>> = Vec::with_capacity(64);
+    let mut deferred: Option<WriterCommand> = None;
+
+    loop {
+        let first = match deferred.take() {
+            Some(cmd) => cmd,
+            None => match rx.blocking_recv() {
+                Some(cmd) => cmd,
+                None => break,
+            },
+        };
+
+        match first {
+            WriterCommand::Commit { ops, waiter } => {
+                pending_batches.clear();
+                pending_waiters.clear();
+                pending_batches.push(ops);
+                pending_waiters.push(waiter);
+
+                while pending_batches.len() < MAX_GROUP_COMMIT_BATCH {
+                    match rx.try_recv() {
+                        Ok(WriterCommand::Commit { ops, waiter }) => {
+                            pending_batches.push(ops);
+                            pending_waiters.push(waiter);
+                        }
+                        Ok(other) => {
+                            deferred = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                let code = if execute_group_commit(conn, &mut stmts, &pending_batches).is_ok() {
+                    COMMIT_OK
+                } else {
+                    COMMIT_ERR
+                };
+                for waiter in pending_waiters.drain(..) {
+                    waiter.complete(code);
+                }
+            }
+            WriterCommand::Flush { meta, waiter } => {
+                let code = if flush_meta_and_checkpoint(conn, &mut stmts, &meta).is_ok() {
+                    COMMIT_OK
+                } else {
+                    COMMIT_ERR
+                };
+                waiter.complete(code);
+            }
+            WriterCommand::Shutdown { meta } => {
+                let _ = flush_meta_and_checkpoint(conn, &mut stmts, &meta);
+                break;
+            }
+        }
+    }
+}
+
+pub(crate) fn make_put_sandbox_op(
+    record: &Ordered<PersistedSandbox>,
+) -> Result<SqliteOp, StoreError> {
+    let sb = &record.item;
+    let payload_json = serde_json::to_string(sb).map_err(StoreError::Serialization)?;
+    let autopause_due_at_unix_ms =
+        if sb.policy.autopause.enabled && sb.observed == SandboxStateWire::Running {
+            Some(
+                sb.last_activity_unix_ms
+                    .saturating_add(sb.policy.autopause.idle_ttl_ms),
+            )
+        } else {
+            None
+        };
+    Ok(SqliteOp::PutSandbox {
+        tenant: sb.tenant.clone(),
+        sandbox: sb.sandbox.clone(),
+        order: record.order,
+        desired: desired_state_name(sb.desired),
+        observed: observed_state_name(sb.observed),
+        assigned_node: sb.assigned_node.clone(),
+        revision: sb.revision,
+        fence_token: sb.fence_token,
+        runtime_generation: sb.runtime_generation,
+        last_activity_unix_ms: sb.last_activity_unix_ms,
+        autopause_enabled: sb.policy.autopause.enabled,
+        autopause_due_at_unix_ms,
+        lease_hard_deadline_unix_ms: sb.lease.hard_deadline_unix_ms,
+        payload_json,
+    })
+}
+
+pub(crate) fn make_put_operation_op(
+    record: &Ordered<PersistedOperation>,
+) -> Result<SqliteOp, StoreError> {
+    let op = &record.item;
+    let payload_json = serde_json::to_string(op).map_err(StoreError::Serialization)?;
+    Ok(SqliteOp::PutOperation {
+        id: op.id.clone(),
+        order: record.order,
+        tenant: op.tenant.clone(),
+        sandbox: op.sandbox.clone(),
+        kind: operation_kind_name(op.kind),
+        phase: operation_phase_name(op.phase),
+        payload_json,
+    })
+}
+
+pub(crate) fn make_put_node_op(record: &Ordered<PersistedNode>) -> Result<SqliteOp, StoreError> {
+    let node = &record.item;
+    let payload_json = serde_json::to_string(node).map_err(StoreError::Serialization)?;
+    Ok(SqliteOp::PutNode {
+        id: node.id.clone(),
+        order: record.order,
+        last_heartbeat_unix_ms: node.last_heartbeat_unix_ms,
+        capacity_cpu: node.capacity_cpu,
+        capacity_memory_mib: node.capacity_memory_mib,
+        payload_json,
+    })
+}
+
+pub(crate) fn make_put_exec_request_op(
+    record: &Ordered<PersistedExecRequest>,
+) -> Result<SqliteOp, StoreError> {
+    let req = &record.item;
+    let payload_json = serde_json::to_string(req).map_err(StoreError::Serialization)?;
+    Ok(SqliteOp::PutExecRequest {
+        operation_id: req.operation_id.clone(),
+        order: record.order,
+        tenant: req.tenant.clone(),
+        sandbox: req.sandbox.clone(),
+        payload_json,
+    })
+}
+
+pub(crate) fn make_put_exec_result_op(record: &Ordered<PersistedExecResult>) -> SqliteOp {
+    let res = &record.item;
+    SqliteOp::PutExecResult {
+        operation_id: res.operation_id.clone(),
+        order: record.order,
+        request_id: res.request_id,
+        exit_code: res.exit_code,
+        stdout: res.stdout.clone(),
+        stderr: res.stderr.clone(),
+        error: res.error.clone(),
+    }
+}
+
+pub(crate) fn make_put_audit_event_op(
+    order: u64,
+    event: &AuditEvent,
+) -> Result<SqliteOp, StoreError> {
+    let payload_json = serde_json::to_string(event).map_err(StoreError::Serialization)?;
+    Ok(SqliteOp::PutAuditEvent {
+        order,
+        event_id: event.event_id.clone(),
+        at_unix_ms: event.at_unix_ms,
+        tenant: event.tenant.clone(),
+        sandbox: event.sandbox.clone(),
+        action: event.action.clone(),
+        actor: event.actor.clone(),
+        operation_id: event.operation_id.clone(),
+        payload_json,
+    })
+}
+
+const fn desired_state_name(state: DesiredState) -> &'static str {
+    match state {
+        DesiredState::Running => "running",
+        DesiredState::Paused => "paused",
+        DesiredState::Stopped => "stopped",
+    }
+}
+
+const fn observed_state_name(state: SandboxStateWire) -> &'static str {
+    match state {
+        SandboxStateWire::Creating => "creating",
+        SandboxStateWire::Running => "running",
+        SandboxStateWire::Paused => "paused",
+        SandboxStateWire::Stopping => "stopping",
+        SandboxStateWire::Stopped => "stopped",
+        SandboxStateWire::Failed => "failed",
+    }
+}
+
+const fn operation_kind_name(kind: OperationKind) -> &'static str {
+    match kind {
+        OperationKind::Create => "create",
+        OperationKind::Start => "start",
+        OperationKind::Exec => "exec",
+        OperationKind::Pause => "pause",
+        OperationKind::Resume => "resume",
+        OperationKind::Snapshot => "snapshot",
+        OperationKind::Restore => "restore",
+        OperationKind::Fork => "fork",
+        OperationKind::Destroy => "destroy",
+        OperationKind::RenewLease => "renew_lease",
+    }
+}
+
+const fn operation_phase_name(phase: crate::OperationPhase) -> &'static str {
+    match phase {
+        crate::OperationPhase::Pending => "pending",
+        crate::OperationPhase::Running => "running",
+        crate::OperationPhase::Succeeded => "succeeded",
+        crate::OperationPhase::Failed => "failed",
+    }
+}
+
+/// High-performance embedded SQLite control-plane store backed by WAL +
+/// pre-prepared group-commit transactions + lock-free `papaya` read tables.
+///
+/// Cloning is O(1) via an atomic `Arc` reference count; all operations share
+/// the exact same lock-free state machine as [`LsmStore`].
+#[derive(Clone)]
+pub struct SqliteStore {
+    inner: LsmStore,
+}
+
+impl fmt::Debug for SqliteStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SqliteStore")
+            .field("path", &self.inner.path())
+            .field("durability", &self.durability())
+            .finish()
+    }
+}
+
+impl SqliteStore {
+    /// Opens or creates a normalized single-file SQLite control store at `path`
+    /// using `MABOX_SQLITE_DURABILITY` (default `buffered` / WAL `NORMAL`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the database file cannot be opened or
+    /// existing records fail to decode.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let durability =
+            SqliteDurability::parse(std::env::var("MABOX_SQLITE_DURABILITY").ok().as_deref())
+                .map_err(StoreError::Backend)?;
+        Self::open_with_durability(path, durability)
+    }
+
+    /// Opens or creates a normalized single-file SQLite control store with
+    /// explicit WAL durability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the database file cannot be opened or
+    /// existing records fail to decode.
+    pub fn open_with_durability(
+        path: impl Into<PathBuf>,
+        durability: SqliteDurability,
+    ) -> Result<Self, StoreError> {
+        let inner = LsmStore::open_sqlite_with_durability(path.into(), durability)?;
+        Ok(Self { inner })
+    }
+
+    /// Returns the filesystem path to the SQLite database file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.inner.path()
+    }
+
+    /// Returns the configured SQLite WAL durability mode.
+    #[must_use]
+    pub fn durability(&self) -> SqliteDurability {
+        SqliteDurability::from_lsm_durability(self.inner.durability())
+    }
+
+    /// Persists control metadata and runs a truncating WAL checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the SQLite flush fails.
+    pub fn flush(&self) -> Result<(), StoreError> {
+        self.inner.flush()
+    }
+
+    /// Reclaims aged historical operations and audit events from both in-memory
+    /// indexes and the SQLite tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the prune transaction fails.
+    pub fn prune_history(
+        &self,
+        audit_before_unix_ms: Option<u64>,
+        ops_before_unix_ms: Option<u64>,
+        max_rows: usize,
+    ) -> Result<PruneStats, StoreError> {
+        self.inner
+            .prune_history(audit_before_unix_ms, ops_before_unix_ms, max_rows)
+    }
+
+    /// Loads a full snapshot of control-plane state.
+    ///
+    /// # Errors
+    ///
+    /// Never fails in-memory, matching [`ControlStore::load`].
+    pub fn load_state(&self) -> Result<ControlState, StoreError> {
+        self.inner.load_state()
+    }
+
+    /// Wait-free sandbox lookup.
+    #[must_use]
+    pub fn get_sandbox_ref(&self, key: &SandboxKey) -> Option<PersistedSandbox> {
+        self.inner.get_sandbox_ref(key)
+    }
+
+    /// Wait-free operation lookup.
+    #[must_use]
+    pub fn get_operation_ref(
+        &self,
+        operation_id: &str,
+    ) -> Option<(PersistedOperation, Option<PersistedExecResult>)> {
+        self.inner.get_operation_ref(operation_id)
+    }
+
+    /// Wait-free count of non-terminal sandboxes belonging to `tenant`.
+    #[must_use]
+    pub fn active_sandbox_count(&self, tenant: &str) -> u64 {
+        self.inner.active_sandbox_count(tenant)
+    }
+
+    /// Lock-free defragmentation step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when persistence fails.
+    pub fn execute_defrag_step(
+        &self,
+        config: &DefragConfig,
+        dry_run: bool,
+    ) -> Result<DefragExecutionReport, ControlError> {
+        self.inner.execute_defrag_step(config, dry_run)
+    }
+
+    pub(crate) fn as_embedded(&self) -> &LsmStore {
+        &self.inner
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn into_embedded(self) -> LsmStore {
+        self.inner
+    }
+
+    /// Lock-free `create_with_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, duplicate, conflict, or SQLite failure.
+    pub fn create_with_policy(
+        &self,
+        request: &CreateRequest,
+        policy: &SandboxPolicy,
+    ) -> Result<OperationRef, ControlError> {
+        self.inner.create_with_policy(request, policy)
+    }
+
+    /// Lock-free `renew_lease`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on conflict, expiry, or SQLite failure.
+    pub fn renew_lease(
+        &self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        self.inner
+            .renew_lease(key, expected_revision, extension_ms, now_unix_ms)
+    }
+
+    /// Lock-free `heartbeat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn heartbeat(
+        &self,
+        node: &NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> Result<(), ControlError> {
+        self.inner
+            .heartbeat(node, capacity_cpu, capacity_memory_mib, now_unix_ms)
+    }
+
+    /// Lock-free `assign_node`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on conflict or SQLite failure.
+    pub fn assign_node(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<NodeCommand, ControlError> {
+        self.inner
+            .assign_node(key, node, expected_revision, idempotency_key)
+    }
+
+    /// Lock-free `exec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid state, conflict, or SQLite failure.
+    pub fn exec(
+        &self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        request: &ExecRequest,
+    ) -> Result<ExecOperationRef, ControlError> {
+        self.inner
+            .exec(key, expected_revision, idempotency_key, request)
+    }
+
+    /// Lock-free `apply_node_event`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on fencing or SQLite failure.
+    pub fn apply_node_event(
+        &self,
+        key: &SandboxKey,
+        event: &NodeEvent,
+    ) -> Result<SandboxRecord, ControlError> {
+        self.inner.apply_node_event(key, event)
+    }
+
+    /// Lock-free `apply_node_exec_result`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on fencing or SQLite failure.
+    pub fn apply_node_exec_result(
+        &self,
+        key: &SandboxKey,
+        result: &NodeExecResult,
+    ) -> Result<ExecRecord, ControlError> {
+        self.inner.apply_node_exec_result(key, result)
+    }
+
+    /// Lock-free `fork`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing checkpoint, duplicate, or SQLite failure.
+    pub fn fork(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> Result<OperationRef, ControlError> {
+        self.inner.fork(source, child, idempotency_key, now_unix_ms)
+    }
+
+    /// Lock-free `request_node_command`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid state, conflict, or SQLite failure.
+    pub fn request_node_command(
+        &self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: &NodeCommandKind,
+    ) -> Result<OperationRef, ControlError> {
+        self.inner.request_node_command(
+            key,
+            expected_revision,
+            idempotency_key,
+            kind,
+            desired,
+            command_kind,
+        )
+    }
+
+    /// Lock-free `record_audit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        action: &str,
+        actor: &str,
+        at_unix_ms: u64,
+        operation_id: Option<&str>,
+        details: &Value,
+    ) -> Result<AuditEvent, ControlError> {
+        self.inner.record_audit(
+            tenant,
+            sandbox,
+            action,
+            actor,
+            at_unix_ms,
+            operation_id,
+            details,
+        )
+    }
+
+    /// Lock-free `reconcile_node_restart`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn reconcile_node_restart(&self, node: &NodeId) -> Result<u64, ControlError> {
+        self.inner.reconcile_node_restart(node)
+    }
+
+    /// Lock-free `heartbeat_with_metrics` (Wave 7/8 multi-pool + physical headroom).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn heartbeat_with_metrics(
+        &self,
+        node: &NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> Result<(), ControlError> {
+        self.inner
+            .heartbeat_with_metrics(node, metrics, now_unix_ms)
+    }
+
+    /// Lock-free `execute_rebalance_step` (Wave 7 idle-first rebalance).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn execute_rebalance_step(
+        &self,
+        config: &RebalanceConfig,
+        dry_run: bool,
+    ) -> Result<RebalanceExecutionReport, ControlError> {
+        self.inner.execute_rebalance_step(config, dry_run)
+    }
+
+    /// Lock-free `queue_pending_assignment` (Wave 7 queued pending scale-from-zero).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure or revision conflict.
+    pub fn queue_pending_assignment(
+        &self,
+        key: &SandboxKey,
+        expected_revision: u64,
+    ) -> Result<u64, ControlError> {
+        self.inner.queue_pending_assignment(key, expected_revision)
+    }
+
+    /// Lock-free `claim_pending_assignments`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn claim_pending_assignments(
+        &self,
+        strategy: SchedulerStrategy,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
+        self.inner
+            .claim_pending_assignments(strategy, now_unix_ms, max_heartbeat_age_ms)
+    }
+
+    /// Lock-free atomic autoscaler lease acquisition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn try_acquire_autoscaler_lease(
+        &self,
+        holder: &str,
+        now_unix_ms: u64,
+        lease_ttl_ms: u64,
+    ) -> Result<Option<BTreeMap<String, u64>>, ControlError> {
+        self.inner
+            .try_acquire_autoscaler_lease(holder, now_unix_ms, lease_ttl_ms)
+    }
+
+    /// Lock-free atomic autoscaler state commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn commit_autoscaler_state(
+        &self,
+        holder: &str,
+        idle_since_ms: &BTreeMap<String, u64>,
+        release_lease: bool,
+    ) -> Result<(), ControlError> {
+        self.inner
+            .commit_autoscaler_state(holder, idle_since_ms, release_lease)
+    }
+
+    /// Looks up a persisted sandbox by globally unique `sandbox_id`.
+    #[must_use]
+    pub fn find_sandbox_by_id(&self, sandbox_id: &str) -> Option<PersistedSandbox> {
+        self.inner.find_sandbox_by_id(sandbox_id)
+    }
+}
+
+impl ControlStore for SqliteStore {
+    fn load(&self) -> Result<ControlState, StoreError> {
+        self.inner.load()
+    }
+
+    fn save(&mut self, state: &ControlState) -> Result<(), StoreError> {
+        self.inner.save(state)
+    }
+
+    fn commit(&mut self, before: &ControlState, after: &ControlState) -> Result<(), StoreError> {
+        self.inner.commit(before, after)
+    }
+
+    fn get_sandbox(&self, key: &SandboxKey) -> Result<Option<PersistedSandbox>, StoreError> {
+        self.inner.get_sandbox(key)
+    }
+
+    fn expired_leases_due(&self, now_unix_ms: u64) -> Result<Vec<PersistedSandbox>, StoreError> {
+        self.inner.expired_leases_due(now_unix_ms)
+    }
+
+    fn autopause_due(&self, now_unix_ms: u64) -> Result<Vec<PersistedSandbox>, StoreError> {
+        self.inner.autopause_due(now_unix_ms)
+    }
+
+    fn audit_events(&self) -> Result<Vec<AuditEvent>, StoreError> {
+        self.inner.audit_events()
+    }
+
+    fn pending_node_commands(
+        &self,
+        node: &NodeId,
+    ) -> Result<Vec<(PersistedOperation, PersistedSandbox)>, StoreError> {
+        self.inner.pending_node_commands(node)
+    }
+
+    fn pending_node_execs(
+        &self,
+        node: &NodeId,
+    ) -> Result<Vec<(PersistedOperation, PersistedSandbox, PersistedExecRequest)>, StoreError> {
+        self.inner.pending_node_execs(node)
+    }
+
+    fn get_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<(PersistedOperation, Option<PersistedExecResult>)>, StoreError> {
+        self.inner.get_operation(operation_id)
+    }
+
+    fn check_ready(&self) -> Result<(), StoreError> {
+        self.inner.check_ready()
+    }
+
+    fn try_record_audit(
+        &mut self,
+        tenant: &str,
+        sandbox: &str,
+        action: &str,
+        actor: &str,
+        at_unix_ms: u64,
+        operation_id: Option<&str>,
+        details: &Value,
+    ) -> Result<Option<AuditEvent>, ControlError> {
+        self.inner.try_record_audit(
+            tenant,
+            sandbox,
+            action,
+            actor,
+            at_unix_ms,
+            operation_id,
+            details,
+        )
+    }
+
+    fn try_create_with_policy(
+        &mut self,
+        request: &CreateRequest,
+        policy: &SandboxPolicy,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        self.inner.try_create_with_policy(request, policy)
+    }
+
+    fn try_heartbeat(
+        &mut self,
+        node: &NodeId,
+        capacity_cpu: u32,
+        capacity_memory_mib: u64,
+        now_unix_ms: u64,
+    ) -> Result<Option<()>, ControlError> {
+        self.inner
+            .try_heartbeat(node, capacity_cpu, capacity_memory_mib, now_unix_ms)
+    }
+
+    fn try_exec(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        request: &ExecRequest,
+    ) -> Result<Option<ExecOperationRef>, ControlError> {
+        self.inner
+            .try_exec(key, expected_revision, idempotency_key, request)
+    }
+
+    fn try_apply_node_exec_result(
+        &mut self,
+        key: &SandboxKey,
+        result: &NodeExecResult,
+    ) -> Result<Option<ExecRecord>, ControlError> {
+        self.inner.try_apply_node_exec_result(key, result)
+    }
+
+    fn try_reconcile_node_restart(&mut self, node: &NodeId) -> Result<Option<u64>, ControlError> {
+        self.inner.try_reconcile_node_restart(node)
+    }
+
+    fn try_reconcile_node_restart_at(
+        &mut self,
+        node: &NodeId,
+        at_unix_ms: u64,
+    ) -> Result<Option<u64>, ControlError> {
+        self.inner.try_reconcile_node_restart_at(node, at_unix_ms)
+    }
+
+    fn try_assign_node(
+        &mut self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<Option<NodeCommand>, ControlError> {
+        self.inner
+            .try_assign_node(key, node, expected_revision, idempotency_key)
+    }
+
+    fn try_apply_node_event(
+        &mut self,
+        key: &SandboxKey,
+        event: &NodeEvent,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        self.inner.try_apply_node_event(key, event)
+    }
+
+    fn try_apply_node_event_at(
+        &mut self,
+        key: &SandboxKey,
+        event: &NodeEvent,
+        at_unix_ms: u64,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        self.inner.try_apply_node_event_at(key, event, at_unix_ms)
+    }
+
+    fn try_request_node_command(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        kind: OperationKind,
+        desired: DesiredState,
+        command_kind: &NodeCommandKind,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        self.inner.try_request_node_command(
+            key,
+            expected_revision,
+            idempotency_key,
+            kind,
+            desired,
+            command_kind,
+        )
+    }
+
+    fn try_renew_lease(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        extension_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<Option<SandboxRecord>, ControlError> {
+        self.inner
+            .try_renew_lease(key, expected_revision, extension_ms, now_unix_ms)
+    }
+
+    fn try_fork(
+        &mut self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+    ) -> Result<Option<OperationRef>, ControlError> {
+        self.inner
+            .try_fork(source, child, idempotency_key, now_unix_ms)
+    }
+}

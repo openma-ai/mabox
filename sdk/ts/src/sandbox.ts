@@ -222,9 +222,9 @@ export interface PtyUrlOptions {
 }
 
 export interface MaboxClientOptions {
-  /** Base URL of `mabox-control-server` (e.g. `http://127.0.0.1:8080`). */
-  endpoint: string;
-  /** Optional Bearer API token (`MABOX_CONTROL_API_TOKEN`). */
+  /** Base URL of `mabox-control-server` or `mabox dev` (default `MABOX_ENDPOINT` or `http://127.0.0.1:8080`). */
+  endpoint?: string;
+  /** Optional Bearer API token (default `MABOX_CONTROL_API_TOKEN`). */
   token?: string;
   /**
    * Optional base URL of `mabox-edge-proxy` (e.g. `https://edge-us.mabox.dev`).
@@ -237,7 +237,7 @@ export interface MaboxClientOptions {
    * `createAgentToken()` or `MABOX_CONTROL_API_TOKEN`). Defaults to `token`.
    */
   edgeToken?: string;
-  /** Default tenant namespace (default `"default"`). */
+  /** Default tenant namespace (default `MABOX_TENANT` or `"default"`). */
   tenant?: string;
   /** Default long-poll wait window in milliseconds (default `15_000`). */
   defaultWaitMs?: number;
@@ -316,12 +316,14 @@ export class MaboxClient {
   readonly tenant: string;
   readonly defaultWaitMs: number;
 
-  constructor(options: MaboxClientOptions) {
-    this.endpoint = options.endpoint.replace(/\/+$/, "");
-    this.token = options.token;
+  constructor(options: MaboxClientOptions = {}) {
+    const rawEndpoint =
+      options.endpoint ?? process.env.MABOX_ENDPOINT ?? "http://127.0.0.1:8080";
+    this.endpoint = rawEndpoint.replace(/\/+$/, "");
+    this.token = options.token ?? process.env.MABOX_CONTROL_API_TOKEN;
     this.edgeEndpoint = options.edgeEndpoint?.replace(/\/+$/, "");
-    this.edgeToken = options.edgeToken ?? options.token;
-    this.tenant = options.tenant ?? "default";
+    this.edgeToken = options.edgeToken ?? this.token;
+    this.tenant = options.tenant ?? process.env.MABOX_TENANT ?? "default";
     this.defaultWaitMs = options.defaultWaitMs ?? 15_000;
   }
 
@@ -918,7 +920,7 @@ export class Sandbox {
   /**
    * Creates, assigns, and waits until a microVM sandbox is `Running`.
    */
-  static async create(options: SandboxCreateOptions): Promise<Sandbox> {
+  static async create(options: SandboxCreateOptions = {}): Promise<Sandbox> {
     const client = new MaboxClient(options);
     const sandboxId = options.sandboxId ?? randomId("sb");
     const timeoutMs = options.readyTimeoutMs ?? 30_000;

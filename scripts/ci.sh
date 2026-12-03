@@ -59,6 +59,8 @@ test() {
 }
 
 smoke() {
+    cargo run -p mabox-cli --bin mabox --all-features --locked -- --help >/dev/null
+    cargo run -p mabox-cli --bin mabox --all-features --locked -- doctor --json >/dev/null
     cargo run -p mabox-daemon --all-features --locked -- --help >/dev/null
     cargo run -p mabox-node --bin mabox-node-agent --all-features --locked -- --help >/dev/null
 }

@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -53,6 +54,7 @@ impl FirecrackerClient {
     ///
     /// Returns [`FirecrackerError::ConfigureSocket`] when socket timeouts
     /// cannot be applied.
+    #[cfg(unix)]
     pub fn session_with_stream(
         &self,
         stream: UnixStream,
@@ -199,16 +201,28 @@ impl FirecrackerClient {
         path: &str,
         value: &T,
     ) -> Result<(), FirecrackerError> {
-        let body = serde_json::to_vec(value).map_err(FirecrackerError::Serialize)?;
-        let request = render_json_request_bytes(method, path, &body, "close");
-        let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
-        let mut reader = BufReader::new(stream);
-        reader
-            .get_mut()
-            .write_all(&request)
-            .map_err(FirecrackerError::Write)?;
-        let response = read_http_response(&mut reader).map_err(HttpReadError::into_client_error)?;
-        check_http_response(&response)
+        #[cfg(unix)]
+        {
+            let body = serde_json::to_vec(value).map_err(FirecrackerError::Serialize)?;
+            let request = render_json_request_bytes(method, path, &body, "close");
+            let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(&request)
+                .map_err(FirecrackerError::Write)?;
+            let response =
+                read_http_response(&mut reader).map_err(HttpReadError::into_client_error)?;
+            check_http_response(&response)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (method, path, value);
+            Err(FirecrackerError::Connect(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Firecracker Unix socket API requires Linux/Unix",
+            )))
+        }
     }
 }
 
@@ -221,6 +235,7 @@ impl FirecrackerClient {
 pub struct FirecrackerSession {
     socket_path: PathBuf,
     timeout: Duration,
+    #[cfg(unix)]
     reader: Option<BufReader<UnixStream>>,
 }
 
@@ -231,6 +246,7 @@ impl FirecrackerSession {
         Self {
             socket_path: socket_path.as_ref().to_owned(),
             timeout: Duration::from_secs(5),
+            #[cfg(unix)]
             reader: None,
         }
     }
@@ -239,6 +255,7 @@ impl FirecrackerSession {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        #[cfg(unix)]
         if let Some(reader) = self.reader.as_ref() {
             let _ = reader.get_ref().set_read_timeout(Some(timeout));
             let _ = reader.get_ref().set_write_timeout(Some(timeout));
@@ -252,6 +269,7 @@ impl FirecrackerSession {
     ///
     /// Returns [`FirecrackerError::ConfigureSocket`] when socket timeouts
     /// cannot be configured.
+    #[cfg(unix)]
     pub fn from_stream(
         socket_path: impl AsRef<Path>,
         timeout: Duration,
@@ -404,46 +422,57 @@ impl FirecrackerSession {
         path: &str,
         value: &T,
     ) -> Result<(), FirecrackerError> {
-        let body = serde_json::to_vec(value).map_err(FirecrackerError::Serialize)?;
-        let request = render_json_request_bytes(method, path, &body, "keep-alive");
+        #[cfg(unix)]
+        {
+            let body = serde_json::to_vec(value).map_err(FirecrackerError::Serialize)?;
+            let request = render_json_request_bytes(method, path, &body, "keep-alive");
 
-        for attempt in 0..2_u8 {
-            let reused = self.reader.is_some();
-            if self.reader.is_none() {
-                let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
-                self.reader = Some(BufReader::new(stream));
-            }
-
-            let response_result = {
-                let reader = self
-                    .reader
-                    .as_mut()
-                    .expect("session stream initialized above");
-                if let Err(error) = reader.get_mut().write_all(&request) {
-                    Err(SessionAttemptError::Write(error))
-                } else {
-                    read_http_response(reader).map_err(SessionAttemptError::Read)
+            for attempt in 0..2_u8 {
+                let reused = self.reader.is_some();
+                if self.reader.is_none() {
+                    let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
+                    self.reader = Some(BufReader::new(stream));
                 }
-            };
 
-            match response_result {
-                Ok(response) => {
-                    if !response.keep_alive {
+                let response_result = {
+                    let reader = self
+                        .reader
+                        .as_mut()
+                        .expect("session stream initialized above");
+                    if let Err(error) = reader.get_mut().write_all(&request) {
+                        Err(SessionAttemptError::Write(error))
+                    } else {
+                        read_http_response(reader).map_err(SessionAttemptError::Read)
+                    }
+                };
+
+                match response_result {
+                    Ok(response) => {
+                        if !response.keep_alive {
+                            self.reader = None;
+                        }
+                        return check_http_response(&response);
+                    }
+                    Err(error) => {
                         self.reader = None;
+                        if reused && attempt == 0 && error.is_retryable_on_reused() {
+                            continue;
+                        }
+                        return Err(error.into_client_error());
                     }
-                    return check_http_response(&response);
-                }
-                Err(error) => {
-                    self.reader = None;
-                    if reused && attempt == 0 && error.is_retryable_on_reused() {
-                        continue;
-                    }
-                    return Err(error.into_client_error());
                 }
             }
-        }
 
-        unreachable!("keep-alive request loop returns on attempt 0 or 1")
+            unreachable!("keep-alive request loop returns on attempt 0 or 1")
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (&self.socket_path, self.timeout, method, path, value);
+            Err(FirecrackerError::Connect(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Firecracker Unix socket API requires Linux/Unix",
+            )))
+        }
     }
 }
 
@@ -610,12 +639,14 @@ impl fmt::Display for FirecrackerError {
 
 impl std::error::Error for FirecrackerError {}
 
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 struct HttpResponse {
     status: u16,
     body: Vec<u8>,
     keep_alive: bool,
 }
 
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 enum BodyFraming {
     Bodyless,
     Chunked,
@@ -623,18 +654,21 @@ enum BodyFraming {
     ReadToEof,
 }
 
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 struct ParsedHeaders {
     status: u16,
     framing: BodyFraming,
     keep_alive: bool,
 }
 
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 enum HttpReadError {
     BeforeHeaders(io::Error),
     AfterHeaders(io::Error),
     InvalidResponse(String),
 }
 
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 impl HttpReadError {
     fn into_client_error(self) -> FirecrackerError {
         match self {
@@ -644,11 +678,13 @@ impl HttpReadError {
     }
 }
 
+#[cfg(unix)]
 enum SessionAttemptError {
     Write(io::Error),
     Read(HttpReadError),
 }
 
+#[cfg(unix)]
 impl SessionAttemptError {
     fn is_retryable_on_reused(&self) -> bool {
         match self {
@@ -672,6 +708,7 @@ impl SessionAttemptError {
     }
 }
 
+#[cfg(unix)]
 fn connect_unix_stream(
     socket_path: &Path,
     timeout: Duration,
@@ -681,6 +718,7 @@ fn connect_unix_stream(
     Ok(stream)
 }
 
+#[cfg(unix)]
 fn configure_unix_stream(stream: &UnixStream, timeout: Duration) -> Result<(), FirecrackerError> {
     stream
         .set_read_timeout(Some(timeout))
@@ -691,6 +729,7 @@ fn configure_unix_stream(stream: &UnixStream, timeout: Duration) -> Result<(), F
     Ok(())
 }
 
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 fn render_json_request_bytes(method: &str, path: &str, body: &[u8], connection: &str) -> Vec<u8> {
     let mut request = Vec::with_capacity(160 + path.len() + body.len());
     let _ = write!(
@@ -702,6 +741,7 @@ fn render_json_request_bytes(method: &str, path: &str, body: &[u8], connection: 
     request
 }
 
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 fn read_http_response<R: BufRead>(reader: &mut R) -> Result<HttpResponse, HttpReadError> {
     let headers = read_http_headers(reader)?;
     let body = match headers.framing {
@@ -974,6 +1014,7 @@ fn header_contains_token(value: &str, token: &str) -> bool {
         .any(|part| part.trim().eq_ignore_ascii_case(token))
 }
 
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 fn check_http_response(response: &HttpResponse) -> Result<(), FirecrackerError> {
     if (200..300).contains(&response.status) {
         Ok(())
@@ -999,20 +1040,29 @@ fn parse_response(response: &[u8]) -> Result<(), FirecrackerError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::io::{BufRead, BufReader, Read, Write};
+    #[cfg(unix)]
     use std::os::unix::net::{UnixListener, UnixStream};
+    #[cfg(unix)]
     use std::sync::Arc;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(unix)]
     use std::sync::mpsc;
+    #[cfg(unix)]
     use std::thread;
+    #[cfg(unix)]
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::{
-        BalloonConfig, BalloonUpdate, BootSource, Drive, FirecrackerClient, FirecrackerError,
-        MachineConfig, MemoryBackend, MemoryBackendType, SnapshotLoad, Vsock, VsockOverride,
-        parse_response, render_json_request,
+        BalloonConfig, BalloonUpdate, FirecrackerError, MemoryBackend, MemoryBackendType,
+        SnapshotLoad, VsockOverride, parse_response, render_json_request,
     };
+    #[cfg(unix)]
+    use super::{BootSource, Drive, FirecrackerClient, MachineConfig, Vsock};
 
+    #[cfg(unix)]
     fn read_test_http_request(reader: &mut BufReader<UnixStream>) -> Option<(String, Vec<u8>)> {
         let mut request_line = String::new();
         if reader
@@ -1057,15 +1107,27 @@ mod tests {
         Some((request_line, body))
     }
 
+    #[cfg(unix)]
     fn unique_socket_path(label: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock should be after epoch")
             .as_nanos();
-        std::env::temp_dir().join(format!(
+        // macOS limits sockaddr_un.sun_path to 104 bytes while $TMPDIR under
+        // /var/folders/... can already consume 50+ bytes; prefer /tmp when
+        // temp_dir() would risk exceeding SUN_LEN.
+        let base = {
+            let tmp = std::env::temp_dir();
+            if tmp.as_os_str().len() > 32 && std::path::Path::new("/tmp").is_dir() {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                tmp
+            }
+        };
+        base.join(format!(
             "mabox-fc-{label}-{}-{}.sock",
             std::process::id(),
-            nanos % 1_000_000_000
+            nanos % 1_000_000
         ))
     }
 
@@ -1097,6 +1159,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn session_reuses_keep_alive_connection_across_requests() {
         let socket_path = unique_socket_path("ka");
@@ -1175,6 +1238,7 @@ mod tests {
         assert_eq!(accept_count.load(Ordering::SeqCst), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn session_reconnects_after_peer_closes_idle_connection() {
         let socket_path = unique_socket_path("rc");
@@ -1229,6 +1293,7 @@ mod tests {
         assert_eq!(accept_count.load(Ordering::SeqCst), 2);
     }
 
+    #[cfg(unix)]
     #[test]
     fn session_respects_connection_close_and_decodes_chunked_error() {
         let socket_path = unique_socket_path("cc");
@@ -1318,6 +1383,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn client_and_session_send_put_and_patch_balloon_over_uds() {
         let socket_path = unique_socket_path("balloon");
@@ -1481,6 +1547,7 @@ mod tests {
         assert!(minimal_val.get("vsock_override").is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn session_sends_uffd_snapshot_load_over_uds() {
         let socket_path = unique_socket_path("uffd-load");

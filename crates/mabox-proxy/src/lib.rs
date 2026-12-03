@@ -319,7 +319,6 @@ pub struct IngressStatsSnapshot {
     pub bytes_rx: u64,
 }
 
-#[cfg(unix)]
 #[derive(Default)]
 struct IngressStats {
     connections_total: AtomicU64,
@@ -328,7 +327,6 @@ struct IngressStats {
     bytes_rx: AtomicU64,
 }
 
-#[cfg(unix)]
 impl IngressStats {
     fn snapshot(&self) -> IngressStatsSnapshot {
         IngressStatsSnapshot {
@@ -2562,7 +2560,6 @@ where
 /// Accepts host TCP connections, performs the Firecracker `vsock` `CONNECT <port>\n` / `OK ...\n`
 /// handshake over the microVM's `vsock` Unix socket, optionally writes a 2-byte big-endian guest
 /// port header for multiplexed ingress listeners, and bidirectionally splices traffic.
-#[cfg(unix)]
 pub struct IngressForwarderHandle {
     local_addr: SocketAddr,
     stats: Arc<IngressStats>,
@@ -2570,7 +2567,6 @@ pub struct IngressForwarderHandle {
     join_handle: Option<JoinHandle<()>>,
 }
 
-#[cfg(unix)]
 impl fmt::Debug for IngressForwarderHandle {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -2581,7 +2577,6 @@ impl fmt::Debug for IngressForwarderHandle {
     }
 }
 
-#[cfg(unix)]
 impl IngressForwarderHandle {
     /// Spawns a TCP ingress forwarder targeting a direct Firecracker `vsock` port (`CONNECT
     /// <guest_port>\n`).
@@ -2606,73 +2601,89 @@ impl IngressForwarderHandle {
     ///
     /// # Errors
     ///
-    /// Returns an error if the TCP listener cannot bind or the Tokio runtime fails to start.
+    /// Returns an error if the TCP listener cannot bind, the Tokio runtime fails to start, or the
+    /// host does not support Unix domain sockets.
     pub fn spawn_tcp_to_firecracker_vsock(
         bind_addr: SocketAddr,
         vsock_uds_path: impl Into<PathBuf>,
         vsock_port: u32,
         target_guest_port: Option<u16>,
     ) -> Result<Self, ProxyError> {
-        let vsock_uds_path = vsock_uds_path.into();
-        let std_listener = std::net::TcpListener::bind(bind_addr)?;
-        std_listener.set_nonblocking(true)?;
-        let local_addr = std_listener.local_addr()?;
+        #[cfg(unix)]
+        {
+            let vsock_uds_path = vsock_uds_path.into();
+            let std_listener = std::net::TcpListener::bind(bind_addr)?;
+            std_listener.set_nonblocking(true)?;
+            let local_addr = std_listener.local_addr()?;
 
-        let stats = Arc::new(IngressStats::default());
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), ProxyError>>(1);
-        let thread_stats = Arc::clone(&stats);
+            let stats = Arc::new(IngressStats::default());
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), ProxyError>>(1);
+            let thread_stats = Arc::clone(&stats);
 
-        let join_handle = thread::Builder::new()
-            .name("mabox-ingress-fwd".to_owned())
-            .spawn(move || {
-                let runtime = match build_worker_runtime() {
-                    Ok(rt) => rt,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err));
-                        return;
-                    }
-                };
-                runtime.block_on(async move {
-                    let listener = match TcpListener::from_std(std_listener) {
-                        Ok(l) => l,
+            let join_handle = thread::Builder::new()
+                .name("mabox-ingress-fwd".to_owned())
+                .spawn(move || {
+                    let runtime = match build_worker_runtime() {
+                        Ok(rt) => rt,
                         Err(err) => {
-                            let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                            let _ = ready_tx.send(Err(err));
                             return;
                         }
                     };
-                    let _ = ready_tx.send(Ok(()));
-                    run_ingress_accept_loop(
-                        listener,
-                        Arc::new(vsock_uds_path),
-                        vsock_port,
-                        target_guest_port,
-                        thread_stats,
-                        shutdown_rx,
-                    )
-                    .await;
-                });
-                runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
-            })
-            .map_err(|err| ProxyError::Runtime(err.to_string()))?;
+                    runtime.block_on(async move {
+                        let listener = match TcpListener::from_std(std_listener) {
+                            Ok(l) => l,
+                            Err(err) => {
+                                let _ = ready_tx.send(Err(ProxyError::Io(err)));
+                                return;
+                            }
+                        };
+                        let _ = ready_tx.send(Ok(()));
+                        run_ingress_accept_loop(
+                            listener,
+                            Arc::new(vsock_uds_path),
+                            vsock_port,
+                            target_guest_port,
+                            thread_stats,
+                            shutdown_rx,
+                        )
+                        .await;
+                    });
+                    runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+                })
+                .map_err(|err| ProxyError::Runtime(err.to_string()))?;
 
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                local_addr,
-                stats,
-                shutdown_tx: Some(shutdown_tx),
-                join_handle: Some(join_handle),
-            }),
-            Ok(Err(err)) => {
-                let _ = join_handle.join();
-                Err(err)
+            match ready_rx.recv() {
+                Ok(Ok(())) => Ok(Self {
+                    local_addr,
+                    stats,
+                    shutdown_tx: Some(shutdown_tx),
+                    join_handle: Some(join_handle),
+                }),
+                Ok(Err(err)) => {
+                    let _ = join_handle.join();
+                    Err(err)
+                }
+                Err(err) => {
+                    let _ = join_handle.join();
+                    Err(ProxyError::Runtime(format!(
+                        "ingress startup channel closed unexpectedly: {err}"
+                    )))
+                }
             }
-            Err(err) => {
-                let _ = join_handle.join();
-                Err(ProxyError::Runtime(format!(
-                    "ingress startup channel closed unexpectedly: {err}"
-                )))
-            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (
+                bind_addr,
+                vsock_uds_path.into(),
+                vsock_port,
+                target_guest_port,
+            );
+            Err(ProxyError::Runtime(
+                "Firecracker vsock ingress requires Unix".to_owned(),
+            ))
         }
     }
 
@@ -2699,7 +2710,6 @@ impl IngressForwarderHandle {
     }
 }
 
-#[cfg(unix)]
 impl Drop for IngressForwarderHandle {
     fn drop(&mut self) {
         self.shutdown();
@@ -2865,9 +2875,18 @@ mod tests {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        std::env::temp_dir().join(format!(
-            "mabox-proxy-{label}-{}-{nanos}.sock",
-            std::process::id()
+        let base = {
+            let tmp = std::env::temp_dir();
+            if tmp.as_os_str().len() > 32 && std::path::Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                tmp
+            }
+        };
+        base.join(format!(
+            "mabox-proxy-{label}-{}-{}.sock",
+            std::process::id(),
+            nanos % 1_000_000
         ))
     }
 

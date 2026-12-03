@@ -14,6 +14,150 @@ pub const CURRENT_VERSION: u16 = 1;
 /// arrays (`FileData` / `WriteFile`) fit comfortably inside one frame.
 pub const MAX_FRAME_BYTES: u32 = 4 * 1024 * 1024;
 
+/// Standard guest-agent Virtio-VSOCK control/exec/fs port.
+pub const GUEST_AGENT_VSOCK_PORT: u32 = 1024;
+/// Standard host egress proxy (`mabox-proxy`) Virtio-VSOCK port.
+pub const HOST_PROXY_VSOCK_PORT: u32 = 1025;
+/// Standard guest TCP ingress tunnel Virtio-VSOCK port (`mabox port-forward`).
+pub const GUEST_INGRESS_VSOCK_PORT: u32 = 1026;
+/// Standard interactive guest PTY Virtio-VSOCK port (`mabox shell`).
+pub const GUEST_PTY_VSOCK_PORT: u32 = 1027;
+
+/// Maximum payload size for a single interactive PTY stream frame (256 KiB).
+pub const MAX_PTY_FRAME_BYTES: u32 = 256 * 1024;
+
+/// Handshake request sent on a new [`GUEST_PTY_VSOCK_PORT`] stream before
+/// entering binary PTY framing.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PtyOpenRequest {
+    pub program: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// One framed message on an interactive [`GUEST_PTY_VSOCK_PORT`] PTY stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PtyFrame {
+    /// Raw terminal bytes (stdin host->guest, stdout/stderr guest->host).
+    Data(Vec<u8>),
+    /// Terminal window resize notification (`cols`, `rows`).
+    Resize { cols: u16, rows: u16 },
+    /// End-of-input notification from the client.
+    Eof,
+    /// Process exit status sent by the guest once the PTY child terminates.
+    Exit(i32),
+    /// Fatal error message emitted by the guest before closing the stream.
+    Error(String),
+}
+
+const PTY_TAG_DATA: u8 = 1;
+const PTY_TAG_RESIZE: u8 = 2;
+const PTY_TAG_EOF: u8 = 3;
+const PTY_TAG_EXIT: u8 = 4;
+const PTY_TAG_ERROR: u8 = 5;
+
+/// Writes one length-prefixed [`PtyFrame`] (`[tag: u8][len: u32 BE][payload]`).
+///
+/// # Errors
+///
+/// Returns an I/O error if the payload exceeds [`MAX_PTY_FRAME_BYTES`] or the
+/// underlying writer fails.
+pub fn write_pty_frame<W: Write>(writer: &mut W, frame: &PtyFrame) -> io::Result<()> {
+    let (tag, payload): (u8, Vec<u8>) = match frame {
+        PtyFrame::Data(bytes) => (PTY_TAG_DATA, bytes.clone()),
+        PtyFrame::Resize { cols, rows } => {
+            let mut buf = Vec::with_capacity(4);
+            buf.extend_from_slice(&cols.to_be_bytes());
+            buf.extend_from_slice(&rows.to_be_bytes());
+            (PTY_TAG_RESIZE, buf)
+        }
+        PtyFrame::Eof => (PTY_TAG_EOF, Vec::new()),
+        PtyFrame::Exit(code) => (PTY_TAG_EXIT, code.to_be_bytes().to_vec()),
+        PtyFrame::Error(msg) => (PTY_TAG_ERROR, msg.as_bytes().to_vec()),
+    };
+    let len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "PTY frame exceeds u32::MAX"))?;
+    if len > MAX_PTY_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("PTY frame size {len} exceeds {MAX_PTY_FRAME_BYTES} bytes"),
+        ));
+    }
+    let mut wire = Vec::with_capacity(5 + payload.len());
+    wire.push(tag);
+    wire.extend_from_slice(&len.to_be_bytes());
+    wire.extend_from_slice(&payload);
+    writer.write_all(&wire)?;
+    writer.flush()
+}
+
+/// Reads the next [`PtyFrame`], returning `Ok(None)` on clean EOF at a frame boundary.
+///
+/// # Errors
+///
+/// Returns an I/O error when the stream is truncated, malformed, or oversized.
+pub fn read_pty_frame_opt<R: Read>(reader: &mut R) -> io::Result<Option<PtyFrame>> {
+    let mut header = [0_u8; 5];
+    let first = reader.read(&mut header[..1])?;
+    if first == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut header[1..])?;
+    let tag = header[0];
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    if len > MAX_PTY_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("PTY frame size {len} exceeds {MAX_PTY_FRAME_BYTES} bytes"),
+        ));
+    }
+    let mut payload = vec![0_u8; len as usize];
+    if !payload.is_empty() {
+        reader.read_exact(&mut payload)?;
+    }
+    let frame = match tag {
+        PTY_TAG_DATA => PtyFrame::Data(payload),
+        PTY_TAG_RESIZE => {
+            if payload.len() != 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid PTY resize payload length",
+                ));
+            }
+            PtyFrame::Resize {
+                cols: u16::from_be_bytes([payload[0], payload[1]]),
+                rows: u16::from_be_bytes([payload[2], payload[3]]),
+            }
+        }
+        PTY_TAG_EOF => PtyFrame::Eof,
+        PTY_TAG_EXIT => {
+            if payload.len() != 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid PTY exit payload length",
+                ));
+            }
+            PtyFrame::Exit(i32::from_be_bytes([
+                payload[0], payload[1], payload[2], payload[3],
+            ]))
+        }
+        PTY_TAG_ERROR => PtyFrame::Error(String::from_utf8_lossy(&payload).into_owned()),
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown PTY frame tag {other}"),
+            ));
+        }
+    };
+    Ok(Some(frame))
+}
+
 /// One request or response exchanged over vsock.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Frame {
@@ -171,15 +315,27 @@ pub fn write_frame<W: Write>(writer: &mut W, frame: &Frame) -> io::Result<()> {
     writer.write_all(&buffer)
 }
 
-/// Reads one frame and validates its size and wire version.
+/// Reads one frame and validates its size and wire version, returning
+/// `Ok(None)` when the peer closes the stream cleanly before the next frame
+/// header.
 ///
 /// # Errors
 ///
-/// Returns an I/O error when the input is truncated, malformed, too large, or
-/// uses an unsupported wire version.
-pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Frame> {
-    let mut length_bytes = [0; 4];
-    reader.read_exact(&mut length_bytes)?;
+/// Returns an I/O error when the input is truncated mid-frame, malformed, too
+/// large, or uses an unsupported wire version.
+pub fn read_frame_opt<R: Read>(reader: &mut R) -> io::Result<Option<Frame>> {
+    let mut first = [0_u8; 1];
+    loop {
+        match reader.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(1) => break,
+            Ok(_) => unreachable!("single-byte buffer cannot return more than 1 byte"),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut length_bytes = [first[0], 0, 0, 0];
+    reader.read_exact(&mut length_bytes[1..])?;
     let length = u32::from_be_bytes(length_bytes);
     if length > MAX_FRAME_BYTES {
         return Err(io::Error::new(
@@ -197,7 +353,22 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Frame> {
             "unsupported guest-agent protocol version",
         ));
     }
-    Ok(frame)
+    Ok(Some(frame))
+}
+
+/// Reads one frame and validates its size and wire version.
+///
+/// # Errors
+///
+/// Returns an I/O error when the input is truncated, malformed, too large, or
+/// uses an unsupported wire version.
+pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Frame> {
+    read_frame_opt(reader)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected EOF while reading frame header",
+        )
+    })
 }
 
 fn invalid_data(error: impl std::error::Error) -> io::Error {
@@ -401,6 +572,74 @@ mod tests {
                 mode: None,
                 create_parents: false,
             }
+        );
+    }
+
+    #[test]
+    fn round_trips_pty_open_request_and_binary_frames() {
+        use super::{PtyFrame, PtyOpenRequest, read_pty_frame_opt, write_pty_frame};
+
+        let open = PtyOpenRequest {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-l".to_owned()],
+            cwd: Some("/workspace".to_owned()),
+            env: BTreeMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]),
+            cols: 120,
+            rows: 40,
+        };
+        let open_json = serde_json::to_string(&open).expect("encode open");
+        let open_decoded: PtyOpenRequest = serde_json::from_str(&open_json).expect("decode open");
+        assert_eq!(open_decoded, open);
+
+        let frames = vec![
+            PtyFrame::Data(b"hello\r\n".to_vec()),
+            PtyFrame::Resize {
+                cols: 132,
+                rows: 43,
+            },
+            PtyFrame::Eof,
+            PtyFrame::Exit(42),
+            PtyFrame::Error("spawn failed".to_owned()),
+        ];
+        let mut wire = Vec::new();
+        for frame in &frames {
+            write_pty_frame(&mut wire, frame).expect("write pty frame");
+        }
+        let mut cursor = wire.as_slice();
+        for expected in &frames {
+            let actual = read_pty_frame_opt(&mut cursor)
+                .expect("read pty frame")
+                .expect("non-eof");
+            assert_eq!(&actual, expected);
+        }
+        assert!(read_pty_frame_opt(&mut cursor).expect("eof").is_none());
+    }
+
+    #[test]
+    fn read_frame_opt_distinguishes_clean_eof_from_truncated_header() {
+        use super::read_frame_opt;
+
+        let empty: &[u8] = &[];
+        assert_eq!(
+            read_frame_opt(&mut &empty[..]).expect("clean EOF returns None"),
+            None
+        );
+
+        let truncated: &[u8] = &[0x00, 0x00];
+        let err = read_frame_opt(&mut &truncated[..]).expect_err("truncated header must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let mut buf = Vec::new();
+        let f1 = Frame::new(1, Payload::Status);
+        let f2 = Frame::new(2, Payload::PreparePause);
+        write_frame(&mut buf, &f1).expect("encode f1");
+        write_frame(&mut buf, &f2).expect("encode f2");
+        let mut slice = buf.as_slice();
+        assert_eq!(read_frame_opt(&mut slice).expect("read f1"), Some(f1));
+        assert_eq!(read_frame_opt(&mut slice).expect("read f2"), Some(f2));
+        assert_eq!(
+            read_frame_opt(&mut slice).expect("clean EOF after f2"),
+            None
         );
     }
 }

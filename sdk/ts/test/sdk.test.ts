@@ -964,3 +964,33 @@ test("Wave 9 zero-DB edge data plane exec, stream, native fs, listEdges, createA
     await mockControl.close();
   }
 });
+
+test("MaboxClient defaults to local mabox dev endpoint and respects MABOX_ENDPOINT env", () => {
+  const prevEndpoint = process.env.MABOX_ENDPOINT;
+  const prevToken = process.env.MABOX_CONTROL_API_TOKEN;
+  const prevTenant = process.env.MABOX_TENANT;
+  try {
+    delete process.env.MABOX_ENDPOINT;
+    delete process.env.MABOX_CONTROL_API_TOKEN;
+    delete process.env.MABOX_TENANT;
+    const localDefault = new MaboxClient();
+    assert.equal(localDefault.endpoint, "http://127.0.0.1:8080");
+    assert.equal(localDefault.tenant, "default");
+    assert.equal(localDefault.token, undefined);
+
+    process.env.MABOX_ENDPOINT = "https://cloud.mabox.example/";
+    process.env.MABOX_CONTROL_API_TOKEN = "cloud-secret-tok";
+    process.env.MABOX_TENANT = "prod-tenant";
+    const fromEnv = new MaboxClient();
+    assert.equal(fromEnv.endpoint, "https://cloud.mabox.example");
+    assert.equal(fromEnv.token, "cloud-secret-tok");
+    assert.equal(fromEnv.tenant, "prod-tenant");
+  } finally {
+    if (prevEndpoint === undefined) delete process.env.MABOX_ENDPOINT;
+    else process.env.MABOX_ENDPOINT = prevEndpoint;
+    if (prevToken === undefined) delete process.env.MABOX_CONTROL_API_TOKEN;
+    else process.env.MABOX_CONTROL_API_TOKEN = prevToken;
+    if (prevTenant === undefined) delete process.env.MABOX_TENANT;
+    else process.env.MABOX_TENANT = prevTenant;
+  }
+});

@@ -39,14 +39,16 @@ use crate::{
     IdempotencyKey, LeaseRecord, METERING_STATE_TRANSITION_ACTION, NodeApplyRequest,
     NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
     NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec,
-    NodeTemplateBuildDispatch, OperationKind, OperationPhase, OperationRef, PersistedExecRequest,
-    PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
-    PersistedSpec, PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION,
-    SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
-    TemplateBuildEvent, TemplateRecord, TemplateStatus, apply_template_build_event,
-    command_is_valid_for_state, is_default_pool_id, metering_state_transition_details,
-    normalize_pool_id, requested_audit_action, transitioned_audit_action, unix_now_ms,
-    validate_checkpoint_id, validate_template_id,
+    NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, OperationKind, OperationPhase,
+    OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
+    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceConfig,
+    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord,
+    SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord,
+    TemplateStatus, VolumeAttachment, VolumeRecord, VolumeStatus, VolumeSyncEvent,
+    apply_template_build_event, check_volume_attach_allowed, command_is_valid_for_state,
+    is_default_pool_id, metering_state_transition_details, normalize_pool_id,
+    requested_audit_action, transitioned_audit_action, unix_now_ms, validate_checkpoint_id,
+    validate_disk_size_mib, validate_pool_name, validate_template_id, validate_volume_id,
 };
 
 const IDEM_PENDING: u8 = 0;
@@ -205,6 +207,7 @@ struct FjallDriver {
     ks_audit_events: Keyspace,
     ks_templates: Keyspace,
     ks_checkpoints: Keyspace,
+    ks_volumes: Keyspace,
     sync_tx: Option<UnboundedSender<Arc<SyncWaiter>>>,
     sync_thread: Option<JoinHandle<()>>,
 }
@@ -562,6 +565,43 @@ impl PersistenceBatch<'_> {
             }
         }
     }
+
+    fn put_volume(&mut self, record: &VolumeRecord) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_volumes,
+                    volume_storage_key(&record.tenant, &record.volume_id),
+                    encode_lsm_record(record)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                let payload_json =
+                    serde_json::to_string(record).map_err(StoreError::Serialization)?;
+                ops.push(SqliteOp::PutVolume {
+                    tenant: record.tenant.clone(),
+                    volume_id: record.volume_id.clone(),
+                    payload_json,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_volume(&mut self, tenant: &str, volume_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(&driver.ks_volumes, volume_storage_key(tenant, volume_id));
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteVolume {
+                    tenant: tenant.to_owned(),
+                    volume_id: volume_id.to_owned(),
+                });
+            }
+        }
+    }
 }
 
 struct LsmBackend {
@@ -585,6 +625,7 @@ struct LsmBackend {
     autoscaler_state: LockFreeMap<u8, Arc<crate::autoscaler::PersistedAutoscalerState>>,
     templates: LockFreeMap<(String, String), Arc<TemplateRecord>>,
     checkpoints: LockFreeMap<(String, String, String), Arc<CheckpointRecord>>,
+    volumes: LockFreeMap<(String, String), Arc<VolumeRecord>>,
 }
 
 impl Drop for LsmBackend {
@@ -821,6 +862,9 @@ impl LsmStore {
         let ks_checkpoints = db
             .keyspace("checkpoints", KeyspaceCreateOptions::default)
             .map_err(lsm_err)?;
+        let ks_volumes = db
+            .keyspace("volumes", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
 
         let meta: LsmMeta = match ks_meta.get(META_KEY).map_err(lsm_err)? {
             Some(bytes) => decode_lsm_record(&bytes)?,
@@ -1011,6 +1055,19 @@ impl LsmStore {
             }
         }
 
+        let volumes: LockFreeMap<(String, String), Arc<VolumeRecord>> = LockFreeMap::new();
+        {
+            let vol_g = volumes.pin();
+            for entry in ks_volumes.iter() {
+                let (_key, val) = entry.into_inner().map_err(lsm_err)?;
+                let record: VolumeRecord = decode_lsm_record(&val)?;
+                vol_g.insert(
+                    (record.tenant.clone(), record.volume_id.clone()),
+                    Arc::new(record),
+                );
+            }
+        }
+
         Ok(Self {
             inner: Arc::new(LsmBackend {
                 path,
@@ -1027,6 +1084,7 @@ impl LsmStore {
                     ks_audit_events,
                     ks_templates,
                     ks_checkpoints,
+                    ks_volumes,
                     sync_tx,
                     sync_thread,
                 })),
@@ -1047,6 +1105,7 @@ impl LsmStore {
                 autoscaler_state,
                 templates,
                 checkpoints,
+                volumes,
             }),
         })
     }
@@ -1094,6 +1153,16 @@ impl LsmStore {
                         record.sandbox.clone(),
                         record.checkpoint_id.clone(),
                     ),
+                    Arc::new(record),
+                );
+            }
+        }
+        let volumes: LockFreeMap<(String, String), Arc<VolumeRecord>> = LockFreeMap::new();
+        {
+            let vol_g = volumes.pin();
+            for record in loaded.volumes {
+                vol_g.insert(
+                    (record.tenant.clone(), record.volume_id.clone()),
                     Arc::new(record),
                 );
             }
@@ -1203,6 +1272,7 @@ impl LsmStore {
                 autoscaler_state,
                 templates,
                 checkpoints,
+                volumes,
             }),
         })
     }
@@ -1342,6 +1412,19 @@ impl LsmStore {
             })
         });
 
+        let mut volumes: Vec<VolumeRecord> = self
+            .inner
+            .volumes
+            .pin()
+            .values()
+            .map(|entry| entry.as_ref().clone())
+            .collect();
+        volumes.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| (&a.tenant, &a.volume_id).cmp(&(&b.tenant, &b.volume_id)))
+        });
+
         Ok(ControlState {
             version: if version == 0 { STATE_VERSION } else { version },
             store_revision: self.inner.store_revision.load(Ordering::Acquire),
@@ -1355,6 +1438,7 @@ impl LsmStore {
             autoscaler,
             templates,
             checkpoints,
+            volumes,
             next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
         })
     }
@@ -2593,12 +2677,43 @@ impl LsmStore {
                 None
             };
 
+        let detached_volumes: Vec<((String, String), Arc<VolumeRecord>)> = if matches!(
+            event.observed,
+            SandboxStateWire::Stopped | SandboxStateWire::Failed
+        ) {
+            let vol_g = self.inner.volumes.pin();
+            let mut updates = Vec::new();
+            for (vkey, vol) in &vol_g {
+                if vkey.0 == key.tenant
+                    && vol
+                        .attachments
+                        .iter()
+                        .any(|att| att.sandbox == key.sandbox.as_str())
+                {
+                    let mut next = vol.as_ref().clone();
+                    next.attachments
+                        .retain(|att| att.sandbox != key.sandbox.as_str());
+                    if next.attachments.is_empty() && next.status == VolumeStatus::Attached {
+                        next.status = VolumeStatus::Available;
+                    }
+                    next.updated_unix_ms = at_unix_ms;
+                    updates.push((vkey.clone(), Arc::new(next)));
+                }
+            }
+            updates
+        } else {
+            Vec::new()
+        };
+
         let mut batch = self.inner.new_batch();
         let persist_result = (|| -> Result<(), StoreError> {
             batch.put_operation(&new_op.item.id, new_op.as_ref())?;
             batch.put_sandbox(key, new_sb.as_ref())?;
             if let Some((_, ref rec)) = checkpoint_record {
                 batch.put_checkpoint(rec.as_ref())?;
+            }
+            for (_, vol) in &detached_volumes {
+                batch.put_volume(vol.as_ref())?;
             }
             batch.put_audit_event(order, &audit)?;
             if let Some((m_order, ref m_event)) = metering_audit {
@@ -2614,6 +2729,12 @@ impl LsmStore {
 
         if let Some((cp_key, rec)) = checkpoint_record {
             self.inner.checkpoints.pin().insert(cp_key, rec);
+        }
+        if !detached_volumes.is_empty() {
+            let vol_g = self.inner.volumes.pin();
+            for (vkey, vol) in detached_volumes {
+                vol_g.insert(vkey, vol);
+            }
         }
 
         self.inner.sync_autopause_index(key, &new_sb.item);
@@ -4504,6 +4625,22 @@ impl LsmStore {
             }
         }
 
+        let vol_g = self.inner.volumes.pin();
+        let existing_vols: Vec<(String, String)> = vol_g.keys().cloned().collect();
+        let mut next_vols = HashSet::with_capacity(state.volumes.len());
+        for vol in &state.volumes {
+            let key = (vol.tenant.clone(), vol.volume_id.clone());
+            next_vols.insert(key.clone());
+            batch.put_volume(vol)?;
+            vol_g.insert(key, Arc::new(vol.clone()));
+        }
+        for stale in existing_vols {
+            if !next_vols.contains(&stale) {
+                batch.remove_volume(&stale.0, &stale.1);
+                vol_g.remove(&stale);
+            }
+        }
+
         let max_len = [
             state.sandboxes.len(),
             state.operations.len(),
@@ -4966,6 +5103,392 @@ impl LsmStore {
             }
         }
     }
+
+    /// Creates a new durable persistent volume in LSM/SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, duplicate id, or store failure.
+    pub fn create_volume(&self, record: &VolumeRecord) -> Result<VolumeRecord, ControlError> {
+        validate_volume_id(&record.volume_id)?;
+        validate_disk_size_mib(record.size_mib)?;
+        if !record.pool.trim().is_empty() {
+            validate_pool_name(&record.pool)?;
+        }
+        let key = (record.tenant.clone(), record.volume_id.clone());
+        let vol_g = self.inner.volumes.pin();
+        let inserted = vol_g.compute(key.clone(), |entry| match entry {
+            Some(_) => Operation::Abort(()),
+            None => Operation::Insert(Arc::new(record.clone())),
+        });
+        if !matches!(inserted, Compute::Inserted(_, _)) {
+            return Err(ControlError::InvalidNodeState(format!(
+                "volume {} already exists",
+                record.volume_id
+            )));
+        }
+        let seq = self.inner.alloc_seq();
+        let order = self.inner.alloc_order();
+        let audit = AuditEvent {
+            event_id: format!("audit-{seq}"),
+            at_unix_ms: record.created_unix_ms,
+            tenant: record.tenant.clone(),
+            sandbox: record.volume_id.clone(),
+            action: "volume.created".to_owned(),
+            actor: "control-plane".to_owned(),
+            operation_id: None,
+            details: json!({
+                "volume_id": record.volume_id,
+                "size_mib": record.size_mib,
+                "pool": normalize_pool_id(&record.pool),
+            }),
+        };
+        let mut batch = self.inner.new_batch();
+        if let Err(err) = (|| -> Result<(), StoreError> {
+            batch.put_volume(record)?;
+            batch.put_audit_event(order, &audit)?;
+            self.inner.commit_batch_with_meta(batch)
+        })() {
+            vol_g.remove(&key);
+            return Err(ControlError::Store(err));
+        }
+        self.inner.audit_events.pin().insert(order, Arc::new(audit));
+        Ok(record.clone())
+    }
+
+    /// Lock-free lookup of one persistent volume by `(tenant, volume_id)`.
+    #[must_use]
+    pub fn get_volume(&self, tenant: &str, volume_id: &str) -> Option<VolumeRecord> {
+        self.inner
+            .volumes
+            .pin()
+            .get(&(tenant.to_owned(), volume_id.to_owned()))
+            .map(|v| v.as_ref().clone())
+    }
+
+    /// Lists persistent volumes, optionally filtered to one tenant.
+    #[must_use]
+    pub fn list_volumes(&self, tenant: Option<&str>) -> Vec<VolumeRecord> {
+        let mut out: Vec<VolumeRecord> = self
+            .inner
+            .volumes
+            .pin()
+            .values()
+            .filter(|v| tenant.is_none_or(|t| v.tenant == t))
+            .map(|v| v.as_ref().clone())
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.volume_id.cmp(&b.volume_id))
+        });
+        out
+    }
+
+    /// Attaches a sandbox to a persistent volume while enforcing pool matching
+    /// and single-writer exclusivity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, conflicting, or on store failure.
+    pub fn attach_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        attachment: &VolumeAttachment,
+        sandbox_pool: &str,
+        now_unix_ms: u64,
+    ) -> Result<VolumeRecord, ControlError> {
+        validate_volume_id(volume_id)?;
+        let key = (tenant.to_owned(), volume_id.to_owned());
+        let vol_g = self.inner.volumes.pin();
+        let mut abort_err: Option<ControlError> = None;
+        let res = vol_g.compute(key.clone(), |entry| {
+            let Some((_, current)) = entry else {
+                abort_err = Some(ControlError::InvalidNodeState(format!(
+                    "volume {volume_id} not found"
+                )));
+                return Operation::Abort(());
+            };
+            if let Err(err) = check_volume_attach_allowed(
+                current.as_ref(),
+                &attachment.sandbox,
+                attachment.read_only,
+                sandbox_pool,
+            ) {
+                abort_err = Some(err);
+                return Operation::Abort(());
+            }
+            let mut next = current.as_ref().clone();
+            if let Some(existing) = next
+                .attachments
+                .iter_mut()
+                .find(|a| a.sandbox == attachment.sandbox)
+            {
+                *existing = attachment.clone();
+            } else {
+                next.attachments.push(attachment.clone());
+            }
+            next.status = VolumeStatus::Attached;
+            next.updated_unix_ms = now_unix_ms;
+            Operation::Insert(Arc::new(next))
+        });
+        if let Some(err) = abort_err {
+            return Err(err);
+        }
+        match res {
+            Compute::Updated {
+                old: (_, prev),
+                new: (_, updated),
+            } => {
+                let mut batch = self.inner.new_batch();
+                if let Err(err) = (|| -> Result<(), StoreError> {
+                    batch.put_volume(updated.as_ref())?;
+                    self.inner.commit_batch_with_meta(batch)
+                })() {
+                    vol_g.insert(key, prev.clone());
+                    return Err(ControlError::Store(err));
+                }
+                Ok(updated.as_ref().clone())
+            }
+            _ => Err(ControlError::InvalidNodeState(format!(
+                "volume {volume_id} not found"
+            ))),
+        }
+    }
+
+    /// Detaches a sandbox from a persistent volume and optionally updates its
+    /// durable CAS `storage_digest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on store failure.
+    pub fn detach_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        sandbox: &str,
+        storage_digest: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        let key = (tenant.to_owned(), volume_id.to_owned());
+        let vol_g = self.inner.volumes.pin();
+        let res = vol_g.compute(key.clone(), |entry| match entry {
+            Some((_, current)) => {
+                let mut next = current.as_ref().clone();
+                next.attachments.retain(|a| a.sandbox != sandbox);
+                if let Some(digest) = storage_digest {
+                    next.storage_digest = Some(digest.to_owned());
+                }
+                if next.attachments.is_empty() && next.status == VolumeStatus::Attached {
+                    next.status = VolumeStatus::Available;
+                }
+                next.updated_unix_ms = now_unix_ms;
+                Operation::Insert(Arc::new(next))
+            }
+            None => Operation::Abort(()),
+        });
+        match res {
+            Compute::Updated {
+                old: (_, prev),
+                new: (_, updated),
+            } => {
+                let mut batch = self.inner.new_batch();
+                if let Err(err) = (|| -> Result<(), StoreError> {
+                    batch.put_volume(updated.as_ref())?;
+                    self.inner.commit_batch_with_meta(batch)
+                })() {
+                    vol_g.insert(key, prev.clone());
+                    return Err(ControlError::Store(err));
+                }
+                Ok(Some(updated.as_ref().clone()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Marks an unattached persistent volume `Deleting` after fail-closed pin
+    /// safety checks against live attachments and active sandboxes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, pinned, or on store failure.
+    pub fn request_delete_volume(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<VolumeRecord, ControlError> {
+        validate_volume_id(volume_id)?;
+        let key = (tenant.to_owned(), volume_id.to_owned());
+        let vol_g = self.inner.volumes.pin();
+        let Some(existing) = vol_g.get(&key) else {
+            return Err(ControlError::InvalidNodeState(format!(
+                "volume {volume_id} not found"
+            )));
+        };
+        if let Some(att) = existing.attachments.first() {
+            return Err(ControlError::InvalidNodeState(format!(
+                "volume {volume_id} is pinned by active attachment on sandbox {}",
+                att.sandbox
+            )));
+        }
+        let sb_g = self.inner.sandboxes.pin();
+        for sb in sb_g.values() {
+            if sb.item.tenant == tenant
+                && sb.item.observed != SandboxStateWire::Stopped
+                && sb
+                    .item
+                    .policy
+                    .mounts
+                    .iter()
+                    .any(|m| m.kind == crate::MountKind::Volume && m.source == volume_id)
+            {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "volume {volume_id} is pinned by active sandbox {}",
+                    sb.item.sandbox
+                )));
+            }
+        }
+        let mut abort_err: Option<ControlError> = None;
+        let res = vol_g.compute(key.clone(), |entry| match entry {
+            Some((_, current)) => {
+                if let Some(att) = current.attachments.first() {
+                    abort_err = Some(ControlError::InvalidNodeState(format!(
+                        "volume {volume_id} is pinned by active attachment on sandbox {}",
+                        att.sandbox
+                    )));
+                    return Operation::Abort(());
+                }
+                let mut next = current.as_ref().clone();
+                next.status = VolumeStatus::Deleting;
+                next.updated_unix_ms = now_unix_ms;
+                next.error = None;
+                Operation::Insert(Arc::new(next))
+            }
+            None => Operation::Abort(()),
+        });
+        if let Some(err) = abort_err {
+            return Err(err);
+        }
+        match res {
+            Compute::Updated {
+                old: (_, prev),
+                new: (_, updated),
+            } => {
+                let mut batch = self.inner.new_batch();
+                if let Err(err) = (|| -> Result<(), StoreError> {
+                    batch.put_volume(updated.as_ref())?;
+                    self.inner.commit_batch_with_meta(batch)
+                })() {
+                    vol_g.insert(key, prev.clone());
+                    return Err(ControlError::Store(err));
+                }
+                Ok(updated.as_ref().clone())
+            }
+            _ => Err(ControlError::InvalidNodeState(format!(
+                "volume {volume_id} not found"
+            ))),
+        }
+    }
+
+    /// Returns `Deleting` volumes matching `pool` for worker cleanup dispatch.
+    #[must_use]
+    pub fn pending_volume_deletes(
+        &self,
+        pool: &str,
+        max_items: usize,
+    ) -> Vec<NodeVolumeDeleteDispatch> {
+        let target_pool = normalize_pool_id(pool);
+        self.inner
+            .volumes
+            .pin()
+            .values()
+            .filter(|v| {
+                v.status == VolumeStatus::Deleting && normalize_pool_id(&v.pool) == target_pool
+            })
+            .take(max_items)
+            .map(|v| NodeVolumeDeleteDispatch {
+                tenant: v.tenant.clone(),
+                volume_id: v.volume_id.clone(),
+                pool: v.pool.clone(),
+                storage_digest: v.storage_digest.clone(),
+            })
+            .collect()
+    }
+
+    /// Commits a worker [`VolumeSyncEvent`]: updates `storage_digest` on volume
+    /// sync, or removes the `Deleting` volume and appends `volume.deleted` audit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on store failure.
+    pub fn apply_volume_event(
+        &self,
+        event: &VolumeSyncEvent,
+    ) -> Result<Option<VolumeRecord>, ControlError> {
+        let key = (event.tenant.clone(), event.volume_id.clone());
+        let vol_g = self.inner.volumes.pin();
+        if event.deleted {
+            let Some(existing) = vol_g.get(&key) else {
+                return Ok(None);
+            };
+            let mut removed = existing.as_ref().clone();
+            removed.updated_unix_ms = event.at_unix_ms;
+            removed.error = None;
+            let seq = self.inner.alloc_seq();
+            let order = self.inner.alloc_order();
+            let audit = AuditEvent {
+                event_id: format!("audit-{seq}"),
+                at_unix_ms: event.at_unix_ms,
+                tenant: event.tenant.clone(),
+                sandbox: event.volume_id.clone(),
+                action: "volume.deleted".to_owned(),
+                actor: event.node_id.clone(),
+                operation_id: None,
+                details: json!({
+                    "volume_id": event.volume_id,
+                }),
+            };
+            let mut batch = self.inner.new_batch();
+            batch.remove_volume(&event.tenant, &event.volume_id);
+            batch.put_audit_event(order, &audit)?;
+            self.inner.commit_batch_with_meta(batch)?;
+            vol_g.remove(&key);
+            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            Ok(Some(removed))
+        } else {
+            let res = vol_g.compute(key.clone(), |entry| match entry {
+                Some((_, current)) => {
+                    let mut next = current.as_ref().clone();
+                    if let Some(digest) = &event.storage_digest {
+                        next.storage_digest = Some(digest.clone());
+                    }
+                    next.error.clone_from(&event.error);
+                    next.updated_unix_ms = event.at_unix_ms;
+                    Operation::Insert(Arc::new(next))
+                }
+                None => Operation::Abort(()),
+            });
+            match res {
+                Compute::Updated {
+                    old: (_, prev),
+                    new: (_, updated),
+                } => {
+                    let mut batch = self.inner.new_batch();
+                    if let Err(err) = (|| -> Result<(), StoreError> {
+                        batch.put_volume(updated.as_ref())?;
+                        self.inner.commit_batch_with_meta(batch)
+                    })() {
+                        vol_g.insert(key, prev.clone());
+                        return Err(ControlError::Store(err));
+                    }
+                    Ok(Some(updated.as_ref().clone()))
+                }
+                _ => Ok(None),
+            }
+        }
+    }
 }
 
 impl ControlStore for LsmStore {
@@ -5221,6 +5744,14 @@ fn checkpoint_storage_key(tenant: &str, sandbox: &str, checkpoint_id: &str) -> V
     out.extend_from_slice(sandbox.as_bytes());
     out.push(0);
     out.extend_from_slice(checkpoint_id.as_bytes());
+    out
+}
+
+fn volume_storage_key(tenant: &str, volume_id: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(tenant.len() + 1 + volume_id.len());
+    out.extend_from_slice(tenant.as_bytes());
+    out.push(0);
+    out.extend_from_slice(volume_id.as_bytes());
     out
 }
 

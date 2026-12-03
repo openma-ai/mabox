@@ -80,6 +80,239 @@ fn bring_up_loopback() {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum GuestBootMount {
+    Tmpfs {
+        mount_path: String,
+        read_only: bool,
+    },
+    Blk {
+        device: String,
+        mount_path: String,
+        mode: GuestBlkMode,
+    },
+    VaultBind {
+        source_path: String,
+        target_path: String,
+    },
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GuestBlkMode {
+    ReadOnly,
+    ReadWrite,
+    Ephemeral,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct GuestBootDirectives {
+    grow_root: bool,
+    mounts: Vec<GuestBootMount>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_guest_boot_directives(cmdline: &str) -> GuestBootDirectives {
+    let mut out = GuestBootDirectives::default();
+    for token in cmdline.split_whitespace() {
+        if token == "mabox.grow_root=1" {
+            out.grow_root = true;
+            continue;
+        }
+        if let Some(spec) = token.strip_prefix("mabox.mount=") {
+            let parts: Vec<&str> = spec.split(':').collect();
+            match parts.as_slice() {
+                ["tmpfs", mount_path, mode] if mount_path.starts_with('/') => {
+                    out.mounts.push(GuestBootMount::Tmpfs {
+                        mount_path: (*mount_path).to_owned(),
+                        read_only: *mode == "ro",
+                    });
+                }
+                ["blk", device, mount_path, mode]
+                    if device.starts_with('/') && mount_path.starts_with('/') =>
+                {
+                    let parsed_mode = match *mode {
+                        "ro" => GuestBlkMode::ReadOnly,
+                        "ephemeral" => GuestBlkMode::Ephemeral,
+                        _ => GuestBlkMode::ReadWrite,
+                    };
+                    out.mounts.push(GuestBootMount::Blk {
+                        device: (*device).to_owned(),
+                        mount_path: (*mount_path).to_owned(),
+                        mode: parsed_mode,
+                    });
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if let Some(spec) = token.strip_prefix("mabox.vault=")
+            && let Some((src, dst)) = spec.split_once(':')
+            && src.starts_with('/')
+            && dst.starts_with('/')
+        {
+            out.mounts.push(GuestBootMount::VaultBind {
+                source_path: src.to_owned(),
+                target_path: dst.to_owned(),
+            });
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn grow_root_ext4_online() {
+    for bin in ["/sbin/resize2fs", "/usr/sbin/resize2fs", "/bin/resize2fs"] {
+        if Path::new(bin).is_file() {
+            match Command::new(bin)
+                .arg("/dev/vda")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+            {
+                Ok(out) if out.status.success() => return,
+                Ok(out) => {
+                    eprintln!(
+                        "mabox guest-agent PID 1 online resize2fs /dev/vda warning ({:?}): {}",
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("mabox guest-agent PID 1 resize2fs spawn warning: {err}");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_guest_boot_directives() {
+    use nix::mount::MsFlags;
+
+    let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline") else {
+        return;
+    };
+    let directives = parse_guest_boot_directives(&cmdline);
+    if directives.grow_root {
+        grow_root_ext4_online();
+    }
+    for (idx, item) in directives.mounts.iter().enumerate() {
+        match item {
+            GuestBootMount::Tmpfs {
+                mount_path,
+                read_only,
+            } => {
+                let mut flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
+                if *read_only {
+                    flags |= MsFlags::MS_RDONLY;
+                }
+                mount_pseudo_fs("tmpfs", mount_path, "tmpfs", flags);
+            }
+            GuestBootMount::Blk {
+                device,
+                mount_path,
+                mode,
+            } => match mode {
+                GuestBlkMode::ReadOnly => {
+                    let _ = std::fs::create_dir_all(mount_path);
+                    if let Err(err) = nix::mount::mount(
+                        Some(device.as_str()),
+                        mount_path.as_str(),
+                        Some("ext4"),
+                        MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                        Option::<&str>::None,
+                    ) && err != nix::errno::Errno::EBUSY
+                    {
+                        eprintln!(
+                            "mabox guest-agent PID 1 blk ro mount {device} -> {mount_path} warning: {err}"
+                        );
+                    }
+                }
+                GuestBlkMode::ReadWrite => {
+                    let _ = std::fs::create_dir_all(mount_path);
+                    if let Err(err) = nix::mount::mount(
+                        Some(device.as_str()),
+                        mount_path.as_str(),
+                        Some("ext4"),
+                        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                        Option::<&str>::None,
+                    ) && err != nix::errno::Errno::EBUSY
+                    {
+                        eprintln!(
+                            "mabox guest-agent PID 1 blk rw mount {device} -> {mount_path} warning: {err}"
+                        );
+                    }
+                }
+                GuestBlkMode::Ephemeral => {
+                    let lower = format!("/run/mabox-mounts/lower_{idx}");
+                    let upper = format!("/run/mabox-mounts/upper_{idx}");
+                    let work = format!("/run/mabox-mounts/work_{idx}");
+                    for dir in [&lower, &upper, &work, mount_path] {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    if let Err(err) = nix::mount::mount(
+                        Some(device.as_str()),
+                        lower.as_str(),
+                        Some("ext4"),
+                        MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                        Option::<&str>::None,
+                    ) && err != nix::errno::Errno::EBUSY
+                    {
+                        eprintln!(
+                            "mabox guest-agent PID 1 ephemeral lower mount {device} -> {lower} warning: {err}"
+                        );
+                        continue;
+                    }
+                    let ovl_opts = format!("lowerdir={lower},upperdir={upper},workdir={work}");
+                    if let Err(err) = nix::mount::mount(
+                        Some("overlay"),
+                        mount_path.as_str(),
+                        Some("overlay"),
+                        MsFlags::empty(),
+                        Some(ovl_opts.as_str()),
+                    ) && err != nix::errno::Errno::EBUSY
+                    {
+                        eprintln!(
+                            "mabox guest-agent PID 1 ephemeral overlay mount -> {mount_path} warning: {err}"
+                        );
+                    }
+                }
+            },
+            GuestBootMount::VaultBind {
+                source_path,
+                target_path,
+            } => {
+                if let Some(parent) = Path::new(target_path).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if !Path::new(target_path).exists() {
+                    let _ = std::fs::write(target_path, b"");
+                }
+                if let Err(err) = nix::mount::mount(
+                    Some(source_path.as_str()),
+                    target_path.as_str(),
+                    Option::<&str>::None,
+                    MsFlags::MS_BIND | MsFlags::MS_RDONLY,
+                    Option::<&str>::None,
+                ) {
+                    let _ = std::fs::remove_file(target_path);
+                    if let Err(sym_err) = std::os::unix::fs::symlink(source_path, target_path) {
+                        eprintln!(
+                            "mabox guest-agent PID 1 vault bind {source_path} -> {target_path} warning: mount={err}, symlink={sym_err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Performs zero-shell-fork Linux PID 1 guest bootstrap shared by both cloud
 /// Firecracker (`init=/usr/local/bin/mabox-guest-agent`) and local Apple VZ
 /// (`init=/sbin/mabox-init` -> symlink to `mabox-guest-agent`).
@@ -125,6 +358,7 @@ fn bootstrap_pid1_if_needed() -> bool {
         for dir in ["/etc/mabox", "/mnt/mabox_stage", "/workspace"] {
             let _ = std::fs::create_dir_all(dir);
         }
+        apply_guest_boot_directives();
         bring_up_loopback();
     }
     pid == 1
@@ -449,7 +683,10 @@ fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_GUEST_PROXY_ADDR, resolve_proxy_addr, should_run_pid1_bootstrap};
+    use super::{
+        DEFAULT_GUEST_PROXY_ADDR, GuestBlkMode, GuestBootMount, parse_guest_boot_directives,
+        resolve_proxy_addr, should_run_pid1_bootstrap,
+    };
 
     #[test]
     fn proxy_addr_resolution_supports_default_override_and_disable() {
@@ -471,5 +708,46 @@ mod tests {
         assert!(should_run_pid1_bootstrap(1, &[]));
         assert!(should_run_pid1_bootstrap(42, &["--init".to_owned()]));
         assert!(!should_run_pid1_bootstrap(42, &[]));
+    }
+
+    #[test]
+    fn parse_guest_boot_directives_decodes_grow_mounts_and_vaults() {
+        let cmdline = "console=ttyS0 root=/dev/vda rw mabox.grow_root=1 \
+            mabox.mount=tmpfs:/scratch:rw \
+            mabox.mount=blk:/dev/vdb:/workspace:ephemeral \
+            mabox.mount=blk:/dev/vdc:/data:rw \
+            mabox.mount=blk:/dev/vdd:/run/mabox-vaults:ro \
+            mabox.vault=/run/mabox-vaults/s0:/run/secrets/api-key \
+            mabox.mount=invalid:relative:rw";
+        let parsed = parse_guest_boot_directives(cmdline);
+        assert!(parsed.grow_root);
+        assert_eq!(
+            parsed.mounts,
+            vec![
+                GuestBootMount::Tmpfs {
+                    mount_path: "/scratch".into(),
+                    read_only: false,
+                },
+                GuestBootMount::Blk {
+                    device: "/dev/vdb".into(),
+                    mount_path: "/workspace".into(),
+                    mode: GuestBlkMode::Ephemeral,
+                },
+                GuestBootMount::Blk {
+                    device: "/dev/vdc".into(),
+                    mount_path: "/data".into(),
+                    mode: GuestBlkMode::ReadWrite,
+                },
+                GuestBootMount::Blk {
+                    device: "/dev/vdd".into(),
+                    mount_path: "/run/mabox-vaults".into(),
+                    mode: GuestBlkMode::ReadOnly,
+                },
+                GuestBootMount::VaultBind {
+                    source_path: "/run/mabox-vaults/s0".into(),
+                    target_path: "/run/secrets/api-key".into(),
+                },
+            ]
+        );
     }
 }

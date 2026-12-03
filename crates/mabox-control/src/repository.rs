@@ -30,10 +30,11 @@ use crate::{
     ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LsmDurability, LsmStore,
     NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
     NodeExecDispatch, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeTemplateBuildDispatch,
-    NormalizedPostgresStore, OperationKind, OperationRef, PersistedEdge, PersistedExecResult,
-    PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport,
-    SandboxKey, SandboxPolicy, SandboxRecord, SchedulerStrategy, SqliteDurability, SqliteStore,
-    StoreError, TemplateBuildEvent, TemplateRecord,
+    NodeVolumeDeleteDispatch, NormalizedPostgresStore, OperationKind, OperationRef, PersistedEdge,
+    PersistedExecResult, PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig,
+    RebalanceExecutionReport, SandboxKey, SandboxPolicy, SandboxRecord, SchedulerStrategy,
+    SqliteDurability, SqliteStore, StoreError, TemplateBuildEvent, TemplateRecord,
+    VolumeAttachment, VolumeRecord, VolumeSyncEvent,
 };
 
 const LEGACY_REPO_CHANNEL_CAPACITY: usize = 1024;
@@ -431,6 +432,66 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         &'a self,
         event: &'a CheckpointDeleteEvent,
     ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>>;
+
+    /// Creates a new durable persistent volume.
+    fn create_volume<'a>(
+        &'a self,
+        record: &'a VolumeRecord,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>>;
+
+    /// Fetches one persistent volume by `(tenant, volume_id)`.
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>>;
+
+    /// Lists persistent volumes, optionally filtered to one tenant.
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<VolumeRecord>, ControlError>>;
+
+    /// Attaches a sandbox to a persistent volume while enforcing exclusivity and pool checks.
+    fn attach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        attachment: &'a VolumeAttachment,
+        sandbox_pool: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>>;
+
+    /// Detaches a sandbox from a persistent volume and optionally updates `storage_digest`.
+    fn detach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        sandbox: &'a str,
+        storage_digest: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>>;
+
+    /// Marks an unattached persistent volume `Deleting` after fail-closed pin checks.
+    fn request_delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>>;
+
+    /// Returns up to `max_items` pending `Deleting` volumes for `pool`.
+    fn pending_volume_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeVolumeDeleteDispatch>, ControlError>>;
+
+    /// Commits a worker [`VolumeSyncEvent`].
+    fn apply_volume_event<'a>(
+        &'a self,
+        event: &'a VolumeSyncEvent,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -884,6 +945,74 @@ impl ControlRepository for NormalizedPostgresStore {
         event: &'a CheckpointDeleteEvent,
     ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
         Box::pin(self.apply_checkpoint_delete_event_async(event))
+    }
+
+    fn create_volume<'a>(
+        &'a self,
+        record: &'a VolumeRecord,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        Box::pin(self.create_volume_async(record))
+    }
+
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        Box::pin(self.get_volume_async(tenant, volume_id))
+    }
+
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<VolumeRecord>, ControlError>> {
+        Box::pin(self.list_volumes_async(tenant))
+    }
+
+    fn attach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        attachment: &'a VolumeAttachment,
+        sandbox_pool: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        Box::pin(self.attach_volume_async(tenant, volume_id, attachment, sandbox_pool, now_unix_ms))
+    }
+
+    fn detach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        sandbox: &'a str,
+        storage_digest: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        Box::pin(self.detach_volume_async(tenant, volume_id, sandbox, storage_digest, now_unix_ms))
+    }
+
+    fn request_delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        Box::pin(self.request_delete_volume_async(tenant, volume_id, now_unix_ms))
+    }
+
+    fn pending_volume_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeVolumeDeleteDispatch>, ControlError>> {
+        Box::pin(self.pending_volume_deletes_async(pool, max_items))
+    }
+
+    fn apply_volume_event<'a>(
+        &'a self,
+        event: &'a VolumeSyncEvent,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        Box::pin(self.apply_volume_event_async(event))
     }
 }
 
@@ -1674,6 +1803,140 @@ impl ControlRepository for LsmStore {
             store.apply_checkpoint_delete_event(&event)
         }))
     }
+
+    fn create_volume<'a>(
+        &'a self,
+        record: &'a VolumeRecord,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_volume(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_volume(&record)
+        }))
+    }
+
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_volume(tenant, volume_id))))
+    }
+
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<VolumeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_volumes(tenant))))
+    }
+
+    fn attach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        attachment: &'a VolumeAttachment,
+        sandbox_pool: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.attach_volume(
+                tenant,
+                volume_id,
+                attachment,
+                sandbox_pool,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        let attachment = attachment.clone();
+        let sandbox_pool = sandbox_pool.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.attach_volume(&tenant, &volume_id, &attachment, &sandbox_pool, now_unix_ms)
+        }))
+    }
+
+    fn detach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        sandbox: &'a str,
+        storage_digest: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.detach_volume(
+                tenant,
+                volume_id,
+                sandbox,
+                storage_digest,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        let sandbox = sandbox.to_owned();
+        let storage_digest = storage_digest.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.detach_volume(
+                &tenant,
+                &volume_id,
+                &sandbox,
+                storage_digest.as_deref(),
+                now_unix_ms,
+            )
+        }))
+    }
+
+    fn request_delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.request_delete_volume(
+                tenant,
+                volume_id,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.request_delete_volume(&tenant, &volume_id, now_unix_ms)
+        }))
+    }
+
+    fn pending_volume_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeVolumeDeleteDispatch>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.pending_volume_deletes(pool, max_items)
+        )))
+    }
+
+    fn apply_volume_event<'a>(
+        &'a self,
+        event: &'a VolumeSyncEvent,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.apply_volume_event(event)));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_volume_event(&event)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2435,6 +2698,140 @@ impl ControlRepository for SqliteStore {
             store.apply_checkpoint_delete_event(&event)
         }))
     }
+
+    fn create_volume<'a>(
+        &'a self,
+        record: &'a VolumeRecord,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_volume(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_volume(&record)
+        }))
+    }
+
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_volume(tenant, volume_id))))
+    }
+
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<VolumeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_volumes(tenant))))
+    }
+
+    fn attach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        attachment: &'a VolumeAttachment,
+        sandbox_pool: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.attach_volume(
+                tenant,
+                volume_id,
+                attachment,
+                sandbox_pool,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        let attachment = attachment.clone();
+        let sandbox_pool = sandbox_pool.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.attach_volume(&tenant, &volume_id, &attachment, &sandbox_pool, now_unix_ms)
+        }))
+    }
+
+    fn detach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        sandbox: &'a str,
+        storage_digest: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.detach_volume(
+                tenant,
+                volume_id,
+                sandbox,
+                storage_digest,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        let sandbox = sandbox.to_owned();
+        let storage_digest = storage_digest.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.detach_volume(
+                &tenant,
+                &volume_id,
+                &sandbox,
+                storage_digest.as_deref(),
+                now_unix_ms,
+            )
+        }))
+    }
+
+    fn request_delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.request_delete_volume(
+                tenant,
+                volume_id,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.request_delete_volume(&tenant, &volume_id, now_unix_ms)
+        }))
+    }
+
+    fn pending_volume_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeVolumeDeleteDispatch>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.pending_volume_deletes(pool, max_items)
+        )))
+    }
+
+    fn apply_volume_event<'a>(
+        &'a self,
+        event: &'a VolumeSyncEvent,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.apply_volume_event(event)));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_volume_event(&event)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2677,6 +3074,50 @@ enum ActorRequest {
     ApplyCheckpointDeleteEvent(
         Box<CheckpointDeleteEvent>,
         oneshot::Sender<Result<Option<CheckpointRecord>, ControlError>>,
+    ),
+    CreateVolume(
+        Box<VolumeRecord>,
+        oneshot::Sender<Result<VolumeRecord, ControlError>>,
+    ),
+    GetVolume(
+        String,
+        String,
+        oneshot::Sender<Result<Option<VolumeRecord>, ControlError>>,
+    ),
+    ListVolumes(
+        Option<String>,
+        oneshot::Sender<Result<Vec<VolumeRecord>, ControlError>>,
+    ),
+    AttachVolume(
+        String,
+        String,
+        Box<VolumeAttachment>,
+        String,
+        u64,
+        oneshot::Sender<Result<VolumeRecord, ControlError>>,
+    ),
+    DetachVolume(
+        String,
+        String,
+        String,
+        Option<String>,
+        u64,
+        oneshot::Sender<Result<Option<VolumeRecord>, ControlError>>,
+    ),
+    RequestDeleteVolume(
+        String,
+        String,
+        u64,
+        oneshot::Sender<Result<VolumeRecord, ControlError>>,
+    ),
+    PendingVolumeDeletes(
+        String,
+        usize,
+        oneshot::Sender<Result<Vec<NodeVolumeDeleteDispatch>, ControlError>>,
+    ),
+    ApplyVolumeEvent(
+        Box<VolumeSyncEvent>,
+        oneshot::Sender<Result<Option<VolumeRecord>, ControlError>>,
     ),
 }
 
@@ -3016,6 +3457,42 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::ApplyCheckpointDeleteEvent(event, reply) => {
             let _ = reply.send(plane.apply_checkpoint_delete_event(&event));
+        }
+        ActorRequest::CreateVolume(record, reply) => {
+            let _ = reply.send(plane.create_volume(*record));
+        }
+        ActorRequest::GetVolume(tenant, volume_id, reply) => {
+            let _ = reply.send(plane.get_volume(&tenant, &volume_id));
+        }
+        ActorRequest::ListVolumes(tenant, reply) => {
+            let _ = reply.send(plane.list_volumes(tenant.as_deref()));
+        }
+        ActorRequest::AttachVolume(tenant, volume_id, attachment, pool, now_unix_ms, reply) => {
+            let _ = reply.send(plane.attach_volume(
+                &tenant,
+                &volume_id,
+                *attachment,
+                &pool,
+                now_unix_ms,
+            ));
+        }
+        ActorRequest::DetachVolume(tenant, volume_id, sandbox, digest, now_unix_ms, reply) => {
+            let _ = reply.send(plane.detach_volume(
+                &tenant,
+                &volume_id,
+                &sandbox,
+                digest.as_deref(),
+                now_unix_ms,
+            ));
+        }
+        ActorRequest::RequestDeleteVolume(tenant, volume_id, now_unix_ms, reply) => {
+            let _ = reply.send(plane.request_delete_volume(&tenant, &volume_id, now_unix_ms));
+        }
+        ActorRequest::PendingVolumeDeletes(pool, max_items, reply) => {
+            let _ = reply.send(plane.pending_volume_deletes(&pool, max_items));
+        }
+        ActorRequest::ApplyVolumeEvent(event, reply) => {
+            let _ = reply.send(plane.apply_volume_event(&event));
         }
     }
 }
@@ -3587,5 +4064,111 @@ impl ControlRepository for ControlStoreRepository {
         Box::pin(
             self.call_ctrl(move |reply| ActorRequest::ApplyCheckpointDeleteEvent(event, reply)),
         )
+    }
+
+    fn create_volume<'a>(
+        &'a self,
+        record: &'a VolumeRecord,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        let record = Box::new(record.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::CreateVolume(record, reply)))
+    }
+
+    fn get_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetVolume(tenant, volume_id, reply)))
+    }
+
+    fn list_volumes<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<VolumeRecord>, ControlError>> {
+        let tenant = tenant.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListVolumes(tenant, reply)))
+    }
+
+    fn attach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        attachment: &'a VolumeAttachment,
+        sandbox_pool: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        let attachment = Box::new(attachment.clone());
+        let sandbox_pool = sandbox_pool.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::AttachVolume(
+                tenant,
+                volume_id,
+                attachment,
+                sandbox_pool,
+                now_unix_ms,
+                reply,
+            )
+        }))
+    }
+
+    fn detach_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        sandbox: &'a str,
+        storage_digest: Option<&'a str>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        let sandbox = sandbox.to_owned();
+        let storage_digest = storage_digest.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::DetachVolume(
+                tenant,
+                volume_id,
+                sandbox,
+                storage_digest,
+                now_unix_ms,
+                reply,
+            )
+        }))
+    }
+
+    fn request_delete_volume<'a>(
+        &'a self,
+        tenant: &'a str,
+        volume_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<VolumeRecord, ControlError>> {
+        let tenant = tenant.to_owned();
+        let volume_id = volume_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::RequestDeleteVolume(tenant, volume_id, now_unix_ms, reply)
+        }))
+    }
+
+    fn pending_volume_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeVolumeDeleteDispatch>, ControlError>> {
+        let pool = pool.to_owned();
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::PendingVolumeDeletes(pool, max_items, reply)),
+        )
+    }
+
+    fn apply_volume_event<'a>(
+        &'a self,
+        event: &'a VolumeSyncEvent,
+    ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
+        let event = Box::new(event.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ApplyVolumeEvent(event, reply)))
     }
 }

@@ -26,7 +26,7 @@ export interface SecretBindingWire {
   secret_ref: string;
 }
 
-export type MountKind = "host_path" | "memory" | "shadow";
+export type MountKind = "host_path" | "memory" | "shadow" | "volume";
 export type MountWriteMode = "read_write" | "read_only" | "ephemeral";
 
 export interface MountSpecWire {
@@ -37,6 +37,8 @@ export interface MountSpecWire {
   kind?: MountKind;
   write_mode?: MountWriteMode;
   hide_paths?: string[];
+  volume_size_mib?: number;
+  volume_digest?: string;
 }
 
 export interface AutopausePolicyWire {
@@ -55,6 +57,7 @@ export interface VaultRefWire {
 export interface SandboxPolicyWire {
   profile?: string;
   pool?: string;
+  disk_size_mib?: number;
   template?: string;
   template_snapshot?: { source_sandbox: string; checkpoint_id: string };
   template_env?: Record<string, string>;
@@ -188,6 +191,21 @@ export const Mount = {
       hidePaths: options?.hide ? [...options.hide] : [],
     };
   },
+
+  /**
+   * Durable persistent volume managed by the control plane (`/v1/volumes`)
+   * that survives sandbox destroy and re-attaches across sandboxes in the same pool.
+   */
+  volume(volumeId: string, options?: { readOnly?: boolean }): MountConfig {
+    const readOnly = options?.readOnly ?? false;
+    return {
+      kind: "volume",
+      source: volumeId,
+      readOnly,
+      writeMode: readOnly ? "read_only" : "read_write",
+      hidePaths: [],
+    };
+  },
 } as const;
 
 /** Helper for defining placeholder-injected secrets bound to explicit hosts. */
@@ -208,6 +226,7 @@ export const Secret = {
 export function buildPolicyWire(input: {
   profile?: string;
   pool?: string;
+  diskSizeMib?: number;
   network?: NetworkPolicyWire;
   secrets?: Record<string, SecretConfig>;
   mounts?: Record<string, MountConfig>;
@@ -219,6 +238,9 @@ export function buildPolicyWire(input: {
   }
   if (input.pool) {
     policy.pool = input.pool;
+  }
+  if (input.diskSizeMib !== undefined) {
+    policy.disk_size_mib = input.diskSizeMib;
   }
   if (input.autopause) {
     policy.autopause = {

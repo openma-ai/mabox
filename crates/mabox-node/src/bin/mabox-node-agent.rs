@@ -309,6 +309,7 @@ impl ControlTransport for HttpControlTransport {
                     edge_tunnel_addrs: resp.edge_tunnel_addrs,
                     template_builds: resp.template_builds,
                     checkpoint_deletes: resp.checkpoint_deletes,
+                    volume_deletes: resp.volume_deletes,
                 })
                 .map_err(|error| error.to_string())
         })
@@ -369,6 +370,14 @@ impl ControlTransport for HttpControlTransport {
             registration_token: self.registration_token.clone(),
         };
         self.post_event_json("/v1/checkpoints/event", body).await
+    }
+
+    async fn post_volume_event(&self, event: mabox_control::VolumeSyncEvent) -> Result<(), String> {
+        let body = VolumeEventRequest {
+            event,
+            registration_token: self.registration_token.clone(),
+        };
+        self.post_event_json("/v1/volumes/event", body).await
     }
 }
 
@@ -1053,6 +1062,16 @@ struct NodePollResponse {
     template_builds: Vec<mabox_control::NodeTemplateBuildDispatch>,
     #[serde(default)]
     checkpoint_deletes: Vec<mabox_control::NodeCheckpointDeleteDispatch>,
+    #[serde(default)]
+    volume_deletes: Vec<mabox_control::NodeVolumeDeleteDispatch>,
+}
+
+#[derive(Debug, Serialize)]
+struct VolumeEventRequest {
+    #[serde(flatten)]
+    event: mabox_control::VolumeSyncEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_token: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

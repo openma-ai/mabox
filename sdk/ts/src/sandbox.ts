@@ -8,6 +8,7 @@ import {
 } from "./exec.ts";
 import { SandboxFS, type DirEntry, type PathStat } from "./fs.ts";
 import {
+  Mount,
   buildPolicyWire,
   type MountConfig,
   type NetworkPolicyWire,
@@ -22,8 +23,10 @@ export interface RuntimeProfileView {
   kernel_ref?: string;
   default_vcpu_count: number;
   default_memory_mib: number;
+  default_disk_size_mib?: number;
   max_vcpu_count?: number;
   max_memory_mib?: number;
+  max_disk_size_mib?: number;
   default_hard_ttl_ms?: number;
   default_autopause_idle_ttl_ms?: number;
   track_dirty_pages: boolean;
@@ -87,6 +90,34 @@ export interface DeleteCheckpointResult {
   deleted: boolean;
   status: "deleted" | "deleting";
   checkpoint: CheckpointRecordView;
+}
+
+export type VolumeStatus = "available" | "attached" | "deleting";
+
+export interface VolumeAttachmentView {
+  sandbox: string;
+  mount_path: string;
+  read_only: boolean;
+  attached_unix_ms: number;
+}
+
+export interface VolumeRecordView {
+  tenant: string;
+  volume_id: string;
+  size_mib: number;
+  pool?: string;
+  status: VolumeStatus;
+  storage_digest?: string | null;
+  attachments?: VolumeAttachmentView[];
+  created_unix_ms: number;
+  updated_unix_ms: number;
+  error?: string | null;
+}
+
+export interface DeleteVolumeResult {
+  deleted: boolean;
+  status: "deleted" | "deleting";
+  volume: VolumeRecordView;
 }
 
 export interface SandboxUsage {
@@ -279,6 +310,8 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   pool?: string;
   vcpuCount?: number;
   memoryMib?: number;
+  /** Requested per-sandbox writable rootfs size in MiB (`64..=1_048_576`). */
+  diskSizeMib?: number;
   hardTtlMs?: number;
   leaseTtlMs?: number;
   renewalWindowMs?: number;
@@ -839,6 +872,179 @@ export class MaboxClient {
       `/v1/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints/${encodeURIComponent(checkpointId)}?${params.toString()}`,
     );
   }
+
+  /** Provisions a durable persistent volume (`POST /v1/volumes`). */
+  async createVolume(
+    volumeId: string,
+    sizeMib: number,
+    options?: { tenant?: string; pool?: string },
+  ): Promise<VolumeRecordView> {
+    const payload: Record<string, unknown> = {
+      tenant: options?.tenant ?? this.tenant,
+      volume_id: volumeId,
+      size_mib: sizeMib,
+    };
+    if (options?.pool) {
+      payload.pool = options.pool;
+    }
+    return this.request<VolumeRecordView>("POST", "/v1/volumes", payload);
+  }
+
+  /** Lists persistent volumes for a tenant (`GET /v1/volumes`). */
+  async listVolumes(options?: { tenant?: string }): Promise<VolumeRecordView[]> {
+    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
+    const res = await this.request<{ volumes: VolumeRecordView[] }>(
+      "GET",
+      `/v1/volumes?${params.toString()}`,
+    );
+    return res.volumes;
+  }
+
+  /** Inspects one persistent volume (`GET /v1/volumes/{volumeId}`). */
+  async getVolume(
+    volumeId: string,
+    options?: { tenant?: string; waitMs?: number },
+  ): Promise<VolumeRecordView> {
+    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
+    if (options?.waitMs !== undefined && options.waitMs > 0) {
+      params.set("wait_ms", String(options.waitMs));
+    }
+    return this.request<VolumeRecordView>(
+      "GET",
+      `/v1/volumes/${encodeURIComponent(volumeId)}?${params.toString()}`,
+    );
+  }
+
+  /** Attaches a persistent volume to a sandbox (`POST /v1/volumes/{volumeId}/attach`). */
+  async attachVolume(
+    volumeId: string,
+    sandboxId: string,
+    mountPath: string,
+    options?: { tenant?: string; readOnly?: boolean; pool?: string },
+  ): Promise<VolumeRecordView> {
+    const payload: Record<string, unknown> = {
+      tenant: options?.tenant ?? this.tenant,
+      sandbox: sandboxId,
+      mount_path: mountPath,
+      read_only: options?.readOnly ?? false,
+    };
+    if (options?.pool) {
+      payload.pool = options.pool;
+    }
+    return this.request<VolumeRecordView>(
+      "POST",
+      `/v1/volumes/${encodeURIComponent(volumeId)}/attach`,
+      payload,
+    );
+  }
+
+  /** Detaches a persistent volume from a sandbox (`POST /v1/volumes/{volumeId}/detach`). */
+  async detachVolume(
+    volumeId: string,
+    sandboxId: string,
+    options?: { tenant?: string; storageDigest?: string },
+  ): Promise<VolumeRecordView> {
+    const payload: Record<string, unknown> = {
+      tenant: options?.tenant ?? this.tenant,
+      sandbox: sandboxId,
+    };
+    if (options?.storageDigest) {
+      payload.storage_digest = options.storageDigest;
+    }
+    return this.request<VolumeRecordView>(
+      "POST",
+      `/v1/volumes/${encodeURIComponent(volumeId)}/detach`,
+      payload,
+    );
+  }
+
+  /**
+   * Deletes an unattached persistent volume and triggers worker storage GC.
+   * Rejects with `MaboxApiError(409)` if still attached or pinned by an active sandbox.
+   */
+  async deleteVolume(
+    volumeId: string,
+    options?: { tenant?: string; waitMs?: number },
+  ): Promise<DeleteVolumeResult> {
+    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
+    if (options?.waitMs !== undefined && options.waitMs > 0) {
+      params.set("wait_ms", String(options.waitMs));
+    }
+    return this.request<DeleteVolumeResult>(
+      "DELETE",
+      `/v1/volumes/${encodeURIComponent(volumeId)}?${params.toString()}`,
+    );
+  }
+}
+
+/** High-level handle for a durable persistent volume managed by the control plane. */
+export class Volume {
+  readonly id: string;
+  readonly tenant: string;
+  readonly client: MaboxClient;
+  #record: VolumeRecordView;
+
+  private constructor(client: MaboxClient, record: VolumeRecordView) {
+    this.client = client;
+    this.id = record.volume_id;
+    this.tenant = record.tenant;
+    this.#record = record;
+  }
+
+  get record(): VolumeRecordView {
+    return this.#record;
+  }
+
+  get sizeMib(): number {
+    return this.#record.size_mib;
+  }
+
+  get status(): VolumeStatus {
+    return this.#record.status;
+  }
+
+  static async create(
+    volumeId: string,
+    sizeMib: number,
+    options?: MaboxClientOptions & { pool?: string },
+  ): Promise<Volume> {
+    const client = new MaboxClient(options);
+    const record = await client.createVolume(volumeId, sizeMib, {
+      tenant: client.tenant,
+      pool: options?.pool,
+    });
+    return new Volume(client, record);
+  }
+
+  static async get(volumeId: string, options?: MaboxClientOptions): Promise<Volume> {
+    const client = new MaboxClient(options);
+    const record = await client.getVolume(volumeId, { tenant: client.tenant });
+    return new Volume(client, record);
+  }
+
+  static async list(options?: MaboxClientOptions): Promise<VolumeRecordView[]> {
+    const client = new MaboxClient(options);
+    return client.listVolumes({ tenant: client.tenant });
+  }
+
+  /** Builds a `MountConfig` attaching this volume to a sandbox (`mounts: { "/data": vol.mount() }`). */
+  mount(options?: { readOnly?: boolean }): MountConfig {
+    return Mount.volume(this.id, options);
+  }
+
+  /** Refreshes the volume record from the control plane. */
+  async refresh(): Promise<VolumeRecordView> {
+    this.#record = await this.client.getVolume(this.id, { tenant: this.tenant });
+    return this.#record;
+  }
+
+  /** Deletes this volume (fails with 409 if still attached) and triggers storage GC. */
+  async delete(options?: { waitMs?: number }): Promise<DeleteVolumeResult> {
+    return this.client.deleteVolume(this.id, {
+      tenant: this.tenant,
+      waitMs: options?.waitMs,
+    });
+  }
 }
 
 /**
@@ -1034,6 +1240,7 @@ export class Sandbox {
     const policy = buildPolicyWire({
       profile: options.profile,
       pool: options.pool,
+      diskSizeMib: options.diskSizeMib,
       network: options.network,
       secrets: options.secrets,
       mounts: options.mounts,
@@ -1051,6 +1258,7 @@ export class Sandbox {
         image_ref: options.imageRef ?? "/rootfs.ext4",
         vcpu_count: options.vcpuCount ?? 1,
         memory_mib: options.memoryMib ?? 256,
+        ...(options.diskSizeMib !== undefined ? { disk_size_mib: options.diskSizeMib } : {}),
         ...(options.hardTtlMs !== undefined ? { hard_ttl_ms: options.hardTtlMs } : {}),
         ...(options.leaseTtlMs !== undefined ? { lease_ttl_ms: options.leaseTtlMs } : {}),
         renewal_window_ms: options.renewalWindowMs ?? 30_000,

@@ -546,6 +546,7 @@ impl LinuxNamespaceRuntime {
     }
 
     fn apply_shadow_mounts(
+        work_dir: &Path,
         rootfs_dir: &Path,
         policy: &SandboxPolicy,
     ) -> Result<(), LinuxNamespaceError> {
@@ -572,6 +573,20 @@ impl LinuxNamespaceRuntime {
                 MountKind::Memory => {
                     let rel = mount.mount_path.trim_start_matches('/');
                     fs::create_dir_all(rootfs_dir.join(rel))?;
+                }
+                MountKind::Volume => {
+                    let vol_dir =
+                        crate::storage_mounts::ensure_local_volume_dir(work_dir, &mount.source)
+                            .map_err(LinuxNamespaceError::Policy)?;
+                    let rel = mount.mount_path.trim_start_matches('/');
+                    let dst = rootfs_dir.join(rel);
+                    if dst.exists() {
+                        fs::remove_dir_all(&dst)?;
+                    }
+                    copy_tree_cow_with_hides(&vol_dir, &dst, &[])?;
+                    if mount.read_only || mount.write_mode == MountWriteMode::ReadOnly {
+                        set_tree_readonly(&dst)?;
+                    }
                 }
                 MountKind::HostPath => {}
             }
@@ -649,6 +664,20 @@ impl LinuxNamespaceRuntime {
         }
     }
 
+    /// Removes a local persistent volume directory and any cached volume image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] if deletion or GC fails.
+    pub fn remove_volume(
+        &self,
+        volume_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, LinuxNamespaceError> {
+        crate::storage_mounts::remove_local_volume_dir(&self.config.work_dir, volume_id)?;
+        crate::storage_mounts::remove_volume_storage(&self.config.storage, volume_id)
+            .map_err(LinuxNamespaceError::Storage)
+    }
+
     fn launch_from_rootfs(
         &mut self,
         id: &SandboxId,
@@ -671,7 +700,7 @@ impl LinuxNamespaceRuntime {
         }
         let copied_bytes = copy_tree_cow_with_hides(base_rootfs_dir, &rootfs_dir, &[])?;
         if apply_mounts {
-            Self::apply_shadow_mounts(&rootfs_dir, policy)?;
+            Self::apply_shadow_mounts(&self.config.work_dir, &rootfs_dir, policy)?;
         }
 
         let (proxy_handle, proxy_env) = self.start_proxy(id, &rootfs_dir, policy)?;

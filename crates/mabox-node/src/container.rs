@@ -565,6 +565,16 @@ impl ContainerRuntime {
         Ok(())
     }
 
+    /// Removes a local persistent volume directory managed by the container runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError::Io`] on deletion failure.
+    pub fn remove_volume(&self, volume_id: &str) -> Result<(), ContainerRuntimeError> {
+        crate::storage_mounts::remove_local_volume_dir(&self.config.state_dir, volume_id)
+            .map_err(ContainerRuntimeError::Io)
+    }
+
     fn resolve_image(
         &self,
         image_ref: &str,
@@ -829,6 +839,7 @@ impl ContainerRuntime {
     }
 
     fn prepare_mounts(
+        state_dir: &Path,
         sandbox_dir: &Path,
         mounts: &[MountSpec],
         stage_shadow_copies: bool,
@@ -900,6 +911,23 @@ impl ContainerRuntime {
                         mount_path: mount.mount_path.clone(),
                         read_only,
                     });
+                }
+                MountKind::Volume => {
+                    let vol_dir =
+                        crate::storage_mounts::ensure_local_volume_dir(state_dir, &mount.source)
+                            .map_err(ContainerRuntimeError::Mount)?;
+                    let canonical = fs::canonicalize(&vol_dir).unwrap_or(vol_dir);
+                    let readonly = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                    args.push("--mount".to_owned());
+                    let mut spec = format!(
+                        "type=bind,source={},destination={}",
+                        canonical.display(),
+                        mount.mount_path
+                    );
+                    if readonly {
+                        spec.push_str(",readonly");
+                    }
+                    args.push(spec);
                 }
             }
         }
@@ -1112,6 +1140,7 @@ impl ContainerRuntime {
         }
 
         let (mount_args, staged_shadows) = match Self::prepare_mounts(
+            &self.config.state_dir,
             &sandbox_dir,
             &effective_policy.mounts,
             populate_shadow_mounts,
@@ -1912,6 +1941,7 @@ mod tests {
             kind: MountKind::Shadow,
             write_mode: MountWriteMode::Ephemeral,
             hide_paths: vec![".env".to_owned()],
+            ..MountSpec::default()
         });
 
         runtime

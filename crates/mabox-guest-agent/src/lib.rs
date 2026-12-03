@@ -168,15 +168,12 @@ impl GuestAgent {
                 .tracked_pids
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            loop {
-                let Ok(status) = nix::sys::wait::waitid(
-                    nix::sys::wait::Id::All,
-                    nix::sys::wait::WaitPidFlag::WEXITED
-                        | nix::sys::wait::WaitPidFlag::WNOHANG
-                        | nix::sys::wait::WaitPidFlag::WNOWAIT,
-                ) else {
-                    break;
-                };
+            while let Ok(status) = nix::sys::wait::waitid(
+                nix::sys::wait::Id::All,
+                nix::sys::wait::WaitPidFlag::WEXITED
+                    | nix::sys::wait::WaitPidFlag::WNOHANG
+                    | nix::sys::wait::WaitPidFlag::WNOWAIT,
+            ) {
                 let Some(pid) = status.pid() else {
                     break;
                 };

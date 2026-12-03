@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::autoscaler::{
     AutoscalerPolicy, AutoscalerReconcileReport, AutoscalerState, CloudWorkerDriver,
-    CloudWorkerInstance, GceWorkerConfig, GceWorkerDriver, ScaleUpRole,
+    CloudWorkerInstance, ScaleUpRole, worker_driver_from_env,
 };
 use crate::live_relay::{
     ChannelBody, ControlResponseBody, DataRpcHub, DataRpcResultPayload, ExecSignalEvent,
@@ -601,11 +601,15 @@ enum CommandRequest {
         #[serde(default)]
         host_memory_used_pct: u8,
         #[serde(default)]
+        host_cpu_used_pct: u8,
+        #[serde(default)]
         preempting: bool,
         #[serde(default)]
         pool: String,
         #[serde(default)]
         active_ingress_sandboxes: Vec<String>,
+        #[serde(default)]
+        recent_activity_sandboxes: Vec<String>,
         #[serde(default)]
         cached_artifacts: Vec<String>,
     },
@@ -821,6 +825,8 @@ struct RebalanceRequest {
     #[serde(default)]
     max_host_memory_used_pct: Option<u8>,
     #[serde(default)]
+    max_host_cpu_used_pct: Option<u8>,
+    #[serde(default)]
     max_migrations: Option<usize>,
     #[serde(default)]
     max_heartbeat_age_ms: Option<u64>,
@@ -830,6 +836,8 @@ struct RebalanceRequest {
     protect_busy_sandboxes: Option<bool>,
     #[serde(default)]
     allow_busy_on_preempting: Option<bool>,
+    #[serde(default)]
+    evacuate_overcommitted: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -891,11 +899,15 @@ struct NodePollRequest {
     #[serde(default)]
     host_memory_used_pct: u8,
     #[serde(default)]
+    host_cpu_used_pct: u8,
+    #[serde(default)]
     preempting: bool,
     #[serde(default)]
     pool: String,
     #[serde(default)]
     active_ingress_sandboxes: Vec<String>,
+    #[serde(default)]
+    recent_activity_sandboxes: Vec<String>,
     #[serde(default)]
     cached_artifacts: Vec<String>,
     #[serde(default)]
@@ -922,9 +934,11 @@ impl NodePollRequest {
             physical_cpu: self.physical_cpu,
             physical_memory_mib: self.physical_memory_mib,
             host_memory_used_pct: self.host_memory_used_pct,
+            host_cpu_used_pct: self.host_cpu_used_pct,
             preempting: self.preempting,
             pool: crate::normalize_pool_id(&self.pool).to_owned(),
             active_ingress_sandboxes: self.active_ingress_sandboxes.clone(),
+            recent_activity_sandboxes: self.recent_activity_sandboxes.clone(),
             cached_artifacts: crate::normalize_cached_artifacts(self.cached_artifacts.clone()),
             release_id: self.release_id.clone(),
             agent_version: self.agent_version.clone(),
@@ -939,6 +953,7 @@ struct IngressRouteResponse {
     tenant: String,
     sandbox: String,
     pool: String,
+    desired: &'static str,
     observed: &'static str,
     assigned_node: Option<String>,
     revision: u64,
@@ -947,20 +962,32 @@ struct IngressRouteResponse {
 }
 
 impl IngressRouteResponse {
-    fn from_persisted(sb: &crate::PersistedSandbox) -> Self {
-        let observed = match sb.observed {
+    const fn desired_label(state: crate::DesiredState) -> &'static str {
+        match state {
+            crate::DesiredState::Running => "running",
+            crate::DesiredState::Paused => "paused",
+            crate::DesiredState::Stopped => "stopped",
+        }
+    }
+
+    const fn observed_label(state: SandboxStateWire) -> &'static str {
+        match state {
             SandboxStateWire::Creating => "creating",
             SandboxStateWire::Running => "running",
             SandboxStateWire::Paused => "paused",
             SandboxStateWire::Stopping => "stopping",
             SandboxStateWire::Stopped => "stopped",
             SandboxStateWire::Failed => "failed",
-        };
+        }
+    }
+
+    fn from_persisted(sb: &crate::PersistedSandbox) -> Self {
         Self {
             tenant: sb.tenant.clone(),
             sandbox: sb.sandbox.clone(),
             pool: sb.pool_id().to_owned(),
-            observed,
+            desired: Self::desired_label(sb.desired),
+            observed: Self::observed_label(sb.observed),
             assigned_node: sb.assigned_node.clone(),
             revision: sb.revision,
             runtime_generation: sb.runtime_generation,
@@ -1182,6 +1209,7 @@ struct ServerRuntime {
     checkpoint_notifiers: LockFreeMap<(String, String, String), Arc<Notify>>,
     volume_notifiers: LockFreeMap<(String, String), Arc<Notify>>,
     edges: LockFreeMap<String, PersistedEdge>,
+    autoscaler_inflight: tokio::sync::Mutex<()>,
     rate_limiter: TenantRateLimiter,
     draining: AtomicBool,
     in_flight_requests: AtomicU64,
@@ -1202,6 +1230,7 @@ impl Default for ServerRuntime {
             checkpoint_notifiers: LockFreeMap::new(),
             volume_notifiers: LockFreeMap::new(),
             edges: LockFreeMap::new(),
+            autoscaler_inflight: tokio::sync::Mutex::new(()),
             rate_limiter: TenantRateLimiter::new(0, None),
             draining: AtomicBool::new(false),
             in_flight_requests: AtomicU64::new(0),
@@ -1372,6 +1401,11 @@ impl ServerRuntime {
         restarted: bool,
         min_interval_ms: u64,
     ) -> bool {
+        // Never suppress a heartbeat carrying fresh Wave 9 data-plane activity
+        // updates, because workers atomically drain `dirty_activity` per poll.
+        if !metrics.recent_activity_sandboxes.is_empty() {
+            return true;
+        }
         let guard = self.heartbeat_cache.pin();
         if !restarted
             && min_interval_ms > 0
@@ -1381,8 +1415,18 @@ impl ServerRuntime {
         {
             return false;
         }
-        guard.insert(node_id.to_owned(), (now_unix_ms, metrics.clone()));
         true
+    }
+
+    fn record_persisted_heartbeat(
+        &self,
+        node_id: &str,
+        metrics: &NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) {
+        self.heartbeat_cache
+            .pin()
+            .insert(node_id.to_owned(), (now_unix_ms, metrics.clone()));
     }
 
     fn node_notifier(&self, node_id: &str) -> Arc<Notify> {
@@ -1746,8 +1790,8 @@ impl ServerConfig {
             )
         });
         if autoscaler_enabled {
-            let gce = GceWorkerConfig::from_env(None);
-            let policy = AutoscalerPolicy::from_env(&gce.machine_type);
+            let resolved = worker_driver_from_env(None).map_err(ControlError::InvalidSpec)?;
+            let policy = AutoscalerPolicy::from_env(&resolved.hint_machine_type);
             let default_dry_run = env::var("MABOX_AUTOSCALER_DRY_RUN").is_ok_and(|v| {
                 matches!(
                     v.trim().to_ascii_lowercase().as_str(),
@@ -1760,21 +1804,14 @@ impl ServerConfig {
                 .or_else(|_| env::var("HOSTNAME"))
                 .unwrap_or_else(|_| "control".to_owned());
             let lease_holder = format!("{host}-pid{}", std::process::id());
-            let driver: Option<Arc<dyn CloudWorkerDriver>> = if gce.project.trim().is_empty() {
-                None
-            } else {
-                Some(Arc::new(
-                    GceWorkerDriver::new(gce.clone()).map_err(ControlError::InvalidSpec)?,
-                ))
-            };
             self.autoscaler = Some(EmbeddedAutoscalerConfig {
                 enabled: true,
                 policy,
-                instance_prefix: gce.instance_prefix,
+                instance_prefix: resolved.instance_prefix,
                 lease_holder,
                 lease_ttl_ms,
                 default_dry_run,
-                driver,
+                driver: resolved.driver,
             });
         }
         Ok(())
@@ -2061,9 +2098,11 @@ pub struct TypedNodePoll {
     pub physical_cpu: u32,
     pub physical_memory_mib: u64,
     pub host_memory_used_pct: u8,
+    pub host_cpu_used_pct: u8,
     pub preempting: bool,
     pub pool: String,
     pub active_ingress_sandboxes: Vec<String>,
+    pub recent_activity_sandboxes: Vec<String>,
     pub cached_artifacts: Vec<String>,
     pub release_id: String,
     pub agent_version: String,
@@ -2307,9 +2346,11 @@ impl ControlServer {
             physical_cpu: req.physical_cpu,
             physical_memory_mib: req.physical_memory_mib,
             host_memory_used_pct: req.host_memory_used_pct,
+            host_cpu_used_pct: req.host_cpu_used_pct,
             preempting: req.preempting,
             pool: req.pool,
             active_ingress_sandboxes: req.active_ingress_sandboxes,
+            recent_activity_sandboxes: req.recent_activity_sandboxes,
             cached_artifacts: req.cached_artifacts,
             release_id: req.release_id,
             agent_version: req.agent_version,
@@ -5386,6 +5427,20 @@ impl ControlServer {
         let holder = req.holder.unwrap_or_else(|| cfg.lease_holder.clone());
         let dry_run = req.dry_run.unwrap_or(cfg.default_dry_run);
 
+        // Guard against same-process concurrent reconciles (e.g. bursts of 202
+        // fast-wakes sharing the same process-wide `lease_holder`).
+        let Ok(_in_process_guard) = self.runtime.autoscaler_inflight.try_lock() else {
+            return HttpResponse::json(
+                200,
+                AutoscalerReconcileReport {
+                    skipped_lease_held: true,
+                    lease_holder: Some(holder),
+                    dry_run,
+                    ..AutoscalerReconcileReport::default()
+                },
+            );
+        };
+
         let idle_since = match self
             .repo
             .try_acquire_autoscaler_lease(&holder, now_ms, lease_ttl_ms)
@@ -5477,7 +5532,9 @@ impl ControlServer {
         if decision.trigger_rebalance {
             let rebalance_cfg = RebalanceConfig {
                 max_host_memory_used_pct: cfg.policy.max_host_memory_used_pct,
+                max_host_cpu_used_pct: cfg.policy.max_host_cpu_used_pct,
                 now_unix_ms: now_ms,
+                evacuate_overcommitted: cfg.policy.should_evacuate_overcommitted(),
                 ..RebalanceConfig::default()
             };
             if let Ok(rebal) = self
@@ -5547,6 +5604,44 @@ impl ControlServer {
             }
 
             for node_name in &decision.scale_down_nodes {
+                // Soft-cordon before VM deletion and re-check that no sandbox landed on
+                // this node during the reconcile window (eliminating scheduling TOCTOU).
+                if let Ok(node_id) = NodeId::new(node_name.clone()) {
+                    let pool = cfg
+                        .policy
+                        .pool
+                        .clone()
+                        .unwrap_or_else(|| crate::DEFAULT_POOL_ID.to_owned());
+                    let _ = self
+                        .repo
+                        .heartbeat_with_metrics(
+                            &node_id,
+                            NodeHeartbeatMetrics {
+                                capacity_cpu: 0,
+                                capacity_memory_mib: 0,
+                                physical_cpu: 0,
+                                physical_memory_mib: 0,
+                                preempting: true,
+                                pool,
+                                ..NodeHeartbeatMetrics::default()
+                            },
+                            now_ms,
+                        )
+                        .await;
+                    if let Ok(fresh_state) = self.repo.load_state().await
+                        && fresh_state.sandboxes.iter().any(|sb| {
+                            sb.assigned_node.as_deref() == Some(node_name.as_str())
+                                && matches!(
+                                    sb.observed,
+                                    SandboxStateWire::Creating
+                                        | SandboxStateWire::Running
+                                        | SandboxStateWire::Stopping
+                                )
+                        })
+                    {
+                        continue;
+                    }
+                }
                 let target = node_name.clone();
                 let drv = Arc::clone(&driver);
                 match tokio::task::spawn_blocking(move || drv.delete_instance(&target)).await {
@@ -5720,6 +5815,9 @@ fn parse_rebalance_request(body: &[u8]) -> Result<(RebalanceConfig, bool), Strin
         max_host_memory_used_pct: req
             .max_host_memory_used_pct
             .unwrap_or(defaults.max_host_memory_used_pct),
+        max_host_cpu_used_pct: req
+            .max_host_cpu_used_pct
+            .unwrap_or(defaults.max_host_cpu_used_pct),
         max_migrations: req.max_migrations.unwrap_or(defaults.max_migrations),
         max_heartbeat_age_ms: req
             .max_heartbeat_age_ms
@@ -5731,6 +5829,9 @@ fn parse_rebalance_request(body: &[u8]) -> Result<(RebalanceConfig, bool), Strin
         allow_busy_on_preempting: req
             .allow_busy_on_preempting
             .unwrap_or(defaults.allow_busy_on_preempting),
+        evacuate_overcommitted: req
+            .evacuate_overcommitted
+            .unwrap_or(defaults.evacuate_overcommitted),
     };
     Ok((cfg, req.dry_run))
 }
@@ -7144,9 +7245,11 @@ async fn command_repository_async(
             physical_cpu,
             physical_memory_mib,
             host_memory_used_pct,
+            host_cpu_used_pct,
             preempting,
             pool,
             active_ingress_sandboxes,
+            recent_activity_sandboxes,
             cached_artifacts,
         } => repo
             .heartbeat_with_metrics(
@@ -7157,9 +7260,11 @@ async fn command_repository_async(
                     physical_cpu,
                     physical_memory_mib,
                     host_memory_used_pct,
+                    host_cpu_used_pct,
                     preempting,
                     pool,
                     active_ingress_sandboxes,
+                    recent_activity_sandboxes,
                     cached_artifacts: crate::normalize_cached_artifacts(cached_artifacts),
                     ..NodeHeartbeatMetrics::default()
                 },
@@ -7366,9 +7471,43 @@ async fn command_repository_async(
             if let Err(resp) = check_egress_quota(repo, config, &tenant).await {
                 return Ok(resp);
             }
+            let key = make_key(&tenant, &sandbox)?;
+            // If the sandbox's formerly assigned node is offline, scaled down, or
+            // preempting and a durable checkpoint exists, reject in-place `resume`
+            // with 400 so callers (including EdgeProxy Auto-Resume) immediately fall
+            // back to cross-node `restore` instead of hanging until 504.
+            if let Ok(state) = repo.load_state().await
+                && let Some(sb) = state
+                    .sandboxes
+                    .iter()
+                    .find(|sb| sb.tenant == key.tenant && sb.sandbox == key.sandbox.as_str())
+                && sb.observed == SandboxStateWire::Paused
+                && sb.checkpoint.is_some()
+                && let Some(assigned) = sb.assigned_node.as_deref()
+            {
+                let now_ms = unix_now_ms();
+                let node_live = state.nodes.iter().any(|node| {
+                    if node.id != assigned || node.preempting {
+                        return false;
+                    }
+                    // Apply wall-clock staleness only to real Unix ms heartbeats (>= year 2001)
+                    // so deterministic small-integer unit tests remain unaffected.
+                    if node.last_heartbeat_unix_ms >= 1_000_000_000_000
+                        && now_ms.saturating_sub(node.last_heartbeat_unix_ms) > 60_000
+                    {
+                        return false;
+                    }
+                    true
+                });
+                if !node_live {
+                    return Err(ControlError::InvalidNodeState(format!(
+                        "assigned node {assigned} is offline or preempting; use restore"
+                    )));
+                }
+            }
             let op = repo
                 .request_node_command(
-                    &make_key(&tenant, &sandbox)?,
+                    &key,
                     expected_revision,
                     &IdempotencyKey::new(idempotency_key)?,
                     OperationKind::Resume,
@@ -7575,9 +7714,11 @@ async fn record_builder_template_affinity_async(
         physical_cpu: existing.physical_cpu,
         physical_memory_mib: existing.physical_memory_mib,
         host_memory_used_pct: existing.host_memory_used_pct,
+        host_cpu_used_pct: existing.host_cpu_used_pct,
         preempting: existing.preempting,
         pool: existing.pool.clone(),
         active_ingress_sandboxes: existing.active_ingress_sandboxes.clone(),
+        recent_activity_sandboxes: Vec::new(),
         cached_artifacts: normalized,
         release_id: existing.release_id.clone(),
         agent_version: existing.agent_version.clone(),
@@ -7607,27 +7748,13 @@ async fn poll_repository_async(
     req: NodePollRequest,
 ) -> Result<TypedPollOutcome, ControlError> {
     let metrics = req.metrics();
+    let is_preempting = metrics.preempting;
     let should_claim =
-        metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting;
+        metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !is_preempting;
     let node = NodeId::new(req.node_id)?;
-    if runtime.should_persist_heartbeat(
-        node.as_str(),
-        &metrics,
-        req.now_unix_ms,
-        req.restarted,
-        config.heartbeat_write_interval_ms,
-    ) {
-        repo.heartbeat_with_metrics(&node, metrics, req.now_unix_ms)
-            .await?;
-        if should_claim {
-            for (claimed_node, _) in repo
-                .claim_pending_assignments(config.scheduler_strategy, req.now_unix_ms, 60_000)
-                .await?
-            {
-                runtime.notify_node(claimed_node.as_str());
-            }
-        }
-    }
+    // Reconcile any prior node crash/restart BEFORE claiming newly queued sandboxes
+    // so a freshly booted worker (`restarted: true`) never marks its just-claimed
+    // `Creating` sandboxes `Failed` on startup.
     if req.restarted {
         let changed = if req.reattach_mode.as_deref() == Some("verified_shims") {
             let verified: Vec<crate::ReattachedSandbox> = req
@@ -7680,8 +7807,30 @@ async fn poll_repository_async(
             runtime.notify_all_operations();
         }
     }
+    if runtime.should_persist_heartbeat(
+        node.as_str(),
+        &metrics,
+        req.now_unix_ms,
+        req.restarted,
+        config.heartbeat_write_interval_ms,
+    ) {
+        let cached_metrics = metrics.clone();
+        repo.heartbeat_with_metrics(&node, metrics, req.now_unix_ms)
+            .await?;
+        runtime.record_persisted_heartbeat(node.as_str(), &cached_metrics, req.now_unix_ms);
+        if should_claim {
+            for (claimed_node, _) in repo
+                .claim_pending_assignments(config.scheduler_strategy, req.now_unix_ms, 60_000)
+                .await?
+            {
+                runtime.notify_node(claimed_node.as_str());
+            }
+        }
+    }
     let pool = normalize_pool_id(&req.pool).to_owned();
-    let wait_ms = if runtime.is_draining() {
+    // Never hold a Spot-preempting or draining control server worker in long-poll sleep
+    // so `should_fast_wake_autoscaler` and graceful drain fire immediately.
+    let wait_ms = if is_preempting || runtime.is_draining() {
         0
     } else {
         req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS)
@@ -10721,6 +10870,151 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
+    async fn restart_poll_reconciles_before_claiming_pending_and_persists_recent_activity() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-http-restart-activity-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let store_path = base.with_extension("db");
+        let config = super::ServerConfig::from_mode(false, None);
+        let server = ControlServer::build_with_config(
+            base.with_extension("json"),
+            Some(store_path.clone()),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            config,
+        )
+        .expect("build server");
+
+        let now = super::unix_now_ms();
+        // Create and queue a pending sandbox before any worker is online.
+        let create_body = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "t-rst",
+                "sandbox": "sb-rst",
+                "spec": { "image_ref": "/rootfs.ext4", "vcpu_count": 1, "memory_mib": 256, "renewal_window_ms": 5000 },
+                "idempotency_key": "rst-c1",
+                "now_unix_ms": now
+            }))
+            .expect("create body");
+        let created = server
+            .dispatch_async("POST", "/v1/command", None, &create_body)
+            .await;
+        assert_eq!(created.status, 200);
+        let assign_queued = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-rst",
+            "sandbox": "sb-rst",
+            "node_id": "auto",
+            "expected_revision": 1,
+            "idempotency_key": "rst-q1",
+            "queue_if_unavailable": true
+        }))
+        .expect("assign queued");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &assign_queued)
+                .await
+                .status,
+            202
+        );
+
+        // Worker polls with `restarted: true`: must reconcile first, THEN claim `sb-rst`
+        // so the freshly claimed sandbox stays Creating and is returned in `commands`.
+        let poll_restart = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-rst-1",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": now + 1_000,
+            "restarted": true
+        }))
+        .expect("poll restart");
+        let poll_resp = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_restart)
+            .await;
+        assert_eq!(poll_resp.status, 200);
+        let poll_json: serde_json::Value =
+            serde_json::from_slice(&poll_resp.body).expect("poll json");
+        let cmds = poll_json["commands"].as_array().expect("commands");
+        assert_eq!(
+            cmds.len(),
+            1,
+            "newly claimed pending sandbox must survive restarted=true poll"
+        );
+        assert_eq!(cmds[0]["request"]["command"]["sandbox"], "sb-rst");
+
+        // Mark `sb-rst` Running.
+        let event_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-rst",
+            "sandbox": "sb-rst",
+            "event": {
+                "operation_id": cmds[0]["request"]["command"]["operation_id"],
+                "sandbox": "sb-rst",
+                "generation": cmds[0]["request"]["command"]["generation"],
+                "fence_token": cmds[0]["request"]["command"]["fence_token"],
+                "observed": "Running",
+                "checkpoint": null,
+                "error": null
+            }
+        }))
+        .expect("event body");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &event_body)
+                .await
+                .status,
+            200
+        );
+
+        // Two consecutive polls with identical metrics except `recent_activity_sandboxes`
+        // within the heartbeat throttle window MUST both persist activity updates.
+        for ts in [now + 3_000, now + 4_000] {
+            let hb = serde_json::to_vec(&serde_json::json!({
+                "node_id": "node-rst-1",
+                "capacity_cpu": 4,
+                "capacity_memory_mib": 4096,
+                "now_unix_ms": ts,
+                "restarted": false,
+                "recent_activity_sandboxes": ["sb-rst"]
+            }))
+            .expect("hb");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/node/poll", None, &hb)
+                    .await
+                    .status,
+                200
+            );
+        }
+        let state_resp = server.dispatch_async("GET", "/v1/state", None, b"").await;
+        assert_eq!(state_resp.status, 200);
+        let state_json: serde_json::Value =
+            serde_json::from_slice(&state_resp.body).expect("state json");
+        let sb = state_json["sandboxes"]
+            .as_array()
+            .expect("sandboxes")
+            .iter()
+            .find(|s| s["sandbox"] == "sb-rst")
+            .expect("sb-rst");
+        assert_eq!(
+            sb["last_activity_unix_ms"].as_u64(),
+            Some(now + 4_000),
+            "consecutive recent_activity_sandboxes polls must not be throttled away"
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_file(base.with_extension("json"));
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn template_http_lifecycle_cloud_only_isolation_and_fork_policy_override() {
         let base = std::env::temp_dir().join(format!(
             "mabox-template-http-{}",
@@ -12770,9 +13064,11 @@ mod tests {
                 physical_cpu: 4,
                 physical_memory_mib: 4096,
                 host_memory_used_pct: 10,
+                host_cpu_used_pct: 0,
                 preempting: false,
                 pool: "default".to_owned(),
                 active_ingress_sandboxes: Vec::new(),
+                recent_activity_sandboxes: Vec::new(),
                 cached_artifacts: Vec::new(),
                 release_id: String::new(),
                 agent_version: String::new(),
@@ -12956,9 +13252,11 @@ mod tests {
                         physical_cpu: 4,
                         physical_memory_mib: 4096,
                         host_memory_used_pct: 10,
+                        host_cpu_used_pct: 0,
                         preempting: false,
                         pool: "default".to_owned(),
                         active_ingress_sandboxes: Vec::new(),
+                        recent_activity_sandboxes: Vec::new(),
                         cached_artifacts: Vec::new(),
                         release_id: String::new(),
                         agent_version: String::new(),
@@ -13017,9 +13315,11 @@ mod tests {
                         physical_cpu: 4,
                         physical_memory_mib: 4096,
                         host_memory_used_pct: 10,
+                        host_cpu_used_pct: 0,
                         preempting: false,
                         pool: "default".to_owned(),
                         active_ingress_sandboxes: Vec::new(),
+                        recent_activity_sandboxes: Vec::new(),
                         cached_artifacts: Vec::new(),
                         release_id: String::new(),
                         agent_version: String::new(),

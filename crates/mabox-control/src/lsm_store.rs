@@ -1680,6 +1680,7 @@ impl LsmStore {
             .filter(|entry| {
                 let sb = &entry.item;
                 sb.policy.autopause.enabled
+                    && sb.desired == DesiredState::Running
                     && sb.observed == SandboxStateWire::Running
                     && now_unix_ms
                         >= sb
@@ -1738,7 +1739,9 @@ impl LsmStore {
             .filter_map(|op| {
                 let sb_key = persisted_op_sandbox_key(&op.item).ok()?;
                 let sb = sb_g.get(&sb_key)?;
-                (sb.item.assigned_node.as_deref() == Some(node.0.as_str()))
+                (sb.item.assigned_node.as_deref() == Some(node.0.as_str())
+                    && sb.item.runtime_generation == op.item.generation
+                    && sb.item.fence_token == op.item.fence_token)
                     .then(|| (op.order, op.item.clone(), sb.item.clone()))
             })
             .collect();
@@ -1770,7 +1773,10 @@ impl LsmStore {
             .filter_map(|op| {
                 let sb_key = persisted_op_sandbox_key(&op.item).ok()?;
                 let sb = sb_g.get(&sb_key)?;
-                if sb.item.assigned_node.as_deref() != Some(node.0.as_str()) {
+                if sb.item.assigned_node.as_deref() != Some(node.0.as_str())
+                    || sb.item.runtime_generation != op.item.generation
+                    || sb.item.fence_token != op.item.fence_token
+                {
                     return None;
                 }
                 let req = req_g.get(&op.item.id)?;
@@ -1918,6 +1924,7 @@ impl LsmStore {
     /// # Errors
     ///
     /// Returns [`ControlError`] when LSM persistence fails.
+    #[allow(clippy::too_many_lines)]
     pub fn heartbeat_with_metrics(
         &self,
         node: &NodeId,
@@ -1930,6 +1937,7 @@ impl LsmStore {
             .as_ref()
             .map_or_else(|| self.inner.alloc_order(), |existing| existing.order);
         let pool = crate::normalize_pool_id(&metrics.pool).to_owned();
+        let recent_activity = metrics.recent_activity_sandboxes;
         let cached_artifacts = crate::normalize_cached_artifacts(metrics.cached_artifacts);
         let (
             prev_release,
@@ -1970,6 +1978,7 @@ impl LsmStore {
                 physical_cpu: metrics.physical_cpu,
                 physical_memory_mib: metrics.physical_memory_mib,
                 host_memory_used_pct: metrics.host_memory_used_pct,
+                host_cpu_used_pct: metrics.host_cpu_used_pct,
                 preempting: metrics.preempting,
                 pool,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
@@ -1998,6 +2007,38 @@ impl LsmStore {
         let _ = self.inner.bump_store_revision();
         let mut batch = self.inner.new_batch();
         batch.put_node(&node.0, persisted.as_ref())?;
+        if !recent_activity.is_empty() {
+            let touched: HashSet<&str> = recent_activity.iter().map(String::as_str).collect();
+            let sb_g = self.inner.sandboxes.pin();
+            let target_keys: Vec<SandboxKey> = sb_g
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.item.observed == SandboxStateWire::Running
+                        && touched.contains(entry.item.sandbox.as_str())
+                        && entry.item.last_activity_unix_ms < now_unix_ms
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in target_keys {
+                let res = sb_g.compute(key.clone(), |entry| match entry {
+                    Some((_, current))
+                        if current.item.observed == SandboxStateWire::Running
+                            && current.item.last_activity_unix_ms < now_unix_ms =>
+                    {
+                        let mut updated = current.item.clone();
+                        updated.last_activity_unix_ms = now_unix_ms;
+                        Operation::Insert(Arc::new(Ordered {
+                            order: current.order,
+                            item: updated,
+                        }))
+                    }
+                    _ => Operation::Abort(()),
+                });
+                if let Compute::Updated { new, .. } = res {
+                    batch.put_sandbox(&key, new.1.as_ref())?;
+                }
+            }
+        }
         self.inner.commit_batch(batch)?;
         node_g.insert(node.0.clone(), persisted);
         Ok(())
@@ -3032,6 +3073,10 @@ impl LsmStore {
         drop(op_g);
 
         let is_destroy = new_op.item.kind == OperationKind::Destroy;
+        let is_wake = matches!(
+            new_op.item.kind,
+            OperationKind::Resume | OperationKind::Restore
+        );
         let sb_g = self.inner.sandboxes.pin();
         let sb_compute = sb_g.compute(key.clone(), |entry| match entry {
             None => Operation::Abort(ControlError::NotFound(key.clone())),
@@ -3046,6 +3091,19 @@ impl LsmStore {
                 }
                 let mut updated = current.item.clone();
                 updated.observed = event.observed;
+                if event.error.is_some() {
+                    match event.observed {
+                        SandboxStateWire::Running => updated.desired = DesiredState::Running,
+                        SandboxStateWire::Paused => updated.desired = DesiredState::Paused,
+                        SandboxStateWire::Stopped => updated.desired = DesiredState::Stopped,
+                        SandboxStateWire::Creating
+                        | SandboxStateWire::Stopping
+                        | SandboxStateWire::Failed => {}
+                    }
+                }
+                if event.observed == SandboxStateWire::Running && is_wake {
+                    updated.last_activity_unix_ms = at_unix_ms;
+                }
                 if event.checkpoint.is_some() {
                     updated.checkpoint.clone_from(&event.checkpoint);
                 }
@@ -3528,6 +3586,29 @@ impl LsmStore {
             .insert(new_op.item.id.clone(), Arc::clone(&new_op));
         self.inner.sync_running_op_index(&new_op.item);
         self.inner.audit_events.pin().insert(order, Arc::new(audit));
+        // Refresh last_activity_unix_ms on exec completion (without bumping revision)
+        // so long-running execs are not immediately autopaused upon completion.
+        let completed_at = unix_now_ms();
+        let sb_g = self.inner.sandboxes.pin();
+        if let Compute::Updated { new, .. } = sb_g.compute(key.clone(), |entry| match entry {
+            Some((_, current))
+                if current.item.observed == SandboxStateWire::Running
+                    && completed_at > current.item.last_activity_unix_ms =>
+            {
+                let mut updated = current.item.clone();
+                updated.last_activity_unix_ms = completed_at;
+                Operation::Insert(Arc::new(Ordered {
+                    order: current.order,
+                    item: updated,
+                }))
+            }
+            _ => Operation::Abort(()),
+        }) {
+            let mut act_batch = self.inner.new_batch();
+            if act_batch.put_sandbox(key, new.1.as_ref()).is_ok() {
+                let _ = self.inner.commit_batch(act_batch);
+            }
+        }
         Ok(ExecRecord {
             operation_id: result.operation_id.clone(),
             request_id: result.request_id,
@@ -4378,8 +4459,8 @@ impl LsmStore {
                         .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
                 )?;
                 let idem = IdempotencyKey::new(format!(
-                    "defrag-pause-{}-g{}",
-                    plan.sandbox, plan.current_generation
+                    "defrag-pause-{}-g{}-r{}",
+                    plan.sandbox, plan.current_generation, plan.current_revision
                 ))?;
                 let checkpoint_id =
                     format!("defrag-g{}-{}", plan.current_generation, plan.target_node);
@@ -4389,24 +4470,29 @@ impl LsmStore {
                     &idem,
                     OperationKind::Snapshot,
                     DesiredState::Paused,
-                    &NodeCommandKind::Snapshot { checkpoint_id },
+                    &NodeCommandKind::Snapshot {
+                        checkpoint_id: checkpoint_id.clone(),
+                    },
                 ) {
                     Ok(op) => {
                         let op_id = op.operation_id.clone();
-                        self.record_audit(
-                            &plan.tenant,
-                            &plan.sandbox,
-                            DEFRAG_MIGRATION_PLANNED_ACTION,
-                            "control-plane",
-                            audit_at,
-                            Some(op_id.as_str()),
-                            &json!({
-                                "source_node": plan.source_node,
-                                "target_node": plan.target_node,
-                                "source_generation": plan.current_generation,
-                                "fence_token": plan.current_fence_token,
-                            }),
-                        )?;
+                        if !op.replayed {
+                            self.record_audit(
+                                &plan.tenant,
+                                &plan.sandbox,
+                                DEFRAG_MIGRATION_PLANNED_ACTION,
+                                "control-plane",
+                                audit_at,
+                                Some(op_id.as_str()),
+                                &json!({
+                                    "source_node": plan.source_node,
+                                    "target_node": plan.target_node,
+                                    "source_generation": plan.current_generation,
+                                    "fence_token": plan.current_fence_token,
+                                    "checkpoint_id": checkpoint_id,
+                                }),
+                            )?;
+                        }
                         paused_operations.push(op_id);
                     }
                     Err(
@@ -4492,8 +4578,8 @@ impl LsmStore {
                         .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
                 )?;
                 let idem = IdempotencyKey::new(format!(
-                    "rebalance-pause-{}-g{}",
-                    plan.sandbox, plan.current_generation
+                    "rebalance-pause-{}-g{}-r{}",
+                    plan.sandbox, plan.current_generation, plan.current_revision
                 ))?;
                 let checkpoint_id = format!(
                     "rebalance-{}-g{}-{}",
@@ -4507,25 +4593,30 @@ impl LsmStore {
                     &idem,
                     OperationKind::Snapshot,
                     DesiredState::Paused,
-                    &NodeCommandKind::Snapshot { checkpoint_id },
+                    &NodeCommandKind::Snapshot {
+                        checkpoint_id: checkpoint_id.clone(),
+                    },
                 ) {
                     Ok(op) => {
                         let op_id = op.operation_id.clone();
-                        self.record_audit(
-                            &plan.tenant,
-                            &plan.sandbox,
-                            DEFRAG_MIGRATION_PLANNED_ACTION,
-                            "control-plane",
-                            audit_at,
-                            Some(op_id.as_str()),
-                            &json!({
-                                "source_node": plan.source_node,
-                                "target_node": plan.target_node,
-                                "source_generation": plan.current_generation,
-                                "fence_token": plan.current_fence_token,
-                                "reason": entry.reason.as_str(),
-                            }),
-                        )?;
+                        if !op.replayed {
+                            self.record_audit(
+                                &plan.tenant,
+                                &plan.sandbox,
+                                DEFRAG_MIGRATION_PLANNED_ACTION,
+                                "control-plane",
+                                audit_at,
+                                Some(op_id.as_str()),
+                                &json!({
+                                    "source_node": plan.source_node,
+                                    "target_node": plan.target_node,
+                                    "source_generation": plan.current_generation,
+                                    "fence_token": plan.current_fence_token,
+                                    "checkpoint_id": checkpoint_id,
+                                    "reason": entry.reason.as_str(),
+                                }),
+                            )?;
+                        }
                         paused_operations.push(op_id);
                     }
                     Err(
@@ -4806,18 +4897,60 @@ impl LsmStore {
     ///
     /// Returns [`ControlError`] when pausing a candidate fails.
     pub fn reconcile_autopause(&self, now_unix_ms: u64) -> Result<Vec<OperationRef>, ControlError> {
-        let active_ingress: HashSet<String> = {
+        let active_ingress: HashSet<(String, String)> = {
             let node_g = self.inner.nodes.pin();
             node_g
                 .iter()
-                .flat_map(|(_, entry)| entry.item.active_ingress_sandboxes.iter().cloned())
+                .filter(|(_, entry)| {
+                    now_unix_ms.saturating_sub(entry.item.last_heartbeat_unix_ms) <= 60_000
+                })
+                .flat_map(|(_, entry)| {
+                    let node_id = entry.item.id.clone();
+                    entry
+                        .item
+                        .active_ingress_sandboxes
+                        .iter()
+                        .map(move |sb_id| (node_id.clone(), sb_id.clone()))
+                })
+                .collect()
+        };
+        let in_flight_ops: HashSet<(String, String)> = {
+            let op_g = self.inner.operations.pin();
+            let sb_g = self.inner.sandboxes.pin();
+            op_g.iter()
+                .filter(|(_, entry)| {
+                    matches!(
+                        entry.item.phase,
+                        OperationPhase::Pending | OperationPhase::Running
+                    )
+                })
+                .filter(|(_, entry)| {
+                    persisted_op_sandbox_key(&entry.item)
+                        .ok()
+                        .and_then(|sb_key| sb_g.get(&sb_key))
+                        .is_some_and(|sb| {
+                            sb.item.runtime_generation == entry.item.generation
+                                && sb.item.fence_token == entry.item.fence_token
+                        })
+                })
+                .map(|(_, entry)| (entry.item.tenant.clone(), entry.item.sandbox.clone()))
                 .collect()
         };
         let candidates = self.autopause_due_records(now_unix_ms)?;
         let mut operations = Vec::new();
         for sandbox in candidates {
-            if sandbox.assigned_node.is_none()
-                || active_ingress.contains(sandbox.key.sandbox.as_str())
+            let Some(assigned_node) = sandbox.assigned_node.as_ref() else {
+                continue;
+            };
+            if sandbox.desired != DesiredState::Running
+                || active_ingress.contains(&(
+                    assigned_node.as_str().to_owned(),
+                    sandbox.key.sandbox.as_str().to_owned(),
+                ))
+                || in_flight_ops.contains(&(
+                    sandbox.key.tenant.clone(),
+                    sandbox.key.sandbox.as_str().to_owned(),
+                ))
             {
                 continue;
             }
@@ -4829,12 +4962,12 @@ impl LsmStore {
                 continue;
             }
             let checkpoint_id = format!(
-                "autopause-{}-{}",
-                sandbox.key.sandbox, sandbox.last_activity_unix_ms
+                "autopause-{}-{}-r{}",
+                sandbox.key.sandbox, sandbox.last_activity_unix_ms, sandbox.revision
             );
             let idempotency_key = IdempotencyKey::new(format!(
-                "autopause-{}-{}",
-                sandbox.key.sandbox, sandbox.last_activity_unix_ms
+                "autopause-{}-{}-r{}",
+                sandbox.key.sandbox, sandbox.last_activity_unix_ms, sandbox.revision
             ))?;
             match self.request_node_command(
                 &sandbox.key,
@@ -4861,10 +4994,12 @@ impl LsmStore {
             .pin()
             .values()
             .filter(|entry| {
-                !matches!(
-                    entry.item.observed,
-                    SandboxStateWire::Stopped | SandboxStateWire::Failed
-                ) && entry.item.lease.is_hard_expired_at(now_unix_ms)
+                entry.item.desired != DesiredState::Stopped
+                    && !matches!(
+                        entry.item.observed,
+                        SandboxStateWire::Stopped | SandboxStateWire::Failed
+                    )
+                    && entry.item.lease.is_hard_expired_at(now_unix_ms)
             })
             .map(|entry| (entry.order, entry.item.clone()))
             .collect();
@@ -4899,9 +5034,12 @@ impl LsmStore {
         let candidates = self.expired_leases_due_records(now_unix_ms)?;
         let mut operations = Vec::new();
         for sandbox in candidates {
+            if sandbox.desired == DesiredState::Stopped {
+                continue;
+            }
             let idempotency_key = IdempotencyKey::new(format!(
-                "lease-expire-{}-{}",
-                sandbox.key.sandbox, sandbox.revision
+                "lease-expire-{}-g{}-f{}",
+                sandbox.key.sandbox, sandbox.runtime_generation, sandbox.fence_token
             ))?;
             if sandbox.assigned_node.is_some()
                 && matches!(
@@ -4988,6 +5126,7 @@ impl LsmStore {
                 updated.desired = DesiredState::Stopped;
                 updated.observed = SandboxStateWire::Stopped;
                 updated.assigned_node = None;
+                updated.fence_token = updated.fence_token.saturating_add(1);
                 updated.revision = updated.revision.saturating_add(1);
                 Operation::Insert(Arc::new(Ordered {
                     order: current.order,
@@ -5048,11 +5187,38 @@ impl LsmStore {
             },
         };
 
+        let mut failed_ops = Vec::new();
+        {
+            let run_g = self.inner.running_ops.pin();
+            let op_g = self.inner.operations.pin();
+            for op_id in run_g.keys() {
+                if let Some(op) = op_g.get(op_id)
+                    && op.item.tenant == key.tenant
+                    && op.item.sandbox == key.sandbox.as_str()
+                    && matches!(
+                        op.item.phase,
+                        OperationPhase::Pending | OperationPhase::Running
+                    )
+                {
+                    let mut failed = op.item.clone();
+                    failed.phase = OperationPhase::Failed;
+                    failed.error = Some("sandbox hard lease expired".into());
+                    failed_ops.push(Arc::new(Ordered {
+                        order: op.order,
+                        item: failed,
+                    }));
+                }
+            }
+        }
+
         let _ = self.inner.bump_store_revision();
         let mut batch = self.inner.new_batch();
         let persist_result = (|| -> Result<(), StoreError> {
             batch.put_sandbox(key, new_arc.as_ref())?;
             batch.put_operation(&op_id, ordered_op.as_ref())?;
+            for failed in &failed_ops {
+                batch.put_operation(&failed.item.id, failed.as_ref())?;
+            }
             batch.put_idempotency(&ordered_idem)?;
             batch.put_audit_event(order, &audit)?;
             self.inner.commit_batch(batch)
@@ -5061,6 +5227,13 @@ impl LsmStore {
             self.revert_sandbox(key, &new_arc, &prev_arc);
             self.abort_idem(&idem_key, &slot);
             return Err(ControlError::Store(error));
+        }
+        for failed in failed_ops {
+            self.inner
+                .operations
+                .pin()
+                .insert(failed.item.id.clone(), Arc::clone(&failed));
+            self.inner.sync_running_op_index(&failed.item);
         }
 
         self.inner.sync_autopause_index(key, &new_arc.item);
@@ -7184,5 +7357,228 @@ mod tests {
         let decoded_json: AuditEvent = decode_lsm_record(&legacy_json).expect("json decode");
         assert_eq!(decoded_json, event);
         assert!(encoded.len() < legacy_json.len());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lsm_autopause_resets_activity_on_resume_skips_active_exec_and_tracks_recent_activity() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        use crate::{AutopausePolicy, CheckpointRef};
+        use mabox_core::{SandboxId, SandboxSpec};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-lsm-autopause-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let store = LsmStore::open(&dir).expect("open lsm");
+        let node = NodeId::new("lsm-node-1").expect("node");
+        store
+            .heartbeat_with_metrics(
+                &node,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8_192,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb");
+
+        let sb_key = SandboxKey::new("t-lsm", SandboxId::new("sb-lsm").expect("id")).expect("key");
+        let spec = SandboxSpec {
+            image_ref: "oci://example/base".into(),
+            vcpu_count: 2,
+            memory_mib: 1_024,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(5),
+        };
+        let policy = SandboxPolicy {
+            autopause: AutopausePolicy {
+                enabled: true,
+                idle_ttl_ms: 5_000,
+                grace_period_ms: 1_000,
+            },
+            ..SandboxPolicy::default()
+        };
+        let created = store
+            .create_with_policy(
+                &CreateRequest {
+                    key: sb_key.clone(),
+                    spec,
+                    idempotency_key: IdempotencyKey::new("lsm-create").expect("k"),
+                    now_unix_ms: 1_000,
+                },
+                &policy,
+            )
+            .expect("create");
+        let assigned = store
+            .assign_node(
+                &sb_key,
+                &node,
+                created.sandbox.revision,
+                &IdempotencyKey::new("lsm-assign").expect("k"),
+            )
+            .expect("assign");
+        store
+            .apply_node_event_at(
+                &sb_key,
+                &NodeEvent {
+                    operation_id: assigned.operation_id,
+                    sandbox: "sb-lsm".into(),
+                    generation: assigned.generation,
+                    fence_token: assigned.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                1_100,
+            )
+            .expect("running");
+
+        // Active Exec exempts sandbox from autopause.
+        let running = store.find_sandbox_by_id("sb-lsm").expect("sb");
+        let exec_op = store
+            .exec(
+                &sb_key,
+                running.revision,
+                &IdempotencyKey::new("lsm-exec").expect("k"),
+                &ExecRequest {
+                    request_id: 1,
+                    program: "/bin/sleep".into(),
+                    args: vec!["10".into()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
+                },
+            )
+            .expect("exec");
+        let exec_activity = store
+            .find_sandbox_by_id("sb-lsm")
+            .expect("sb")
+            .last_activity_unix_ms;
+        let past_ttl = exec_activity.saturating_add(20_000);
+        assert_eq!(
+            store
+                .reconcile_autopause(past_ttl)
+                .expect("skip busy exec")
+                .len(),
+            0
+        );
+
+        store
+            .apply_node_exec_result(
+                &sb_key,
+                &NodeExecResult {
+                    operation_id: exec_op.operation_id,
+                    sandbox: "sb-lsm".into(),
+                    generation: exec_op.request.generation,
+                    fence_token: exec_op.request.fence_token,
+                    request_id: 1,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exit_code: 0,
+                    error: None,
+                },
+            )
+            .expect("finish exec");
+
+        // Heartbeat with `recent_activity_sandboxes` bumps activity without bumping revision.
+        let rev_before = store.find_sandbox_by_id("sb-lsm").expect("sb").revision;
+        store
+            .heartbeat_with_metrics(
+                &node,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8_192,
+                    recent_activity_sandboxes: vec!["sb-lsm".into()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                past_ttl,
+            )
+            .expect("hb recent activity");
+        let refreshed = store.find_sandbox_by_id("sb-lsm").expect("sb");
+        assert_eq!(refreshed.last_activity_unix_ms, past_ttl);
+        assert_eq!(refreshed.revision, rev_before);
+        assert_eq!(
+            store
+                .reconcile_autopause(past_ttl + 5_999)
+                .expect("not due yet")
+                .len(),
+            0
+        );
+
+        // Autopause fires once silent past idle_ttl + grace, then resume resets activity.
+        let pause_at = past_ttl + 6_000;
+        let paused = store.reconcile_autopause(pause_at).expect("autopause");
+        assert_eq!(paused.len(), 1);
+        store
+            .apply_node_event_at(
+                &sb_key,
+                &NodeEvent {
+                    operation_id: paused[0].operation_id.clone(),
+                    sandbox: "sb-lsm".into(),
+                    generation: paused[0].sandbox.runtime_generation,
+                    fence_token: paused[0].sandbox.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "sb-lsm".into(),
+                        checkpoint_id: "lsm-cp-1".into(),
+                    }),
+                    error: None,
+                },
+                pause_at + 200,
+            )
+            .expect("paused");
+        let paused_sb = store.find_sandbox_by_id("sb-lsm").expect("sb");
+        let resumed = store
+            .request_node_command(
+                &sb_key,
+                paused_sb.revision,
+                &IdempotencyKey::new("lsm-resume").expect("k"),
+                OperationKind::Resume,
+                DesiredState::Running,
+                &NodeCommandKind::Resume,
+            )
+            .expect("resume");
+        let resumed_at = past_ttl + 90_000;
+        store
+            .apply_node_event_at(
+                &sb_key,
+                &NodeEvent {
+                    operation_id: resumed.operation_id,
+                    sandbox: "sb-lsm".into(),
+                    generation: resumed.sandbox.runtime_generation,
+                    fence_token: resumed.sandbox.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                resumed_at,
+            )
+            .expect("running after resume");
+        let resumed_sb = store.find_sandbox_by_id("sb-lsm").expect("sb");
+        assert_eq!(resumed_sb.last_activity_unix_ms, resumed_at);
+        assert_eq!(
+            store
+                .reconcile_autopause(resumed_at + 5_999)
+                .expect("must not immediately re-pause")
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .reconcile_autopause(resumed_at + 6_000)
+                .expect("pauses after post-resume idle window")
+                .len(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

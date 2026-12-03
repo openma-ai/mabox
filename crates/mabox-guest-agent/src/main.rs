@@ -10,6 +10,8 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 #[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::thread;
@@ -638,7 +640,7 @@ fn spawn_ingress_listener() {
 
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)]
-fn handle_pty_connection(stream: VsockStream) {
+fn handle_pty_connection(stream: VsockStream, agent: &GuestAgent) {
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
@@ -709,8 +711,10 @@ fn handle_pty_connection(stream: VsockStream) {
         cmd.env(k, v);
     }
 
-    let mut child = match pair.slave.spawn_command(cmd) {
-        Ok(child) => child,
+    let (mut child, _tracked_guard) = match agent
+        .spawn_tracked(|| pair.slave.spawn_command(cmd), |child| child.process_id())
+    {
+        Ok(pair) => pair,
         Err(err) => {
             if let Ok(mut w) = writer.lock() {
                 let _ = write_pty_frame(&mut *w, &PtyFrame::Error(format!("spawn failed: {err}")));
@@ -722,10 +726,12 @@ fn handle_pty_connection(stream: VsockStream) {
 
     let Ok(mut pty_reader) = pair.master.try_clone_reader() else {
         let _ = child.kill();
+        let _ = child.wait();
         return;
     };
-    let Ok(mut pty_writer) = pair.master.take_writer() else {
+    let Ok(pty_writer) = pair.master.take_writer() else {
         let _ = child.kill();
+        let _ = child.wait();
         return;
     };
     let master = pair.master;
@@ -748,13 +754,18 @@ fn handle_pty_connection(stream: VsockStream) {
         }
     });
 
+    let child_exited = Arc::new(AtomicBool::new(false));
+    let child_exited_input = Arc::clone(&child_exited);
     let mut killer = child.clone_killer();
     let input_thread = thread::spawn(move || {
+        let mut pty_writer = Some(pty_writer);
         while let Ok(Some(frame)) = read_pty_frame_opt(&mut reader) {
             match frame {
                 PtyFrame::Data(bytes) => {
-                    if pty_writer.write_all(&bytes).is_err() || pty_writer.flush().is_err() {
-                        break;
+                    if let Some(writer) = pty_writer.as_mut()
+                        && (writer.write_all(&bytes).is_err() || writer.flush().is_err())
+                    {
+                        pty_writer = None;
                     }
                 }
                 PtyFrame::Resize { cols, rows } => {
@@ -766,19 +777,24 @@ fn handle_pty_connection(stream: VsockStream) {
                     });
                 }
                 PtyFrame::Eof => {
-                    drop(pty_writer);
-                    break;
+                    // Close stdin without killing the PTY child so it can finish
+                    // flushing output and exit cleanly; transport EOF still
+                    // terminates the child if the client disconnects.
+                    pty_writer = None;
                 }
                 PtyFrame::Exit(_) | PtyFrame::Error(_) => break,
             }
         }
-        let _ = killer.kill();
+        if !child_exited_input.load(Ordering::Acquire) {
+            let _ = killer.kill();
+        }
     });
 
     let exit_code = match child.wait() {
         Ok(status) => i32::try_from(status.exit_code()).unwrap_or(1),
         Err(_) => 1,
     };
+    child_exited.store(true, Ordering::Release);
     let _ = output_thread.join();
     if let Ok(mut w) = writer.lock() {
         let _ = write_pty_frame(&mut *w, &PtyFrame::Exit(exit_code));
@@ -788,7 +804,7 @@ fn handle_pty_connection(stream: VsockStream) {
 }
 
 #[cfg(unix)]
-fn spawn_pty_listener() {
+fn spawn_pty_listener(agent: GuestAgent) {
     thread::spawn(move || {
         let Ok(listener) =
             VsockListener::bind(&VsockAddr::new(VMADDR_CID_ANY, GUEST_PTY_VSOCK_PORT))
@@ -799,7 +815,8 @@ fn spawn_pty_listener() {
             let Ok(vsock_stream) = incoming else {
                 continue;
             };
-            thread::spawn(move || handle_pty_connection(vsock_stream));
+            let agent = agent.clone();
+            thread::spawn(move || handle_pty_connection(vsock_stream, &agent));
         }
     });
 }
@@ -808,11 +825,11 @@ fn spawn_pty_listener() {
 fn main() -> io::Result<()> {
     let is_pid1 = bootstrap_pid1_if_needed();
     let listener = VsockListener::bind(&VsockAddr::new(VMADDR_CID_ANY, GUEST_AGENT_VSOCK_PORT))?;
+    let agent = GuestAgent::default();
     spawn_proxy_forwarder();
     spawn_ingress_listener();
-    spawn_pty_listener();
+    spawn_pty_listener(agent.clone());
 
-    let agent = GuestAgent::default();
     if is_pid1 {
         spawn_pid1_orphan_reaper(agent.clone());
     }

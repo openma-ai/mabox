@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS mabox_schema_migrations (\
 );";
 
 const PG_V2_EXPAND_SQL: &str = "\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS host_cpu_used_pct SMALLINT NOT NULL DEFAULT 0;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS release_id TEXT NOT NULL DEFAULT '';\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS agent_version TEXT NOT NULL DEFAULT '';\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS supported_compat_classes JSONB NOT NULL DEFAULT '[]'::jsonb;\

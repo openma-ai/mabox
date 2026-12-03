@@ -147,6 +147,29 @@ const out = await sb.exec("ls -la /repo");
 console.log(out.text());
 ```
 
+### Official Python SDK (`mabox`)
+
+The zero-dependency Python 3.9+ SDK ([sdk/python](../sdk/python/README.md))
+provides both synchronous (`Sandbox`) and native `asyncio` (`AsyncSandbox`)
+clients with the same defaults (`MABOX_ENDPOINT` or `http://127.0.0.1:8080`):
+
+```python
+from mabox import AsyncSandbox, Mount, Sandbox, Secret, allow_hosts
+
+with Sandbox.create(
+    network=allow_hosts(["api.github.com"]),
+    secrets={"GITHUB_TOKEN": Secret.from_ref("env://GITHUB_TOKEN", ["api.github.com"])},
+    mounts={"/workspace": Mount.memory()},
+) as sb:
+    print(sb.exec("uname -a").text())
+
+async def run_async() -> None:
+    async with await AsyncSandbox.create(labels={"env": "dev"}) as sb:
+        proc = sb.exec(["pytest", "-q"], stream=True)
+        async for line in proc.lines():
+            print(line)
+```
+
 ## Native Runtime & Storage Notes
 
 - **`apple-vz` (macOS)**: Compiles and ad-hoc signs the embedded Swift

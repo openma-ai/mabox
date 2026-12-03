@@ -1746,7 +1746,6 @@ impl GceWorkerDriver {
             json!({
                 "provisioningModel": "SPOT",
                 "instanceTerminationAction": "DELETE",
-                "preemptible": true,
                 "automaticRestart": false,
                 "onHostMaintenance": "TERMINATE"
             })
@@ -1795,7 +1794,7 @@ impl GceWorkerDriver {
             "count": names.len(),
             "minCount": names.len(),
             "perInstanceProperties": Value::Object(per_instance),
-            "sourceInstanceProperties": Value::Object(source_props),
+            "instanceProperties": Value::Object(source_props),
         }))
     }
 
@@ -2247,7 +2246,6 @@ impl GceWorkerDriver {
                 json!({
                     "provisioningModel": "SPOT",
                     "instanceTerminationAction": "DELETE",
-                    "preemptible": true,
                     "automaticRestart": false,
                     "onHostMaintenance": "TERMINATE"
                 }),
@@ -3818,7 +3816,7 @@ mod tests {
                 recorded_paths.push(path);
                 recorded_counts.push(body["count"].as_u64().unwrap_or(0));
                 recorded_nested.push(
-                    body["sourceInstanceProperties"]["advancedMachineFeatures"]
+                    body["instanceProperties"]["advancedMachineFeatures"]
                         ["enableNestedVirtualization"]
                         .as_bool()
                         .unwrap_or(false),

@@ -320,7 +320,7 @@ main() {
     kernel_image="$(gce_attr "mabox-kernel-image" "/opt/mabox/artifacts/vmlinux")"
     staged_rootfs="$(gce_attr "mabox-staged-rootfs" "/opt/mabox/artifacts/rootfs.ext4")"
     artifact_rootfs="$(gce_attr "mabox-artifact-rootfs" "/rootfs.ext4")"
-    boot_args="$(gce_attr "mabox-boot-args" "console=ttyS0 reboot=k panic=1 pci=off")"
+    boot_args="$(gce_attr "mabox-boot-args" "console=ttyS0 reboot=k panic=1 pci=off init=/usr/local/bin/mabox-guest-agent")"
     artifacts_prefix="$(gce_attr "mabox-artifacts-gcs-prefix")"
 
     stage_artifacts_if_needed "$artifacts_prefix" "$node_agent_bin" "$firecracker_bin" "$kernel_image" "$staged_rootfs"

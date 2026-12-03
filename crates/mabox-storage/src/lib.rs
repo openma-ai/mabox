@@ -5340,15 +5340,19 @@ impl LayerStore {
     ) -> Result<BaseMemorySource, StorageError> {
         let base_object = self.object_path(&manifest.memory.digest);
         if base_object.is_file() {
-            match self.verify_and_resolve_unlocked(&manifest.memory.digest) {
-                Ok((verified_base, base_path)) => {
+            // Verify against the immutable CAS object directly instead of calling
+            // `resolve_unlocked`/`promote_hot`: large guest memory images (e.g. >=1 GiB)
+            // exceed the hot-cache budget and would otherwise evict small blobs from
+            // `cache/hot` right between `prepare_checkpoint_as` and Firecracker load.
+            match self.verify_or_fetch_unlocked(&manifest.memory.digest) {
+                Ok(verified_base) => {
                     if verified_base.bytes != manifest.memory.bytes {
                         return Err(StorageError::Backend(format!(
                             "verified base memory size {} does not match manifest size {}",
                             verified_base.bytes, manifest.memory.bytes
                         )));
                     }
-                    return Ok(BaseMemorySource::Local(SnapshotFile::open(&base_path)?));
+                    return Ok(BaseMemorySource::Local(SnapshotFile::open(&base_object)?));
                 }
                 Err(error) => {
                     if let (Some(chunk_index), Some(remote)) =
@@ -5756,8 +5760,14 @@ impl LayerStore {
             pinned.push(chunk_index.chunked_blob.digest.clone());
         }
         self.pin_verified_unlocked(target_owner, &pinned)?;
+        let snapshot_object = self.object_path(&manifest.vm_state.digest);
+        let snapshot_path = if snapshot_object.is_file() {
+            snapshot_object
+        } else {
+            self.resolve_unlocked(&manifest.vm_state.digest)?
+        };
         Ok(PreparedCheckpoint {
-            snapshot_path: self.resolve_unlocked(&manifest.vm_state.digest)?,
+            snapshot_path,
             writable_rootfs,
             manifest,
             target_owner: target_owner.to_owned(),
@@ -12249,5 +12259,53 @@ mod tests {
             .expect("create writable layer");
         assert_eq!(fs::read(&writable.path).expect("read writable"), payload);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepared_snapshot_path_survives_large_memory_view_exceeding_hot_cache() {
+        let dir = TestDirectory::new("snapshot-path-survives-hot-eviction");
+        let store = LayerStore::with_config(
+            &dir.path,
+            LayerStoreConfig {
+                hot_cache_capacity_bytes: 4 * 1024,
+                warm_cache_capacity_bytes: 256 * 1024,
+                gc_grace: Duration::from_secs(1),
+            },
+        );
+        let base = store.put_bytes(b"base-rootfs-bytes").expect("put base");
+        let writable = store
+            .create_writable_layer("sb-big", &base.digest)
+            .expect("writable");
+        let snap = dir.path.join("vm.snap");
+        let mem = dir.path.join("vm.mem");
+        fs::write(&snap, b"firecracker-vmstate-header").expect("write snap");
+        // Base memory (64 KiB) exceeds the 4 KiB hot-cache limit.
+        fs::write(&mem, vec![0xAB_u8; 64 * 1024]).expect("write mem");
+
+        store
+            .commit_checkpoint("sb-big", "cp-1", &base.digest, &writable.path, &snap, &mem)
+            .expect("commit");
+
+        let prepared = store
+            .prepare_checkpoint_as("sb-clone", "sb-big", "cp-1")
+            .expect("prepare");
+        assert!(
+            prepared.snapshot_path.is_file(),
+            "snapshot_path must exist right after prepare"
+        );
+        // Opening a UFFD snapshot view over a base memory blob larger than hot_capacity
+        // must never evict or invalidate `prepared.snapshot_path`.
+        let view = store
+            .open_memory_snapshot_view(&prepared.manifest)
+            .expect("open view");
+        let mut page = vec![0_u8; 4096];
+        let kind = view.read_at(0, &mut page).expect("read page");
+        assert_eq!(kind, MemoryReadKind::Data);
+        assert!(page.iter().all(|&b| b == 0xAB));
+        assert!(
+            prepared.snapshot_path.is_file(),
+            "snapshot_path must remain readable on immutable CAS after opening large memory view"
+        );
+        store.unpin_owner("sb-clone").expect("unpin");
     }
 }

@@ -1721,3 +1721,281 @@ test("Issue #9 TAP/virtio-net policy builders (tapNetwork, netRule) and air-gapp
   ]);
   assert.deepEqual(wire.network?.allowed_hosts, ["api.github.com"]);
 });
+
+test("Issue #10 live streaming exec, ExecProcess.signal/cancel/kill, direct control-plane binary fs, and tar archives", async () => {
+  const binaryFs = new Map<string, Uint8Array>();
+  const uploadedArchives = new Map<string, Uint8Array>();
+  const signalsReceived: Array<{ opId: string; signal: string }> = [];
+  const execCalls: Array<{ program: string; wait_ms: unknown }> = [];
+  let rev = 2;
+  let observed = "Running";
+
+  const server = createServer(async (req, res) => {
+    const method = req.method ?? "GET";
+    const urlObj = new URL(req.url ?? "/", "http://127.0.0.1");
+    const pathname = urlObj.pathname;
+
+    if (req.headers.authorization !== "Bearer test-token") {
+      sendJson(res, 401, { error: "unauthorized" });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/state") {
+      sendJson(res, 200, { nodes: [{ id: "node-1", capacity_cpu: 4, capacity_memory_mib: 8192 }] });
+      return;
+    }
+
+    if (method === "GET" && pathname.startsWith("/v1/operation/")) {
+      sendJson(res, 200, { operation: { phase: "Succeeded", error: null }, result: null });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/command") {
+      const body = await readJson(req);
+      const op = String(body.op);
+      if (op === "destroy") {
+        observed = "Stopped";
+      } else if (op === "assign") {
+        observed = "Running";
+      }
+      const record = {
+        tenant: "acme",
+        sandbox: "sb-i10",
+        image_ref: "/rootfs.ext4",
+        desired: observed,
+        observed,
+        runtime_generation: 1,
+        fence_token: 1,
+        assigned_node: observed === "Stopped" ? null : "node-1",
+        checkpoint: null,
+        revision: rev,
+        last_activity_unix_ms: Date.now(),
+        lease: {
+          expires_at_unix_ms: Date.now() + 60_000,
+          hard_deadline_unix_ms: Date.now() + 300_000,
+          renewal_window_ms: 30_000,
+        },
+        policy: {},
+      };
+      if (op === "get") {
+        sendJson(res, 200, record);
+        return;
+      }
+      rev += 1;
+      sendJson(res, 200, { operation_id: `op-${rev}`, replayed: false, sandbox: record });
+      return;
+    }
+
+    // Native control-plane binary FS endpoints (ZERO /v1/exec shell invocations)
+    if (method === "PUT" && pathname === "/v1/sandboxes/sb-i10/fs") {
+      const target = urlObj.searchParams.get("path") ?? "";
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const data = new Uint8Array(Buffer.concat(chunks));
+      binaryFs.set(target, data);
+      sendJson(res, 200, { bytes: data.length });
+      return;
+    }
+    if (method === "GET" && pathname === "/v1/sandboxes/sb-i10/fs") {
+      const target = urlObj.searchParams.get("path") ?? "";
+      const data = binaryFs.get(target);
+      if (!data) {
+        sendJson(res, 400, { error: `No such file: ${target}` });
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.end(Buffer.from(data));
+      return;
+    }
+    if (method === "GET" && pathname === "/v1/sandboxes/sb-i10/fs/stat") {
+      const target = urlObj.searchParams.get("path") ?? "";
+      const data = binaryFs.get(target);
+      sendJson(res, 200, {
+        exists: Boolean(data),
+        is_dir: false,
+        is_file: Boolean(data),
+        size_bytes: data?.length ?? 0,
+        mode: 0o644,
+      });
+      return;
+    }
+    if (method === "GET" && pathname === "/v1/sandboxes/sb-i10/fs/list") {
+      const dir = (urlObj.searchParams.get("path") ?? "").replace(/\/+$/, "");
+      const entries = [...binaryFs.entries()]
+        .filter(([k]) => k.startsWith(`${dir}/`))
+        .map(([k, v]) => ({
+          name: k.slice(dir.length + 1),
+          is_dir: false,
+          is_file: true,
+          size_bytes: v.length,
+          mode: 0o644,
+        }));
+      sendJson(res, 200, { entries });
+      return;
+    }
+
+    // Streaming tar archive upload & download
+    if (method === "PUT" && pathname === "/v1/sandboxes/sb-i10/archive") {
+      const destDir = urlObj.searchParams.get("path") ?? "";
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const data = new Uint8Array(Buffer.concat(chunks));
+      uploadedArchives.set(destDir, data);
+      sendJson(res, 200, { total_bytes: data.length, entries: 3 });
+      return;
+    }
+    if (method === "GET" && pathname === "/v1/sandboxes/sb-i10/archive") {
+      const remotePath = urlObj.searchParams.get("path") ?? "";
+      const data = uploadedArchives.get(remotePath);
+      if (!data) {
+        sendJson(res, 400, { error: "archive path not found" });
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/x-tar" });
+      res.write(Buffer.from(data.slice(0, Math.floor(data.length / 2))));
+      res.write(Buffer.from(data.slice(Math.floor(data.length / 2))));
+      res.end();
+      return;
+    }
+
+    // Exec submit + live chunked NDJSON stream + signal delivery
+    if (method === "POST" && pathname === "/v1/exec") {
+      const body = await readJson(req);
+      execCalls.push({ program: String(body.program), wait_ms: body.wait_ms });
+      rev += 1;
+      sendJson(res, 200, {
+        operation_id: `op-live-${execCalls.length}`,
+        replayed: false,
+        sandbox: {
+          tenant: "acme",
+          sandbox: "sb-i10",
+          image_ref: "/rootfs.ext4",
+          desired: "Running",
+          observed: "Running",
+          runtime_generation: 1,
+          fence_token: 1,
+          assigned_node: "node-1",
+          checkpoint: null,
+          revision: rev,
+          last_activity_unix_ms: Date.now(),
+          lease: {
+            expires_at_unix_ms: Date.now() + 60_000,
+            hard_deadline_unix_ms: Date.now() + 300_000,
+            renewal_window_ms: 30_000,
+          },
+          policy: {},
+        },
+      });
+      return;
+    }
+    if (method === "GET" && pathname.startsWith("/v1/exec/") && pathname.endsWith("/stream")) {
+      const opId = decodeURIComponent(
+        pathname.slice("/v1/exec/".length, pathname.length - "/stream".length),
+      );
+      res.writeHead(200, { "content-type": "application/x-ndjson" });
+      res.write(`${JSON.stringify({ kind: "accepted", operation_id: opId })}\n`);
+      res.write(
+        `${JSON.stringify({ kind: "stdout", data: Array.from(Buffer.from("chunk-alpha\n")) })}\n`,
+      );
+      setTimeout(() => {
+        res.write(
+          `${JSON.stringify({ kind: "stdout", data: Array.from(Buffer.from("chunk-beta\n")) })}\n`,
+        );
+        res.write(`${JSON.stringify({ kind: "finished", exit_code: 0 })}\n`);
+        res.end();
+      }, 20);
+      return;
+    }
+    if (method === "POST" && pathname.startsWith("/v1/exec/") && pathname.endsWith("/signal")) {
+      const opId = decodeURIComponent(
+        pathname.slice("/v1/exec/".length, pathname.length - "/signal".length),
+      );
+      const body = await readJson(req);
+      const signal = String(body.signal ?? "SIGTERM");
+      signalsReceived.push({ opId, signal });
+      sendJson(res, 200, {
+        operation_id: opId,
+        signal,
+        delivered: true,
+        pid: 4242,
+        already_finished: false,
+        error: null,
+      });
+      return;
+    }
+
+    sendJson(res, 404, { error: `unhandled ${method} ${pathname}` });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  const endpoint = `http://127.0.0.1:${address.port}`;
+
+  try {
+    await using sb = await Sandbox.create({
+      endpoint,
+      token: "test-token",
+      tenant: "acme",
+      sandboxId: "sb-i10",
+    });
+
+    // 1) Direct control-plane binary FS works with ZERO `/v1/exec` shell calls!
+    const payload = new Uint8Array([0x00, 0x01, 0xff, 0x42, 0x6d, 0x62]);
+    await sb.fs.writeFile("/workspace/bin.dat", payload, { createParents: true, mode: 0o600 });
+    const readBack = await sb.fs.readFile("/workspace/bin.dat");
+    assert.deepEqual(readBack, payload);
+    const stat = await sb.fs.stat("/workspace/bin.dat");
+    assert.equal(stat.exists, true);
+    assert.equal(stat.sizeBytes, payload.length);
+    const dir = await sb.fs.listDir("/workspace");
+    assert.equal(dir.length, 1);
+    assert.equal(dir[0]?.name, "bin.dat");
+    assert.equal(execCalls.length, 0, "direct control-plane FS must not spawn /bin/sh via /v1/exec");
+
+    // 2) Streaming tar archive upload & download
+    const fakeTar = new Uint8Array(1024).fill(0x55);
+    const upRes = await sb.fs.uploadArchive("/workspace/bundle", fakeTar, {
+      createParents: true,
+    });
+    assert.equal(upRes.totalBytes, fakeTar.length);
+    assert.equal(upRes.entries, 3);
+    const downTar = await sb.fs.downloadArchive("/workspace/bundle");
+    assert.deepEqual(downTar, fakeTar);
+
+    // 3) Live chunked streaming sets wait_ms=0 automatically when consuming `.lines()`
+    const proc = sb.exec(["stream-chunks"]);
+    const lines: string[] = [];
+    for await (const line of proc.lines()) {
+      lines.push(line);
+    }
+    assert.deepEqual(lines, ["chunk-alpha", "chunk-beta"]);
+    assert.equal(execCalls[0]?.wait_ms, 0);
+
+    // 4) ExecProcess.signal(), cancel(), kill(), and sb.signalExec()
+    const longProc = sb.exec(["sleep", "60"], { stream: true });
+    const sigTerm = await longProc.signal("SIGTERM");
+    assert.equal(sigTerm.delivered, true);
+    assert.equal(sigTerm.pid, 4242);
+    assert.equal(sigTerm.signal, "SIGTERM");
+
+    const sigKill = await longProc.kill("SIGKILL");
+    assert.equal(sigKill.delivered, true);
+    assert.equal(sigKill.signal, "SIGKILL");
+
+    const sigInt = await sb.signalExec(sigTerm.operation_id, "SIGINT");
+    assert.equal(sigInt.delivered, true);
+    assert.equal(sigInt.signal, "SIGINT");
+
+    assert.deepEqual(
+      signalsReceived.map((s) => s.signal),
+      ["SIGTERM", "SIGKILL", "SIGINT"],
+    );
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+  }
+});

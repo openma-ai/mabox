@@ -293,7 +293,7 @@ impl HttpControlTransport {
 
     async fn post_event_json<T: Serialize + Send + 'static>(
         &self,
-        path: &'static str,
+        path: String,
         body: T,
     ) -> Result<(), String> {
         let mut client = self
@@ -307,7 +307,7 @@ impl HttpControlTransport {
             });
         let pool = Arc::clone(&self.event_pool);
         tokio::task::spawn_blocking(move || {
-            let res = client.post_value(path, &body);
+            let res = client.post_value(&path, &body);
             if res.is_ok()
                 && let Ok(mut guard) = pool.lock()
                 && guard.len() < HTTP_EVENT_POOL_MAX_IDLE
@@ -318,6 +318,34 @@ impl HttpControlTransport {
         })
         .await
         .map_err(|error| format!("event worker task failed: {error}"))?
+    }
+
+    async fn get_binary_with_node_token(&self, path: String) -> Result<Vec<u8>, String> {
+        let mut client = self
+            .event_template
+            .clone_disconnected_with_timeout(Duration::from_secs(60));
+        let token = self.registration_token.clone();
+        tokio::task::spawn_blocking(move || {
+            client
+                .get_binary(&path, token.as_deref())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("binary get worker task failed: {error}"))?
+    }
+
+    async fn post_binary_with_node_token(&self, path: String, body: Vec<u8>) -> Result<(), String> {
+        let mut client = self
+            .event_template
+            .clone_disconnected_with_timeout(Duration::from_secs(60));
+        let token = self.registration_token.clone();
+        tokio::task::spawn_blocking(move || {
+            client
+                .post_binary(&path, token.as_deref(), &body)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("binary post worker task failed: {error}"))?
     }
 }
 
@@ -350,6 +378,8 @@ impl ControlTransport for HttpControlTransport {
                     template_builds: resp.template_builds,
                     checkpoint_deletes: resp.checkpoint_deletes,
                     volume_deletes: resp.volume_deletes,
+                    exec_signals: resp.exec_signals,
+                    data_rpcs: resp.data_rpcs,
                 })
                 .map_err(|error| error.to_string())
         })
@@ -372,7 +402,7 @@ impl ControlTransport for HttpControlTransport {
             proxy_egress_bytes: telemetry.proxy_egress_bytes,
             paused_storage_bytes: telemetry.paused_storage_bytes,
         };
-        self.post_event_json("/v1/event", body).await
+        self.post_event_json("/v1/event".to_owned(), body).await
     }
 
     async fn post_exec_event(
@@ -387,7 +417,8 @@ impl ControlTransport for HttpControlTransport {
             result,
             registration_token: self.registration_token.clone(),
         };
-        self.post_event_json("/v1/exec/event", body).await
+        self.post_event_json("/v1/exec/event".to_owned(), body)
+            .await
     }
 
     async fn post_template_event(
@@ -398,7 +429,8 @@ impl ControlTransport for HttpControlTransport {
             event,
             registration_token: self.registration_token.clone(),
         };
-        self.post_event_json("/v1/templates/event", body).await
+        self.post_event_json("/v1/templates/event".to_owned(), body)
+            .await
     }
 
     async fn post_checkpoint_delete_event(
@@ -409,7 +441,8 @@ impl ControlTransport for HttpControlTransport {
             event,
             registration_token: self.registration_token.clone(),
         };
-        self.post_event_json("/v1/checkpoints/event", body).await
+        self.post_event_json("/v1/checkpoints/event".to_owned(), body)
+            .await
     }
 
     async fn post_volume_event(&self, event: mabox_control::VolumeSyncEvent) -> Result<(), String> {
@@ -417,7 +450,59 @@ impl ControlTransport for HttpControlTransport {
             event,
             registration_token: self.registration_token.clone(),
         };
-        self.post_event_json("/v1/volumes/event", body).await
+        self.post_event_json("/v1/volumes/event".to_owned(), body)
+            .await
+    }
+
+    async fn post_exec_chunk(
+        &self,
+        operation_id: String,
+        stream: mabox_control::OutputStream,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        let body = ExecChunkPostRequest {
+            operation_id,
+            stream,
+            data,
+            registration_token: self.registration_token.clone(),
+        };
+        self.post_event_json("/v1/exec/chunk".to_owned(), body)
+            .await
+    }
+
+    async fn post_exec_signal_event(
+        &self,
+        event: mabox_control::ExecSignalEvent,
+    ) -> Result<(), String> {
+        let body = ExecSignalEventPostRequest {
+            event,
+            registration_token: self.registration_token.clone(),
+        };
+        self.post_event_json("/v1/exec/signal/event".to_owned(), body)
+            .await
+    }
+
+    async fn take_data_rpc_upload_body(&self, rpc_id: String) -> Result<Vec<u8>, String> {
+        self.get_binary_with_node_token(format!("/v1/node/data-rpc/{rpc_id}/body"))
+            .await
+    }
+
+    async fn post_data_rpc_chunk(&self, rpc_id: String, chunk: Vec<u8>) -> Result<(), String> {
+        self.post_binary_with_node_token(format!("/v1/node/data-rpc/{rpc_id}/chunk"), chunk)
+            .await
+    }
+
+    async fn complete_data_rpc(
+        &self,
+        rpc_id: String,
+        result: mabox_control::DataRpcResultPayload,
+    ) -> Result<(), String> {
+        let body = DataRpcCompletePostRequest {
+            result,
+            registration_token: self.registration_token.clone(),
+        };
+        self.post_event_json(format!("/v1/node/data-rpc/{rpc_id}/complete"), body)
+            .await
     }
 }
 
@@ -1123,6 +1208,33 @@ struct NodePollResponse {
     checkpoint_deletes: Vec<mabox_control::NodeCheckpointDeleteDispatch>,
     #[serde(default)]
     volume_deletes: Vec<mabox_control::NodeVolumeDeleteDispatch>,
+    #[serde(default)]
+    exec_signals: Vec<mabox_control::NodeExecSignalDispatch>,
+    #[serde(default)]
+    data_rpcs: Vec<mabox_control::NodeDataRpcDispatch>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExecChunkPostRequest {
+    operation_id: String,
+    stream: mabox_control::OutputStream,
+    data: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExecSignalEventPostRequest {
+    event: mabox_control::ExecSignalEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DataRpcCompletePostRequest {
+    result: mabox_control::DataRpcResultPayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_token: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1405,6 +1517,72 @@ impl ControlClient {
             .into());
         }
         Ok(value)
+    }
+
+    fn get_binary(
+        &mut self,
+        path: &str,
+        node_token: Option<&str>,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let full_path = format!("{}{}", self.base_path, path);
+        let mut request = Vec::with_capacity(256 + self.host_header.len() + full_path.len());
+        let _ = write!(
+            request,
+            "GET {full_path} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n",
+            self.host_header
+        );
+        if let Some(tok) = self.api_token.as_deref() {
+            let _ = write!(request, "Authorization: Bearer {tok}\r\n");
+        }
+        if let Some(tok) = node_token {
+            let _ = write!(request, "X-Mabox-Node-Token: {tok}\r\n");
+        }
+        request.extend_from_slice(b"\r\n");
+        let response = self.send_request(&request)?;
+        if response.status / 100 != 2 {
+            return Err(io::Error::other(format!(
+                "control GET {path} failed with status {}: {}",
+                response.status,
+                String::from_utf8_lossy(&response.body)
+            ))
+            .into());
+        }
+        Ok(response.body)
+    }
+
+    fn post_binary(
+        &mut self,
+        path: &str,
+        node_token: Option<&str>,
+        body: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let full_path = format!("{}{}", self.base_path, path);
+        let mut request =
+            Vec::with_capacity(256 + self.host_header.len() + full_path.len() + body.len());
+        let _ = write!(
+            request,
+            "POST {full_path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
+            self.host_header,
+            body.len()
+        );
+        if let Some(tok) = self.api_token.as_deref() {
+            let _ = write!(request, "Authorization: Bearer {tok}\r\n");
+        }
+        if let Some(tok) = node_token {
+            let _ = write!(request, "X-Mabox-Node-Token: {tok}\r\n");
+        }
+        request.extend_from_slice(b"\r\n");
+        request.extend_from_slice(body);
+        let response = self.send_request(&request)?;
+        if response.status / 100 != 2 {
+            return Err(io::Error::other(format!(
+                "control POST {path} failed with status {}: {}",
+                response.status,
+                String::from_utf8_lossy(&response.body)
+            ))
+            .into());
+        }
+        Ok(())
     }
 
     fn send_request(&mut self, request: &[u8]) -> Result<ControlHttpResponse, io::Error> {

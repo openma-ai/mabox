@@ -664,8 +664,11 @@ pub fn authorize_route(
         || route_path == "/v1/nodes"
         || route_path == "/v1/schedule"
         || route_path == "/v1/node/poll"
+        || route_path.starts_with("/v1/node/data-rpc/")
         || route_path == "/v1/event"
         || route_path == "/v1/exec/event"
+        || route_path == "/v1/exec/chunk"
+        || route_path == "/v1/exec/signal/event"
         || route_path == "/v1/templates/event"
         || route_path == "/v1/checkpoints/event"
         || route_path == "/v1/volumes/event"

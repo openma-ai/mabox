@@ -24,6 +24,7 @@ pub mod autoscaler;
 pub mod checkpoints;
 pub mod http_client;
 pub mod http_server;
+pub mod live_relay;
 mod lsm_store;
 mod normalized_ops;
 mod normalized_postgres;
@@ -44,7 +45,12 @@ pub use checkpoints::{
     CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, NodeCheckpointDeleteDispatch,
     check_checkpoint_delete_safety, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
 };
+pub use live_relay::{
+    DataRpcResultPayload, ExecSignalEvent, NodeDataRpcDispatch, NodeExecSignalDispatch,
+    SandboxDataRpcKind,
+};
 pub use lsm_store::{LsmDurability, LsmStore};
+pub use mabox_protocol::{DirEntry, ExecSignal, OutputStream};
 pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
 pub use quotas::{
     DEFAULT_EGRESS_QUOTA_WINDOW_MS, RateLimitExceeded, TenantQuotaLimits, TenantQuotaUsage,

@@ -24,17 +24,46 @@ export interface WriteFileOptions {
   mode?: number;
 }
 
+export interface ArchiveUploadOptions {
+  createParents?: boolean;
+  maxBytes?: number;
+  waitMs?: number;
+}
+
+export interface ArchiveDownloadOptions {
+  maxBytes?: number;
+  waitMs?: number;
+}
+
+export interface ArchiveTransferResult {
+  totalBytes: number;
+  entries: number;
+}
+
 type ExecRunner = (
   command: string | readonly [string, ...string[]],
   options?: ExecOptions,
 ) => ExecProcess;
 
-export interface DirectEdgeFsDriver {
+export interface DirectFsDriver {
   readFile(path: string, maxBytes?: number): Promise<Uint8Array>;
   writeFile(path: string, data: Uint8Array, options?: WriteFileOptions): Promise<void>;
   stat(path: string): Promise<PathStat>;
   listDir(path: string): Promise<DirEntry[]>;
+  uploadArchive?(
+    destDir: string,
+    tarBytes: Uint8Array,
+    options?: ArchiveUploadOptions,
+  ): Promise<ArchiveTransferResult>;
+  downloadArchive?(
+    remotePath: string,
+    options?: ArchiveDownloadOptions,
+  ): Promise<Uint8Array>;
+  /** When true, HTTP 404/405/501 route-unavailable errors fall back cleanly to shell exec. */
+  fallbackOnUnsupported?: boolean;
 }
+
+export type DirectEdgeFsDriver = DirectFsDriver;
 
 function assertAbsolutePath(filePath: string): void {
   if (!filePath.startsWith("/") || filePath.includes("\0")) {
@@ -45,25 +74,48 @@ function assertAbsolutePath(filePath: string): void {
 /**
  * Injection-safe binary & text file API over a running mabox sandbox.
  *
- * When `edgeEndpoint` is configured on the client, `readFile`, `writeFile`,
- * `stat`, and `listDir` execute natively against `mabox-edge-proxy`
- * (`/_mabox/agent/{sandbox}/fs/*` -> `vsock:1024`) with zero control-plane DB
- * writes and no shell spawning. Otherwise falls back cleanly to positional
- * arguments (`sh -c ... -- <path>`) and base64 framing.
+ * Uses native binary guest-agent endpoints directly through either
+ * `mabox-edge-proxy` (`/_mabox/agent/{sandbox}/fs/*` and `/archive`) when
+ * `edgeEndpoint` is configured, OR `mabox-control-server`
+ * (`GET/PUT /v1/sandboxes/{id}/fs`, `/fs/stat`, `/fs/list`, `PUT/GET /archive`)
+ * without requiring an edge proxy or spawning `/bin/sh`. Automatically falls
+ * back to positional-argument `sh -c` framing when talking to legacy servers or
+ * runtime backends that return HTTP 501/405/404.
  */
 export class SandboxFS {
   readonly #exec: ExecRunner;
-  readonly #directEdge?: DirectEdgeFsDriver;
+  readonly #direct?: DirectFsDriver;
 
-  constructor(exec: ExecRunner, directEdge?: DirectEdgeFsDriver) {
+  constructor(exec: ExecRunner, direct?: DirectFsDriver) {
     this.#exec = exec;
-    this.#directEdge = directEdge;
+    this.#direct = direct;
   }
 
-  async readFile(filePath: string): Promise<Uint8Array> {
+  #shouldFallback(error: unknown): boolean {
+    if (!this.#direct?.fallbackOnUnsupported) {
+      return false;
+    }
+    if (typeof error !== "object" || error === null || !("status" in error)) {
+      return false;
+    }
+    const status = Number((error as { status: unknown }).status);
+    const message = error instanceof Error ? error.message : String(error);
+    if (status === 501 || status === 405) {
+      return true;
+    }
+    return status === 404 && !message.includes("sandbox not found");
+  }
+
+  async readFile(filePath: string, options?: { maxBytes?: number }): Promise<Uint8Array> {
     assertAbsolutePath(filePath);
-    if (this.#directEdge) {
-      return this.#directEdge.readFile(filePath);
+    if (this.#direct) {
+      try {
+        return await this.#direct.readFile(filePath, options?.maxBytes);
+      } catch (error) {
+        if (!this.#shouldFallback(error)) {
+          throw error;
+        }
+      }
     }
     const res = await this.#exec([
       "/bin/sh",
@@ -76,8 +128,8 @@ export class SandboxFS {
     return Uint8Array.from(Buffer.from(res.text().trim(), "base64"));
   }
 
-  async readText(filePath: string): Promise<string> {
-    return textDecoder.decode(await this.readFile(filePath));
+  async readText(filePath: string, options?: { maxBytes?: number }): Promise<string> {
+    return textDecoder.decode(await this.readFile(filePath, options));
   }
 
   async writeFile(
@@ -87,9 +139,15 @@ export class SandboxFS {
   ): Promise<void> {
     assertAbsolutePath(filePath);
     const bytes = typeof data === "string" ? textEncoder.encode(data) : data;
-    if (this.#directEdge) {
-      await this.#directEdge.writeFile(filePath, bytes, options);
-      return;
+    if (this.#direct) {
+      try {
+        await this.#direct.writeFile(filePath, bytes, options);
+        return;
+      } catch (error) {
+        if (!this.#shouldFallback(error)) {
+          throw error;
+        }
+      }
     }
     const b64 = Buffer.from(bytes).toString("base64");
     const createParents = options?.createParents ? "1" : "0";
@@ -111,8 +169,14 @@ export class SandboxFS {
 
   async stat(filePath: string): Promise<PathStat> {
     assertAbsolutePath(filePath);
-    if (this.#directEdge) {
-      return this.#directEdge.stat(filePath);
+    if (this.#direct) {
+      try {
+        return await this.#direct.stat(filePath);
+      } catch (error) {
+        if (!this.#shouldFallback(error)) {
+          throw error;
+        }
+      }
     }
     const res = await this.#exec([
       "/bin/sh",
@@ -142,8 +206,14 @@ export class SandboxFS {
 
   async listDir(dirPath: string): Promise<DirEntry[]> {
     assertAbsolutePath(dirPath);
-    if (this.#directEdge) {
-      return this.#directEdge.listDir(dirPath);
+    if (this.#direct) {
+      try {
+        return await this.#direct.listDir(dirPath);
+      } catch (error) {
+        if (!this.#shouldFallback(error)) {
+          throw error;
+        }
+      }
     }
     const res = await this.#exec([
       "/bin/sh",
@@ -169,6 +239,37 @@ export class SandboxFS {
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     return entries;
+  }
+
+  /**
+   * Streams a tar archive directly into `destDir` inside the sandbox with
+   * guest-agent Zip-Slip & symlink-escape protection.
+   */
+  async uploadArchive(
+    destDir: string,
+    tarBytes: Uint8Array,
+    options?: ArchiveUploadOptions,
+  ): Promise<ArchiveTransferResult> {
+    assertAbsolutePath(destDir);
+    if (!this.#direct?.uploadArchive) {
+      throw new Error("streaming tar archive upload is not supported by this driver");
+    }
+    return this.#direct.uploadArchive(destDir, tarBytes, options);
+  }
+
+  /**
+   * Streams a tar archive of `remotePath` (file or directory) directly from the
+   * guest sandbox over HTTP chunked transfer encoding.
+   */
+  async downloadArchive(
+    remotePath: string,
+    options?: ArchiveDownloadOptions,
+  ): Promise<Uint8Array> {
+    assertAbsolutePath(remotePath);
+    if (!this.#direct?.downloadArchive) {
+      throw new Error("streaming tar archive download is not supported by this driver");
+    }
+    return this.#direct.downloadArchive(remotePath, options);
   }
 
   async mkdir(dirPath: string, options?: { recursive?: boolean }): Promise<void> {

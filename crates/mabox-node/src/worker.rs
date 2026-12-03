@@ -16,20 +16,23 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::future::Future;
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
-    CheckpointDeleteEvent, NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand,
-    NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult,
-    NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, ProfileCatalog, SandboxStateWire,
-    TemplateBuildEvent, TemplateStatus, VolumeSyncEvent, normalize_pool_id,
+    CheckpointDeleteEvent, DataRpcResultPayload, ExecSignalEvent, NodeApplyRequest,
+    NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDataRpcDispatch, NodeDispatch,
+    NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeExecSignalDispatch,
+    NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, OutputStream, ProfileCatalog,
+    SandboxDataRpcKind, SandboxStateWire, TemplateBuildEvent, TemplateStatus, VolumeSyncEvent,
+    normalize_pool_id,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_proxy::ingress_tunnel::{SandboxIngressTarget, WorkerIngressRegistry};
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 
 use super::{
     CheckpointRef, HostMemoryInfo, LoopbackNode, ManagedRuntime, OvercommitConfig,
@@ -73,6 +76,8 @@ pub struct WorkerPollResponse {
     pub template_builds: Vec<NodeTemplateBuildDispatch>,
     pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
     pub volume_deletes: Vec<NodeVolumeDeleteDispatch>,
+    pub exec_signals: Vec<NodeExecSignalDispatch>,
+    pub data_rpcs: Vec<NodeDataRpcDispatch>,
 }
 
 /// Summary produced when [`run_sharded_worker`] drains active sandboxes on shutdown.
@@ -132,6 +137,50 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
     fn post_volume_event(
         &self,
         _event: VolumeSyncEvent,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    /// Streams one live stdout/stderr chunk for an active guest `exec` operation.
+    fn post_exec_chunk(
+        &self,
+        _operation_id: String,
+        _stream: OutputStream,
+        _data: Vec<u8>,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    /// Reports the delivery result of a [`NodeExecSignalDispatch`].
+    fn post_exec_signal_event(
+        &self,
+        _event: ExecSignalEvent,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    /// Fetches the raw binary upload payload for an `FsWrite` or `ArchiveUpload` RPC.
+    fn take_data_rpc_upload_body(
+        &self,
+        _rpc_id: String,
+    ) -> impl Future<Output = Result<Vec<u8>, String>> + Send {
+        std::future::ready(Err("data RPC upload transport unsupported".to_owned()))
+    }
+
+    /// Streams one raw binary chunk for an active `ArchiveDownload` RPC.
+    fn post_data_rpc_chunk(
+        &self,
+        _rpc_id: String,
+        _chunk: Vec<u8>,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    /// Reports the terminal outcome of a [`NodeDataRpcDispatch`].
+    fn complete_data_rpc(
+        &self,
+        _rpc_id: String,
+        _result: DataRpcResultPayload,
     ) -> impl Future<Output = Result<(), String>> + Send {
         std::future::ready(Ok(()))
     }
@@ -768,7 +817,323 @@ fn dispatch_batch<T: ControlTransport>(
         });
     }
 
+    // Dispatch exec signals immediately without acquiring `exec_sem` so signals
+    // can always interrupt saturated workers.
+    for signal in response.exec_signals {
+        dispatched_new += 1;
+        let ctx = shared.clone();
+        tokio::spawn(async move {
+            execute_exec_signal_dispatch(ctx, signal).await;
+        });
+    }
+
+    // Dispatch direct binary fs & streaming archive RPCs without blocking lifecycle slots.
+    for rpc in response.data_rpcs {
+        dispatched_new += 1;
+        let ctx = shared.clone();
+        tokio::spawn(async move {
+            execute_data_rpc_dispatch(ctx, rpc).await;
+        });
+    }
+
     dispatched_new
+}
+
+async fn execute_exec_signal_dispatch<T: ControlTransport>(
+    ctx: WorkerShared<T>,
+    dispatch: NodeExecSignalDispatch,
+) {
+    let shard = Arc::clone(&ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())]);
+    let sandbox_name = dispatch.sandbox.clone();
+    let op_id = dispatch.operation_id.clone();
+    let req_id = (dispatch.request_id != 0).then_some(dispatch.request_id);
+    let signal = dispatch.signal;
+
+    let handle_res = {
+        let guard = shard.lock().await;
+        SandboxId::new(sandbox_name)
+            .map_err(|e| e.to_string())
+            .and_then(|id| {
+                guard
+                    .agent()
+                    .runtime()
+                    .concurrent_exec_handle(&id)
+                    .map_err(|e| e.to_string())
+            })
+    };
+
+    let event = match handle_res {
+        Ok(Some(handle)) => {
+            let op_id_for_task = op_id.clone();
+            match tokio::task::spawn_blocking(move || {
+                handle.signal_exec(req_id, Some(&op_id_for_task), signal)
+            })
+            .await
+            {
+                Ok(Ok(outcome)) => ExecSignalEvent {
+                    signal_id: dispatch.signal_id,
+                    operation_id: op_id,
+                    delivered: outcome.delivered,
+                    pid: outcome.pid,
+                    error: None,
+                },
+                Ok(Err(error)) => ExecSignalEvent {
+                    signal_id: dispatch.signal_id,
+                    operation_id: op_id,
+                    delivered: false,
+                    pid: None,
+                    error: Some(error.to_string()),
+                },
+                Err(error) => ExecSignalEvent {
+                    signal_id: dispatch.signal_id,
+                    operation_id: op_id,
+                    delivered: false,
+                    pid: None,
+                    error: Some(format!("signal task failed: {error}")),
+                },
+            }
+        }
+        Ok(None) => ExecSignalEvent {
+            signal_id: dispatch.signal_id,
+            operation_id: op_id,
+            delivered: false,
+            pid: None,
+            error: Some(
+                "active runtime backend does not support guest process signaling".to_owned(),
+            ),
+        },
+        Err(error) => ExecSignalEvent {
+            signal_id: dispatch.signal_id,
+            operation_id: op_id,
+            delivered: false,
+            pid: None,
+            error: Some(error),
+        },
+    };
+
+    if let Err(error) = ctx.transport.post_exec_signal_event(event).await {
+        eprintln!(
+            "{} worker exec signal event delivery failed: {error}",
+            ctx.log_prefix
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn execute_data_rpc_dispatch<T: ControlTransport>(
+    ctx: WorkerShared<T>,
+    dispatch: NodeDataRpcDispatch,
+) {
+    let rpc_id = dispatch.rpc_id.clone();
+    let shard = Arc::clone(&ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())]);
+    let handle_res = {
+        let guard = shard.lock().await;
+        SandboxId::new(dispatch.sandbox.clone())
+            .map_err(|e| e.to_string())
+            .and_then(|id| {
+                guard
+                    .agent()
+                    .runtime()
+                    .concurrent_exec_handle(&id)
+                    .map_err(|e| e.to_string())
+            })
+    };
+
+    let handle = match handle_res {
+        Ok(Some(handle)) => handle,
+        Ok(None) => {
+            let _ = ctx
+                .transport
+                .complete_data_rpc(
+                    rpc_id,
+                    DataRpcResultPayload::Error {
+                        status: 501,
+                        message:
+                            "active runtime backend does not support direct binary fs/archive RPCs"
+                                .to_owned(),
+                    },
+                )
+                .await;
+            return;
+        }
+        Err(error) => {
+            let _ = ctx
+                .transport
+                .complete_data_rpc(
+                    rpc_id,
+                    DataRpcResultPayload::Error {
+                        status: 404,
+                        message: error,
+                    },
+                )
+                .await;
+            return;
+        }
+    };
+
+    let result = match dispatch.kind {
+        SandboxDataRpcKind::FsRead { path, max_bytes } => {
+            match tokio::task::spawn_blocking(move || handle.read_file(&path, max_bytes)).await {
+                Ok(Ok(file)) => DataRpcResultPayload::FsRead {
+                    data: file.data,
+                    truncated: file.truncated,
+                },
+                Ok(Err(error)) => DataRpcResultPayload::Error {
+                    status: 400,
+                    message: error.to_string(),
+                },
+                Err(error) => DataRpcResultPayload::Error {
+                    status: 500,
+                    message: format!("fs read task panicked: {error}"),
+                },
+            }
+        }
+        SandboxDataRpcKind::FsWrite {
+            path,
+            mode,
+            create_parents,
+        } => match ctx
+            .transport
+            .take_data_rpc_upload_body(rpc_id.clone())
+            .await
+        {
+            Ok(data) => {
+                match tokio::task::spawn_blocking(move || {
+                    handle.write_file(&path, data, mode, create_parents)
+                })
+                .await
+                {
+                    Ok(Ok(bytes)) => DataRpcResultPayload::FsWritten { bytes },
+                    Ok(Err(error)) => DataRpcResultPayload::Error {
+                        status: 400,
+                        message: error.to_string(),
+                    },
+                    Err(error) => DataRpcResultPayload::Error {
+                        status: 500,
+                        message: format!("fs write task panicked: {error}"),
+                    },
+                }
+            }
+            Err(error) => DataRpcResultPayload::Error {
+                status: 400,
+                message: format!("failed to fetch fs write body: {error}"),
+            },
+        },
+        SandboxDataRpcKind::FsStat { path } => {
+            match tokio::task::spawn_blocking(move || handle.stat_path(&path)).await {
+                Ok(Ok(stat)) => DataRpcResultPayload::FsStat {
+                    exists: stat.exists,
+                    is_dir: stat.is_dir,
+                    is_file: stat.is_file,
+                    size_bytes: stat.size_bytes,
+                    mode: stat.mode,
+                },
+                Ok(Err(error)) => DataRpcResultPayload::Error {
+                    status: 400,
+                    message: error.to_string(),
+                },
+                Err(error) => DataRpcResultPayload::Error {
+                    status: 500,
+                    message: format!("fs stat task panicked: {error}"),
+                },
+            }
+        }
+        SandboxDataRpcKind::FsList { path } => {
+            match tokio::task::spawn_blocking(move || handle.list_dir(&path)).await {
+                Ok(Ok(entries)) => DataRpcResultPayload::FsList { entries },
+                Ok(Err(error)) => DataRpcResultPayload::Error {
+                    status: 400,
+                    message: error.to_string(),
+                },
+                Err(error) => DataRpcResultPayload::Error {
+                    status: 500,
+                    message: format!("fs list task panicked: {error}"),
+                },
+            }
+        }
+        SandboxDataRpcKind::ArchiveDownload { path, max_bytes } => {
+            let (chunk_tx, mut chunk_rx) = mpsc::channel::<Vec<u8>>(32);
+            let fwd_transport = ctx.transport.clone();
+            let fwd_rpc_id = rpc_id.clone();
+            let forwarder = tokio::spawn(async move {
+                while let Some(chunk) = chunk_rx.recv().await {
+                    if fwd_transport
+                        .post_data_rpc_chunk(fwd_rpc_id.clone(), chunk)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let dl_res = tokio::task::spawn_blocking(move || {
+                let mut cb = |chunk: &[u8]| -> io::Result<()> {
+                    chunk_tx.blocking_send(chunk.to_vec()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "archive receiver closed")
+                    })
+                };
+                handle.archive_download(&path, max_bytes, &mut cb)
+            })
+            .await;
+            let _ = forwarder.await;
+            match dl_res {
+                Ok(Ok(stats)) => DataRpcResultPayload::ArchiveFinished {
+                    total_bytes: stats.total_bytes,
+                    entries: stats.entries,
+                },
+                Ok(Err(error)) => DataRpcResultPayload::Error {
+                    status: 400,
+                    message: error.to_string(),
+                },
+                Err(error) => DataRpcResultPayload::Error {
+                    status: 500,
+                    message: format!("archive download task panicked: {error}"),
+                },
+            }
+        }
+        SandboxDataRpcKind::ArchiveUpload {
+            dest_dir,
+            create_parents,
+            max_bytes,
+        } => match ctx
+            .transport
+            .take_data_rpc_upload_body(rpc_id.clone())
+            .await
+        {
+            Ok(body) => {
+                match tokio::task::spawn_blocking(move || {
+                    let mut cursor = io::Cursor::new(body);
+                    handle.archive_upload(&dest_dir, create_parents, max_bytes, &mut cursor)
+                })
+                .await
+                {
+                    Ok(Ok(stats)) => DataRpcResultPayload::ArchiveFinished {
+                        total_bytes: stats.total_bytes,
+                        entries: stats.entries,
+                    },
+                    Ok(Err(error)) => DataRpcResultPayload::Error {
+                        status: 400,
+                        message: error.to_string(),
+                    },
+                    Err(error) => DataRpcResultPayload::Error {
+                        status: 500,
+                        message: format!("archive upload task panicked: {error}"),
+                    },
+                }
+            }
+            Err(error) => DataRpcResultPayload::Error {
+                status: 400,
+                message: format!("failed to fetch archive upload body: {error}"),
+            },
+        },
+    };
+
+    if let Err(error) = ctx.transport.complete_data_rpc(rpc_id, result).await {
+        eprintln!(
+            "{} worker data RPC completion delivery failed: {error}",
+            ctx.log_prefix
+        );
+    }
 }
 
 async fn execute_volume_delete_dispatch<T: ControlTransport>(
@@ -1163,15 +1528,34 @@ async fn execute_exec_dispatch<T: ControlTransport>(
             {
                 Ok(Some(handle)) => {
                     // Release shard mutex BEFORE guest VSOCK I/O so concurrent
-                    // execs against the exact same sandbox run in parallel.
+                    // execs against the exact same sandbox run in parallel, and
+                    // stream live stdout/stderr chunks to the control plane as
+                    // they arrive from `mabox-guest-agent`.
                     drop(owned_guard);
                     let req_meta = dispatch.request.clone();
-                    let exec_res = tokio::task::spawn_blocking(move || handle.exec(&guest_request))
-                        .await
-                        .map_or_else(
-                            |err| Err(format!("exec worker task failed: {err}")),
-                            |inner| inner.map_err(|error| error.to_string()),
-                        );
+                    let exec_op_id = req_meta.operation_id.clone();
+                    let (chunk_tx, mut chunk_rx) = mpsc::channel::<(OutputStream, Vec<u8>)>(64);
+                    let fwd_transport = ctx.transport.clone();
+                    let fwd_op_id = exec_op_id.clone();
+                    let chunk_forwarder = tokio::spawn(async move {
+                        while let Some((stream, data)) = chunk_rx.recv().await {
+                            let _ = fwd_transport
+                                .post_exec_chunk(fwd_op_id.clone(), stream, data)
+                                .await;
+                        }
+                    });
+                    let exec_res = tokio::task::spawn_blocking(move || {
+                        let mut on_chunk = |stream: OutputStream, bytes: &[u8]| {
+                            let _ = chunk_tx.blocking_send((stream, bytes.to_vec()));
+                        };
+                        handle.exec_streaming(&guest_request, Some(&exec_op_id), &mut on_chunk)
+                    })
+                    .await
+                    .map_or_else(
+                        |err| Err(format!("exec worker task failed: {err}")),
+                        |inner| inner.map_err(|error| error.to_string()),
+                    );
+                    let _ = chunk_forwarder.await;
                     match exec_res {
                         Ok(output) => {
                             let res = NodeExecResult {

@@ -23,7 +23,7 @@ use mabox_firecracker::{
     MemoryBackend, MemoryBackendType, NetworkInterface, SnapshotCreate, SnapshotLoad, SnapshotType,
     Vsock, VsockOverride,
 };
-use mabox_protocol::{DirEntry, Frame, Payload, read_frame, write_frame};
+use mabox_protocol::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
 use mabox_proxy::{
     AuditCallback, EgressProxyPolicy, EgressProxyServer, IngressForwarderHandle,
     MULTIPLEXED_INGRESS_VSOCK_PORT, ProxyAuditEvent, ProxyDecision, ProxyError, ProxySecretBinding,
@@ -72,15 +72,17 @@ pub use linux_ns::{
     discover_local_rootfs_dir, probe_linux_namespace_capabilities,
 };
 pub use local::{
-    ChaosAction, ChaosReport, InMemoryRuntime, InMemoryRuntimeConfig, InMemoryRuntimeError,
-    LocalScaleHarness, LocalScaleReport,
+    ChaosAction, ChaosReport, InMemoryExecHandle, InMemoryRuntime, InMemoryRuntimeConfig,
+    InMemoryRuntimeError, LocalScaleHarness, LocalScaleReport,
 };
 pub use mabox_control::{
     GoldenSnapshotRef as RuntimeGoldenSnapshotRef, ProfileCatalog as RuntimeProfileCatalog,
     RuntimeProfile as WorkloadRuntimeProfile,
 };
 pub use mabox_firecracker::{BalloonConfig, BalloonUpdate};
-pub use mabox_protocol::DirEntry as GuestDirEntry;
+pub use mabox_protocol::{
+    ActiveExecProcess, DirEntry as GuestDirEntry, ExecSignal, OutputStream as GuestOutputStream,
+};
 pub use mabox_proxy::{
     EgressProxyPolicy as RuntimeEgressProxyPolicy,
     IngressForwarderHandle as RuntimeIngressForwarderHandle, IngressStatsSnapshot,
@@ -4474,6 +4476,22 @@ impl FirecrackerExecHandle {
     ///
     /// Returns [`FirecrackerRuntimeError::Guest`] when guest transport fails.
     pub fn exec(&self, request: &ExecRequest) -> Result<GuestExecResult, FirecrackerRuntimeError> {
+        let mut noop = |_: OutputStream, _: &[u8]| {};
+        self.exec_streaming(request, None, &mut noop)
+    }
+
+    /// Executes one command over vsock, invoking `on_chunk` as each live stdout/stderr
+    /// frame arrives from `mabox-guest-agent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Guest`] when guest transport fails.
+    pub fn exec_streaming(
+        &self,
+        request: &ExecRequest,
+        exec_id: Option<&str>,
+        on_chunk: &mut dyn FnMut(OutputStream, &[u8]),
+    ) -> Result<GuestExecResult, FirecrackerRuntimeError> {
         let started_at = Instant::now();
         let mut merged_env = self.proxy_env.clone();
         merged_env.extend(
@@ -4484,13 +4502,15 @@ impl FirecrackerExecHandle {
         );
         let result = self
             .guest_agent
-            .exec_with_options(
+            .exec_streaming(
                 request.request_id,
                 request.program.clone(),
                 request.args.clone(),
                 request.cwd.clone().or_else(|| self.default_cwd.clone()),
                 merged_env,
                 request.timeout_ms,
+                exec_id.map(ToOwned::to_owned),
+                on_chunk,
             )
             .map_err(FirecrackerRuntimeError::Guest);
         emit_checkpoint_timing(
@@ -4500,6 +4520,141 @@ impl FirecrackerExecHandle {
             started_at.elapsed(),
         );
         result
+    }
+
+    /// Sends a POSIX signal to an active guest exec process group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Guest`] on vsock/protocol failure.
+    pub fn signal_exec(
+        &self,
+        request_id: u64,
+        target_request_id: Option<u64>,
+        exec_id: Option<&str>,
+        signal: ExecSignal,
+    ) -> Result<GuestExecSignalResult, FirecrackerRuntimeError> {
+        self.guest_agent
+            .signal_exec(
+                request_id,
+                target_request_id,
+                exec_id.map(ToOwned::to_owned),
+                signal,
+            )
+            .map_err(FirecrackerRuntimeError::Guest)
+    }
+
+    /// Lists active guest exec processes tracked by `mabox-guest-agent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Guest`] on vsock/protocol failure.
+    pub fn list_processes(
+        &self,
+        request_id: u64,
+    ) -> Result<Vec<ActiveExecProcess>, FirecrackerRuntimeError> {
+        self.guest_agent
+            .list_processes(request_id)
+            .map_err(FirecrackerRuntimeError::Guest)
+    }
+
+    /// Reads file contents directly from the guest agent without spawning a shell.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Guest`] on vsock/protocol failure.
+    pub fn read_file(
+        &self,
+        request_id: u64,
+        path: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<GuestFileData, FirecrackerRuntimeError> {
+        self.guest_agent
+            .read_file(request_id, path, max_bytes)
+            .map_err(FirecrackerRuntimeError::Guest)
+    }
+
+    /// Writes binary bytes directly to a guest file without spawning a shell.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Guest`] on vsock/protocol failure.
+    pub fn write_file(
+        &self,
+        request_id: u64,
+        path: &str,
+        data: Vec<u8>,
+        mode: Option<u32>,
+        create_parents: bool,
+    ) -> Result<u64, FirecrackerRuntimeError> {
+        self.guest_agent
+            .write_file(request_id, path, data, mode, create_parents)
+            .map_err(FirecrackerRuntimeError::Guest)
+    }
+
+    /// Queries metadata for a path inside the guest filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Guest`] on vsock/protocol failure.
+    pub fn stat_path(
+        &self,
+        request_id: u64,
+        path: &str,
+    ) -> Result<GuestPathStat, FirecrackerRuntimeError> {
+        self.guest_agent
+            .stat_path(request_id, path)
+            .map_err(FirecrackerRuntimeError::Guest)
+    }
+
+    /// Lists directory entries inside the guest filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Guest`] on vsock/protocol failure.
+    pub fn list_dir(
+        &self,
+        request_id: u64,
+        path: &str,
+    ) -> Result<Vec<DirEntry>, FirecrackerRuntimeError> {
+        self.guest_agent
+            .list_dir(request_id, path)
+            .map_err(FirecrackerRuntimeError::Guest)
+    }
+
+    /// Streams a tar archive of a guest path directly from `mabox-guest-agent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Guest`] on vsock/protocol/archive failure.
+    pub fn archive_download(
+        &self,
+        request_id: u64,
+        path: &str,
+        max_bytes: Option<u64>,
+        on_chunk: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<GuestArchiveStats, FirecrackerRuntimeError> {
+        self.guest_agent
+            .archive_download(request_id, path, max_bytes, on_chunk)
+            .map_err(FirecrackerRuntimeError::Guest)
+    }
+
+    /// Streams a tar archive upload into `dest_dir` inside the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Guest`] on vsock/protocol/archive failure.
+    pub fn archive_upload(
+        &self,
+        request_id: u64,
+        dest_dir: &str,
+        create_parents: bool,
+        max_bytes: Option<u64>,
+        reader: &mut dyn Read,
+    ) -> Result<GuestArchiveStats, FirecrackerRuntimeError> {
+        self.guest_agent
+            .archive_upload(request_id, dest_dir, create_parents, max_bytes, reader)
+            .map_err(FirecrackerRuntimeError::Guest)
     }
 }
 
@@ -4641,6 +4796,31 @@ impl GuestAgentClient {
         env: BTreeMap<String, String>,
         timeout_ms: Option<u64>,
     ) -> Result<GuestExecResult, GuestAgentError> {
+        let mut noop = |_: OutputStream, _: &[u8]| {};
+        self.exec_streaming(
+            request_id, program, args, cwd, env, timeout_ms, None, &mut noop,
+        )
+    }
+
+    /// Executes one command through the guest-agent protocol, invoking `on_chunk`
+    /// immediately as each `ExecOutput` frame arrives from the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vsock bridge cannot be connected, the wire
+    /// stream is invalid, or the guest agent rejects or times out the command.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exec_streaming(
+        &self,
+        request_id: u64,
+        program: impl Into<String>,
+        args: Vec<String>,
+        cwd: Option<String>,
+        env: BTreeMap<String, String>,
+        timeout_ms: Option<u64>,
+        exec_id: Option<String>,
+        on_chunk: &mut dyn FnMut(OutputStream, &[u8]),
+    ) -> Result<GuestExecResult, GuestAgentError> {
         let frame = Frame::new(
             request_id,
             Payload::Exec {
@@ -4649,10 +4829,11 @@ impl GuestAgentClient {
                 cwd,
                 env,
                 timeout_ms,
+                exec_id,
             },
         );
         let (mut connection, from_pool) = self.checkout()?;
-        match self.run_exec_on_connection(&mut connection, &frame, timeout_ms) {
+        match self.run_exec_on_connection(&mut connection, &frame, timeout_ms, on_chunk) {
             ExecAttempt::Done { result, reusable } => {
                 if reusable {
                     self.checkin(connection);
@@ -4664,7 +4845,7 @@ impl GuestAgentClient {
             {
                 drop(connection);
                 let mut fresh = self.connect()?;
-                match self.run_exec_on_connection(&mut fresh, &frame, timeout_ms) {
+                match self.run_exec_on_connection(&mut fresh, &frame, timeout_ms, on_chunk) {
                     ExecAttempt::Done { result, reusable } => {
                         if reusable {
                             self.checkin(fresh);
@@ -4683,6 +4864,7 @@ impl GuestAgentClient {
         connection: &mut GuestAgentConnection,
         frame: &Frame,
         timeout_ms: Option<u64>,
+        on_chunk: &mut dyn FnMut(OutputStream, &[u8]),
     ) -> ExecAttempt {
         let custom_timeout = timeout_ms.map(|ms| {
             self.timeout
@@ -4726,10 +4908,15 @@ impl GuestAgentClient {
             }
             match response.payload {
                 Payload::Accepted => {}
-                Payload::ExecOutput { stream, data } => match stream {
-                    mabox_protocol::OutputStream::Stdout => result.stdout.extend(data),
-                    mabox_protocol::OutputStream::Stderr => result.stderr.extend(data),
-                },
+                Payload::ExecOutput { stream, data } => {
+                    if !data.is_empty() {
+                        on_chunk(stream, &data);
+                    }
+                    match stream {
+                        OutputStream::Stdout => result.stdout.extend(data),
+                        OutputStream::Stderr => result.stderr.extend(data),
+                    }
+                }
                 Payload::ExecFinished { exit_code } => {
                     result.exit_code = exit_code;
                     let reusable = custom_timeout
@@ -4873,6 +5060,176 @@ impl GuestAgentClient {
         }
     }
 
+    /// Sends a POSIX signal to a running guest exec process group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vsock bridge fails or the guest agent rejects signaling.
+    pub fn signal_exec(
+        &self,
+        request_id: u64,
+        target_request_id: Option<u64>,
+        exec_id: Option<String>,
+        signal: ExecSignal,
+    ) -> Result<GuestExecSignalResult, GuestAgentError> {
+        let frame = Frame::new(
+            request_id,
+            Payload::SignalExec {
+                target_request_id,
+                exec_id,
+                signal,
+            },
+        );
+        let response = self.single_round_trip(&frame)?;
+        match response.payload {
+            Payload::ExecSignaled { delivered, pid } => {
+                Ok(GuestExecSignalResult { delivered, pid })
+            }
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to signal_exec".to_owned(),
+            )),
+        }
+    }
+
+    /// Lists active running exec processes tracked by `mabox-guest-agent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vsock bridge fails or the guest agent reports an error.
+    pub fn list_processes(
+        &self,
+        request_id: u64,
+    ) -> Result<Vec<ActiveExecProcess>, GuestAgentError> {
+        let frame = Frame::new(request_id, Payload::ListProcesses);
+        let response = self.single_round_trip(&frame)?;
+        match response.payload {
+            Payload::ProcessList { processes } => Ok(processes),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to list_processes".to_owned(),
+            )),
+        }
+    }
+
+    /// Streams a tar archive of a guest file or directory over vsock, invoking
+    /// `on_chunk` for each raw tar chunk received.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vsock bridge fails, the guest reports an archive
+    /// error, or `on_chunk` returns an I/O error.
+    pub fn archive_download(
+        &self,
+        request_id: u64,
+        path: impl Into<String>,
+        max_bytes: Option<u64>,
+        on_chunk: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<GuestArchiveStats, GuestAgentError> {
+        let frame = Frame::new(
+            request_id,
+            Payload::ArchiveDownload {
+                path: path.into(),
+                max_bytes,
+            },
+        );
+        let mut connection = self.connect()?;
+        let _ = connection.set_read_timeout(self.timeout.max(Duration::from_secs(60)));
+        connection.send_frame(&frame)?;
+        loop {
+            let response = connection.recv_frame()?;
+            if response.request_id != request_id {
+                return Err(GuestAgentError::Protocol(
+                    "guest-agent archive_download response request id mismatch".to_owned(),
+                ));
+            }
+            match response.payload {
+                Payload::ArchiveChunk { data } => {
+                    if !data.is_empty() {
+                        on_chunk(&data).map_err(GuestAgentError::Io)?;
+                    }
+                }
+                Payload::ArchiveFinished {
+                    total_bytes,
+                    entries,
+                } => {
+                    return Ok(GuestArchiveStats {
+                        total_bytes,
+                        entries,
+                    });
+                }
+                Payload::Error { code, message } => {
+                    return Err(GuestAgentError::Remote { code, message });
+                }
+                _ => {
+                    return Err(GuestAgentError::Protocol(
+                        "unexpected guest-agent response to archive_download".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Streams a tar archive from `reader` into `dest_dir` inside the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when reading `reader` fails, the vsock bridge fails,
+    /// or the guest rejects or fails to unpack the archive.
+    pub fn archive_upload(
+        &self,
+        request_id: u64,
+        dest_dir: impl Into<String>,
+        create_parents: bool,
+        max_bytes: Option<u64>,
+        reader: &mut dyn Read,
+    ) -> Result<GuestArchiveStats, GuestAgentError> {
+        const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+        let mut connection = self.connect()?;
+        let _ = connection.set_read_timeout(self.timeout.max(Duration::from_secs(60)));
+        connection.send_frame(&Frame::new(
+            request_id,
+            Payload::ArchiveUploadStart {
+                dest_dir: dest_dir.into(),
+                create_parents,
+                max_bytes,
+            },
+        ))?;
+        let mut buf = vec![0_u8; UPLOAD_CHUNK_BYTES];
+        loop {
+            let read_len = reader.read(&mut buf).map_err(GuestAgentError::Io)?;
+            if read_len == 0 {
+                break;
+            }
+            connection.send_frame(&Frame::new(
+                request_id,
+                Payload::ArchiveChunk {
+                    data: buf[..read_len].to_vec(),
+                },
+            ))?;
+        }
+        connection.send_frame(&Frame::new(request_id, Payload::ArchiveUploadEnd))?;
+        let response = connection.recv_frame()?;
+        if response.request_id != request_id {
+            return Err(GuestAgentError::Protocol(
+                "guest-agent archive_upload response request id mismatch".to_owned(),
+            ));
+        }
+        match response.payload {
+            Payload::ArchiveFinished {
+                total_bytes,
+                entries,
+            } => Ok(GuestArchiveStats {
+                total_bytes,
+                entries,
+            }),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to archive_upload".to_owned(),
+            )),
+        }
+    }
+
     fn connect(&self) -> Result<GuestAgentConnection, GuestAgentError> {
         #[cfg(unix)]
         {
@@ -5006,6 +5363,21 @@ pub struct GuestPathStat {
     pub is_file: bool,
     pub size_bytes: u64,
     pub mode: u32,
+}
+
+/// Signal delivery outcome returned by [`GuestAgentClient::signal_exec`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GuestExecSignalResult {
+    pub delivered: bool,
+    pub pid: Option<u32>,
+}
+
+/// Transfer statistics returned by [`GuestAgentClient::archive_upload`] and
+/// [`GuestAgentClient::archive_download`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GuestArchiveStats {
+    pub total_bytes: u64,
+    pub entries: u64,
 }
 
 /// Errors raised by the host-to-guest agent channel.

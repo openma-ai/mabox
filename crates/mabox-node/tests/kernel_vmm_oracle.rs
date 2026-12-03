@@ -1446,6 +1446,7 @@ fn vsock_egress_proxy_secret_injection_and_exfil_oracle() {
             blocked_hosts: vec!["blocked.allowed.test".to_owned()],
             allow_private_ips: true,
             rules: Vec::new(),
+            ..NetworkPolicy::default()
         },
         secrets: vec![SecretBinding {
             env_name: "OPENAI_API_KEY".to_owned(),

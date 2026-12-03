@@ -107,10 +107,51 @@ enum GuestBlkMode {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GuestNetDirective {
+    guest_cidr: String,
+    gateway: String,
+    dns_servers: Vec<String>,
+    mtu: u16,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct GuestBootDirectives {
     grow_root: bool,
     mounts: Vec<GuestBootMount>,
+    net: Option<GuestNetDirective>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_guest_net_directive(spec: &str) -> Option<GuestNetDirective> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let (guest_cidr, gateway, dns_csv, mtu_raw) = (parts[0], parts[1], parts[2], parts[3]);
+    let (ip_str, prefix_str) = guest_cidr.split_once('/')?;
+    let _: std::net::Ipv4Addr = ip_str.parse().ok()?;
+    let prefix: u8 = prefix_str.parse().ok()?;
+    if prefix == 0 || prefix > 32 {
+        return None;
+    }
+    let _: std::net::Ipv4Addr = gateway.parse().ok()?;
+    let mtu: u16 = mtu_raw.parse().ok()?;
+    if !(576..=9000).contains(&mtu) {
+        return None;
+    }
+    let mut dns_servers = Vec::new();
+    for entry in dns_csv.split(',').filter(|s| !s.is_empty()) {
+        let _: std::net::Ipv4Addr = entry.parse().ok()?;
+        dns_servers.push(entry.to_owned());
+    }
+    Some(GuestNetDirective {
+        guest_cidr: guest_cidr.to_owned(),
+        gateway: gateway.to_owned(),
+        dns_servers,
+        mtu,
+    })
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -119,6 +160,12 @@ fn parse_guest_boot_directives(cmdline: &str) -> GuestBootDirectives {
     for token in cmdline.split_whitespace() {
         if token == "mabox.grow_root=1" {
             out.grow_root = true;
+            continue;
+        }
+        if let Some(spec) = token.strip_prefix("mabox.net=") {
+            if let Some(net) = parse_guest_net_directive(spec) {
+                out.net = Some(net);
+            }
             continue;
         }
         if let Some(spec) = token.strip_prefix("mabox.mount=") {
@@ -264,6 +311,62 @@ fn mount_guest_blk_directive(idx: usize, device: &str, mount_path: &str, mode: G
 }
 
 #[cfg(target_os = "linux")]
+fn configure_guest_virtio_net(net: &GuestNetDirective) {
+    let ip_bin = ["/sbin/ip", "/usr/sbin/ip", "/bin/ip"]
+        .into_iter()
+        .find(|bin| Path::new(bin).is_file());
+    if let Some(bin) = ip_bin {
+        let mtu_str = net.mtu.to_string();
+        for args in [
+            vec!["link", "set", "dev", "eth0", "mtu", mtu_str.as_str(), "up"],
+            vec!["addr", "replace", net.guest_cidr.as_str(), "dev", "eth0"],
+            vec![
+                "route",
+                "replace",
+                "default",
+                "via",
+                net.gateway.as_str(),
+                "dev",
+                "eth0",
+            ],
+        ] {
+            match Command::new(bin)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+            {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    eprintln!(
+                        "mabox guest-agent PID 1 `{bin} {}` warning ({:?}): {}",
+                        args.join(" "),
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                Err(err) => {
+                    eprintln!("mabox guest-agent PID 1 `{bin}` spawn warning: {err}");
+                }
+            }
+        }
+    }
+    if !net.dns_servers.is_empty() {
+        let mut resolv = String::new();
+        for server in &net.dns_servers {
+            resolv.push_str("nameserver ");
+            resolv.push_str(server);
+            resolv.push('\n');
+        }
+        let _ = std::fs::create_dir_all("/etc");
+        if let Err(err) = std::fs::write("/etc/resolv.conf", resolv) {
+            eprintln!("mabox guest-agent PID 1 write /etc/resolv.conf warning: {err}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn apply_guest_boot_directives() {
     use nix::mount::MsFlags;
 
@@ -273,6 +376,9 @@ fn apply_guest_boot_directives() {
     let directives = parse_guest_boot_directives(&cmdline);
     if directives.grow_root {
         grow_root_ext4_online();
+    }
+    if let Some(net) = &directives.net {
+        configure_guest_virtio_net(net);
     }
     for (idx, item) in directives.mounts.iter().enumerate() {
         match item {
@@ -691,8 +797,8 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_GUEST_PROXY_ADDR, GuestBlkMode, GuestBootMount, parse_guest_boot_directives,
-        resolve_proxy_addr, should_run_pid1_bootstrap,
+        DEFAULT_GUEST_PROXY_ADDR, GuestBlkMode, GuestBootMount, GuestNetDirective,
+        parse_guest_boot_directives, resolve_proxy_addr, should_run_pid1_bootstrap,
     };
 
     #[test]
@@ -725,9 +831,28 @@ mod tests {
             mabox.mount=blk:/dev/vdc:/data:rw \
             mabox.mount=blk:/dev/vdd:/run/mabox-vaults:ro \
             mabox.vault=/run/mabox-vaults/s0:/run/secrets/api-key \
+            mabox.net=172.16.0.6/30:172.16.0.5:1.1.1.1,8.8.8.8:1500 \
             mabox.mount=invalid:relative:rw";
         let parsed = parse_guest_boot_directives(cmdline);
         assert!(parsed.grow_root);
+        assert_eq!(
+            parsed.net,
+            Some(GuestNetDirective {
+                guest_cidr: "172.16.0.6/30".into(),
+                gateway: "172.16.0.5".into(),
+                dns_servers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
+                mtu: 1500,
+            })
+        );
+        // Invalid mabox.net directives are safely ignored.
+        assert_eq!(
+            parse_guest_boot_directives("mabox.net=bad:gw:1.1.1.1:1500").net,
+            None
+        );
+        assert_eq!(
+            parse_guest_boot_directives("mabox.net=172.16.0.6/30:172.16.0.5:1.1.1.1:99999").net,
+            None
+        );
         assert_eq!(
             parsed.mounts,
             vec![

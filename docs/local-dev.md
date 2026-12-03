@@ -259,4 +259,21 @@ export MABOX_TLS_CLIENT_KEY_FILE=/etc/mabox/client.key
 mabox quotas
 ```
 
+## Optional `virtio-net`/TAP L3 Networking (`--network-mode tap`, `--net-rule`)
+
+Sandboxes default to air-gapped zero-NIC mode (HTTP/HTTPS via `mabox-proxy` over
+`virtio-vsock`). On Linux Firecracker workers with `MABOX_TAP_NETWORKING=true`,
+opt individual sandboxes into raw L3 TCP/UDP networking with native `nftables`
+CIDR/port firewalling and anti-SSRF blocking:
+
+```bash
+# Allow git-over-SSH to GitHub CIDR + DNS while blocking all other L3 egress and private/IMDS IPs
+mabox create --id ssh-agent \
+  --network-mode tap \
+  --net-rule egress:allow:140.82.112.0/20:tcp:22 \
+  --net-rule egress:allow:1.1.1.1/32:udp:53 \
+  --allow-host api.github.com \
+  --secret GITHUB_TOKEN=env://GITHUB_TOKEN@api.github.com
+```
+
 

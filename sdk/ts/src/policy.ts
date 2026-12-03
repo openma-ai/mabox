@@ -1,5 +1,6 @@
 export type NetworkAction = "Allow" | "Deny";
 export type NetworkDirection = "Ingress" | "Egress";
+export type NetworkMode = "airgapped" | "tap";
 
 export interface NetworkRule {
   direction: NetworkDirection;
@@ -17,6 +18,7 @@ export interface NetworkPolicyWire {
   allowed_hosts?: string[];
   blocked_hosts?: string[];
   allow_private_ips?: boolean;
+  mode?: NetworkMode;
 }
 
 export interface SecretBindingWire {
@@ -132,6 +134,55 @@ export function allowAllNetwork(options?: {
     default_ingress: "Deny",
     default_egress: "Allow",
     rules: [],
+    ...(options?.blockedHosts?.length ? { blocked_hosts: [...options.blockedHosts] } : {}),
+    ...(options?.allowPrivateIps ? { allow_private_ips: true } : {}),
+  };
+}
+
+/** Builds a validated L3 CIDR firewall rule for built-in `virtio-net`/TAP networking. */
+export function netRule(input: {
+  direction?: NetworkDirection;
+  action?: NetworkAction;
+  cidr: string;
+  protocol?: "tcp" | "udp" | "icmp" | "icmpv6" | "any";
+  port?: number;
+  portStart?: number;
+  portEnd?: number;
+}): NetworkRule {
+  const portStart = input.port ?? input.portStart ?? 0;
+  const portEnd = input.port ?? input.portEnd ?? portStart;
+  return {
+    direction: input.direction ?? "Egress",
+    action: input.action ?? "Allow",
+    cidr: input.cidr,
+    port_start: portStart,
+    port_end: portEnd,
+    protocol: input.protocol ?? "any",
+  };
+}
+
+/**
+ * Enables built-in Firecracker `virtio-net`/TAP L3 networking with native
+ * `nftables` CIDR/port firewalling and anti-SSRF private-IP protection.
+ * Can be combined with `allowedHosts`/`blockedHosts` and `secrets` to run L7
+ * `mabox-proxy` TLS MITM secret injection concurrently.
+ */
+export function tapNetwork(options?: {
+  defaultEgress?: NetworkAction;
+  defaultIngress?: NetworkAction;
+  rules?: readonly NetworkRule[];
+  allowedHosts?: readonly string[];
+  blockedHosts?: readonly string[];
+  allowPrivateIps?: boolean;
+}): NetworkPolicyWire {
+  const rules = options?.rules ? [...options.rules] : [];
+  const defaultEgress = options?.defaultEgress ?? (rules.length > 0 ? "Deny" : "Allow");
+  return {
+    default_ingress: options?.defaultIngress ?? "Deny",
+    default_egress: defaultEgress,
+    mode: "tap",
+    rules,
+    ...(options?.allowedHosts?.length ? { allowed_hosts: [...options.allowedHosts] } : {}),
     ...(options?.blockedHosts?.length ? { blocked_hosts: [...options.blockedHosts] } : {}),
     ...(options?.allowPrivateIps ? { allow_private_ips: true } : {}),
   };

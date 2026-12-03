@@ -27,11 +27,13 @@ use crate::{
     DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
     ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeApplyRequest,
     NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
-    NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, OperationKind, OperationPhase,
-    OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
-    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceConfig,
-    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord,
-    SandboxStateWire, SchedulerStrategy, StoreError, build_postgres_tls, unix_now_ms,
+    NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch,
+    OperationKind, OperationPhase, OperationRef, PersistedExecRequest, PersistedExecResult,
+    PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec,
+    PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey,
+    SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
+    TemplateBuildEvent, TemplateRecord, apply_template_build_event, build_postgres_tls,
+    normalize_pool_id, unix_now_ms, validate_template_id,
 };
 
 const DEFAULT_MAX_POOL_CONNECTIONS: usize = 32;
@@ -169,7 +171,20 @@ CREATE UNLOGGED TABLE IF NOT EXISTS mabox_edges (\
     last_heartbeat_unix_ms BIGINT NOT NULL\
 ) WITH (fillfactor = 50);\
 CREATE INDEX IF NOT EXISTS idx_mabox_edges_pool_hb \
-    ON mabox_edges (pool, last_heartbeat_unix_ms DESC);";
+    ON mabox_edges (pool, last_heartbeat_unix_ms DESC);\
+CREATE TABLE IF NOT EXISTS mabox_templates (\
+    tenant_id TEXT NOT NULL,\
+    template_id TEXT NOT NULL,\
+    alias TEXT,\
+    pool TEXT NOT NULL DEFAULT 'default',\
+    status TEXT NOT NULL,\
+    version BIGINT NOT NULL,\
+    payload JSONB COMPRESSION lz4 NOT NULL,\
+    updated_unix_ms BIGINT NOT NULL,\
+    PRIMARY KEY (tenant_id, template_id)\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_templates_pool_status \
+    ON mabox_templates (pool, status);";
 
 /// Registered pool-local `mabox-edge-proxy` instance stored in `mabox_edges`
 /// (or in-memory lock-free registry on non-PostgreSQL backends).
@@ -1475,8 +1490,34 @@ impl NormalizedPostgresStore {
         idempotency_key: &IdempotencyKey,
         now_unix_ms: u64,
     ) -> Result<OperationRef, ControlError> {
+        self.fork_with_policy_async(source, child, idempotency_key, now_unix_ms, None)
+            .await
+    }
+
+    /// Async lock-free `fork` with optional runtime [`SandboxPolicy`] override.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing source/checkpoint, conflict, invalid
+    /// policy override, or PostgreSQL error.
+    pub async fn fork_with_policy_async(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&SandboxPolicy>,
+    ) -> Result<OperationRef, ControlError> {
         let client = self.get_client().await?;
-        normalized_ops::op_fork(&client, source, child, idempotency_key, now_unix_ms).await
+        normalized_ops::op_fork_with_policy(
+            &client,
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+        )
+        .await
     }
 
     /// Async lock-free `get` returning a public [`SandboxRecord`].
@@ -1670,6 +1711,252 @@ impl NormalizedPostgresStore {
         min_heartbeat_unix_ms: u64,
     ) -> Result<Vec<PersistedEdge>, StoreError> {
         self.block_on(self.list_healthy_edges_async(pool, min_heartbeat_unix_ms))
+    }
+
+    /// Upserts a durable dynamic template record in `mabox_templates`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or PostgreSQL error.
+    pub async fn upsert_template_async(
+        &self,
+        record: &TemplateRecord,
+    ) -> Result<TemplateRecord, ControlError> {
+        validate_template_id(&record.template_id)?;
+        if let Some(alias) = &record.alias {
+            validate_template_id(alias)?;
+        }
+        record.spec.validate()?;
+        let client = self.get_client().await?;
+        let pool = record.pool().to_owned();
+        let status = record.status.as_str();
+        let version = u64_to_i64(record.version, "template.version")?;
+        let updated = u64_to_i64(record.updated_unix_ms, "template.updated_unix_ms")?;
+        let stmt = client
+            .prepare_cached(
+                "INSERT INTO mabox_templates \
+                 (tenant_id, template_id, alias, pool, status, version, payload, updated_unix_ms) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                 ON CONFLICT (tenant_id, template_id) DO UPDATE SET \
+                   alias = EXCLUDED.alias, \
+                   pool = EXCLUDED.pool, \
+                   status = EXCLUDED.status, \
+                   version = EXCLUDED.version, \
+                   payload = EXCLUDED.payload, \
+                   updated_unix_ms = EXCLUDED.updated_unix_ms",
+            )
+            .await
+            .map_err(backend_err)?;
+        client
+            .execute(
+                &stmt,
+                &[
+                    &record.tenant,
+                    &record.template_id,
+                    &record.alias,
+                    &pool,
+                    &status,
+                    &version,
+                    &Json(record),
+                    &updated,
+                ],
+            )
+            .await
+            .map_err(backend_err)?;
+        Ok(record.clone())
+    }
+
+    /// Looks up a template by `(tenant, template_id_or_alias)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on PostgreSQL error.
+    pub async fn get_template_async(
+        &self,
+        tenant: &str,
+        id_or_alias: &str,
+    ) -> Result<Option<TemplateRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT payload FROM mabox_templates \
+                 WHERE tenant_id = $1 AND (template_id = $2 OR alias = $2) \
+                 ORDER BY CASE WHEN template_id = $2 THEN 0 ELSE 1 END \
+                 LIMIT 1",
+            )
+            .await
+            .map_err(backend_err)?;
+        let row = client
+            .query_opt(&stmt, &[&tenant, &id_or_alias])
+            .await
+            .map_err(backend_err)?;
+        match row {
+            Some(r) => {
+                let payload: Json<TemplateRecord> = r.try_get(0).map_err(backend_err)?;
+                Ok(Some(payload.0))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists durable templates, optionally filtered by tenant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on PostgreSQL error.
+    pub async fn list_templates_async(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<TemplateRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let rows = if let Some(t) = tenant {
+            let stmt = client
+                .prepare_cached(
+                    "SELECT payload FROM mabox_templates \
+                     WHERE tenant_id = $1 \
+                     ORDER BY tenant_id ASC, template_id ASC",
+                )
+                .await
+                .map_err(backend_err)?;
+            client.query(&stmt, &[&t]).await.map_err(backend_err)?
+        } else {
+            let stmt = client
+                .prepare_cached(
+                    "SELECT payload FROM mabox_templates \
+                     ORDER BY tenant_id ASC, template_id ASC",
+                )
+                .await
+                .map_err(backend_err)?;
+            client.query(&stmt, &[]).await.map_err(backend_err)?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let payload: Json<TemplateRecord> = row.try_get(0).map_err(backend_err)?;
+            out.push(payload.0);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a template by `(tenant, template_id_or_alias)` and returns the
+    /// removed record when present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on PostgreSQL error.
+    pub async fn delete_template_async(
+        &self,
+        tenant: &str,
+        id_or_alias: &str,
+    ) -> Result<Option<TemplateRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "DELETE FROM mabox_templates \
+                 WHERE tenant_id = $1 AND (template_id = $2 OR alias = $2) \
+                 RETURNING payload",
+            )
+            .await
+            .map_err(backend_err)?;
+        let row = client
+            .query_opt(&stmt, &[&tenant, &id_or_alias])
+            .await
+            .map_err(backend_err)?;
+        match row {
+            Some(r) => {
+                let payload: Json<TemplateRecord> = r.try_get(0).map_err(backend_err)?;
+                Ok(Some(payload.0))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Atomically claims up to `max_claims` `Pending` template builds in `pool`
+    /// using `SKIP LOCKED` so concurrent workers never claim the same build.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on PostgreSQL error.
+    pub async fn claim_pending_template_builds_async(
+        &self,
+        node_id: &str,
+        pool: &str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> Result<Vec<NodeTemplateBuildDispatch>, ControlError> {
+        if max_claims == 0 {
+            return Ok(Vec::new());
+        }
+        let client = self.get_client().await?;
+        let target_pool = normalize_pool_id(pool);
+        let limit = i64::try_from(max_claims).unwrap_or(16);
+        let now_i64 = u64_to_i64(now_unix_ms, "template.updated_unix_ms")?;
+        let stmt = client
+            .prepare_cached(
+                "WITH picked AS ( \
+                     SELECT tenant_id, template_id \
+                     FROM mabox_templates \
+                     WHERE pool = $1 AND status = 'pending' \
+                     ORDER BY updated_unix_ms ASC \
+                     LIMIT $2 \
+                     FOR UPDATE SKIP LOCKED \
+                 ) \
+                 UPDATE mabox_templates t \
+                 SET status = 'building', \
+                     updated_unix_ms = $3, \
+                     payload = jsonb_set( \
+                         jsonb_set( \
+                             jsonb_set(t.payload, '{status}', '\"building\"'::jsonb, true), \
+                             '{assigned_builder_node}', to_jsonb($4::text), true \
+                         ), \
+                         '{updated_unix_ms}', to_jsonb($3::bigint), true \
+                     ) \
+                 FROM picked p \
+                 WHERE t.tenant_id = p.tenant_id AND t.template_id = p.template_id \
+                 RETURNING t.payload",
+            )
+            .await
+            .map_err(backend_err)?;
+        let rows = client
+            .query(&stmt, &[&target_pool, &limit, &now_i64, &node_id])
+            .await
+            .map_err(backend_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let payload: Json<TemplateRecord> = row.try_get(0).map_err(backend_err)?;
+            let record = payload.0;
+            out.push(NodeTemplateBuildDispatch {
+                tenant: record.tenant,
+                template_id: record.template_id,
+                version: record.version,
+                spec: record.spec,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Applies a worker [`TemplateBuildEvent`] onto `mabox_templates`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing or on PostgreSQL error.
+    pub async fn apply_template_build_event_async(
+        &self,
+        event: &TemplateBuildEvent,
+    ) -> Result<TemplateRecord, ControlError> {
+        let Some(mut record) = self
+            .get_template_async(&event.tenant, &event.template_id)
+            .await?
+        else {
+            return Err(ControlError::InvalidSpec(format!(
+                "template {}/{} not found",
+                event.tenant, event.template_id
+            )));
+        };
+        if apply_template_build_event(&mut record, event) {
+            self.upsert_template_async(&record).await
+        } else {
+            Ok(record)
+        }
     }
 
     /// Async lock-free `reconcile_autopause`.
@@ -2347,6 +2634,16 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         None => crate::autoscaler::PersistedAutoscalerState::default(),
     };
 
+    let templates = query_all(
+        tx,
+        "SELECT payload FROM mabox_templates ORDER BY tenant_id ASC, template_id ASC",
+        |row| {
+            let payload: Json<TemplateRecord> = row.try_get(0).map_err(backend_err)?;
+            Ok(payload.0)
+        },
+    )
+    .await?;
+
     Ok(ControlState {
         version,
         store_revision: meta_rev.max(rev_seq),
@@ -2358,6 +2655,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         exec_results,
         audit_events,
         autoscaler,
+        templates,
         next_sequence: meta_seq.max(ctrl_seq),
     })
 }

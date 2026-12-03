@@ -23,7 +23,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mabox_control::{MountKind, MountWriteMode, NetworkAction, SandboxPolicy};
+use mabox_control::{
+    GoldenSnapshotRef, MountKind, MountWriteMode, NetworkAction, SandboxPolicy,
+    TemplateOciMetadata, TemplateSpec,
+};
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_proxy::{
     AuditCallback, EgressProxyPolicy, EgressProxyServer, ProxyAuditEvent, ProxyDecision,
@@ -34,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CheckpointRef, ExecRequest, GuestExecResult, RuntimeControl, SandboxTelemetrySnapshot,
-    default_local_artifacts_dir,
+    TemplateBuildOutcome, default_local_artifacts_dir, template_builder,
 };
 
 const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -300,6 +303,105 @@ impl LinuxNamespaceRuntime {
             let _ = fs::remove_file(&pid_path);
         }
         Ok(cleaned)
+    }
+
+    /// Builds a dynamic OCI template directly into a Linux namespace rootfs
+    /// directory (zero Docker / zero `mke2fs` required) and optionally snapshots
+    /// it after executing `spec.steps`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] if OCI pull, step execution, or snapshot fails.
+    pub fn build_template(
+        &mut self,
+        _tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+    ) -> Result<TemplateBuildOutcome, LinuxNamespaceError> {
+        let mut logs = Vec::new();
+        let tmpl_dir = self
+            .config
+            .work_dir
+            .join("templates")
+            .join(format!("{template_id}-v{version}"));
+        let _ = fs::remove_dir_all(&tmpl_dir);
+        fs::create_dir_all(&tmpl_dir).map_err(LinuxNamespaceError::Io)?;
+
+        let mut resolved_oci_digest = None;
+        let mut oci_metadata = TemplateOciMetadata::default();
+        let rootfs_dir = if template_builder::is_oci_base_image(&spec.base_image) {
+            let cache_dir = self.config.work_dir.join("oci-cache");
+            let built = template_builder::prepare_oci_rootfs_blocking(
+                spec,
+                &tmpl_dir,
+                Some(cache_dir),
+                false,
+            )
+            .map_err(LinuxNamespaceError::CommandFailed)?;
+            resolved_oci_digest = Some(built.resolved_manifest_digest.clone());
+            oci_metadata = template_builder::oci_config_to_metadata(&built.config);
+            logs.push(format!(
+                "linux-ns: unpacked OCI image {} ({} layers)",
+                spec.base_image, built.unpack_report.layers_applied
+            ));
+            built.rootfs_dir
+        } else if Path::new(&spec.base_image).is_dir() {
+            PathBuf::from(&spec.base_image)
+        } else {
+            self.config.default_rootfs_dir.clone()
+        };
+
+        let bake_sandbox_name = format!("tmpl-{}-v{version}", template_id.replace('.', "-"));
+        let bake_id = SandboxId::new(bake_sandbox_name.clone())
+            .map_err(|e| LinuxNamespaceError::CommandFailed(e.to_string()))?;
+        let checkpoint_id = format!("golden-v{version}");
+        let checkpoint_ref = CheckpointRef::new(checkpoint_id.clone());
+        let build_spec = SandboxSpec {
+            image_ref: rootfs_dir.display().to_string(),
+            vcpu_count: spec.vcpu_count,
+            memory_mib: spec.memory_mib,
+            hard_ttl: Some(Duration::from_secs(3600)),
+            lease_ttl: Some(Duration::from_secs(600)),
+            renewal_window: Duration::from_secs(30),
+        };
+        let build_policy = template_builder::build_isolated_build_policy(spec, None);
+        self.launch_with_policy(&bake_id, &build_spec, &build_policy)?;
+        let run_res: Result<GoldenSnapshotRef, LinuxNamespaceError> = (|| {
+            let mut req_id = 1_u64;
+            template_builder::run_build_steps_on_runtime(
+                self,
+                &bake_id,
+                &spec.steps,
+                &mut oci_metadata,
+                &mut req_id,
+                &mut logs,
+            )
+            .map_err(LinuxNamespaceError::CommandFailed)?;
+            self.pause(&bake_id)?;
+            self.snapshot(&bake_id, &checkpoint_ref)?;
+            Ok(GoldenSnapshotRef {
+                source_sandbox: bake_sandbox_name.clone(),
+                checkpoint_id: checkpoint_id.clone(),
+            })
+        })();
+        let destroy_res = self.destroy(&bake_id);
+        let golden = run_res?;
+        destroy_res?;
+
+        let cache_seed = resolved_oci_digest
+            .as_deref()
+            .unwrap_or(spec.base_image.as_str());
+        let cache_key = template_builder::compute_template_cache_key(cache_seed, &spec.steps);
+        Ok(TemplateBuildOutcome {
+            resolved_oci_digest,
+            rootfs_digest: None,
+            golden_snapshot: Some(golden),
+            init_path: None,
+            oci_metadata,
+            cache_key: Some(cache_key),
+            logs,
+        })
     }
 
     fn resolve_base_rootfs(&self, spec: &SandboxSpec) -> Result<PathBuf, LinuxNamespaceError> {
@@ -635,10 +737,18 @@ impl RuntimeControl for LinuxNamespaceRuntime {
         spec: &SandboxSpec,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
+        if let Some(golden) = &policy.template_snapshot {
+            let cp_dir = self.checkpoint_dir(&golden.source_sandbox, &golden.checkpoint_id);
+            if cp_dir.join("checkpoint.json").is_file() {
+                let cp_ref = CheckpointRef::new(golden.checkpoint_id.clone());
+                return self.restore_internal(id, &golden.source_sandbox, &cp_ref, Some(policy));
+            }
+        }
         let base_rootfs = self.resolve_base_rootfs(spec)?;
         self.launch_from_rootfs(id, spec, policy, &base_rootfs, true)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn exec(
         &mut self,
         id: &SandboxId,
@@ -671,7 +781,11 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             cmd.arg("--net");
         }
         cmd.arg(format!("--root={}", sandbox.rootfs_dir.display()));
-        if let Some(cwd) = &request.cwd {
+        if let Some(cwd) = request
+            .cwd
+            .as_deref()
+            .or(sandbox.policy.template_workdir.as_deref())
+        {
             cmd.arg(format!("--wd={cwd}"));
         }
         cmd.arg("--").arg(&request.program).args(&request.args);
@@ -681,6 +795,9 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         );
         cmd.env("HOME", "/root");
+        for (k, v) in &sandbox.policy.template_env {
+            cmd.env(k, v);
+        }
         for (k, v) in &sandbox.proxy_env {
             cmd.env(k, v);
         }

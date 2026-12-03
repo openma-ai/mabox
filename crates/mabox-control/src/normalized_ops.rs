@@ -29,7 +29,7 @@ use crate::{
     NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId, Operation, OperationKind,
     OperationPhase, OperationRef, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats,
     SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError,
-    command_is_valid_for_state, requested_audit_action, unix_now_ms,
+    command_is_valid_for_state, is_default_pool_id, requested_audit_action, unix_now_ms,
 };
 
 fn is_unique_violation(error: &tokio_postgres::Error, constraint: &str) -> bool {
@@ -1442,6 +1442,73 @@ pub(crate) async fn op_apply_node_exec_result(
     }
 
     Err(ControlError::Store(StoreError::Conflict))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn op_fork_with_policy(
+    client: &Client,
+    source: &SandboxKey,
+    child: &SandboxKey,
+    idempotency_key: &IdempotencyKey,
+    now_unix_ms: u64,
+    policy_override: Option<&SandboxPolicy>,
+) -> Result<OperationRef, ControlError> {
+    if let Some(override_policy) = policy_override {
+        let mut normalized = override_policy.clone();
+        normalized.validate()?;
+        normalized.ensure_secret_placeholders();
+        // Run standard fork, then atomically replace policy on the newly created child row
+        // before it is assigned to any node.
+        let mut op_ref = op_fork(client, source, child, idempotency_key, now_unix_ms).await?;
+        if !op_ref.replayed {
+            if normalized.pool.trim().is_empty() || is_default_pool_id(&normalized.pool) {
+                normalized.pool.clone_from(&op_ref.sandbox.policy.pool);
+            }
+            let ap_enabled = normalized.autopause.enabled;
+            let ap_idle = u64_to_i64(normalized.autopause.idle_ttl_ms, "autopause_idle_ttl_ms")?;
+            let ap_grace = u64_to_i64(
+                normalized.autopause.grace_period_ms,
+                "autopause_grace_period_ms",
+            )?;
+            let ap_due = if normalized.autopause.enabled {
+                now_unix_ms
+                    .checked_add(normalized.autopause.idle_ttl_ms)
+                    .and_then(|v| i64::try_from(v).ok())
+            } else {
+                None
+            };
+            let stmt = client
+                .prepare_cached(
+                    "UPDATE mabox_sandboxes \
+                     SET policy = $3, \
+                         autopause_enabled = $4, \
+                         autopause_idle_ttl_ms = $5, \
+                         autopause_grace_period_ms = $6, \
+                         autopause_due_at_unix_ms = $7 \
+                     WHERE tenant_id = $1 AND sandbox_id = $2",
+                )
+                .await
+                .map_err(backend_err)?;
+            client
+                .execute(
+                    &stmt,
+                    &[
+                        &child.tenant,
+                        &child.sandbox.as_str(),
+                        &Json(&normalized),
+                        &ap_enabled,
+                        &ap_idle,
+                        &ap_grace,
+                        &ap_due,
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+            op_ref.sandbox.policy = normalized;
+        }
+        return Ok(op_ref);
+    }
+    op_fork(client, source, child, idempotency_key, now_unix_ms).await
 }
 
 #[allow(clippy::too_many_lines)]

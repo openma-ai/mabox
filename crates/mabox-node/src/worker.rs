@@ -20,7 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
     NodeApplyRequest, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch,
-    NodeExecRequest, NodeExecResult, ProfileCatalog, SandboxStateWire, normalize_pool_id,
+    NodeExecRequest, NodeExecResult, NodeTemplateBuildDispatch, ProfileCatalog, SandboxStateWire,
+    TemplateBuildEvent, TemplateStatus, normalize_pool_id,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_proxy::ingress_tunnel::{SandboxIngressTarget, WorkerIngressRegistry};
@@ -64,6 +65,7 @@ pub struct WorkerPollResponse {
     pub commands: Vec<NodeDispatch>,
     pub execs: Vec<NodeExecDispatch>,
     pub edge_tunnel_addrs: Vec<String>,
+    pub template_builds: Vec<NodeTemplateBuildDispatch>,
 }
 
 /// Summary produced when [`run_sharded_worker`] drains active sandboxes on shutdown.
@@ -102,6 +104,14 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
         sandbox: String,
         result: NodeExecResult,
     ) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Reports a template build progress or completion event.
+    fn post_template_event(
+        &self,
+        _event: TemplateBuildEvent,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
 
     /// Optional lock-free in-process wakeup handle signaled whenever new work
     /// is queued for `node_id`.
@@ -159,6 +169,7 @@ impl fmt::Debug for ShardedWorkerConfig {
 }
 
 struct WorkerShared<T> {
+    node_id: String,
     transport: T,
     shards: Arc<Vec<NodeShard>>,
     lifecycle_sem: Arc<Semaphore>,
@@ -177,6 +188,7 @@ struct WorkerShared<T> {
 impl<T: Clone> Clone for WorkerShared<T> {
     fn clone(&self) -> Self {
         Self {
+            node_id: self.node_id.clone(),
             transport: self.transport.clone(),
             shards: Arc::clone(&self.shards),
             lifecycle_sem: Arc::clone(&self.lifecycle_sem),
@@ -299,6 +311,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     mut ready_tx: Option<oneshot::Sender<()>>,
 ) -> WorkerDrainReport {
     let shared = WorkerShared {
+        node_id: config.node_id.clone(),
         transport: transport.clone(),
         shards: Arc::clone(&shards),
         lifecycle_sem: Arc::new(Semaphore::new(config.lifecycle_concurrency.max(1))),
@@ -603,7 +616,125 @@ fn dispatch_batch<T: ControlTransport>(
         });
     }
 
+    for build in response.template_builds {
+        let op_id = format!(
+            "template-build:{}:{}:v{}",
+            build.tenant, build.template_id, build.version
+        );
+        let inserted = shared
+            .in_flight
+            .lock()
+            .is_ok_and(|mut guard| guard.insert(op_id.clone()));
+        if !inserted {
+            continue;
+        }
+        dispatched_new += 1;
+        let ctx = shared.clone();
+        tokio::spawn(async move {
+            execute_template_build_dispatch(ctx, build, op_id).await;
+        });
+    }
+
     dispatched_new
+}
+
+async fn execute_template_build_dispatch<T: ControlTransport>(
+    ctx: WorkerShared<T>,
+    build: NodeTemplateBuildDispatch,
+    op_id: String,
+) {
+    let shard_idx = worker_shard_index(&build.template_id, ctx.shards.len());
+    let shard = Arc::clone(&ctx.shards[shard_idx]);
+    let tenant = build.tenant.clone();
+    let template_id = build.template_id.clone();
+    let version = build.version;
+    let spec = build.spec.clone();
+    let node_id = ctx.node_id.clone();
+
+    let started_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let _ = ctx
+        .transport
+        .post_template_event(TemplateBuildEvent {
+            tenant: tenant.clone(),
+            template_id: template_id.clone(),
+            version,
+            node_id: node_id.clone(),
+            status: TemplateStatus::Building,
+            resolved_oci_digest: None,
+            rootfs_digest: None,
+            golden_snapshot: None,
+            init_path: None,
+            oci_metadata: None,
+            cache_key: None,
+            logs: vec![format!("worker {node_id} started template build")],
+            error: None,
+            at_unix_ms: started_ms,
+        })
+        .await;
+
+    let build_res = match ctx.lifecycle_sem.clone().acquire_owned().await {
+        Ok(_permit) => tokio::task::spawn_blocking(move || {
+            let mut guard = shard.blocking_lock();
+            guard
+                .agent
+                .runtime_mut()
+                .build_template(&tenant, &template_id, version, &spec)
+        })
+        .await
+        .map_err(|e| format!("template build task panicked: {e}"))
+        .and_then(|res| res.map_err(|e| e.to_string())),
+        Err(_) => Err("worker shutdown while awaiting template build permit".to_owned()),
+    };
+
+    let at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let event = match build_res {
+        Ok(outcome) => TemplateBuildEvent {
+            tenant: build.tenant,
+            template_id: build.template_id,
+            version,
+            node_id,
+            status: TemplateStatus::Ready,
+            resolved_oci_digest: outcome.resolved_oci_digest,
+            rootfs_digest: outcome.rootfs_digest,
+            golden_snapshot: outcome.golden_snapshot,
+            init_path: outcome.init_path,
+            oci_metadata: Some(outcome.oci_metadata),
+            cache_key: outcome.cache_key,
+            logs: outcome.logs,
+            error: None,
+            at_unix_ms,
+        },
+        Err(error) => TemplateBuildEvent {
+            tenant: build.tenant,
+            template_id: build.template_id,
+            version,
+            node_id,
+            status: TemplateStatus::Failed,
+            resolved_oci_digest: None,
+            rootfs_digest: None,
+            golden_snapshot: None,
+            init_path: None,
+            oci_metadata: None,
+            cache_key: None,
+            logs: Vec::new(),
+            error: Some(error),
+            at_unix_ms,
+        },
+    };
+    if let Err(err) = ctx.transport.post_template_event(event).await {
+        eprintln!(
+            "{} failed to report template build event {op_id}: {err}",
+            ctx.log_prefix
+        );
+    }
+    if let Ok(mut guard) = ctx.in_flight.lock() {
+        guard.remove(&op_id);
+    }
+    ctx.op_done_notify.notify_one();
 }
 
 fn validate_apply_spec(
@@ -623,13 +754,16 @@ fn validate_apply_spec(
         .as_deref()
         .and_then(|name| profiles.get(name))
         .and_then(|profile| profile.rootfs_ref.as_deref());
+    let allowed_template_cas = request.spec.policy.template.is_some()
+        && mabox_storage::parse_cas_ref(&spec.image_ref).is_some_and(|r| r.is_ok());
     if spec.image_ref == cloud_artifact_rootfs
         || profile_rootfs.is_some_and(|allowed| spec.image_ref == allowed)
+        || allowed_template_cas
     {
         return Ok(spec);
     }
     Err(format!(
-        "cloud-only worker accepts only controlled artifact rootfs {cloud_artifact_rootfs} or an allowlisted profile rootfs"
+        "cloud-only worker accepts only controlled artifact rootfs {cloud_artifact_rootfs}, an allowlisted profile rootfs, or a Ready template CAS rootfs"
     ))
 }
 
@@ -948,7 +1082,8 @@ mod tests {
     use mabox_control::{
         DEFAULT_POOL_ID, ExecRequest as ControlExecRequest, NodeApplyRequest, NodeCommand,
         NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
-        NodeExecResult, NodeSpec, ProfileCatalog, SandboxPolicy, SandboxStateWire,
+        NodeExecResult, NodeSpec, NodeTemplateBuildDispatch, ProfileCatalog, SandboxPolicy,
+        SandboxStateWire, TemplateBuildEvent, TemplateSpec, TemplateStatus,
     };
     use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 
@@ -966,6 +1101,7 @@ mod tests {
         pending: Arc<StdMutex<WorkerPollResponse>>,
         events: Arc<StdMutex<Vec<NodeEvent>>>,
         exec_results: Arc<StdMutex<Vec<NodeExecResult>>>,
+        template_events: Arc<StdMutex<Vec<TemplateBuildEvent>>>,
         notify: Arc<Notify>,
         done_notify: Arc<Notify>,
     }
@@ -1001,6 +1137,18 @@ mod tests {
                 .lock()
                 .expect("lock exec results")
                 .push(result);
+            self.done_notify.notify_waiters();
+            std::future::ready(Ok(()))
+        }
+
+        fn post_template_event(
+            &self,
+            event: TemplateBuildEvent,
+        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            self.template_events
+                .lock()
+                .expect("lock template events")
+                .push(event);
             self.done_notify.notify_waiters();
             std::future::ready(Ok(()))
         }
@@ -1152,5 +1300,118 @@ mod tests {
         assert_eq!(drain.destroyed, 1);
         assert_eq!(drain.failed, 0);
         assert!(worker_shard_index("sb-worker-1", 64) < 64);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn unified_sharded_worker_executes_template_build_and_reports_ready() {
+        let transport = MockTransport::default();
+        let shards: Arc<Vec<NodeShard>> = Arc::new(
+            (0..2)
+                .map(|_| {
+                    Arc::new(AsyncMutex::new(LoopbackNode::new(NodeAgent::new(
+                        ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+                            InMemoryRuntimeConfig {
+                                capacity_vcpus: 8,
+                                capacity_memory_mib: 4096,
+                                fail_every: None,
+                            },
+                        ))),
+                    ))))
+                })
+                .collect(),
+        );
+        let config = ShardedWorkerConfig {
+            node_id: "builder-node-1".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(8),
+            explicit_memory_mib: Some(4096),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 4,
+            long_poll_ms: Some(100),
+            idle_poll_initial: Duration::from_millis(20),
+            idle_poll_max: Duration::from_millis(100),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-builder",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("builder worker registered");
+
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.template_builds.push(NodeTemplateBuildDispatch {
+                tenant: "acme".to_owned(),
+                template_id: "py-inmem".to_owned(),
+                version: 1,
+                spec: TemplateSpec {
+                    base_image: "python:3.12-slim".to_owned(),
+                    steps: Vec::new(),
+                    vcpu_count: 1,
+                    memory_mib: 512,
+                    disk_size_mib: None,
+                    arch: "amd64".to_owned(),
+                    pool: DEFAULT_POOL_ID.to_owned(),
+                    build_network_allowed_hosts: vec!["pypi.org".to_owned()],
+                    registry_auth_ref: None,
+                    bake_snapshot: true,
+                    profile: None,
+                },
+            });
+        }
+        transport.notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if transport
+                    .template_events
+                    .lock()
+                    .expect("template_events")
+                    .iter()
+                    .any(|e| e.status == TemplateStatus::Ready)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("template Ready event delivered");
+
+        {
+            let events = transport.template_events.lock().expect("template_events");
+            assert!(events.iter().any(|e| e.status == TemplateStatus::Building));
+            let ready = events
+                .iter()
+                .find(|e| e.status == TemplateStatus::Ready)
+                .expect("ready event");
+            assert_eq!(ready.template_id, "py-inmem");
+            assert!(ready.rootfs_digest.is_some());
+            assert_eq!(ready.init_path.as_deref(), Some("/sbin/mabox-init"));
+            assert!(ready.cache_key.is_some());
+        }
+
+        let _ = shutdown_tx.send(true);
+        let drain = worker_handle.await.expect("worker stopped cleanly");
+        assert_eq!(drain.failed, 0);
     }
 }

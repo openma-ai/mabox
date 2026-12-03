@@ -129,6 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "serve-tcp" => serve_tcp()?,
         "serve-control" => serve_control()?,
         "bake-golden" => bake_golden()?,
+        "build-template" => build_template_cli()?,
         "-h" | "--help" | "help" => print_help(),
         other => {
             eprintln!("unknown command: {other}");
@@ -306,6 +307,7 @@ impl ControlTransport for HttpControlTransport {
                     commands: resp.commands,
                     execs: resp.execs,
                     edge_tunnel_addrs: resp.edge_tunnel_addrs,
+                    template_builds: resp.template_builds,
                 })
                 .map_err(|error| error.to_string())
         })
@@ -344,6 +346,17 @@ impl ControlTransport for HttpControlTransport {
             registration_token: self.registration_token.clone(),
         };
         self.post_event_json("/v1/exec/event", body).await
+    }
+
+    async fn post_template_event(
+        &self,
+        event: mabox_control::TemplateBuildEvent,
+    ) -> Result<(), String> {
+        let body = TemplateBuildEventRequest {
+            event,
+            registration_token: self.registration_token.clone(),
+        };
+        self.post_event_json("/v1/templates/event", body).await
     }
 }
 
@@ -1024,6 +1037,16 @@ struct NodePollResponse {
     execs: Vec<mabox_control::NodeExecDispatch>,
     #[serde(default)]
     edge_tunnel_addrs: Vec<String>,
+    #[serde(default)]
+    template_builds: Vec<mabox_control::NodeTemplateBuildDispatch>,
+}
+
+#[derive(Debug, Serialize)]
+struct TemplateBuildEventRequest {
+    #[serde(flatten)]
+    event: mabox_control::TemplateBuildEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_token: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2007,7 +2030,11 @@ fn validated_spec(
         .as_deref()
         .and_then(|name| profiles.get(name))
         .and_then(|profile| profile.rootfs_ref.as_deref());
-    validate_cloud_image_ref(&spec.image_ref, cloud_only, profile_rootfs)?;
+    let allowed_template_cas = request.spec.policy.template.is_some()
+        && mabox_storage::parse_cas_ref(&spec.image_ref).is_some_and(|r| r.is_ok());
+    if !allowed_template_cas {
+        validate_cloud_image_ref(&spec.image_ref, cloud_only, profile_rootfs)?;
+    }
     Ok(spec)
 }
 
@@ -2338,6 +2365,151 @@ fn bake_golden() -> Result<(), Box<dyn std::error::Error>> {
         "profiles_json": profiles_overlay,
     });
     println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().skip(2).collect();
+    let mut template_id = "custom-oci".to_owned();
+    let mut base_image: Option<String> = None;
+    let mut vcpu: u8 = 1;
+    let mut memory_mib: u32 = 512;
+    let mut disk_size_mib: Option<u32> = None;
+    let mut arch = match env::consts::ARCH {
+        "aarch64" => "arm64".to_owned(),
+        _ => "amd64".to_owned(),
+    };
+    let mut bake_snapshot = true;
+    let mut steps = Vec::new();
+    let mut build_allowed_hosts = Vec::new();
+    let mut registry_auth_ref = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--template-id" | "--id" => {
+                idx += 1;
+                template_id.clone_from(args.get(idx).ok_or("missing value for --template-id")?);
+            }
+            "--from-image" | "--image" => {
+                idx += 1;
+                base_image = Some(
+                    args.get(idx)
+                        .ok_or("missing value for --from-image")?
+                        .clone(),
+                );
+            }
+            "--run" => {
+                idx += 1;
+                let cmd = args.get(idx).ok_or("missing value for --run")?.clone();
+                steps.push(mabox_control::TemplateBuildStep::Run {
+                    cmd,
+                    cwd: None,
+                    env: std::collections::BTreeMap::new(),
+                });
+            }
+            "--workdir" => {
+                idx += 1;
+                let path = args.get(idx).ok_or("missing value for --workdir")?.clone();
+                steps.push(mabox_control::TemplateBuildStep::Workdir { path });
+            }
+            "--allow-host" => {
+                idx += 1;
+                build_allowed_hosts.push(
+                    args.get(idx)
+                        .ok_or("missing value for --allow-host")?
+                        .clone(),
+                );
+            }
+            "--auth-ref" => {
+                idx += 1;
+                registry_auth_ref =
+                    Some(args.get(idx).ok_or("missing value for --auth-ref")?.clone());
+            }
+            "--vcpu" => {
+                idx += 1;
+                vcpu = args.get(idx).ok_or("missing value for --vcpu")?.parse()?;
+            }
+            "--memory-mib" => {
+                idx += 1;
+                memory_mib = args
+                    .get(idx)
+                    .ok_or("missing value for --memory-mib")?
+                    .parse()?;
+            }
+            "--disk-mib" => {
+                idx += 1;
+                disk_size_mib = Some(
+                    args.get(idx)
+                        .ok_or("missing value for --disk-mib")?
+                        .parse()?,
+                );
+            }
+            "--arch" => {
+                idx += 1;
+                arch.clone_from(args.get(idx).ok_or("missing value for --arch")?);
+            }
+            "--no-snapshot" => bake_snapshot = false,
+            "-h" | "--help" => {
+                println!(
+                    "usage: mabox-node-agent build-template --from-image <oci-ref> [--template-id NAME] [--run CMD]... [--workdir DIR] [--allow-host HOST]... [--auth-ref env://VAR] [--vcpu 1] [--memory-mib 512] [--disk-mib N] [--arch amd64|arm64] [--no-snapshot]"
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown build-template flag: {other}"),
+                )
+                .into());
+            }
+        }
+        idx += 1;
+    }
+
+    let base_image = base_image.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--from-image <oci-ref> is required",
+        )
+    })?;
+    let _capabilities = require_firecracker_host()?;
+    let firecracker_bin = required_path("MABOX_FIRECRACKER_BIN")?;
+    let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
+    let state_dir = env::var_os("MABOX_STATE_DIR")
+        .map_or_else(|| PathBuf::from("/var/lib/mabox"), PathBuf::from);
+    let mut config = runtime_config(firecracker_bin, kernel_image, state_dir)?;
+    config.incremental_snapshots = true;
+    config.chunked_lazy_memory = true;
+    let mut runtime = runtime_from_env(config)?;
+
+    let spec = mabox_control::TemplateSpec {
+        base_image,
+        steps,
+        vcpu_count: vcpu,
+        memory_mib,
+        disk_size_mib,
+        arch,
+        pool: env::var("MABOX_NODE_POOL").unwrap_or_else(|_| "default".to_owned()),
+        build_network_allowed_hosts: build_allowed_hosts,
+        registry_auth_ref,
+        bake_snapshot,
+        profile: None,
+    };
+    spec.validate()?;
+    let outcome = runtime.build_template("default", &template_id, 1, &spec)?;
+    let out = serde_json::json!({
+        "template_id": template_id,
+        "resolved_oci_digest": outcome.resolved_oci_digest,
+        "rootfs_digest": outcome.rootfs_digest,
+        "golden_snapshot": outcome.golden_snapshot,
+        "init_path": outcome.init_path,
+        "oci_metadata": outcome.oci_metadata,
+        "cache_key": outcome.cache_key,
+        "logs": outcome.logs,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
 

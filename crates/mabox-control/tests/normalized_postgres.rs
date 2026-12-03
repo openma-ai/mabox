@@ -159,6 +159,7 @@ fn rich_policy(autopause_enabled: bool, idle_ttl_ms: u64, grace_period_ms: u64) 
             ..MountSpec::default()
         }],
         secrets: Vec::new(),
+        ..SandboxPolicy::default()
     }
 }
 

@@ -27,12 +27,17 @@ mod normalized_ops;
 mod normalized_postgres;
 pub mod repository;
 mod sqlite_store;
+pub mod templates;
 pub use lsm_store::{LsmDurability, LsmStore};
 pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
 pub use repository::{
     ControlRepository, ControlStoreRepository, OperationLookup, PendingNodeDispatches, RepoFuture,
 };
 pub use sqlite_store::{SqliteDurability, SqliteStore};
+pub use templates::{
+    NodeTemplateBuildDispatch, TemplateBuildEvent, TemplateBuildStep, TemplateOciMetadata,
+    TemplateRecord, TemplateSpec, TemplateStatus, apply_template_build_event, validate_template_id,
+};
 
 pub const METERING_STATE_TRANSITION_ACTION: &str = "metering.state_transition";
 pub const METERING_TELEMETRY_ACTION: &str = "metering.telemetry";
@@ -386,6 +391,26 @@ pub struct SandboxPolicy {
     pub mounts: Vec<MountSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<SecretBinding>,
+    /// Optional dynamic template identifier/alias resolved from the control
+    /// plane's durable template registry at sandbox creation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// Optional Golden Snapshot checkpoint resolved from a dynamic template for
+    /// sub-50ms clone launches (decoupled from build-time network policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_snapshot: Option<GoldenSnapshotRef>,
+    /// Default guest environment variables inherited from the template's OCI
+    /// Image Config and `Env` build steps (overridden by per-exec env & proxy).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub template_env: BTreeMap<String, String>,
+    /// Default working directory inherited from the template's OCI Image Config
+    /// or `Workdir` build step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_workdir: Option<String>,
+    /// Optional guest PID 1 init binary path inside rootfs (e.g.
+    /// `"/sbin/mabox-init"` for OCI-converted rootfs images).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_init_path: Option<String>,
 }
 
 impl Default for SandboxPolicy {
@@ -398,6 +423,11 @@ impl Default for SandboxPolicy {
             vaults: Vec::new(),
             mounts: Vec::new(),
             secrets: Vec::new(),
+            template: None,
+            template_snapshot: None,
+            template_env: BTreeMap::new(),
+            template_workdir: None,
+            template_init_path: None,
         }
     }
 }
@@ -508,6 +538,38 @@ impl SandboxPolicy {
     pub fn validate(&self) -> Result<(), ControlError> {
         if let Some(profile) = &self.profile {
             validate_profile_name(profile)?;
+        }
+        if let Some(template) = &self.template {
+            validate_template_id(template)?;
+        }
+        if let Some(golden) = &self.template_snapshot
+            && (golden.source_sandbox.trim().is_empty()
+                || golden.checkpoint_id.trim().is_empty()
+                || golden.source_sandbox.contains('/')
+                || golden.source_sandbox.contains("..")
+                || golden.checkpoint_id.contains('/')
+                || golden.checkpoint_id.contains(".."))
+        {
+            return Err(ControlError::InvalidSpec(
+                "policy template_snapshot reference is invalid".into(),
+            ));
+        }
+        if let Some(workdir) = &self.template_workdir
+            && (!workdir.starts_with('/') || workdir.contains('\0'))
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "policy template_workdir must be an absolute path: {workdir:?}"
+            )));
+        }
+        if let Some(init_path) = &self.template_init_path
+            && (!init_path.starts_with('/')
+                || init_path.contains("..")
+                || init_path.contains('\0')
+                || init_path.chars().any(char::is_whitespace))
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "policy template_init_path must be a clean absolute path: {init_path:?}"
+            )));
         }
         if !self.pool.trim().is_empty() {
             validate_pool_name(&self.pool)?;
@@ -2624,6 +2686,8 @@ pub struct ControlState {
     pub audit_events: Vec<AuditEvent>,
     #[serde(default)]
     pub autoscaler: autoscaler::PersistedAutoscalerState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub templates: Vec<TemplateRecord>,
     next_sequence: u64,
 }
 
@@ -5511,9 +5575,38 @@ impl<S: ControlStore> ControlPlane<S> {
         idempotency_key: IdempotencyKey,
         now_unix_ms: u64,
     ) -> Result<OperationRef, ControlError> {
-        if let Some(op_ref) = self
-            .store
-            .try_fork(source, &child, &idempotency_key, now_unix_ms)?
+        self.fork_with_policy(source, child, idempotency_key, now_unix_ms, None)
+    }
+
+    /// Creates a metadata-only child from a checkpoint, optionally overriding
+    /// the child's runtime [`SandboxPolicy`] so build-time network rules or
+    /// parent secrets are never leaked across forks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source has no checkpoint, the child exists,
+    /// the policy override is invalid, or metadata cannot be committed.
+    #[allow(clippy::too_many_lines)]
+    pub fn fork_with_policy(
+        &mut self,
+        source: &SandboxKey,
+        child: SandboxKey,
+        idempotency_key: IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<SandboxPolicy>,
+    ) -> Result<OperationRef, ControlError> {
+        let normalized_override = match policy_override {
+            Some(mut policy) => {
+                policy.validate()?;
+                policy.ensure_secret_placeholders();
+                Some(policy)
+            }
+            None => None,
+        };
+        if normalized_override.is_none()
+            && let Some(op_ref) =
+                self.store
+                    .try_fork(source, &child, &idempotency_key, now_unix_ms)?
         {
             return Ok(op_ref);
         }
@@ -5587,6 +5680,15 @@ impl<S: ControlStore> ControlPlane<S> {
             child_record.assigned_node = None;
             child_record.revision = 1;
             child_record.checkpoint = Some(checkpoint);
+            if let Some(mut override_policy) = normalized_override.clone() {
+                // Keep pool affinity consistent with the checkpoint's object store pool.
+                if override_policy.pool.trim().is_empty()
+                    || is_default_pool_id(&override_policy.pool)
+                {
+                    override_policy.pool.clone_from(&child_record.policy.pool);
+                }
+                child_record.policy = override_policy;
+            }
             child_record.lease = LeaseRecord::from_spec(&child_record.spec.to_spec()?, now_unix_ms);
             child_record.last_activity_unix_ms = now_unix_ms;
             let public_sandbox = child_record.to_public()?;
@@ -5621,6 +5723,151 @@ impl<S: ControlStore> ControlPlane<S> {
                 command: None,
                 replayed: false,
             })
+        })
+    }
+
+    /// Upserts a durable [`TemplateRecord`] into control state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when template id or spec is invalid,
+    /// or [`ControlError::Store`] on persistence failure.
+    pub fn upsert_template(
+        &mut self,
+        record: &TemplateRecord,
+    ) -> Result<TemplateRecord, ControlError> {
+        validate_template_id(&record.template_id)?;
+        if let Some(alias) = &record.alias {
+            validate_template_id(alias)?;
+        }
+        record.spec.validate()?;
+        self.mutate(|state| {
+            if let Some(existing) = state
+                .templates
+                .iter_mut()
+                .find(|t| t.tenant == record.tenant && t.template_id == record.template_id)
+            {
+                *existing = record.clone();
+            } else {
+                state.templates.push(record.clone());
+            }
+            Ok(record.clone())
+        })
+    }
+
+    /// Looks up a template by `(tenant, template_id_or_alias)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be loaded.
+    pub fn get_template(
+        &self,
+        tenant: &str,
+        id_or_alias: &str,
+    ) -> Result<Option<TemplateRecord>, ControlError> {
+        let state = self.store.load()?;
+        Ok(state.templates.into_iter().find(|t| {
+            t.tenant == tenant
+                && (t.template_id == id_or_alias || t.alias.as_deref() == Some(id_or_alias))
+        }))
+    }
+
+    /// Lists all templates, optionally filtered by tenant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be loaded.
+    pub fn list_templates(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<TemplateRecord>, ControlError> {
+        let state = self.store.load()?;
+        Ok(state
+            .templates
+            .into_iter()
+            .filter(|t| tenant.is_none_or(|want| t.tenant == want))
+            .collect())
+    }
+
+    /// Deletes a template by `(tenant, template_id_or_alias)` and returns the
+    /// removed record if it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be committed.
+    pub fn delete_template(
+        &mut self,
+        tenant: &str,
+        id_or_alias: &str,
+    ) -> Result<Option<TemplateRecord>, ControlError> {
+        self.mutate(|state| {
+            let pos = state.templates.iter().position(|t| {
+                t.tenant == tenant
+                    && (t.template_id == id_or_alias || t.alias.as_deref() == Some(id_or_alias))
+            });
+            Ok(pos.map(|idx| state.templates.remove(idx)))
+        })
+    }
+
+    /// Atomically claims up to `max_claims` `Pending` template builds belonging
+    /// to `pool` for `node_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be committed.
+    pub fn claim_pending_template_builds(
+        &mut self,
+        node_id: &str,
+        pool: &str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> Result<Vec<NodeTemplateBuildDispatch>, ControlError> {
+        let target_pool = normalize_pool_id(pool);
+        self.mutate(|state| {
+            let mut claimed = Vec::new();
+            for tmpl in &mut state.templates {
+                if claimed.len() >= max_claims {
+                    break;
+                }
+                if tmpl.status == TemplateStatus::Pending && tmpl.pool() == target_pool {
+                    tmpl.status = TemplateStatus::Building;
+                    tmpl.assigned_builder_node = Some(node_id.to_owned());
+                    tmpl.updated_unix_ms = now_unix_ms;
+                    claimed.push(NodeTemplateBuildDispatch {
+                        tenant: tmpl.tenant.clone(),
+                        template_id: tmpl.template_id.clone(),
+                        version: tmpl.version,
+                        spec: tmpl.spec.clone(),
+                    });
+                }
+            }
+            Ok(claimed)
+        })
+    }
+
+    /// Applies a worker [`TemplateBuildEvent`] onto the matching durable template.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when the template does not exist,
+    /// or [`ControlError::Store`] on persistence failure.
+    pub fn apply_template_build_event(
+        &mut self,
+        event: &TemplateBuildEvent,
+    ) -> Result<TemplateRecord, ControlError> {
+        self.mutate(|state| {
+            let tmpl = state
+                .templates
+                .iter_mut()
+                .find(|t| t.tenant == event.tenant && t.template_id == event.template_id)
+                .ok_or_else(|| {
+                    ControlError::InvalidSpec(format!(
+                        "template {}/{} not found",
+                        event.tenant, event.template_id
+                    ))
+                })?;
+            apply_template_build_event(tmpl, event);
+            Ok(tmpl.clone())
         })
     }
 
@@ -6617,6 +6864,7 @@ mod tests {
                 ..MountSpec::default()
             }],
             secrets: Vec::new(),
+            ..SandboxPolicy::default()
         };
         let created = plane
             .create_with_policy(

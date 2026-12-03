@@ -21,6 +21,7 @@ real Linux/KVM lane.
 - [ADR-003](docs/adr/ADR-003-native-control-plane.md) records the native cloud control-plane boundary.
 - [ADR-004](docs/adr/ADR-004-native-executable-boundary.md) records the executable and restart boundary.
 - [ADR-010](docs/adr/ADR-010-local-dev-parity.md) records the cloud-native & cross-platform local-dev parity contract.
+- [ADR-011](docs/adr/ADR-011-oci-template-builder.md) records the pure-Rust OCI template builder, dynamic template registry, and build/runtime policy decoupling.
 - [RFC-0001](docs/rfcs/0001-strong-isolated-resumable-sandbox.md) defines the first public feature.
 - [ROADMAP](ROADMAP.md) describes the current delivery sequence.
 - [Local development](docs/local-dev.md) documents `mabox doctor`, `mabox dev`, and cross-platform local sandboxes on macOS, Windows, and Linux.

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mabox_control::{
     CheckpointRef as ControlCheckpointRef, GoldenSnapshotRef, NodeCommand, NodeCommandKind,
     NodeEvent, NodeExecRequest, NodeExecResult, ProfileCatalog, RuntimeProfile, SandboxPolicy,
-    SandboxStateWire,
+    SandboxStateWire, TemplateOciMetadata, TemplateSpec,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
@@ -32,7 +32,7 @@ use mabox_proxy::{
 use mabox_storage::{
     ArtifactBackend, BlobRef, CheckpointManifest, DEFAULT_MAX_MEMORY_LAYERS,
     DEFAULT_REMOTE_PREFETCH_CHUNKS, Digest, LayerStore, LazyMemoryStatsSnapshot, MemoryReadKind,
-    MemorySnapshotView, StorageError, disk_delta_stats,
+    MemorySnapshotView, StorageError, disk_delta_stats, format_cas_ref, parse_cas_ref,
 };
 use mabox_uffd::{
     DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer, UffdServerConfig,
@@ -51,9 +51,12 @@ mod gvisor;
 mod linux_ns;
 mod local;
 mod runtime;
+pub mod template_builder;
 mod vz;
 mod worker;
 mod wsl;
+
+pub use template_builder::TemplateBuildOutcome;
 
 pub use container::{
     ContainerCapabilities, ContainerEngineKind, ContainerRuntime, ContainerRuntimeConfig,
@@ -1579,6 +1582,228 @@ impl FirecrackerRuntime {
         })
     }
 
+    /// Builds an OCI-backed (or `cas://` / local rootfs) dynamic template on
+    /// this Firecracker worker:
+    /// 1. Pulls the OCI image (zero Docker / zero `BuildKit`), unpacks layers
+    ///    with whiteouts, injects static `mabox-guest-agent` at
+    ///    `/sbin/mabox-init`, and packs `rootfs.ext4`.
+    /// 2. Imports the base `rootfs.ext4` into CAS (mirroring to S3/GCS).
+    /// 3. When `spec.bake_snapshot` is enabled or `spec.steps` is non-empty,
+    ///    cold-boots an isolated ephemeral Firecracker VM using build-only
+    ///    network policy (never leaked to runtime sandboxes), runs all build
+    ///    steps, commits a durable chunked Golden Snapshot to CAS/S3/GCS, and
+    ///    destroys the temporary build VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError`] if OCI pull, ext4 packing, CAS
+    /// import, VM boot, build-step execution, or snapshot publication fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_template(
+        &mut self,
+        _tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+    ) -> Result<TemplateBuildOutcome, FirecrackerRuntimeError> {
+        let mut logs = Vec::new();
+        let staging_dir = self
+            .config
+            .state_dir
+            .join("template-builds")
+            .join(format!("{template_id}-v{version}-{}", unix_now_ms()));
+        fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
+
+        let result: Result<TemplateBuildOutcome, FirecrackerRuntimeError> = (|| {
+            let mut resolved_oci_digest = None;
+            let mut oci_metadata = TemplateOciMetadata::default();
+            let mut init_path = None;
+
+            let base_blob = if template_builder::is_oci_base_image(&spec.base_image) {
+                logs.push(format!(
+                    "pulling OCI base image {} (arch={})",
+                    spec.base_image, spec.arch
+                ));
+                let cache_dir = self.config.state_dir.join("oci-cache");
+                let built = template_builder::prepare_oci_rootfs_blocking(
+                    spec,
+                    &staging_dir,
+                    Some(cache_dir),
+                    true,
+                )
+                .map_err(FirecrackerRuntimeError::Policy)?;
+                let ext4_path = built.ext4_path.as_ref().ok_or_else(|| {
+                    FirecrackerRuntimeError::Policy(
+                        "OCI builder did not produce rootfs.ext4".into(),
+                    )
+                })?;
+                logs.push(format!(
+                    "unpacked {} layers ({} files, {} whiteouts) -> ext4 ({} bytes)",
+                    built.unpack_report.layers_applied,
+                    built.unpack_report.files_extracted,
+                    built.unpack_report.whiteouts_applied,
+                    built.ext4_bytes.unwrap_or(0)
+                ));
+                resolved_oci_digest = Some(built.resolved_manifest_digest.clone());
+                oci_metadata = template_builder::oci_config_to_metadata(&built.config);
+                init_path = Some(template_builder::default_oci_init_path());
+                self.storage
+                    .put_file(ext4_path)
+                    .map_err(FirecrackerRuntimeError::Storage)?
+            } else if let Some(parsed) = parse_cas_ref(&spec.base_image) {
+                let digest = parsed.map_err(FirecrackerRuntimeError::Storage)?;
+                let (blob, _) = self
+                    .storage
+                    .ensure_blob_local(&digest)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+                logs.push(format!("resolved CAS base rootfs {}", blob.digest));
+                blob
+            } else {
+                let rootfs = Path::new(&spec.base_image);
+                if !rootfs.is_absolute() {
+                    return Err(FirecrackerRuntimeError::RootfsMustBeAbsolute(
+                        spec.base_image.clone(),
+                    ));
+                }
+                if !rootfs.is_file() {
+                    return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
+                }
+                let blob = self.resolve_or_import_base_rootfs(rootfs)?;
+                logs.push(format!(
+                    "imported local rootfs {} -> {}",
+                    spec.base_image, blob.digest
+                ));
+                blob
+            };
+
+            let rootfs_digest = base_blob.digest.as_str().to_owned();
+            let base_cache_seed = resolved_oci_digest
+                .as_deref()
+                .unwrap_or(rootfs_digest.as_str());
+            let cache_key =
+                template_builder::compute_template_cache_key(base_cache_seed, &spec.steps);
+
+            // Apply declarative Env / Workdir steps to metadata even when baking is skipped.
+            for step in &spec.steps {
+                match step {
+                    mabox_control::TemplateBuildStep::Env { vars } => {
+                        for (k, v) in vars {
+                            oci_metadata.env.insert(k.clone(), v.clone());
+                        }
+                    }
+                    mabox_control::TemplateBuildStep::Workdir { path } => {
+                        oci_metadata.working_dir = Some(path.clone());
+                    }
+                    _ => {}
+                }
+            }
+
+            let needs_vm_build = spec.bake_snapshot || !spec.steps.is_empty();
+            let mut golden_snapshot = None;
+            if needs_vm_build {
+                let bake_sandbox_name =
+                    format!("tmpl-{}-v{version}", template_id.replace('.', "-"));
+                let bake_id = SandboxId::new(bake_sandbox_name.clone())
+                    .map_err(|e| FirecrackerRuntimeError::Policy(e.to_string()))?;
+                let checkpoint_id = format!("golden-v{version}");
+                let checkpoint_ref = CheckpointRef::new(checkpoint_id.clone());
+                let build_spec = SandboxSpec {
+                    image_ref: format_cas_ref(&base_blob.digest),
+                    vcpu_count: spec.vcpu_count,
+                    memory_mib: spec.memory_mib,
+                    hard_ttl: Some(Duration::from_secs(3600)),
+                    lease_ttl: Some(Duration::from_secs(600)),
+                    renewal_window: Duration::from_secs(30),
+                };
+                let build_policy =
+                    template_builder::build_isolated_build_policy(spec, init_path.clone());
+
+                // Temporarily bypass default profile golden snapshot during template cold boot.
+                let saved_default_golden = self
+                    .config
+                    .profiles
+                    .get("default")
+                    .and_then(|p| p.golden_snapshot.clone());
+                if saved_default_golden.is_some()
+                    && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
+                {
+                    default_profile.golden_snapshot = None;
+                    let _ = self.config.profiles.upsert(default_profile);
+                }
+                let launch_res = self.launch_with_policy(&bake_id, &build_spec, &build_policy);
+                if let Some(golden) = saved_default_golden
+                    && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
+                {
+                    default_profile.golden_snapshot = Some(golden);
+                    let _ = self.config.profiles.upsert(default_profile);
+                }
+                launch_res?;
+
+                let run_res: Result<GoldenSnapshotRef, FirecrackerRuntimeError> = (|| {
+                    let mut req_id = 1_u64;
+                    template_builder::wait_for_build_sandbox_ready(
+                        self,
+                        &bake_id,
+                        &mut req_id,
+                        template_builder::default_build_ready_timeout(),
+                    )
+                    .map_err(FirecrackerRuntimeError::Policy)?;
+                    template_builder::run_build_steps_on_runtime(
+                        self,
+                        &bake_id,
+                        &spec.steps,
+                        &mut oci_metadata,
+                        &mut req_id,
+                        &mut logs,
+                    )
+                    .map_err(FirecrackerRuntimeError::Policy)?;
+                    self.pause(&bake_id)?;
+                    self.snapshot(&bake_id, &checkpoint_ref)?;
+                    logs.push(format!(
+                        "committed golden snapshot {bake_sandbox_name}/{checkpoint_id}"
+                    ));
+                    Ok(GoldenSnapshotRef {
+                        source_sandbox: bake_sandbox_name.clone(),
+                        checkpoint_id: checkpoint_id.clone(),
+                    })
+                })(
+                );
+                let destroy_res = self.destroy(&bake_id);
+                let baked = run_res?;
+                destroy_res?;
+                golden_snapshot = Some(baked);
+            }
+
+            Ok(TemplateBuildOutcome {
+                resolved_oci_digest,
+                rootfs_digest: Some(rootfs_digest),
+                golden_snapshot,
+                init_path,
+                oci_metadata,
+                cache_key: Some(cache_key),
+                logs,
+            })
+        })();
+
+        template_builder::cleanup_staging_dir(&staging_dir);
+        result
+    }
+
+    /// Removes a template's durable Golden Snapshot manifest so `LayerStore::gc`
+    /// and `gc_remote` can reclaim unreferenced blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Storage`] when manifest removal fails.
+    pub fn remove_template_checkpoint(
+        &self,
+        golden: &GoldenSnapshotRef,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        self.storage
+            .remove_checkpoint(&golden.source_sandbox, &golden.checkpoint_id)
+            .map_err(FirecrackerRuntimeError::Storage)
+    }
+
     /// Returns a lock-free [`FirecrackerExecHandle`] backed by the sandbox's
     /// pooled guest-agent vsock channel so concurrent `exec` calls run in
     /// parallel without holding the runtime mutex.
@@ -1595,10 +1820,13 @@ impl FirecrackerRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        let mut base_env = record.policy.template_env.clone();
+        base_env.extend(record.proxy_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         Ok(FirecrackerExecHandle {
             sandbox_id: id.clone(),
             guest_agent: record.guest_agent.clone(),
-            proxy_env: record.proxy_env.clone(),
+            proxy_env: base_env,
+            default_cwd: record.policy.template_workdir.clone(),
         })
     }
 
@@ -1886,18 +2114,54 @@ impl FirecrackerRuntime {
         policy: &SandboxPolicy,
         spec: Option<&SandboxSpec>,
     ) -> EffectiveVmSettings {
-        let Some(profile_name) = policy.profile.as_deref() else {
-            let default_golden = self.config.profiles.get("default").and_then(|profile| {
-                let golden = profile.golden_snapshot.as_ref()?;
-                if let Some(spec) = spec
-                    && (spec.vcpu_count != profile.default_vcpu_count
-                        || spec.memory_mib != profile.default_memory_mib)
-                {
-                    return None;
-                }
-                Some(golden.clone())
-            });
-            return EffectiveVmSettings {
+        let mut settings = if let Some(profile_name) = policy.profile.as_deref()
+            && let Some(profile) = self.config.profiles.get(profile_name)
+        {
+            let kernel_image = profile
+                .kernel_ref
+                .as_deref()
+                .map_or_else(|| self.config.kernel_image.clone(), PathBuf::from);
+            let boot_args = profile
+                .boot_args
+                .clone()
+                .unwrap_or_else(|| self.config.boot_args.clone());
+            let balloon = if profile.balloon_mib.is_some() || profile.free_page_reporting {
+                Some(BalloonConfig {
+                    amount_mib: profile.balloon_mib.unwrap_or(0),
+                    deflate_on_oom: true,
+                    stats_polling_interval_s: 0,
+                    free_page_reporting: profile.free_page_reporting.then_some(true),
+                })
+            } else if profile.name == "default" {
+                self.config.balloon.clone()
+            } else {
+                None
+            };
+            EffectiveVmSettings {
+                kernel_image,
+                boot_args,
+                track_dirty_pages: profile.track_dirty_pages,
+                evict_on_pause: profile.evict_on_pause,
+                prefer_uffd: self.config.uffd_lazy_memory && profile.prefer_uffd,
+                balloon,
+                golden_snapshot: profile.golden_snapshot.clone(),
+            }
+        } else {
+            let default_golden = if policy.profile.is_none() && policy.template.is_none() {
+                self.config.profiles.get("default").and_then(|profile| {
+                    let golden = profile.golden_snapshot.as_ref()?;
+                    if let Some(spec) = spec
+                        && (spec.vcpu_count != profile.default_vcpu_count
+                            || spec.memory_mib != profile.default_memory_mib)
+                    {
+                        return None;
+                    }
+                    Some(golden.clone())
+                })
+            } else {
+                None
+            };
+            EffectiveVmSettings {
                 kernel_image: self.config.kernel_image.clone(),
                 boot_args: self.config.boot_args.clone(),
                 track_dirty_pages: self.config.incremental_snapshots,
@@ -1905,48 +2169,16 @@ impl FirecrackerRuntime {
                 prefer_uffd: self.config.uffd_lazy_memory,
                 balloon: self.config.balloon.clone(),
                 golden_snapshot: default_golden,
-            };
+            }
         };
-        let Some(profile) = self.config.profiles.get(profile_name) else {
-            return EffectiveVmSettings {
-                kernel_image: self.config.kernel_image.clone(),
-                boot_args: self.config.boot_args.clone(),
-                track_dirty_pages: self.config.incremental_snapshots,
-                evict_on_pause: self.config.evict_on_pause,
-                prefer_uffd: self.config.uffd_lazy_memory,
-                balloon: self.config.balloon.clone(),
-                golden_snapshot: None,
-            };
-        };
-        let kernel_image = profile
-            .kernel_ref
-            .as_deref()
-            .map_or_else(|| self.config.kernel_image.clone(), PathBuf::from);
-        let boot_args = profile
-            .boot_args
-            .clone()
-            .unwrap_or_else(|| self.config.boot_args.clone());
-        let balloon = if profile.balloon_mib.is_some() || profile.free_page_reporting {
-            Some(BalloonConfig {
-                amount_mib: profile.balloon_mib.unwrap_or(0),
-                deflate_on_oom: true,
-                stats_polling_interval_s: 0,
-                free_page_reporting: profile.free_page_reporting.then_some(true),
-            })
-        } else if profile.name == "default" {
-            self.config.balloon.clone()
-        } else {
-            None
-        };
-        EffectiveVmSettings {
-            kernel_image,
-            boot_args,
-            track_dirty_pages: profile.track_dirty_pages,
-            evict_on_pause: profile.evict_on_pause,
-            prefer_uffd: self.config.uffd_lazy_memory && profile.prefer_uffd,
-            balloon,
-            golden_snapshot: profile.golden_snapshot.clone(),
+        if let Some(tmpl_golden) = &policy.template_snapshot {
+            settings.golden_snapshot = Some(tmpl_golden.clone());
         }
+        if let Some(init_path) = &policy.template_init_path {
+            settings.boot_args =
+                template_builder::apply_init_to_boot_args(&settings.boot_args, init_path);
+        }
+        settings
     }
 
     fn resolve_vm_settings(&self, policy: &SandboxPolicy) -> EffectiveVmSettings {
@@ -2520,16 +2752,25 @@ impl RuntimeControl for FirecrackerRuntime {
                 Err(error) => return Err(error),
             }
         }
-        let rootfs = Path::new(&spec.image_ref);
-        if !rootfs.is_absolute() {
-            return Err(FirecrackerRuntimeError::RootfsMustBeAbsolute(
-                spec.image_ref.clone(),
-            ));
-        }
-        if !rootfs.is_file() {
-            return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
-        }
-        let base_blob = self.resolve_or_import_base_rootfs(rootfs)?;
+        let base_blob = if let Some(parsed) = parse_cas_ref(&spec.image_ref) {
+            let digest = parsed.map_err(FirecrackerRuntimeError::Storage)?;
+            let (blob, _cached_path) = self
+                .storage
+                .ensure_blob_local(&digest)
+                .map_err(FirecrackerRuntimeError::Storage)?;
+            blob
+        } else {
+            let rootfs = Path::new(&spec.image_ref);
+            if !rootfs.is_absolute() {
+                return Err(FirecrackerRuntimeError::RootfsMustBeAbsolute(
+                    spec.image_ref.clone(),
+                ));
+            }
+            if !rootfs.is_file() {
+                return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
+            }
+            self.resolve_or_import_base_rootfs(rootfs)?
+        };
         let writable = self
             .storage
             .create_writable_layer(id.as_str(), &base_blob.digest)
@@ -2674,20 +2915,30 @@ impl RuntimeControl for FirecrackerRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
-        let mut merged_env = record.proxy_env.clone();
+        let mut merged_env = record.policy.template_env.clone();
+        merged_env.extend(
+            record
+                .proxy_env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         merged_env.extend(
             request
                 .env
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
+        let effective_cwd = request
+            .cwd
+            .clone()
+            .or_else(|| record.policy.template_workdir.clone());
         let result = record
             .guest_agent
             .exec_with_options(
                 request.request_id,
                 request.program.clone(),
                 request.args.clone(),
-                request.cwd.clone(),
+                effective_cwd,
                 merged_env,
                 request.timeout_ms,
             )
@@ -3755,6 +4006,7 @@ pub struct FirecrackerExecHandle {
     sandbox_id: SandboxId,
     guest_agent: GuestAgentClient,
     proxy_env: BTreeMap<String, String>,
+    default_cwd: Option<String>,
 }
 
 impl FirecrackerExecHandle {
@@ -3778,7 +4030,7 @@ impl FirecrackerExecHandle {
                 request.request_id,
                 request.program.clone(),
                 request.args.clone(),
-                request.cwd.clone(),
+                request.cwd.clone().or_else(|| self.default_cwd.clone()),
                 merged_env,
                 request.timeout_ms,
             )

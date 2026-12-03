@@ -16,9 +16,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
     CheckpointRef, ControlError, ControlRepository, ControlStoreRepository, CreateRequest,
-    DesiredState, ExecRequest, FileStore, IdempotencyKey, LsmStore, MemoryStore, NodeCommandKind,
-    NodeEvent, NodeExecResult, NodeId, OperationKind, OperationPhase, SandboxKey, SandboxPolicy,
-    SandboxStateWire, SqliteStore,
+    DesiredState, ExecRequest, FileStore, GoldenSnapshotRef, IdempotencyKey, LsmStore, MemoryStore,
+    NetworkAction, NetworkPolicy, NodeCommandKind, NodeEvent, NodeExecResult, NodeId,
+    OperationKind, OperationPhase, SandboxKey, SandboxPolicy, SandboxStateWire, SqliteStore,
+    TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde_json::json;
@@ -443,27 +444,176 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         .await
         .unwrap_or_else(|e| panic!("[{backend}] prune_history: {e}"));
     assert!(pruned.audit_events_deleted >= 1);
+
+    // 8. Dynamic OCI template CRUD, pool-scoped atomic claim, build events, and fork_with_policy.
+    let tmpl = TemplateRecord {
+        tenant: "tenant-tck".to_owned(),
+        template_id: "py-tck".to_owned(),
+        alias: Some("python-tck".to_owned()),
+        version: 1,
+        status: TemplateStatus::Pending,
+        spec: TemplateSpec {
+            base_image: "python:3.12-slim".to_owned(),
+            steps: Vec::new(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            disk_size_mib: None,
+            arch: "amd64".to_owned(),
+            pool: "pool-build".to_owned(),
+            build_network_allowed_hosts: vec!["pypi.org".to_owned()],
+            registry_auth_ref: None,
+            bake_snapshot: true,
+            profile: None,
+        },
+        resolved_oci_digest: None,
+        rootfs_digest: None,
+        golden_snapshot: None,
+        init_path: None,
+        oci_metadata: TemplateOciMetadata::default(),
+        cache_key: None,
+        assigned_builder_node: None,
+        build_logs: Vec::new(),
+        error: None,
+        created_unix_ms: 6_000,
+        updated_unix_ms: 6_000,
+    };
+    let saved_tmpl = repo
+        .upsert_template(&tmpl)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] upsert_template: {e}"));
+    assert_eq!(saved_tmpl.status, TemplateStatus::Pending);
+
+    // Alias lookup works.
+    let by_alias = repo
+        .get_template("tenant-tck", "python-tck")
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] get_template by alias: {e}"))
+        .expect("template by alias");
+    assert_eq!(by_alias.template_id, "py-tck");
+
+    // Wrong pool must not claim the build.
+    let wrong_pool = repo
+        .claim_pending_template_builds("builder-other", "default", 4, 6_100)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] claim wrong pool: {e}"));
+    assert_eq!(wrong_pool.len(), 0);
+
+    // Matching pool claims atomically; a second worker gets empty.
+    let claimed = repo
+        .claim_pending_template_builds("builder-1", "pool-build", 4, 6_200)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] claim matching pool: {e}"));
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].template_id, "py-tck");
+    let second_claim = repo
+        .claim_pending_template_builds("builder-2", "pool-build", 4, 6_201)
+        .await
+        .expect("second claim");
+    assert_eq!(
+        second_claim.len(),
+        0,
+        "[{backend}] pending template build must not be double-claimed"
+    );
+
+    // Worker reports Ready.
+    let mut oci_env = BTreeMap::new();
+    oci_env.insert("PYTHONUNBUFFERED".to_owned(), "1".to_owned());
+    let ready = repo
+        .apply_template_build_event(&TemplateBuildEvent {
+            tenant: "tenant-tck".to_owned(),
+            template_id: "py-tck".to_owned(),
+            version: 1,
+            node_id: "builder-1".to_owned(),
+            status: TemplateStatus::Ready,
+            resolved_oci_digest: Some("sha256:1234".to_owned()),
+            rootfs_digest: Some("b".repeat(64)),
+            golden_snapshot: Some(GoldenSnapshotRef {
+                source_sandbox: "tmpl-build-py-tck".to_owned(),
+                checkpoint_id: "tmpl-py-tck-v1".to_owned(),
+            }),
+            init_path: Some("/sbin/mabox-init".to_owned()),
+            oci_metadata: Some(TemplateOciMetadata {
+                env: oci_env,
+                working_dir: Some("/app".to_owned()),
+                ..TemplateOciMetadata::default()
+            }),
+            cache_key: Some("cache-key-1".to_owned()),
+            logs: vec!["build complete".to_owned()],
+            error: None,
+            at_unix_ms: 6_500,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] apply_template_build_event: {e}"));
+    assert_eq!(ready.status, TemplateStatus::Ready);
+    assert_eq!(
+        ready.rootfs_digest.as_deref(),
+        Some("b".repeat(64).as_str())
+    );
+
+    let listed = repo
+        .list_templates(Some("tenant-tck"))
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] list_templates: {e}"));
+    assert_eq!(listed.len(), 1);
+
+    // fork_with_policy decouples child policy from parent sandbox.
+    let override_policy = SandboxPolicy {
+        network: NetworkPolicy {
+            default_ingress: NetworkAction::Deny,
+            default_egress: NetworkAction::Deny,
+            allowed_hosts: vec!["api.example.com".to_owned()],
+            ..NetworkPolicy::default()
+        },
+        ..SandboxPolicy::default()
+    };
+    let sb_child_override = key("tenant-tck", "sb-fork-override");
+    let fork_override_op = repo
+        .fork_with_policy(
+            &sb1,
+            &sb_child_override,
+            &idem("tck-fork-override-1"),
+            7_000,
+            Some(&override_policy),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] fork_with_policy: {e}"));
+    assert_eq!(
+        fork_override_op.sandbox.policy.network.allowed_hosts,
+        vec!["api.example.com".to_owned()]
+    );
+
+    let deleted_tmpl = repo
+        .delete_template("tenant-tck", "py-tck")
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] delete_template: {e}"));
+    assert!(deleted_tmpl.is_some());
+    assert!(
+        repo.get_template("tenant-tck", "py-tck")
+            .await
+            .expect("get after delete")
+            .is_none()
+    );
 }
 
 #[tokio::test]
 async fn tck_sqlite_store() {
     let dir = TempDir::new("sqlite");
     let store = SqliteStore::open(dir.0.join("control.db")).expect("open sqlite store");
-    run_repository_tck(&store).await;
+    Box::pin(run_repository_tck(&store)).await;
 }
 
 #[tokio::test]
 async fn tck_lsm_store() {
     let dir = TempDir::new("lsm");
     let store = LsmStore::open(dir.0.join("control.lsm")).expect("open lsm store");
-    run_repository_tck(&store).await;
+    Box::pin(run_repository_tck(&store)).await;
 }
 
 #[tokio::test]
 async fn tck_memory_store_repository() {
     let repo = ControlStoreRepository::spawn("memory-tck", MemoryStore::default())
         .expect("spawn memory repo");
-    run_repository_tck(&repo).await;
+    Box::pin(run_repository_tck(&repo)).await;
 }
 
 #[tokio::test]
@@ -471,7 +621,7 @@ async fn tck_file_store_repository() {
     let dir = TempDir::new("file");
     let store = FileStore::new(dir.0.join("control-state.json"));
     let repo = ControlStoreRepository::spawn("file-tck", store).expect("spawn file repo");
-    run_repository_tck(&repo).await;
+    Box::pin(run_repository_tck(&repo)).await;
 }
 
 #[tokio::test]
@@ -483,5 +633,5 @@ async fn tck_normalized_postgres_store_when_configured() {
         return;
     }
     let store = mabox_control::NormalizedPostgresStore::new(&dsn);
-    run_repository_tck(&store).await;
+    Box::pin(run_repository_tck(&store)).await;
 }

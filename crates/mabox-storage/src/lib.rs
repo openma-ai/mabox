@@ -219,6 +219,25 @@ impl fmt::Display for Digest {
     }
 }
 
+/// URI scheme prefix for content-addressed rootfs blobs stored in CAS/S3/GCS.
+pub const CAS_REF_PREFIX: &str = "cas://";
+
+/// Formats a content-addressed [`Digest`] as a `cas://<sha256>` reference.
+#[must_use]
+pub fn format_cas_ref(digest: &Digest) -> String {
+    format!("{CAS_REF_PREFIX}{}", digest.as_str())
+}
+
+/// Parses a `cas://<64-hex>` or `cas://sha256:<64-hex>` image reference.
+///
+/// Returns `None` when `image_ref` does not start with `cas://`.
+#[must_use]
+pub fn parse_cas_ref(image_ref: &str) -> Option<Result<Digest, StorageError>> {
+    let rest = image_ref.strip_prefix(CAS_REF_PREFIX)?;
+    let hex = rest.strip_prefix("sha256:").unwrap_or(rest);
+    Some(Digest::parse(hex))
+}
+
 /// A content-addressed blob and byte length.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BlobRef {
@@ -4257,6 +4276,18 @@ impl LayerStore {
             return Ok(object);
         }
         Err(StorageError::BlobNotFound(digest.clone()))
+    }
+
+    /// Verifies that a blob exists locally (fetching from the remote artifact
+    /// backend on cache miss) and returns both its verified [`BlobRef`] and
+    /// cached filesystem path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the blob is missing locally and remotely or fails
+    /// SHA-256 integrity verification.
+    pub fn ensure_blob_local(&self, digest: &Digest) -> Result<(BlobRef, PathBuf), StorageError> {
+        self.verify_and_resolve_unlocked(digest)
     }
 
     /// Verifies that a blob still matches its content address.

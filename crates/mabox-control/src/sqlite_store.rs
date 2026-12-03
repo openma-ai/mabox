@@ -37,10 +37,11 @@ use crate::{
     AuditEvent, ControlError, ControlState, ControlStore, CreateRequest, DefragConfig,
     DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey,
     NodeCommand, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId,
-    OperationKind, OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency,
-    PersistedNode, PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig,
-    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord,
-    SandboxStateWire, SchedulerStrategy, StoreError,
+    NodeTemplateBuildDispatch, OperationKind, OperationRef, PersistedExecRequest,
+    PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
+    PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey,
+    SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
+    TemplateBuildEvent, TemplateRecord,
 };
 
 const COMMIT_PENDING: u8 = 0;
@@ -145,6 +146,13 @@ CREATE TABLE IF NOT EXISTS mabox_audit_events (
 CREATE TABLE IF NOT EXISTS mabox_autoscaler_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mabox_templates (
+    tenant TEXT NOT NULL,
+    template_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (tenant, template_id)
 );
 ";
 
@@ -315,6 +323,15 @@ pub(crate) enum SqliteOp {
     PutAutoscalerState {
         payload_json: String,
     },
+    PutTemplate {
+        tenant: String,
+        template_id: String,
+        payload_json: String,
+    },
+    DeleteTemplate {
+        tenant: String,
+        template_id: String,
+    },
 }
 
 struct CommitWaiter {
@@ -370,6 +387,7 @@ pub(crate) struct LoadedSqliteState {
     pub exec_results: Vec<Ordered<PersistedExecResult>>,
     pub audit_events: Vec<(u64, AuditEvent)>,
     pub autoscaler: Option<PersistedAutoscalerState>,
+    pub templates: Vec<TemplateRecord>,
 }
 
 pub(crate) struct SqliteDriver {
@@ -682,6 +700,23 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         }
     };
 
+    let templates = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM mabox_templates ORDER BY tenant ASC, template_id ASC",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: TemplateRecord =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
     Ok(LoadedSqliteState {
         meta,
         sandboxes,
@@ -692,6 +727,7 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         exec_results,
         audit_events,
         autoscaler,
+        templates,
     })
 }
 
@@ -712,6 +748,8 @@ struct PreparedStatements<'conn> {
     put_audit_event: rusqlite::Statement<'conn>,
     del_audit_event: rusqlite::Statement<'conn>,
     put_autoscaler_state: rusqlite::Statement<'conn>,
+    put_template: rusqlite::Statement<'conn>,
+    del_template: rusqlite::Statement<'conn>,
 }
 
 impl<'conn> PreparedStatements<'conn> {
@@ -830,6 +868,14 @@ impl<'conn> PreparedStatements<'conn> {
                 "INSERT INTO mabox_autoscaler_state (id, payload_json)
                  VALUES (1, ?1)
                  ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
+            )?,
+            put_template: conn.prepare(
+                "INSERT INTO mabox_templates (tenant, template_id, payload_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(tenant, template_id) DO UPDATE SET payload_json = excluded.payload_json",
+            )?,
+            del_template: conn.prepare(
+                "DELETE FROM mabox_templates WHERE tenant = ?1 AND template_id = ?2",
             )?,
         })
     }
@@ -1007,6 +1053,20 @@ impl<'conn> PreparedStatements<'conn> {
             }
             SqliteOp::PutAutoscalerState { payload_json } => {
                 self.put_autoscaler_state.execute(params![payload_json])?;
+            }
+            SqliteOp::PutTemplate {
+                tenant,
+                template_id,
+                payload_json,
+            } => {
+                self.put_template
+                    .execute(params![tenant, template_id, payload_json])?;
+            }
+            SqliteOp::DeleteTemplate {
+                tenant,
+                template_id,
+            } => {
+                self.del_template.execute(params![tenant, template_id])?;
             }
         }
         Ok(())
@@ -1423,6 +1483,85 @@ impl SqliteStore {
         policy: &SandboxPolicy,
     ) -> Result<OperationRef, ControlError> {
         self.inner.create_with_policy(request, policy)
+    }
+
+    /// Lock-free `fork_with_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, conflict, or SQLite failure.
+    pub fn fork_with_policy(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&SandboxPolicy>,
+    ) -> Result<OperationRef, ControlError> {
+        self.inner
+            .fork_with_policy(source, child, idempotency_key, now_unix_ms, policy_override)
+    }
+
+    /// Persists or updates a dynamic template record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or SQLite failure.
+    pub fn upsert_template(&self, record: &TemplateRecord) -> Result<TemplateRecord, ControlError> {
+        self.inner.upsert_template(record)
+    }
+
+    /// Looks up a template by tenant and id or alias.
+    #[must_use]
+    pub fn get_template(&self, tenant: &str, id_or_alias: &str) -> Option<TemplateRecord> {
+        self.inner.get_template(tenant, id_or_alias)
+    }
+
+    /// Lists durable templates, optionally filtered by tenant.
+    #[must_use]
+    pub fn list_templates(&self, tenant: Option<&str>) -> Vec<TemplateRecord> {
+        self.inner.list_templates(tenant)
+    }
+
+    /// Deletes a durable template by tenant and id or alias.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn delete_template(
+        &self,
+        tenant: &str,
+        id_or_alias: &str,
+    ) -> Result<Option<TemplateRecord>, ControlError> {
+        self.inner.delete_template(tenant, id_or_alias)
+    }
+
+    /// Claims up to `max_claims` pending template builds in `pool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn claim_pending_template_builds(
+        &self,
+        node_id: &str,
+        pool: &str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> Result<Vec<NodeTemplateBuildDispatch>, ControlError> {
+        self.inner
+            .claim_pending_template_builds(node_id, pool, max_claims, now_unix_ms)
+    }
+
+    /// Applies a worker [`TemplateBuildEvent`] onto a durable template.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing or on SQLite failure.
+    pub fn apply_template_build_event(
+        &self,
+        event: &TemplateBuildEvent,
+    ) -> Result<TemplateRecord, ControlError> {
+        self.inner.apply_template_build_event(event)
     }
 
     /// Lock-free `renew_lease`.

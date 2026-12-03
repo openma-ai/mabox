@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
-use mabox_control::SandboxPolicy;
+use mabox_control::{SandboxPolicy, TemplateSpec};
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_storage::GcReport;
 use mabox_uffd::is_supported as uffd_is_supported;
@@ -34,9 +34,9 @@ use super::{
     FirecrackerRuntime, FirecrackerRuntimeError, GuestExecResult, HostCapabilities, HostMemoryInfo,
     InMemoryRuntime, InMemoryRuntimeError, LazyMemoryCapabilities, LinuxNamespaceCapabilities,
     LinuxNamespaceError, LinuxNamespaceRuntime, RuntimeControl, SandboxTelemetrySnapshot,
-    VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError, probe_apple_vz_capabilities,
-    probe_container_capabilities, probe_host_capabilities, probe_lazy_memory_capabilities,
-    probe_linux_namespace_capabilities, probe_wsl_capabilities,
+    TemplateBuildOutcome, VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError,
+    probe_apple_vz_capabilities, probe_container_capabilities, probe_host_capabilities,
+    probe_lazy_memory_capabilities, probe_linux_namespace_capabilities, probe_wsl_capabilities,
 };
 
 /// Active execution backend selected for a node or local dev server.
@@ -674,6 +674,68 @@ impl ManagedRuntime {
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::InMemory(_) => None,
+        }
+    }
+
+    /// Executes a dynamic OCI/rootfs template build on the active backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] when the active backend does not support
+    /// template building or the build fails.
+    pub fn build_template(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+    ) -> Result<TemplateBuildOutcome, ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::LinuxNamespace(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            Self::Container(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::Container),
+            Self::InMemory(_) => {
+                let mut oci_metadata = mabox_control::TemplateOciMetadata::default();
+                for step in &spec.steps {
+                    match step {
+                        mabox_control::TemplateBuildStep::Env { vars } => {
+                            for (k, v) in vars {
+                                oci_metadata.env.insert(k.clone(), v.clone());
+                            }
+                        }
+                        mabox_control::TemplateBuildStep::Workdir { path } => {
+                            oci_metadata.working_dir = Some(path.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                let cache_key = crate::template_builder::compute_template_cache_key(
+                    &spec.base_image,
+                    &spec.steps,
+                );
+                Ok(TemplateBuildOutcome {
+                    resolved_oci_digest: Some(format!("sha256:{cache_key}")),
+                    rootfs_digest: Some(cache_key.clone()),
+                    golden_snapshot: None,
+                    init_path: Some(crate::template_builder::default_oci_init_path()),
+                    oci_metadata,
+                    cache_key: Some(cache_key),
+                    logs: vec![format!("in-memory template build ok for {template_id}")],
+                })
+            }
+            Self::Wsl(_) => Err(ManagedRuntimeError::Wsl(WslRuntimeError::CommandFailed(
+                "template builds on Windows require WSL2 Firecracker or --runtime container"
+                    .to_owned(),
+            ))),
         }
     }
 

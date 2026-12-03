@@ -248,6 +248,8 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   sandboxId?: string;
   /** Optional target worker node ID; auto-selected from healthy registered nodes if omitted. */
   nodeId?: string;
+  /** Dynamic OCI template ID or alias (resolves `cas://` rootfs & Golden Snapshot while keeping runtime `policy` isolated). */
+  template?: string;
   /** Rootfs artifact path (default `"/rootfs.ext4"`). */
   imageRef?: string;
   /** Workload trimming profile name (e.g. `"micro-tool"`, `"coding-agent"`, `"browser-agent"`). */
@@ -282,6 +284,15 @@ export interface ForkOptions {
   nodeId?: string;
   /** Optional child tenant; defaults to parent tenant. */
   tenant?: string;
+  /** Optional policy override decoupled from parent sandbox (e.g. fresh egress allowlists, secrets, or mounts). */
+  policyOverride?: {
+    profile?: string;
+    pool?: string;
+    network?: NetworkPolicyWire;
+    secrets?: Record<string, SecretConfig>;
+    mounts?: Record<string, MountConfig>;
+    autopause?: { enabled: boolean; idleTtlMs: number; gracePeriodMs?: number };
+  };
   /** Maximum time to wait for forked child to become `Running` (default 30_000 ms). */
   readyTimeoutMs?: number;
 }
@@ -415,7 +426,7 @@ export class MaboxClient {
     return headers;
   }
 
-  async request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  async request<T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
     const response = await fetch(`${this.endpoint}${path}`, {
       method,
       headers: this.#headers(),
@@ -795,6 +806,10 @@ export class Checkpoint {
     const targetNode =
       options?.nodeId ?? parentState.assigned_node ?? (await this.#client.selectHealthyNode());
 
+    const policyOverride = options?.policyOverride
+      ? buildPolicyWire(options.policyOverride)
+      : undefined;
+
     const forked = await this.#client.command<OperationResponseView>({
       op: "fork",
       source_tenant: this.tenant,
@@ -803,6 +818,7 @@ export class Checkpoint {
       child_sandbox: childId,
       idempotency_key: randomId("fork"),
       now_unix_ms: Date.now(),
+      ...(policyOverride ? { policy_override: policyOverride } : {}),
     });
     const assigned = await this.#client.command<OperationResponseView>({
       op: "assign",
@@ -942,6 +958,7 @@ export class Sandbox {
       op: "create",
       tenant: client.tenant,
       sandbox: sandboxId,
+      ...(options.template ? { template: options.template } : {}),
       ...(options.profile ? { profile: options.profile } : {}),
       ...(options.pool ? { pool: options.pool } : {}),
       spec: {

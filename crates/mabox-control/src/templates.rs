@@ -1,0 +1,451 @@
+//! Dynamic OCI-backed template registry & build contract for `mabox`.
+//!
+//! Templates decouple **build-time** image construction (OCI image ingestion,
+//! package installation steps, build-only egress allowlists, Golden Snapshot
+//! baking) from **runtime** sandbox policies (per-tenant secrets, egress rules,
+//! mounts, and hard TTLs).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ControlError, GoldenSnapshotRef, default_pool_id, is_default_pool_id, normalize_pool_id,
+};
+
+/// Lifecycle state of a dynamic sandbox template.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemplateStatus {
+    /// Queued and waiting for a builder worker in the target pool to claim it.
+    Pending,
+    /// Actively pulling OCI layers, running build steps, or baking snapshot.
+    Building,
+    /// Ready for instant sandbox launches (`cas://` rootfs and/or Golden Snapshot).
+    Ready,
+    /// Build terminated with an error (inspect `TemplateRecord::error`).
+    Failed,
+    /// Marked for deletion and manifest cleanup.
+    Deleting,
+}
+
+impl TemplateStatus {
+    /// Returns the wire/SQL string representation of this status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Building => "building",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+            Self::Deleting => "deleting",
+        }
+    }
+
+    /// Returns whether the template has reached a terminal build state.
+    #[must_use]
+    pub const fn is_terminal_build(self) -> bool {
+        matches!(self, Self::Ready | Self::Failed)
+    }
+}
+
+/// One declarative build instruction executed inside the isolated build microVM
+/// after materializing `TemplateSpec::base_image`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TemplateBuildStep {
+    /// Execute a shell command inside the build VM (e.g. `apt-get`, `pip`, `npm`).
+    Run {
+        cmd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+    },
+    /// Persist default environment variables onto the template's runtime metadata.
+    Env { vars: BTreeMap<String, String> },
+    /// Set the default working directory for sandboxes launched from this template.
+    Workdir { path: String },
+    /// Write a file into the guest filesystem during build (`content_base64` decoded on worker).
+    Copy {
+        dest: String,
+        content_base64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+    },
+    /// Launch a long-lived background process before taking the Golden Snapshot.
+    StartCmd {
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    /// Poll a shell command until exit code 0 before sealing the Golden Snapshot.
+    ReadyCmd {
+        cmd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+}
+
+/// Extracted OCI image runtime defaults carried on a built template.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TemplateOciMetadata {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entrypoint: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cmd: Vec<String>,
+}
+
+const fn default_template_vcpu() -> u8 {
+    1
+}
+
+const fn default_template_memory_mib() -> u32 {
+    512
+}
+
+const fn default_template_true() -> bool {
+    true
+}
+
+fn default_template_arch() -> String {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64".to_owned(),
+        _ => "amd64".to_owned(),
+    }
+}
+
+/// Declarative specification for building or registering a sandbox template.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TemplateSpec {
+    /// Base image source: OCI reference (`python:3.12-slim`, `ghcr.io/org/img:tag`,
+    /// `oci-layout:///path`), content-addressed blob (`cas://<sha256>`), or local
+    /// `.ext4` path (`/rootfs.ext4`).
+    pub base_image: String,
+    /// Ordered build steps run inside the isolated build VM.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<TemplateBuildStep>,
+    #[serde(default = "default_template_vcpu")]
+    pub vcpu_count: u8,
+    #[serde(default = "default_template_memory_mib")]
+    pub memory_mib: u32,
+    /// Optional explicit ext4 rootfs size in MiB (auto-sized with headroom when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_size_mib: Option<u32>,
+    /// Target Linux CPU architecture (`amd64` or `arm64`).
+    #[serde(default = "default_template_arch")]
+    pub arch: String,
+    /// Worker pool responsible for building and hosting this template.
+    #[serde(
+        default = "default_pool_id",
+        skip_serializing_if = "is_default_pool_id"
+    )]
+    pub pool: String,
+    /// Build-time-only L7 egress allowlist (e.g. `pypi.org`, `registry.npmjs.org`).
+    /// Never inherited by sandboxes launched from this template.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_network_allowed_hosts: Vec<String>,
+    /// Optional host-side secret reference (`env://...` or `file://...`) for
+    /// private OCI registry authentication. Plaintext credentials are rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_auth_ref: Option<String>,
+    /// Whether to boot a build VM and commit a Golden Snapshot for sub-50ms clone launches.
+    #[serde(default = "default_template_true")]
+    pub bake_snapshot: bool,
+    /// Optional named `RuntimeProfile` used for default VMM flags when launching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+impl TemplateSpec {
+    /// Validates all fields fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when any field is empty, unsafe,
+    /// or contains disallowed values.
+    pub fn validate(&self) -> Result<(), ControlError> {
+        if self.base_image.trim().is_empty()
+            || self
+                .base_image
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "invalid template base_image: {:?}",
+                self.base_image
+            )));
+        }
+        if self.vcpu_count == 0 {
+            return Err(ControlError::InvalidSpec(
+                "template vcpu_count must be > 0".to_owned(),
+            ));
+        }
+        if self.memory_mib < 128 {
+            return Err(ControlError::InvalidSpec(
+                "template memory_mib must be >= 128".to_owned(),
+            ));
+        }
+        if let Some(disk) = self.disk_size_mib
+            && disk < 64
+        {
+            return Err(ControlError::InvalidSpec(
+                "template disk_size_mib must be >= 64".to_owned(),
+            ));
+        }
+        let arch = self.arch.trim().to_ascii_lowercase();
+        if !matches!(arch.as_str(), "amd64" | "x86_64" | "arm64" | "aarch64") {
+            return Err(ControlError::InvalidSpec(format!(
+                "unsupported template arch {:?} (expected amd64 or arm64)",
+                self.arch
+            )));
+        }
+        if let Some(auth_ref) = &self.registry_auth_ref
+            && !(auth_ref.starts_with("env://") || auth_ref.starts_with("file:///"))
+        {
+            return Err(ControlError::InvalidSpec(
+                "registry_auth_ref must use env://VAR or file:///abs/path (plaintext credentials are forbidden)"
+                    .to_owned(),
+            ));
+        }
+        for step in &self.steps {
+            match step {
+                TemplateBuildStep::Run { cmd, .. } => {
+                    if cmd.trim().is_empty() {
+                        return Err(ControlError::InvalidSpec(
+                            "template run step cmd must not be empty".to_owned(),
+                        ));
+                    }
+                }
+                TemplateBuildStep::Workdir { path } => {
+                    if !path.starts_with('/') || path.contains('\0') {
+                        return Err(ControlError::InvalidSpec(format!(
+                            "template workdir must be an absolute path: {path:?}"
+                        )));
+                    }
+                }
+                TemplateBuildStep::Copy { dest, .. } => {
+                    if !dest.starts_with('/') || dest.contains("..") || dest.contains('\0') {
+                        return Err(ControlError::InvalidSpec(format!(
+                            "template copy dest must be a clean absolute path: {dest:?}"
+                        )));
+                    }
+                }
+                TemplateBuildStep::StartCmd { args, .. } => {
+                    if args.is_empty() || args[0].trim().is_empty() {
+                        return Err(ControlError::InvalidSpec(
+                            "template start_cmd args must not be empty".to_owned(),
+                        ));
+                    }
+                }
+                TemplateBuildStep::ReadyCmd { cmd, .. } => {
+                    if cmd.trim().is_empty() {
+                        return Err(ControlError::InvalidSpec(
+                            "template ready_cmd must not be empty".to_owned(),
+                        ));
+                    }
+                }
+                TemplateBuildStep::Env { vars } => {
+                    if vars.keys().any(|k| k.trim().is_empty() || k.contains('=')) {
+                        return Err(ControlError::InvalidSpec(
+                            "template env step contains invalid variable name".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Durable template record managed by the control plane across all repository
+/// backends (PostgreSQL, SQLite, LSM, `FileStore`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TemplateRecord {
+    pub tenant: String,
+    pub template_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub version: u64,
+    pub status: TemplateStatus,
+    pub spec: TemplateSpec,
+    /// Pinned OCI manifest digest (`sha256:...`) resolved during build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_oci_digest: Option<String>,
+    /// Content-addressed SHA-256 hex digest of the built `rootfs.ext4` in CAS (`cas://<hex>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_digest: Option<String>,
+    /// Optional Golden Snapshot reference for sub-50ms clone launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_snapshot: Option<GoldenSnapshotRef>,
+    /// Guest init binary path inside rootfs (e.g. `"/sbin/mabox-init"` for OCI-built images).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_path: Option<String>,
+    /// Extracted OCI runtime defaults (`Env`, `WorkingDir`, `User`, `Entrypoint`, `Cmd`).
+    #[serde(default)]
+    pub oci_metadata: TemplateOciMetadata,
+    /// Deterministic build cache digest covering `base_image` + ordered `steps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
+    /// Worker node currently building this template (when `status == Building`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_builder_node: Option<String>,
+    /// Bounded recent build log lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub created_unix_ms: u64,
+    pub updated_unix_ms: u64,
+}
+
+impl TemplateRecord {
+    /// Returns the normalized pool name owning this template.
+    #[must_use]
+    pub fn pool(&self) -> &str {
+        normalize_pool_id(&self.spec.pool)
+    }
+
+    /// Returns the `cas://<sha256>` rootfs reference when built into CAS.
+    #[must_use]
+    pub fn cas_rootfs_ref(&self) -> Option<String> {
+        self.rootfs_digest
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .map(|d| format!("cas://{d}"))
+    }
+
+    /// Computes merged default environment variables (OCI image `Env` overlaid
+    /// by explicit `TemplateBuildStep::Env` steps in declaration order).
+    #[must_use]
+    pub fn effective_env(&self) -> BTreeMap<String, String> {
+        let mut env = self.oci_metadata.env.clone();
+        for step in &self.spec.steps {
+            if let TemplateBuildStep::Env { vars } = step {
+                for (k, v) in vars {
+                    env.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        env
+    }
+
+    /// Computes effective default working directory (last `Workdir` step or OCI `WorkingDir`).
+    #[must_use]
+    pub fn effective_workdir(&self) -> Option<String> {
+        let mut workdir = self.oci_metadata.working_dir.clone();
+        for step in &self.spec.steps {
+            if let TemplateBuildStep::Workdir { path } = step {
+                workdir = Some(path.clone());
+            }
+        }
+        workdir
+    }
+}
+
+/// Template build assignment returned to a polling worker node via `/v1/node/poll`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeTemplateBuildDispatch {
+    pub tenant: String,
+    pub template_id: String,
+    pub version: u64,
+    pub spec: TemplateSpec,
+}
+
+/// Build progress or completion event reported by a worker to `POST /v1/templates/event`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TemplateBuildEvent {
+    pub tenant: String,
+    pub template_id: String,
+    pub version: u64,
+    pub node_id: String,
+    pub status: TemplateStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_oci_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_snapshot: Option<GoldenSnapshotRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_metadata: Option<TemplateOciMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub at_unix_ms: u64,
+}
+
+/// Validates a template identifier or alias.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when the name is empty, too long, or
+/// contains unsafe characters.
+pub fn validate_template_id(name: &str) -> Result<(), ControlError> {
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('-')
+        || name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(ControlError::InvalidSpec(format!(
+            "invalid template id {name:?}: expected 1..=128 ASCII [A-Za-z0-9._-] not starting with '-' or '.'"
+        )));
+    }
+    Ok(())
+}
+
+/// Applies a [`TemplateBuildEvent`] onto an existing [`TemplateRecord`], ignoring
+/// stale versions fail-closed.
+pub fn apply_template_build_event(record: &mut TemplateRecord, event: &TemplateBuildEvent) -> bool {
+    if event.version < record.version {
+        return false;
+    }
+    record.status = event.status;
+    record.assigned_builder_node = Some(event.node_id.clone());
+    record.updated_unix_ms = event.at_unix_ms;
+    if let Some(digest) = &event.resolved_oci_digest {
+        record.resolved_oci_digest = Some(digest.clone());
+    }
+    if let Some(rootfs) = &event.rootfs_digest {
+        record.rootfs_digest = Some(rootfs.clone());
+    }
+    if let Some(golden) = &event.golden_snapshot {
+        record.golden_snapshot = Some(golden.clone());
+    }
+    if let Some(init_path) = &event.init_path {
+        record.init_path = Some(init_path.clone());
+    }
+    if let Some(meta) = &event.oci_metadata {
+        record.oci_metadata = meta.clone();
+    }
+    if let Some(cache_key) = &event.cache_key {
+        record.cache_key = Some(cache_key.clone());
+    }
+    if !event.logs.is_empty() {
+        const MAX_BUILD_LOGS: usize = 500;
+        record.build_logs.extend(event.logs.iter().cloned());
+        if record.build_logs.len() > MAX_BUILD_LOGS {
+            let drain = record.build_logs.len() - MAX_BUILD_LOGS;
+            record.build_logs.drain(..drain);
+        }
+    }
+    if event.status == TemplateStatus::Ready {
+        record.error = None;
+    } else if let Some(err) = &event.error {
+        record.error = Some(err.clone());
+    }
+    true
+}

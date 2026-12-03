@@ -38,12 +38,14 @@ use crate::{
     ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord,
     METERING_STATE_TRANSITION_ACTION, NodeApplyRequest, NodeCommand, NodeCommandKind, NodeDispatch,
     NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId,
-    NodeSpec, OperationKind, OperationPhase, OperationRef, PersistedExecRequest,
-    PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
-    PersistedSpec, PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION,
-    SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
-    command_is_valid_for_state, metering_state_transition_details, requested_audit_action,
-    transitioned_audit_action, unix_now_ms,
+    NodeSpec, NodeTemplateBuildDispatch, OperationKind, OperationPhase, OperationRef,
+    PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
+    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceConfig,
+    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord,
+    SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord,
+    TemplateStatus, apply_template_build_event, command_is_valid_for_state, is_default_pool_id,
+    metering_state_transition_details, normalize_pool_id, requested_audit_action,
+    transitioned_audit_action, unix_now_ms, validate_template_id,
 };
 
 const IDEM_PENDING: u8 = 0;
@@ -200,6 +202,7 @@ struct FjallDriver {
     ks_exec_requests: Keyspace,
     ks_exec_results: Keyspace,
     ks_audit_events: Keyspace,
+    ks_templates: Keyspace,
     sync_tx: Option<UnboundedSender<Arc<SyncWaiter>>>,
     sync_thread: Option<JoinHandle<()>>,
 }
@@ -475,6 +478,46 @@ impl PersistenceBatch<'_> {
             }
         }
     }
+
+    fn put_template(&mut self, record: &TemplateRecord) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_templates,
+                    template_storage_key(&record.tenant, &record.template_id),
+                    encode_lsm_record(record)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                let payload_json =
+                    serde_json::to_string(record).map_err(StoreError::Serialization)?;
+                ops.push(SqliteOp::PutTemplate {
+                    tenant: record.tenant.clone(),
+                    template_id: record.template_id.clone(),
+                    payload_json,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_template(&mut self, tenant: &str, template_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(
+                    &driver.ks_templates,
+                    template_storage_key(tenant, template_id),
+                );
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteTemplate {
+                    tenant: tenant.to_owned(),
+                    template_id: template_id.to_owned(),
+                });
+            }
+        }
+    }
 }
 
 struct LsmBackend {
@@ -496,6 +539,7 @@ struct LsmBackend {
     exec_results: LockFreeMap<String, Arc<Ordered<PersistedExecResult>>>,
     audit_events: LockFreeMap<u64, Arc<AuditEvent>>,
     autoscaler_state: LockFreeMap<u8, Arc<crate::autoscaler::PersistedAutoscalerState>>,
+    templates: LockFreeMap<(String, String), Arc<TemplateRecord>>,
 }
 
 impl Drop for LsmBackend {
@@ -726,6 +770,9 @@ impl LsmStore {
         let ks_audit_events = db
             .keyspace("audit_events", KeyspaceCreateOptions::default)
             .map_err(lsm_err)?;
+        let ks_templates = db
+            .keyspace("templates", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
 
         let meta: LsmMeta = match ks_meta.get(META_KEY).map_err(lsm_err)? {
             Some(bytes) => decode_lsm_record(&bytes)?,
@@ -885,6 +932,18 @@ impl LsmStore {
             let loaded: crate::autoscaler::PersistedAutoscalerState = decode_lsm_record(&raw_as)?;
             autoscaler_state.pin().insert(0, Arc::new(loaded));
         }
+        let templates: LockFreeMap<(String, String), Arc<TemplateRecord>> = LockFreeMap::new();
+        {
+            let tmpl_g = templates.pin();
+            for entry in ks_templates.iter() {
+                let (_key, val) = entry.into_inner().map_err(lsm_err)?;
+                let record: TemplateRecord = decode_lsm_record(&val)?;
+                tmpl_g.insert(
+                    (record.tenant.clone(), record.template_id.clone()),
+                    Arc::new(record),
+                );
+            }
+        }
 
         Ok(Self {
             inner: Arc::new(LsmBackend {
@@ -900,6 +959,7 @@ impl LsmStore {
                     ks_exec_requests,
                     ks_exec_results,
                     ks_audit_events,
+                    ks_templates,
                     sync_tx,
                     sync_thread,
                 })),
@@ -918,6 +978,7 @@ impl LsmStore {
                 exec_results,
                 audit_events,
                 autoscaler_state,
+                templates,
             }),
         })
     }
@@ -943,6 +1004,16 @@ impl LsmStore {
             LockFreeMap::new();
         if let Some(loaded_as) = loaded.autoscaler {
             autoscaler_state.pin().insert(0, Arc::new(loaded_as));
+        }
+        let templates: LockFreeMap<(String, String), Arc<TemplateRecord>> = LockFreeMap::new();
+        {
+            let tmpl_g = templates.pin();
+            for record in loaded.templates {
+                tmpl_g.insert(
+                    (record.tenant.clone(), record.template_id.clone()),
+                    Arc::new(record),
+                );
+            }
         }
 
         let mut max_order = loaded.meta.order_seq;
@@ -1047,6 +1118,7 @@ impl LsmStore {
                 exec_results,
                 audit_events,
                 autoscaler_state,
+                templates,
             }),
         })
     }
@@ -1160,6 +1232,15 @@ impl LsmStore {
             .map_or_else(Default::default, |entry| entry.as_ref().clone());
         let version =
             u32::try_from(self.inner.version.load(Ordering::Acquire)).unwrap_or(STATE_VERSION);
+        let mut templates: Vec<TemplateRecord> = self
+            .inner
+            .templates
+            .pin()
+            .values()
+            .map(|entry| entry.as_ref().clone())
+            .collect();
+        templates.sort_by(|a, b| (&a.tenant, &a.template_id).cmp(&(&b.tenant, &b.template_id)));
+
         Ok(ControlState {
             version: if version == 0 { STATE_VERSION } else { version },
             store_revision: self.inner.store_revision.load(Ordering::Acquire),
@@ -1171,6 +1252,7 @@ impl LsmStore {
             exec_results: exec_results.into_iter().map(|(_, item)| item).collect(),
             audit_events: audit_events.into_iter().map(|(_, item)| item).collect(),
             autoscaler,
+            templates,
             next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
         })
     }
@@ -2641,6 +2723,35 @@ impl LsmStore {
         idempotency_key: &IdempotencyKey,
         now_unix_ms: u64,
     ) -> Result<OperationRef, ControlError> {
+        self.fork_with_policy(source, child, idempotency_key, now_unix_ms, None)
+    }
+
+    /// Lock-free `fork` with optional runtime [`SandboxPolicy`] override so
+    /// child sandboxes never inherit build-time network allowlists or parent
+    /// secrets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when source/checkpoint is missing, child exists,
+    /// policy override is invalid, or commit fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn fork_with_policy(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&SandboxPolicy>,
+    ) -> Result<OperationRef, ControlError> {
+        let normalized_override = match policy_override {
+            Some(policy) => {
+                let mut cloned = policy.clone();
+                cloned.validate()?;
+                cloned.ensure_secret_placeholders();
+                Some(cloned)
+            }
+            None => None,
+        };
         let idem_key = (child.tenant.clone(), idempotency_key.0.clone());
         loop {
             if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
@@ -2712,6 +2823,14 @@ impl LsmStore {
             child_record.assigned_node = None;
             child_record.revision = 1;
             child_record.checkpoint = Some(checkpoint);
+            if let Some(mut override_policy) = normalized_override.clone() {
+                if override_policy.pool.trim().is_empty()
+                    || is_default_pool_id(&override_policy.pool)
+                {
+                    override_policy.pool.clone_from(&child_record.policy.pool);
+                }
+                child_record.policy = override_policy;
+            }
             let spec = match child_record.spec.to_spec() {
                 Ok(spec) => spec,
                 Err(error) => {
@@ -4061,6 +4180,22 @@ impl LsmStore {
             }
         }
 
+        let tmpl_g = self.inner.templates.pin();
+        let existing_tmpls: Vec<(String, String)> = tmpl_g.keys().cloned().collect();
+        let mut next_tmpls = HashSet::with_capacity(state.templates.len());
+        for tmpl in &state.templates {
+            let key = (tmpl.tenant.clone(), tmpl.template_id.clone());
+            next_tmpls.insert(key.clone());
+            batch.put_template(tmpl)?;
+            tmpl_g.insert(key, Arc::new(tmpl.clone()));
+        }
+        for stale in existing_tmpls {
+            if !next_tmpls.contains(&stale) {
+                batch.remove_template(&stale.0, &stale.1);
+                tmpl_g.remove(&stale);
+            }
+        }
+
         let max_len = [
             state.sandboxes.len(),
             state.operations.len(),
@@ -4075,6 +4210,174 @@ impl LsmStore {
         .unwrap_or(0) as u64;
         self.inner.order_seq.fetch_max(max_len, Ordering::AcqRel);
         self.inner.commit_batch_with_meta(batch)
+    }
+    /// Persists or updates a dynamic template record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or commit failure.
+    pub fn upsert_template(&self, record: &TemplateRecord) -> Result<TemplateRecord, ControlError> {
+        validate_template_id(&record.template_id)?;
+        if let Some(alias) = &record.alias {
+            validate_template_id(alias)?;
+        }
+        record.spec.validate()?;
+        let key = (record.tenant.clone(), record.template_id.clone());
+        let mut batch = self.inner.new_batch();
+        batch.put_template(record)?;
+        self.inner.commit_batch_with_meta(batch)?;
+        self.inner
+            .templates
+            .pin()
+            .insert(key, Arc::new(record.clone()));
+        Ok(record.clone())
+    }
+
+    /// Wait-free lookup of a template by `(tenant, template_id_or_alias)`.
+    #[must_use]
+    pub fn get_template(&self, tenant: &str, id_or_alias: &str) -> Option<TemplateRecord> {
+        let guard = self.inner.templates.pin();
+        if let Some(exact) = guard.get(&(tenant.to_owned(), id_or_alias.to_owned())) {
+            return Some(exact.as_ref().clone());
+        }
+        guard
+            .values()
+            .find(|t| t.tenant == tenant && t.alias.as_deref() == Some(id_or_alias))
+            .map(|t| t.as_ref().clone())
+    }
+
+    /// Wait-free listing of durable templates, optionally filtered by `tenant`.
+    #[must_use]
+    pub fn list_templates(&self, tenant: Option<&str>) -> Vec<TemplateRecord> {
+        let mut out: Vec<TemplateRecord> = self
+            .inner
+            .templates
+            .pin()
+            .values()
+            .filter(|t| tenant.is_none_or(|want| t.tenant == want))
+            .map(|t| t.as_ref().clone())
+            .collect();
+        out.sort_by(|a, b| (&a.tenant, &a.template_id).cmp(&(&b.tenant, &b.template_id)));
+        out
+    }
+
+    /// Deletes a template by `(tenant, template_id_or_alias)` and returns the
+    /// deleted record when present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on persistence failure.
+    pub fn delete_template(
+        &self,
+        tenant: &str,
+        id_or_alias: &str,
+    ) -> Result<Option<TemplateRecord>, ControlError> {
+        let Some(found) = self.get_template(tenant, id_or_alias) else {
+            return Ok(None);
+        };
+        let key = (found.tenant.clone(), found.template_id.clone());
+        let mut batch = self.inner.new_batch();
+        batch.remove_template(&found.tenant, &found.template_id);
+        self.inner.commit_batch_with_meta(batch)?;
+        self.inner.templates.pin().remove(&key);
+        Ok(Some(found))
+    }
+
+    /// Atomically claims up to `max_claims` `Pending` templates in `pool` for
+    /// builder worker `node_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on persistence failure.
+    pub fn claim_pending_template_builds(
+        &self,
+        node_id: &str,
+        pool: &str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> Result<Vec<NodeTemplateBuildDispatch>, ControlError> {
+        if max_claims == 0 {
+            return Ok(Vec::new());
+        }
+        let target_pool = normalize_pool_id(pool);
+        let guard = self.inner.templates.pin();
+        let candidate_keys: Vec<(String, String)> = guard
+            .iter()
+            .filter(|(_, t)| t.status == TemplateStatus::Pending && t.pool() == target_pool)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut claimed = Vec::new();
+        let mut batch = self.inner.new_batch();
+        for key in candidate_keys {
+            if claimed.len() >= max_claims {
+                break;
+            }
+            let res = guard.compute(key.clone(), |entry| match entry {
+                Some((_, current))
+                    if current.status == TemplateStatus::Pending
+                        && current.pool() == target_pool =>
+                {
+                    let mut next = current.as_ref().clone();
+                    next.status = TemplateStatus::Building;
+                    next.assigned_builder_node = Some(node_id.to_owned());
+                    next.updated_unix_ms = now_unix_ms;
+                    Operation::Insert(Arc::new(next))
+                }
+                _ => Operation::Abort(()),
+            });
+            if let Compute::Updated {
+                new: (_, updated), ..
+            } = res
+            {
+                batch.put_template(updated.as_ref())?;
+                claimed.push(NodeTemplateBuildDispatch {
+                    tenant: updated.tenant.clone(),
+                    template_id: updated.template_id.clone(),
+                    version: updated.version,
+                    spec: updated.spec.clone(),
+                });
+            }
+        }
+        if !claimed.is_empty() {
+            self.inner.commit_batch_with_meta(batch)?;
+        }
+        Ok(claimed)
+    }
+
+    /// Applies a worker [`TemplateBuildEvent`] using lock-free CAS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when the template does not exist,
+    /// or [`ControlError::Store`] on persistence failure.
+    pub fn apply_template_build_event(
+        &self,
+        event: &TemplateBuildEvent,
+    ) -> Result<TemplateRecord, ControlError> {
+        let key = (event.tenant.clone(), event.template_id.clone());
+        let guard = self.inner.templates.pin();
+        let res = guard.compute(key, |entry| match entry {
+            Some((_, current)) => {
+                let mut next = current.as_ref().clone();
+                apply_template_build_event(&mut next, event);
+                Operation::Insert(Arc::new(next))
+            }
+            None => Operation::Abort(()),
+        });
+        match res {
+            Compute::Updated {
+                new: (_, updated), ..
+            } => {
+                let mut batch = self.inner.new_batch();
+                batch.put_template(updated.as_ref())?;
+                self.inner.commit_batch_with_meta(batch)?;
+                Ok(updated.as_ref().clone())
+            }
+            _ => Err(ControlError::InvalidSpec(format!(
+                "template {}/{} not found",
+                event.tenant, event.template_id
+            ))),
+        }
     }
 }
 
@@ -4313,6 +4616,14 @@ fn sandbox_storage_key(key: &SandboxKey) -> Vec<u8> {
     out.extend_from_slice(key.tenant.as_bytes());
     out.push(0);
     out.extend_from_slice(key.sandbox.as_str().as_bytes());
+    out
+}
+
+fn template_storage_key(tenant: &str, template_id: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(tenant.len() + 1 + template_id.len());
+    out.extend_from_slice(tenant.as_bytes());
+    out.push(0);
+    out.extend_from_slice(template_id.as_bytes());
     out
 }
 

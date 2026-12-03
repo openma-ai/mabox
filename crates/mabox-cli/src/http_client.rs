@@ -98,6 +98,16 @@ impl ApiClient {
         })
     }
 
+    pub async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
+        let body = self
+            .request("DELETE", path, None, "application/json")
+            .await?;
+        serde_json::from_slice(&body).map_err(|error| ApiError {
+            status: None,
+            message: format!("failed to decode JSON response from DELETE {path}: {error}"),
+        })
+    }
+
     pub async fn post_json<B: Serialize, T: DeserializeOwned>(
         &self,
         path: &str,

@@ -555,6 +555,13 @@ impl LazyChunkedMemory {
         })
     }
 
+    fn matches(&self, logical_bytes: u64, chunk_index: &MemoryChunkIndex) -> bool {
+        self.logical_bytes == logical_bytes
+            && self.chunk_bytes == chunk_index.chunk_bytes
+            && self.chunked_blob_digest == chunk_index.chunked_blob.digest
+            && self.chunks.as_ref() == chunk_index.chunks.as_slice()
+    }
+
     fn stats(&self) -> LazyMemoryStatsSnapshot {
         LazyMemoryStatsSnapshot {
             remote_range_fetches: self.remote_range_fetches.load(Ordering::Relaxed),
@@ -3249,7 +3256,16 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
                 serde_json::from_slice(&bytes).map_err(StorageError::Json)
             });
             let _ = fs::remove_file(temporary);
-            manifests.push(result?);
+            match result {
+                Ok(manifest) => manifests.push(manifest),
+                Err(StorageError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(
+                    StorageError::ObjectNotFound(_)
+                    | StorageError::BlobNotFound(_)
+                    | StorageError::ManifestNotFound { .. },
+                ) => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(manifests)
     }
@@ -3263,7 +3279,16 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
                 serde_json::from_slice(&bytes).map_err(StorageError::Json)
             });
             let _ = fs::remove_file(temporary);
-            manifests.push(result?);
+            match result {
+                Ok(manifest) => manifests.push(manifest),
+                Err(StorageError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(
+                    StorageError::ObjectNotFound(_)
+                    | StorageError::BlobNotFound(_)
+                    | StorageError::ManifestNotFound { .. },
+                ) => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(manifests)
     }
@@ -3354,6 +3379,13 @@ pub struct LayerStore {
     layout_ready: Arc<AtomicBool>,
     gc_active: Arc<AtomicBool>,
     verified_cache: Arc<LockFreeMap<Digest, VerifiedFingerprint>>,
+    /// Node-level lock-free shared lazy-memory cache keyed by `chunked_blob` digest.
+    ///
+    /// Concurrent sandboxes restoring from the same Golden Snapshot or checkpoint
+    /// share one `Arc<LazyChunkedMemory>` and one sparse write-through cache file,
+    /// coalescing remote Range-GETs across sandboxes and keeping chunks warm across
+    /// individual sandbox drops until [`Self::gc`] evicts unreferenced entries.
+    lazy_memory_cache: Arc<LockFreeMap<Digest, Arc<LazyChunkedMemory>>>,
     default_runtime_compat: Option<RuntimeCompatFingerprint>,
 }
 
@@ -3424,6 +3456,7 @@ impl LayerStore {
             layout_ready: Arc::new(AtomicBool::new(false)),
             gc_active: Arc::new(AtomicBool::new(false)),
             verified_cache: Arc::new(LockFreeMap::new()),
+            lazy_memory_cache: Arc::new(LockFreeMap::new()),
             default_runtime_compat: None,
         }
     }
@@ -3475,6 +3508,7 @@ impl LayerStore {
             layout_ready: Arc::new(AtomicBool::new(false)),
             gc_active: Arc::new(AtomicBool::new(false)),
             verified_cache: Arc::new(LockFreeMap::new()),
+            lazy_memory_cache: Arc::new(LockFreeMap::new()),
             default_runtime_compat: None,
         }
     }
@@ -5343,21 +5377,82 @@ impl LayerStore {
         })
     }
 
+    /// Returns `true` if the immutable CAS object for `digest` is already
+    /// present on the local node filesystem.
+    #[must_use]
+    pub fn has_local_blob(&self, digest: &Digest) -> bool {
+        self.object_path(digest).is_file()
+    }
+
+    /// Removes one cached shared lazy-memory entry from the node-level registry.
+    ///
+    /// Active [`MemorySnapshotView`] holders keep their `Arc` valid until drop,
+    /// while subsequent restores create a fresh lazy cache instance.
+    pub fn invalidate_lazy_memory_cache(&self, chunked_blob_digest: &Digest) {
+        self.lazy_memory_cache.pin().remove(chunked_blob_digest);
+    }
+
+    /// Returns the number of chunked base-memory blobs currently resident in
+    /// the node-level shared lazy-memory cache.
+    #[must_use]
+    pub fn lazy_memory_cache_len(&self) -> usize {
+        self.lazy_memory_cache.pin().len()
+    }
+
+    fn open_or_create_lazy_chunked(
+        &self,
+        logical_bytes: u64,
+        chunk_index: &MemoryChunkIndex,
+        remote: &Arc<dyn ArtifactBackend>,
+    ) -> Result<Arc<LazyChunkedMemory>, StorageError> {
+        let key = &chunk_index.chunked_blob.digest;
+        let guard = self.lazy_memory_cache.pin();
+        if let Some(existing) = guard.get(key)
+            && existing.matches(logical_bytes, chunk_index)
+        {
+            return Ok(Arc::clone(existing));
+        }
+
+        self.ensure_layout()?;
+        let candidate = Arc::new(LazyChunkedMemory::new(
+            &self.root.join("cache/lazy"),
+            logical_bytes,
+            chunk_index,
+            Arc::clone(remote),
+            self.remote_prefetch_chunks,
+        )?);
+        match guard.try_insert(key.clone(), Arc::clone(&candidate)) {
+            Ok(_) => Ok(candidate),
+            Err(err) => {
+                if err.current.matches(logical_bytes, chunk_index) {
+                    Ok(Arc::clone(err.current))
+                } else {
+                    guard.insert(key.clone(), Arc::clone(&candidate));
+                    Ok(candidate)
+                }
+            }
+        }
+    }
+
     fn open_base_memory_source(
         &self,
         manifest: &CheckpointManifest,
     ) -> Result<BaseMemorySource, StorageError> {
         let base_object = self.object_path(&manifest.memory.digest);
         if base_object.is_file() {
-            match self.verify_and_resolve_unlocked(&manifest.memory.digest) {
-                Ok((verified_base, base_path)) => {
+            // Verify against the immutable CAS object directly instead of calling
+            // `resolve_unlocked`/`promote_hot`: large guest memory images (e.g. >=1 GiB)
+            // exceed the hot-cache budget and would otherwise evict small blobs from
+            // `cache/hot` right between `prepare_checkpoint_as` and Firecracker load.
+            match self.verify_or_fetch_unlocked(&manifest.memory.digest) {
+                Ok(verified_base) => {
                     if verified_base.bytes != manifest.memory.bytes {
                         return Err(StorageError::Backend(format!(
                             "verified base memory size {} does not match manifest size {}",
                             verified_base.bytes, manifest.memory.bytes
                         )));
                     }
-                    return Ok(BaseMemorySource::Local(SnapshotFile::open(&base_path)?));
+                    return Ok(BaseMemorySource::Local(SnapshotFile::open(&base_object)?));
                 }
                 Err(error) => {
                     if let (Some(chunk_index), Some(remote)) =
@@ -5373,15 +5468,12 @@ impl LayerStore {
                             self.cache_path(CacheTier::Warm, &manifest.memory.digest),
                         );
                         validate_memory_chunk_index(chunk_index, manifest.memory.bytes)?;
-                        self.ensure_layout()?;
-                        let lazy = LazyChunkedMemory::new(
-                            &self.root.join("cache/lazy"),
+                        let lazy = self.open_or_create_lazy_chunked(
                             manifest.memory.bytes,
                             chunk_index,
-                            Arc::clone(remote),
-                            self.remote_prefetch_chunks,
+                            remote,
                         )?;
-                        return Ok(BaseMemorySource::LazyRemote(Arc::new(lazy)));
+                        return Ok(BaseMemorySource::LazyRemote(lazy));
                     }
                     return Err(error);
                 }
@@ -5391,15 +5483,9 @@ impl LayerStore {
             && remote.supports_range_fetch()
         {
             validate_memory_chunk_index(chunk_index, manifest.memory.bytes)?;
-            self.ensure_layout()?;
-            let lazy = LazyChunkedMemory::new(
-                &self.root.join("cache/lazy"),
-                manifest.memory.bytes,
-                chunk_index,
-                Arc::clone(remote),
-                self.remote_prefetch_chunks,
-            )?;
-            return Ok(BaseMemorySource::LazyRemote(Arc::new(lazy)));
+            let lazy =
+                self.open_or_create_lazy_chunked(manifest.memory.bytes, chunk_index, remote)?;
+            return Ok(BaseMemorySource::LazyRemote(lazy));
         }
         let _ = self.ensure_manifest_memory_local_unlocked(manifest)?;
         let (verified_base, base_path) =
@@ -5774,8 +5860,14 @@ impl LayerStore {
             pinned.push(chunk_index.chunked_blob.digest.clone());
         }
         self.pin_verified_unlocked(target_owner, &pinned)?;
+        let snapshot_object = self.object_path(&manifest.vm_state.digest);
+        let snapshot_path = if snapshot_object.is_file() {
+            snapshot_object
+        } else {
+            self.resolve_unlocked(&manifest.vm_state.digest)?
+        };
         Ok(PreparedCheckpoint {
-            snapshot_path: self.resolve_unlocked(&manifest.vm_state.digest)?,
+            snapshot_path,
             writable_rootfs,
             manifest,
             target_owner: target_owner.to_owned(),
@@ -6190,9 +6282,13 @@ impl LayerStore {
             }
         }
         for path in self.pin_paths()? {
+            let raw = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(StorageError::Io(error)),
+            };
             let pins: BTreeSet<Digest> =
-                serde_json::from_slice(&fs::read(path).map_err(StorageError::Io)?)
-                    .map_err(StorageError::Json)?;
+                serde_json::from_slice(&raw).map_err(StorageError::Json)?;
             for digest in pins {
                 *refs.blobs.entry(digest).or_default() += 1;
             }
@@ -6251,7 +6347,11 @@ impl LayerStore {
             }
         }
         self.clean_cache()?;
-        self.gc_remote_unlocked(&mut report)?;
+        self.clean_lazy_cache(&refs, cutoff)?;
+        // Deliberately do NOT invoke `gc_remote_unlocked()` during per-node local GC:
+        // running unguarded remote bucket deletion from every worker deletes live
+        // in-flight blobs uploaded by peer workers and poisons `known_remote` caches.
+        // Remote bucket GC is strictly opt-in via explicit single-leader `gc_remote()`.
         Ok(report)
     }
 
@@ -6291,15 +6391,18 @@ impl LayerStore {
         }
         // Keep local references until the remote commit has been observed.
         for path in self.manifest_paths()?.into_iter().chain(self.pin_paths()?) {
+            let raw = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(StorageError::Io(error)),
+            };
             if path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("pins")) {
                 let pins: BTreeSet<Digest> =
-                    serde_json::from_slice(&fs::read(&path).map_err(StorageError::Io)?)
-                        .map_err(StorageError::Json)?;
+                    serde_json::from_slice(&raw).map_err(StorageError::Json)?;
                 live.extend(pins);
             } else {
                 let manifest: CheckpointManifest =
-                    serde_json::from_slice(&fs::read(&path).map_err(StorageError::Io)?)
-                        .map_err(StorageError::Json)?;
+                    serde_json::from_slice(&raw).map_err(StorageError::Json)?;
                 live.extend(manifest_digests(&manifest));
             }
         }
@@ -6456,18 +6559,15 @@ impl LayerStore {
         let mut entries = cache_entries(&directory)?;
         let mut total = entries.iter().map(|entry| entry.bytes).sum::<u64>();
         if total > capacity {
-            let pinned = if !demote_to_warm && self.remote.is_some() {
-                Some(self.load_pinned_digests()?)
-            } else {
-                None
-            };
+            let pinned = self.load_pinned_digests()?;
+            let in_flight_cutoff = SystemTime::now()
+                .checked_sub(Duration::from_secs(5))
+                .unwrap_or(UNIX_EPOCH);
             let is_protected = |digest: &Digest| protected.contains(&digest);
             entries.sort_by_key(|entry| {
                 (
                     is_protected(&entry.digest),
-                    pinned
-                        .as_ref()
-                        .is_some_and(|pins| pins.contains(&entry.digest)),
+                    pinned.contains(&entry.digest),
                     entry.modified,
                 )
             });
@@ -6489,9 +6589,11 @@ impl LayerStore {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(StorageError::Io(error)),
                 }
-                if let Some(pinned) = &pinned
+                if !demote_to_warm
+                    && self.remote.is_some()
                     && !is_protected(&entry.digest)
                     && !pinned.contains(&entry.digest)
+                    && entry.modified <= in_flight_cutoff
                     && !self.cache_path(CacheTier::Hot, &entry.digest).is_file()
                 {
                     self.invalidate_verified(&entry.digest);
@@ -6533,6 +6635,50 @@ impl LayerStore {
             true,
             &[],
         )
+    }
+
+    fn clean_lazy_cache(&self, refs: &RefIndex, cutoff: SystemTime) -> Result<(), StorageError> {
+        let guard = self.lazy_memory_cache.pin();
+        let mut live_paths = BTreeSet::new();
+        let mut evict_keys = Vec::new();
+        for (digest, entry) in &guard {
+            let keep_by_ref = refs.blobs.contains_key(digest);
+            let keep_by_grace = fs::metadata(&entry.cache_path)
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|modified| modified > cutoff);
+            if keep_by_ref || keep_by_grace {
+                live_paths.insert(entry.cache_path.clone());
+            } else {
+                evict_keys.push(digest.clone());
+            }
+        }
+        for digest in evict_keys {
+            guard.remove(&digest);
+        }
+        drop(guard);
+
+        let lazy_dir = self.root.join("cache/lazy");
+        if lazy_dir.is_dir() {
+            for entry in fs::read_dir(&lazy_dir).map_err(StorageError::Io)? {
+                let path = entry.map_err(StorageError::Io)?.path();
+                if !path.is_file() || live_paths.contains(&path) {
+                    continue;
+                }
+                let modified = match fs::metadata(&path).and_then(|meta| meta.modified()) {
+                    Ok(modified) => modified,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(StorageError::Io(error)),
+                };
+                if modified <= cutoff {
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(StorageError::Io(error)),
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn manifest_paths(&self) -> Result<Vec<PathBuf>, StorageError> {
@@ -11882,9 +12028,26 @@ mod tests {
 
         let corrupt_view = node_b
             .open_memory_snapshot_view(&prepared.manifest)
-            .expect("open fresh lazy view over corrupted remote blob");
+            .expect("open shared lazy view on node_b over corrupted remote blob");
         assert!(corrupt_view.is_lazy_remote());
 
+        // Chunk 9 was already verified & cached locally on node_b by Step 3, so
+        // node-level sharing serves it locally with 0 additional remote Range-GETs.
+        let fetches_before_cached_c9 = corrupt_view.lazy_stats().remote_range_fetches;
+        let mut cached_c9 = vec![0_u8; PAGE];
+        assert_eq!(
+            corrupt_view
+                .read_at((9 * CHUNK) as u64, &mut cached_c9)
+                .expect("already-verified chunk 9 served from shared node cache"),
+            MemoryReadKind::Data
+        );
+        assert_eq!(cached_c9, memory_oracle[9 * CHUNK..9 * CHUNK + PAGE]);
+        assert_eq!(
+            corrupt_view.lazy_stats().remote_range_fetches,
+            fetches_before_cached_c9
+        );
+
+        // Unfetched compressed chunk 12 MUST fetch from remote and fail closed with CorruptBlob.
         let mut corrupt_buf = vec![0_u8; PAGE];
         let err_compressed = corrupt_view.read_at((12 * CHUNK) as u64, &mut corrupt_buf);
         assert!(
@@ -11898,10 +12061,168 @@ mod tests {
             Err(StorageError::CorruptBlob { .. })
         ));
 
-        let err_raw = corrupt_view.read_at((9 * CHUNK) as u64, &mut corrupt_buf);
+        // Fresh cold node_d (or invalidated cache) fails closed on BOTH compressed chunk 12
+        // and uncompressed chunk 9.
+        let node_d = LayerStore::with_backend(
+            directory.path.join("node-d"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        );
+        let prepared_d = node_d
+            .prepare_checkpoint_for_lazy_uffd("sb-cold-d", "sb-lazy", "cp-0")
+            .expect("prepare checkpoint on cold node_d");
+        let cold_corrupt_view = node_d
+            .open_memory_snapshot_view(&prepared_d.manifest)
+            .expect("open cold lazy view over corrupted remote blob");
+        let err_raw = cold_corrupt_view.read_at((9 * CHUNK) as u64, &mut corrupt_buf);
         assert!(
             matches!(err_raw, Err(StorageError::CorruptBlob { .. })),
             "corrupted uncompressed chunk must fail closed with CorruptBlob, got {err_raw:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shared_lazy_memory_cache_coalesces_across_sandboxes_survives_drop_and_gcs_cleanly() {
+        const PAGE: usize = 4096;
+        const CHUNK: usize = DEFAULT_MEMORY_CHUNK_BYTES as usize;
+        const CHUNK_COUNT: usize = 6;
+        const MEM_BYTES: usize = CHUNK * CHUNK_COUNT;
+
+        let directory = TestDirectory::new("shared-lazy-cache");
+        let remote_root = directory.path.join("remote");
+        let counting_inner = Arc::new(RangeCountingObjectStore::new(&remote_root));
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            SharedRangeCountingStore(Arc::clone(&counting_inner)),
+        ));
+
+        let node_a = LayerStore::with_backend(
+            directory.path.join("node-a"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_memory(true);
+
+        let rootfs_src = directory.path.join("base.ext4");
+        fs::write(&rootfs_src, vec![0x42_u8; 32 * 1024]).expect("write rootfs");
+        let base = node_a.put_file(&rootfs_src).expect("import base");
+        let writable = node_a
+            .create_writable_layer("sb-golden", &base.digest)
+            .expect("writable");
+        let snapshot_path = directory.path.join("vm.state");
+        fs::write(&snapshot_path, b"golden-vm-state").expect("vm state");
+
+        let mut memory_oracle = vec![0_u8; MEM_BYTES];
+        for chunk_idx in 0..CHUNK_COUNT {
+            let start = chunk_idx * CHUNK;
+            memory_oracle[start..start + CHUNK].fill(u8::try_from(chunk_idx + 0x11).expect("tag"));
+        }
+        let memory_path = directory.path.join("golden.mem");
+        fs::write(&memory_path, &memory_oracle).expect("write golden mem");
+
+        let manifest = node_a
+            .commit_checkpoint(
+                "sb-golden",
+                "v1",
+                &base.digest,
+                &writable.path,
+                &snapshot_path,
+                &memory_path,
+            )
+            .expect("commit golden checkpoint");
+        let chunked_digest = manifest
+            .memory_chunk_index
+            .as_ref()
+            .expect("chunk index")
+            .chunked_blob
+            .digest
+            .clone();
+
+        let node_b = LayerStore::with_backend(
+            directory.path.join("node-b"),
+            LayerStoreConfig {
+                gc_grace: Duration::from_secs(0),
+                ..LayerStoreConfig::default()
+            },
+            Arc::clone(&backend),
+        )
+        .with_remote_prefetch_chunks(0);
+        counting_inner.reset_counts();
+
+        // 1) 12 concurrent sandboxes restoring the same Golden Snapshot on node_b coalesce into
+        // ONE shared LazyChunkedMemory and issue exactly 1 remote Range-GET for chunk 2!
+        let prepared_list: Vec<_> = (0..12_usize)
+            .map(|i| {
+                node_b
+                    .prepare_checkpoint_for_lazy_uffd(&format!("sb-clone-{i}"), "sb-golden", "v1")
+                    .expect("prepare clone")
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for prepared in &prepared_list {
+                let store = &node_b;
+                let expected = &memory_oracle[2 * CHUNK..2 * CHUNK + PAGE];
+                scope.spawn(move || {
+                    let view = store
+                        .open_memory_snapshot_view(&prepared.manifest)
+                        .expect("open shared view");
+                    let mut buf = vec![0_u8; PAGE];
+                    let kind = view.read_at((2 * CHUNK) as u64, &mut buf).expect("read");
+                    assert_eq!(kind, MemoryReadKind::Data);
+                    assert_eq!(buf, expected);
+                });
+            }
+        });
+        assert_eq!(
+            counting_inner.range_gets.load(AtomicOrdering::Relaxed),
+            1,
+            "12 concurrent sandboxes must share one node-level chunk cache and issue only 1 Range-GET"
+        );
+        assert_eq!(node_b.lazy_memory_cache_len(), 1);
+
+        // 2) All 12 views have been dropped above; a 13th sandbox STILL hits the warm local cache
+        // with ZERO remote Range-GETs!
+        let prepared_13 = node_b
+            .prepare_checkpoint_for_lazy_uffd("sb-clone-13", "sb-golden", "v1")
+            .expect("prepare clone 13");
+        let view_13 = node_b
+            .open_memory_snapshot_view(&prepared_13.manifest)
+            .expect("open view 13");
+        let mut buf_13 = vec![0_u8; PAGE];
+        assert_eq!(
+            view_13
+                .read_at((2 * CHUNK) as u64, &mut buf_13)
+                .expect("warm hit"),
+            MemoryReadKind::Data
+        );
+        assert_eq!(buf_13, memory_oracle[2 * CHUNK..2 * CHUNK + PAGE]);
+        assert_eq!(
+            counting_inner.range_gets.load(AtomicOrdering::Relaxed),
+            1,
+            "cache must survive individual sandbox drops"
+        );
+        drop(view_13);
+
+        // 3) GC retains the cached entry while manifests/pins reference chunked_digest,
+        // then evicts it once all references are removed.
+        let future = SystemTime::now() + Duration::from_secs(60);
+        let _ = node_b.gc(future).expect("gc while referenced");
+        assert_eq!(node_b.lazy_memory_cache_len(), 1);
+
+        for i in 0..12_usize {
+            let _ = node_b.unpin_owner(&format!("sb-clone-{i}"));
+        }
+        let _ = node_b.unpin_owner("sb-clone-13");
+        let _ = fs::remove_file(node_b.manifest_path("sb-golden", "v1"));
+        let _ = node_b.gc(future).expect("gc after unreferenced");
+        assert_eq!(
+            node_b.lazy_memory_cache_len(),
+            0,
+            "unreferenced lazy cache entry must be evicted by GC"
+        );
+        assert!(
+            !node_b.has_local_blob(&chunked_digest),
+            "chunked_blob was never downloaded monolithically"
         );
     }
 
@@ -12264,6 +12585,107 @@ mod tests {
             .expect("create writable layer");
         assert_eq!(fs::read(&writable.path).expect("read writable"), payload);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepared_snapshot_path_survives_large_memory_view_exceeding_hot_cache() {
+        let dir = TestDirectory::new("snapshot-path-survives-hot-eviction");
+        let store = LayerStore::with_config(
+            &dir.path,
+            LayerStoreConfig {
+                hot_cache_capacity_bytes: 4 * 1024,
+                warm_cache_capacity_bytes: 256 * 1024,
+                gc_grace: Duration::from_secs(1),
+            },
+        );
+        let base = store.put_bytes(b"base-rootfs-bytes").expect("put base");
+        let writable = store
+            .create_writable_layer("sb-big", &base.digest)
+            .expect("writable");
+        let snap = dir.path.join("vm.snap");
+        let mem = dir.path.join("vm.mem");
+        fs::write(&snap, b"firecracker-vmstate-header").expect("write snap");
+        // Base memory (64 KiB) exceeds the 4 KiB hot-cache limit.
+        fs::write(&mem, vec![0xAB_u8; 64 * 1024]).expect("write mem");
+
+        store
+            .commit_checkpoint("sb-big", "cp-1", &base.digest, &writable.path, &snap, &mem)
+            .expect("commit");
+
+        let prepared = store
+            .prepare_checkpoint_as("sb-clone", "sb-big", "cp-1")
+            .expect("prepare");
+        assert!(
+            prepared.snapshot_path.is_file(),
+            "snapshot_path must exist right after prepare"
+        );
+        // Opening a UFFD snapshot view over a base memory blob larger than hot_capacity
+        // must never evict or invalidate `prepared.snapshot_path`.
+        let view = store
+            .open_memory_snapshot_view(&prepared.manifest)
+            .expect("open view");
+        let mut page = vec![0_u8; 4096];
+        let kind = view.read_at(0, &mut page).expect("read page");
+        assert_eq!(kind, MemoryReadKind::Data);
+        assert!(page.iter().all(|&b| b == 0xAB));
+        assert!(
+            prepared.snapshot_path.is_file(),
+            "snapshot_path must remain readable on immutable CAS after opening large memory view"
+        );
+        store.unpin_owner("sb-clone").expect("unpin");
+    }
+
+    #[test]
+    fn local_gc_does_not_delete_remote_blobs_and_clone_shares_lazy_cache() {
+        let dir = TestDirectory::new("local-gc-remote-safe");
+        let local_root = dir.path.join("local");
+        let remote_root = dir.path.join("remote");
+        let remote_reader = FilesystemObjectStore::new(&remote_root);
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(&remote_root),
+        ));
+        let store = LayerStore::with_backend(
+            &local_root,
+            LayerStoreConfig {
+                hot_cache_capacity_bytes: 16 * 1024 * 1024,
+                warm_cache_capacity_bytes: 64 * 1024 * 1024,
+                gc_grace: Duration::from_secs(0),
+            },
+            Arc::clone(&backend),
+        );
+
+        // Publish a blob into remote store with no local manifest.
+        let foreign_blob = store.put_bytes(b"other-node-checkpoint-data").expect("put");
+        // Verify blob exists in remote store.
+        let remote_keys_before = remote_reader.list("blobs/").expect("list remote before");
+        assert!(
+            !remote_keys_before.is_empty(),
+            "blob must be published to remote store"
+        );
+
+        // Local `gc()` must NEVER delete remote objects (remote GC requires explicit `gc_remote()`).
+        let _report = store
+            .gc(SystemTime::now() + Duration::from_secs(60))
+            .expect("local gc");
+        let remote_keys_after = remote_reader.list("blobs/").expect("list remote after");
+        assert_eq!(
+            remote_keys_after, remote_keys_before,
+            "local worker gc() must never sweep shared multi-node remote blobs"
+        );
+
+        // Cloning `LayerStore` (used across 64 worker shards) shares `verified_cache`,
+        // `lazy_memory_cache`, and the remote `ArtifactBackend`.
+        let cloned = store.clone();
+        assert!(Arc::ptr_eq(&store.verified_cache, &cloned.verified_cache));
+        assert!(Arc::ptr_eq(
+            &store.lazy_memory_cache,
+            &cloned.lazy_memory_cache
+        ));
+        assert!(Arc::ptr_eq(
+            store.remote.as_ref().expect("remote"),
+            cloned.remote.as_ref().expect("remote"),
+        ));
+        let _ = foreign_blob;
     }
 
     #[test]

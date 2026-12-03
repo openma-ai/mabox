@@ -209,6 +209,7 @@ fn main() -> ExitCode {
         control_api_token,
         node_registration_token: env_non_empty("MABOX_EDGE_TUNNEL_SECRET")
             .or_else(|| env_non_empty("MABOX_NODE_REGISTRATION_TOKEN")),
+        control_registration_token: env_non_empty("MABOX_NODE_REGISTRATION_TOKEN"),
         public_ports: env_port_set("MABOX_EDGE_PUBLIC_PORTS"),
         blocked_ports: env_port_set("MABOX_EDGE_BLOCKED_PORTS"),
         rewrite_host_header: env_bool("MABOX_EDGE_REWRITE_HOST", true),

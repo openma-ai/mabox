@@ -88,6 +88,9 @@ spec:
               value: "1500"
             - name: MABOX_CONTROL_DRAIN_TIMEOUT_MS
               value: "7000"
+            # Scheduler placement policy: `most_loaded` (1:1 comfort-first bin-pack),
+            # `dense_pack` (high-density effective bin-pack for 2.5x-4x oversubscription),
+            # or `least_loaded`.
             - name: MABOX_SCHEDULER_STRATEGY
               value: "most_loaded"
             - name: MABOX_ARTIFACT_ROOTFS
@@ -112,6 +115,14 @@ spec:
             # - Lock-free PG17 CAS lease prevents duplicate VM creation across Cloud Run replicas
             - name: MABOX_AUTOSCALER_ENABLED
               value: "true"
+            # Cloud-agnostic worker driver: `auto` | `http` | `static` | `gce` | `none`.
+            # When using GCE on Cloud Run, native HTTPS Compute Engine REST API runs
+            # automatically using the Cloud Run metadata server ADC token (no gcloud CLI needed).
+            - name: MABOX_WORKER_DRIVER
+              value: "auto"
+            # Density policy: `mild_sponge` (default) | `high_density` | `strict`.
+            - name: MABOX_AUTOSCALER_OVERSUBSCRIPTION_MODE
+              value: "mild_sponge"
             - name: MABOX_CONTROL_PUBLIC_ENDPOINT
               value: "https://mabox-control-server-REPLACE_ME.a.run.app"
             - name: MABOX_AUTOSCALER_MIN_NODES
@@ -120,12 +131,18 @@ spec:
               value: "16"
             - name: MABOX_AUTOSCALER_IDLE_COOLDOWN_SECS
               value: "300"
+            - name: MABOX_AUTOSCALER_BURST_IDLE_COOLDOWN_SECS
+              value: "90"
             - name: MABOX_AUTOSCALER_SCALE_UP_UTILIZATION_PCT
               value: "80"
             - name: MABOX_AUTOSCALER_SCALE_UP_ON_OVERCOMMIT
               value: "true"
             - name: MABOX_AUTOSCALER_ENABLE_REBALANCE
               value: "true"
+            - name: MABOX_AUTOSCALER_MAX_HOST_MEMORY_USED_PCT
+              value: "80"
+            - name: MABOX_AUTOSCALER_MAX_HOST_CPU_USED_PCT
+              value: "80"
             - name: MABOX_AUTOSCALER_ENABLE_DEFRAG
               value: "true"
             - name: MABOX_GCE_PROJECT

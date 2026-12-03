@@ -495,6 +495,13 @@ pub enum Payload {
     },
     /// Closes `stdin` cleanly on an active interactive session.
     InteractiveEof,
+    /// Resynchronizes guest `CLOCK_REALTIME` after snapshot restore or pause
+    /// so TLS/JWT/OAuth timestamps remain accurate.
+    SyncClock {
+        unix_ms: u64,
+    },
+    /// Confirms that guest `CLOCK_REALTIME` was updated.
+    ClockSynced,
     /// Initiates protocol version & capability negotiation with the guest agent (ADR-012).
     Hello {
         min_version: u16,

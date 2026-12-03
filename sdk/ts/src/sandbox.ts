@@ -82,6 +82,58 @@ export interface OperationResponseView {
   sandbox: SandboxRecordView;
 }
 
+export interface OperationRecordView {
+  id: string;
+  kind: string;
+  tenant: string;
+  sandbox: string;
+  phase: string;
+  generation: number;
+  fence_token: number;
+  command?: unknown;
+  error?: string | null;
+}
+
+export interface SandboxListOptions {
+  /** Optional tenant filter (defaults to client tenant when omitted for non-admin scopes). */
+  tenant?: string;
+  /** Optional observed state filter (e.g. `"running"`, `"paused"`, `"failed"`). */
+  status?: string;
+  /** Optional assigned worker node filter. */
+  node?: string;
+  /** Optional key-value metadata label filters (AND semantics). */
+  labels?: Record<string, string>;
+  /** Maximum records per page (`1..=500`, default `50`). */
+  limit?: number;
+  /** Opaque keyset pagination cursor returned by the previous page. */
+  cursor?: string;
+}
+
+export interface SandboxListPage {
+  sandboxes: SandboxRecordView[];
+  next_cursor: string | null;
+}
+
+export interface OperationListOptions {
+  /** Optional tenant filter. */
+  tenant?: string;
+  /** Optional sandbox ID filter. */
+  sandbox?: string;
+  /** Optional operation kind filter (e.g. `"create"`, `"exec"`, `"pause"`). */
+  kind?: string;
+  /** Optional operation phase filter (e.g. `"pending"`, `"running"`, `"succeeded"`, `"failed"`). */
+  phase?: string;
+  /** Maximum records per page (`1..=500`, default `50`). */
+  limit?: number;
+  /** Opaque keyset pagination cursor returned by the previous page. */
+  cursor?: string;
+}
+
+export interface OperationListPage {
+  operations: OperationRecordView[];
+  next_cursor: string | null;
+}
+
 export interface AuditEventView {
   timestamp_unix_ms: number;
   tenant: string;
@@ -388,6 +440,8 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   secrets?: Record<string, SecretConfig>;
   /** Gondolin-style declarative mounts (`Mount.memory()`, `Mount.readonly(...)`, `Mount.shadow(...)`). */
   mounts?: Record<string, MountConfig>;
+  /** Key-value metadata labels attached to the sandbox policy (max 32 entries). */
+  labels?: Record<string, string>;
   /** Maximum time to wait for VM boot / golden clone to become `Running` (default 30_000 ms). */
   readyTimeoutMs?: number;
   /**
@@ -737,6 +791,66 @@ export class MaboxClient {
   async listProfiles(): Promise<RuntimeProfileView[]> {
     const res = await this.request<{ profiles: RuntimeProfileView[] }>("GET", "/v1/profiles");
     return res.profiles;
+  }
+
+  /**
+   * Lists sandboxes with keyset cursor pagination and tenant/status/node/label filtering
+   * (`GET /v1/sandboxes`).
+   */
+  async listSandboxes(options?: SandboxListOptions): Promise<SandboxListPage> {
+    const params = new URLSearchParams();
+    if (options?.tenant !== undefined) {
+      params.set("tenant", options.tenant);
+    }
+    if (options?.status !== undefined) {
+      params.set("status", options.status);
+    }
+    if (options?.node !== undefined) {
+      params.set("node", options.node);
+    }
+    if (options?.labels) {
+      for (const [k, v] of Object.entries(options.labels)) {
+        params.append("label", `${k}=${v}`);
+      }
+    }
+    if (options?.limit !== undefined) {
+      params.set("limit", String(options.limit));
+    }
+    if (options?.cursor !== undefined) {
+      params.set("cursor", options.cursor);
+    }
+    const qs = params.toString();
+    const path = qs.length > 0 ? `/v1/sandboxes?${qs}` : "/v1/sandboxes";
+    return this.request<SandboxListPage>("GET", path);
+  }
+
+  /**
+   * Lists durable operations with keyset cursor pagination and tenant/sandbox/kind/phase filtering
+   * (`GET /v1/operations`).
+   */
+  async listOperations(options?: OperationListOptions): Promise<OperationListPage> {
+    const params = new URLSearchParams();
+    if (options?.tenant !== undefined) {
+      params.set("tenant", options.tenant);
+    }
+    if (options?.sandbox !== undefined) {
+      params.set("sandbox", options.sandbox);
+    }
+    if (options?.kind !== undefined) {
+      params.set("kind", options.kind);
+    }
+    if (options?.phase !== undefined) {
+      params.set("phase", options.phase);
+    }
+    if (options?.limit !== undefined) {
+      params.set("limit", String(options.limit));
+    }
+    if (options?.cursor !== undefined) {
+      params.set("cursor", options.cursor);
+    }
+    const qs = params.toString();
+    const path = qs.length > 0 ? `/v1/operations?${qs}` : "/v1/operations";
+    return this.request<OperationListPage>("GET", path);
   }
 
   async selectHealthyNode(vcpuCount = 1, memoryMib = 256): Promise<string> {
@@ -1766,6 +1880,7 @@ export class Sandbox {
       secrets: options.secrets,
       mounts: options.mounts,
       autopause: options.autopause,
+      labels: options.labels,
     });
 
     const created = await client.command<OperationResponseView>({
@@ -1775,6 +1890,9 @@ export class Sandbox {
       ...(options.template ? { template: options.template } : {}),
       ...(options.profile ? { profile: options.profile } : {}),
       ...(options.pool ? { pool: options.pool } : {}),
+      ...(options.labels && Object.keys(options.labels).length > 0
+        ? { labels: options.labels }
+        : {}),
       spec: {
         image_ref: options.imageRef ?? "/rootfs.ext4",
         vcpu_count: options.vcpuCount ?? 1,

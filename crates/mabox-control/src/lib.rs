@@ -30,6 +30,7 @@ mod lsm_store;
 pub mod migrations;
 mod normalized_ops;
 mod normalized_postgres;
+pub mod observability;
 pub mod quotas;
 pub mod releases;
 pub mod repository;
@@ -479,6 +480,10 @@ pub struct SandboxPolicy {
     /// this sandbox onto a worker node (ADR-012).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_compat_class: Option<String>,
+    /// Optional user-defined metadata labels for filtering via
+    /// `GET /v1/sandboxes?label=key=value` (max 32 labels).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 /// First-class native worker node lifecycle state for zero-downtime releases
@@ -606,8 +611,44 @@ impl Default for SandboxPolicy {
             disk_size_mib: None,
             disruption: DisruptionPolicy::default(),
             required_compat_class: None,
+            labels: BTreeMap::new(),
         }
     }
+}
+
+/// Maximum number of metadata labels allowed per sandbox.
+pub const MAX_SANDBOX_LABELS: usize = 32;
+
+/// Validates sandbox metadata labels (`[a-zA-Z0-9._/-]`, 1..=63 char keys, <=255 char non-control values).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when any label key or value violates constraints.
+pub fn validate_sandbox_labels(labels: &BTreeMap<String, String>) -> Result<(), ControlError> {
+    if labels.len() > MAX_SANDBOX_LABELS {
+        return Err(ControlError::InvalidSpec(format!(
+            "sandbox labels count {} exceeds maximum {MAX_SANDBOX_LABELS}",
+            labels.len()
+        )));
+    }
+    for (key, value) in labels {
+        if key.is_empty()
+            || key.len() > 63
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "invalid sandbox label key {key:?}: expected 1..=63 ASCII [a-zA-Z0-9._/-]"
+            )));
+        }
+        if value.len() > 255 || value.chars().any(char::is_control) {
+            return Err(ControlError::InvalidSpec(format!(
+                "invalid sandbox label value for {key:?}: must be <= 255 non-control characters"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Validates a workload runtime profile name (`[a-z0-9_-]`, 1..=64 ASCII chars).
@@ -755,6 +796,7 @@ impl SandboxPolicy {
         if let Some(disk_size_mib) = self.disk_size_mib {
             validate_disk_size_mib(disk_size_mib)?;
         }
+        validate_sandbox_labels(&self.labels)?;
         if self.autopause.enabled && self.autopause.idle_ttl_ms == 0 {
             return Err(ControlError::InvalidSpec(
                 "autopause idle_ttl_ms must be greater than zero".into(),
@@ -1646,6 +1688,245 @@ pub struct NodeEvent {
     pub error: Option<String>,
 }
 
+/// Default page size for paginated list APIs (`GET /v1/sandboxes`, `GET /v1/operations`).
+pub const DEFAULT_LIST_PAGE_LIMIT: usize = 50;
+
+/// Maximum page size for paginated list APIs (`GET /v1/sandboxes`, `GET /v1/operations`).
+pub const MAX_LIST_PAGE_LIMIT: usize = 500;
+
+/// Query filter for paginated sandbox listing (`GET /v1/sandboxes`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SandboxListFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statuses: Vec<SandboxStateWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+impl SandboxListFilter {
+    /// Clamps `limit` into `1..=MAX_LIST_PAGE_LIMIT`, defaulting `0` to [`DEFAULT_LIST_PAGE_LIMIT`].
+    #[must_use]
+    pub fn effective_limit(&self) -> usize {
+        if self.limit == 0 {
+            DEFAULT_LIST_PAGE_LIMIT
+        } else {
+            self.limit.min(MAX_LIST_PAGE_LIMIT)
+        }
+    }
+}
+
+/// One deterministic page of sandboxes with an optional keyset `next_cursor`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SandboxListPage {
+    pub sandboxes: Vec<PersistedSandbox>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Query filter for paginated operation listing (`GET /v1/operations`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OperationListFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<OperationKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<OperationPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+impl OperationListFilter {
+    /// Clamps `limit` into `1..=MAX_LIST_PAGE_LIMIT`, defaulting `0` to [`DEFAULT_LIST_PAGE_LIMIT`].
+    #[must_use]
+    pub fn effective_limit(&self) -> usize {
+        if self.limit == 0 {
+            DEFAULT_LIST_PAGE_LIMIT
+        } else {
+            self.limit.min(MAX_LIST_PAGE_LIMIT)
+        }
+    }
+}
+
+/// One deterministic newest-first page of durable operations with an optional `next_cursor`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OperationListPage {
+    pub operations: Vec<PersistedOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Outcome of selective restart reconciliation on a restarted worker node.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeRestartReconcileReport {
+    /// Count of sandboxes failed closed because the worker could not reattach them.
+    pub failed_sandboxes: u64,
+    /// Sandbox IDs successfully preserved across the rolling worker restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_sandboxes: Vec<String>,
+}
+
+/// Encodes an unambiguous keyset cursor for `(tenant, sandbox)` pagination.
+#[must_use]
+pub fn encode_sandbox_cursor(tenant: &str, sandbox: &str) -> String {
+    format!("{}:{tenant}:{sandbox}", tenant.len())
+}
+
+/// Decodes a keyset cursor produced by [`encode_sandbox_cursor`].
+#[must_use]
+pub fn decode_sandbox_cursor(cursor: &str) -> Option<(&str, &str)> {
+    let (len_str, rest) = cursor.split_once(':')?;
+    let tenant_len = len_str.parse::<usize>().ok()?;
+    if rest.len() < tenant_len + 1 || !rest.is_char_boundary(tenant_len) {
+        return None;
+    }
+    let tenant = &rest[..tenant_len];
+    let after = rest.get(tenant_len..)?;
+    let sandbox = after.strip_prefix(':')?;
+    Some((tenant, sandbox))
+}
+
+/// Encodes an unambiguous newest-first keyset cursor for `(order_seq, operation_id)`.
+#[must_use]
+pub fn encode_operation_cursor(order_seq: u64, operation_id: &str) -> String {
+    format!("{order_seq}:{operation_id}")
+}
+
+/// Decodes a keyset cursor produced by [`encode_operation_cursor`].
+#[must_use]
+pub fn decode_operation_cursor(cursor: &str) -> Option<(u64, &str)> {
+    let (order_str, op_id) = cursor.split_once(':')?;
+    let order = order_str.parse::<u64>().ok()?;
+    if op_id.is_empty() {
+        return None;
+    }
+    Some((order, op_id))
+}
+
+/// Returns `true` when `sandbox` matches all non-cursor predicates in `filter`.
+#[must_use]
+pub fn sandbox_matches_filter(sandbox: &PersistedSandbox, filter: &SandboxListFilter) -> bool {
+    if let Some(tenant) = filter.tenant.as_deref()
+        && sandbox.tenant != tenant
+    {
+        return false;
+    }
+    if !filter.statuses.is_empty() && !filter.statuses.contains(&sandbox.observed) {
+        return false;
+    }
+    if let Some(node_id) = filter.node_id.as_deref()
+        && sandbox.assigned_node.as_deref() != Some(node_id)
+    {
+        return false;
+    }
+    for (k, v) in &filter.labels {
+        if sandbox.policy.labels.get(k) != Some(v) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when `operation` matches all non-cursor predicates in `filter`.
+#[must_use]
+pub fn operation_matches_filter(
+    operation: &PersistedOperation,
+    filter: &OperationListFilter,
+) -> bool {
+    if let Some(tenant) = filter.tenant.as_deref()
+        && operation.tenant != tenant
+    {
+        return false;
+    }
+    if let Some(sandbox) = filter.sandbox.as_deref()
+        && operation.sandbox != sandbox
+    {
+        return false;
+    }
+    if let Some(kind) = filter.kind
+        && operation.kind != kind
+    {
+        return false;
+    }
+    if let Some(phase) = filter.phase
+        && operation.phase != phase
+    {
+        return false;
+    }
+    true
+}
+
+/// Parses a case-insensitive [`SandboxStateWire`] filter string.
+///
+/// # Errors
+///
+/// Returns a descriptive error string when `raw` does not match a known sandbox state.
+pub fn parse_sandbox_state_wire(raw: &str) -> Result<SandboxStateWire, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "creating" => Ok(SandboxStateWire::Creating),
+        "running" => Ok(SandboxStateWire::Running),
+        "pausing" | "paused" => Ok(SandboxStateWire::Paused),
+        "stopping" => Ok(SandboxStateWire::Stopping),
+        "stopped" => Ok(SandboxStateWire::Stopped),
+        "failed" => Ok(SandboxStateWire::Failed),
+        other => Err(format!(
+            "unknown sandbox status {other:?}; expected creating|running|paused|stopping|stopped|failed"
+        )),
+    }
+}
+
+/// Parses a case-insensitive [`OperationKind`] filter string.
+///
+/// # Errors
+///
+/// Returns a descriptive error string when `raw` does not match a known operation kind.
+pub fn parse_operation_kind(raw: &str) -> Result<OperationKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "create" => Ok(OperationKind::Create),
+        "start" | "assign" => Ok(OperationKind::Start),
+        "pause" => Ok(OperationKind::Pause),
+        "resume" => Ok(OperationKind::Resume),
+        "snapshot" => Ok(OperationKind::Snapshot),
+        "restore" => Ok(OperationKind::Restore),
+        "fork" => Ok(OperationKind::Fork),
+        "destroy" => Ok(OperationKind::Destroy),
+        "renew_lease" | "renewlease" => Ok(OperationKind::RenewLease),
+        "exec" => Ok(OperationKind::Exec),
+        other => Err(format!(
+            "unknown operation kind {other:?}; expected create|start|pause|resume|snapshot|restore|fork|destroy|renew_lease|exec"
+        )),
+    }
+}
+
+/// Parses a case-insensitive [`OperationPhase`] filter string.
+///
+/// # Errors
+///
+/// Returns a descriptive error string when `raw` does not match a known operation phase.
+pub fn parse_operation_phase(raw: &str) -> Result<OperationPhase, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pending" => Ok(OperationPhase::Pending),
+        "running" => Ok(OperationPhase::Running),
+        "succeeded" => Ok(OperationPhase::Succeeded),
+        "failed" => Ok(OperationPhase::Failed),
+        other => Err(format!(
+            "unknown operation phase {other:?}; expected pending|running|succeeded|failed"
+        )),
+    }
+}
+
 /// Serializable representation of the core lifecycle state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SandboxStateWire {
@@ -2159,6 +2440,44 @@ pub trait ControlStore {
         _node: &NodeId,
         _at_unix_ms: u64,
     ) -> Result<Option<u64>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::reconcile_node_restart_preserving_at`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a control or store error when the fast path fails.
+    fn try_reconcile_node_restart_preserving_at(
+        &mut self,
+        _node: &NodeId,
+        _preserved_sandboxes: &HashSet<String>,
+        _at_unix_ms: u64,
+    ) -> Result<Option<NodeRestartReconcileReport>, ControlError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::list_sandboxes_page`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the query fails.
+    fn try_list_sandboxes_page(
+        &self,
+        _filter: &SandboxListFilter,
+    ) -> Result<Option<SandboxListPage>, StoreError> {
+        Ok(None)
+    }
+
+    /// Optional backend-native fast path for [`ControlPlane::list_operations_page`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the query fails.
+    fn try_list_operations_page(
+        &self,
+        _filter: &OperationListFilter,
+    ) -> Result<Option<OperationListPage>, StoreError> {
         Ok(None)
     }
 
@@ -5725,8 +6044,54 @@ impl<S: ControlStore> ControlPlane<S> {
         if let Some(affected) = self.store.try_reconcile_node_restart_at(node, at_unix_ms)? {
             return Ok(affected);
         }
+        let empty = HashSet::new();
+        Ok(self
+            .reconcile_node_restart_preserving_at(node, &empty, at_unix_ms)?
+            .failed_sandboxes)
+    }
+
+    /// Reconciles a restarted worker node while preserving live sandboxes that
+    /// the worker successfully reattached (`preserved_sandboxes`).
+    ///
+    /// Any `Running` or `Paused` sandbox assigned to `node` whose ID is listed in
+    /// `preserved_sandboxes` stays intact and emits a `node.reattached` audit
+    /// event; every other non-terminal sandbox on `node` fails closed identically
+    /// to [`Self::reconcile_node_restart`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the reconciliation cannot be committed.
+    pub fn reconcile_node_restart_preserving(
+        &mut self,
+        node: &NodeId,
+        preserved_sandboxes: &HashSet<String>,
+    ) -> Result<NodeRestartReconcileReport, ControlError> {
+        self.reconcile_node_restart_preserving_at(node, preserved_sandboxes, unix_now_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::reconcile_node_restart_preserving`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the reconciliation cannot be committed.
+    #[allow(clippy::too_many_lines)]
+    pub fn reconcile_node_restart_preserving_at(
+        &mut self,
+        node: &NodeId,
+        preserved_sandboxes: &HashSet<String>,
+        at_unix_ms: u64,
+    ) -> Result<NodeRestartReconcileReport, ControlError> {
+        if let Some(report) = self.store.try_reconcile_node_restart_preserving_at(
+            node,
+            preserved_sandboxes,
+            at_unix_ms,
+        )? {
+            return Ok(report);
+        }
         self.mutate(|state| {
-            let mut affected = 0_u64;
+            let mut failed_sandboxes = 0_u64;
+            let mut preserved = Vec::new();
+            let mut preserved_audits = Vec::new();
             let mut affected_keys = HashSet::new();
             let mut metering_transitions = Vec::new();
             for sandbox in &mut state.sandboxes {
@@ -5736,6 +6101,22 @@ impl<S: ControlStore> ControlPlane<S> {
                         SandboxStateWire::Stopped | SandboxStateWire::Failed
                     )
                 {
+                    continue;
+                }
+                if preserved_sandboxes.contains(&sandbox.sandbox)
+                    && matches!(
+                        sandbox.observed,
+                        SandboxStateWire::Running | SandboxStateWire::Paused
+                    )
+                {
+                    preserved.push(sandbox.sandbox.clone());
+                    preserved_audits.push((
+                        sandbox.tenant.clone(),
+                        sandbox.sandbox.clone(),
+                        sandbox.observed,
+                        sandbox.runtime_generation,
+                        sandbox.fence_token,
+                    ));
                     continue;
                 }
                 affected_keys.insert((sandbox.tenant.clone(), sandbox.sandbox.clone()));
@@ -5753,7 +6134,26 @@ impl<S: ControlStore> ControlPlane<S> {
                     sandbox.runtime_generation,
                     sandbox.fence_token,
                 ));
-                affected = affected.saturating_add(1);
+                failed_sandboxes = failed_sandboxes.saturating_add(1);
+            }
+            for (tenant, sandbox, observed, generation, fence_token) in preserved_audits {
+                state.next_sequence = state.next_sequence.saturating_add(1);
+                let event = AuditEvent {
+                    event_id: format!("audit-{}", state.next_sequence),
+                    at_unix_ms,
+                    tenant,
+                    sandbox,
+                    action: "node.reattached".into(),
+                    actor: "control-plane".into(),
+                    operation_id: None,
+                    details: serde_json::json!({
+                        "node_id": node.0,
+                        "observed": observed,
+                        "generation": generation,
+                        "fence_token": fence_token,
+                    }),
+                };
+                state.audit_events.push(event);
             }
             if !affected_keys.is_empty() {
                 let mut transitioned = Vec::new();
@@ -5790,7 +6190,112 @@ impl<S: ControlStore> ControlPlane<S> {
                     );
                 }
             }
-            Ok(affected)
+            Ok(NodeRestartReconcileReport {
+                failed_sandboxes,
+                preserved_sandboxes: preserved,
+            })
+        })
+    }
+
+    /// Lists sandboxes in deterministic `(tenant, sandbox)` keyset order with
+    /// tenant, status, node, and label filtering plus cursor pagination.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the state cannot be loaded or the cursor is invalid.
+    pub fn list_sandboxes_page(
+        &self,
+        filter: &SandboxListFilter,
+    ) -> Result<SandboxListPage, ControlError> {
+        if let Some(page) = self.store.try_list_sandboxes_page(filter)? {
+            return Ok(page);
+        }
+        let cursor_pair = match filter.cursor.as_deref() {
+            Some(raw) => Some(decode_sandbox_cursor(raw).ok_or_else(|| {
+                ControlError::InvalidSpec(format!("invalid sandbox list cursor: {raw:?}"))
+            })?),
+            None => None,
+        };
+        let state = self.store.load()?;
+        let limit = filter.effective_limit();
+        let mut matched: Vec<PersistedSandbox> = state
+            .sandboxes
+            .into_iter()
+            .filter(|sb| sandbox_matches_filter(sb, filter))
+            .filter(|sb| {
+                cursor_pair
+                    .is_none_or(|(ct, cs)| (sb.tenant.as_str(), sb.sandbox.as_str()) > (ct, cs))
+            })
+            .collect();
+        matched.sort_by(|a, b| {
+            a.tenant
+                .cmp(&b.tenant)
+                .then_with(|| a.sandbox.cmp(&b.sandbox))
+        });
+        let next_cursor = if matched.len() > limit {
+            matched.truncate(limit);
+            matched
+                .last()
+                .map(|sb| encode_sandbox_cursor(&sb.tenant, &sb.sandbox))
+        } else {
+            None
+        };
+        Ok(SandboxListPage {
+            sandboxes: matched,
+            next_cursor,
+        })
+    }
+
+    /// Lists durable operations newest-first with tenant, sandbox, kind, and
+    /// phase filtering plus cursor pagination.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the state cannot be loaded or the cursor is invalid.
+    pub fn list_operations_page(
+        &self,
+        filter: &OperationListFilter,
+    ) -> Result<OperationListPage, ControlError> {
+        if let Some(page) = self.store.try_list_operations_page(filter)? {
+            return Ok(page);
+        }
+        let cursor_pair = match filter.cursor.as_deref() {
+            Some(raw) => Some(decode_operation_cursor(raw).ok_or_else(|| {
+                ControlError::InvalidSpec(format!("invalid operation list cursor: {raw:?}"))
+            })?),
+            None => None,
+        };
+        let state = self.store.load()?;
+        let limit = filter.effective_limit();
+        let mut matched: Vec<(u64, PersistedOperation)> = state
+            .operations
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, op)| {
+                let order = u64::try_from(idx).unwrap_or(u64::MAX);
+                if !operation_matches_filter(&op, filter) {
+                    return None;
+                }
+                if let Some((c_order, c_id)) = cursor_pair
+                    && (order, op.id.as_str()) >= (c_order, c_id)
+                {
+                    return None;
+                }
+                Some((order, op))
+            })
+            .collect();
+        matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
+        let next_cursor = if matched.len() > limit {
+            matched.truncate(limit);
+            matched
+                .last()
+                .map(|(order, op)| encode_operation_cursor(*order, &op.id))
+        } else {
+            None
+        };
+        Ok(OperationListPage {
+            operations: matched.into_iter().map(|(_, op)| op).collect(),
+            next_cursor,
         })
     }
 

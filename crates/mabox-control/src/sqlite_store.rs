@@ -19,7 +19,7 @@
 //!   pre-prepared statements, completely eliminating `SQLITE_BUSY` contention
 //!   while amortizing `fsync` across concurrent threads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,12 +38,13 @@ use crate::{
     ControlStore, CreateRequest, DefragConfig, DefragExecutionReport, DesiredState,
     ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, NodeCheckpointDeleteDispatch,
     NodeCommand, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId,
-    NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, OperationKind, OperationRef,
-    PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
-    PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport,
-    STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy,
-    StoreError, TemplateBuildEvent, TemplateRecord, VolumeAttachment, VolumeRecord,
-    VolumeSyncEvent,
+    NodeRestartReconcileReport, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, OperationKind,
+    OperationListFilter, OperationListPage, OperationRef, PersistedExecRequest,
+    PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
+    PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey,
+    SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire,
+    SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord, VolumeAttachment,
+    VolumeRecord, VolumeSyncEvent,
 };
 
 const COMMIT_PENDING: u8 = 0;
@@ -2319,6 +2320,44 @@ impl SqliteStore {
             .reconcile_node_reattach(node, reattached, at_unix_ms)
     }
 
+    /// Lock-free selective restart reconciliation preserving reattached sandboxes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn reconcile_node_restart_preserving(
+        &self,
+        node: &NodeId,
+        preserved_sandboxes: &HashSet<String>,
+    ) -> Result<NodeRestartReconcileReport, ControlError> {
+        self.inner
+            .reconcile_node_restart_preserving(node, preserved_sandboxes)
+    }
+
+    /// Lock-free paginated sandbox listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid cursor.
+    pub fn list_sandboxes_page(
+        &self,
+        filter: &SandboxListFilter,
+    ) -> Result<SandboxListPage, ControlError> {
+        self.inner.list_sandboxes_page(filter)
+    }
+
+    /// Lock-free paginated newest-first operation listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid cursor.
+    pub fn list_operations_page(
+        &self,
+        filter: &OperationListFilter,
+    ) -> Result<OperationListPage, ControlError> {
+        self.inner.list_operations_page(filter)
+    }
+
     /// Lock-free `heartbeat_with_metrics` (Wave 7/8 multi-pool + physical headroom).
     ///
     /// # Errors
@@ -2569,6 +2608,30 @@ impl ControlStore for SqliteStore {
         at_unix_ms: u64,
     ) -> Result<Option<u64>, ControlError> {
         self.inner.try_reconcile_node_restart_at(node, at_unix_ms)
+    }
+
+    fn try_reconcile_node_restart_preserving_at(
+        &mut self,
+        node: &NodeId,
+        preserved_sandboxes: &HashSet<String>,
+        at_unix_ms: u64,
+    ) -> Result<Option<NodeRestartReconcileReport>, ControlError> {
+        self.inner
+            .try_reconcile_node_restart_preserving_at(node, preserved_sandboxes, at_unix_ms)
+    }
+
+    fn try_list_sandboxes_page(
+        &self,
+        filter: &SandboxListFilter,
+    ) -> Result<Option<SandboxListPage>, StoreError> {
+        self.inner.try_list_sandboxes_page(filter)
+    }
+
+    fn try_list_operations_page(
+        &self,
+        filter: &OperationListFilter,
+    ) -> Result<Option<OperationListPage>, StoreError> {
+        self.inner.try_list_operations_page(filter)
     }
 
     fn try_assign_node(

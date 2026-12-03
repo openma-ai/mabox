@@ -449,6 +449,83 @@ streaming tar transfer directly on the control plane without requiring
     chunks from the guest directly to the HTTP client via `Transfer-Encoding: chunked`,
     detecting pre-stream path errors before committing HTTP `200 OK`.
 
+## Paginated List APIs & Sandbox Metadata Labels
+
+- **Sandbox metadata labels (`policy.labels` / top-level `labels`)**:
+  - `POST /v1/command` (`op: "create"`) accepts up to 32 validated key-value
+    metadata labels (`1..=63` char keys `[a-zA-Z0-9._/-]`, `<=256` char values).
+- **Keyset-paginated sandboxes (`GET /v1/sandboxes`)**:
+  - Query parameters: `tenant`, `status` (`running`, `paused`, `failed`, etc.),
+    `node`, repeatable `label=key=value` (AND semantics), `limit` (default `50`,
+    max `500`), and opaque `cursor`.
+  - Returns `{"sandboxes": [...], "next_cursor": "..."}` across all control-plane
+    stores (`NormalizedPostgresStore`, `LsmStore`, `SqliteStore`, `FileStore`).
+  - Strict RBAC tenant scoping: non-admin tokens can only list their own tenant;
+    admin tokens can list fleet-wide or filter by `?tenant=`.
+- **Keyset-paginated operations (`GET /v1/operations`)**:
+  - Query parameters: `tenant`, `sandbox`, `kind`, `phase`, `limit` (`1..=500`),
+    and `cursor`. Returns `{"operations": [...], "next_cursor": "..."}`.
+
+## Zero-Downtime Worker Runtime Reattach (Rolling Upgrades)
+
+`mabox-node-agent` (and `mabox-daemon`) supports rolling worker restarts without
+interrupting live non-UFFD Firecracker microVMs (`MABOX_REATTACH_ON_RESTART`,
+default `true`):
+
+- On `start`, `restore`, `pause`, and `resume`, `FirecrackerRuntime` atomically
+  persists `<state_dir>/sandboxes/<id>/reattach.json` recording PID, Firecracker
+  API socket, vsock path, rootfs layer digest, TAP slot/IP allocation, policy,
+  checkpoint ref, and whether UFFD lazy memory is active.
+- During graceful `SIGTERM` upgrades (when the host is not undergoing spot
+  preemption), `prepare_for_upgrade()` closes local vsock egress proxy listeners
+  cleanly and detaches live non-UFFD Firecracker processes without killing them.
+- On startup, `reattach_sandboxes()` probes each surviving VMM (`GET /` on the
+  Firecracker API socket + optional `vsock:1024` guest-agent status check),
+  reserves its TAP slot in `TapSlotAllocator`, rebinds its `mabox-proxy` vsock
+  listener, and re-registers ingress routes. Sandboxes with active UFFD memory
+  servers (whose kernel userfaultfd file descriptors cannot survive process
+  restart) or unresponsive/dead PIDs fail closed and are cleaned up deterministically.
+- The worker's initial `restarted: true` poll carries `reattached_sandboxes`, and
+  the control plane selectively preserves those `Running`/`Paused` sandboxes
+  (emitting `node.reattached` audit events) while failing closed any unreachable
+  sandboxes previously assigned to that node.
+
+## Observability: Prometheus `/metrics`, Structured JSON Logs & OTLP Traces
+
+- **Structured `tracing` logs**:
+  - Enabled across `mabox-control-server`, `mabox-node-agent`, `mabox-edge-proxy`,
+    and `mabox-daemon`.
+  - Configure level filters via `MABOX_LOG` (fallback `RUST_LOG`, default `info`,
+    e.g. `info,mabox_control=debug`) and output format via `MABOX_LOG_FORMAT`
+    (`compact` default, or `json` for single-line NDJSON with `ts`, `level`,
+    `service`, `target`, `span`, `trace_id`, `span_id`, `message`, and fields).
+- **Prometheus `/metrics` exposition (`text/plain; version=0.0.4; charset=utf-8`)**:
+  - **`mabox-control-server`**: `GET /metrics` exposes lock-free HTTP request
+    counters (`mabox_control_http_requests_total`), normalized-route latency
+    histograms (`mabox_control_http_request_duration_seconds`), live fleet gauges
+    (`mabox_control_sandboxes`, `mabox_control_nodes`, `mabox_control_operations`),
+    reattach counters (`mabox_control_reattached_sandboxes_total`,
+    `mabox_control_node_restart_failed_sandboxes_total`), live exec/data-RPC
+    counters, and OTLP export counters. Unauthenticated by default for VPC
+    scraping; set `MABOX_METRICS_REQUIRE_AUTH=true` to require an Admin token.
+  - **`mabox-node-agent`**: set `MABOX_NODE_METRICS_ADDR` (e.g. `127.0.0.1:9102`)
+    to expose `GET /metrics` (`mabox_node_polls_total`, `mabox_node_commands_total`,
+    `mabox_node_execs_total`, `mabox_node_exec_duration_seconds`,
+    `mabox_node_reattached_sandboxes_total`, `mabox_node_active_sandboxes`,
+    `mabox_node_host_memory_used_percent`) and `GET /healthz`.
+  - **`mabox-edge-proxy`**: `GET /metrics` and `GET /_mabox/metrics` expose
+    `mabox_edge_requests_total`, `mabox_edge_websocket_upgrades_total`,
+    `mabox_edge_connect_tunnels_total`, `mabox_edge_auto_resume_triggers_total`,
+    `mabox_edge_agent_{exec,fs,pty}_total`, and `mabox_edge_connected_workers`.
+- **Optional OTLP/HTTP JSON trace export**:
+  - Set `OTEL_EXPORTER_OTLP_ENDPOINT` (e.g. `http://127.0.0.1:4318`) or
+    `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (with optional `OTEL_EXPORTER_OTLP_HEADERS`
+    and `OTEL_SERVICE_NAME`) to ship batched OTLP/HTTP JSON traces (`POST /v1/traces`)
+    over a non-blocking bounded queue.
+  - Incoming W3C `traceparent` HTTP headers are parsed and propagated into spans
+    and structured JSON logs (`trace_id`, `parent_span_id`).
+
+
 
 
 

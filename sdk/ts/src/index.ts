@@ -4,10 +4,17 @@ export {
   ExecResult,
   normalizeCommand,
   type ExecOptions,
+  type ExecSignal,
+  type ExecSignalResult,
   type ExecStreamEvent,
 } from "./exec.ts";
 export {
   SandboxFS,
+  type ArchiveDownloadOptions,
+  type ArchiveTransferResult,
+  type ArchiveUploadOptions,
+  type DirectEdgeFsDriver,
+  type DirectFsDriver,
   type DirEntry,
   type PathStat,
   type WriteFileOptions,

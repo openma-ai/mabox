@@ -15,43 +15,50 @@
 //!   bounded `tokio::sync::mpsc` actor channel without mutexes.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::env;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::autoscaler::{
     AutoscalerPolicy, AutoscalerReconcileReport, AutoscalerState, CloudWorkerDriver,
     CloudWorkerInstance, GceWorkerConfig, GceWorkerDriver, ScaleUpRole,
 };
+use crate::live_relay::{
+    ChannelBody, ControlResponseBody, DataRpcHub, DataRpcResultPayload, ExecSignalEvent,
+    ExecSignalHub, LiveExecStreamHub, NodeDataRpcDispatch, NodeExecSignalDispatch,
+    SandboxDataRpcKind,
+};
 use crate::{
     API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuthError, AuthPrincipal,
     CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, ControlError, ControlRepository,
     ControlStoreRepository, CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
-    DefragConfig, DefragExecutionReport, DesiredState, ExecRequest, FileStore, GoldenSnapshotRef,
-    IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, MountKind, NetworkPolicy,
-    NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
-    NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, NormalizedPostgresStore,
-    OperationKind, OperationLookup, OperationPhase, PeerTlsIdentity, PersistedEdge, PostgresStore,
-    ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey,
-    SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteStore, TemplateBuildEvent,
-    TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus, TenantQuotaLimits,
-    TenantQuotaView, TenantRateLimiter, TlsServerOptions, VolumeAttachment, VolumeRecord,
-    VolumeStatus, VolumeSyncEvent, authorize_route, build_rustls_server_config,
-    compute_tenant_quota_usage, constant_time_eq, extract_peer_identity, generate_api_key,
-    is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys, tenant_allocated_disk_mib,
-    validate_checkpoint_id, validate_disk_size_mib, validate_template_id, validate_volume_id,
+    DefragConfig, DefragExecutionReport, DesiredState, DirEntry, ExecRequest, ExecSignal,
+    FileStore, GoldenSnapshotRef, IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION,
+    MountKind, NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent,
+    NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch,
+    NodeVolumeDeleteDispatch, NormalizedPostgresStore, OperationKind, OperationLookup,
+    OperationPhase, OutputStream, PeerTlsIdentity, PersistedEdge, PostgresStore, ProfileCatalog,
+    RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey, SandboxPolicy,
+    SandboxStateWire, SchedulerStrategy, SqliteStore, TemplateBuildEvent, TemplateOciMetadata,
+    TemplateRecord, TemplateSpec, TemplateStatus, TenantQuotaLimits, TenantQuotaView,
+    TenantRateLimiter, TlsServerOptions, VolumeAttachment, VolumeRecord, VolumeStatus,
+    VolumeSyncEvent, authorize_route, build_rustls_server_config, compute_tenant_quota_usage,
+    constant_time_eq, extract_peer_identity, generate_api_key, is_default_pool_id,
+    normalize_pool_id, parse_bootstrap_api_keys, tenant_allocated_disk_mib, validate_checkpoint_id,
+    validate_disk_size_mib, validate_template_id, validate_volume_id,
     verify_api_key_against_records, verify_jwt_hs256,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, RETRY_AFTER};
+use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, RETRY_AFTER};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -61,12 +68,15 @@ use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_ARCHIVE_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LONG_POLL_WAIT_MS: u64 = 30_000;
+const DEFAULT_DATA_RPC_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_SIGNAL_WAIT_MS: u64 = 5_000;
 const DEFAULT_HEARTBEAT_WRITE_INTERVAL_MS: u64 = 15_000;
 const DEFAULT_REAPER_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_PRUNE_BATCH_ROWS: u64 = 1_000;
@@ -120,6 +130,10 @@ struct PollView<'a> {
     checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     volume_deletes: Vec<NodeVolumeDeleteDispatch>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exec_signals: Vec<NodeExecSignalDispatch>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    data_rpcs: Vec<NodeDataRpcDispatch>,
 }
 
 /// Typed result of an in-process node poll (`ControlServer::poll_node_all_typed`).
@@ -130,6 +144,77 @@ pub struct TypedPollOutcome {
     pub template_builds: Vec<NodeTemplateBuildDispatch>,
     pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
     pub volume_deletes: Vec<NodeVolumeDeleteDispatch>,
+    pub exec_signals: Vec<NodeExecSignalDispatch>,
+    pub data_rpcs: Vec<NodeDataRpcDispatch>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecChunkRequest {
+    operation_id: String,
+    stream: OutputStream,
+    data: Vec<u8>,
+    #[serde(default)]
+    registration_token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ExecSignalRequest {
+    #[serde(default)]
+    signal: Option<String>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ExecSignalResponse<'a> {
+    operation_id: &'a str,
+    signal: &'static str,
+    delivered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    already_finished: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecSignalEventRequest {
+    event: ExecSignalEvent,
+    #[serde(default)]
+    registration_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DataRpcCompleteRequest {
+    result: DataRpcResultPayload,
+    #[serde(default)]
+    registration_token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FsWriteResponse {
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct FsStatResponse {
+    exists: bool,
+    is_dir: bool,
+    is_file: bool,
+    size_bytes: u64,
+    mode: u32,
+}
+
+#[derive(Serialize)]
+struct FsListResponse {
+    entries: Vec<DirEntry>,
+}
+
+#[derive(Serialize)]
+struct ArchiveTransferResponse {
+    total_bytes: u64,
+    entries: u64,
 }
 
 #[derive(Serialize)]
@@ -447,7 +532,7 @@ impl<'a> ExecOperationView<'a> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ExecStreamEvent<'a> {
     Accepted { operation_id: &'a str },
@@ -1080,6 +1165,9 @@ struct ServerRuntime {
     draining: AtomicBool,
     in_flight_requests: AtomicU64,
     in_flight_zero: Notify,
+    exec_streams: LiveExecStreamHub,
+    exec_signals: ExecSignalHub,
+    data_rpcs: DataRpcHub,
 }
 
 impl Default for ServerRuntime {
@@ -1096,6 +1184,9 @@ impl Default for ServerRuntime {
             draining: AtomicBool::new(false),
             in_flight_requests: AtomicU64::new(0),
             in_flight_zero: Notify::new(),
+            exec_streams: LiveExecStreamHub::default(),
+            exec_signals: ExecSignalHub::default(),
+            data_rpcs: DataRpcHub::default(),
         }
     }
 }
@@ -2309,6 +2400,40 @@ impl ControlServer {
         apply_exec_result_inner(self.repo.as_ref(), &self.runtime, tenant, sandbox, result).await
     }
 
+    /// Appends one live stdout/stderr chunk for an active exec operation and
+    /// immediately wakes all `GET /v1/exec/{id}/stream` subscribers.
+    pub fn push_exec_chunk_typed(&self, operation_id: &str, stream: OutputStream, data: Vec<u8>) {
+        self.runtime
+            .exec_streams
+            .push_chunk(operation_id, stream, data);
+    }
+
+    /// Completes an in-flight exec signal dispatch directly in-process.
+    #[must_use]
+    pub fn apply_exec_signal_event_typed(&self, event: ExecSignalEvent) -> bool {
+        self.runtime.exec_signals.complete(event)
+    }
+
+    /// Retrieves and removes the raw binary upload payload for a queued data RPC.
+    #[must_use]
+    pub fn take_data_rpc_upload_body_typed(&self, rpc_id: &str) -> Option<Bytes> {
+        self.runtime.data_rpcs.take_upload_body(rpc_id)
+    }
+
+    /// Streams one raw binary chunk into a pending `ArchiveDownload` HTTP response.
+    pub async fn push_data_rpc_chunk_typed(&self, rpc_id: &str, chunk: Bytes) -> bool {
+        self.runtime
+            .data_rpcs
+            .push_download_chunk(rpc_id, chunk)
+            .await
+    }
+
+    /// Completes a queued direct binary `fs` or streaming `archive` data RPC.
+    #[must_use]
+    pub fn complete_data_rpc_typed(&self, rpc_id: &str, result: DataRpcResultPayload) -> bool {
+        self.runtime.data_rpcs.complete(rpc_id, result)
+    }
+
     /// Builds a control server from standard `MABOX_*` environment variables.
     ///
     /// # Errors
@@ -2744,6 +2869,717 @@ impl ControlServer {
         }
     }
 
+    fn handle_post_exec_chunk(
+        &self,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
+        let req: ExecChunkRequest = match serde_json::from_slice(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid exec chunk request: {error}"));
+            }
+        };
+        if let Err((status, msg)) =
+            self.config
+                .node_auth_valid(req.registration_token.as_deref(), peer_tls, None)
+        {
+            return HttpResponse::error(status, msg);
+        }
+        if req.operation_id.trim().is_empty() {
+            return HttpResponse::error(400, "operation_id must not be empty");
+        }
+        self.runtime
+            .exec_streams
+            .push_chunk(&req.operation_id, req.stream, req.data);
+        HttpResponse::static_json(200, ACCEPTED_JSON)
+    }
+
+    fn handle_post_exec_signal_event(
+        &self,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
+        let req: ExecSignalEventRequest = match serde_json::from_slice(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return HttpResponse::error(
+                    400,
+                    format!("invalid exec signal event request: {error}"),
+                );
+            }
+        };
+        if let Err((status, msg)) =
+            self.config
+                .node_auth_valid(req.registration_token.as_deref(), peer_tls, None)
+        {
+            return HttpResponse::error(status, msg);
+        }
+        self.runtime.exec_signals.complete(req.event);
+        HttpResponse::static_json(200, ACCEPTED_JSON)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_post_exec_signal_async(
+        &self,
+        op_id: &str,
+        default_signal: ExecSignal,
+        body: &[u8],
+        query: Option<&str>,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let parsed: ExecSignalRequest = if body.iter().all(u8::is_ascii_whitespace) {
+            ExecSignalRequest::default()
+        } else {
+            match serde_json::from_slice(body) {
+                Ok(req) => req,
+                Err(error) => {
+                    return HttpResponse::error(
+                        400,
+                        format!("invalid exec signal request: {error}"),
+                    );
+                }
+            }
+        };
+        let signal = match parsed.signal.as_deref() {
+            Some(raw) => match ExecSignal::parse_name(raw) {
+                Ok(sig) => sig,
+                Err(err) => return HttpResponse::error(400, err),
+            },
+            None => default_signal,
+        };
+        let wait_ms = parsed
+            .wait_ms
+            .or_else(|| parse_wait_ms_opt(query))
+            .unwrap_or(DEFAULT_SIGNAL_WAIT_MS)
+            .min(MAX_LONG_POLL_WAIT_MS);
+
+        let op = match self.get_operation_async(op_id).await {
+            Ok(Some((op, _))) if op.kind == OperationKind::Exec => op,
+            Ok(Some(_) | None) => return HttpResponse::error(404, "exec operation not found"),
+            Err(error) => return error_response(error),
+        };
+        if let Err(err) = principal.check_tenant_access(&op.tenant) {
+            return HttpResponse::error(err.status_code(), err.message());
+        }
+        if is_terminal_phase(op.phase) {
+            return HttpResponse::json(
+                200,
+                ExecSignalResponse {
+                    operation_id: op_id,
+                    signal: signal.posix_name(),
+                    delivered: false,
+                    pid: None,
+                    already_finished: true,
+                    error: None,
+                },
+            );
+        }
+
+        let sandbox = match self.repo.find_sandbox_by_id(&op.sandbox).await {
+            Ok(Some(sb)) if sb.tenant == op.tenant => sb,
+            Ok(_) => return HttpResponse::error(404, "sandbox not found"),
+            Err(error) => return error_response(ControlError::Store(error)),
+        };
+        let Some(node_id) = sandbox.assigned_node.as_deref() else {
+            return HttpResponse::error(409, "sandbox is not assigned to a running node");
+        };
+
+        let (signal_id, rx) = self.runtime.exec_signals.enqueue(
+            node_id,
+            op.tenant.clone(),
+            op.sandbox.clone(),
+            op.id.clone(),
+            0,
+            signal,
+        );
+        self.runtime.notify_node(node_id);
+
+        if wait_ms == 0 {
+            return HttpResponse::json(
+                202,
+                ExecSignalResponse {
+                    operation_id: op_id,
+                    signal: signal.posix_name(),
+                    delivered: false,
+                    pid: None,
+                    already_finished: false,
+                    error: None,
+                },
+            );
+        }
+
+        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(wait_ms), rx).await {
+            HttpResponse::json(
+                200,
+                ExecSignalResponse {
+                    operation_id: op_id,
+                    signal: signal.posix_name(),
+                    delivered: event.delivered,
+                    pid: event.pid,
+                    already_finished: false,
+                    error: event.error,
+                },
+            )
+        } else {
+            self.runtime.exec_signals.drop_waiter(&signal_id);
+            HttpResponse::json(
+                202,
+                ExecSignalResponse {
+                    operation_id: op_id,
+                    signal: signal.posix_name(),
+                    delivered: false,
+                    pid: None,
+                    already_finished: false,
+                    error: Some(format!(
+                        "signal {} queued for worker {node_id}; timed out waiting {wait_ms}ms for delivery confirmation",
+                        signal.posix_name()
+                    )),
+                },
+            )
+        }
+    }
+
+    async fn resolve_running_sandbox_node(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+    ) -> Result<String, HttpResponse> {
+        let sandbox = match self.repo.find_sandbox_by_id(sandbox_id).await {
+            Ok(Some(sb)) if sb.tenant == tenant => sb,
+            Ok(_) => return Err(HttpResponse::error(404, "sandbox not found")),
+            Err(error) => return Err(error_response(ControlError::Store(error))),
+        };
+        if sandbox.observed != SandboxStateWire::Running {
+            return Err(HttpResponse::error(
+                409,
+                format!(
+                    "sandbox {sandbox_id} must be Running for direct fs/archive RPCs (observed={:?})",
+                    sandbox.observed
+                ),
+            ));
+        }
+        sandbox.assigned_node.ok_or_else(|| {
+            HttpResponse::error(409, format!("sandbox {sandbox_id} has no assigned node"))
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_sandbox_data_rpc_async(
+        &self,
+        method: &str,
+        sandbox_id: &str,
+        subpath: &str,
+        query: Option<&str>,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let Some(raw_path) = parse_query_string(query, "path") else {
+            return HttpResponse::error(400, "missing required query parameter `path`");
+        };
+        let path = percent_decode_query_value(&raw_path);
+        if !path.starts_with('/') || path.as_bytes().contains(&0) {
+            return HttpResponse::error(
+                400,
+                format!("path must be a clean absolute path: {path:?}"),
+            );
+        }
+
+        let node_id = match self.resolve_running_sandbox_node(&tenant, sandbox_id).await {
+            Ok(node) => node,
+            Err(resp) => return resp,
+        };
+        let wait_ms = parse_wait_ms_opt(query)
+            .unwrap_or(DEFAULT_DATA_RPC_TIMEOUT_MS)
+            .clamp(1_000, 120_000);
+
+        let (kind, upload_body) = match (method, subpath) {
+            ("GET", "/fs") => (
+                SandboxDataRpcKind::FsRead {
+                    path,
+                    max_bytes: parse_query_u64(query, "max_bytes"),
+                },
+                None,
+            ),
+            ("PUT", "/fs") => {
+                let create_parents = parse_query_bool(query, "create_parents").unwrap_or(false);
+                let mode = parse_query_u32(query, "mode");
+                (
+                    SandboxDataRpcKind::FsWrite {
+                        path,
+                        mode,
+                        create_parents,
+                    },
+                    Some(Bytes::copy_from_slice(body)),
+                )
+            }
+            ("GET", "/fs/stat") => (SandboxDataRpcKind::FsStat { path }, None),
+            ("GET", "/fs/list") => (SandboxDataRpcKind::FsList { path }, None),
+            ("PUT", "/archive") => {
+                let create_parents = parse_query_bool(query, "create_parents").unwrap_or(false);
+                let max_bytes = parse_query_u64(query, "max_bytes");
+                (
+                    SandboxDataRpcKind::ArchiveUpload {
+                        dest_dir: path,
+                        create_parents,
+                        max_bytes,
+                    },
+                    Some(Bytes::copy_from_slice(body)),
+                )
+            }
+            _ => {
+                return HttpResponse::error(405, "method not allowed for sandbox fs/archive route");
+            }
+        };
+
+        let pending = self.runtime.data_rpcs.enqueue(
+            &node_id,
+            tenant,
+            sandbox_id.to_owned(),
+            kind,
+            upload_body,
+        );
+        self.runtime.notify_node(&node_id);
+
+        match tokio::time::timeout(Duration::from_millis(wait_ms), pending.result_rx).await {
+            Ok(Ok(DataRpcResultPayload::FsRead { data, truncated })) => {
+                HttpResponse::binary(200, "application/octet-stream", data, Some(truncated))
+            }
+            Ok(Ok(DataRpcResultPayload::FsWritten { bytes })) => {
+                HttpResponse::json(200, FsWriteResponse { bytes })
+            }
+            Ok(Ok(DataRpcResultPayload::FsStat {
+                exists,
+                is_dir,
+                is_file,
+                size_bytes,
+                mode,
+            })) => HttpResponse::json(
+                200,
+                FsStatResponse {
+                    exists,
+                    is_dir,
+                    is_file,
+                    size_bytes,
+                    mode,
+                },
+            ),
+            Ok(Ok(DataRpcResultPayload::FsList { entries })) => {
+                HttpResponse::json(200, FsListResponse { entries })
+            }
+            Ok(Ok(DataRpcResultPayload::ArchiveFinished {
+                total_bytes,
+                entries,
+            })) => HttpResponse::json(
+                200,
+                ArchiveTransferResponse {
+                    total_bytes,
+                    entries,
+                },
+            ),
+            Ok(Ok(DataRpcResultPayload::Error { status, message })) => {
+                HttpResponse::error(if status == 0 { 400 } else { status }, message)
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.runtime.data_rpcs.cleanup(&pending.rpc_id);
+                HttpResponse::error(
+                    504,
+                    format!("timed out waiting for worker {node_id} to complete data RPC"),
+                )
+            }
+        }
+    }
+
+    async fn handle_worker_data_rpc_route_async(
+        &self,
+        method: &str,
+        rest: &str,
+        query: Option<&str>,
+        node_token_header: Option<&str>,
+        peer_tls: Option<&PeerTlsIdentity>,
+        body: &[u8],
+    ) -> HttpResponse {
+        let Some((rpc_id, tail)) = rest.split_once('/') else {
+            return HttpResponse::error(404, "unknown worker data-rpc route");
+        };
+        if rpc_id.is_empty() {
+            return HttpResponse::error(400, "rpc_id must not be empty");
+        }
+        let query_token = parse_query_string(query, "registration_token");
+        let header_or_query_token = node_token_header.or(query_token.as_deref());
+
+        match (method, tail) {
+            ("GET", "body") => {
+                if let Err((status, msg)) =
+                    self.config
+                        .node_auth_valid(header_or_query_token, peer_tls, None)
+                {
+                    return HttpResponse::error(status, msg);
+                }
+                match self.runtime.data_rpcs.take_upload_body(rpc_id) {
+                    Some(bytes) => {
+                        HttpResponse::binary(200, "application/octet-stream", bytes.to_vec(), None)
+                    }
+                    None => HttpResponse::error(404, "data RPC upload body not found"),
+                }
+            }
+            ("POST", "chunk") => {
+                if let Err((status, msg)) =
+                    self.config
+                        .node_auth_valid(header_or_query_token, peer_tls, None)
+                {
+                    return HttpResponse::error(status, msg);
+                }
+                let ok = self
+                    .runtime
+                    .data_rpcs
+                    .push_download_chunk(rpc_id, Bytes::copy_from_slice(body))
+                    .await;
+                if ok {
+                    HttpResponse::static_json(200, ACCEPTED_JSON)
+                } else {
+                    HttpResponse::error(404, "data RPC download stream not found or closed")
+                }
+            }
+            ("POST", "complete") => {
+                let req: DataRpcCompleteRequest = match serde_json::from_slice(body) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid data RPC complete payload: {error}"),
+                        );
+                    }
+                };
+                let token = req.registration_token.as_deref().or(header_or_query_token);
+                if let Err((status, msg)) = self.config.node_auth_valid(token, peer_tls, None) {
+                    return HttpResponse::error(status, msg);
+                }
+                self.runtime.data_rpcs.complete(rpc_id, req.result);
+                HttpResponse::static_json(200, ACCEPTED_JSON)
+            }
+            _ => HttpResponse::error(404, "unknown worker data-rpc route"),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_live_exec_stream_hyper(
+        self: Arc<Self>,
+        op_id: &str,
+        wait_ms: u64,
+        authorization: Option<&str>,
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> Response<ControlResponseBody> {
+        let route_path = format!("/v1/exec/{op_id}/stream");
+        let release_id = self.config.release_id.as_str();
+        let draining = self.runtime.is_draining();
+        let principal = match self
+            .authenticate_request("GET", &route_path, authorization, peer_tls)
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                return HttpResponse::error(err.status_code(), err.message())
+                    .into_hyper(release_id, draining);
+            }
+        };
+        if let Err(err) = authorize_route(&principal, "GET", &route_path, None) {
+            return HttpResponse::error(err.status_code(), err.message())
+                .into_hyper(release_id, draining);
+        }
+
+        let (op, res) = match self.get_operation_async(op_id).await {
+            Ok(Some((op, res))) if op.kind == OperationKind::Exec => (op, res),
+            Ok(Some(_) | None) => {
+                return HttpResponse::error(404, "exec operation not found")
+                    .into_hyper(release_id, draining);
+            }
+            Err(error) => return error_response(error).into_hyper(release_id, draining),
+        };
+        if let Err(err) = principal.check_tenant_access(&op.tenant) {
+            return HttpResponse::error(err.status_code(), err.message())
+                .into_hyper(release_id, draining);
+        }
+        if is_terminal_phase(op.phase) {
+            return build_exec_stream_response(&op, res.as_ref()).into_hyper(release_id, draining);
+        }
+
+        let state = self.runtime.exec_streams.get_or_create(op_id);
+        let op_notify = self.runtime.op_notifier(op_id);
+        let (tx, rx) = mpsc::channel::<Bytes>(64);
+        let op_id_owned = op.id.clone();
+        let server = Arc::clone(&self);
+
+        tokio::spawn(async move {
+            let accepted = encode_exec_stream_event(ExecStreamEvent::Accepted {
+                operation_id: &op_id_owned,
+            });
+            if tx.send(accepted).await.is_err() {
+                return;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            let mut cursor = 0_usize;
+            loop {
+                let notify = {
+                    let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    Arc::clone(&guard.notify)
+                };
+                // Arm both notifiers BEFORE inspecting state to avoid missed wakeups.
+                let chunk_notified = notify.notified();
+                tokio::pin!(chunk_notified);
+                chunk_notified.as_mut().enable();
+                let op_woken = op_notify.notified();
+                tokio::pin!(op_woken);
+                op_woken.as_mut().enable();
+
+                let (batch, completed, exit_code, error) = {
+                    let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let batch = guard.chunks[cursor..].to_vec();
+                    cursor = guard.chunks.len();
+                    (batch, guard.completed, guard.exit_code, guard.error.clone())
+                };
+
+                for chunk in batch {
+                    let line = match chunk.stream {
+                        OutputStream::Stdout => {
+                            encode_exec_stream_event(ExecStreamEvent::Stdout { data: &chunk.data })
+                        }
+                        OutputStream::Stderr => {
+                            encode_exec_stream_event(ExecStreamEvent::Stderr { data: &chunk.data })
+                        }
+                    };
+                    if tx.send(line).await.is_err() {
+                        return;
+                    }
+                }
+
+                if completed {
+                    if let Some(err_msg) = error.as_deref() {
+                        let _ = tx
+                            .send(encode_exec_stream_event(ExecStreamEvent::Error {
+                                error: err_msg,
+                            }))
+                            .await;
+                    } else if let Some(code) = exit_code {
+                        let _ = tx
+                            .send(encode_exec_stream_event(ExecStreamEvent::Finished {
+                                exit_code: code,
+                            }))
+                            .await;
+                    }
+                    return;
+                }
+
+                // Fallback check against durable repo (e.g. failure via node restart reconcile).
+                if let Ok(Some((latest_op, latest_res))) =
+                    server.get_operation_async(&op_id_owned).await
+                    && is_terminal_phase(latest_op.phase)
+                {
+                    if let Some(exec_res) = latest_res {
+                        if cursor == 0 {
+                            if !exec_res.stdout.is_empty() {
+                                let _ = tx
+                                    .send(encode_exec_stream_event(ExecStreamEvent::Stdout {
+                                        data: &exec_res.stdout,
+                                    }))
+                                    .await;
+                            }
+                            if !exec_res.stderr.is_empty() {
+                                let _ = tx
+                                    .send(encode_exec_stream_event(ExecStreamEvent::Stderr {
+                                        data: &exec_res.stderr,
+                                    }))
+                                    .await;
+                            }
+                        }
+                        if let Some(err_msg) = exec_res.error.as_deref() {
+                            let _ = tx
+                                .send(encode_exec_stream_event(ExecStreamEvent::Error {
+                                    error: err_msg,
+                                }))
+                                .await;
+                        } else if let Some(code) = exec_res.exit_code {
+                            let _ = tx
+                                .send(encode_exec_stream_event(ExecStreamEvent::Finished {
+                                    exit_code: code,
+                                }))
+                                .await;
+                        }
+                    } else if latest_op.phase == OperationPhase::Failed {
+                        let _ = tx
+                            .send(encode_exec_stream_event(ExecStreamEvent::Error {
+                                error: latest_op.error.as_deref().unwrap_or("exec failed"),
+                            }))
+                            .await;
+                    }
+                    return;
+                }
+
+                if wait_ms == 0 || tokio::time::Instant::now() >= deadline {
+                    return;
+                }
+
+                tokio::select! {
+                    () = chunk_notified => {}
+                    () = op_woken => {}
+                    () = tokio::time::sleep_until(deadline) => return,
+                }
+            }
+        });
+
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/x-ndjson")
+            .header(CACHE_CONTROL, "no-cache")
+            .header("X-Accel-Buffering", "no")
+            .body(ChannelBody::new(rx).boxed())
+            .expect("valid streaming exec response")
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_live_archive_download_hyper(
+        self: Arc<Self>,
+        sandbox_id: &str,
+        query: Option<&str>,
+        authorization: Option<&str>,
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> Response<ControlResponseBody> {
+        let route_path = format!("/v1/sandboxes/{sandbox_id}/archive");
+        let release_id = self.config.release_id.as_str();
+        let draining = self.runtime.is_draining();
+        let principal = match self
+            .authenticate_request("GET", &route_path, authorization, peer_tls)
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                return HttpResponse::error(err.status_code(), err.message())
+                    .into_hyper(release_id, draining);
+            }
+        };
+        if let Err(err) = authorize_route(&principal, "GET", &route_path, None) {
+            return HttpResponse::error(err.status_code(), err.message())
+                .into_hyper(release_id, draining);
+        }
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => {
+                return HttpResponse::error(err.status_code(), err.message())
+                    .into_hyper(release_id, draining);
+            }
+        };
+        let Some(raw_path) = parse_query_string(query, "path") else {
+            return HttpResponse::error(400, "missing required query parameter `path`")
+                .into_hyper(release_id, draining);
+        };
+        let path = percent_decode_query_value(&raw_path);
+        if !path.starts_with('/') || path.as_bytes().contains(&0) {
+            return HttpResponse::error(
+                400,
+                format!("path must be a clean absolute path: {path:?}"),
+            )
+            .into_hyper(release_id, draining);
+        }
+        let node_id = match self.resolve_running_sandbox_node(&tenant, sandbox_id).await {
+            Ok(node) => node,
+            Err(resp) => return resp.into_hyper(release_id, draining),
+        };
+        let wait_ms = parse_wait_ms_opt(query)
+            .unwrap_or(DEFAULT_DATA_RPC_TIMEOUT_MS)
+            .clamp(1_000, 120_000);
+        let max_bytes = parse_query_u64(query, "max_bytes");
+
+        let mut pending = self.runtime.data_rpcs.enqueue(
+            &node_id,
+            tenant,
+            sandbox_id.to_owned(),
+            SandboxDataRpcKind::ArchiveDownload { path, max_bytes },
+            None,
+        );
+        self.runtime.notify_node(&node_id);
+
+        let Some(mut download_rx) = pending.download_rx.take() else {
+            self.runtime.data_rpcs.cleanup(&pending.rpc_id);
+            return HttpResponse::error(500, "archive download stream channel missing")
+                .into_hyper(release_id, draining);
+        };
+        let mut result_rx = pending.result_rx;
+
+        // Wait for either the first tar chunk OR an immediate worker error so
+        // missing paths return HTTP 400/404 instead of an empty HTTP 200 stream.
+        let first_chunk = tokio::select! {
+            chunk = download_rx.recv() => match chunk {
+                Some(bytes) => Some(bytes),
+                None => match (&mut result_rx).await {
+                    Ok(DataRpcResultPayload::Error { status, message }) => {
+                        return HttpResponse::error(if status == 0 { 400 } else { status }, message)
+                            .into_hyper(release_id, draining);
+                    }
+                    Ok(DataRpcResultPayload::ArchiveFinished { .. }) => None,
+                    _ => {
+                        return HttpResponse::error(502, "archive download terminated unexpectedly")
+                            .into_hyper(release_id, draining);
+                    }
+                },
+            },
+            res = &mut result_rx => match res {
+                Ok(DataRpcResultPayload::Error { status, message }) => {
+                    return HttpResponse::error(if status == 0 { 400 } else { status }, message)
+                        .into_hyper(release_id, draining);
+                }
+                Ok(DataRpcResultPayload::ArchiveFinished { .. }) => {
+                    // Worker finished quickly; drain any chunk buffered in download_rx.
+                    download_rx.try_recv().ok()
+                }
+                _ => {
+                    return HttpResponse::error(502, "archive download failed")
+                        .into_hyper(release_id, draining);
+                }
+            },
+            () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
+                self.runtime.data_rpcs.cleanup(&pending.rpc_id);
+                return HttpResponse::error(
+                    504,
+                    format!("timed out waiting for worker {node_id} to start archive stream"),
+                )
+                .into_hyper(release_id, draining);
+            }
+        };
+
+        let (tx, rx) = mpsc::channel::<Bytes>(32);
+        let server = Arc::clone(&self);
+        let rpc_id = pending.rpc_id;
+        tokio::spawn(async move {
+            if let Some(first) = first_chunk
+                && tx.send(first).await.is_err()
+            {
+                server.runtime.data_rpcs.cleanup(&rpc_id);
+                return;
+            }
+            while let Some(chunk) = download_rx.recv().await {
+                if tx.send(chunk).await.is_err() {
+                    server.runtime.data_rpcs.cleanup(&rpc_id);
+                    return;
+                }
+            }
+            let _ = result_rx.try_recv();
+            server.runtime.data_rpcs.cleanup(&rpc_id);
+        });
+
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/x-tar")
+            .header(CACHE_CONTROL, "no-cache")
+            .body(ChannelBody::new(rx).boxed())
+            .expect("valid streaming archive response")
+    }
+
     async fn handle_get_operation_async(
         &self,
         op_id: &str,
@@ -3079,6 +3915,23 @@ impl ControlServer {
                 }
             }
         }
+        if let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
+            && let Some((sandbox_id, tail)) = rest.split_once('/')
+            && !sandbox_id.is_empty()
+            && matches!(tail, "fs" | "fs/stat" | "fs/list" | "archive")
+        {
+            let subpath = format!("/{tail}");
+            return self
+                .handle_sandbox_data_rpc_async(
+                    method, sandbox_id, &subpath, query, body, &principal,
+                )
+                .await;
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/node/data-rpc/") {
+            return self
+                .handle_worker_data_rpc_route_async(method, rest, query, None, peer_tls, body)
+                .await;
+        }
         if method == "POST" && route_path == "/v1/exec" {
             return match serde_json::from_slice::<ExecRequestBody>(body) {
                 Ok(req) => {
@@ -3087,6 +3940,52 @@ impl ControlServer {
                 }
                 Err(error) => HttpResponse::error(400, format!("invalid exec request: {error}")),
             };
+        }
+        if method == "POST" && route_path == "/v1/exec/chunk" {
+            return self.handle_post_exec_chunk(body, peer_tls);
+        }
+        if method == "POST" && route_path == "/v1/exec/signal/event" {
+            return self.handle_post_exec_signal_event(body, peer_tls);
+        }
+        if method == "POST"
+            && let Some(rest) = route_path.strip_prefix("/v1/exec/")
+        {
+            if let Some(op_id) = rest.strip_suffix("/signal")
+                && !op_id.is_empty()
+                && !op_id.contains('/')
+            {
+                return self
+                    .handle_post_exec_signal_async(
+                        op_id,
+                        ExecSignal::Terminate,
+                        body,
+                        query,
+                        &principal,
+                    )
+                    .await;
+            }
+            if let Some(op_id) = rest.strip_suffix("/cancel")
+                && !op_id.is_empty()
+                && !op_id.contains('/')
+            {
+                return self
+                    .handle_post_exec_signal_async(
+                        op_id,
+                        ExecSignal::Terminate,
+                        body,
+                        query,
+                        &principal,
+                    )
+                    .await;
+            }
+            if let Some(op_id) = rest.strip_suffix("/kill")
+                && !op_id.is_empty()
+                && !op_id.contains('/')
+            {
+                return self
+                    .handle_post_exec_signal_async(op_id, ExecSignal::Kill, body, query, &principal)
+                    .await;
+            }
         }
         if method == "GET"
             && let Some(rest) = route_path.strip_prefix("/v1/exec/")
@@ -4699,6 +5598,8 @@ fn is_worker_route(method: &str, route_path: &str) -> bool {
                 | "/v1/node/emergency-checkpoint"
                 | "/v1/event"
                 | "/v1/exec/event"
+                | "/v1/exec/chunk"
+                | "/v1/exec/signal/event"
                 | "/v1/templates/event"
                 | "/v1/checkpoints/event"
                 | "/v1/volumes/event"
@@ -4707,6 +5608,7 @@ fn is_worker_route(method: &str, route_path: &str) -> bool {
         || (method == "POST"
             && route_path.starts_with("/v1/edge/")
             && route_path.ends_with("/deregister"))
+        || route_path.starts_with("/v1/node/data-rpc/")
         || (method == "DELETE" && route_path.starts_with("/v1/edge/"))
 }
 
@@ -4953,6 +5855,13 @@ async fn apply_exec_result_inner(
 ) -> Result<crate::ExecRecord, ControlError> {
     let key = make_key(tenant, sandbox)?;
     let record = repo.apply_node_exec_result(&key, result).await?;
+    runtime.exec_streams.mark_finished(
+        &result.operation_id,
+        &result.stdout,
+        &result.stderr,
+        Some(result.exit_code),
+        result.error.clone(),
+    );
     runtime.notify_operation(&result.operation_id);
     Ok(record)
 }
@@ -5011,6 +5920,26 @@ fn parse_query_string(query: Option<&str>, name: &str) -> Option<String> {
 
 fn parse_query_u64(query: Option<&str>, name: &str) -> Option<u64> {
     parse_query_string(query, name).and_then(|v| v.parse::<u64>().ok())
+}
+
+fn parse_query_u32(query: Option<&str>, name: &str) -> Option<u32> {
+    parse_query_string(query, name).and_then(|v| v.parse::<u32>().ok())
+}
+
+fn parse_query_bool(query: Option<&str>, name: &str) -> Option<bool> {
+    parse_query_string(query, name).and_then(|v| match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    })
+}
+
+fn encode_exec_stream_event(event: ExecStreamEvent<'_>) -> Bytes {
+    let mut out = Vec::with_capacity(128);
+    if serde_json::to_writer(&mut out, &event).is_ok() {
+        out.push(b'\n');
+    }
+    Bytes::from(out)
 }
 
 fn parse_wait_ms_opt(query: Option<&str>) -> Option<u64> {
@@ -5718,6 +6647,8 @@ async fn dispatch_repository_async(
                                 template_builds: out.template_builds,
                                 checkpoint_deletes: out.checkpoint_deletes,
                                 volume_deletes: out.volume_deletes,
+                                exec_signals: out.exec_signals,
+                                data_rpcs: out.data_rpcs,
                             },
                         )
                     }
@@ -6438,6 +7369,7 @@ async fn record_builder_template_affinity_async(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn poll_repository_async(
     repo: &dyn ControlRepository,
     config: &ServerConfig,
@@ -6492,12 +7424,16 @@ async fn poll_repository_async(
             .await?;
         let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
         let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
+        let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
+        let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
         return Ok(TypedPollOutcome {
             commands,
             execs,
             template_builds,
             checkpoint_deletes,
             volume_deletes,
+            exec_signals,
+            data_rpcs,
         });
     }
     let notify = runtime.node_notifier(node.as_str());
@@ -6510,11 +7446,15 @@ async fn poll_repository_async(
         .await?;
     let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
     let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
+    let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
+    let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
     if !commands.is_empty()
         || !execs.is_empty()
         || !template_builds.is_empty()
         || !checkpoint_deletes.is_empty()
         || !volume_deletes.is_empty()
+        || !exec_signals.is_empty()
+        || !data_rpcs.is_empty()
     {
         return Ok(TypedPollOutcome {
             commands,
@@ -6522,6 +7462,8 @@ async fn poll_repository_async(
             template_builds,
             checkpoint_deletes,
             volume_deletes,
+            exec_signals,
+            data_rpcs,
         });
     }
     tokio::select! {
@@ -6534,12 +7476,16 @@ async fn poll_repository_async(
         .await?;
     let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
     let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
+    let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
+    let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
     Ok(TypedPollOutcome {
         commands,
         execs,
         template_builds,
         checkpoint_deletes,
         volume_deletes,
+        exec_signals,
+        data_rpcs,
     })
 }
 
@@ -6629,6 +7575,7 @@ struct HttpResponse {
     content_type: &'static str,
     body: Bytes,
     retry_after_secs: Option<u64>,
+    truncated_header: Option<bool>,
 }
 
 impl HttpResponse {
@@ -6638,6 +7585,7 @@ impl HttpResponse {
             content_type: "application/json",
             body: Bytes::from_static(body),
             retry_after_secs: None,
+            truncated_header: None,
         }
     }
 
@@ -6652,6 +7600,7 @@ impl HttpResponse {
             content_type: "application/json",
             body: Bytes::from(body),
             retry_after_secs: None,
+            truncated_header: None,
         }
     }
 
@@ -6661,6 +7610,22 @@ impl HttpResponse {
             content_type: "application/x-ndjson",
             body: Bytes::from(body),
             retry_after_secs: None,
+            truncated_header: None,
+        }
+    }
+
+    fn binary(
+        status: u16,
+        content_type: &'static str,
+        body: Vec<u8>,
+        truncated: Option<bool>,
+    ) -> Self {
+        Self {
+            status,
+            content_type,
+            body: Bytes::from(body),
+            retry_after_secs: None,
+            truncated_header: truncated,
         }
     }
 
@@ -6679,7 +7644,7 @@ impl HttpResponse {
         resp
     }
 
-    fn into_hyper(self, release_id: &str, draining: bool) -> Response<Full<Bytes>> {
+    fn into_hyper(self, release_id: &str, draining: bool) -> Response<ControlResponseBody> {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let mut builder = Response::builder()
             .status(status)
@@ -6697,8 +7662,14 @@ impl HttpResponse {
                 .header("x-mabox-draining", "1")
                 .header(CONNECTION, "close");
         }
+        if let Some(truncated) = self.truncated_header {
+            builder = builder.header(
+                "X-Mabox-Truncated",
+                if truncated { "true" } else { "false" },
+            );
+        }
         builder
-            .body(Full::new(self.body))
+            .body(Full::new(self.body).boxed())
             .expect("valid HTTP response")
     }
 }
@@ -6737,17 +7708,18 @@ fn make_key(tenant: &str, sandbox: &str) -> Result<SandboxKey, ControlError> {
     )
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_hyper_request_with_peer(
     server: Arc<ControlServer>,
     request: Request<Incoming>,
     peer_tls: Option<Arc<PeerTlsIdentity>>,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+) -> Result<Response<ControlResponseBody>, Infallible> {
     let method = request.method().as_str().to_owned();
     let path_and_query = request.uri().path_and_query().map_or_else(
         || request.uri().path().to_owned(),
         |pq| pq.as_str().to_owned(),
     );
-    let route_path = split_path_and_query(&path_and_query).0;
+    let (route_path, query) = split_path_and_query(&path_and_query);
     let release_id = server.config.release_id.as_str();
 
     if method == "GET" && route_path == "/healthz" {
@@ -6766,10 +7738,64 @@ async fn handle_hyper_request_with_peer(
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let node_token_header = request
+        .headers()
+        .get("x-mabox-node-token")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
 
+    // Live HTTP/1.1 chunked NDJSON streaming for `GET /v1/exec/{id}/stream`.
+    if method == "GET"
+        && let Some(rest) = route_path.strip_prefix("/v1/exec/")
+        && let Some(op_id) = rest.strip_suffix("/stream")
+        && !op_id.is_empty()
+        && !op_id.contains('/')
+    {
+        let wait_ms = parse_wait_ms(query);
+        return Ok(server
+            .handle_live_exec_stream_hyper(
+                op_id,
+                wait_ms,
+                authorization.as_deref(),
+                peer_tls.as_deref(),
+            )
+            .await);
+    }
+
+    // Live HTTP/1.1 chunked tar streaming for `GET /v1/sandboxes/{id}/archive`.
+    if method == "GET"
+        && let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
+        && let Some(sandbox_id) = rest.strip_suffix("/archive")
+        && !sandbox_id.is_empty()
+        && !sandbox_id.contains('/')
+    {
+        return Ok(server
+            .handle_live_archive_download_hyper(
+                sandbox_id,
+                query,
+                authorization.as_deref(),
+                peer_tls.as_deref(),
+            )
+            .await);
+    }
+
+    let is_large_binary_route = route_path.starts_with("/v1/node/data-rpc/")
+        || (method == "PUT"
+            && route_path.starts_with("/v1/sandboxes/")
+            && (route_path.ends_with("/archive") || route_path.ends_with("/fs")));
+    let body_limit = if is_large_binary_route {
+        MAX_ARCHIVE_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    let read_timeout = if is_large_binary_route {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_secs(10)
+    };
     let body = match tokio::time::timeout(
-        Duration::from_secs(10),
-        Limited::new(request.into_body(), MAX_BODY_BYTES).collect(),
+        read_timeout,
+        Limited::new(request.into_body(), body_limit).collect(),
     )
     .await
     {
@@ -6785,6 +7811,34 @@ async fn handle_hyper_request_with_peer(
                 .into_hyper(release_id, server.runtime.is_draining()));
         }
     };
+
+    // Pass worker X-Mabox-Node-Token header directly for raw binary worker data-rpc routes.
+    if let Some(rest) = route_path.strip_prefix("/v1/node/data-rpc/") {
+        if let Err(err) = server
+            .authenticate_request(
+                &method,
+                route_path,
+                authorization.as_deref(),
+                peer_tls.as_deref(),
+            )
+            .await
+            .and_then(|p| authorize_route(&p, &method, route_path, None))
+        {
+            return Ok(HttpResponse::error(err.status_code(), err.message())
+                .into_hyper(release_id, server.runtime.is_draining()));
+        }
+        let resp = server
+            .handle_worker_data_rpc_route_async(
+                &method,
+                rest,
+                query,
+                node_token_header.as_deref(),
+                peer_tls.as_deref(),
+                &body,
+            )
+            .await;
+        return Ok(resp.into_hyper(release_id, server.runtime.is_draining()));
+    }
 
     let response = server
         .dispatch_async_with_peer(
@@ -8307,8 +9361,8 @@ mod tests {
         assert_eq!(wait_exec_json["result"]["exit_code"], 0);
 
         let raw_stream_http = stream_task.await.expect("stream task");
-        let raw_text = String::from_utf8(raw_stream_http).expect("utf8 http");
-        let (headers, ndjson_body) = raw_text.split_once("\r\n\r\n").expect("http split");
+        let raw_text = String::from_utf8(raw_stream_http.clone()).expect("utf8 http");
+        let (headers, _) = raw_text.split_once("\r\n\r\n").expect("http split");
         assert!(headers.starts_with("HTTP/1.1 200"));
         assert!(
             headers
@@ -8316,6 +9370,11 @@ mod tests {
                 .contains("content-type: application/x-ndjson"),
             "expected application/x-ndjson header, got: {headers}"
         );
+        let (stream_status, decoded_body) =
+            crate::http_client::parse_http_response(&raw_stream_http)
+                .expect("parse chunked ndjson http response");
+        assert_eq!(stream_status, 200);
+        let ndjson_body = String::from_utf8(decoded_body).expect("utf8 ndjson body");
         let lines: Vec<serde_json::Value> = ndjson_body
             .lines()
             .map(|line| serde_json::from_str(line).expect("ndjson line"))
@@ -11280,5 +12339,434 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_dir_all(&lsm_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    async fn live_chunked_exec_stream_signal_binary_fs_and_streaming_tar_archive() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use bytes::Bytes;
+        use serde_json::Value;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use super::{
+            DataRpcResultPayload, ExecSignal, ExecSignalEvent, OutputStream, SandboxDataRpcKind,
+            unix_now_ms,
+        };
+
+        async fn read_until(tcp: &mut tokio::net::TcpStream, buf: &mut Vec<u8>, needle: &str) {
+            let mut tmp = [0_u8; 4096];
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !String::from_utf8_lossy(buf).contains(needle) {
+                let rem = deadline
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .expect("stream wait deadline");
+                let n = tokio::time::timeout(rem, tcp.read(&mut tmp))
+                    .await
+                    .expect("read timeout")
+                    .expect("read ok");
+                assert!(n > 0, "unexpected EOF before {needle:?}");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-live-relay-test-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("control.sqlite");
+        let server = Arc::new(
+            ControlServer::open_local_sqlite(&state_path).expect("open sqlite control server"),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tcp");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let srv_handle = tokio::spawn(super::serve_on_listener_with_shutdown(
+            Arc::clone(&server),
+            listener,
+            shutdown_rx,
+        ));
+
+        let now = unix_now_ms();
+        // Register node & create running sandbox.
+        let poll_reg = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-live".to_owned(),
+                capacity_cpu: 4,
+                capacity_memory_mib: 4096,
+                now_unix_ms: now,
+                restarted: true,
+                wait_ms: Some(0),
+                physical_cpu: 4,
+                physical_memory_mib: 4096,
+                host_memory_used_pct: 10,
+                preempting: false,
+                pool: "default".to_owned(),
+                active_ingress_sandboxes: Vec::new(),
+                cached_artifacts: Vec::new(),
+                release_id: String::new(),
+                agent_version: String::new(),
+                supported_compat_classes: Vec::new(),
+                reattach_capable: false,
+                reattach_mode: None,
+                reattached_sandboxes: Vec::new(),
+            })
+            .await
+            .expect("register node");
+        assert_eq!(poll_reg.commands.len(), 0);
+
+        let create_body = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-live",
+            "sandbox": "sb-live",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "hard_ttl_ms": 600_000,
+                "lease_ttl_ms": 300_000,
+                "renewal_window_ms": 30_000
+            },
+            "idempotency_key": "create-live-1",
+            "now_unix_ms": now + 10
+        }))
+        .expect("json");
+        let created = server
+            .dispatch_async("POST", "/v1/command", None, &create_body)
+            .await;
+        assert_eq!(created.status, 200);
+        let created_json: Value = serde_json::from_slice(&created.body).expect("created json");
+        let rev = created_json["sandbox"]["revision"].as_u64().expect("rev");
+
+        let assign_body = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-live",
+            "sandbox": "sb-live",
+            "node_id": "node-live",
+            "expected_revision": rev,
+            "idempotency_key": "assign-live-1"
+        }))
+        .expect("json");
+        let assigned = server
+            .dispatch_async("POST", "/v1/command", None, &assign_body)
+            .await;
+        assert_eq!(assigned.status, 200);
+        let assigned_json: Value = serde_json::from_slice(&assigned.body).expect("assign json");
+        let start_op_id = assigned_json["operation_id"]
+            .as_str()
+            .expect("start op")
+            .to_owned();
+        let runtime_gen = assigned_json["generation"].as_u64().expect("gen");
+        let fence = assigned_json["fence_token"].as_u64().expect("fence");
+        let running_ev = crate::NodeEvent {
+            operation_id: start_op_id,
+            sandbox: "sb-live".to_owned(),
+            observed: crate::SandboxStateWire::Running,
+            generation: runtime_gen,
+            fence_token: fence,
+            checkpoint: None,
+            error: None,
+        };
+        let sb_running = server
+            .apply_node_event_typed("t-live", "sb-live", &running_ev, None, None)
+            .await
+            .expect("running event");
+
+        // 1. Submit exec and open a live TCP HTTP/1.1 stream BEFORE chunks arrive!
+        let exec_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-live",
+            "sandbox": "sb-live",
+            "expected_revision": sb_running.revision,
+            "idempotency_key": "exec-live-1",
+            "request_id": 101,
+            "program": "stream-chunks",
+            "args": ["10", "first", "second"]
+        }))
+        .expect("json");
+        let exec_resp = server
+            .dispatch_async("POST", "/v1/exec", None, &exec_body)
+            .await;
+        assert_eq!(exec_resp.status, 200);
+        let exec_json: Value = serde_json::from_slice(&exec_resp.body).expect("exec json");
+        let op_id = exec_json["operation_id"]
+            .as_str()
+            .expect("op_id")
+            .to_owned();
+
+        let mut tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect stream");
+        let req = format!(
+            "GET /v1/exec/{op_id}/stream?wait_ms=5000 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        );
+        tcp.write_all(req.as_bytes()).await.expect("write req");
+
+        let mut buf = Vec::new();
+        // Read until HTTP headers + `accepted` line arrive immediately (while exec is STILL running!).
+
+        read_until(&mut tcp, &mut buf, "\"kind\":\"accepted\"").await;
+        let headers_so_far = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+        assert!(
+            headers_so_far.contains("transfer-encoding: chunked"),
+            "expected chunked streaming header, got {headers_so_far}"
+        );
+
+        // Push chunk 1 via HTTP POST /v1/exec/chunk and verify it arrives live BEFORE completion!
+        let chunk1_body = serde_json::to_vec(&serde_json::json!({
+            "operation_id": op_id,
+            "stream": "stdout",
+            "data": b"first\n".to_vec(),
+        }))
+        .expect("chunk1");
+        let c1_resp = server
+            .dispatch_async("POST", "/v1/exec/chunk", None, &chunk1_body)
+            .await;
+        assert_eq!(c1_resp.status, 200);
+        // "first\n" in JSON byte array = [102,105,114,115,116,10]
+        read_until(&mut tcp, &mut buf, "[102,105,114,115,116,10]").await;
+        assert!(
+            !String::from_utf8_lossy(&buf).contains("\"kind\":\"finished\""),
+            "chunk 1 must stream live BEFORE finished!"
+        );
+
+        // Push chunk 2 and complete the exec via apply_exec_result_typed.
+        server.push_exec_chunk_typed(&op_id, OutputStream::Stderr, b"warn\n".to_vec());
+        server
+            .apply_exec_result_typed(
+                "t-live",
+                "sb-live",
+                &crate::NodeExecResult {
+                    operation_id: op_id.clone(),
+                    sandbox: "sb-live".to_owned(),
+                    generation: runtime_gen,
+                    fence_token: fence,
+                    request_id: 101,
+                    stdout: b"first\n".to_vec(),
+                    stderr: b"warn\n".to_vec(),
+                    exit_code: 0,
+                    error: None,
+                },
+            )
+            .await
+            .expect("finish exec");
+        read_until(&mut tcp, &mut buf, "\"kind\":\"finished\",\"exit_code\":0").await;
+
+        let rev_after_exec1 = exec_json["sandbox"]["revision"]
+            .as_u64()
+            .unwrap_or(sb_running.revision);
+        // 2. Test POST /v1/exec/{id}/signal delivery round-trip through worker poll.
+        let exec2_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-live",
+            "sandbox": "sb-live",
+            "expected_revision": rev_after_exec1,
+            "idempotency_key": "exec-live-2",
+            "request_id": 102,
+            "program": "sleep",
+            "args": ["30"]
+        }))
+        .expect("json");
+        let exec2_resp = server
+            .dispatch_async("POST", "/v1/exec", None, &exec2_body)
+            .await;
+        let exec2_json: Value = serde_json::from_slice(&exec2_resp.body).expect("exec2 json");
+        let op2_id = exec2_json["operation_id"].as_str().expect("op2").to_owned();
+
+        let srv_sig_worker = Arc::clone(&server);
+        let worker_task = tokio::spawn(async move {
+            let sig = loop {
+                let poll = srv_sig_worker
+                    .poll_node_all_typed(super::TypedNodePoll {
+                        node_id: "node-live".to_owned(),
+                        capacity_cpu: 4,
+                        capacity_memory_mib: 4096,
+                        now_unix_ms: unix_now_ms(),
+                        restarted: false,
+                        wait_ms: Some(100),
+                        physical_cpu: 4,
+                        physical_memory_mib: 4096,
+                        host_memory_used_pct: 10,
+                        preempting: false,
+                        pool: "default".to_owned(),
+                        active_ingress_sandboxes: Vec::new(),
+                        cached_artifacts: Vec::new(),
+                        release_id: String::new(),
+                        agent_version: String::new(),
+                        supported_compat_classes: Vec::new(),
+                        reattach_capable: false,
+                        reattach_mode: None,
+                        reattached_sandboxes: Vec::new(),
+                    })
+                    .await
+                    .expect("worker poll");
+                if let Some(first) = poll.exec_signals.into_iter().next() {
+                    break first;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(sig.signal, ExecSignal::Interrupt);
+            let _ = srv_sig_worker.apply_exec_signal_event_typed(ExecSignalEvent {
+                signal_id: sig.signal_id,
+                operation_id: sig.operation_id,
+                delivered: true,
+                pid: Some(4321),
+                error: None,
+            });
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let sig_resp = server
+            .dispatch_async(
+                "POST",
+                &format!("/v1/exec/{op2_id}/signal?wait_ms=3000"),
+                None,
+                br#"{"signal":"SIGINT"}"#,
+            )
+            .await;
+        assert_eq!(sig_resp.status, 200);
+        let sig_json: Value = serde_json::from_slice(&sig_resp.body).expect("sig json");
+        assert_eq!(sig_json["delivered"], true);
+        assert_eq!(sig_json["pid"], 4321);
+        assert_eq!(sig_json["signal"], "SIGINT");
+        worker_task.await.expect("worker task");
+
+        // 3. Test direct control-plane binary FS (`PUT /fs`, `GET /fs`) + live chunked `GET /archive`!
+        let srv_fs_worker = Arc::clone(&server);
+        let fs_worker_task = tokio::spawn(async move {
+            let mut handled = 0_usize;
+            while handled < 3 {
+                let poll = srv_fs_worker
+                    .poll_node_all_typed(super::TypedNodePoll {
+                        node_id: "node-live".to_owned(),
+                        capacity_cpu: 4,
+                        capacity_memory_mib: 4096,
+                        now_unix_ms: unix_now_ms(),
+                        restarted: false,
+                        wait_ms: Some(3000),
+                        physical_cpu: 4,
+                        physical_memory_mib: 4096,
+                        host_memory_used_pct: 10,
+                        preempting: false,
+                        pool: "default".to_owned(),
+                        active_ingress_sandboxes: Vec::new(),
+                        cached_artifacts: Vec::new(),
+                        release_id: String::new(),
+                        agent_version: String::new(),
+                        supported_compat_classes: Vec::new(),
+                        reattach_capable: false,
+                        reattach_mode: None,
+                        reattached_sandboxes: Vec::new(),
+                    })
+                    .await
+                    .expect("fs poll");
+                if poll.data_rpcs.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
+                for rpc in poll.data_rpcs {
+                    handled += 1;
+                    match rpc.kind {
+                        SandboxDataRpcKind::FsWrite { .. } => {
+                            let body = srv_fs_worker
+                                .take_data_rpc_upload_body_typed(&rpc.rpc_id)
+                                .expect("upload body");
+                            assert_eq!(body.as_ref(), &[0_u8, 1, 2, 255]);
+                            let _ = srv_fs_worker.complete_data_rpc_typed(
+                                &rpc.rpc_id,
+                                DataRpcResultPayload::FsWritten { bytes: 4 },
+                            );
+                        }
+                        SandboxDataRpcKind::FsRead { .. } => {
+                            let _ = srv_fs_worker.complete_data_rpc_typed(
+                                &rpc.rpc_id,
+                                DataRpcResultPayload::FsRead {
+                                    data: vec![0_u8, 1, 2, 255],
+                                    truncated: false,
+                                },
+                            );
+                        }
+                        SandboxDataRpcKind::ArchiveDownload { .. } => {
+                            assert!(
+                                srv_fs_worker
+                                    .push_data_rpc_chunk_typed(
+                                        &rpc.rpc_id,
+                                        Bytes::from_static(b"TAR-CHUNK-1-")
+                                    )
+                                    .await
+                            );
+                            assert!(
+                                srv_fs_worker
+                                    .push_data_rpc_chunk_typed(
+                                        &rpc.rpc_id,
+                                        Bytes::from_static(b"TAR-CHUNK-2")
+                                    )
+                                    .await
+                            );
+                            let _ = srv_fs_worker.complete_data_rpc_typed(
+                                &rpc.rpc_id,
+                                DataRpcResultPayload::ArchiveFinished {
+                                    total_bytes: 23,
+                                    entries: 1,
+                                },
+                            );
+                        }
+                        other => panic!("unexpected rpc {other:?}"),
+                    }
+                }
+            }
+        });
+
+        let put_fs = server
+            .dispatch_async(
+                "PUT",
+                "/v1/sandboxes/sb-live/fs?tenant=t-live&path=%2Fworkspace%2Fbin.dat&create_parents=true",
+                None,
+                &[0_u8, 1, 2, 255],
+            )
+            .await;
+        assert_eq!(put_fs.status, 200);
+        let put_json: Value = serde_json::from_slice(&put_fs.body).expect("put json");
+        assert_eq!(put_json["bytes"], 4);
+
+        let get_fs = server
+            .dispatch_async(
+                "GET",
+                "/v1/sandboxes/sb-live/fs?tenant=t-live&path=%2Fworkspace%2Fbin.dat",
+                None,
+                &[],
+            )
+            .await;
+        assert_eq!(get_fs.status, 200);
+        assert_eq!(get_fs.content_type, "application/octet-stream");
+        assert_eq!(get_fs.body.as_ref(), &[0_u8, 1, 2, 255]);
+
+        // Live chunked HTTP/1.1 GET /v1/sandboxes/sb-live/archive over TCP!
+        let mut arch_tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect archive");
+        let arch_req = "GET /v1/sandboxes/sb-live/archive?tenant=t-live&path=%2Fworkspace HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        arch_tcp
+            .write_all(arch_req.as_bytes())
+            .await
+            .expect("write archive req");
+        let mut raw_arch = Vec::new();
+        arch_tcp
+            .read_to_end(&mut raw_arch)
+            .await
+            .expect("read arch");
+        let (arch_status, arch_body) =
+            crate::http_client::parse_http_response(&raw_arch).expect("parse arch http");
+        assert_eq!(arch_status, 200);
+        assert_eq!(arch_body, b"TAR-CHUNK-1-TAR-CHUNK-2");
+
+        fs_worker_task.await.expect("fs worker task");
+        let _ = shutdown_tx.send(true);
+        let _ = srv_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

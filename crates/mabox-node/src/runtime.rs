@@ -18,8 +18,10 @@
 
 use std::env;
 use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use mabox_control::{SandboxPolicy, TemplateSpec};
@@ -29,15 +31,23 @@ use mabox_uffd::is_supported as uffd_is_supported;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeError, CheckpointRef, ContainerCapabilities,
-    ContainerRuntime, ContainerRuntimeError, ExecRequest, FirecrackerExecHandle,
-    FirecrackerRuntime, FirecrackerRuntimeError, GuestExecResult, HostCapabilities, HostMemoryInfo,
-    InMemoryRuntime, InMemoryRuntimeError, LazyMemoryCapabilities, LinuxNamespaceCapabilities,
-    LinuxNamespaceError, LinuxNamespaceRuntime, RuntimeControl, SandboxTelemetrySnapshot,
-    TemplateBuildOutcome, VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError,
-    probe_apple_vz_capabilities, probe_container_capabilities, probe_host_capabilities,
-    probe_lazy_memory_capabilities, probe_linux_namespace_capabilities, probe_wsl_capabilities,
+    ActiveExecProcess, AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeError, CheckpointRef,
+    ContainerCapabilities, ContainerRuntime, ContainerRuntimeError, ExecRequest, ExecSignal,
+    FirecrackerExecHandle, FirecrackerRuntime, FirecrackerRuntimeError, GuestArchiveStats,
+    GuestDirEntry, GuestExecResult, GuestExecSignalResult, GuestFileData, GuestOutputStream,
+    GuestPathStat, HostCapabilities, HostMemoryInfo, InMemoryExecHandle, InMemoryRuntime,
+    InMemoryRuntimeError, LazyMemoryCapabilities, LinuxNamespaceCapabilities, LinuxNamespaceError,
+    LinuxNamespaceRuntime, RuntimeControl, SandboxTelemetrySnapshot, TemplateBuildOutcome,
+    VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError, probe_apple_vz_capabilities,
+    probe_container_capabilities, probe_host_capabilities, probe_lazy_memory_capabilities,
+    probe_linux_namespace_capabilities, probe_wsl_capabilities,
 };
+
+static NEXT_HANDLE_RPC_ID: AtomicU64 = AtomicU64::new(1_000_000);
+
+fn next_handle_rpc_id() -> u64 {
+    NEXT_HANDLE_RPC_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Active execution backend selected for a node or local dev server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -506,12 +516,14 @@ pub enum ManagedRuntime {
     InMemory(Box<InMemoryRuntime>),
 }
 
-/// Lock-free handle allowing concurrent guest `exec` calls against the same
-/// running sandbox without holding the runtime mutex.
+/// Lock-free handle allowing concurrent guest `exec`, signal delivery, native
+/// binary `fs`, and streaming tar `archive` RPCs against the same running
+/// sandbox without holding the runtime mutex.
 #[derive(Clone, Debug)]
 pub enum ConcurrentExecHandle {
     Firecracker(FirecrackerExecHandle),
     AppleVz(VzExecHandle),
+    InMemory(InMemoryExecHandle),
 }
 
 impl ConcurrentExecHandle {
@@ -521,11 +533,216 @@ impl ConcurrentExecHandle {
     ///
     /// Returns [`ManagedRuntimeError`] when guest transport fails.
     pub fn exec(&self, request: &ExecRequest) -> Result<GuestExecResult, ManagedRuntimeError> {
+        let mut noop = |_: GuestOutputStream, _: &[u8]| {};
+        self.exec_streaming(request, None, &mut noop)
+    }
+
+    /// Executes one command directly against the running sandbox, invoking
+    /// `on_chunk` as live stdout/stderr chunks arrive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] when guest transport fails.
+    pub fn exec_streaming(
+        &self,
+        request: &ExecRequest,
+        exec_id: Option<&str>,
+        on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+    ) -> Result<GuestExecResult, ManagedRuntimeError> {
         match self {
             Self::Firecracker(handle) => handle
-                .exec(request)
+                .exec_streaming(request, exec_id, on_chunk)
                 .map_err(ManagedRuntimeError::Firecracker),
-            Self::AppleVz(handle) => handle.exec(request).map_err(ManagedRuntimeError::AppleVz),
+            Self::AppleVz(handle) => handle
+                .exec_streaming(request, exec_id, on_chunk)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::InMemory(handle) => handle
+                .exec_streaming(request, exec_id, on_chunk)
+                .map_err(ManagedRuntimeError::InMemory),
+        }
+    }
+
+    /// Sends a POSIX signal to an active guest exec process group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on transport failure.
+    pub fn signal_exec(
+        &self,
+        target_request_id: Option<u64>,
+        exec_id: Option<&str>,
+        signal: ExecSignal,
+    ) -> Result<GuestExecSignalResult, ManagedRuntimeError> {
+        let rpc_id = next_handle_rpc_id();
+        match self {
+            Self::Firecracker(handle) => handle
+                .signal_exec(rpc_id, target_request_id, exec_id, signal)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(handle) => handle
+                .signal_exec(rpc_id, target_request_id, exec_id, signal)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::InMemory(handle) => handle
+                .signal_exec(target_request_id, exec_id, signal)
+                .map_err(ManagedRuntimeError::InMemory),
+        }
+    }
+
+    /// Lists active exec processes currently running inside the sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on transport failure.
+    pub fn list_processes(&self) -> Result<Vec<ActiveExecProcess>, ManagedRuntimeError> {
+        let rpc_id = next_handle_rpc_id();
+        match self {
+            Self::Firecracker(handle) => handle
+                .list_processes(rpc_id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(handle) => handle
+                .list_processes(rpc_id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::InMemory(handle) => handle
+                .list_processes()
+                .map_err(ManagedRuntimeError::InMemory),
+        }
+    }
+
+    /// Reads binary file bytes directly from the guest without spawning a shell.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on transport or filesystem failure.
+    pub fn read_file(
+        &self,
+        path: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<GuestFileData, ManagedRuntimeError> {
+        let rpc_id = next_handle_rpc_id();
+        match self {
+            Self::Firecracker(handle) => handle
+                .read_file(rpc_id, path, max_bytes)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(handle) => handle
+                .read_file(rpc_id, path, max_bytes)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::InMemory(handle) => handle
+                .read_file(path, max_bytes)
+                .map_err(ManagedRuntimeError::InMemory),
+        }
+    }
+
+    /// Writes binary file bytes directly to the guest without spawning a shell.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on transport or filesystem failure.
+    pub fn write_file(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+        mode: Option<u32>,
+        create_parents: bool,
+    ) -> Result<u64, ManagedRuntimeError> {
+        let rpc_id = next_handle_rpc_id();
+        match self {
+            Self::Firecracker(handle) => handle
+                .write_file(rpc_id, path, data, mode, create_parents)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(handle) => handle
+                .write_file(rpc_id, path, data, mode, create_parents)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::InMemory(handle) => handle
+                .write_file(path, data, mode, create_parents)
+                .map_err(ManagedRuntimeError::InMemory),
+        }
+    }
+
+    /// Queries metadata for a guest path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on transport or filesystem failure.
+    pub fn stat_path(&self, path: &str) -> Result<GuestPathStat, ManagedRuntimeError> {
+        let rpc_id = next_handle_rpc_id();
+        match self {
+            Self::Firecracker(handle) => handle
+                .stat_path(rpc_id, path)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(handle) => handle
+                .stat_path(rpc_id, path)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::InMemory(handle) => handle
+                .stat_path(path)
+                .map_err(ManagedRuntimeError::InMemory),
+        }
+    }
+
+    /// Lists entries inside a guest directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on transport or filesystem failure.
+    pub fn list_dir(&self, path: &str) -> Result<Vec<GuestDirEntry>, ManagedRuntimeError> {
+        let rpc_id = next_handle_rpc_id();
+        match self {
+            Self::Firecracker(handle) => handle
+                .list_dir(rpc_id, path)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(handle) => handle
+                .list_dir(rpc_id, path)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::InMemory(handle) => handle.list_dir(path).map_err(ManagedRuntimeError::InMemory),
+        }
+    }
+
+    /// Streams a tar archive of a guest file or directory to `on_chunk`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on transport or archive failure.
+    pub fn archive_download(
+        &self,
+        path: &str,
+        max_bytes: Option<u64>,
+        on_chunk: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<GuestArchiveStats, ManagedRuntimeError> {
+        let rpc_id = next_handle_rpc_id();
+        match self {
+            Self::Firecracker(handle) => handle
+                .archive_download(rpc_id, path, max_bytes, on_chunk)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(handle) => handle
+                .archive_download(rpc_id, path, max_bytes, on_chunk)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::InMemory(handle) => handle
+                .archive_download(path, max_bytes, on_chunk)
+                .map_err(ManagedRuntimeError::InMemory),
+        }
+    }
+
+    /// Streams a tar archive upload into `dest_dir` inside the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on transport or archive failure.
+    pub fn archive_upload(
+        &self,
+        dest_dir: &str,
+        create_parents: bool,
+        max_bytes: Option<u64>,
+        reader: &mut dyn io::Read,
+    ) -> Result<GuestArchiveStats, ManagedRuntimeError> {
+        let rpc_id = next_handle_rpc_id();
+        match self {
+            Self::Firecracker(handle) => handle
+                .archive_upload(rpc_id, dest_dir, create_parents, max_bytes, reader)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(handle) => handle
+                .archive_upload(rpc_id, dest_dir, create_parents, max_bytes, reader)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::InMemory(handle) => handle
+                .archive_upload(dest_dir, create_parents, max_bytes, reader)
+                .map_err(ManagedRuntimeError::InMemory),
         }
     }
 }
@@ -613,9 +830,11 @@ impl ManagedRuntime {
                 .exec_handle(id)
                 .map(|handle| Some(ConcurrentExecHandle::AppleVz(handle)))
                 .map_err(ManagedRuntimeError::AppleVz),
-            Self::LinuxNamespace(_) | Self::Wsl(_) | Self::Container(_) | Self::InMemory(_) => {
-                Ok(None)
-            }
+            Self::InMemory(runtime) => runtime
+                .exec_handle(id)
+                .map(|handle| Some(ConcurrentExecHandle::InMemory(handle)))
+                .map_err(ManagedRuntimeError::InMemory),
+            Self::LinuxNamespace(_) | Self::Wsl(_) | Self::Container(_) => Ok(None),
         }
     }
 

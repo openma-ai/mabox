@@ -1,6 +1,7 @@
 //! Versioned, length-delimited messages exchanged with the guest agent.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
@@ -258,6 +259,103 @@ pub struct DirEntry {
     pub mode: u32,
 }
 
+/// Supported POSIX signals deliverable to a running guest exec process group.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExecSignal {
+    /// `SIGINT` (2) — polite interrupt.
+    #[serde(alias = "SIGINT", alias = "int", alias = "INT")]
+    Interrupt,
+    /// `SIGTERM` (15) — graceful termination (default).
+    #[default]
+    #[serde(alias = "SIGTERM", alias = "term", alias = "TERM")]
+    Terminate,
+    /// `SIGKILL` (9) — immediate uncatchable termination.
+    #[serde(alias = "SIGKILL", alias = "kill", alias = "KILL")]
+    Kill,
+    /// `SIGHUP` (1) — hangup / reload.
+    #[serde(alias = "SIGHUP", alias = "hup", alias = "HUP")]
+    Hangup,
+    /// `SIGQUIT` (3) — quit.
+    #[serde(alias = "SIGQUIT", alias = "quit", alias = "QUIT")]
+    Quit,
+    /// `SIGUSR1` (10) — user-defined signal 1.
+    #[serde(alias = "SIGUSR1", alias = "usr1", alias = "USR1")]
+    Usr1,
+    /// `SIGUSR2` (12) — user-defined signal 2.
+    #[serde(alias = "SIGUSR2", alias = "usr2", alias = "USR2")]
+    Usr2,
+}
+
+impl ExecSignal {
+    /// Parses a POSIX signal name or numeric identifier (e.g. `"SIGTERM"`, `"TERM"`, `"15"`, `"kill"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error for unknown or unsupported signals.
+    pub fn parse_name(raw: &str) -> Result<Self, String> {
+        let normalized = raw.trim().to_ascii_uppercase();
+        let trimmed = normalized.strip_prefix("SIG").unwrap_or(&normalized);
+        match trimmed {
+            "INT" | "INTERRUPT" | "2" => Ok(Self::Interrupt),
+            "TERM" | "TERMINATE" | "15" | "" => Ok(Self::Terminate),
+            "KILL" | "9" => Ok(Self::Kill),
+            "HUP" | "HANGUP" | "1" => Ok(Self::Hangup),
+            "QUIT" | "3" => Ok(Self::Quit),
+            "USR1" | "10" => Ok(Self::Usr1),
+            "USR2" | "12" => Ok(Self::Usr2),
+            other => Err(format!(
+                "unsupported signal {other:?}; expected SIGINT, SIGTERM, SIGKILL, SIGHUP, SIGQUIT, SIGUSR1, or SIGUSR2"
+            )),
+        }
+    }
+
+    /// Canonical POSIX signal name (`SIGINT`, `SIGTERM`, `SIGKILL`, ...).
+    #[must_use]
+    pub const fn posix_name(self) -> &'static str {
+        match self {
+            Self::Interrupt => "SIGINT",
+            Self::Terminate => "SIGTERM",
+            Self::Kill => "SIGKILL",
+            Self::Hangup => "SIGHUP",
+            Self::Quit => "SIGQUIT",
+            Self::Usr1 => "SIGUSR1",
+            Self::Usr2 => "SIGUSR2",
+        }
+    }
+
+    /// Standard POSIX signal number.
+    #[must_use]
+    pub const fn signal_number(self) -> i32 {
+        match self {
+            Self::Hangup => 1,
+            Self::Interrupt => 2,
+            Self::Quit => 3,
+            Self::Kill => 9,
+            Self::Usr1 => 10,
+            Self::Usr2 => 12,
+            Self::Terminate => 15,
+        }
+    }
+}
+
+impl fmt::Display for ExecSignal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.posix_name())
+    }
+}
+
+/// Active running command tracked inside the guest agent.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ActiveExecProcess {
+    pub request_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_id: Option<String>,
+    pub pid: u32,
+    pub program: String,
+    pub started_unix_ms: u64,
+}
+
 /// Guest-agent messages exchanged over vsock.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -270,6 +368,55 @@ pub enum Payload {
         env: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
+        /// Optional external operation identifier so [`Payload::SignalExec`] can
+        /// address a running process group by control-plane operation id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exec_id: Option<String>,
+    },
+    /// Delivers a POSIX signal to an active guest `Exec` process group.
+    SignalExec {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_request_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exec_id: Option<String>,
+        signal: ExecSignal,
+    },
+    /// Response to [`Payload::SignalExec`].
+    ExecSignaled {
+        delivered: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+    },
+    /// Lists active running `Exec` processes tracked by the guest agent.
+    ListProcesses,
+    /// Response to [`Payload::ListProcesses`].
+    ProcessList {
+        processes: Vec<ActiveExecProcess>,
+    },
+    /// Requests a streaming tar archive of a guest file or directory.
+    ArchiveDownload {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    /// Begins a streaming tar archive upload extracted safely into `dest_dir`.
+    ArchiveUploadStart {
+        dest_dir: String,
+        #[serde(default)]
+        create_parents: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    /// One raw chunk of a streaming tar archive (download or upload).
+    ArchiveChunk {
+        data: Vec<u8>,
+    },
+    /// Marks end of [`Payload::ArchiveChunk`] upload stream.
+    ArchiveUploadEnd,
+    /// Confirms completion of an archive upload or download transfer.
+    ArchiveFinished {
+        total_bytes: u64,
+        entries: u64,
     },
     Status,
     Renew {
@@ -555,12 +702,14 @@ mod tests {
                     cwd: None,
                     env: BTreeMap::new(),
                     timeout_ms: None,
+                    exec_id: None,
                 },
             )
         );
         let reencoded = serde_json::to_string(&decoded).expect("re-encode");
         assert!(!reencoded.contains("\"env\""));
         assert!(!reencoded.contains("\"timeout_ms\""));
+        assert!(!reencoded.contains("\"exec_id\""));
     }
 
     #[test]
@@ -577,6 +726,43 @@ mod tests {
                 cwd: Some("/workspace".to_owned()),
                 env,
                 timeout_ms: Some(5_000),
+                exec_id: Some("op-exec-123".to_owned()),
+            },
+            Payload::SignalExec {
+                target_request_id: Some(7),
+                exec_id: Some("op-exec-123".to_owned()),
+                signal: super::ExecSignal::Terminate,
+            },
+            Payload::ExecSignaled {
+                delivered: true,
+                pid: Some(4242),
+            },
+            Payload::ListProcesses,
+            Payload::ProcessList {
+                processes: vec![super::ActiveExecProcess {
+                    request_id: 7,
+                    exec_id: Some("op-exec-123".to_owned()),
+                    pid: 4242,
+                    program: "/bin/sleep".to_owned(),
+                    started_unix_ms: 1_700_000_000_000,
+                }],
+            },
+            Payload::ArchiveDownload {
+                path: "/workspace".to_owned(),
+                max_bytes: Some(10 * 1024 * 1024),
+            },
+            Payload::ArchiveUploadStart {
+                dest_dir: "/workspace/out".to_owned(),
+                create_parents: true,
+                max_bytes: Some(10 * 1024 * 1024),
+            },
+            Payload::ArchiveChunk {
+                data: vec![0x1f, 0x8b, 0x08, 0x00],
+            },
+            Payload::ArchiveUploadEnd,
+            Payload::ArchiveFinished {
+                total_bytes: 2048,
+                entries: 3,
             },
             Payload::ReadFile {
                 path: "/workspace/main.rs".to_owned(),
@@ -780,5 +966,26 @@ mod tests {
         let mut slice = buf.as_slice();
         assert_eq!(read_frame(&mut slice).expect("decode hello"), hello);
         assert_eq!(read_frame(&mut slice).expect("decode drain warning"), warn);
+    }
+
+    #[test]
+    fn parses_exec_signal_names_and_numbers() {
+        use super::ExecSignal;
+
+        assert_eq!(ExecSignal::parse_name("SIGINT"), Ok(ExecSignal::Interrupt));
+        assert_eq!(ExecSignal::parse_name("int"), Ok(ExecSignal::Interrupt));
+        assert_eq!(ExecSignal::parse_name("2"), Ok(ExecSignal::Interrupt));
+        assert_eq!(ExecSignal::parse_name("SIGTERM"), Ok(ExecSignal::Terminate));
+        assert_eq!(ExecSignal::parse_name("15"), Ok(ExecSignal::Terminate));
+        assert_eq!(ExecSignal::parse_name("SIGKILL"), Ok(ExecSignal::Kill));
+        assert_eq!(ExecSignal::parse_name("kill"), Ok(ExecSignal::Kill));
+        assert_eq!(ExecSignal::parse_name("9"), Ok(ExecSignal::Kill));
+        assert_eq!(ExecSignal::parse_name("SIGHUP"), Ok(ExecSignal::Hangup));
+        assert_eq!(ExecSignal::parse_name("SIGQUIT"), Ok(ExecSignal::Quit));
+        assert_eq!(ExecSignal::parse_name("SIGUSR1"), Ok(ExecSignal::Usr1));
+        assert_eq!(ExecSignal::parse_name("SIGUSR2"), Ok(ExecSignal::Usr2));
+        assert!(ExecSignal::parse_name("SIGNOPE").is_err());
+        assert_eq!(ExecSignal::Kill.signal_number(), 9);
+        assert_eq!(ExecSignal::Terminate.posix_name(), "SIGTERM");
     }
 }

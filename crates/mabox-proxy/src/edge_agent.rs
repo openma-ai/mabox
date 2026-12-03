@@ -66,10 +66,14 @@ fn next_request_id() -> u64 {
 enum AgentAction {
     Exec,
     ExecStream,
+    ExecSignal,
+    ExecProcesses,
     FsRead,
     FsWrite,
     FsStat,
     FsList,
+    ArchiveDownload { query: String },
+    ArchiveUpload { query: String },
     Pty { query: String },
 }
 
@@ -92,10 +96,18 @@ fn parse_agent_route(method: &str, raw_path: &str) -> Option<ParsedAgentRoute> {
     let action = match (method, tail) {
         ("POST", "exec") => AgentAction::Exec,
         ("POST", "exec/stream") => AgentAction::ExecStream,
+        ("POST", "exec/signal") => AgentAction::ExecSignal,
+        ("GET", "exec/processes") => AgentAction::ExecProcesses,
         ("POST", "fs/read") => AgentAction::FsRead,
         ("POST", "fs/write") => AgentAction::FsWrite,
         ("POST", "fs/stat") => AgentAction::FsStat,
         ("POST", "fs/list") => AgentAction::FsList,
+        ("GET", "archive") => AgentAction::ArchiveDownload {
+            query: query.to_owned(),
+        },
+        ("PUT", "archive") => AgentAction::ArchiveUpload {
+            query: query.to_owned(),
+        },
         ("GET", "pty") => AgentAction::Pty {
             query: query.to_owned(),
         },
@@ -141,6 +153,44 @@ enum GuestPayload {
         env: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exec_id: Option<String>,
+    },
+    SignalExec {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_request_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exec_id: Option<String>,
+        signal: String,
+    },
+    ExecSignaled {
+        delivered: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+    },
+    ListProcesses,
+    ProcessList {
+        processes: Vec<serde_json::Value>,
+    },
+    ArchiveDownload {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    ArchiveUploadStart {
+        dest_dir: String,
+        #[serde(default)]
+        create_parents: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    ArchiveChunk {
+        data: Vec<u8>,
+    },
+    ArchiveUploadEnd,
+    ArchiveFinished {
+        total_bytes: u64,
+        entries: u64,
     },
     InteractiveStart {
         program: String,
@@ -218,6 +268,18 @@ struct ExecHttpRequest {
     timeout_ms: Option<u64>,
     #[serde(default)]
     request_id: Option<u64>,
+    #[serde(default)]
+    exec_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ExecSignalHttpRequest {
+    #[serde(default)]
+    request_id: Option<u64>,
+    #[serde(default)]
+    exec_id: Option<String>,
+    #[serde(default)]
+    signal: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -357,6 +419,12 @@ pub(crate) async fn handle_agent_request(
                 AgentAction::ExecStream => {
                     handle_agent_exec(&mut client, &state, &route.sandbox_id, &body, true).await;
                 }
+                AgentAction::ExecSignal => {
+                    handle_agent_exec_signal(&mut client, &state, &route.sandbox_id, &body).await;
+                }
+                AgentAction::ExecProcesses => {
+                    handle_agent_exec_processes(&mut client, &state, &route.sandbox_id).await;
+                }
                 AgentAction::FsRead => {
                     handle_agent_fs_read(&mut client, &state, &route.sandbox_id, &body).await;
                 }
@@ -368,6 +436,20 @@ pub(crate) async fn handle_agent_request(
                 }
                 AgentAction::FsList => {
                     handle_agent_fs_list(&mut client, &state, &route.sandbox_id, &body).await;
+                }
+                AgentAction::ArchiveDownload { query } => {
+                    handle_agent_archive_download(&mut client, &state, &route.sandbox_id, &query)
+                        .await;
+                }
+                AgentAction::ArchiveUpload { query } => {
+                    handle_agent_archive_upload(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        &query,
+                        &body,
+                    )
+                    .await;
                 }
                 AgentAction::Pty { .. } => {}
             }
@@ -507,6 +589,7 @@ async fn handle_agent_exec(
             cwd: req.cwd,
             env: req.env,
             timeout_ms: req.timeout_ms,
+            exec_id: req.exec_id,
         },
     };
     if let Err(err) = write_guest_frame(&mut mux, &frame).await {
@@ -917,6 +1000,368 @@ async fn execute_single_guest_rpc(
         .await
         .map_err(|err| (502, "Bad Gateway", format!("read guest RPC failed: {err}")))?;
     Ok(response.payload)
+}
+
+fn normalize_edge_signal_name(raw: Option<&str>) -> Result<(&'static str, &'static str), String> {
+    let val = raw.unwrap_or("SIGTERM").trim().to_ascii_uppercase();
+    let trimmed = val.strip_prefix("SIG").unwrap_or(&val);
+    match trimmed {
+        "INT" | "INTERRUPT" | "2" => Ok(("INTERRUPT", "SIGINT")),
+        "TERM" | "TERMINATE" | "15" | "" => Ok(("TERMINATE", "SIGTERM")),
+        "KILL" | "9" => Ok(("KILL", "SIGKILL")),
+        "HUP" | "HANGUP" | "1" => Ok(("HANGUP", "SIGHUP")),
+        "QUIT" | "3" => Ok(("QUIT", "SIGQUIT")),
+        "USR1" | "10" => Ok(("USR1", "SIGUSR1")),
+        "USR2" | "12" => Ok(("USR2", "SIGUSR2")),
+        other => Err(format!("unsupported signal {other:?}")),
+    }
+}
+
+async fn handle_agent_exec_signal(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    body: &[u8],
+) {
+    let req: ExecSignalHttpRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        ExecSignalHttpRequest {
+            request_id: None,
+            exec_id: None,
+            signal: None,
+        }
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = send_simple_response(
+                    client,
+                    400,
+                    "Bad Request",
+                    &format!("invalid exec/signal JSON: {err}"),
+                )
+                .await;
+                return;
+            }
+        }
+    };
+    let (wire_sig, posix_name) = match normalize_edge_signal_name(req.signal.as_deref()) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = send_simple_response(client, 400, "Bad Request", &err).await;
+            return;
+        }
+    };
+    let reply = match execute_single_guest_rpc(
+        state,
+        sandbox_id,
+        GuestPayload::SignalExec {
+            target_request_id: req.request_id,
+            exec_id: req.exec_id,
+            signal: wire_sig.to_owned(),
+        },
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(client, status, reason, &msg).await;
+            return;
+        }
+    };
+    match reply {
+        GuestPayload::ExecSignaled { delivered, pid } => {
+            let json = serde_json::json!({
+                "delivered": delivered,
+                "pid": pid,
+                "signal": posix_name,
+            })
+            .to_string();
+            let _ = send_edge_agent_json(client, 200, "OK", &json).await;
+        }
+        GuestPayload::Error { code, message } => {
+            let json = serde_json::json!({ "code": code, "error": message }).to_string();
+            let _ = send_json_response(client, 400, "Bad Request", &json).await;
+        }
+        _ => {
+            let _ = send_simple_response(
+                client,
+                502,
+                "Bad Gateway",
+                "unexpected guest-agent reply for SignalExec",
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_agent_exec_processes(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+) {
+    let reply = match execute_single_guest_rpc(state, sandbox_id, GuestPayload::ListProcesses).await
+    {
+        Ok(p) => p,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(client, status, reason, &msg).await;
+            return;
+        }
+    };
+    match reply {
+        GuestPayload::ProcessList { processes } => {
+            let json = serde_json::json!({ "processes": processes }).to_string();
+            let _ = send_edge_agent_json(client, 200, "OK", &json).await;
+        }
+        GuestPayload::Error { code, message } => {
+            let json = serde_json::json!({ "code": code, "error": message }).to_string();
+            let _ = send_json_response(client, 400, "Bad Request", &json).await;
+        }
+        _ => {
+            let _ = send_simple_response(
+                client,
+                502,
+                "Bad Gateway",
+                "unexpected guest-agent reply for ListProcesses",
+            )
+            .await;
+        }
+    }
+}
+
+fn query_param_decoded(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| percent_decode(v))
+    })
+}
+
+async fn handle_agent_archive_download(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    query: &str,
+) {
+    let Some(path) = query_param_decoded(query, "path").filter(|p| p.starts_with('/')) else {
+        let _ = send_simple_response(
+            client,
+            400,
+            "Bad Request",
+            "missing or invalid absolute query parameter `path`",
+        )
+        .await;
+        return;
+    };
+    let max_bytes = query_param_decoded(query, "max_bytes").and_then(|v| v.parse::<u64>().ok());
+    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id).await {
+        Ok(s) => s,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(client, status, reason, &msg).await;
+            return;
+        }
+    };
+    let request_id = next_request_id();
+    let frame = GuestFrame {
+        version: GUEST_PROTOCOL_VERSION,
+        request_id,
+        payload: GuestPayload::ArchiveDownload { path, max_bytes },
+    };
+    if let Err(err) = write_guest_frame(&mut mux, &frame).await {
+        let _ = send_simple_response(
+            client,
+            502,
+            "Bad Gateway",
+            &format!("write archive download frame failed: {err}"),
+        )
+        .await;
+        return;
+    }
+
+    let mut headers_sent = false;
+    loop {
+        let incoming = match read_guest_frame(&mut mux).await {
+            Ok(f) => f,
+            Err(err) => {
+                if !headers_sent {
+                    let _ = send_simple_response(
+                        client,
+                        502,
+                        "Bad Gateway",
+                        &format!("read archive download frame failed: {err}"),
+                    )
+                    .await;
+                }
+                break;
+            }
+        };
+        match incoming.payload {
+            GuestPayload::ArchiveChunk { data } => {
+                if !headers_sent {
+                    let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nX-Mabox-Data-Plane: edge-direct\r\nConnection: close\r\n\r\n";
+                    if client.write_all(head).await.is_err() || client.flush().await.is_err() {
+                        return;
+                    }
+                    headers_sent = true;
+                }
+                if !data.is_empty() && write_http_chunk_bytes(client, &data).await.is_err() {
+                    return;
+                }
+            }
+            GuestPayload::ArchiveFinished { .. } => {
+                if !headers_sent {
+                    let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nX-Mabox-Data-Plane: edge-direct\r\nConnection: close\r\n\r\n";
+                    let _ = client.write_all(head).await;
+                    headers_sent = true;
+                }
+                break;
+            }
+            GuestPayload::Error { code, message } => {
+                if !headers_sent {
+                    let json = serde_json::json!({ "code": code, "error": message }).to_string();
+                    let _ = send_json_response(client, 400, "Bad Request", &json).await;
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+    if headers_sent {
+        let _ = client.write_all(b"0\r\n\r\n").await;
+        let _ = client.flush().await;
+    }
+}
+
+async fn write_http_chunk_bytes(client: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+    let header = format!("{:x}\r\n", bytes.len());
+    client.write_all(header.as_bytes()).await?;
+    client.write_all(bytes).await?;
+    client.write_all(b"\r\n").await?;
+    client.flush().await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_agent_archive_upload(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    query: &str,
+    body: &[u8],
+) {
+    let Some(dest_dir) = query_param_decoded(query, "path").filter(|p| p.starts_with('/')) else {
+        let _ = send_simple_response(
+            client,
+            400,
+            "Bad Request",
+            "missing or invalid absolute query parameter `path`",
+        )
+        .await;
+        return;
+    };
+    let create_parents = query_param_decoded(query, "create_parents")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let max_bytes = query_param_decoded(query, "max_bytes").and_then(|v| v.parse::<u64>().ok());
+
+    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id).await {
+        Ok(s) => s,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(client, status, reason, &msg).await;
+            return;
+        }
+    };
+    let request_id = next_request_id();
+    let start_frame = GuestFrame {
+        version: GUEST_PROTOCOL_VERSION,
+        request_id,
+        payload: GuestPayload::ArchiveUploadStart {
+            dest_dir,
+            create_parents,
+            max_bytes,
+        },
+    };
+    if let Err(err) = write_guest_frame(&mut mux, &start_frame).await {
+        let _ = send_simple_response(
+            client,
+            502,
+            "Bad Gateway",
+            &format!("write archive upload start failed: {err}"),
+        )
+        .await;
+        return;
+    }
+    for chunk in body.chunks(64 * 1024) {
+        let chunk_frame = GuestFrame {
+            version: GUEST_PROTOCOL_VERSION,
+            request_id,
+            payload: GuestPayload::ArchiveChunk {
+                data: chunk.to_vec(),
+            },
+        };
+        if let Err(err) = write_guest_frame(&mut mux, &chunk_frame).await {
+            let _ = send_simple_response(
+                client,
+                502,
+                "Bad Gateway",
+                &format!("write archive upload chunk failed: {err}"),
+            )
+            .await;
+            return;
+        }
+    }
+    if let Err(err) = write_guest_frame(
+        &mut mux,
+        &GuestFrame {
+            version: GUEST_PROTOCOL_VERSION,
+            request_id,
+            payload: GuestPayload::ArchiveUploadEnd,
+        },
+    )
+    .await
+    {
+        let _ = send_simple_response(
+            client,
+            502,
+            "Bad Gateway",
+            &format!("write archive upload end failed: {err}"),
+        )
+        .await;
+        return;
+    }
+    match read_guest_frame(&mut mux).await {
+        Ok(resp) => match resp.payload {
+            GuestPayload::ArchiveFinished {
+                total_bytes,
+                entries,
+            } => {
+                let json = serde_json::json!({
+                    "total_bytes": total_bytes,
+                    "entries": entries,
+                })
+                .to_string();
+                let _ = send_edge_agent_json(client, 200, "OK", &json).await;
+            }
+            GuestPayload::Error { code, message } => {
+                let json = serde_json::json!({ "code": code, "error": message }).to_string();
+                let _ = send_json_response(client, 400, "Bad Request", &json).await;
+            }
+            _ => {
+                let _ = send_simple_response(
+                    client,
+                    502,
+                    "Bad Gateway",
+                    "unexpected guest-agent reply for ArchiveUpload",
+                )
+                .await;
+            }
+        },
+        Err(err) => {
+            let _ = send_simple_response(
+                client,
+                502,
+                "Bad Gateway",
+                &format!("read archive upload reply failed: {err}"),
+            )
+            .await;
+        }
+    }
 }
 
 struct PtyQueryParams {
@@ -1638,6 +2083,38 @@ mod tests {
             Some(ParsedAgentRoute {
                 sandbox_id: "sb-1".to_owned(),
                 action: AgentAction::ExecStream,
+            })
+        );
+        assert_eq!(
+            parse_agent_route("POST", "/_mabox/agent/sb-1/exec/signal"),
+            Some(ParsedAgentRoute {
+                sandbox_id: "sb-1".to_owned(),
+                action: AgentAction::ExecSignal,
+            })
+        );
+        assert_eq!(
+            parse_agent_route("GET", "/_mabox/agent/sb-1/exec/processes"),
+            Some(ParsedAgentRoute {
+                sandbox_id: "sb-1".to_owned(),
+                action: AgentAction::ExecProcesses,
+            })
+        );
+        assert_eq!(
+            parse_agent_route("GET", "/_mabox/agent/sb-1/archive?path=%2Fworkspace"),
+            Some(ParsedAgentRoute {
+                sandbox_id: "sb-1".to_owned(),
+                action: AgentAction::ArchiveDownload {
+                    query: "path=%2Fworkspace".to_owned(),
+                },
+            })
+        );
+        assert_eq!(
+            parse_agent_route("PUT", "/_mabox/agent/sb-1/archive?path=%2Fworkspace"),
+            Some(ParsedAgentRoute {
+                sandbox_id: "sb-1".to_owned(),
+                action: AgentAction::ArchiveUpload {
+                    query: "path=%2Fworkspace".to_owned(),
+                },
             })
         );
         assert_eq!(

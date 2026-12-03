@@ -25,6 +25,7 @@ pub mod checkpoints;
 pub mod http_client;
 pub mod http_server;
 pub mod k8s_rollout;
+pub mod live_relay;
 mod lsm_store;
 pub mod migrations;
 mod normalized_ops;
@@ -47,7 +48,12 @@ pub use checkpoints::{
     CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, NodeCheckpointDeleteDispatch,
     check_checkpoint_delete_safety, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
 };
+pub use live_relay::{
+    DataRpcResultPayload, ExecSignalEvent, NodeDataRpcDispatch, NodeExecSignalDispatch,
+    SandboxDataRpcKind,
+};
 pub use lsm_store::{LsmDurability, LsmStore};
+pub use mabox_protocol::{DirEntry, ExecSignal, OutputStream};
 pub use migrations::{
     AppliedMigration, CURRENT_SCHEMA_VERSION, MAX_SUPPORTED_SCHEMA_VERSION,
     MIN_SUPPORTED_SCHEMA_VERSION, MigrationPhase, MigrationStatusReport, SchemaMigration,

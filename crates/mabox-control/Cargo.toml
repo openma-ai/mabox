@@ -11,10 +11,12 @@ license.workspace = true
 bytes = "1"
 deadpool-postgres = { version = "0.14", features = ["rt_tokio_1"] }
 fjall = "3"
+http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
 mabox-core = { path = "../mabox-core", version = "0.1.0" }
+mabox-protocol = { path = "../mabox-protocol", version = "0.1.0" }
 openssl = "0.10"
 papaya = "0.2"
 postgres = { version = "0.19", features = ["with-serde_json-1"] }

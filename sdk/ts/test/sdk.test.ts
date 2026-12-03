@@ -73,6 +73,7 @@ async function startMockControlServer() {
   const templates = new Map<string, Record<string, unknown>>();
   const checkpoints = new Map<string, Record<string, unknown>>();
   const volumes = new Map<string, Record<string, unknown>>();
+  const apiKeys = new Map<string, Record<string, unknown>>();
   const ops = new Map<string, { phase: string; error: string | null }>();
   const execOps = new Map<string, MockExecOp>();
   const virtualFs = new Map<string, Buffer>();
@@ -93,6 +94,83 @@ async function startMockControlServer() {
     if (method === "GET" && pathname === "/v1/state") {
       sendJson(res, 200, {
         nodes: [{ id: "node-1", capacity_cpu: 4, capacity_memory_mib: 8192 }],
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/keys") {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      const keyId = String(body.key_id ?? `k-${apiKeys.size + 1}`);
+      const record = {
+        key_id: keyId,
+        tenant: String(body.tenant ?? "default"),
+        role: String(body.role ?? "tenant"),
+        key_prefix: `mbx_${keyId}`,
+        description: String(body.description ?? ""),
+        created_unix_ms: Date.now(),
+        expires_at_unix_ms:
+          typeof body.expires_in_secs === "number"
+            ? Date.now() + body.expires_in_secs * 1000
+            : (body.expires_at_unix_ms ?? null),
+        revoked: false,
+      };
+      apiKeys.set(keyId, record);
+      sendJson(res, 201, {
+        key: record,
+        plaintext_token: `mbx_${keyId}.0123456789abcdef0123456789abcdef0123456789abcdef`,
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/keys") {
+      const tenantFilter = urlObj.searchParams.get("tenant");
+      const list = [...apiKeys.values()].filter(
+        (k) => !tenantFilter || k.tenant === tenantFilter,
+      );
+      sendJson(res, 200, { keys: list });
+      return;
+    }
+
+    if (method === "DELETE" && pathname.startsWith("/v1/keys/")) {
+      const keyId = decodeURIComponent(pathname.slice("/v1/keys/".length));
+      const existing = apiKeys.get(keyId);
+      if (!existing) {
+        sendJson(res, 404, { error: "API key not found" });
+        return;
+      }
+      existing.revoked = true;
+      sendJson(res, 200, { revoked: true, key: existing });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/quotas") {
+      const tenant = urlObj.searchParams.get("tenant") ?? "default";
+      const activeSandboxes = [...sandboxes.values()].filter(
+        (s) => s.tenant === tenant && s.observed !== "Stopped",
+      ).length;
+      const storageBytes = [...volumes.values()]
+        .filter((v) => v.tenant === tenant)
+        .reduce((acc, v) => acc + Number(v.size_mib ?? 0) * 1024 * 1024, 0);
+      sendJson(res, 200, {
+        tenant,
+        limits: {
+          max_sandboxes: 20,
+          max_disk_mib: 65536,
+          max_concurrent_builds: 4,
+          max_storage_bytes: 10 * 1024 * 1024 * 1024,
+          max_egress_bytes: 5 * 1024 * 1024 * 1024,
+          egress_window_ms: 86_400_000,
+          rate_limit_rps: 50,
+          rate_limit_burst: 100,
+        },
+        usage: {
+          active_sandboxes: activeSandboxes,
+          allocated_disk_mib: 0,
+          concurrent_builds: 0,
+          storage_bytes: storageBytes,
+          egress_bytes: 2048,
+        },
       });
       return;
     }
@@ -1548,6 +1626,46 @@ test("Issue #7 persistent volumes, Mount.volume(), diskSizeMib, exclusivity 409,
     const deleted = await vol.delete({ waitMs: 1000 });
     assert.equal(deleted.deleted, true);
     assert.equal(deleted.status, "deleted");
+  } finally {
+    await mock.close();
+  }
+});
+
+test("Issue #8 multi-tenant API keys CRUD and tenant quotas via MaboxClient", async () => {
+  const mock = await startMockControlServer();
+  try {
+    const admin = new MaboxClient({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+
+    const created = await admin.createApiKey({
+      keyId: "acme-ci",
+      tenant: "acme",
+      role: "builder",
+      description: "CI template builder",
+      expiresInSecs: 3600,
+    });
+    assert.equal(created.key.key_id, "acme-ci");
+    assert.equal(created.key.tenant, "acme");
+    assert.equal(created.key.role, "builder");
+    assert.equal(created.key.revoked, false);
+    assert.ok(created.plaintext_token.startsWith("mbx_acme-ci."));
+
+    const listed = await admin.listApiKeys({ tenant: "acme" });
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]?.key_id, "acme-ci");
+
+    const quotas = await admin.getQuotas({ tenant: "acme" });
+    assert.equal(quotas.tenant, "acme");
+    assert.equal(quotas.limits.max_concurrent_builds, 4);
+    assert.equal(quotas.limits.rate_limit_rps, 50);
+    assert.equal(quotas.usage.egress_bytes, 2048);
+
+    const revoked = await admin.revokeApiKey("acme-ci");
+    assert.equal(revoked.revoked, true);
+    assert.equal(revoked.key.revoked, true);
   } finally {
     await mock.close();
   }

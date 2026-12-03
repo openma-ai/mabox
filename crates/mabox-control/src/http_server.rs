@@ -29,23 +29,28 @@ use crate::autoscaler::{
     CloudWorkerInstance, GceWorkerConfig, GceWorkerDriver, ScaleUpRole,
 };
 use crate::{
+    API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuthError, AuthPrincipal,
     CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, ControlError, ControlRepository,
-    ControlStoreRepository, CreateRequest, DefragConfig, DefragExecutionReport, DesiredState,
-    ExecRequest, FileStore, GoldenSnapshotRef, IdempotencyKey, LsmStore, METERING_TELEMETRY_ACTION,
-    MountKind, NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent,
-    NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch,
-    NodeVolumeDeleteDispatch, NormalizedPostgresStore, OperationKind, OperationLookup,
-    OperationPhase, PersistedEdge, PostgresStore, ProfileCatalog, RebalanceConfig,
-    RebalanceExecutionReport, RuntimeProfile, SandboxKey, SandboxPolicy, SandboxStateWire,
-    SchedulerStrategy, SqliteStore, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord,
-    TemplateSpec, TemplateStatus, VolumeAttachment, VolumeRecord, VolumeStatus, VolumeSyncEvent,
-    is_default_pool_id, normalize_pool_id, tenant_allocated_disk_mib, validate_checkpoint_id,
-    validate_disk_size_mib, validate_template_id, validate_volume_id,
+    ControlStoreRepository, CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
+    DefragConfig, DefragExecutionReport, DesiredState, ExecRequest, FileStore, GoldenSnapshotRef,
+    IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, MountKind, NetworkPolicy,
+    NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
+    NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, NormalizedPostgresStore,
+    OperationKind, OperationLookup, OperationPhase, PeerTlsIdentity, PersistedEdge, PostgresStore,
+    ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey,
+    SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteStore, TemplateBuildEvent,
+    TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus, TenantQuotaLimits,
+    TenantQuotaView, TenantRateLimiter, TlsServerOptions, VolumeAttachment, VolumeRecord,
+    VolumeStatus, VolumeSyncEvent, authorize_route, build_rustls_server_config,
+    compute_tenant_quota_usage, constant_time_eq, extract_peer_identity, generate_api_key,
+    is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys, tenant_allocated_disk_mib,
+    validate_checkpoint_id, validate_disk_size_mib, validate_template_id, validate_volume_id,
+    verify_api_key_against_records, verify_jwt_hs256,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -56,6 +61,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
+use tokio_rustls::TlsAcceptor;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -108,9 +114,35 @@ struct VolumesView {
 }
 
 #[derive(Debug, Deserialize)]
-struct CreateVolumeRequest {
-    #[serde(default = "default_tenant_str")]
+struct CreateApiKeyRequest {
+    #[serde(default)]
+    key_id: Option<String>,
+    #[serde(default)]
     tenant: String,
+    role: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    expires_in_secs: Option<u64>,
+    #[serde(default)]
+    expires_at_unix_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ApiKeysView {
+    keys: Vec<ApiKeyPublicView>,
+}
+
+#[derive(Serialize)]
+struct RevokeApiKeyResponse {
+    revoked: bool,
+    key: ApiKeyPublicView,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateVolumeRequest {
+    #[serde(default)]
+    tenant: Option<String>,
     volume_id: String,
     size_mib: u32,
     #[serde(default = "crate::default_pool_id")]
@@ -119,8 +151,8 @@ struct CreateVolumeRequest {
 
 #[derive(Debug, Deserialize)]
 struct VolumeAttachRequest {
-    #[serde(default = "default_tenant_str")]
-    tenant: String,
+    #[serde(default)]
+    tenant: Option<String>,
     sandbox: String,
     mount_path: String,
     #[serde(default)]
@@ -131,8 +163,8 @@ struct VolumeAttachRequest {
 
 #[derive(Debug, Deserialize)]
 struct VolumeDetachRequest {
-    #[serde(default = "default_tenant_str")]
-    tenant: String,
+    #[serde(default)]
+    tenant: Option<String>,
     sandbox: String,
     #[serde(default)]
     storage_digest: Option<String>,
@@ -180,8 +212,8 @@ struct TemplatesView {
 
 #[derive(Debug, Deserialize)]
 struct CreateTemplateRequest {
-    #[serde(default = "default_tenant_str")]
-    tenant: String,
+    #[serde(default)]
+    tenant: Option<String>,
     template_id: String,
     #[serde(default)]
     alias: Option<String>,
@@ -203,10 +235,6 @@ struct CreateTemplateRequest {
     oci_metadata: Option<TemplateOciMetadata>,
     #[serde(default)]
     cache_key: Option<String>,
-}
-
-fn default_tenant_str() -> String {
-    "default".to_owned()
 }
 
 const fn default_true() -> bool {
@@ -459,6 +487,8 @@ enum CommandRequest {
         pool: String,
         #[serde(default)]
         active_ingress_sandboxes: Vec<String>,
+        #[serde(default)]
+        cached_artifacts: Vec<String>,
     },
     Assign {
         tenant: String,
@@ -582,6 +612,10 @@ struct ScheduleRequest {
     #[serde(default)]
     strategy: Option<String>,
     #[serde(default)]
+    pool: Option<String>,
+    #[serde(default)]
+    preferred_artifacts: Vec<String>,
+    #[serde(default)]
     max_heartbeat_age_ms: Option<u64>,
     #[serde(default)]
     now_unix_ms: Option<u64>,
@@ -684,6 +718,8 @@ struct NodePollRequest {
     pool: String,
     #[serde(default)]
     active_ingress_sandboxes: Vec<String>,
+    #[serde(default)]
+    cached_artifacts: Vec<String>,
 }
 
 impl NodePollRequest {
@@ -697,6 +733,7 @@ impl NodePollRequest {
             preempting: self.preempting,
             pool: crate::normalize_pool_id(&self.pool).to_owned(),
             active_ingress_sandboxes: self.active_ingress_sandboxes.clone(),
+            cached_artifacts: crate::normalize_cached_artifacts(self.cached_artifacts.clone()),
         }
     }
 }
@@ -941,7 +978,6 @@ impl DatabaseSchema {
 
 type OperationLookupResult = Result<OperationLookup, ControlError>;
 
-#[derive(Default)]
 struct ServerRuntime {
     heartbeat_cache: LockFreeMap<String, (u64, NodeHeartbeatMetrics)>,
     node_notifiers: LockFreeMap<String, Arc<Notify>>,
@@ -950,9 +986,34 @@ struct ServerRuntime {
     checkpoint_notifiers: LockFreeMap<(String, String, String), Arc<Notify>>,
     volume_notifiers: LockFreeMap<(String, String), Arc<Notify>>,
     edges: LockFreeMap<String, PersistedEdge>,
+    rate_limiter: TenantRateLimiter,
+}
+
+impl Default for ServerRuntime {
+    fn default() -> Self {
+        Self {
+            heartbeat_cache: LockFreeMap::new(),
+            node_notifiers: LockFreeMap::new(),
+            op_notifiers: LockFreeMap::new(),
+            template_notifiers: LockFreeMap::new(),
+            checkpoint_notifiers: LockFreeMap::new(),
+            volume_notifiers: LockFreeMap::new(),
+            edges: LockFreeMap::new(),
+            rate_limiter: TenantRateLimiter::new(0, None),
+        }
+    }
 }
 
 impl ServerRuntime {
+    fn from_config(config: &ServerConfig) -> Self {
+        Self {
+            rate_limiter: TenantRateLimiter::new(
+                config.tenant_rate_limit_rps.unwrap_or(0),
+                config.tenant_rate_limit_burst,
+            ),
+            ..Self::default()
+        }
+    }
     fn upsert_edge(&self, edge: PersistedEdge) -> bool {
         let guard = self.edges.pin();
         let topology_changed = guard
@@ -1165,6 +1226,15 @@ fn env_u8(name: &str) -> Option<u8> {
         .and_then(|value| value.trim().parse::<u8>().ok())
 }
 
+fn env_bool(name: &str) -> bool {
+    env::var(name).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1187,11 +1257,17 @@ struct EmbeddedAutoscalerConfig {
 }
 
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 struct ServerConfig {
     api_token: Option<String>,
     require_api_token: bool,
+    jwt: Option<JwtConfig>,
+    bootstrap_api_keys: Vec<ApiKeyRecord>,
     node_registration_token: Option<String>,
     require_node_registration_token: bool,
+    tls: Option<TlsServerOptions>,
+    node_require_mtls: bool,
+    node_bind_cert_cn: bool,
     cloud_only: bool,
     artifact_rootfs: PathBuf,
     max_vcpu: Option<u8>,
@@ -1199,6 +1275,12 @@ struct ServerConfig {
     max_disk_size_mib: Option<u32>,
     default_disk_size_mib: Option<u32>,
     max_tenant_disk_mib: Option<u64>,
+    max_concurrent_builds_per_tenant: Option<u64>,
+    max_storage_bytes_per_tenant: Option<u64>,
+    max_egress_bytes_per_tenant: Option<u64>,
+    egress_quota_window_ms: u64,
+    tenant_rate_limit_rps: Option<u32>,
+    tenant_rate_limit_burst: Option<u32>,
     max_hard_ttl_ms: Option<u64>,
     default_hard_ttl_ms: Option<u64>,
     default_autopause_idle_ttl_ms: Option<u64>,
@@ -1261,10 +1343,15 @@ impl ServerConfig {
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
             require_api_token: false,
+            jwt: None,
+            bootstrap_api_keys: Vec::new(),
             node_registration_token: env::var("MABOX_NODE_REGISTRATION_TOKEN")
                 .ok()
                 .filter(|value| !value.is_empty()),
             require_node_registration_token: false,
+            tls: None,
+            node_require_mtls: false,
+            node_bind_cert_cn: false,
             cloud_only,
             artifact_rootfs: artifact_rootfs
                 .or_else(|| env::var_os("MABOX_ARTIFACT_ROOTFS").map(PathBuf::from))
@@ -1274,6 +1361,12 @@ impl ServerConfig {
             max_disk_size_mib: None,
             default_disk_size_mib: None,
             max_tenant_disk_mib: None,
+            max_concurrent_builds_per_tenant: None,
+            max_storage_bytes_per_tenant: None,
+            max_egress_bytes_per_tenant: None,
+            egress_quota_window_ms: DEFAULT_EGRESS_QUOTA_WINDOW_MS,
+            tenant_rate_limit_rps: None,
+            tenant_rate_limit_burst: None,
             max_hard_ttl_ms: None,
             default_hard_ttl_ms: None,
             default_autopause_idle_ttl_ms: None,
@@ -1297,18 +1390,68 @@ impl ServerConfig {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_env_cost_controls(&mut self) -> Result<(), ControlError> {
         self.max_vcpu = env_u8("MABOX_MAX_VCPU").filter(|&v| v > 0);
         self.max_memory_mib = env_u32("MABOX_MAX_MEMORY_MIB").filter(|&v| v > 0);
         self.max_disk_size_mib = env_u32("MABOX_MAX_DISK_SIZE_MIB").filter(|&v| v > 0);
         self.default_disk_size_mib = env_u32("MABOX_DEFAULT_DISK_SIZE_MIB").filter(|&v| v > 0);
         self.max_tenant_disk_mib = env_u64("MABOX_MAX_TENANT_DISK_MIB").filter(|&v| v > 0);
+        self.max_concurrent_builds_per_tenant =
+            env_u64("MABOX_MAX_CONCURRENT_BUILDS_PER_TENANT").filter(|&v| v > 0);
+        self.max_storage_bytes_per_tenant =
+            env_u64("MABOX_MAX_STORAGE_BYTES_PER_TENANT").filter(|&v| v > 0);
+        self.max_egress_bytes_per_tenant =
+            env_u64("MABOX_MAX_EGRESS_BYTES_PER_TENANT").filter(|&v| v > 0);
+        self.egress_quota_window_ms = env_u64("MABOX_EGRESS_QUOTA_WINDOW_MS")
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_EGRESS_QUOTA_WINDOW_MS);
+        self.tenant_rate_limit_rps = env_u32("MABOX_TENANT_RATE_LIMIT_RPS").filter(|&v| v > 0);
+        self.tenant_rate_limit_burst = env_u32("MABOX_TENANT_RATE_LIMIT_BURST").filter(|&v| v > 0);
         self.max_hard_ttl_ms = env_u64("MABOX_MAX_HARD_TTL_MS").filter(|&v| v > 0);
         self.default_hard_ttl_ms = env_u64("MABOX_DEFAULT_HARD_TTL_MS").filter(|&v| v > 0);
         self.default_autopause_idle_ttl_ms =
             env_u64("MABOX_DEFAULT_AUTOPAUSE_IDLE_TTL_MS").filter(|&v| v > 0);
         self.max_sandboxes_per_tenant =
             env_u64("MABOX_MAX_SANDBOXES_PER_TENANT").filter(|&v| v > 0);
+        if env_bool("MABOX_REQUIRE_AUTH") {
+            self.require_api_token = true;
+        }
+        self.jwt = env::var("MABOX_JWT_SECRET")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(|secret| JwtConfig {
+                secret,
+                issuer: env::var("MABOX_JWT_ISSUER")
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty()),
+                audience: env::var("MABOX_JWT_AUDIENCE")
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty()),
+            });
+        if let Some(raw_keys) = env::var("MABOX_API_KEYS_JSON")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            self.bootstrap_api_keys = parse_bootstrap_api_keys(&raw_keys)?;
+        }
+        self.tls = TlsServerOptions::from_env().map_err(ControlError::InvalidSpec)?;
+        self.node_require_mtls = env_bool("MABOX_NODE_REQUIRE_MTLS");
+        self.node_bind_cert_cn = env_bool("MABOX_NODE_BIND_CERT_CN");
+        if self.node_require_mtls
+            && self
+                .tls
+                .as_ref()
+                .and_then(|t| t.client_ca_file.as_ref())
+                .is_none()
+        {
+            return Err(ControlError::InvalidSpec(
+                "MABOX_NODE_REQUIRE_MTLS requires MABOX_TLS_CLIENT_CA_FILE".to_owned(),
+            ));
+        }
         self.heartbeat_write_interval_ms = env_u64("MABOX_HEARTBEAT_WRITE_INTERVAL_MS")
             .unwrap_or(DEFAULT_HEARTBEAT_WRITE_INTERVAL_MS);
         self.reaper_interval_ms =
@@ -1552,11 +1695,56 @@ impl ServerConfig {
             return self
                 .node_registration_token
                 .as_deref()
-                .is_some_and(|expected| token == Some(expected));
+                .is_some_and(|expected| {
+                    token.is_some_and(|provided| {
+                        constant_time_eq(provided.as_bytes(), expected.as_bytes())
+                    })
+                });
         }
         match self.node_registration_token.as_deref() {
-            Some(expected) => token == Some(expected),
+            Some(expected) => token
+                .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes())),
             None => true,
+        }
+    }
+
+    fn node_auth_valid(
+        &self,
+        token: Option<&str>,
+        peer_tls: Option<&PeerTlsIdentity>,
+        claimed_node_id: Option<&str>,
+    ) -> Result<(), (u16, String)> {
+        if self.node_require_mtls && peer_tls.is_none() {
+            return Err((
+                401,
+                "mutual TLS client certificate is required for worker endpoints".to_owned(),
+            ));
+        }
+        if let Some(peer) = peer_tls {
+            if self.node_bind_cert_cn
+                && let Some(node_id) = claimed_node_id
+                && !peer.matches_node_id(node_id)
+            {
+                return Err((
+                    403,
+                    format!(
+                        "mTLS client certificate ({}) is not authorized to act as node {node_id:?}",
+                        peer.subject_label()
+                    ),
+                ));
+            }
+            if let Some(provided) = token
+                && let Some(expected) = self.node_registration_token.as_deref()
+                && !constant_time_eq(provided.as_bytes(), expected.as_bytes())
+            {
+                return Err((401, "invalid node registration token".to_owned()));
+            }
+            return Ok(());
+        }
+        if self.node_token_valid(token) {
+            Ok(())
+        } else {
+            Err((401, "invalid node registration token".to_owned()))
         }
     }
 
@@ -1566,7 +1754,20 @@ impl ServerConfig {
         };
         authorization
             .and_then(|value| value.strip_prefix("Bearer "))
-            .is_some_and(|provided| provided == expected)
+            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
+    }
+
+    const fn quota_limits(&self) -> TenantQuotaLimits {
+        TenantQuotaLimits {
+            max_sandboxes: self.max_sandboxes_per_tenant,
+            max_disk_mib: self.max_tenant_disk_mib,
+            max_concurrent_builds: self.max_concurrent_builds_per_tenant,
+            max_storage_bytes: self.max_storage_bytes_per_tenant,
+            max_egress_bytes: self.max_egress_bytes_per_tenant,
+            egress_window_ms: self.egress_quota_window_ms,
+            rate_limit_rps: self.tenant_rate_limit_rps,
+            rate_limit_burst: self.tenant_rate_limit_burst,
+        }
     }
 }
 
@@ -1586,6 +1787,7 @@ pub struct TypedNodePoll {
     pub preempting: bool,
     pub pool: String,
     pub active_ingress_sandboxes: Vec<String>,
+    pub cached_artifacts: Vec<String>,
 }
 
 /// Shared lock-free native HTTP control-plane server.
@@ -1648,10 +1850,11 @@ impl ControlServer {
         config
             .apply_env_cost_controls()
             .map_err(|error| error.to_string())?;
+        let runtime = Arc::new(ServerRuntime::from_config(&config));
         Ok(Self {
             repo,
             config,
-            runtime: Arc::new(ServerRuntime::default()),
+            runtime,
         })
     }
 
@@ -1823,6 +2026,7 @@ impl ControlServer {
             preempting: req.preempting,
             pool: req.pool,
             active_ingress_sandboxes: req.active_ingress_sandboxes,
+            cached_artifacts: req.cached_artifacts,
         };
         poll_repository_async(self.repo.as_ref(), &self.config, &self.runtime, poll).await
     }
@@ -1869,6 +2073,7 @@ impl ControlServer {
         event: &TemplateBuildEvent,
     ) -> Result<TemplateRecord, ControlError> {
         let updated = self.repo.apply_template_build_event(event).await?;
+        record_builder_template_affinity_async(self.repo.as_ref(), &self.runtime, &updated).await;
         self.runtime
             .notify_template(&updated.tenant, &updated.template_id);
         Ok(updated)
@@ -1943,16 +2148,6 @@ impl ControlServer {
         let api_token = env::var("MABOX_CONTROL_API_TOKEN")
             .ok()
             .filter(|value| !value.trim().is_empty());
-        if require_database && api_token.is_none() {
-            return Err(
-                "MABOX_CONTROL_API_TOKEN is required for the cloud control server".to_owned(),
-            );
-        }
-        if require_database && node_registration_token.is_none() {
-            return Err(
-                "MABOX_NODE_REGISTRATION_TOKEN is required for the cloud control server".to_owned(),
-            );
-        }
         let cloud_only = profile.eq_ignore_ascii_case("cloud")
             || env::var("MABOX_CLOUD_ONLY").is_ok_and(|value| {
                 matches!(
@@ -1971,6 +2166,25 @@ impl ControlServer {
         config
             .apply_env_cost_controls()
             .map_err(|error| error.to_string())?;
+        let has_api_auth = config.api_token.is_some()
+            || config.jwt.is_some()
+            || !config.bootstrap_api_keys.is_empty();
+        if require_database && !has_api_auth {
+            return Err(
+                "MABOX_CONTROL_API_TOKEN, MABOX_JWT_SECRET, or MABOX_API_KEYS_JSON is required for the cloud control server"
+                    .to_owned(),
+            );
+        }
+        let has_node_mtls = config
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.client_ca_file.is_some());
+        if require_database && config.node_registration_token.is_none() && !has_node_mtls {
+            return Err(
+                "MABOX_NODE_REGISTRATION_TOKEN or MABOX_TLS_CLIENT_CA_FILE (mTLS) is required for the cloud control server"
+                    .to_owned(),
+            );
+        }
 
         let lsm_dir = env::var_os("MABOX_LSM_DIR")
             .or_else(|| env::var_os("MABOX_SQLITE_PATH"))
@@ -2039,7 +2253,7 @@ impl ControlServer {
         require_database: bool,
         config: ServerConfig,
     ) -> Result<Self, String> {
-        let runtime = Arc::new(ServerRuntime::default());
+        let runtime = Arc::new(ServerRuntime::from_config(&config));
         let repo: Arc<dyn ControlRepository> = match (database_schema, database_dsn) {
             (DatabaseSchema::Lsm, Some(_)) => {
                 return Err(
@@ -2249,9 +2463,17 @@ impl ControlServer {
 
     async fn handle_post_exec_async(
         &self,
-        req: ExecRequestBody,
+        mut req: ExecRequestBody,
         query_wait_ms: Option<u64>,
+        principal: &AuthPrincipal,
     ) -> HttpResponse {
+        match resolve_request_tenant(principal, &req.tenant) {
+            Ok(tenant) => req.tenant = tenant,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        }
+        if let Err(resp) = check_egress_quota(&*self.repo, &self.config, &req.tenant).await {
+            return resp;
+        }
         let wait_ms = req
             .wait_ms
             .or(query_wait_ms)
@@ -2277,32 +2499,54 @@ impl ControlServer {
         }
     }
 
-    async fn handle_get_exec_async(&self, op_id: &str, wait_ms: u64) -> HttpResponse {
+    async fn handle_get_exec_async(
+        &self,
+        op_id: &str,
+        wait_ms: u64,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
         match self.get_operation_async(op_id).await {
             Ok(Some((op, _))) if op.kind != OperationKind::Exec => {
                 return HttpResponse::error(404, "exec operation not found");
             }
             Ok(None) => return HttpResponse::error(404, "exec operation not found"),
-            Ok(Some((op, res))) if wait_ms == 0 || is_terminal_phase(op.phase) => {
-                return exec_status_response_ctrl(Ok(Some((op, res))));
+            Ok(Some((op, res))) => {
+                if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                    return HttpResponse::error(err.status_code(), err.message());
+                }
+                if wait_ms == 0 || is_terminal_phase(op.phase) {
+                    return exec_status_response_ctrl(Ok(Some((op, res))));
+                }
             }
-            Ok(Some(_)) => {}
             Err(error) => return error_response(error),
         }
         exec_status_response_ctrl(self.wait_for_operation_async(op_id, wait_ms).await)
     }
 
-    async fn handle_get_exec_stream_async(&self, op_id: &str, wait_ms: u64) -> HttpResponse {
+    async fn handle_get_exec_stream_async(
+        &self,
+        op_id: &str,
+        wait_ms: u64,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
         let state = match self.get_operation_async(op_id).await {
             Ok(Some((op, _))) if op.kind != OperationKind::Exec => {
                 return HttpResponse::error(404, "exec operation not found");
             }
             Ok(None) => return HttpResponse::error(404, "exec operation not found"),
-            Ok(Some((op, res))) if wait_ms == 0 || is_terminal_phase(op.phase) => Some((op, res)),
-            Ok(Some(_)) => match self.wait_for_operation_async(op_id, wait_ms).await {
-                Ok(found) => found,
-                Err(error) => return error_response(error),
-            },
+            Ok(Some((op, res))) => {
+                if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                    return HttpResponse::error(err.status_code(), err.message());
+                }
+                if wait_ms == 0 || is_terminal_phase(op.phase) {
+                    Some((op, res))
+                } else {
+                    match self.wait_for_operation_async(op_id, wait_ms).await {
+                        Ok(found) => found,
+                        Err(error) => return error_response(error),
+                    }
+                }
+            }
             Err(error) => return error_response(error),
         };
         match state {
@@ -2313,11 +2557,90 @@ impl ControlServer {
         }
     }
 
-    async fn handle_get_operation_async(&self, op_id: &str, wait_ms: u64) -> HttpResponse {
+    async fn handle_get_operation_async(
+        &self,
+        op_id: &str,
+        wait_ms: u64,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        match self.get_operation_async(op_id).await {
+            Ok(Some((op, res))) => {
+                if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                    return HttpResponse::error(err.status_code(), err.message());
+                }
+                if wait_ms == 0 || is_terminal_phase(op.phase) {
+                    return operation_status_response_ctrl(Ok(Some((op, res))));
+                }
+            }
+            Ok(None) => return HttpResponse::error(404, "operation not found"),
+            Err(error) => return error_response(error),
+        }
         operation_status_response_ctrl(self.wait_for_operation_async(op_id, wait_ms).await)
     }
 
-    #[allow(clippy::too_many_lines)]
+    async fn authenticate_request(
+        &self,
+        method: &str,
+        route_path: &str,
+        authorization: Option<&str>,
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> Result<AuthPrincipal, AuthError> {
+        if let Some(auth_header) = authorization {
+            let Some(bearer) = auth_header.strip_prefix("Bearer ").map(str::trim) else {
+                return Err(AuthError::Unauthorized(
+                    "malformed Authorization header; expected Bearer token".to_owned(),
+                ));
+            };
+            if bearer.is_empty() {
+                return Err(AuthError::Unauthorized(
+                    "empty Authorization Bearer token".to_owned(),
+                ));
+            }
+            if self.config.api_token_valid(Some(auth_header)) {
+                return Ok(AuthPrincipal::admin("static-admin-token", "static_token"));
+            }
+            if let Some(jwt_cfg) = &self.config.jwt
+                && !bearer.starts_with(API_KEY_TOKEN_PREFIX)
+                && bearer.matches('.').count() == 2
+            {
+                return verify_jwt_hs256(bearer, jwt_cfg, unix_now_ms() / 1_000);
+            }
+            let now_ms = unix_now_ms();
+            if let Some(principal) =
+                verify_api_key_against_records(bearer, &self.config.bootstrap_api_keys, now_ms)
+            {
+                return Ok(principal);
+            }
+            if let Some(rest) = bearer.strip_prefix(API_KEY_TOKEN_PREFIX)
+                && let Some((key_id, _)) = rest.rsplit_once('.')
+                && let Ok(Some(record)) = self.repo.get_api_key(key_id).await
+                && let Some(principal) = verify_api_key_against_records(bearer, &[record], now_ms)
+            {
+                return Ok(principal);
+            }
+            if let Ok(records) = self.repo.list_api_keys(None).await
+                && let Some(principal) = verify_api_key_against_records(bearer, &records, now_ms)
+            {
+                return Ok(principal);
+            }
+            return Err(AuthError::Unauthorized(
+                "invalid control API token".to_owned(),
+            ));
+        }
+
+        if is_worker_route(method, route_path)
+            && let Some(peer) = peer_tls
+        {
+            return Ok(AuthPrincipal::admin(peer.subject_label(), "mtls_worker"));
+        }
+        if self.config.require_api_token {
+            return Err(AuthError::Unauthorized(
+                "invalid control API token".to_owned(),
+            ));
+        }
+        Ok(AuthPrincipal::admin("anonymous", "none"))
+    }
+
     async fn dispatch_async(
         &self,
         method: &str,
@@ -2325,16 +2648,74 @@ impl ControlServer {
         authorization: Option<&str>,
         body: &[u8],
     ) -> HttpResponse {
+        self.dispatch_async_with_peer(method, path, authorization, None, body)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn dispatch_async_with_peer(
+        &self,
+        method: &str,
+        path: &str,
+        authorization: Option<&str>,
+        peer_tls: Option<&PeerTlsIdentity>,
+        body: &[u8],
+    ) -> HttpResponse {
         let (route_path, query) = split_path_and_query(path);
         // Liveness must never wait for any durable store operation.
         if method == "GET" && route_path == "/healthz" {
             return HttpResponse::static_json(200, HEALTHZ_OK_JSON);
         }
-        if self.config.require_api_token
-            && route_path != "/readyz"
-            && !self.config.api_token_valid(authorization)
+        if method == "GET" && route_path == "/readyz" {
+            return match self.repo.check_ready().await {
+                Ok(()) => HttpResponse::static_json(200, READYZ_OK_JSON),
+                Err(error) => HttpResponse::error(503, error.to_string()),
+            };
+        }
+        let principal = match self
+            .authenticate_request(method, route_path, authorization, peer_tls)
+            .await
         {
-            return HttpResponse::error(401, "invalid control API token");
+            Ok(p) => p,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let command_op = if method == "POST" && route_path == "/v1/command" {
+            serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
+        } else {
+            None
+        };
+        if let Err(err) = authorize_route(&principal, method, route_path, command_op.as_deref()) {
+            return HttpResponse::error(err.status_code(), err.message());
+        }
+        if self.runtime.rate_limiter.is_enabled() && is_rate_limited_route(method, route_path) {
+            let rl_tenant = extract_rate_limit_tenant(&principal, query, body);
+            if let Err(exceeded) = self.runtime.rate_limiter.check_and_consume(&rl_tenant) {
+                return HttpResponse::rate_limited(exceeded.to_string(), exceeded.retry_after_ms);
+            }
+        }
+        if method == "GET" && route_path == "/v1/keys" {
+            let tenant = parse_query_string(query, "tenant");
+            return self.handle_list_api_keys_async(tenant.as_deref()).await;
+        }
+        if method == "POST" && route_path == "/v1/keys" {
+            return self.handle_create_api_key_async(body).await;
+        }
+        if method == "DELETE"
+            && let Some(key_id) = route_path.strip_prefix("/v1/keys/")
+            && !key_id.is_empty()
+            && !key_id.contains('/')
+        {
+            return self.handle_revoke_api_key_async(key_id).await;
+        }
+        if method == "GET" && route_path == "/v1/quotas" {
+            let tenant =
+                match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
+            return self.handle_get_quotas_async(&tenant).await;
         }
         if method == "GET" && route_path == "/v1/profiles" {
             return HttpResponse::json(
@@ -2345,7 +2726,12 @@ impl ControlServer {
             );
         }
         if method == "GET" && route_path == "/v1/templates" {
-            let tenant = parse_query_string(query, "tenant");
+            let tenant = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
+            {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
             return match self.repo.list_templates(tenant.as_deref()).await {
                 Ok(templates) => HttpResponse::json(200, TemplatesView { templates }),
                 Err(error) => error_response(error),
@@ -2353,18 +2739,21 @@ impl ControlServer {
         }
         if method == "POST" && route_path == "/v1/templates" {
             return self
-                .handle_post_template_async(body, parse_wait_ms(query))
+                .handle_post_template_async(body, parse_wait_ms(query), &principal)
                 .await;
         }
         if method == "POST" && route_path == "/v1/templates/event" {
-            return self.handle_template_event_async(body).await;
+            return self.handle_template_event_async(body, peer_tls).await;
         }
         if let Some(template_id) = route_path.strip_prefix("/v1/templates/")
             && !template_id.is_empty()
             && !template_id.contains('/')
         {
             let tenant =
-                parse_query_string(query, "tenant").unwrap_or_else(|| "default".to_owned());
+                match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
             if method == "GET" {
                 return self
                     .handle_get_template_async(&tenant, template_id, parse_wait_ms(query))
@@ -2379,36 +2768,49 @@ impl ControlServer {
             }
         }
         if method == "GET" && route_path == "/v1/volumes" {
-            let tenant = parse_query_string(query, "tenant");
+            let tenant = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
+            {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
             return match self.repo.list_volumes(tenant.as_deref()).await {
                 Ok(volumes) => HttpResponse::json(200, VolumesView { volumes }),
                 Err(error) => error_response(error),
             };
         }
         if method == "POST" && route_path == "/v1/volumes" {
-            return self.handle_create_volume_async(body).await;
+            return self.handle_create_volume_async(body, &principal).await;
         }
         if method == "POST" && route_path == "/v1/volumes/event" {
-            return self.handle_volume_event_async(body).await;
+            return self.handle_volume_event_async(body, peer_tls).await;
         }
         if let Some(rest) = route_path.strip_prefix("/v1/volumes/") {
-            let tenant =
-                parse_query_string(query, "tenant").unwrap_or_else(|| "default".to_owned());
             if let Some(volume_id) = rest.strip_suffix("/attach")
                 && !volume_id.is_empty()
                 && !volume_id.contains('/')
                 && method == "POST"
             {
-                return self.handle_attach_volume_async(volume_id, body).await;
+                return self
+                    .handle_attach_volume_async(volume_id, body, &principal)
+                    .await;
             }
             if let Some(volume_id) = rest.strip_suffix("/detach")
                 && !volume_id.is_empty()
                 && !volume_id.contains('/')
                 && method == "POST"
             {
-                return self.handle_detach_volume_async(volume_id, body).await;
+                return self
+                    .handle_detach_volume_async(volume_id, body, &principal)
+                    .await;
             }
             if !rest.is_empty() && !rest.contains('/') {
+                let tenant = match principal
+                    .resolve_tenant(parse_query_string(query, "tenant").as_deref())
+                {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
                 if method == "GET" {
                     return self
                         .handle_get_volume_async(&tenant, rest, parse_wait_ms(query))
@@ -2422,7 +2824,12 @@ impl ControlServer {
             }
         }
         if method == "GET" && route_path == "/v1/checkpoints" {
-            let tenant = parse_query_string(query, "tenant");
+            let tenant = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
+            {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
             let sandbox = parse_query_string(query, "sandbox");
             return match self
                 .repo
@@ -2434,7 +2841,9 @@ impl ControlServer {
             };
         }
         if method == "POST" && route_path == "/v1/checkpoints/event" {
-            return self.handle_checkpoint_delete_event_async(body).await;
+            return self
+                .handle_checkpoint_delete_event_async(body, peer_tls)
+                .await;
         }
         if let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
             && let Some((sandbox_id, tail)) = rest.split_once("/checkpoints")
@@ -2442,7 +2851,10 @@ impl ControlServer {
             && !sandbox_id.contains('/')
         {
             let tenant =
-                parse_query_string(query, "tenant").unwrap_or_else(|| "default".to_owned());
+                match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref()) {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
             if tail.is_empty() && method == "GET" {
                 return self
                     .handle_list_sandbox_checkpoints_async(&tenant, sandbox_id)
@@ -2477,7 +2889,7 @@ impl ControlServer {
         if method == "POST" && route_path == "/v1/exec" {
             return match serde_json::from_slice::<ExecRequestBody>(body) {
                 Ok(req) => {
-                    self.handle_post_exec_async(req, parse_wait_ms_opt(query))
+                    self.handle_post_exec_async(req, parse_wait_ms_opt(query), &principal)
                         .await
                 }
                 Err(error) => HttpResponse::error(400, format!("invalid exec request: {error}")),
@@ -2491,12 +2903,14 @@ impl ControlServer {
                 if op_id.is_empty() || op_id.contains('/') {
                     return HttpResponse::error(400, "exec operation id must not be empty");
                 }
-                return self.handle_get_exec_stream_async(op_id, wait_ms).await;
+                return self
+                    .handle_get_exec_stream_async(op_id, wait_ms, &principal)
+                    .await;
             }
             if rest.is_empty() || rest.contains('/') {
                 return HttpResponse::error(400, "exec operation id must not be empty");
             }
-            return self.handle_get_exec_async(rest, wait_ms).await;
+            return self.handle_get_exec_async(rest, wait_ms, &principal).await;
         }
         if method == "GET"
             && let Some(op_id) = route_path.strip_prefix("/v1/operation/")
@@ -2505,7 +2919,7 @@ impl ControlServer {
                 return HttpResponse::error(400, "operation id must not be empty");
             }
             return self
-                .handle_get_operation_async(op_id, parse_wait_ms(query))
+                .handle_get_operation_async(op_id, parse_wait_ms(query), &principal)
                 .await;
         }
         if method == "POST" && route_path == "/v1/autoscaler/reconcile" {
@@ -2525,7 +2939,7 @@ impl ControlServer {
             return self.handle_autoscaler_reconcile_async(req).await;
         }
         if method == "POST" && route_path == "/v1/edge/heartbeat" {
-            return self.handle_edge_heartbeat_async(body).await;
+            return self.handle_edge_heartbeat_async(body, peer_tls).await;
         }
         if method == "DELETE"
             && let Some(edge_id) = route_path.strip_prefix("/v1/edge/")
@@ -2533,7 +2947,9 @@ impl ControlServer {
             if edge_id.is_empty() || edge_id.contains('/') {
                 return HttpResponse::error(400, "edge_id must not be empty");
             }
-            return self.handle_edge_deregister_async(edge_id, body).await;
+            return self
+                .handle_edge_deregister_async(edge_id, body, peer_tls)
+                .await;
         }
         if method == "GET" && route_path == "/v1/edges" {
             let pool = parse_query_string(query, "pool");
@@ -2541,7 +2957,7 @@ impl ControlServer {
             return self.handle_list_edges_async(pool.as_deref(), now_ms).await;
         }
         if method == "POST" && route_path == "/v1/sandboxes/agent-token" {
-            return self.handle_agent_token_async(body).await;
+            return self.handle_agent_token_async(body, &principal).await;
         }
         let response = dispatch_repository_async(
             &*self.repo,
@@ -2551,6 +2967,8 @@ impl ControlServer {
             route_path,
             query,
             body,
+            &principal,
+            peer_tls,
         )
         .await;
         // Event-driven fast wake: when a sandbox is queued awaiting node capacity (202)
@@ -2567,18 +2985,121 @@ impl ControlServer {
         response
     }
 
-    async fn handle_edge_heartbeat_async(&self, body: &[u8]) -> HttpResponse {
+    async fn handle_create_api_key_async(&self, body: &[u8]) -> HttpResponse {
+        let req = match serde_json::from_slice::<CreateApiKeyRequest>(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return HttpResponse::error(
+                    400,
+                    format!("invalid create API key request: {error}"),
+                );
+            }
+        };
+        let role = match Role::parse(&req.role) {
+            Ok(role) => role,
+            Err(error) => return error_response(error),
+        };
+        let now_unix_ms = unix_now_ms();
+        let expires_at_unix_ms = req.expires_at_unix_ms.or_else(|| {
+            req.expires_in_secs
+                .map(|secs| now_unix_ms.saturating_add(secs.saturating_mul(1_000)))
+        });
+        let (record, plaintext_token) = match generate_api_key(
+            req.key_id.as_deref().unwrap_or_default(),
+            &req.tenant,
+            role,
+            req.description,
+            now_unix_ms,
+            expires_at_unix_ms,
+        ) {
+            Ok(pair) => pair,
+            Err(error) => return error_response(error),
+        };
+        match self.repo.create_api_key(&record).await {
+            Ok(saved) => HttpResponse::json(
+                201,
+                CreatedApiKey {
+                    key: saved.to_public_view(),
+                    plaintext_token,
+                },
+            ),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_list_api_keys_async(&self, tenant: Option<&str>) -> HttpResponse {
+        let mut keys = match self.repo.list_api_keys(tenant).await {
+            Ok(records) => records,
+            Err(error) => return error_response(error),
+        };
+        for boot in &self.config.bootstrap_api_keys {
+            if tenant.is_none_or(|t| boot.tenant == t)
+                && !keys.iter().any(|existing| existing.key_id == boot.key_id)
+            {
+                keys.push(boot.clone());
+            }
+        }
+        keys.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+        HttpResponse::json(
+            200,
+            ApiKeysView {
+                keys: keys.iter().map(ApiKeyRecord::to_public_view).collect(),
+            },
+        )
+    }
+
+    async fn handle_revoke_api_key_async(&self, key_id: &str) -> HttpResponse {
+        match self.repo.revoke_api_key(key_id, unix_now_ms()).await {
+            Ok(Some(revoked)) => HttpResponse::json(
+                200,
+                RevokeApiKeyResponse {
+                    revoked: true,
+                    key: revoked.to_public_view(),
+                },
+            ),
+            Ok(None) => HttpResponse::error(404, "API key not found"),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_get_quotas_async(&self, tenant: &str) -> HttpResponse {
+        let state = match self.repo.load_state().await {
+            Ok(state) => state,
+            Err(error) => return error_response(ControlError::Store(error)),
+        };
+        let usage = compute_tenant_quota_usage(
+            &state,
+            tenant,
+            unix_now_ms(),
+            self.config.egress_quota_window_ms,
+        );
+        HttpResponse::json(
+            200,
+            TenantQuotaView {
+                tenant: tenant.to_owned(),
+                limits: self.config.quota_limits(),
+                usage,
+            },
+        )
+    }
+
+    async fn handle_edge_heartbeat_async(
+        &self,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
         let req = match serde_json::from_slice::<EdgeHeartbeatRequest>(body) {
             Ok(req) => req,
             Err(error) => {
                 return HttpResponse::error(400, format!("invalid edge heartbeat: {error}"));
             }
         };
-        if !self
-            .config
-            .node_token_valid(req.registration_token.as_deref())
-        {
-            return HttpResponse::error(401, "invalid edge registration token");
+        if let Err((status, msg)) = self.config.node_auth_valid(
+            req.registration_token.as_deref(),
+            peer_tls,
+            Some(req.edge_id.trim()),
+        ) {
+            return HttpResponse::error(status, msg);
         }
         let edge_id = req.edge_id.trim();
         let tunnel_addr = req.tunnel_addr.trim();
@@ -2607,7 +3128,12 @@ impl ControlServer {
         HttpResponse::json(200, &edge)
     }
 
-    async fn handle_edge_deregister_async(&self, edge_id: &str, body: &[u8]) -> HttpResponse {
+    async fn handle_edge_deregister_async(
+        &self,
+        edge_id: &str,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
         let req = if body.iter().all(u8::is_ascii_whitespace) {
             EdgeDeregisterRequest::default()
         } else {
@@ -2618,11 +3144,11 @@ impl ControlServer {
                 }
             }
         };
-        if !self
-            .config
-            .node_token_valid(req.registration_token.as_deref())
+        if let Err((status, msg)) =
+            self.config
+                .node_auth_valid(req.registration_token.as_deref(), peer_tls, Some(edge_id))
         {
-            return HttpResponse::error(401, "invalid edge registration token");
+            return HttpResponse::error(status, msg);
         }
         let mut removed = self.runtime.delete_edge(edge_id);
         match self.repo.delete_edge(edge_id).await {
@@ -2648,16 +3174,26 @@ impl ControlServer {
         HttpResponse::json(200, EdgesView { edges })
     }
 
-    async fn handle_post_template_async(&self, body: &[u8], wait_ms: u64) -> HttpResponse {
+    #[allow(clippy::too_many_lines)]
+    async fn handle_post_template_async(
+        &self,
+        body: &[u8],
+        wait_ms: u64,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
         let req = match serde_json::from_slice::<CreateTemplateRequest>(body) {
             Ok(req) => req,
             Err(error) => {
                 return HttpResponse::error(400, format!("invalid template request: {error}"));
             }
         };
-        if req.tenant.trim().is_empty() {
+        if req.tenant.as_deref().is_some_and(|t| t.trim().is_empty()) {
             return HttpResponse::error(400, "template tenant must not be empty");
         }
+        let tenant = match principal.resolve_tenant(req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
         if let Err(error) = validate_template_id(&req.template_id) {
             return error_response(error);
         }
@@ -2669,11 +3205,34 @@ impl ControlServer {
         if let Err(error) = req.spec.validate() {
             return error_response(error);
         }
-        let existing = match self.repo.get_template(&req.tenant, &req.template_id).await {
+        let now = unix_now_ms();
+        if req.build
+            && let Some(limit) = self.config.max_concurrent_builds_per_tenant
+        {
+            let state = match self.repo.load_state().await {
+                Ok(state) => state,
+                Err(error) => return error_response(ControlError::Store(error)),
+            };
+            let usage = compute_tenant_quota_usage(
+                &state,
+                &tenant,
+                now,
+                self.config.egress_quota_window_ms,
+            );
+            if usage.concurrent_builds >= limit {
+                return HttpResponse::error(
+                    429,
+                    format!(
+                        "tenant {tenant} concurrent template build quota exceeded ({}/{limit})",
+                        usage.concurrent_builds
+                    ),
+                );
+            }
+        }
+        let existing = match self.repo.get_template(&tenant, &req.template_id).await {
             Ok(found) => found,
             Err(error) => return error_response(error),
         };
-        let now = unix_now_ms();
         let next_version = existing.as_ref().map_or(1, |t| t.version.saturating_add(1));
         let created_at = existing.as_ref().map_or(now, |t| t.created_unix_ms);
         let status = if req.build {
@@ -2692,7 +3251,7 @@ impl ControlServer {
             TemplateStatus::Ready
         };
         let record = TemplateRecord {
-            tenant: req.tenant.clone(),
+            tenant,
             template_id: req.template_id.clone(),
             alias: req.alias,
             version: next_version,
@@ -2781,21 +3340,28 @@ impl ControlServer {
         }
     }
 
-    async fn handle_template_event_async(&self, body: &[u8]) -> HttpResponse {
+    async fn handle_template_event_async(
+        &self,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
         let envelope = match serde_json::from_slice::<TemplateEventEnvelope>(body) {
             Ok(env) => env,
             Err(error) => {
                 return HttpResponse::error(400, format!("invalid template build event: {error}"));
             }
         };
-        if !self
-            .config
-            .node_token_valid(envelope.registration_token.as_deref())
-        {
-            return HttpResponse::error(401, "invalid node registration token");
+        if let Err((status, msg)) = self.config.node_auth_valid(
+            envelope.registration_token.as_deref(),
+            peer_tls,
+            Some(envelope.event.node_id.as_str()),
+        ) {
+            return HttpResponse::error(status, msg);
         }
         match self.repo.apply_template_build_event(&envelope.event).await {
             Ok(updated) => {
+                record_builder_template_affinity_async(self.repo.as_ref(), &self.runtime, &updated)
+                    .await;
                 self.runtime
                     .notify_template(&updated.tenant, &updated.template_id);
                 HttpResponse::json(200, &updated)
@@ -2994,7 +3560,11 @@ impl ControlServer {
         )
     }
 
-    async fn handle_checkpoint_delete_event_async(&self, body: &[u8]) -> HttpResponse {
+    async fn handle_checkpoint_delete_event_async(
+        &self,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
         let envelope = match serde_json::from_slice::<CheckpointDeleteEventEnvelope>(body) {
             Ok(env) => env,
             Err(error) => {
@@ -3004,11 +3574,12 @@ impl ControlServer {
                 );
             }
         };
-        if !self
-            .config
-            .node_token_valid(envelope.registration_token.as_deref())
-        {
-            return HttpResponse::error(401, "invalid node registration token");
+        if let Err((status, msg)) = self.config.node_auth_valid(
+            envelope.registration_token.as_deref(),
+            peer_tls,
+            Some(envelope.event.node_id.as_str()),
+        ) {
+            return HttpResponse::error(status, msg);
         }
         match self
             .repo
@@ -3034,12 +3605,20 @@ impl ControlServer {
         }
     }
 
-    async fn handle_create_volume_async(&self, body: &[u8]) -> HttpResponse {
+    async fn handle_create_volume_async(
+        &self,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
         let req = match serde_json::from_slice::<CreateVolumeRequest>(body) {
             Ok(req) => req,
             Err(error) => {
                 return HttpResponse::error(400, format!("invalid volume request: {error}"));
             }
+        };
+        let tenant = match principal.resolve_tenant(req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
         };
         if let Err(error) = validate_volume_id(&req.volume_id) {
             return error_response(error);
@@ -3058,22 +3637,44 @@ impl ControlServer {
                 ),
             );
         }
-        if self.config.max_tenant_disk_mib.is_some() {
+        if self.config.max_tenant_disk_mib.is_some()
+            || self.config.max_storage_bytes_per_tenant.is_some()
+        {
             let state = match self.repo.load_state().await {
                 Ok(state) => state,
                 Err(error) => return error_response(ControlError::Store(error)),
             };
-            let allocated = tenant_allocated_disk_mib(&state, &req.tenant);
-            if let Err(error) =
-                self.config
-                    .check_tenant_disk_quota(&req.tenant, allocated, u64::from(req.size_mib))
-            {
-                return error_response(error);
+            if self.config.max_tenant_disk_mib.is_some() {
+                let allocated = tenant_allocated_disk_mib(&state, &tenant);
+                if let Err(error) =
+                    self.config
+                        .check_tenant_disk_quota(&tenant, allocated, u64::from(req.size_mib))
+                {
+                    return error_response(error);
+                }
+            }
+            if let Some(limit) = self.config.max_storage_bytes_per_tenant {
+                let usage = compute_tenant_quota_usage(
+                    &state,
+                    &tenant,
+                    unix_now_ms(),
+                    self.config.egress_quota_window_ms,
+                );
+                let requested_bytes = u64::from(req.size_mib).saturating_mul(1024 * 1024);
+                if usage.storage_bytes.saturating_add(requested_bytes) > limit {
+                    return HttpResponse::error(
+                        429,
+                        format!(
+                            "tenant {tenant} storage quota exceeded: used {} bytes + requested {requested_bytes} bytes exceeds limit {limit} bytes",
+                            usage.storage_bytes
+                        ),
+                    );
+                }
             }
         }
         let now_unix_ms = unix_now_ms();
         let record = VolumeRecord {
-            tenant: req.tenant,
+            tenant,
             volume_id: req.volume_id,
             size_mib: req.size_mib,
             pool: normalize_pool_id(&req.pool).to_owned(),
@@ -3155,12 +3756,21 @@ impl ControlServer {
         }
     }
 
-    async fn handle_attach_volume_async(&self, volume_id: &str, body: &[u8]) -> HttpResponse {
+    async fn handle_attach_volume_async(
+        &self,
+        volume_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
         let req = match serde_json::from_slice::<VolumeAttachRequest>(body) {
             Ok(req) => req,
             Err(error) => {
                 return HttpResponse::error(400, format!("invalid volume attach request: {error}"));
             }
+        };
+        let tenant = match principal.resolve_tenant(req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
         };
         let now_unix_ms = unix_now_ms();
         let attachment = VolumeAttachment {
@@ -3171,7 +3781,7 @@ impl ControlServer {
         };
         match self
             .repo
-            .attach_volume(&req.tenant, volume_id, &attachment, &req.pool, now_unix_ms)
+            .attach_volume(&tenant, volume_id, &attachment, &req.pool, now_unix_ms)
             .await
         {
             Ok(updated) => HttpResponse::json(200, &updated),
@@ -3179,17 +3789,26 @@ impl ControlServer {
         }
     }
 
-    async fn handle_detach_volume_async(&self, volume_id: &str, body: &[u8]) -> HttpResponse {
+    async fn handle_detach_volume_async(
+        &self,
+        volume_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
         let req = match serde_json::from_slice::<VolumeDetachRequest>(body) {
             Ok(req) => req,
             Err(error) => {
                 return HttpResponse::error(400, format!("invalid volume detach request: {error}"));
             }
         };
+        let tenant = match principal.resolve_tenant(req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
         match self
             .repo
             .detach_volume(
-                &req.tenant,
+                &tenant,
                 volume_id,
                 &req.sandbox,
                 req.storage_digest.as_deref(),
@@ -3289,18 +3908,23 @@ impl ControlServer {
         )
     }
 
-    async fn handle_volume_event_async(&self, body: &[u8]) -> HttpResponse {
+    async fn handle_volume_event_async(
+        &self,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
         let envelope = match serde_json::from_slice::<VolumeEventEnvelope>(body) {
             Ok(env) => env,
             Err(error) => {
                 return HttpResponse::error(400, format!("invalid volume event: {error}"));
             }
         };
-        if !self
-            .config
-            .node_token_valid(envelope.registration_token.as_deref())
-        {
-            return HttpResponse::error(401, "invalid node registration token");
+        if let Err((status, msg)) = self.config.node_auth_valid(
+            envelope.registration_token.as_deref(),
+            peer_tls,
+            Some(envelope.event.node_id.as_str()),
+        ) {
+            return HttpResponse::error(status, msg);
         }
         match self.repo.apply_volume_event(&envelope.event).await {
             Ok(updated) => {
@@ -3319,12 +3943,20 @@ impl ControlServer {
         }
     }
 
-    async fn handle_agent_token_async(&self, body: &[u8]) -> HttpResponse {
+    async fn handle_agent_token_async(
+        &self,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
         let req = match serde_json::from_slice::<AgentTokenRequest>(body) {
             Ok(req) => req,
             Err(error) => {
                 return HttpResponse::error(400, format!("invalid agent-token request: {error}"));
             }
+        };
+        let requested_tenant = match resolve_request_tenant(principal, &req.tenant) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
         };
         let Some(secret) = self.config.preview_signing_secret.as_deref() else {
             return HttpResponse::error(
@@ -3333,7 +3965,7 @@ impl ControlServer {
             );
         };
         let sandbox_record = match self.repo.find_sandbox_by_id(&req.sandbox).await {
-            Ok(Some(sb)) if sb.tenant == req.tenant => sb,
+            Ok(Some(sb)) if sb.tenant == requested_tenant => sb,
             Ok(_) => return HttpResponse::error(404, "sandbox not found"),
             Err(error) => return error_response(ControlError::Store(error)),
         };
@@ -3824,24 +4456,159 @@ fn handle_schedule_on_state(
     };
     let now = req.now_unix_ms.unwrap_or_else(unix_now_ms);
     let max_age = req.max_heartbeat_age_ms.unwrap_or(60_000);
-    let node = state.select_node_for_spec_with_strategy(
+    let node = state.select_node_for_spec_with_affinity_in_pool(
         req.vcpu_count,
         req.memory_mib,
         now,
         max_age,
         strategy,
+        req.pool.as_deref(),
+        &req.preferred_artifacts,
     );
     HttpResponse::json(200, ScheduleResponse { strategy, node })
 }
 
-fn handle_metering_on_state(state: &crate::ControlState, query: Option<&str>) -> HttpResponse {
+fn handle_metering_on_state(
+    state: &crate::ControlState,
+    query: Option<&str>,
+    principal: &AuthPrincipal,
+) -> HttpResponse {
     match parse_metering_query(query) {
         Ok((tenant, from_unix_ms, to_unix_ms)) => {
-            let report = state.compute_metering(tenant.as_deref(), from_unix_ms, to_unix_ms);
+            let effective_tenant = match principal.resolve_list_tenant(tenant.as_deref()) {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            let report =
+                state.compute_metering(effective_tenant.as_deref(), from_unix_ms, to_unix_ms);
             HttpResponse::json(200, report)
         }
         Err(error) => HttpResponse::error(400, error),
     }
+}
+
+fn resolve_request_tenant(principal: &AuthPrincipal, raw: &str) -> Result<String, AuthError> {
+    if principal.bound_tenant().is_some() {
+        let requested = (!raw.trim().is_empty()).then_some(raw);
+        principal.resolve_tenant(requested)
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
+fn is_worker_route(method: &str, route_path: &str) -> bool {
+    (method == "POST"
+        && matches!(
+            route_path,
+            "/v1/node/poll"
+                | "/v1/event"
+                | "/v1/exec/event"
+                | "/v1/templates/event"
+                | "/v1/checkpoints/event"
+                | "/v1/volumes/event"
+                | "/v1/edge/heartbeat"
+        ))
+        || (method == "DELETE" && route_path.starts_with("/v1/edge/"))
+}
+
+fn is_rate_limited_route(method: &str, route_path: &str) -> bool {
+    if is_worker_route(method, route_path) {
+        return false;
+    }
+    if route_path == "/v1/keys"
+        || route_path.starts_with("/v1/keys/")
+        || route_path.starts_with("/v1/autoscaler/")
+        || route_path.starts_with("/v1/nodes/")
+        || route_path == "/v1/edges"
+        || route_path == "/v1/maintenance/prune"
+    {
+        return false;
+    }
+    true
+}
+
+fn extract_rate_limit_tenant(
+    principal: &AuthPrincipal,
+    query: Option<&str>,
+    body: &[u8],
+) -> String {
+    if let Some(bound) = principal.bound_tenant() {
+        return bound.to_owned();
+    }
+    if let Some(q_tenant) = parse_query_string(query, "tenant") {
+        return q_tenant;
+    }
+    if !body.is_empty()
+        && let Ok(val) = serde_json::from_slice::<Value>(body)
+        && let Some(t) = val
+            .get("tenant")
+            .or_else(|| val.get("child_tenant"))
+            .or_else(|| val.get("source_tenant"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return t.to_owned();
+    }
+    "default".to_owned()
+}
+
+async fn check_storage_quota(
+    repo: &dyn ControlRepository,
+    config: &ServerConfig,
+    tenant: &str,
+    requested_bytes: u64,
+) -> Result<(), HttpResponse> {
+    let Some(limit) = config.max_storage_bytes_per_tenant else {
+        return Ok(());
+    };
+    let state = repo
+        .load_state()
+        .await
+        .map_err(|err| error_response(ControlError::Store(err)))?;
+    let usage =
+        compute_tenant_quota_usage(&state, tenant, unix_now_ms(), config.egress_quota_window_ms);
+    let exceeded = if requested_bytes > 0 {
+        usage.storage_bytes.saturating_add(requested_bytes) > limit
+    } else {
+        usage.storage_bytes >= limit
+    };
+    if exceeded {
+        return Err(HttpResponse::error(
+            429,
+            format!(
+                "tenant {tenant} storage quota exceeded: used {} bytes (requested {requested_bytes} bytes) against limit {limit} bytes",
+                usage.storage_bytes
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn check_egress_quota(
+    repo: &dyn ControlRepository,
+    config: &ServerConfig,
+    tenant: &str,
+) -> Result<(), HttpResponse> {
+    let Some(limit) = config.max_egress_bytes_per_tenant else {
+        return Ok(());
+    };
+    let state = repo
+        .load_state()
+        .await
+        .map_err(|err| error_response(ControlError::Store(err)))?;
+    let usage =
+        compute_tenant_quota_usage(&state, tenant, unix_now_ms(), config.egress_quota_window_ms);
+    if usage.egress_bytes >= limit {
+        return Err(HttpResponse::error(
+            429,
+            format!(
+                "tenant {tenant} egress quota exceeded: used {} bytes in window {}ms reached limit {limit} bytes",
+                usage.egress_bytes, config.egress_quota_window_ms
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn queued_assign_response(key: &SandboxKey, revision: u64) -> HttpResponse {
@@ -3857,12 +4624,15 @@ fn queued_assign_response(key: &SandboxKey, revision: u64) -> HttpResponse {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_auto_node(
     state: &crate::ControlState,
     key: &SandboxKey,
     idempotency_key: &str,
     strategy: SchedulerStrategy,
     queue_if_unavailable: bool,
+    override_checkpoint_id: Option<&str>,
+    profiles: &ProfileCatalog,
 ) -> Result<Option<NodeId>, HttpResponse> {
     let Some(sandbox) = state
         .sandboxes
@@ -3871,13 +4641,16 @@ fn resolve_auto_node(
     else {
         return Err(error_response(ControlError::NotFound(key.clone())));
     };
-    if let Some(node) = state.select_node_for_spec_with_strategy_in_pool(
+    let preferred_artifacts =
+        crate::sandbox_preferred_artifacts(sandbox, override_checkpoint_id, Some(profiles));
+    if let Some(node) = state.select_node_for_spec_with_affinity_in_pool(
         u32::from(sandbox.spec.vcpu_count),
         u64::from(sandbox.spec.memory_mib),
         unix_now_ms(),
         60_000,
         strategy,
         Some(sandbox.pool_id()),
+        &preferred_artifacts,
     ) {
         return NodeId::new(node.id).map(Some).map_err(error_response);
     }
@@ -4105,7 +4878,7 @@ fn derive_lsm_dir(state_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn dispatch_repository_async(
     repo: &dyn ControlRepository,
     config: &ServerConfig,
@@ -4114,6 +4887,8 @@ async fn dispatch_repository_async(
     path: &str,
     query: Option<&str>,
     body: &[u8],
+    principal: &AuthPrincipal,
+    peer_tls: Option<&PeerTlsIdentity>,
 ) -> HttpResponse {
     match (method, path) {
         ("GET", "/readyz") => match repo.check_ready().await {
@@ -4190,29 +4965,49 @@ async fn dispatch_repository_async(
             }
         }
         ("GET", "/v1/metering/usage") => match repo.load_state().await {
-            Ok(state) => handle_metering_on_state(&state, query),
+            Ok(state) => handle_metering_on_state(&state, query, principal),
             Err(error) => error_response(ControlError::Store(error)),
         },
-        ("GET", "/v1/audit") => match repo.audit_events().await {
-            Ok(events) => HttpResponse::json(200, AuditEventsView { events: &events }),
-            Err(error) => error_response(ControlError::Store(error)),
-        },
-        ("POST", "/v1/audit") => match serde_json::from_slice::<AuditEventRequest>(body) {
-            Ok(req) => match repo
-                .record_audit(
-                    &req.tenant,
-                    &req.sandbox,
-                    &req.action,
-                    &req.actor,
-                    req.at_unix_ms,
-                    req.operation_id.as_deref(),
-                    &req.details,
-                )
-                .await
+        ("GET", "/v1/audit") => {
+            let tenant_filter = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
             {
-                Ok(event) => HttpResponse::json(200, &event),
-                Err(error) => error_response(error),
-            },
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            match repo.audit_events().await {
+                Ok(events) => {
+                    let filtered: Vec<crate::AuditEvent> = match tenant_filter.as_deref() {
+                        Some(t) => events.into_iter().filter(|ev| ev.tenant == t).collect(),
+                        None => events,
+                    };
+                    HttpResponse::json(200, AuditEventsView { events: &filtered })
+                }
+                Err(error) => error_response(ControlError::Store(error)),
+            }
+        }
+        ("POST", "/v1/audit") => match serde_json::from_slice::<AuditEventRequest>(body) {
+            Ok(req) => {
+                let tenant = match resolve_request_tenant(principal, &req.tenant) {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
+                match repo
+                    .record_audit(
+                        &tenant,
+                        &req.sandbox,
+                        &req.action,
+                        &req.actor,
+                        req.at_unix_ms,
+                        req.operation_id.as_deref(),
+                        &req.details,
+                    )
+                    .await
+                {
+                    Ok(event) => HttpResponse::json(200, &event),
+                    Err(error) => error_response(error),
+                }
+            }
             Err(error) => HttpResponse::error(400, format!("invalid audit event: {error}")),
         },
         ("POST", "/v1/autopause/due") => {
@@ -4291,16 +5086,18 @@ async fn dispatch_repository_async(
             Err(error) => HttpResponse::error(400, format!("invalid prune request: {error}")),
         },
         ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
-            Ok(command) => match command_repository_async(repo, config, runtime, command).await {
-                Ok(response) => response,
-                Err(error) => error_response(error),
-            },
+            Ok(command) => {
+                match command_repository_async(repo, config, runtime, command, principal).await {
+                    Ok(response) => response,
+                    Err(error) => error_response(error),
+                }
+            }
             Err(error) => HttpResponse::error(400, format!("invalid command: {error}")),
         },
         ("POST", "/v1/exec") => match serde_json::from_slice::<ExecRequestBody>(body) {
             Ok(req) => {
                 let command = exec_body_to_command(req);
-                match command_repository_async(repo, config, runtime, command).await {
+                match command_repository_async(repo, config, runtime, command, principal).await {
                     Ok(response) => response,
                     Err(error) => error_response(error),
                 }
@@ -4309,8 +5106,10 @@ async fn dispatch_repository_async(
         },
         ("POST", "/v1/event") => match serde_json::from_slice::<EventRequest>(body) {
             Ok(req) => {
-                if !config.node_token_valid(req.registration_token.as_deref()) {
-                    return HttpResponse::error(401, "invalid node registration token");
+                if let Err((status, msg)) =
+                    config.node_auth_valid(req.registration_token.as_deref(), peer_tls, None)
+                {
+                    return HttpResponse::error(status, msg);
                 }
                 match apply_node_event_inner(
                     repo,
@@ -4331,8 +5130,10 @@ async fn dispatch_repository_async(
         },
         ("POST", "/v1/exec/event") => match serde_json::from_slice::<ExecEventRequest>(body) {
             Ok(req) => {
-                if !config.node_token_valid(req.registration_token.as_deref()) {
-                    return HttpResponse::error(401, "invalid node registration token");
+                if let Err((status, msg)) =
+                    config.node_auth_valid(req.registration_token.as_deref(), peer_tls, None)
+                {
+                    return HttpResponse::error(status, msg);
                 }
                 match apply_exec_result_inner(repo, runtime, &req.tenant, &req.sandbox, &req.result)
                     .await
@@ -4345,8 +5146,12 @@ async fn dispatch_repository_async(
         },
         ("POST", "/v1/node/poll") => match serde_json::from_slice::<NodePollRequest>(body) {
             Ok(req) => {
-                if !config.node_token_valid(req.registration_token.as_deref()) {
-                    return HttpResponse::error(401, "invalid node registration token");
+                if let Err((status, msg)) = config.node_auth_valid(
+                    req.registration_token.as_deref(),
+                    peer_tls,
+                    Some(req.node_id.as_str()),
+                ) {
+                    return HttpResponse::error(status, msg);
                 }
                 let pool = normalize_pool_id(&req.pool).to_owned();
                 let node_id = req.node_id.clone();
@@ -4384,7 +5189,15 @@ async fn dispatch_repository_async(
             if op_id.is_empty() {
                 return HttpResponse::error(400, "exec operation id must not be empty");
             }
-            exec_status_response_ctrl(repo.get_operation(op_id).await)
+            match repo.get_operation(op_id).await {
+                Ok(Some((op, res))) => {
+                    if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                        return HttpResponse::error(err.status_code(), err.message());
+                    }
+                    exec_status_response_ctrl(Ok(Some((op, res))))
+                }
+                other => exec_status_response_ctrl(other),
+            }
         }
         ("GET", path) if path.strip_prefix("/v1/ingress/route/").is_some() => {
             let sandbox_id = path.strip_prefix("/v1/ingress/route/").unwrap_or_default();
@@ -4392,20 +5205,31 @@ async fn dispatch_repository_async(
                 return HttpResponse::error(400, "sandbox id must not be empty");
             }
             match repo.find_sandbox_by_id(sandbox_id).await {
-                Ok(Some(sb)) => HttpResponse::json(200, IngressRouteResponse::from_persisted(&sb)),
+                Ok(Some(sb)) => {
+                    if let Err(err) = principal.check_tenant_access(&sb.tenant) {
+                        return HttpResponse::error(err.status_code(), err.message());
+                    }
+                    HttpResponse::json(200, IngressRouteResponse::from_persisted(&sb))
+                }
                 Ok(None) => HttpResponse::error(404, "sandbox not found"),
                 Err(error) => error_response(ControlError::Store(error)),
             }
         }
         ("POST", "/v1/sandboxes/preview-url") => {
             match serde_json::from_slice::<PreviewUrlRequest>(body) {
-                Ok(req) => match repo.find_sandbox_by_id(&req.sandbox).await {
-                    Ok(Some(sb)) if sb.tenant == req.tenant => {
-                        build_preview_url_response(config, &sb, &req)
+                Ok(req) => {
+                    let tenant = match resolve_request_tenant(principal, &req.tenant) {
+                        Ok(t) => t,
+                        Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                    };
+                    match repo.find_sandbox_by_id(&req.sandbox).await {
+                        Ok(Some(sb)) if sb.tenant == tenant => {
+                            build_preview_url_response(config, &sb, &req)
+                        }
+                        Ok(_) => HttpResponse::error(404, "sandbox not found"),
+                        Err(error) => error_response(ControlError::Store(error)),
                     }
-                    Ok(_) => HttpResponse::error(404, "sandbox not found"),
-                    Err(error) => error_response(ControlError::Store(error)),
-                },
+                }
                 Err(error) => {
                     HttpResponse::error(400, format!("invalid preview-url request: {error}"))
                 }
@@ -4416,7 +5240,15 @@ async fn dispatch_repository_async(
             if op_id.is_empty() {
                 return HttpResponse::error(400, "operation id must not be empty");
             }
-            operation_status_response_ctrl(repo.get_operation(op_id).await)
+            match repo.get_operation(op_id).await {
+                Ok(Some((op, res))) => {
+                    if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                        return HttpResponse::error(err.status_code(), err.message());
+                    }
+                    operation_status_response_ctrl(Ok(Some((op, res))))
+                }
+                other => operation_status_response_ctrl(other),
+            }
         }
         _ => HttpResponse::error(404, "route not found"),
     }
@@ -4428,6 +5260,7 @@ async fn command_repository_async(
     config: &ServerConfig,
     runtime: &ServerRuntime,
     command: CommandRequest,
+    principal: &AuthPrincipal,
 ) -> Result<HttpResponse, ControlError> {
     match command {
         CommandRequest::Create {
@@ -4441,6 +5274,13 @@ async fn command_repository_async(
             idempotency_key,
             now_unix_ms,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            if let Err(resp) = check_egress_quota(repo, config, &tenant).await {
+                return Ok(resp);
+            }
             let mut policy = if *policy == SandboxPolicy::default() {
                 spec.policy.clone()
             } else {
@@ -4609,6 +5449,7 @@ async fn command_repository_async(
             preempting,
             pool,
             active_ingress_sandboxes,
+            cached_artifacts,
         } => repo
             .heartbeat_with_metrics(
                 &NodeId::new(node_id)?,
@@ -4621,6 +5462,7 @@ async fn command_repository_async(
                     preempting,
                     pool,
                     active_ingress_sandboxes,
+                    cached_artifacts: crate::normalize_cached_artifacts(cached_artifacts),
                 },
                 now_unix_ms,
             )
@@ -4634,6 +5476,10 @@ async fn command_repository_async(
             idempotency_key,
             queue_if_unavailable,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
             let key = make_key(&tenant, &sandbox)?;
             let node = if node_id == "auto" {
                 let state = repo.load_state().await?;
@@ -4643,6 +5489,8 @@ async fn command_repository_async(
                     &idempotency_key,
                     config.scheduler_strategy,
                     queue_if_unavailable,
+                    None,
+                    &config.profiles,
                 ) {
                     Ok(Some(node)) => node,
                     Ok(None) => {
@@ -4681,6 +5529,13 @@ async fn command_repository_async(
             idempotency_key,
             checkpoint_id,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            if let Err(resp) = check_storage_quota(repo, config, &tenant, 0).await {
+                return Ok(resp);
+            }
             let op = repo
                 .request_node_command(
                     &make_key(&tenant, &sandbox)?,
@@ -4704,6 +5559,10 @@ async fn command_repository_async(
             idempotency_key,
             checkpoint_id,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
             let key = make_key(&tenant, &sandbox)?;
             let node = if node_id == "auto" {
                 let state = repo.load_state().await?;
@@ -4713,6 +5572,8 @@ async fn command_repository_async(
                     &idempotency_key,
                     config.scheduler_strategy,
                     false,
+                    checkpoint_id.as_deref(),
+                    &config.profiles,
                 ) {
                     Ok(Some(node)) => node,
                     Ok(None) => return Ok(HttpResponse::error(409, "no schedulable node")),
@@ -4739,6 +5600,13 @@ async fn command_repository_async(
             expected_revision,
             idempotency_key,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            if let Err(resp) = check_egress_quota(repo, config, &tenant).await {
+                return Ok(resp);
+            }
             let op = repo
                 .request_node_command(
                     &make_key(&tenant, &sandbox)?,
@@ -4760,6 +5628,10 @@ async fn command_repository_async(
             expected_revision,
             idempotency_key,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
             let op = repo
                 .request_node_command(
                     &make_key(&tenant, &sandbox)?,
@@ -4781,15 +5653,20 @@ async fn command_repository_async(
             expected_revision,
             extension_ms,
             now_unix_ms,
-        } => repo
-            .renew_lease(
+        } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            repo.renew_lease(
                 &make_key(&tenant, &sandbox)?,
                 expected_revision,
                 extension_ms,
                 now_unix_ms,
             )
             .await
-            .map(|record| HttpResponse::json(200, RecordView::from_record(&record))),
+            .map(|record| HttpResponse::json(200, RecordView::from_record(&record)))
+        }
         CommandRequest::Fork {
             source_tenant,
             source_sandbox,
@@ -4800,6 +5677,17 @@ async fn command_repository_async(
             policy_override,
             checkpoint_id,
         } => {
+            let source_tenant = match resolve_request_tenant(principal, &source_tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            let child_tenant = match resolve_request_tenant(principal, &child_tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            if let Err(resp) = check_egress_quota(repo, config, &child_tenant).await {
+                return Ok(resp);
+            }
             if config.max_sandboxes_per_tenant.is_some() {
                 let active = repo.active_sandbox_count(&child_tenant).await?;
                 config.check_tenant_quota(&child_tenant, active)?;
@@ -4815,10 +5703,15 @@ async fn command_repository_async(
             .await
             .map(|op| HttpResponse::json(200, OperationView::from_operation(&op)))
         }
-        CommandRequest::Get { tenant, sandbox } => repo
-            .get_public_sandbox(&make_key(&tenant, &sandbox)?)
-            .await
-            .map(|record| HttpResponse::json(200, RecordView::from_record(&record))),
+        CommandRequest::Get { tenant, sandbox } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            repo.get_public_sandbox(&make_key(&tenant, &sandbox)?)
+                .await
+                .map(|record| HttpResponse::json(200, RecordView::from_record(&record)))
+        }
         CommandRequest::Exec {
             tenant,
             sandbox,
@@ -4831,6 +5724,13 @@ async fn command_repository_async(
             env,
             timeout_ms,
         } => {
+            let tenant = match resolve_request_tenant(principal, &tenant) {
+                Ok(t) => t,
+                Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
+            };
+            if let Err(resp) = check_egress_quota(repo, config, &tenant).await {
+                return Ok(resp);
+            }
             let op = repo
                 .exec(
                     &make_key(&tenant, &sandbox)?,
@@ -4854,6 +5754,80 @@ async fn command_repository_async(
                 ExecOperationView::from_operation(&op),
             ))
         }
+    }
+}
+
+/// Optimistically merges a newly built `Ready` template's Golden Snapshot and
+/// CAS rootfs affinity keys onto its builder node so an immediate follow-up
+/// `create` + `assign("auto")` hits the warm builder before its next poll.
+async fn record_builder_template_affinity_async(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    template: &TemplateRecord,
+) {
+    if template.status != TemplateStatus::Ready {
+        return;
+    }
+    let Some(builder_node_id) = template
+        .assigned_builder_node
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    let mut additions = Vec::new();
+    if let Some(golden) = &template.golden_snapshot {
+        additions.push(crate::format_checkpoint_affinity_key(
+            &golden.source_sandbox,
+            &golden.checkpoint_id,
+        ));
+    }
+    if let Some(digest) = template.rootfs_digest.as_deref()
+        && let Some(cas_key) = crate::format_cas_affinity_key(digest)
+    {
+        additions.push(cas_key);
+    }
+    if additions.is_empty() {
+        return;
+    }
+    let Ok(node_id) = NodeId::new(builder_node_id.to_owned()) else {
+        return;
+    };
+    let Ok(state) = repo.load_state().await else {
+        return;
+    };
+    let Some(existing) = state.nodes.iter().find(|n| n.id == builder_node_id) else {
+        return;
+    };
+    let mut merged = existing.cached_artifacts.clone();
+    merged.extend(additions);
+    let normalized = crate::normalize_cached_artifacts(merged);
+    if normalized == existing.cached_artifacts {
+        return;
+    }
+    let metrics = NodeHeartbeatMetrics {
+        capacity_cpu: existing.capacity_cpu,
+        capacity_memory_mib: existing.capacity_memory_mib,
+        physical_cpu: existing.physical_cpu,
+        physical_memory_mib: existing.physical_memory_mib,
+        host_memory_used_pct: existing.host_memory_used_pct,
+        preempting: existing.preempting,
+        pool: existing.pool.clone(),
+        active_ingress_sandboxes: existing.active_ingress_sandboxes.clone(),
+        cached_artifacts: normalized,
+    };
+    let ts = existing
+        .last_heartbeat_unix_ms
+        .max(template.updated_unix_ms);
+    if repo
+        .heartbeat_with_metrics(&node_id, metrics.clone(), ts)
+        .await
+        .is_ok()
+    {
+        runtime
+            .heartbeat_cache
+            .pin()
+            .insert(builder_node_id.to_owned(), (ts, metrics));
     }
 }
 
@@ -5033,6 +6007,7 @@ struct HttpResponse {
     status: u16,
     content_type: &'static str,
     body: Bytes,
+    retry_after_secs: Option<u64>,
 }
 
 impl HttpResponse {
@@ -5041,6 +6016,7 @@ impl HttpResponse {
             status,
             content_type: "application/json",
             body: Bytes::from_static(body),
+            retry_after_secs: None,
         }
     }
 
@@ -5054,6 +6030,7 @@ impl HttpResponse {
             status,
             content_type: "application/json",
             body: Bytes::from(body),
+            retry_after_secs: None,
         }
     }
 
@@ -5062,6 +6039,7 @@ impl HttpResponse {
             status,
             content_type: "application/x-ndjson",
             body: Bytes::from(body),
+            retry_after_secs: None,
         }
     }
 
@@ -5074,11 +6052,21 @@ impl HttpResponse {
         )
     }
 
+    fn rate_limited(message: impl AsRef<str>, retry_after_ms: u64) -> Self {
+        let mut resp = Self::error(429, message);
+        resp.retry_after_secs = Some(retry_after_ms.div_ceil(1_000).max(1));
+        resp
+    }
+
     fn into_hyper(self) -> Response<Full<Bytes>> {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        Response::builder()
+        let mut builder = Response::builder()
             .status(status)
-            .header(CONTENT_TYPE, self.content_type)
+            .header(CONTENT_TYPE, self.content_type);
+        if let Some(secs) = self.retry_after_secs {
+            builder = builder.header(RETRY_AFTER, secs.to_string());
+        }
+        builder
             .body(Full::new(self.body))
             .expect("valid HTTP response")
     }
@@ -5115,9 +6103,10 @@ fn make_key(tenant: &str, sandbox: &str) -> Result<SandboxKey, ControlError> {
     )
 }
 
-async fn handle_hyper_request(
+async fn handle_hyper_request_with_peer(
     server: Arc<ControlServer>,
     request: Request<Incoming>,
+    peer_tls: Option<Arc<PeerTlsIdentity>>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let method = request.method().as_str().to_owned();
     let path_and_query = request.uri().path_and_query().map_or_else(
@@ -5153,7 +6142,13 @@ async fn handle_hyper_request(
     };
 
     let response = server
-        .dispatch_async(&method, &path_and_query, authorization.as_deref(), &body)
+        .dispatch_async_with_peer(
+            &method,
+            &path_and_query,
+            authorization.as_deref(),
+            peer_tls.as_deref(),
+            &body,
+        )
         .await;
     Ok(response.into_hyper())
 }
@@ -5172,17 +6167,44 @@ pub async fn serve_on_listener(
     serve_on_listener_with_shutdown(server, listener, rx).await
 }
 
-/// Serves the control HTTP/1.1 API on an already bound listener until
+/// Serves the control HTTP/1.1 (or native `rustls` HTTPS / mTLS when
+/// configured via `MABOX_TLS_*`) API on an already bound listener until
 /// `shutdown` transitions to `true`.
 ///
 /// # Errors
 ///
-/// Returns an I/O error when accepting a connection fails.
+/// Returns an I/O error when TLS initialization or accepting a connection fails.
 pub async fn serve_on_listener_with_shutdown(
     server: Arc<ControlServer>,
     listener: TcpListener,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let tls_options = server.config.tls.clone();
+    serve_on_listener_with_tls(server, listener, tls_options, shutdown).await
+}
+
+/// Serves the control HTTP/1.1 API with explicit optional native `rustls`
+/// TLS/mTLS server options until `shutdown` transitions to `true`.
+///
+/// # Errors
+///
+/// Returns an I/O error when TLS configuration is invalid or accepting a
+/// connection fails.
+pub async fn serve_on_listener_with_tls(
+    server: Arc<ControlServer>,
+    listener: TcpListener,
+    tls_options: Option<TlsServerOptions>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let tls_acceptor = match tls_options {
+        Some(opts) => {
+            let cfg = build_rustls_server_config(&opts)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            Some(TlsAcceptor::from(cfg))
+        }
+        None => None,
+    };
+
     let reaper_task = if server.config.reaper_interval_ms > 0 {
         let reaper_server = Arc::clone(&server);
         let interval_ms = server.config.reaper_interval_ms;
@@ -5223,23 +6245,52 @@ pub async fn serve_on_listener_with_shutdown(
         };
         let (stream, _) = accepted;
         let _ = stream.set_nodelay(true);
-        let io = TokioIo::new(stream);
         let server = Arc::clone(&server);
-        tokio::spawn(async move {
-            let service = service_fn(move |req| {
-                let server = Arc::clone(&server);
-                handle_hyper_request(server, req)
+        if let Some(acceptor) = tls_acceptor.clone() {
+            tokio::spawn(async move {
+                let tls_stream = match acceptor.accept(stream).await {
+                    Ok(s) => s,
+                    Err(error) => {
+                        eprintln!("mabox-control-server TLS handshake error: {error}");
+                        return;
+                    }
+                };
+                let peer_tls =
+                    extract_peer_identity(tls_stream.get_ref().1.peer_certificates()).map(Arc::new);
+                let io = TokioIo::new(tls_stream);
+                let service = service_fn(move |req| {
+                    let server = Arc::clone(&server);
+                    let peer = peer_tls.clone();
+                    handle_hyper_request_with_peer(server, req, peer)
+                });
+                if let Err(error) = http1::Builder::new()
+                    .keep_alive(true)
+                    .max_buf_size(MAX_HEADER_BYTES)
+                    .serve_connection(io, service)
+                    .await
+                    && !error.is_incomplete_message()
+                {
+                    eprintln!("mabox-control-server HTTPS connection error: {error}");
+                }
             });
-            if let Err(error) = http1::Builder::new()
-                .keep_alive(true)
-                .max_buf_size(MAX_HEADER_BYTES)
-                .serve_connection(io, service)
-                .await
-                && !error.is_incomplete_message()
-            {
-                eprintln!("mabox-control-server HTTP connection error: {error}");
-            }
-        });
+        } else {
+            let io = TokioIo::new(stream);
+            tokio::spawn(async move {
+                let service = service_fn(move |req| {
+                    let server = Arc::clone(&server);
+                    handle_hyper_request_with_peer(server, req, None)
+                });
+                if let Err(error) = http1::Builder::new()
+                    .keep_alive(true)
+                    .max_buf_size(MAX_HEADER_BYTES)
+                    .serve_connection(io, service)
+                    .await
+                    && !error.is_incomplete_message()
+                {
+                    eprintln!("mabox-control-server HTTP connection error: {error}");
+                }
+            });
+        }
     }
 
     if let Some(task) = reaper_task {
@@ -5248,7 +6299,7 @@ pub async fn serve_on_listener_with_shutdown(
     Ok(())
 }
 
-/// Binds `address` and serves the native HTTP control-plane API.
+/// Binds `address` and serves the native HTTP (or TLS/mTLS) control-plane API.
 ///
 /// # Errors
 ///
@@ -5256,7 +6307,12 @@ pub async fn serve_on_listener_with_shutdown(
 pub async fn bind_and_serve(server: ControlServer, address: &str) -> Result<SocketAddr, io::Error> {
     let listener = TcpListener::bind(address).await?;
     let local_addr = listener.local_addr()?;
-    eprintln!("mabox-control-server listening on {local_addr}");
+    let scheme = match &server.config.tls {
+        Some(tls) if tls.client_ca_file.is_some() => "https (mTLS)",
+        Some(_) => "https (TLS)",
+        None => "http",
+    };
+    eprintln!("mabox-control-server listening on {local_addr} ({scheme})");
     serve_on_listener(Arc::new(server), listener).await?;
     Ok(local_addr)
 }
@@ -8393,5 +9449,880 @@ mod tests {
         let _ = std::fs::remove_file(&store_path);
         let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn multi_tenant_api_keys_jwt_rbac_and_strict_tenant_scoping() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let store_path =
+            std::env::temp_dir().join(format!("mabox-auth-rbac-{}-{stamp}.db", std::process::id()));
+        let mut server = ControlServer::open_local_sqlite(&store_path).expect("sqlite server");
+        server.config.require_api_token = true;
+        server.config.api_token = Some("root-admin-secret".to_owned());
+        server.config.jwt = Some(crate::JwtConfig {
+            secret: "jwt-hmac-secret-0123456789".to_owned(),
+            issuer: Some("mabox-idp".to_owned()),
+            audience: Some("mabox-api".to_owned()),
+        });
+
+        let admin_auth = Some("Bearer root-admin-secret");
+
+        // 1. Unauthenticated access rejected on protected routes, /healthz stays open.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/healthz", None, b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas", None, b"")
+                .await
+                .status,
+            401
+        );
+
+        // 2. Admin mints tenant, builder, read_only keys for acme + tenant key for beta.
+        let create_key = |id: &str, tenant: &str, role: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "key_id": id,
+                "tenant": tenant,
+                "role": role,
+                "description": format!("{tenant}-{role}")
+            }))
+            .expect("json")
+        };
+        let acme_tenant_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/keys",
+                admin_auth,
+                &create_key("acme-t", "acme", "tenant"),
+            )
+            .await;
+        assert_eq!(acme_tenant_resp.status, 201);
+        let acme_tenant_json: serde_json::Value =
+            serde_json::from_slice(&acme_tenant_resp.body).expect("json");
+        let acme_tenant_tok = format!(
+            "Bearer {}",
+            acme_tenant_json["plaintext_token"].as_str().expect("token")
+        );
+        assert!(acme_tenant_tok.starts_with("Bearer mbx_acme-t."));
+
+        let acme_builder_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/keys",
+                admin_auth,
+                &create_key("acme-b", "acme", "builder"),
+            )
+            .await;
+        assert_eq!(acme_builder_resp.status, 201);
+        let acme_builder_tok = format!(
+            "Bearer {}",
+            serde_json::from_slice::<serde_json::Value>(&acme_builder_resp.body)
+                .expect("json")["plaintext_token"]
+                .as_str()
+                .expect("token")
+        );
+
+        let acme_ro_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/keys",
+                admin_auth,
+                &create_key("acme-ro", "acme", "readonly"),
+            )
+            .await;
+        assert_eq!(acme_ro_resp.status, 201);
+        let acme_ro_tok = format!(
+            "Bearer {}",
+            serde_json::from_slice::<serde_json::Value>(&acme_ro_resp.body)
+                .expect("json")["plaintext_token"]
+                .as_str()
+                .expect("token")
+        );
+
+        let beta_tenant_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/keys",
+                admin_auth,
+                &create_key("beta-t", "beta", "tenant"),
+            )
+            .await;
+        assert_eq!(beta_tenant_resp.status, 201);
+        let beta_tenant_tok = format!(
+            "Bearer {}",
+            serde_json::from_slice::<serde_json::Value>(&beta_tenant_resp.body)
+                .expect("json")["plaintext_token"]
+                .as_str()
+                .expect("token")
+        );
+
+        // Listing keys never exposes key_hash or plaintext_token.
+        let list_keys = server
+            .dispatch_async("GET", "/v1/keys", admin_auth, b"")
+            .await;
+        assert_eq!(list_keys.status, 200);
+        let list_keys_text = String::from_utf8_lossy(&list_keys.body);
+        assert!(!list_keys_text.contains("key_hash"));
+        assert!(!list_keys_text.contains("plaintext_token"));
+
+        // 3. Tenant role: can create sandbox/volume in own tenant, auto-binds omitted tenant,
+        //    and fails closed with 403 on cross-tenant or admin routes.
+        let vol_omitted_tenant = serde_json::to_vec(&serde_json::json!({
+            "volume_id": "vol-acme-1",
+            "size_mib": 128
+        }))
+        .expect("json");
+        let vol_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/volumes",
+                Some(&acme_tenant_tok),
+                &vol_omitted_tenant,
+            )
+            .await;
+        assert_eq!(vol_resp.status, 201);
+        let vol_json: serde_json::Value = serde_json::from_slice(&vol_resp.body).expect("json");
+        assert_eq!(vol_json["tenant"], "acme");
+
+        // Cross-tenant volume creation -> 403 Forbidden.
+        let vol_cross = serde_json::to_vec(&serde_json::json!({
+            "tenant": "beta",
+            "volume_id": "vol-evil",
+            "size_mib": 128
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/volumes", Some(&acme_tenant_tok), &vol_cross)
+                .await
+                .status,
+            403
+        );
+        // Admin-only routes -> 403 Forbidden for tenant key.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/state", Some(&acme_tenant_tok), b"")
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/keys", Some(&acme_tenant_tok), b"")
+                .await
+                .status,
+            403
+        );
+
+        // Create a beta sandbox; acme must get 403 on its route and operation ID!
+        let beta_create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "beta",
+            "sandbox": "sb-beta-secret",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 1000
+            },
+            "idempotency_key": "beta-create-1",
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        let beta_sb_resp = server
+            .dispatch_async("POST", "/v1/command", Some(&beta_tenant_tok), &beta_create)
+            .await;
+        assert_eq!(beta_sb_resp.status, 200);
+        let beta_op_id = serde_json::from_slice::<serde_json::Value>(&beta_sb_resp.body)
+            .expect("json")["operation_id"]
+            .as_str()
+            .expect("op")
+            .to_owned();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/ingress/route/sb-beta-secret",
+                    Some(&acme_tenant_tok),
+                    b"",
+                )
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    &format!("/v1/operation/{beta_op_id}"),
+                    Some(&acme_tenant_tok),
+                    b"",
+                )
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    &format!("/v1/operation/{beta_op_id}"),
+                    Some(&beta_tenant_tok),
+                    b"",
+                )
+                .await
+                .status,
+            200
+        );
+
+        // 4. Builder role: templates allowed in acme, sandbox/volume mutations rejected (403).
+        let tmpl_req = serde_json::to_vec(&serde_json::json!({
+            "template_id": "py-builder-1",
+            "build": false,
+            "rootfs_digest": "a".repeat(64),
+            "spec": { "base_image": "alpine:3.20" }
+        }))
+        .expect("json");
+        let tmpl_resp = server
+            .dispatch_async("POST", "/v1/templates", Some(&acme_builder_tok), &tmpl_req)
+            .await;
+        assert_eq!(tmpl_resp.status, 200);
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/volumes",
+                    Some(&acme_builder_tok),
+                    &vol_omitted_tenant
+                )
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas", Some(&acme_builder_tok), b"")
+                .await
+                .status,
+            200
+        );
+
+        // 5. ReadOnly role: GET and op="get" succeed; mutations fail with 403.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/volumes", Some(&acme_ro_tok), b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/volumes?tenant=beta", Some(&acme_ro_tok), b"")
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/volumes",
+                    Some(&acme_ro_tok),
+                    &vol_omitted_tenant
+                )
+                .await
+                .status,
+            403
+        );
+
+        // 6. HS256 JWT authentication honors claims, issuer, audience, and tenant binding.
+        let now_s = super::unix_now_ms() / 1_000;
+        let jwt_acme = crate::sign_jwt_hs256(
+            "jwt-hmac-secret-0123456789",
+            &crate::JwtClaims {
+                sub: "user-alice".to_owned(),
+                role: crate::Role::Tenant,
+                tenant: Some("acme".to_owned()),
+                exp: now_s + 600,
+                nbf: None,
+                iss: Some("mabox-idp".to_owned()),
+                aud: Some("mabox-api".to_owned()),
+            },
+        )
+        .expect("sign jwt");
+        let jwt_auth = format!("Bearer {jwt_acme}");
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas?tenant=acme", Some(&jwt_auth), b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas?tenant=beta", Some(&jwt_auth), b"")
+                .await
+                .status,
+            403
+        );
+
+        // 7. Revoking an API key immediately invalidates it (401).
+        let revoke = server
+            .dispatch_async("DELETE", "/v1/keys/acme-t", admin_auth, b"")
+            .await;
+        assert_eq!(revoke.status, 200);
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/volumes", Some(&acme_tenant_tok), b"")
+                .await
+                .status,
+            401
+        );
+
+        drop(server);
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn per_tenant_rate_limiting_and_multi_resource_quotas() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let store_path =
+            std::env::temp_dir().join(format!("mabox-quotas-rl-{}-{stamp}.db", std::process::id()));
+        let mut server = ControlServer::open_local_sqlite(&store_path).expect("sqlite server");
+        server.config.max_concurrent_builds_per_tenant = Some(1);
+        server.config.max_storage_bytes_per_tenant = Some(128 * 1024 * 1024);
+        server.config.max_egress_bytes_per_tenant = Some(10_000);
+        server.config.egress_quota_window_ms = 3_600_000;
+
+        // 1. Concurrent template build quota: 1st build queued (202), 2nd rejected (429);
+        //    another tenant (beta) still succeeds independently.
+        let build_req = |tenant: &str, id: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "tenant": tenant,
+                "template_id": id,
+                "build": true,
+                "spec": { "base_image": "alpine:3.20" }
+            }))
+            .expect("json")
+        };
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &build_req("acme", "b1"))
+                .await
+                .status,
+            202
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &build_req("acme", "b2"))
+                .await
+                .status,
+            429
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &build_req("beta", "b1"))
+                .await
+                .status,
+            202
+        );
+
+        // 2. Storage bytes quota: 64 MiB succeeds (201); +128 MiB exceeds 128 MiB ceiling (429).
+        let vol1 = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "volume_id": "v1",
+            "size_mib": 64
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/volumes", None, &vol1)
+                .await
+                .status,
+            201
+        );
+        let vol2 = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "volume_id": "v2",
+            "size_mib": 128
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/volumes", None, &vol2)
+                .await
+                .status,
+            429
+        );
+
+        // 3. GET /v1/quotas reports live usage + configured limits.
+        let quotas_resp = server
+            .dispatch_async("GET", "/v1/quotas?tenant=acme", None, b"")
+            .await;
+        assert_eq!(quotas_resp.status, 200);
+        let quotas_json: serde_json::Value =
+            serde_json::from_slice(&quotas_resp.body).expect("quotas json");
+        assert_eq!(quotas_json["tenant"], "acme");
+        assert_eq!(quotas_json["usage"]["concurrent_builds"], 1);
+        assert_eq!(quotas_json["usage"]["storage_bytes"], 64 * 1024 * 1024);
+        assert_eq!(quotas_json["limits"]["max_concurrent_builds"], 1);
+        assert_eq!(
+            quotas_json["limits"]["max_storage_bytes"],
+            128 * 1024 * 1024
+        );
+        assert_eq!(quotas_json["limits"]["max_egress_bytes"], 10_000);
+
+        // 4. Egress bytes quota: once telemetry records >= 10_000 bytes in the rolling window,
+        //    sandbox creation for acme returns 429 while beta succeeds.
+        let now_ms = super::unix_now_ms();
+        server
+            .repo
+            .record_audit(
+                "acme",
+                "sb-old",
+                crate::METERING_TELEMETRY_ACTION,
+                "node-agent",
+                now_ms.saturating_sub(1_000),
+                None,
+                &serde_json::json!({ "proxy_egress_bytes": 12_000 }),
+            )
+            .await
+            .expect("record egress telemetry");
+        let create_sb = |tenant: &str, sb: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": tenant,
+                "sandbox": sb,
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 1,
+                    "memory_mib": 256,
+                    "renewal_window_ms": 1000
+                },
+                "idempotency_key": format!("k-{tenant}-{sb}"),
+                "now_unix_ms": now_ms
+            }))
+            .expect("json")
+        };
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/command",
+                    None,
+                    &create_sb("acme", "sb-egress-blocked")
+                )
+                .await
+                .status,
+            429
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/command",
+                    None,
+                    &create_sb("beta", "sb-egress-ok")
+                )
+                .await
+                .status,
+            200
+        );
+
+        // 5. Lock-free per-tenant API token bucket rate limiting (burst=2, rps=1).
+        server.config.tenant_rate_limit_rps = Some(1);
+        server.config.tenant_rate_limit_burst = Some(2);
+        server.runtime = Arc::new(super::ServerRuntime::from_config(&server.config));
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas?tenant=acme", None, b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas?tenant=acme", None, b"")
+                .await
+                .status,
+            200
+        );
+        let limited = server
+            .dispatch_async("GET", "/v1/quotas?tenant=acme", None, b"")
+            .await;
+        assert_eq!(limited.status, 429);
+        assert!(limited.retry_after_secs.is_some());
+        // Separate tenant bucket is unaffected!
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/quotas?tenant=beta", None, b"")
+                .await
+                .status,
+            200
+        );
+
+        drop(server);
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn native_rustls_https_and_mtls_server_with_cn_binding() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("mabox-http-mtls-{}-{stamp}", std::process::id()));
+        let pki = crate::tls::test_pki::generate(&dir, "worker-mtls-1");
+        let store_path = dir.join("control.db");
+
+        let mut server = ControlServer::open_local_sqlite(&store_path).expect("sqlite server");
+        server.config.require_api_token = true;
+        server.config.api_token = Some("admin-tok".to_owned());
+        server.config.node_require_mtls = true;
+        server.config.node_bind_cert_cn = true;
+        let tls_opts = crate::TlsServerOptions {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+            client_ca_file: Some(pki.ca_cert_path.clone()),
+            allow_unauthenticated_clients: false,
+        };
+        let server = Arc::new(server);
+
+        // Plaintext/non-mTLS dispatch to /v1/node/poll must fail with 401 when node_require_mtls=true.
+        let poll_valid = serde_json::to_vec(&serde_json::json!({
+            "node_id": "worker-mtls-1",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/node/poll",
+                    Some("Bearer admin-tok"),
+                    &poll_valid
+                )
+                .await
+                .status,
+            401
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let srv_handle = tokio::spawn(super::serve_on_listener_with_tls(
+            Arc::clone(&server),
+            listener,
+            Some(tls_opts),
+            rx,
+        ));
+        let endpoint =
+            crate::http_client::HttpEndpoint::parse(&format!("https://localhost:{}", addr.port()))
+                .expect("parse https endpoint");
+        let timeout = std::time::Duration::from_secs(5);
+
+        // 1. CA-signed worker cert matching CN="worker-mtls-1" authenticates /v1/node/poll
+        //    without needing a Bearer token!
+        let valid_client_tls = crate::TlsClientOptions {
+            ca_file: Some(pki.ca_cert_path.clone()),
+            client_cert_file: Some(pki.client_cert_path.clone()),
+            client_key_file: Some(pki.client_key_path.clone()),
+        };
+        let ep1 = endpoint.clone();
+        let tls1 = valid_client_tls.clone();
+        let body1 = poll_valid.clone();
+        let (status1, _body1) = tokio::task::spawn_blocking(move || {
+            crate::http_client::request_with_headers_and_tls(
+                &ep1,
+                None,
+                &[],
+                "POST",
+                "/v1/node/poll",
+                Some(&body1),
+                timeout,
+                &tls1,
+            )
+        })
+        .await
+        .expect("join")
+        .expect("valid mTLS request");
+        assert_eq!(status1, 200);
+
+        // 2. Same CA-signed cert trying to spoof a different node_id is rejected with 403!
+        let poll_spoof = serde_json::to_vec(&serde_json::json!({
+            "node_id": "worker-spoofed",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": 1_001
+        }))
+        .expect("json");
+        let ep2 = endpoint.clone();
+        let tls2 = valid_client_tls;
+        let (status2, _body2) = tokio::task::spawn_blocking(move || {
+            crate::http_client::request_with_headers_and_tls(
+                &ep2,
+                None,
+                &[],
+                "POST",
+                "/v1/node/poll",
+                Some(&poll_spoof),
+                timeout,
+                &tls2,
+            )
+        })
+        .await
+        .expect("join")
+        .expect("spoofed CN HTTP response");
+        assert_eq!(status2, 403);
+
+        // 3. Rogue CA client cert fails TLS handshake before any HTTP request is accepted.
+        let rogue_client_tls = crate::TlsClientOptions {
+            ca_file: Some(pki.ca_cert_path.clone()),
+            client_cert_file: Some(pki.rogue_client_cert_path.clone()),
+            client_key_file: Some(pki.rogue_client_key_path.clone()),
+        };
+        let ep3 = endpoint;
+        let rogue_res = tokio::task::spawn_blocking(move || {
+            crate::http_client::request_with_headers_and_tls(
+                &ep3,
+                None,
+                &[],
+                "POST",
+                "/v1/node/poll",
+                Some(&poll_valid),
+                timeout,
+                &rogue_client_tls,
+            )
+        })
+        .await
+        .expect("join");
+        assert!(
+            rogue_res.is_err(),
+            "rogue client cert must fail mTLS handshake"
+        );
+
+        let _ = tx.send(true);
+        let _ = srv_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn template_builder_affinity_and_auto_restore_route_to_warm_node() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let state_path = std::env::temp_dir().join(format!(
+            "mabox-affinity-http-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let lsm_dir = super::derive_lsm_dir(&state_path);
+        let mut config = super::ServerConfig::from_mode(false, None);
+        config.scheduler_strategy = crate::SchedulerStrategy::LeastLoaded;
+        let server = ControlServer::build_with_config(
+            state_path,
+            Some(lsm_dir.clone()),
+            None,
+            DatabaseSchema::Lsm,
+            false,
+            config,
+        )
+        .expect("lsm control server");
+
+        let now = super::unix_now_ms();
+        // Register two nodes: node-cold has MORE headroom than node-builder, so
+        // cold LeastLoaded would normally choose node-cold.
+        let poll_builder = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-builder",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 8192,
+            "physical_cpu": 4,
+            "physical_memory_mib": 8192,
+            "host_memory_used_pct": 25,
+            "now_unix_ms": now
+        }))
+        .expect("json");
+        let poll_cold = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-cold",
+            "capacity_cpu": 16,
+            "capacity_memory_mib": 32768,
+            "physical_cpu": 16,
+            "physical_memory_mib": 32768,
+            "host_memory_used_pct": 5,
+            "now_unix_ms": now
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_builder)
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_cold)
+                .await
+                .status,
+            200
+        );
+
+        // Enqueue a template build, let node-builder claim & report Ready.
+        let create_tmpl = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-aff",
+            "template_id": "py-data",
+            "build": true,
+            "spec": { "base_image": "python:3.12-slim", "vcpu_count": 1, "memory_mib": 512 }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &create_tmpl)
+                .await
+                .status,
+            202
+        );
+        let claim_resp = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_builder)
+            .await;
+        assert_eq!(claim_resp.status, 200);
+        let claim_json: serde_json::Value =
+            serde_json::from_slice(&claim_resp.body).expect("claim json");
+        assert_eq!(
+            claim_json["template_builds"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        let digest_hex = "b".repeat(64);
+        let tmpl_event = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-aff",
+            "template_id": "py-data",
+            "version": 1,
+            "node_id": "node-builder",
+            "status": "ready",
+            "rootfs_digest": digest_hex,
+            "golden_snapshot": {
+                "source_sandbox": "tmpl-py-data-v1",
+                "checkpoint_id": "golden-v1"
+            },
+            "at_unix_ms": now + 100
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates/event", None, &tmpl_event)
+                .await
+                .status,
+            200
+        );
+
+        // Immediately create + assign("auto") from `py-data` BEFORE any new worker poll:
+        // optimistic builder affinity MUST route to node-builder over emptier node-cold!
+        let create_sb = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-aff",
+            "sandbox": "sb-warm-1",
+            "template": "py-data",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 512,
+                "lease_ttl_ms": 60000,
+                "renewal_window_ms": 30000
+            },
+            "idempotency_key": "create-warm-1",
+            "now_unix_ms": now + 200
+        }))
+        .expect("json");
+        let created_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_sb)
+            .await;
+        assert_eq!(created_resp.status, 200);
+        let created_json: serde_json::Value =
+            serde_json::from_slice(&created_resp.body).expect("created");
+        let rev = created_json["sandbox"]["revision"].as_u64().expect("rev");
+
+        let assign_sb = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-aff",
+            "sandbox": "sb-warm-1",
+            "node_id": "auto",
+            "expected_revision": rev,
+            "idempotency_key": "assign-warm-1"
+        }))
+        .expect("json");
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign_sb)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+        let get_sb = serde_json::to_vec(&serde_json::json!({
+            "op": "get",
+            "tenant": "t-aff",
+            "sandbox": "sb-warm-1"
+        }))
+        .expect("json");
+        let get_resp = server
+            .dispatch_async("POST", "/v1/command", None, &get_sb)
+            .await;
+        assert_eq!(get_resp.status, 200);
+        let get_json: serde_json::Value = serde_json::from_slice(&get_resp.body).expect("get");
+        assert_eq!(get_json["assigned_node"], "node-builder");
+
+        // /v1/schedule with preferred_artifacts also routes to node-builder, while
+        // a cold artifact routes to emptier node-cold.
+        let sched_warm = serde_json::to_vec(&serde_json::json!({
+            "vcpu_count": 1,
+            "memory_mib": 512,
+            "preferred_artifacts": ["cp:tmpl-py-data-v1/golden-v1"],
+            "now_unix_ms": now + 250
+        }))
+        .expect("json");
+        let sched_warm_resp = server
+            .dispatch_async("POST", "/v1/schedule", None, &sched_warm)
+            .await;
+        assert_eq!(sched_warm_resp.status, 200);
+        let sched_warm_json: serde_json::Value =
+            serde_json::from_slice(&sched_warm_resp.body).expect("sched warm");
+        assert_eq!(sched_warm_json["node"]["id"], "node-builder");
+
+        let sched_cold = serde_json::to_vec(&serde_json::json!({
+            "vcpu_count": 1,
+            "memory_mib": 512,
+            "preferred_artifacts": ["cp:other-template/v1"],
+            "now_unix_ms": now + 250
+        }))
+        .expect("json");
+        let sched_cold_resp = server
+            .dispatch_async("POST", "/v1/schedule", None, &sched_cold)
+            .await;
+        assert_eq!(sched_cold_resp.status, 200);
+        let sched_cold_json: serde_json::Value =
+            serde_json::from_slice(&sched_cold_resp.body).expect("sched cold");
+        assert_eq!(sched_cold_json["node"]["id"], "node-cold");
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&lsm_dir);
     }
 }

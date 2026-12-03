@@ -282,7 +282,10 @@ impl AppleVzRuntimeConfig {
         default_rootfs_image: impl Into<PathBuf>,
     ) -> Self {
         let work_dir = work_dir.into();
-        let storage = LayerStore::open_local_fs(work_dir.join("storage"));
+        let storage = LayerStore::open_local_fs_with_config(
+            work_dir.join("storage"),
+            crate::layer_store_config_from_env(),
+        );
         let helper_bin = env::var_os("MABOX_VZ_HELPER_BIN")
             .map(PathBuf::from)
             .filter(|path| path.is_file());
@@ -1771,18 +1774,26 @@ impl RuntimeControl for AppleVzRuntime {
         }
         let mut settings = self.resolve_vz_settings(policy, spec);
 
-        let golden_compatible = policy.disk_size_mib.is_none()
-            && !policy
-                .mounts
-                .iter()
-                .any(|m| matches!(m.kind, MountKind::HostPath | MountKind::Volume));
+        let mounts_ok = !policy
+            .mounts
+            .iter()
+            .any(|m| matches!(m.kind, MountKind::HostPath | MountKind::Volume));
+        let disk_satisfies = |rootfs_file: &Path| -> bool {
+            policy.disk_size_mib.is_none_or(|requested_mib| {
+                fs::metadata(rootfs_file).is_ok_and(|meta| {
+                    meta.len() >= u64::from(requested_mib).saturating_mul(1024 * 1024)
+                })
+            })
+        };
 
         // Mirror cloud FirecrackerRuntime: if the resolved profile references an
         // explicit Golden Snapshot checkpoint that exists locally, restore from it.
-        if golden_compatible && let Some(golden_ref) = &settings.golden_snapshot {
+        if mounts_ok && let Some(golden_ref) = &settings.golden_snapshot {
             let cp_ref = CheckpointRef::new(golden_ref.checkpoint_id.clone());
             let cp_dir = self.checkpoint_dir(&golden_ref.source_sandbox, &golden_ref.checkpoint_id);
-            if cp_dir.join("checkpoint.json").is_file() {
+            if cp_dir.join("checkpoint.json").is_file()
+                && disk_satisfies(&cp_dir.join("rootfs.ext4"))
+            {
                 return self.restore_internal(
                     id,
                     &golden_ref.source_sandbox,
@@ -1811,8 +1822,9 @@ impl RuntimeControl for AppleVzRuntime {
         );
 
         let (managed, storage_bytes) = if self.config.golden_snapshots
-            && golden_compatible
+            && mounts_ok
             && Self::golden_is_ready(&golden_dir)
+            && disk_satisfies(&golden_dir.join("rootfs.ext4"))
         {
             let clone_outcome = clone_file_cow(&golden_dir.join("rootfs.ext4"), &rootfs_path)?;
             let staged_vmstate = sandbox_dir.join("restore.vz");

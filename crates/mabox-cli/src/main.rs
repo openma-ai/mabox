@@ -241,6 +241,14 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_volume(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
+        "key" | "keys" => {
+            cmd_key(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "quotas" | "quota" => {
+            cmd_quotas(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         "rm" | "destroy" => {
             cmd_destroy(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -3187,9 +3195,14 @@ USAGE
 
 GLOBAL OPTIONS
   --endpoint URL    Control plane endpoint (env: MABOX_ENDPOINT, default http://127.0.0.1:8080)
-  --token TOKEN     Bearer API token (env: MABOX_CONTROL_API_TOKEN)
+  --token TOKEN     Bearer API token or JWT (env: MABOX_CONTROL_API_TOKEN)
   --tenant TENANT   Tenant namespace (env: MABOX_TENANT, default default)
   --json            Emit raw JSON output
+
+TLS / mTLS ENVIRONMENT
+  MABOX_TLS_CA_FILE           Custom PEM CA bundle for HTTPS endpoints
+  MABOX_TLS_CLIENT_CERT_FILE  Client PEM certificate for mutual TLS
+  MABOX_TLS_CLIENT_KEY_FILE   Client PEM private key for mutual TLS
 
 LOCAL SERVER & DIAGNOSTICS
   doctor            Check KVM/Firecracker, Apple VZ, Linux namespaces, WSL2, and container fallback
@@ -3206,6 +3219,8 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   fork              Fork a new sandbox from an existing checkpoint (`--checkpoint ID`)
   snapshot          List, inspect, and delete checkpoints with GC reclaim (`snapshot ls|inspect|rm`)
   volume            Create, list, inspect, and remove persistent volumes (`volume create|ls|inspect|rm`)
+  key               Create, list, and revoke scoped multi-tenant API keys (`key create|ls|rm`)
+  quotas            Inspect live tenant quota usage and configured ceilings
   rm | destroy      Destroy a sandbox
   ps | ls           List sandboxes
   nodes             List worker nodes and available capacity
@@ -3216,6 +3231,291 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, wsl, container)
   port-forward | pf Forward local TCP ports into an air-gapped microVM over Virtio-VSOCK"
     );
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct KeyCreateArgs {
+    key_id: Option<String>,
+    tenant: String,
+    role: String,
+    description: String,
+    expires_in_secs: Option<u64>,
+}
+
+fn parse_key_create_args(
+    globals: &mut GlobalOpts,
+    args: &[String],
+) -> Result<KeyCreateArgs, String> {
+    let mut key_id: Option<String> = None;
+    let mut tenant: Option<String> = None;
+    let mut role: Option<String> = None;
+    let mut description = String::new();
+    let mut expires_in_secs: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--tenant" => tenant = Some(take_value(args, &mut i, "--tenant")?),
+            "--role" => role = Some(take_value(args, &mut i, "--role")?),
+            "--id" | "--key-id" => key_id = Some(take_value(args, &mut i, "--id")?),
+            "--description" | "--desc" => {
+                description = take_value(args, &mut i, "--description")?;
+            }
+            "--expires-in-secs" | "--ttl-secs" => {
+                let raw = take_value(args, &mut i, "--expires-in-secs")?;
+                expires_in_secs = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --expires-in-secs: {e}"))?,
+                );
+            }
+            other => return Err(format!("unknown argument for `mabox key create`: {other}")),
+        }
+    }
+    let role = role.unwrap_or_else(|| "tenant".to_owned());
+    let resolved_tenant = tenant.unwrap_or_else(|| {
+        if role.eq_ignore_ascii_case("admin") {
+            "*".to_owned()
+        } else {
+            globals.tenant.clone()
+        }
+    });
+    Ok(KeyCreateArgs {
+        key_id,
+        tenant: resolved_tenant,
+        role,
+        description,
+        expires_in_secs,
+    })
+}
+
+async fn cmd_key(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, rest)) = args.split_first() else {
+        print_key_help();
+        return Ok(());
+    };
+    match subcmd.as_str() {
+        "create" => cmd_key_create(globals, rest).await,
+        "ls" | "list" => cmd_key_ls(globals, rest).await,
+        "rm" | "revoke" | "delete" => cmd_key_rm(globals, rest).await,
+        "-h" | "--help" | "help" => {
+            print_key_help();
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown key subcommand {other:?}; use `create`, `ls`, or `rm`"
+        )),
+    }
+}
+
+fn print_key_help() {
+    println!(
+        "mabox key — manage multi-tenant scoped RBAC API keys (admin only)
+
+USAGE
+  mabox key create [--tenant TENANT] [--role admin|tenant|builder|readonly] [--id KEY_ID] [--description TEXT] [--expires-in-secs SECS]
+  mabox key ls [--tenant TENANT]
+  mabox key rm <KEY_ID>"
+    );
+}
+
+async fn cmd_key_create(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let parsed = parse_key_create_args(globals, args)?;
+    let mut payload = json!({
+        "tenant": parsed.tenant,
+        "role": parsed.role,
+        "description": parsed.description,
+    });
+    if let Some(key_id) = parsed.key_id {
+        payload["key_id"] = json!(key_id);
+    }
+    if let Some(expires_in_secs) = parsed.expires_in_secs {
+        payload["expires_in_secs"] = json!(expires_in_secs);
+    }
+    let client = globals.client()?;
+    let created: Value = client
+        .post_json("/v1/keys", &payload)
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&created).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "created API key {} (tenant={}, role={})",
+            created["key"]["key_id"].as_str().unwrap_or("-"),
+            created["key"]["tenant"].as_str().unwrap_or("-"),
+            created["key"]["role"].as_str().unwrap_or("-"),
+        );
+        println!(
+            "token (shown once): {}",
+            created["plaintext_token"].as_str().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_key_ls(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut tenant_filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => tenant_filter = Some(take_value(args, &mut i, "--tenant")?),
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox key ls`: {other}")),
+        }
+    }
+    let client = globals.client()?;
+    let path = match tenant_filter {
+        Some(t) => format!("/v1/keys?tenant={t}"),
+        None => "/v1/keys".to_owned(),
+    };
+    let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<24} {:<16} {:<12} {:<10} DESCRIPTION",
+        "KEY_ID", "TENANT", "ROLE", "STATUS"
+    );
+    if let Some(list) = resp["keys"].as_array() {
+        for key in list {
+            let status = if key["revoked"].as_bool().unwrap_or(false) {
+                "revoked"
+            } else {
+                "active"
+            };
+            println!(
+                "{:<24} {:<16} {:<12} {:<10} {}",
+                key["key_id"].as_str().unwrap_or("-"),
+                key["tenant"].as_str().unwrap_or("-"),
+                key["role"].as_str().unwrap_or("-"),
+                status,
+                key["description"].as_str().unwrap_or(""),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_key_rm(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut key_id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && key_id.is_none() => {
+                key_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox key rm`: {other}")),
+        }
+    }
+    let Some(key_id) = key_id else {
+        return Err("usage: mabox key rm <KEY_ID>".to_owned());
+    };
+    let client = globals.client()?;
+    let resp: Value = client
+        .delete_json(&format!("/v1/keys/{key_id}"))
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("revoked API key {key_id}");
+    }
+    Ok(())
+}
+
+async fn cmd_quotas(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox quotas`: {other}")),
+        }
+    }
+    let client = globals.client()?;
+    let resp: Value = client
+        .get_json(&format!("/v1/quotas?tenant={}", globals.tenant))
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let tenant = resp["tenant"].as_str().unwrap_or(&globals.tenant);
+    let usage = &resp["usage"];
+    let limits = &resp["limits"];
+    let fmt_opt = |v: &Value| {
+        v.as_u64()
+            .map_or_else(|| "unlimited".to_owned(), |n| n.to_string())
+    };
+    println!("Tenant quotas for {tenant}");
+    println!(
+        "  active_sandboxes:   {} / {}",
+        usage["active_sandboxes"].as_u64().unwrap_or(0),
+        fmt_opt(&limits["max_sandboxes"])
+    );
+    println!(
+        "  allocated_disk_mib: {} / {}",
+        usage["allocated_disk_mib"].as_u64().unwrap_or(0),
+        fmt_opt(&limits["max_disk_mib"])
+    );
+    println!(
+        "  concurrent_builds:  {} / {}",
+        usage["concurrent_builds"].as_u64().unwrap_or(0),
+        fmt_opt(&limits["max_concurrent_builds"])
+    );
+    println!(
+        "  storage_bytes:      {} / {}",
+        usage["storage_bytes"].as_u64().unwrap_or(0),
+        fmt_opt(&limits["max_storage_bytes"])
+    );
+    println!(
+        "  egress_bytes:       {} / {} (window={}ms)",
+        usage["egress_bytes"].as_u64().unwrap_or(0),
+        fmt_opt(&limits["max_egress_bytes"]),
+        limits["egress_window_ms"].as_u64().unwrap_or(0)
+    );
+    println!(
+        "  rate_limit_rps:     {} (burst={})",
+        fmt_opt(&limits["rate_limit_rps"]),
+        fmt_opt(&limits["rate_limit_burst"])
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3298,6 +3598,34 @@ mod tests {
         .expect("two args");
         assert_eq!(sb, "sb-1");
         assert_eq!(cp, "cp-01");
+        assert!(globals.json_output);
+    }
+
+    #[test]
+    fn parses_key_create_flags() {
+        let mut globals = GlobalOpts::from_env();
+        let parsed = parse_key_create_args(
+            &mut globals,
+            &[
+                "--tenant".to_owned(),
+                "acme".to_owned(),
+                "--role".to_owned(),
+                "builder".to_owned(),
+                "--id".to_owned(),
+                "ci-builder-1".to_owned(),
+                "--description".to_owned(),
+                "CI template builder".to_owned(),
+                "--expires-in-secs".to_owned(),
+                "3600".to_owned(),
+                "--json".to_owned(),
+            ],
+        )
+        .expect("parse key create args");
+        assert_eq!(parsed.tenant, "acme");
+        assert_eq!(parsed.role, "builder");
+        assert_eq!(parsed.key_id.as_deref(), Some("ci-builder-1"));
+        assert_eq!(parsed.description, "CI template builder");
+        assert_eq!(parsed.expires_in_secs, Some(3600));
         assert!(globals.json_output);
     }
 }

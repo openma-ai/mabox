@@ -213,6 +213,8 @@ pub(crate) async fn op_heartbeat(
     let preempting = metrics.preempting;
     let pool = crate::normalize_pool_id(&metrics.pool);
     let active_ingress = Json(&metrics.active_ingress_sandboxes);
+    let normalized_cached = crate::normalize_cached_artifacts(metrics.cached_artifacts);
+    let cached_artifacts = Json(&normalized_cached);
     let node_id = node.0.as_str();
     let stmt = client
         .prepare_cached(
@@ -220,8 +222,9 @@ pub(crate) async fn op_heartbeat(
                  INSERT INTO mabox_nodes (\
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
-                     host_memory_used_pct, preempting, pool, active_ingress_sandboxes, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nextval('mabox_order_seq')) \
+                     host_memory_used_pct, preempting, pool, active_ingress_sandboxes, \
+                     cached_artifacts, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -231,7 +234,8 @@ pub(crate) async fn op_heartbeat(
                      host_memory_used_pct = EXCLUDED.host_memory_used_pct, \
                      preempting = EXCLUDED.preempting, \
                      pool = EXCLUDED.pool, \
-                     active_ingress_sandboxes = EXCLUDED.active_ingress_sandboxes \
+                     active_ingress_sandboxes = EXCLUDED.active_ingress_sandboxes, \
+                     cached_artifacts = EXCLUDED.cached_artifacts \
                  RETURNING 1\
              ) \
              SELECT nextval('mabox_revision_seq') FROM upserted",
@@ -252,6 +256,7 @@ pub(crate) async fn op_heartbeat(
                 &preempting,
                 &pool,
                 &active_ingress,
+                &cached_artifacts,
             ],
         )
         .await

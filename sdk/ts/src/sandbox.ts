@@ -120,6 +120,54 @@ export interface DeleteVolumeResult {
   volume: VolumeRecordView;
 }
 
+export type ApiKeyRole = "admin" | "tenant" | "builder" | "read_only";
+
+export interface ApiKeyRecordView {
+  key_id: string;
+  tenant: string;
+  role: ApiKeyRole;
+  key_prefix: string;
+  description: string;
+  created_unix_ms: number;
+  expires_at_unix_ms?: number | null;
+  revoked: boolean;
+}
+
+export interface CreatedApiKeyView {
+  key: ApiKeyRecordView;
+  plaintext_token: string;
+}
+
+export interface RevokedApiKeyView {
+  revoked: boolean;
+  key: ApiKeyRecordView;
+}
+
+export interface TenantQuotaLimitsView {
+  max_sandboxes?: number | null;
+  max_disk_mib?: number | null;
+  max_concurrent_builds?: number | null;
+  max_storage_bytes?: number | null;
+  max_egress_bytes?: number | null;
+  egress_window_ms: number;
+  rate_limit_rps?: number | null;
+  rate_limit_burst?: number | null;
+}
+
+export interface TenantQuotaUsageView {
+  active_sandboxes: number;
+  allocated_disk_mib: number;
+  concurrent_builds: number;
+  storage_bytes: number;
+  egress_bytes: number;
+}
+
+export interface TenantQuotaView {
+  tenant: string;
+  limits: TenantQuotaLimitsView;
+  usage: TenantQuotaUsageView;
+}
+
 export interface SandboxUsage {
   tenant: string;
   sandbox: string;
@@ -974,6 +1022,61 @@ export class MaboxClient {
       "DELETE",
       `/v1/volumes/${encodeURIComponent(volumeId)}?${params.toString()}`,
     );
+  }
+
+  /**
+   * Mints a scoped multi-tenant RBAC API key (`POST /v1/keys`, admin only).
+   * The `plaintext_token` (`mbx_<key_id>.<secret>`) is returned once and never stored in plaintext.
+   */
+  async createApiKey(options: {
+    tenant?: string;
+    role: ApiKeyRole;
+    keyId?: string;
+    description?: string;
+    expiresInSecs?: number;
+    expiresAtUnixMs?: number;
+  }): Promise<CreatedApiKeyView> {
+    const payload: Record<string, unknown> = {
+      tenant: options.tenant ?? (options.role === "admin" ? "*" : this.tenant),
+      role: options.role,
+    };
+    if (options.keyId !== undefined) {
+      payload.key_id = options.keyId;
+    }
+    if (options.description !== undefined) {
+      payload.description = options.description;
+    }
+    if (options.expiresInSecs !== undefined) {
+      payload.expires_in_secs = options.expiresInSecs;
+    }
+    if (options.expiresAtUnixMs !== undefined) {
+      payload.expires_at_unix_ms = options.expiresAtUnixMs;
+    }
+    return this.request<CreatedApiKeyView>("POST", "/v1/keys", payload);
+  }
+
+  /** Lists non-secret API key metadata (`GET /v1/keys`, admin only). */
+  async listApiKeys(options?: { tenant?: string }): Promise<ApiKeyRecordView[]> {
+    const path = options?.tenant
+      ? `/v1/keys?tenant=${encodeURIComponent(options.tenant)}`
+      : "/v1/keys";
+    const res = await this.request<{ keys: ApiKeyRecordView[] }>("GET", path);
+    return res.keys;
+  }
+
+  /** Immediately revokes an API key (`DELETE /v1/keys/{keyId}`, admin only). */
+  async revokeApiKey(keyId: string): Promise<RevokedApiKeyView> {
+    return this.request<RevokedApiKeyView>(
+      "DELETE",
+      `/v1/keys/${encodeURIComponent(keyId)}`,
+    );
+  }
+
+  /** Returns live resource consumption and configured quota ceilings (`GET /v1/quotas`). */
+  async getQuotas(options?: { tenant?: string }): Promise<TenantQuotaView> {
+    const tenant = options?.tenant ?? this.tenant;
+    const params = new URLSearchParams({ tenant });
+    return this.request<TenantQuotaView>("GET", `/v1/quotas?${params.toString()}`);
   }
 }
 

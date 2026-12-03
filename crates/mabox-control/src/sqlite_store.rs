@@ -34,15 +34,16 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use crate::autoscaler::PersistedAutoscalerState;
 use crate::lsm_store::{LsmDurability, LsmMeta, LsmStore, Ordered};
 use crate::{
-    AuditEvent, CheckpointDeleteEvent, CheckpointRecord, ControlError, ControlState, ControlStore,
-    CreateRequest, DefragConfig, DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord,
-    ExecRequest, IdempotencyKey, NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind,
-    NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeTemplateBuildDispatch,
-    NodeVolumeDeleteDispatch, OperationKind, OperationRef, PersistedExecRequest,
-    PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
-    PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey,
-    SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
-    TemplateBuildEvent, TemplateRecord, VolumeAttachment, VolumeRecord, VolumeSyncEvent,
+    ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointRecord, ControlError, ControlState,
+    ControlStore, CreateRequest, DefragConfig, DefragExecutionReport, DesiredState,
+    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, NodeCheckpointDeleteDispatch,
+    NodeCommand, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId,
+    NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, OperationKind, OperationRef,
+    PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
+    PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport,
+    STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy,
+    StoreError, TemplateBuildEvent, TemplateRecord, VolumeAttachment, VolumeRecord,
+    VolumeSyncEvent,
 };
 
 const COMMIT_PENDING: u8 = 0;
@@ -169,6 +170,12 @@ CREATE TABLE IF NOT EXISTS mabox_volumes (
     volume_id TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     PRIMARY KEY (tenant, volume_id)
+);
+
+CREATE TABLE IF NOT EXISTS mabox_api_keys (
+    key_id TEXT PRIMARY KEY,
+    tenant TEXT NOT NULL,
+    payload_json TEXT NOT NULL
 );
 ";
 
@@ -368,6 +375,14 @@ pub(crate) enum SqliteOp {
         tenant: String,
         volume_id: String,
     },
+    PutApiKey {
+        key_id: String,
+        tenant: String,
+        payload_json: String,
+    },
+    DeleteApiKey {
+        key_id: String,
+    },
 }
 
 struct CommitWaiter {
@@ -426,6 +441,7 @@ pub(crate) struct LoadedSqliteState {
     pub templates: Vec<TemplateRecord>,
     pub checkpoints: Vec<CheckpointRecord>,
     pub volumes: Vec<VolumeRecord>,
+    pub api_keys: Vec<ApiKeyRecord>,
 }
 
 pub(crate) struct SqliteDriver {
@@ -787,6 +803,21 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         items
     };
 
+    let api_keys = {
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM mabox_api_keys ORDER BY key_id ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: ApiKeyRecord =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
     Ok(LoadedSqliteState {
         meta,
         sandboxes,
@@ -800,6 +831,7 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         templates,
         checkpoints,
         volumes,
+        api_keys,
     })
 }
 
@@ -826,6 +858,8 @@ struct PreparedStatements<'conn> {
     del_checkpoint: rusqlite::Statement<'conn>,
     put_volume: rusqlite::Statement<'conn>,
     del_volume: rusqlite::Statement<'conn>,
+    put_api_key: rusqlite::Statement<'conn>,
+    del_api_key: rusqlite::Statement<'conn>,
 }
 
 impl<'conn> PreparedStatements<'conn> {
@@ -969,6 +1003,14 @@ impl<'conn> PreparedStatements<'conn> {
             del_volume: conn.prepare(
                 "DELETE FROM mabox_volumes WHERE tenant = ?1 AND volume_id = ?2",
             )?,
+            put_api_key: conn.prepare(
+                "INSERT INTO mabox_api_keys (key_id, tenant, payload_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key_id) DO UPDATE SET
+                   tenant = excluded.tenant,
+                   payload_json = excluded.payload_json",
+            )?,
+            del_api_key: conn.prepare("DELETE FROM mabox_api_keys WHERE key_id = ?1")?,
         })
     }
 
@@ -1191,6 +1233,17 @@ impl<'conn> PreparedStatements<'conn> {
             }
             SqliteOp::DeleteVolume { tenant, volume_id } => {
                 self.del_volume.execute(params![tenant, volume_id])?;
+            }
+            SqliteOp::PutApiKey {
+                key_id,
+                tenant,
+                payload_json,
+            } => {
+                self.put_api_key
+                    .execute(params![key_id, tenant, payload_json])?;
+            }
+            SqliteOp::DeleteApiKey { key_id } => {
+                self.del_api_key.execute(params![key_id])?;
             }
         }
         Ok(())
@@ -1830,6 +1883,40 @@ impl SqliteStore {
         event: &VolumeSyncEvent,
     ) -> Result<Option<VolumeRecord>, ControlError> {
         self.inner.apply_volume_event(event)
+    }
+
+    /// Creates a new scoped API key record (hash-only) in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, duplicate `key_id`, or SQLite failure.
+    pub fn create_api_key(&self, record: &ApiKeyRecord) -> Result<ApiKeyRecord, ControlError> {
+        self.inner.create_api_key(record)
+    }
+
+    /// Looks up one API key record by `key_id`.
+    #[must_use]
+    pub fn get_api_key(&self, key_id: &str) -> Option<ApiKeyRecord> {
+        self.inner.get_api_key(key_id)
+    }
+
+    /// Lists API key records, optionally filtered by `tenant`.
+    #[must_use]
+    pub fn list_api_keys(&self, tenant: Option<&str>) -> Vec<ApiKeyRecord> {
+        self.inner.list_api_keys(tenant)
+    }
+
+    /// Revokes and removes a persisted API key record by `key_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or SQLite failure.
+    pub fn revoke_api_key(
+        &self,
+        key_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<Option<ApiKeyRecord>, ControlError> {
+        self.inner.revoke_api_key(key_id, now_unix_ms)
     }
 
     /// Persists or updates a dynamic template record.

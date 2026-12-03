@@ -18,10 +18,10 @@ use mabox_control::{
     CheckpointDeleteEvent, CheckpointRef, CheckpointStatus, ControlError, ControlRepository,
     ControlStoreRepository, CreateRequest, DesiredState, ExecRequest, FileStore, GoldenSnapshotRef,
     IdempotencyKey, LsmStore, MemoryStore, MountKind, MountSpec, NetworkAction, NetworkPolicy,
-    NodeCommandKind, NodeEvent, NodeExecResult, NodeId, OperationKind, OperationPhase, SandboxKey,
-    SandboxPolicy, SandboxStateWire, SqliteStore, TemplateBuildEvent, TemplateOciMetadata,
-    TemplateRecord, TemplateSpec, TemplateStatus, VolumeAttachment, VolumeRecord, VolumeStatus,
-    VolumeSyncEvent,
+    NodeCommandKind, NodeEvent, NodeExecResult, NodeId, OperationKind, OperationPhase, Role,
+    SandboxKey, SandboxPolicy, SandboxStateWire, SqliteStore, TemplateBuildEvent,
+    TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus, VolumeAttachment,
+    VolumeRecord, VolumeStatus, VolumeSyncEvent, generate_api_key,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde_json::json;
@@ -1134,6 +1134,89 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
     assert!(
         vol_audits.iter().any(|e| e.action == "volume.deleted"),
         "[{backend}] finalized volume delete must append volume.deleted audit event"
+    );
+
+    // 11. Multi-tenant scoped API keys CRUD, duplicate rejection, tenant filtering,
+    // revocation, and audit trail parity across all repositories.
+    let (key_acme, _tok_acme) = generate_api_key(
+        "tck-key-acme",
+        "tenant-tck",
+        Role::Tenant,
+        "TCK tenant key".to_owned(),
+        10_000,
+        Some(99_999_999),
+    )
+    .expect("generate acme key");
+    let (key_beta, _tok_beta) = generate_api_key(
+        "tck-key-beta",
+        "tenant-beta",
+        Role::Builder,
+        "TCK builder key".to_owned(),
+        10_050,
+        None,
+    )
+    .expect("generate beta key");
+
+    let saved_acme = repo
+        .create_api_key(&key_acme)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] create_api_key acme: {e}"));
+    assert_eq!(saved_acme.key_id, "tck-key-acme");
+    assert_eq!(saved_acme.role, Role::Tenant);
+    assert!(!saved_acme.revoked);
+
+    // Duplicate key_id must fail closed.
+    assert!(
+        repo.create_api_key(&key_acme).await.is_err(),
+        "[{backend}] duplicate API key_id must be rejected"
+    );
+
+    repo.create_api_key(&key_beta)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] create_api_key beta: {e}"));
+
+    let fetched_acme = repo
+        .get_api_key("tck-key-acme")
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] get_api_key: {e}"))
+        .expect("acme key exists");
+    assert_eq!(fetched_acme.key_hash, key_acme.key_hash);
+
+    let acme_only = repo
+        .list_api_keys(Some("tenant-tck"))
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] list_api_keys filtered: {e}"));
+    assert_eq!(acme_only.len(), 1);
+    assert_eq!(acme_only[0].key_id, "tck-key-acme");
+
+    let all_keys = repo
+        .list_api_keys(None)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] list_api_keys all: {e}"));
+    assert_eq!(all_keys.len(), 2);
+
+    let revoked = repo
+        .revoke_api_key("tck-key-acme", 10_200)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] revoke_api_key: {e}"))
+        .expect("revoked key");
+    assert!(revoked.revoked);
+    assert!(
+        repo.get_api_key("tck-key-acme")
+            .await
+            .expect("get after revoke")
+            .is_none(),
+        "[{backend}] revoked key must be removed from active store"
+    );
+
+    let key_audits = repo.audit_events().await.expect("key audits");
+    assert!(
+        key_audits.iter().any(|e| e.action == "api_key.created"),
+        "[{backend}] create_api_key must append api_key.created audit event"
+    );
+    assert!(
+        key_audits.iter().any(|e| e.action == "api_key.revoked"),
+        "[{backend}] revoke_api_key must append api_key.revoked audit event"
     );
 }
 

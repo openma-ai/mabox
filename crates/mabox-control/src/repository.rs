@@ -25,8 +25,8 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    AuditEvent, CheckpointDeleteEvent, CheckpointRecord, ControlError, ControlPlane, ControlState,
-    ControlStore, CreateRequest, DefragConfig, DefragExecutionReport, DesiredState,
+    ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointRecord, ControlError, ControlPlane,
+    ControlState, ControlStore, CreateRequest, DefragConfig, DefragExecutionReport, DesiredState,
     ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LsmDurability, LsmStore,
     NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
     NodeExecDispatch, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeTemplateBuildDispatch,
@@ -492,6 +492,31 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         &'a self,
         event: &'a VolumeSyncEvent,
     ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>>;
+
+    /// Persists a new scoped API key record (hash-only).
+    fn create_api_key<'a>(
+        &'a self,
+        record: &'a ApiKeyRecord,
+    ) -> RepoFuture<'a, Result<ApiKeyRecord, ControlError>>;
+
+    /// Looks up one API key record by `key_id`.
+    fn get_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>>;
+
+    /// Lists persisted API key records, optionally filtered by `tenant`.
+    fn list_api_keys<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<ApiKeyRecord>, ControlError>>;
+
+    /// Revokes and removes a persisted API key record by `key_id`.
+    fn revoke_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,6 +1038,35 @@ impl ControlRepository for NormalizedPostgresStore {
         event: &'a VolumeSyncEvent,
     ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
         Box::pin(self.apply_volume_event_async(event))
+    }
+
+    fn create_api_key<'a>(
+        &'a self,
+        record: &'a ApiKeyRecord,
+    ) -> RepoFuture<'a, Result<ApiKeyRecord, ControlError>> {
+        Box::pin(self.create_api_key_async(record))
+    }
+
+    fn get_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        Box::pin(self.get_api_key_async(key_id))
+    }
+
+    fn list_api_keys<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<ApiKeyRecord>, ControlError>> {
+        Box::pin(self.list_api_keys_async(tenant))
+    }
+
+    fn revoke_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        Box::pin(self.revoke_api_key_async(key_id, now_unix_ms))
     }
 }
 
@@ -1937,6 +1991,49 @@ impl ControlRepository for LsmStore {
             store.apply_volume_event(&event)
         }))
     }
+
+    fn create_api_key<'a>(
+        &'a self,
+        record: &'a ApiKeyRecord,
+    ) -> RepoFuture<'a, Result<ApiKeyRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_api_key(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_api_key(&record)
+        }))
+    }
+
+    fn get_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_api_key(key_id))))
+    }
+
+    fn list_api_keys<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<ApiKeyRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_api_keys(tenant))))
+    }
+
+    fn revoke_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.revoke_api_key(key_id, now_unix_ms)));
+        }
+        let store = self.clone();
+        let key_id = key_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.revoke_api_key(&key_id, now_unix_ms)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2832,6 +2929,49 @@ impl ControlRepository for SqliteStore {
             store.apply_volume_event(&event)
         }))
     }
+
+    fn create_api_key<'a>(
+        &'a self,
+        record: &'a ApiKeyRecord,
+    ) -> RepoFuture<'a, Result<ApiKeyRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_api_key(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_api_key(&record)
+        }))
+    }
+
+    fn get_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_api_key(key_id))))
+    }
+
+    fn list_api_keys<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<ApiKeyRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_api_keys(tenant))))
+    }
+
+    fn revoke_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.revoke_api_key(key_id, now_unix_ms)));
+        }
+        let store = self.clone();
+        let key_id = key_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.revoke_api_key(&key_id, now_unix_ms)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3118,6 +3258,23 @@ enum ActorRequest {
     ApplyVolumeEvent(
         Box<VolumeSyncEvent>,
         oneshot::Sender<Result<Option<VolumeRecord>, ControlError>>,
+    ),
+    CreateApiKey(
+        Box<ApiKeyRecord>,
+        oneshot::Sender<Result<ApiKeyRecord, ControlError>>,
+    ),
+    GetApiKey(
+        String,
+        oneshot::Sender<Result<Option<ApiKeyRecord>, ControlError>>,
+    ),
+    ListApiKeys(
+        Option<String>,
+        oneshot::Sender<Result<Vec<ApiKeyRecord>, ControlError>>,
+    ),
+    RevokeApiKey(
+        String,
+        u64,
+        oneshot::Sender<Result<Option<ApiKeyRecord>, ControlError>>,
     ),
 }
 
@@ -3493,6 +3650,18 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::ApplyVolumeEvent(event, reply) => {
             let _ = reply.send(plane.apply_volume_event(&event));
+        }
+        ActorRequest::CreateApiKey(record, reply) => {
+            let _ = reply.send(plane.create_api_key(*record));
+        }
+        ActorRequest::GetApiKey(key_id, reply) => {
+            let _ = reply.send(plane.get_api_key(&key_id));
+        }
+        ActorRequest::ListApiKeys(tenant, reply) => {
+            let _ = reply.send(plane.list_api_keys(tenant.as_deref()));
+        }
+        ActorRequest::RevokeApiKey(key_id, now_unix_ms, reply) => {
+            let _ = reply.send(plane.revoke_api_key(&key_id, now_unix_ms));
         }
     }
 }
@@ -4170,5 +4339,40 @@ impl ControlRepository for ControlStoreRepository {
     ) -> RepoFuture<'a, Result<Option<VolumeRecord>, ControlError>> {
         let event = Box::new(event.clone());
         Box::pin(self.call_ctrl(move |reply| ActorRequest::ApplyVolumeEvent(event, reply)))
+    }
+
+    fn create_api_key<'a>(
+        &'a self,
+        record: &'a ApiKeyRecord,
+    ) -> RepoFuture<'a, Result<ApiKeyRecord, ControlError>> {
+        let record = Box::new(record.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::CreateApiKey(record, reply)))
+    }
+
+    fn get_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        let key_id = key_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetApiKey(key_id, reply)))
+    }
+
+    fn list_api_keys<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<ApiKeyRecord>, ControlError>> {
+        let tenant = tenant.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListApiKeys(tenant, reply)))
+    }
+
+    fn revoke_api_key<'a>(
+        &'a self,
+        key_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
+        let key_id = key_id.to_owned();
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::RevokeApiKey(key_id, now_unix_ms, reply)),
+        )
     }
 }

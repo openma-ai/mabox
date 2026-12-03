@@ -1831,10 +1831,14 @@ dependencies = [
  "postgres-openssl",
  "rmp-serde",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]

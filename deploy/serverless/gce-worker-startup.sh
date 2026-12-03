@@ -271,6 +271,7 @@ main() {
     local node_pool edge_tunnel_addrs edge_tunnel_secret_name edge_tunnel_secret
     local cpu_overcommit_ratio memory_overcommit_ratio memory_reserve_mib
     local memory_max_util_pct balloon_reclaim_pct gcp_preemption_probe
+    local hot_cache_mib warm_cache_mib
     control_endpoint="$(gce_attr "mabox-control-endpoint")"
     gcs_bucket="$(gce_attr "mabox-gcs-bucket")"
     gcs_region="$(gce_attr "mabox-gcs-region" "${region:-us-central1}")"
@@ -290,6 +291,8 @@ main() {
     memory_max_util_pct="$(gce_attr "mabox-memory-max-utilization-pct" "85")"
     balloon_reclaim_pct="$(gce_attr "mabox-balloon-reclaim-threshold-pct" "75")"
     gcp_preemption_probe="$(gce_attr "mabox-gcp-preemption-probe" "true")"
+    hot_cache_mib="$(gce_attr "mabox-hot-cache-mib" "2048")"
+    warm_cache_mib="$(gce_attr "mabox-warm-cache-mib" "16384")"
 
     [[ -n "$control_endpoint" ]] || die "instance metadata 'mabox-control-endpoint' is required"
     [[ -n "$gcs_bucket" ]] || die "instance metadata 'mabox-gcs-bucket' is required"
@@ -368,6 +371,8 @@ main() {
         printf 'MABOX_INCREMENTAL_SNAPSHOTS=true\n'
         printf 'MABOX_EVICT_ON_PAUSE=true\n'
         printf 'MABOX_MAX_MEMORY_LAYERS=8\n'
+        printf 'MABOX_HOT_CACHE_MIB=%s\n' "$hot_cache_mib"
+        printf 'MABOX_WARM_CACHE_MIB=%s\n' "$warm_cache_mib"
         printf 'MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES=4096\n'
         printf 'MABOX_CONTROL_IDLE_POLL_MAX_MS=5000\n'
         printf 'MABOX_CONTROL_LONG_POLL_MS=25000\n'

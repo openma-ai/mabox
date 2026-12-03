@@ -31,8 +31,9 @@ use mabox_proxy::{
 };
 use mabox_storage::{
     ArtifactBackend, BlobRef, CheckpointManifest, DEFAULT_MAX_MEMORY_LAYERS,
-    DEFAULT_REMOTE_PREFETCH_CHUNKS, Digest, LayerStore, LazyMemoryStatsSnapshot, MemoryReadKind,
-    MemorySnapshotView, StorageError, disk_delta_stats, format_cas_ref, parse_cas_ref,
+    DEFAULT_REMOTE_PREFETCH_CHUNKS, Digest, LayerStore, LayerStoreConfig, LazyMemoryStatsSnapshot,
+    MemoryReadKind, MemorySnapshotView, StorageError, disk_delta_stats, format_cas_ref,
+    parse_cas_ref,
 };
 use mabox_uffd::{
     DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer, UffdServerConfig,
@@ -1133,6 +1134,40 @@ pub struct FirecrackerRuntimeConfig {
     pub overcommit: OvercommitConfig,
     /// Workload-aware microVM trimming profile catalog.
     pub profiles: ProfileCatalog,
+    /// Node-local CAS hot/warm cache capacities and GC grace policy.
+    pub storage_config: LayerStoreConfig,
+}
+
+/// Resolves [`LayerStoreConfig`] from optional `MABOX_HOT_CACHE_MIB` and
+/// `MABOX_WARM_CACHE_MIB` environment variables (falling back to
+/// [`LayerStoreConfig::default`] when unset or invalid).
+#[must_use]
+pub fn layer_store_config_from_env() -> LayerStoreConfig {
+    parse_layer_store_config(
+        std::env::var("MABOX_HOT_CACHE_MIB").ok().as_deref(),
+        std::env::var("MABOX_WARM_CACHE_MIB").ok().as_deref(),
+    )
+}
+
+/// Parses optional hot/warm cache capacity overrides in MiB into a
+/// [`LayerStoreConfig`].
+#[must_use]
+pub fn parse_layer_store_config(hot_mib: Option<&str>, warm_mib: Option<&str>) -> LayerStoreConfig {
+    const MIB: u64 = 1024 * 1024;
+    let mut cfg = LayerStoreConfig::default();
+    if let Some(mib) = hot_mib
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+    {
+        cfg.hot_cache_capacity_bytes = mib.saturating_mul(MIB);
+    }
+    if let Some(mib) = warm_mib
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+    {
+        cfg.warm_cache_capacity_bytes = mib.saturating_mul(MIB);
+    }
+    cfg
 }
 
 impl fmt::Debug for FirecrackerRuntimeConfig {
@@ -1165,6 +1200,7 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("proxy_dns_overrides", &self.proxy_dns_overrides)
             .field("overcommit", &self.overcommit)
             .field("profiles", &self.profiles)
+            .field("storage_config", &self.storage_config)
             .finish()
     }
 }
@@ -1198,6 +1234,7 @@ impl FirecrackerRuntimeConfig {
             proxy_dns_overrides: BTreeMap::new(),
             overcommit: OvercommitConfig::default(),
             profiles: ProfileCatalog::builtin(),
+            storage_config: LayerStoreConfig::default(),
         }
     }
 }
@@ -1366,10 +1403,13 @@ impl FirecrackerRuntime {
     /// Creates an empty Firecracker runtime backend.
     #[must_use]
     pub fn new(config: FirecrackerRuntimeConfig) -> Self {
-        let storage = LayerStore::new(config.state_dir.join("storage"))
-            .with_max_memory_layers(config.max_memory_layers)
-            .with_chunked_lazy_memory(config.chunked_lazy_memory)
-            .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
+        let storage = LayerStore::with_config(
+            config.state_dir.join("storage"),
+            config.storage_config.clone(),
+        )
+        .with_max_memory_layers(config.max_memory_layers)
+        .with_chunked_lazy_memory(config.chunked_lazy_memory)
+        .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
         Self {
             storage,
             config,
@@ -1390,14 +1430,11 @@ impl FirecrackerRuntime {
         backend: Arc<dyn ArtifactBackend>,
     ) -> Self {
         let storage_root = config.state_dir.join("storage");
-        let storage = LayerStore::with_backend(
-            storage_root,
-            mabox_storage::LayerStoreConfig::default(),
-            backend,
-        )
-        .with_max_memory_layers(config.max_memory_layers)
-        .with_chunked_lazy_memory(config.chunked_lazy_memory)
-        .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
+        let storage =
+            LayerStore::with_backend(storage_root, config.storage_config.clone(), backend)
+                .with_max_memory_layers(config.max_memory_layers)
+                .with_chunked_lazy_memory(config.chunked_lazy_memory)
+                .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
         Self {
             storage,
             config,
@@ -2262,6 +2299,25 @@ impl FirecrackerRuntime {
         settings
     }
 
+    fn golden_snapshot_satisfies_disk_mib(
+        &self,
+        golden: &GoldenSnapshotRef,
+        requested_mib: u32,
+    ) -> bool {
+        let requested_bytes = u64::from(requested_mib).saturating_mul(1024 * 1024);
+        let Ok(manifest) = self
+            .storage
+            .load_checkpoint(&golden.source_sandbox, &golden.checkpoint_id)
+        else {
+            return false;
+        };
+        let golden_bytes = manifest
+            .writable_delta
+            .as_ref()
+            .map_or(manifest.writable_layer.bytes, |delta| delta.logical_bytes);
+        golden_bytes >= requested_bytes
+    }
+
     fn resolve_vm_settings(&self, policy: &SandboxPolicy) -> EffectiveVmSettings {
         self.resolve_vm_settings_for_spec(policy, None)
     }
@@ -2843,9 +2899,13 @@ impl RuntimeControl for FirecrackerRuntime {
         }
         self.check_overcommit_admission(Some(spec), detect_host_memory())?;
         let mut settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
-        let golden_compatible =
-            policy.disk_size_mib.is_none() && policy.mounts.is_empty() && policy.vaults.is_empty();
-        if golden_compatible && let Some(golden) = &settings.golden_snapshot {
+        let mounts_and_vaults_ok = policy.mounts.is_empty() && policy.vaults.is_empty();
+        if mounts_and_vaults_ok
+            && let Some(golden) = &settings.golden_snapshot
+            && policy.disk_size_mib.is_none_or(|requested_mib| {
+                self.golden_snapshot_satisfies_disk_mib(golden, requested_mib)
+            })
+        {
             let golden_ref = CheckpointRef::from_source(
                 golden.source_sandbox.clone(),
                 golden.checkpoint_id.clone(),
@@ -7159,6 +7219,78 @@ mod tests {
         assert!(runtime.storage().verify(&base_blob.digest).is_ok());
         assert!(runtime.storage().verify(&m2.memory.digest).is_ok());
         assert!(runtime.storage().verify(&m1.memory.digest).is_err());
+
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn layer_store_cache_env_parser_and_golden_disk_size_compatibility() {
+        let defaults = super::parse_layer_store_config(None, None);
+        assert_eq!(defaults, mabox_storage::LayerStoreConfig::default());
+
+        let custom = super::parse_layer_store_config(Some("2048"), Some("16384"));
+        assert_eq!(custom.hot_cache_capacity_bytes, 2048 * 1024 * 1024);
+        assert_eq!(custom.warm_cache_capacity_bytes, 16384 * 1024 * 1024);
+
+        let invalid = super::parse_layer_store_config(Some("0"), Some("not-a-num"));
+        assert_eq!(invalid, mabox_storage::LayerStoreConfig::default());
+
+        // Verify Golden Snapshot disk_size_mib compatibility check: a 2 MiB golden
+        // rootfs satisfies <= 2 MiB requests and falls back to cold boot for 4 MiB.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mabox-fc-golden-disk-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let kernel = root.join("vmlinux");
+        let rootfs = root.join("rootfs.ext4");
+        let fc_bin = root.join("firecracker");
+        let vmstate = root.join("vmstate.bin");
+        let mem = root.join("mem.bin");
+        std::fs::write(&kernel, b"kernel").expect("kernel");
+        std::fs::write(&rootfs, vec![0u8; 2 * 1024 * 1024]).expect("2 MiB rootfs");
+        std::fs::write(&fc_bin, b"fc").expect("fc");
+        std::fs::write(&vmstate, b"vmstate").expect("vmstate");
+        std::fs::write(&mem, b"mem").expect("mem");
+
+        let mut cfg = super::FirecrackerRuntimeConfig::new(&fc_bin, &kernel, &root);
+        cfg.storage_config = custom;
+        let runtime = FirecrackerRuntime::new(cfg);
+
+        let base_blob = runtime
+            .storage()
+            .put_file(&rootfs)
+            .expect("put 2 MiB base rootfs");
+        runtime
+            .storage()
+            .commit_checkpoint(
+                "tmpl-sized-v1",
+                "golden-v1",
+                &base_blob.digest,
+                &rootfs,
+                &vmstate,
+                &mem,
+            )
+            .expect("commit golden");
+
+        let golden = mabox_control::GoldenSnapshotRef {
+            source_sandbox: "tmpl-sized-v1".to_owned(),
+            checkpoint_id: "golden-v1".to_owned(),
+        };
+        assert!(runtime.golden_snapshot_satisfies_disk_mib(&golden, 1));
+        assert!(runtime.golden_snapshot_satisfies_disk_mib(&golden, 2));
+        assert!(!runtime.golden_snapshot_satisfies_disk_mib(&golden, 4));
+        assert!(!runtime.golden_snapshot_satisfies_disk_mib(
+            &mabox_control::GoldenSnapshotRef {
+                source_sandbox: "missing".to_owned(),
+                checkpoint_id: "v1".to_owned(),
+            },
+            1
+        ));
 
         std::fs::remove_dir_all(root).expect("cleanup");
     }

@@ -14,7 +14,10 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::fs;
 use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -55,6 +58,7 @@ pub struct WorkerPollRequest {
     pub host_memory_used_pct: u8,
     pub preempting: bool,
     pub active_ingress_sandboxes: Vec<String>,
+    pub cached_artifacts: Vec<String>,
     pub now_unix_ms: u64,
     pub restarted: bool,
     pub wait_ms: Option<u64>,
@@ -195,6 +199,7 @@ struct WorkerShared<T> {
     exec_sem: Arc<Semaphore>,
     in_flight: Arc<StdMutex<HashSet<String>>>,
     op_done_notify: Arc<Notify>,
+    cache_scan_dirty: Arc<AtomicBool>,
     profiles: ProfileCatalog,
     cloud_only: bool,
     cloud_artifact_rootfs: String,
@@ -214,6 +219,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
             exec_sem: Arc::clone(&self.exec_sem),
             in_flight: Arc::clone(&self.in_flight),
             op_done_notify: Arc::clone(&self.op_done_notify),
+            cache_scan_dirty: Arc::clone(&self.cache_scan_dirty),
             profiles: self.profiles.clone(),
             cloud_only: self.cloud_only,
             cloud_artifact_rootfs: self.cloud_artifact_rootfs.clone(),
@@ -319,6 +325,57 @@ pub fn worker_shard_index(sandbox_id: &str, shard_count: usize) -> usize {
     usize::try_from(hash % u64::try_from(shard_count).unwrap_or(1)).unwrap_or(0)
 }
 
+#[derive(Clone, Debug, Default)]
+struct CachedArtifactScanner {
+    storage_root: Option<PathBuf>,
+    vz_checkpoints_root: Option<PathBuf>,
+}
+
+impl CachedArtifactScanner {
+    fn is_enabled(&self) -> bool {
+        self.storage_root.is_some() || self.vz_checkpoints_root.is_some()
+    }
+
+    fn scan(&self) -> Vec<String> {
+        let mut keys = self.storage_root.as_deref().map_or_else(Vec::new, |root| {
+            mabox_storage::scan_cached_affinity_keys(
+                root,
+                mabox_storage::DEFAULT_CACHED_ARTIFACT_LIMIT,
+            )
+        });
+        if let Some(vz_root) = self.vz_checkpoints_root.as_deref()
+            && let Ok(owners) = fs::read_dir(vz_root)
+        {
+            for owner_entry in owners.flatten() {
+                let owner_dir = owner_entry.path();
+                if !owner_dir.is_dir() {
+                    continue;
+                }
+                let Some(owner_name) = owner_entry.file_name().to_str().map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                let Ok(cps) = fs::read_dir(&owner_dir) else {
+                    continue;
+                };
+                for cp_entry in cps.flatten() {
+                    let cp_dir = cp_entry.path();
+                    if !cp_dir.join("checkpoint.json").is_file() {
+                        continue;
+                    }
+                    if let Some(cp_name) = cp_entry.file_name().to_str() {
+                        keys.push(mabox_control::format_checkpoint_affinity_key(
+                            &owner_name,
+                            cp_name,
+                        ));
+                    }
+                }
+            }
+        }
+        mabox_control::normalize_cached_artifacts(keys)
+    }
+}
+
 /// Runs the unified sharded node worker loop until `shutdown_rx` becomes `true`,
 /// then gracefully drains all active sandboxes across all shards in parallel.
 #[allow(clippy::too_many_lines)]
@@ -329,6 +386,16 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     mut shutdown_rx: watch::Receiver<bool>,
     mut ready_tx: Option<oneshot::Sender<()>>,
 ) -> WorkerDrainReport {
+    let artifact_scanner = if let Some(first_shard) = shards.first() {
+        let guard = first_shard.lock().await;
+        CachedArtifactScanner {
+            storage_root: guard.agent().runtime().storage_root(),
+            vz_checkpoints_root: guard.agent().runtime().vz_checkpoints_root(),
+        }
+    } else {
+        CachedArtifactScanner::default()
+    };
+
     let shared = WorkerShared {
         node_id: config.node_id.clone(),
         transport: transport.clone(),
@@ -337,6 +404,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         exec_sem: Arc::new(Semaphore::new(config.exec_concurrency.max(1))),
         in_flight: Arc::new(StdMutex::new(HashSet::new())),
         op_done_notify: Arc::new(Notify::new()),
+        cache_scan_dirty: Arc::new(AtomicBool::new(true)),
         profiles: config.profiles.clone(),
         cloud_only: config.cloud_only,
         cloud_artifact_rootfs: config.cloud_artifact_rootfs.clone(),
@@ -362,6 +430,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         compute_worker_advertised_capacity(&config, initial_mem);
     let (mut advertised_physical_cpu, mut advertised_physical_memory_mib) =
         compute_worker_physical_capacity(&config, initial_mem);
+    let mut cached_artifacts: Vec<String> = Vec::new();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -370,6 +439,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
 
         if last_pressure_check.elapsed() >= PRESSURE_CHECK_INTERVAL {
             last_pressure_check = Instant::now();
+            shared.cache_scan_dirty.store(true, Ordering::Release);
             let host_mem = detect_local_host_memory_info();
             host_memory_used_pct = host_mem.as_ref().map_or(0, HostMemoryInfo::used_pct);
             if let Some(mem) = host_mem
@@ -415,6 +485,14 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                     }
                 })
                 .await;
+                shared.cache_scan_dirty.store(true, Ordering::Release);
+            }
+        }
+
+        if artifact_scanner.is_enabled() && shared.cache_scan_dirty.swap(false, Ordering::AcqRel) {
+            let scanner = artifact_scanner.clone();
+            if let Ok(scanned) = tokio::task::spawn_blocking(move || scanner.scan()).await {
+                cached_artifacts = scanned;
             }
         }
 
@@ -444,6 +522,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             host_memory_used_pct,
             preempting,
             active_ingress_sandboxes,
+            cached_artifacts: cached_artifacts.clone(),
             now_unix_ms: unix_now_ms(),
             restarted,
             wait_ms,
@@ -807,6 +886,7 @@ async fn execute_checkpoint_delete_dispatch<T: ControlTransport>(
     if let Ok(mut guard) = ctx.in_flight.lock() {
         guard.remove(&op_id);
     }
+    ctx.cache_scan_dirty.store(true, Ordering::Release);
     ctx.op_done_notify.notify_one();
 }
 
@@ -906,6 +986,7 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
     if let Ok(mut guard) = ctx.in_flight.lock() {
         guard.remove(&op_id);
     }
+    ctx.cache_scan_dirty.store(true, Ordering::Release);
     ctx.op_done_notify.notify_one();
 }
 
@@ -1054,6 +1135,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     if let Ok(mut guard) = ctx.in_flight.lock() {
         guard.remove(&op_id);
     }
+    ctx.cache_scan_dirty.store(true, Ordering::Release);
     ctx.op_done_notify.notify_one();
 }
 
@@ -1823,5 +1905,38 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let drain = worker_handle.await.expect("worker stopped cleanly");
         assert_eq!(drain.failed, 0);
+    }
+
+    #[test]
+    fn cached_artifact_scanner_combines_layer_store_and_vz_checkpoints() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "mabox-worker-scanner-{}-{stamp}",
+            std::process::id()
+        ));
+        let storage_root = root.join("storage");
+        let vz_root = root.join("checkpoints");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+
+        let store = mabox_storage::LayerStore::new(&storage_root);
+        let base_file = root.join("rootfs.ext4");
+        std::fs::write(&base_file, vec![0x42u8; 32 * 1024]).expect("write rootfs");
+        let blob = store.put_file(&base_file).expect("put base");
+
+        let vz_cp_dir = vz_root.join("tmpl-vz-v1").join("golden-v1");
+        std::fs::create_dir_all(&vz_cp_dir).expect("mkdir vz cp");
+        std::fs::write(vz_cp_dir.join("checkpoint.json"), b"{}").expect("write checkpoint.json");
+
+        let scanner = super::CachedArtifactScanner {
+            storage_root: Some(storage_root),
+            vz_checkpoints_root: Some(vz_root),
+        };
+        let keys = scanner.scan();
+        assert!(keys.contains(&format!("cas:{}", blob.digest.as_str())));
+        assert!(keys.contains(&"cp:tmpl-vz-v1/golden-v1".to_owned()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

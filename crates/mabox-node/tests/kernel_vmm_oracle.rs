@@ -5129,7 +5129,11 @@ fn oracle_16_async_volume_sync_and_physical_core_pinning() {
     let mut config = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, root.join("state"));
     config.uffd_lazy_memory = false;
     config.profiles = catalog;
-    let mut runtime = FirecrackerRuntime::new(config).with_cpu_topology(topology);
+    // Disable OS sched_setaffinity(2) in this synthetic 8-core test so it runs
+    // deterministically on smaller Linux CI runners (e.g. 4-CPU GitHub runners).
+    let mut runtime = FirecrackerRuntime::new(config)
+        .with_cpu_topology(topology)
+        .with_os_cpu_affinity(false);
     assert_eq!(runtime.free_physical_cores(), 8);
 
     let vol_dir = root.join("state/storage/volumes");

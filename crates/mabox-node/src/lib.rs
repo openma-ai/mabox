@@ -1472,6 +1472,7 @@ pub struct FirecrackerRuntime {
     rootfs_cache: LockFreeMap<RootfsFingerprint, BlobRef>,
     tap_allocator: TapSlotAllocator,
     cpu_allocator: PhysicalCoreAllocator,
+    apply_os_cpu_affinity: bool,
 }
 
 impl FirecrackerRuntime {
@@ -1500,6 +1501,7 @@ impl FirecrackerRuntime {
             rootfs_cache: LockFreeMap::new(),
             tap_allocator,
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
+            apply_os_cpu_affinity: true,
         }
     }
 
@@ -1532,6 +1534,7 @@ impl FirecrackerRuntime {
             rootfs_cache: LockFreeMap::new(),
             tap_allocator,
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
+            apply_os_cpu_affinity: true,
         }
     }
 
@@ -1540,6 +1543,15 @@ impl FirecrackerRuntime {
     #[must_use]
     pub fn with_cpu_topology(mut self, topology: HostCpuTopology) -> Self {
         self.cpu_allocator = PhysicalCoreAllocator::new(topology);
+        self
+    }
+
+    /// Controls whether `pin_physical_cores` invokes OS `sched_setaffinity(2)`
+    /// on the launched Firecracker child process (defaults to `true`; set to
+    /// `false` in tests using synthetic host topologies larger than the runner).
+    #[must_use]
+    pub fn with_os_cpu_affinity(mut self, apply: bool) -> Self {
+        self.apply_os_cpu_affinity = apply;
         self
     }
 
@@ -2228,7 +2240,9 @@ impl FirecrackerRuntime {
             );
             return None;
         };
-        if let Err(error) = cpu_pinning::apply_process_cpu_affinity(pid, lease.logical_cpus()) {
+        if self.apply_os_cpu_affinity
+            && let Err(error) = cpu_pinning::apply_process_cpu_affinity(pid, lease.logical_cpus())
+        {
             eprintln!(
                 "mabox cpu pinning warning sandbox_id={} pid={} cpus={:?} error={error}",
                 id.as_str(),

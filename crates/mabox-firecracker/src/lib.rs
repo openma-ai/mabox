@@ -92,6 +92,22 @@ impl FirecrackerClient {
         self.put_json("/machine-config", config)
     }
 
+    /// Configures a guest `virtio-net` network interface before boot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the network interface configuration.
+    pub fn put_network_interface(
+        &self,
+        interface: &NetworkInterface,
+    ) -> Result<(), FirecrackerError> {
+        self.put_json(
+            &format!("/network-interfaces/{}", interface.iface_id),
+            interface,
+        )
+    }
+
     /// Configures the guest vsock device and its host Unix socket.
     ///
     /// # Errors
@@ -313,6 +329,22 @@ impl FirecrackerSession {
         self.put_json("/machine-config", config)
     }
 
+    /// Configures a guest `virtio-net` network interface before boot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the network interface configuration.
+    pub fn put_network_interface(
+        &mut self,
+        interface: &NetworkInterface,
+    ) -> Result<(), FirecrackerError> {
+        self.put_json(
+            &format!("/network-interfaces/{}", interface.iface_id),
+            interface,
+        )
+    }
+
     /// Configures the guest vsock device and its host Unix socket.
     ///
     /// # Errors
@@ -503,6 +535,37 @@ pub struct MachineConfig {
     pub smt: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub track_dirty_pages: Option<bool>,
+}
+
+/// Firecracker token-bucket rate limiter settings (bandwidth in bytes/refill or ops/refill).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct TokenBucket {
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub one_time_burst: Option<u64>,
+    pub refill_time: u64,
+}
+
+/// Optional Firecracker device rate limiter applied to `virtio-net` RX or TX queues.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RateLimiter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bandwidth: Option<TokenBucket>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ops: Option<TokenBucket>,
+}
+
+/// Firecracker `virtio-net` interface configuration (`PUT /network-interfaces/{iface_id}`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct NetworkInterface {
+    pub iface_id: String,
+    pub host_dev_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_mac: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_rate_limiter: Option<RateLimiter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_rate_limiter: Option<RateLimiter>,
 }
 
 /// Firecracker guest vsock configuration.
@@ -1060,7 +1123,10 @@ mod tests {
         SnapshotLoad, VsockOverride, parse_response, render_json_request,
     };
     #[cfg(unix)]
-    use super::{BootSource, Drive, FirecrackerClient, MachineConfig, Vsock};
+    use super::{
+        BootSource, Drive, FirecrackerClient, MachineConfig, NetworkInterface, RateLimiter,
+        TokenBucket, Vsock,
+    };
 
     #[cfg(unix)]
     fn read_test_http_request(reader: &mut BufReader<UnixStream>) -> Option<(String, Vec<u8>)> {
@@ -1604,6 +1670,69 @@ mod tests {
                 "resume_vm": true,
                 "vsock_override": {
                     "uds_path": "/run/mabox/sandbox-42.vsock"
+                }
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_configures_virtio_net_network_interface_over_uds() {
+        let socket_path = unique_socket_path("net-iface");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("socket should bind");
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("client should connect");
+            let mut reader = BufReader::new(stream);
+            let received = read_test_http_request(&mut reader)
+                .expect("network-interfaces request should arrive");
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .expect("response should write");
+            received
+        });
+
+        let iface = NetworkInterface {
+            iface_id: "eth0".to_owned(),
+            host_dev_name: "mbxtap1".to_owned(),
+            guest_mac: Some("06:00:ac:10:00:02".to_owned()),
+            rx_rate_limiter: Some(RateLimiter {
+                bandwidth: Some(TokenBucket {
+                    size: 10 * 1024 * 1024,
+                    one_time_burst: None,
+                    refill_time: 1000,
+                }),
+                ops: None,
+            }),
+            tx_rate_limiter: None,
+        };
+
+        let client = FirecrackerClient::new(&socket_path).with_timeout(Duration::from_secs(2));
+        let mut session = client.session();
+        session
+            .put_network_interface(&iface)
+            .expect("put_network_interface should succeed");
+        drop(session);
+
+        let (request_line, body) = server.join().expect("server should exit");
+        let _ = std::fs::remove_file(&socket_path);
+
+        assert!(request_line.starts_with("PUT /network-interfaces/eth0 HTTP/1.1"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body).expect("network interface body JSON");
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "iface_id": "eth0",
+                "host_dev_name": "mbxtap1",
+                "guest_mac": "06:00:ac:10:00:02",
+                "rx_rate_limiter": {
+                    "bandwidth": {
+                        "size": 10 * 1024 * 1024,
+                        "refill_time": 1000
+                    }
                 }
             })
         );

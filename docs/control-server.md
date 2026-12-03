@@ -314,6 +314,38 @@ multi-resource tenant quotas, and native `rustls` TLS/mTLS:
     `MABOX_TLS_CA_FILE`, `MABOX_TLS_CLIENT_CERT_FILE`, and
     `MABOX_TLS_CLIENT_KEY_FILE`.
 
+## Built-In `virtio-net`/TAP Networking & Native L3 CIDR Firewalling
+
+By default, cloud `FirecrackerRuntime` microVMs run in **air-gapped zero-NIC
+mode** (`network.mode = "airgapped"`, empty `network.rules`), routing HTTP/HTTPS
+egress exclusively through `mabox-proxy` over `virtio-vsock`.
+
+For workloads that require raw TCP/UDP protocols (`git` over SSH, database
+drivers, custom runtimes) or explicit L3 CIDR rules (`network.rules`):
+
+- Enable built-in host TAP + `nftables` networking on Linux workers via
+  `MABOX_TAP_NETWORKING=true` (optional overrides: `MABOX_TAP_SUBNET` default
+  `172.16.0.0/16`, `MABOX_TAP_DNS` default `1.1.1.1,8.8.8.8`,
+  `MABOX_TAP_UPSTREAM_IFACE`, `MABOX_TAP_MTU` default `1500`, `MABOX_TAP_NAT`
+  default `true`, `MABOX_TAP_RX_RATE_MIB_S`, `MABOX_TAP_TX_RATE_MIB_S`).
+- Each TAP-enabled sandbox receives a disjoint `/30` point-to-point subnet,
+  deterministic locally-administered MAC, Firecracker `PUT /network-interfaces/eth0`
+  (with optional token-bucket rate limiters), guest PID 1 `mabox.net=...`
+  autoconfiguration (`eth0`, default route, `/etc/resolv.conf`), and an atomic
+  per-sandbox `nftables` table (`mbx_fw_<slot>`) enforcing:
+  - source-IP anti-spoofing (`ip saddr != <guest_ip> drop`),
+  - host input isolation (`iifname "<tap>" drop`),
+  - anti-SSRF & sibling-sandbox private/metadata IP blocking (RFC1918,
+    `169.254.0.0/16` cloud IMDS, loopback, CGNAT, multicast, IPv6 ULA/link-local)
+    whenever `allow_private_ips == false` (default),
+  - ordered L3 CIDR/protocol/port `Allow`/`Deny` rules for both `Egress` and
+    `Ingress`, plus default verdicts and NAT masquerade.
+- L7 `mabox-proxy` TLS MITM secret injection (`policy.secrets`, `allowed_hosts`,
+  `blocked_hosts`) runs concurrently alongside `virtio-net`/TAP whenever
+  configured, keeping real credentials strictly in host memory.
+- Air-gapped sandboxes (`mode = "airgapped"`, empty `rules`) continue to attach
+  zero guest NICs even when `MABOX_TAP_NETWORKING=true` is enabled on the node.
+
 
 
 

@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
-    MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkPolicy, SandboxPolicy,
-    SecretBinding, TemplateBuildStep, TemplateSpec,
+    MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkDirection, NetworkMode,
+    NetworkPolicy, NetworkRule, SandboxPolicy, SecretBinding, TemplateBuildStep, TemplateSpec,
 };
 use mabox_core::SandboxId;
 use mabox_node::{
@@ -93,6 +93,8 @@ struct CreateFlags {
     renewal_window_ms: u64,
     deny_network: bool,
     allow_private_ips: bool,
+    network_mode: NetworkMode,
+    net_rules: Vec<NetworkRule>,
     allowed_hosts: Vec<String>,
     blocked_hosts: Vec<String>,
     secrets: Vec<SecretBinding>,
@@ -116,6 +118,8 @@ impl Default for CreateFlags {
             renewal_window_ms: 30_000,
             deny_network: false,
             allow_private_ips: false,
+            network_mode: NetworkMode::Airgapped,
+            net_rules: Vec::new(),
             allowed_hosts: Vec::new(),
             blocked_hosts: Vec::new(),
             secrets: Vec::new(),
@@ -139,8 +143,13 @@ impl CreateFlags {
             || !self.allowed_hosts.is_empty()
             || !self.blocked_hosts.is_empty()
             || self.allow_private_ips
+            || self.network_mode != NetworkMode::Airgapped
+            || !self.net_rules.is_empty()
         {
-            let default_egress = if self.deny_network || !self.allowed_hosts.is_empty() {
+            let default_egress = if self.deny_network
+                || !self.allowed_hosts.is_empty()
+                || !self.net_rules.is_empty()
+            {
                 NetworkAction::Deny
             } else {
                 NetworkAction::Allow
@@ -148,10 +157,11 @@ impl CreateFlags {
             NetworkPolicy {
                 default_ingress: NetworkAction::Deny,
                 default_egress,
-                rules: Vec::new(),
+                rules: self.net_rules.clone(),
                 allowed_hosts: self.allowed_hosts.clone(),
                 blocked_hosts: self.blocked_hosts.clone(),
                 allow_private_ips: self.allow_private_ips,
+                mode: self.network_mode,
             }
         } else {
             NetworkPolicy::default()
@@ -2547,6 +2557,19 @@ fn parse_create_flags(
                 flags.allow_private_ips = true;
                 i += 1;
             }
+            "--network-mode" => {
+                let raw = take_value(args, &mut i, "--network-mode")?;
+                flags.network_mode = NetworkMode::parse(&raw).map_err(|e| e.to_string())?;
+            }
+            "--tap-network" => {
+                flags.network_mode = NetworkMode::Tap;
+                i += 1;
+            }
+            "--net-rule" => {
+                let raw = take_value(args, &mut i, "--net-rule")?;
+                flags.net_rules.push(parse_net_rule_flag(&raw)?);
+                flags.network_mode = NetworkMode::Tap;
+            }
             "--allow-host" => {
                 flags
                     .allowed_hosts
@@ -3242,6 +3265,82 @@ struct KeyCreateArgs {
     expires_in_secs: Option<u64>,
 }
 
+fn parse_net_rule_flag(raw: &str) -> Result<NetworkRule, String> {
+    // Format: <egress|ingress>:<allow|deny>:<cidr>[:<proto>[:<port|start-end>]]
+    // IPv6 CIDRs can be bracketed, e.g. egress:allow:[2001:db8::/32]:tcp:443
+    let (dir_str, rest) = raw
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --net-rule {raw:?}; expected <egress|ingress>:<allow|deny>:<cidr>[:<proto>[:<port|start-end>]]"))?;
+    let (action_str, rest) = rest
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --net-rule {raw:?}; expected <egress|ingress>:<allow|deny>:<cidr>[:<proto>[:<port|start-end>]]"))?;
+    let direction = match dir_str.trim().to_ascii_lowercase().as_str() {
+        "egress" | "out" => NetworkDirection::Egress,
+        "ingress" | "in" => NetworkDirection::Ingress,
+        other => {
+            return Err(format!(
+                "invalid --net-rule direction {other:?}; use egress or ingress"
+            ));
+        }
+    };
+    let action = match action_str.trim().to_ascii_lowercase().as_str() {
+        "allow" | "accept" => NetworkAction::Allow,
+        "deny" | "drop" => NetworkAction::Deny,
+        other => {
+            return Err(format!(
+                "invalid --net-rule action {other:?}; use allow or deny"
+            ));
+        }
+    };
+    let (cidr, tail) = if let Some(after_bracket) = rest.strip_prefix('[') {
+        let (ip6_cidr, after) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| format!("unclosed '[' in --net-rule {raw:?}"))?;
+        let remainder = after.strip_prefix(':').unwrap_or(after);
+        (ip6_cidr.trim().to_owned(), remainder)
+    } else {
+        match rest.split_once(':') {
+            Some((cidr_part, remainder)) => (cidr_part.trim().to_owned(), remainder),
+            None => (rest.trim().to_owned(), ""),
+        }
+    };
+    let (protocol, port_start, port_end) = if tail.is_empty() {
+        ("any".to_owned(), 0, 0)
+    } else if let Some((proto_part, port_part)) = tail.split_once(':') {
+        let (start, end) = if port_part.trim().is_empty() {
+            (0, 0)
+        } else if let Some((s, e)) = port_part.split_once('-') {
+            (
+                s.trim()
+                    .parse::<u16>()
+                    .map_err(|err| format!("invalid port start in --net-rule {raw:?}: {err}"))?,
+                e.trim()
+                    .parse::<u16>()
+                    .map_err(|err| format!("invalid port end in --net-rule {raw:?}: {err}"))?,
+            )
+        } else {
+            let single = port_part
+                .trim()
+                .parse::<u16>()
+                .map_err(|err| format!("invalid port in --net-rule {raw:?}: {err}"))?;
+            (single, single)
+        };
+        (proto_part.trim().to_ascii_lowercase(), start, end)
+    } else {
+        (tail.trim().to_ascii_lowercase(), 0, 0)
+    };
+    let rule = NetworkRule {
+        direction,
+        action,
+        cidr,
+        port_start,
+        port_end,
+        protocol,
+    };
+    mabox_control::validate_network_rule(&rule).map_err(|e| e.to_string())?;
+    Ok(rule)
+}
+
 fn parse_key_create_args(
     globals: &mut GlobalOpts,
     args: &[String],
@@ -3627,5 +3726,32 @@ mod tests {
         assert_eq!(parsed.description, "CI template builder");
         assert_eq!(parsed.expires_in_secs, Some(3600));
         assert!(globals.json_output);
+    }
+
+    #[test]
+    fn parses_tap_network_mode_and_l3_cidr_rules() {
+        let mut globals = GlobalOpts::from_env();
+        let args = vec![
+            "--network-mode".to_owned(),
+            "tap".to_owned(),
+            "--net-rule".to_owned(),
+            "egress:allow:140.82.112.0/20:tcp:22".to_owned(),
+            "--net-rule".to_owned(),
+            "ingress:allow:[2001:db8::/32]:tcp:8000-8080".to_owned(),
+            "--net-rule".to_owned(),
+            "egress:deny:169.254.169.254/32".to_owned(),
+        ];
+        let (flags, _) = parse_create_flags(&mut globals, &args, false).expect("parse tap flags");
+        let policy = flags.build_policy();
+        assert_eq!(policy.network.mode, NetworkMode::Tap);
+        assert_eq!(policy.network.default_egress, NetworkAction::Deny);
+        assert_eq!(policy.network.rules.len(), 3);
+        assert_eq!(policy.network.rules[0].cidr, "140.82.112.0/20");
+        assert_eq!(policy.network.rules[0].port_start, 22);
+        assert_eq!(policy.network.rules[1].cidr, "2001:db8::/32");
+        assert_eq!(policy.network.rules[1].port_start, 8000);
+        assert_eq!(policy.network.rules[1].port_end, 8080);
+        assert_eq!(policy.network.rules[2].action, NetworkAction::Deny);
+        assert!(parse_net_rule_flag("egress:allow:bad-cidr:tcp:22").is_err());
     }
 }

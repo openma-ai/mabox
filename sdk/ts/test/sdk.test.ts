@@ -12,7 +12,9 @@ import {
   allowHosts,
   buildPolicyWire,
   denyAllNetwork,
+  netRule,
   normalizeCommand,
+  tapNetwork,
 } from "../src/index.ts";
 
 interface MockSandbox {
@@ -1669,4 +1671,53 @@ test("Issue #8 multi-tenant API keys CRUD and tenant quotas via MaboxClient", as
   } finally {
     await mock.close();
   }
+});
+
+test("Issue #9 TAP/virtio-net policy builders (tapNetwork, netRule) and air-gapped default", () => {
+  const airgapped = buildPolicyWire({
+    network: allowHosts(["api.github.com"]),
+  });
+  assert.equal(airgapped.network?.mode, undefined);
+
+  const wire = buildPolicyWire({
+    network: tapNetwork({
+      rules: [
+        netRule({ cidr: "140.82.112.0/20", protocol: "tcp", port: 22 }),
+        netRule({
+          direction: "Ingress",
+          action: "Allow",
+          cidr: "203.0.113.0/24",
+          protocol: "tcp",
+          portStart: 8000,
+          portEnd: 8080,
+        }),
+      ],
+      allowedHosts: ["api.github.com"],
+    }),
+    secrets: {
+      GITHUB_TOKEN: Secret.fromRef("env://GITHUB_TOKEN", ["api.github.com"]),
+    },
+  });
+  assert.equal(wire.network?.mode, "tap");
+  assert.equal(wire.network?.default_egress, "Deny");
+  assert.equal(wire.network?.default_ingress, "Deny");
+  assert.deepEqual(wire.network?.rules, [
+    {
+      direction: "Egress",
+      action: "Allow",
+      cidr: "140.82.112.0/20",
+      port_start: 22,
+      port_end: 22,
+      protocol: "tcp",
+    },
+    {
+      direction: "Ingress",
+      action: "Allow",
+      cidr: "203.0.113.0/24",
+      port_start: 8000,
+      port_end: 8080,
+      protocol: "tcp",
+    },
+  ]);
+  assert.deepEqual(wire.network?.allowed_hosts, ["api.github.com"]);
 });

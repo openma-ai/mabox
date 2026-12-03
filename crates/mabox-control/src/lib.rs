@@ -621,16 +621,7 @@ impl SandboxPolicy {
             ));
         }
         for rule in &self.network.rules {
-            if rule.cidr.trim().is_empty() {
-                return Err(ControlError::InvalidSpec(
-                    "network rule cidr must not be empty".into(),
-                ));
-            }
-            if rule.port_start > rule.port_end {
-                return Err(ControlError::InvalidSpec(
-                    "network rule port_start must not exceed port_end".into(),
-                ));
-            }
+            validate_network_rule(rule)?;
         }
         for host in &self.network.allowed_hosts {
             validate_host_pattern("network.allowed_hosts", host)?;
@@ -746,6 +737,103 @@ impl Default for AutopausePolicy {
     }
 }
 
+/// Validates a single L3 [`NetworkRule`] (IPv4/IPv6 CIDR syntax, protocol, and port range).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when the CIDR, protocol, or port range is invalid.
+pub fn validate_network_rule(rule: &NetworkRule) -> Result<(), ControlError> {
+    let cidr = rule.cidr.trim();
+    if cidr.is_empty() || cidr.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(ControlError::InvalidSpec(format!(
+            "network rule cidr {cidr:?} must be a valid IPv4/IPv6 CIDR"
+        )));
+    }
+    let (ip_str, prefix_opt) = match cidr.split_once('/') {
+        Some((ip, prefix)) => (ip, Some(prefix)),
+        None => (cidr, None),
+    };
+    let ip: std::net::IpAddr = ip_str.parse().map_err(|_| {
+        ControlError::InvalidSpec(format!(
+            "network rule cidr {cidr:?} contains invalid IP address {ip_str:?}"
+        ))
+    })?;
+    if let Some(prefix_raw) = prefix_opt {
+        let prefix: u8 = prefix_raw.parse().map_err(|_| {
+            ControlError::InvalidSpec(format!(
+                "network rule cidr {cidr:?} contains invalid prefix length {prefix_raw:?}"
+            ))
+        })?;
+        let max_prefix = match ip {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return Err(ControlError::InvalidSpec(format!(
+                "network rule cidr {cidr:?} prefix /{prefix} exceeds /{max_prefix}"
+            )));
+        }
+    }
+    if rule.port_start > rule.port_end {
+        return Err(ControlError::InvalidSpec(
+            "network rule port_start must not exceed port_end".into(),
+        ));
+    }
+    let proto = rule.protocol.trim().to_ascii_lowercase();
+    if !matches!(
+        proto.as_str(),
+        "" | "any" | "all" | "tcp" | "udp" | "icmp" | "icmpv6"
+    ) {
+        return Err(ControlError::InvalidSpec(format!(
+            "unsupported network rule protocol {:?}; use tcp, udp, icmp, icmpv6, or any",
+            rule.protocol
+        )));
+    }
+    if matches!(proto.as_str(), "icmp" | "icmpv6") && (rule.port_start != 0 || rule.port_end != 0) {
+        return Err(ControlError::InvalidSpec(format!(
+            "network rule protocol {proto} does not support port range {}..={}",
+            rule.port_start, rule.port_end
+        )));
+    }
+    Ok(())
+}
+
+/// Guest network transport mode attached to a Firecracker microVM.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    /// Air-gapped zero-NIC mode (default): no guest NIC is attached; HTTP/HTTPS
+    /// egress routes strictly through `mabox-proxy` over `virtio-vsock`.
+    #[default]
+    Airgapped,
+    /// Built-in TAP + `virtio-net` L3 networking with native `nftables` CIDR/port
+    /// firewalling, NAT masquerade, anti-SSRF private-IP blocking, and optional
+    /// concurrent L7 `mabox-proxy` secret injection.
+    Tap,
+}
+
+impl NetworkMode {
+    /// Parses a network mode string (`airgapped` or `tap`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on unrecognized values.
+    pub fn parse(raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "airgapped" | "none" | "vsock" => Ok(Self::Airgapped),
+            "tap" | "virtio-net" | "virtio_net" | "l3" => Ok(Self::Tap),
+            other => Err(ControlError::InvalidSpec(format!(
+                "invalid network mode {other:?}; use airgapped or tap"
+            ))),
+        }
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_network_mode(mode: &NetworkMode) -> bool {
+    matches!(mode, NetworkMode::Airgapped)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NetworkPolicy {
     pub default_ingress: NetworkAction,
@@ -758,6 +846,18 @@ pub struct NetworkPolicy {
     pub blocked_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_private_ips: bool,
+    #[serde(default, skip_serializing_if = "is_default_network_mode")]
+    pub mode: NetworkMode,
+}
+
+impl NetworkPolicy {
+    /// Returns `true` when this policy requests a guest `virtio-net`/TAP
+    /// interface (either explicitly via `mode = NetworkMode::Tap` or implicitly
+    /// by specifying L3 CIDR [`NetworkRule`]s).
+    #[must_use]
+    pub fn uses_tap_networking(&self) -> bool {
+        self.mode == NetworkMode::Tap || !self.rules.is_empty()
+    }
 }
 
 impl Default for NetworkPolicy {
@@ -769,6 +869,7 @@ impl Default for NetworkPolicy {
             allowed_hosts: Vec::new(),
             blocked_hosts: Vec::new(),
             allow_private_ips: false,
+            mode: NetworkMode::Airgapped,
         }
     }
 }
@@ -8874,6 +8975,55 @@ mod tests {
         assert!(!legacy_reencoded.contains("allowed_hosts"));
         assert!(!legacy_reencoded.contains("blocked_hosts"));
         assert!(!legacy_reencoded.contains("allow_private_ips"));
+        assert!(!legacy_reencoded.contains("\"mode\""));
+        assert!(!legacy.uses_tap_networking());
+
+        // Tap mode & L3 CIDR rule validation (including injection rejection).
+        let mut tap_policy = SandboxPolicy::default();
+        tap_policy.network.mode = NetworkMode::Tap;
+        tap_policy.network.rules = vec![
+            NetworkRule {
+                direction: NetworkDirection::Egress,
+                action: NetworkAction::Allow,
+                cidr: "140.82.112.0/20".to_owned(),
+                port_start: 22,
+                port_end: 22,
+                protocol: "tcp".to_owned(),
+            },
+            NetworkRule {
+                direction: NetworkDirection::Egress,
+                action: NetworkAction::Allow,
+                cidr: "2001:db8::/32".to_owned(),
+                port_start: 0,
+                port_end: 0,
+                protocol: "icmpv6".to_owned(),
+            },
+        ];
+        assert!(tap_policy.network.uses_tap_networking());
+        tap_policy.validate().expect("valid tap network policy");
+
+        for (bad_cidr, bad_proto, p_start, p_end) in [
+            ("not-an-ip/24", "tcp", 443, 443),
+            ("1.2.3.4/33", "tcp", 443, 443),
+            ("1.2.3.4/24; drop", "tcp", 443, 443),
+            ("1.2.3.4/32", "gre", 0, 0),
+            ("1.2.3.4/32", "icmp", 80, 80),
+            ("1.2.3.4/32", "tcp", 443, 80),
+        ] {
+            let mut bad_p = SandboxPolicy::default();
+            bad_p.network.rules = vec![NetworkRule {
+                direction: NetworkDirection::Egress,
+                action: NetworkAction::Allow,
+                cidr: bad_cidr.to_owned(),
+                port_start: p_start,
+                port_end: p_end,
+                protocol: bad_proto.to_owned(),
+            }];
+            assert!(
+                bad_p.validate().is_err(),
+                "expected invalid network rule ({bad_cidr}, {bad_proto}, {p_start}..={p_end}) to fail"
+            );
+        }
 
         for bad in [
             "",

@@ -103,16 +103,22 @@ impl ApiClient {
     }
 
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
-        let body = self.request("GET", path, None, "application/json").await?;
+        let body = self
+            .request("GET", path, None, None, "application/json")
+            .await?;
         serde_json::from_slice(&body).map_err(|error| ApiError {
             status: None,
             message: format!("failed to decode JSON response from GET {path}: {error}"),
         })
     }
 
+    pub async fn get_bytes(&self, path: &str, accept: &str) -> Result<Vec<u8>, ApiError> {
+        self.request("GET", path, None, None, accept).await
+    }
+
     pub async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
         let body = self
-            .request("DELETE", path, None, "application/json")
+            .request("DELETE", path, None, None, "application/json")
             .await?;
         serde_json::from_slice(&body).map_err(|error| ApiError {
             status: None,
@@ -130,11 +136,38 @@ impl ApiClient {
             message: format!("failed to encode JSON request for POST {path}: {error}"),
         })?;
         let body = self
-            .request("POST", path, Some(&encoded), "application/json")
+            .request(
+                "POST",
+                path,
+                Some(&encoded),
+                Some("application/json"),
+                "application/json",
+            )
             .await?;
         serde_json::from_slice(&body).map_err(|error| ApiError {
             status: None,
             message: format!("failed to decode JSON response from POST {path}: {error}"),
+        })
+    }
+
+    pub async fn put_bytes_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        content_type: &str,
+        payload: &[u8],
+    ) -> Result<T, ApiError> {
+        let body = self
+            .request(
+                "PUT",
+                path,
+                Some(payload),
+                Some(content_type),
+                "application/json",
+            )
+            .await?;
+        serde_json::from_slice(&body).map_err(|error| ApiError {
+            status: None,
+            message: format!("failed to decode JSON response from PUT {path}: {error}"),
         })
     }
 
@@ -143,32 +176,50 @@ impl ApiClient {
         path: &str,
         mut on_item: impl FnMut(T),
     ) -> Result<(), ApiError> {
-        let body = self
-            .request("GET", path, None, "application/x-ndjson")
-            .await?;
-        let text = String::from_utf8_lossy(&body);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        let req_bytes = self.build_raw_request("GET", path, None, None, "application/x-ndjson");
+        let tcp = self.connect_tcp().await?;
+        match self.scheme {
+            Scheme::Http => {
+                let mut reader = BufReader::new(tcp);
+                reader
+                    .get_mut()
+                    .write_all(&req_bytes)
+                    .await
+                    .map_err(|e| io_api_err(&e))?;
+                reader.get_mut().flush().await.map_err(|e| io_api_err(&e))?;
+                stream_ndjson_response(&mut reader, path, &mut on_item).await
             }
-            let item: T = serde_json::from_str(trimmed).map_err(|error| ApiError {
-                status: None,
-                message: format!("invalid NDJSON line from {path}: {error}"),
-            })?;
-            on_item(item);
+            Scheme::Https => {
+                let server_name =
+                    ServerName::try_from(self.host.clone()).map_err(|_| ApiError {
+                        status: None,
+                        message: format!("invalid TLS server name: {}", self.host),
+                    })?;
+                let connector = TlsConnector::from(Arc::clone(&self.tls));
+                let tls_stream = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(|e| io_api_err(&e))?;
+                let mut reader = BufReader::new(tls_stream);
+                reader
+                    .get_mut()
+                    .write_all(&req_bytes)
+                    .await
+                    .map_err(|e| io_api_err(&e))?;
+                reader.get_mut().flush().await.map_err(|e| io_api_err(&e))?;
+                stream_ndjson_response(&mut reader, path, &mut on_item).await
+            }
         }
-        Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn request(
+    fn build_raw_request(
         &self,
         method: &str,
         path: &str,
         body: Option<&[u8]>,
+        content_type: Option<&str>,
         accept: &str,
-    ) -> Result<Vec<u8>, ApiError> {
+    ) -> Vec<u8> {
         let full_path = if self.base_path.is_empty() {
             path.to_owned()
         } else {
@@ -191,13 +242,17 @@ impl ApiClient {
             raw_req.push_str("\r\n");
         }
         if body.is_some() {
-            raw_req.push_str("Content-Type: application/json\r\n");
+            let ct = content_type.unwrap_or("application/json");
+            let _ = write!(raw_req, "Content-Type: {ct}\r\n");
             let _ = write!(raw_req, "Content-Length: {}\r\n", payload.len());
         }
         raw_req.push_str("\r\n");
         let mut req_bytes = raw_req.into_bytes();
         req_bytes.extend_from_slice(payload);
+        req_bytes
+    }
 
+    async fn connect_tcp(&self) -> Result<TcpStream, ApiError> {
         let tcp = tokio::time::timeout(
             CONNECT_TIMEOUT,
             TcpStream::connect((self.host.as_str(), self.port)),
@@ -218,6 +273,19 @@ impl ApiClient {
             ),
         })?;
         let _ = tcp.set_nodelay(true);
+        Ok(tcp)
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+        accept: &str,
+    ) -> Result<Vec<u8>, ApiError> {
+        let req_bytes = self.build_raw_request(method, path, body, content_type, accept);
+        let tcp = self.connect_tcp().await?;
 
         let (status, resp_body) = match self.scheme {
             Scheme::Http => {
@@ -284,6 +352,207 @@ fn io_api_err(error: &io::Error) -> ApiError {
         status: None,
         message: error.to_string(),
     }
+}
+
+fn api_error_from_body(status: u16, resp_body: &[u8]) -> ApiError {
+    let message = serde_json::from_slice::<serde_json::Value>(resp_body)
+        .ok()
+        .and_then(|val| {
+            val.get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| String::from_utf8_lossy(resp_body).trim().to_owned());
+    ApiError {
+        status: Some(status),
+        message: if message.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            message
+        },
+    }
+}
+
+async fn read_http_headers<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<(u16, Option<usize>, bool)> {
+    let mut line = Vec::with_capacity(256);
+    let mut total_header_bytes =
+        read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES).await?;
+    if total_header_bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "empty HTTP response",
+        ));
+    }
+    let status_line = std::str::from_utf8(&line)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 HTTP status line"))?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("malformed HTTP status line: {status_line}"),
+            )
+        })?;
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    loop {
+        let n = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF in HTTP headers",
+            ));
+        }
+        total_header_bytes = total_header_bytes.saturating_add(n);
+        if total_header_bytes > MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response headers exceed limit",
+            ));
+        }
+        if line.is_empty() {
+            break;
+        }
+        let header = std::str::from_utf8(&line)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 HTTP header"))?;
+        if let Some((name, value)) = header.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().ok();
+            } else if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+            {
+                chunked = true;
+            }
+        }
+    }
+    Ok((status, content_length, chunked))
+}
+
+fn emit_ndjson_lines<T: DeserializeOwned>(
+    carry: &mut Vec<u8>,
+    path: &str,
+    on_item: &mut impl FnMut(T),
+) -> Result<(), ApiError> {
+    while let Some(pos) = carry.iter().position(|&b| b == b'\n') {
+        let line_bytes: Vec<u8> = carry.drain(..=pos).collect();
+        let trimmed = String::from_utf8_lossy(&line_bytes);
+        let trimmed = trimmed.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let item: T = serde_json::from_str(trimmed).map_err(|error| ApiError {
+            status: None,
+            message: format!("invalid NDJSON line from {path}: {error}"),
+        })?;
+        on_item(item);
+    }
+    Ok(())
+}
+
+async fn stream_ndjson_response<R: AsyncBufRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+    path: &str,
+    on_item: &mut impl FnMut(T),
+) -> Result<(), ApiError> {
+    let (status, content_length, chunked) = read_http_headers(reader)
+        .await
+        .map_err(|e| io_api_err(&e))?;
+    if !(200..300).contains(&status) {
+        let body = if chunked {
+            read_chunked_body(reader)
+                .await
+                .map_err(|e| io_api_err(&e))?
+        } else if let Some(len) = content_length {
+            let mut buf = vec![0_u8; len.min(MAX_BODY_BYTES)];
+            reader
+                .read_exact(&mut buf)
+                .await
+                .map_err(|e| io_api_err(&e))?;
+            buf
+        } else {
+            let mut buf = Vec::new();
+            reader
+                .take(1024 * 1024)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| io_api_err(&e))?;
+            buf
+        };
+        return Err(api_error_from_body(status, &body));
+    }
+
+    let mut carry = Vec::new();
+    if chunked {
+        let mut size_line = Vec::with_capacity(64);
+        let mut crlf = [0_u8; 2];
+        loop {
+            let n = read_line_limited(reader, &mut size_line, MAX_HEADER_LINE_BYTES)
+                .await
+                .map_err(|e| io_api_err(&e))?;
+            if n == 0 {
+                break;
+            }
+            let size_text = std::str::from_utf8(&size_line)
+                .map_err(|_| ApiError {
+                    status: None,
+                    message: "non-UTF-8 chunk size".to_owned(),
+                })?
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let chunk_len = usize::from_str_radix(size_text, 16).map_err(|_| ApiError {
+                status: None,
+                message: format!("invalid chunk length: {size_text}"),
+            })?;
+            if chunk_len == 0 {
+                let _ = read_line_limited(reader, &mut size_line, MAX_HEADER_LINE_BYTES).await;
+                break;
+            }
+            let mut chunk = vec![0_u8; chunk_len];
+            reader
+                .read_exact(&mut chunk)
+                .await
+                .map_err(|e| io_api_err(&e))?;
+            reader
+                .read_exact(&mut crlf)
+                .await
+                .map_err(|e| io_api_err(&e))?;
+            carry.extend_from_slice(&chunk);
+            emit_ndjson_lines(&mut carry, path, on_item)?;
+        }
+    } else if let Some(len) = content_length {
+        let mut buf = vec![0_u8; len.min(MAX_BODY_BYTES)];
+        reader
+            .read_exact(&mut buf)
+            .await
+            .map_err(|e| io_api_err(&e))?;
+        carry.extend_from_slice(&buf);
+        emit_ndjson_lines(&mut carry, path, on_item)?;
+    } else {
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let n = reader.read(&mut chunk).await.map_err(|e| io_api_err(&e))?;
+            if n == 0 {
+                break;
+            }
+            carry.extend_from_slice(&chunk[..n]);
+            emit_ndjson_lines(&mut carry, path, on_item)?;
+        }
+    }
+
+    if !carry.is_empty() {
+        carry.push(b'\n');
+        emit_ndjson_lines(&mut carry, path, on_item)?;
+    }
+    Ok(())
 }
 
 fn parse_authority(authority: &str, scheme: Scheme) -> Result<(String, u16), ApiError> {

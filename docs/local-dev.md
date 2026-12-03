@@ -276,4 +276,42 @@ mabox create --id ssh-agent \
   --secret GITHUB_TOKEN=env://GITHUB_TOKEN@api.github.com
 ```
 
+## Live Streaming Exec, Signal/Cancel & Tar Archives (`exec --stream`, `kill`, `archive`)
+
+Both `mabox dev` and cloud `mabox-control-server` support live streaming stdout/stderr,
+detached process cancellation/signaling, direct binary `mabox cp` (no `/bin/sh` base64),
+and streaming tar workspace upload/download:
+
+```bash
+# Stream stdout/stderr chunks live as the command executes
+mabox exec dev-agent --stream -- pytest -q
+
+# Launch a detached command and signal or kill its guest process group
+OP_ID=$(mabox exec dev-agent --detach -- sleep 60)
+mabox kill "$OP_ID" --signal SIGTERM
+
+# Stream a local directory or .tar archive directly into/out of the sandbox
+mabox archive upload dev-agent ./project /workspace --create-parents
+mabox archive download dev-agent /workspace ./exported-workspace
+```
+
+In `@mabox/sdk`:
+
+```ts
+// Live streaming exec + process-group cancellation
+const proc = sb.exec(["pytest", "-q"], { stream: true });
+for await (const line of proc.lines()) {
+  console.log(line);
+}
+await proc.signal("SIGTERM"); // or proc.cancel() / proc.kill("SIGKILL")
+
+// Direct binary FS + streaming tar archives (no edge proxy required)
+await sb.fs.writeFile("/workspace/data.bin", new Uint8Array([0, 1, 255]), {
+  createParents: true,
+});
+await sb.fs.uploadArchive("/workspace", tarBytes, { createParents: true });
+const exportedTar = await sb.fs.downloadArchive("/workspace");
+```
+
+
 

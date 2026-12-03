@@ -5,14 +5,26 @@
 //! state-machine tests. It must never be used as a production isolation
 //! boundary.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::time::Duration;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::Serialize;
 
-use super::{CheckpointRef, ExecRequest, GuestExecResult, NodeAgent, RuntimeControl};
+use super::{
+    ActiveExecProcess, CheckpointRef, ExecRequest, ExecSignal, GuestArchiveStats, GuestDirEntry,
+    GuestExecResult, GuestExecSignalResult, GuestFileData, GuestOutputStream, GuestPathStat,
+    NodeAgent, RuntimeControl,
+};
+
+static NEXT_IN_MEMORY_PID: AtomicU32 = AtomicU32::new(1000);
+const IN_MEMORY_DEFAULT_MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const IN_MEMORY_ARCHIVE_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Configuration for the in-memory local test runtime.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -31,11 +43,619 @@ enum InMemoryState {
     Paused,
 }
 
+#[derive(Debug)]
+struct InMemoryActiveExec {
+    request_id: u64,
+    exec_id: Option<String>,
+    pid: u32,
+    program: String,
+    started_unix_ms: u64,
+    signal: Mutex<Option<ExecSignal>>,
+    notify: Condvar,
+}
+
+#[derive(Debug)]
+struct InMemorySandboxData {
+    files: BTreeMap<String, (Vec<u8>, u32)>,
+    dirs: BTreeSet<String>,
+    active_execs: HashMap<String, Arc<InMemoryActiveExec>>,
+}
+
+impl Default for InMemorySandboxData {
+    fn default() -> Self {
+        let mut dirs = BTreeSet::new();
+        dirs.insert("/".to_owned());
+        dirs.insert("/tmp".to_owned());
+        dirs.insert("/workspace".to_owned());
+        Self {
+            files: BTreeMap::new(),
+            dirs,
+            active_execs: HashMap::new(),
+        }
+    }
+}
+
+/// Lock-free handle bound to an [`InMemoryRuntime`] sandbox supporting live
+/// streaming exec, process signaling, native virtual FS, and streaming tar archives.
+#[derive(Clone, Debug)]
+pub struct InMemoryExecHandle {
+    data: Arc<Mutex<InMemorySandboxData>>,
+}
+
+struct InMemoryExecGuard {
+    data: Arc<Mutex<InMemorySandboxData>>,
+    key: String,
+}
+
+impl Drop for InMemoryExecGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.data.lock() {
+            guard.active_execs.remove(&self.key);
+        }
+    }
+}
+
+fn normalize_virtual_path(raw: &str) -> Result<String, InMemoryRuntimeError> {
+    if raw.is_empty() || !raw.starts_with('/') || raw.as_bytes().contains(&0) {
+        return Err(InMemoryRuntimeError::Fs(format!(
+            "sandbox path must be a clean absolute path: {raw:?}"
+        )));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in raw.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        Ok("/".to_owned())
+    } else {
+        Ok(format!("/{}", parts.join("/")))
+    }
+}
+
+fn ensure_virtual_parent_dirs(dirs: &mut BTreeSet<String>, path: &str) {
+    let mut current = String::new();
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if segments.len() <= 1 {
+        return;
+    }
+    for seg in &segments[..segments.len() - 1] {
+        if seg.is_empty() {
+            continue;
+        }
+        current.push('/');
+        current.push_str(seg);
+        dirs.insert(current.clone());
+    }
+}
+
+fn wait_interruptible(active: &InMemoryActiveExec, duration: Duration) -> Option<ExecSignal> {
+    let deadline = Instant::now() + duration;
+    let mut guard = active.signal.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if let Some(sig) = *guard {
+            return Some(sig);
+        }
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let (next, _) = active
+            .notify
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(PoisonError::into_inner);
+        guard = next;
+    }
+}
+
+impl InMemoryExecHandle {
+    /// Executes one command inside the in-memory sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError`] on failure.
+    pub fn exec(&self, request: &ExecRequest) -> Result<GuestExecResult, InMemoryRuntimeError> {
+        let mut noop = |_: GuestOutputStream, _: &[u8]| {};
+        self.exec_streaming(request, None, &mut noop)
+    }
+
+    /// Executes one command with live chunk callbacks and interruptible signal tracking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError`] on failure.
+    pub fn exec_streaming(
+        &self,
+        request: &ExecRequest,
+        exec_id: Option<&str>,
+        on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+    ) -> Result<GuestExecResult, InMemoryRuntimeError> {
+        let key = exec_id.map_or_else(|| format!("req:{}", request.request_id), ToOwned::to_owned);
+        let pid = NEXT_IN_MEMORY_PID.fetch_add(1, Ordering::Relaxed);
+        let started_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let active = Arc::new(InMemoryActiveExec {
+            request_id: request.request_id,
+            exec_id: exec_id.map(ToOwned::to_owned),
+            pid,
+            program: request.program.clone(),
+            started_unix_ms,
+            signal: Mutex::new(None),
+            notify: Condvar::new(),
+        });
+        {
+            let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.active_execs.insert(key.clone(), Arc::clone(&active));
+        }
+        let _active_guard = InMemoryExecGuard {
+            data: Arc::clone(&self.data),
+            key,
+        };
+
+        let mut stdout = Vec::new();
+        let exit_code = if request.program == "/bin/false" || request.program == "false" {
+            1
+        } else if request.program == "/bin/echo" || request.program == "echo" {
+            let mut line = request.args.join(" ").into_bytes();
+            line.push(b'\n');
+            on_chunk(GuestOutputStream::Stdout, &line);
+            stdout.extend_from_slice(&line);
+            0
+        } else if request.program == "/bin/sleep" || request.program == "sleep" {
+            let secs: f64 = request
+                .args
+                .first()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(1.0)
+                .clamp(0.0, 300.0);
+            let dur = Duration::from_secs_f64(secs);
+            if let Some(sig) = wait_interruptible(&active, dur) {
+                128 + sig.signal_number()
+            } else {
+                0
+            }
+        } else if request.program == "stream-chunks" {
+            let delay_ms = request
+                .args
+                .first()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(30)
+                .min(5_000);
+            let mut code = 0;
+            for (idx, part) in request.args.iter().skip(1).enumerate() {
+                if idx > 0
+                    && delay_ms > 0
+                    && let Some(sig) = wait_interruptible(&active, Duration::from_millis(delay_ms))
+                {
+                    code = 128 + sig.signal_number();
+                    break;
+                }
+                let mut chunk = part.as_bytes().to_vec();
+                chunk.push(b'\n');
+                on_chunk(GuestOutputStream::Stdout, &chunk);
+                stdout.extend_from_slice(&chunk);
+            }
+            code
+        } else {
+            let line = b"in-memory-runtime\n";
+            on_chunk(GuestOutputStream::Stdout, line);
+            stdout.extend_from_slice(line);
+            0
+        };
+        Ok(GuestExecResult {
+            stdout,
+            stderr: Vec::new(),
+            exit_code,
+        })
+    }
+
+    /// Delivers a signal to an active in-memory exec.
+    ///
+    /// # Errors
+    ///
+    /// Never fails in-memory; returns `delivered = false` if not running.
+    pub fn signal_exec(
+        &self,
+        target_request_id: Option<u64>,
+        exec_id: Option<&str>,
+        signal: ExecSignal,
+    ) -> Result<GuestExecSignalResult, InMemoryRuntimeError> {
+        let target = {
+            let guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(eid) = exec_id {
+                guard.active_execs.get(eid).cloned()
+            } else {
+                target_request_id.and_then(|rid| {
+                    guard
+                        .active_execs
+                        .values()
+                        .find(|entry| entry.request_id == rid)
+                        .cloned()
+                })
+            }
+        };
+        let Some(active) = target else {
+            return Ok(GuestExecSignalResult {
+                delivered: false,
+                pid: None,
+            });
+        };
+        {
+            let mut sig_guard = active.signal.lock().unwrap_or_else(PoisonError::into_inner);
+            *sig_guard = Some(signal);
+        }
+        active.notify.notify_all();
+        Ok(GuestExecSignalResult {
+            delivered: true,
+            pid: Some(active.pid),
+        })
+    }
+
+    /// Lists active running exec processes in this in-memory sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError`] on failure.
+    pub fn list_processes(&self) -> Result<Vec<ActiveExecProcess>, InMemoryRuntimeError> {
+        let guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out: Vec<ActiveExecProcess> = guard
+            .active_execs
+            .values()
+            .map(|entry| ActiveExecProcess {
+                request_id: entry.request_id,
+                exec_id: entry.exec_id.clone(),
+                pid: entry.pid,
+                program: entry.program.clone(),
+                started_unix_ms: entry.started_unix_ms,
+            })
+            .collect();
+        out.sort_by_key(|p| p.started_unix_ms);
+        Ok(out)
+    }
+
+    /// Reads a file from the virtual in-memory filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError::Fs`] if the path is invalid or missing.
+    pub fn read_file(
+        &self,
+        raw_path: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<GuestFileData, InMemoryRuntimeError> {
+        let path = normalize_virtual_path(raw_path)?;
+        let guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((bytes, _)) = guard.files.get(&path) else {
+            return Err(InMemoryRuntimeError::Fs(format!(
+                "No such file or directory: {path}"
+            )));
+        };
+        let limit = usize::try_from(max_bytes.unwrap_or(u64::MAX)).unwrap_or(usize::MAX);
+        let truncated = bytes.len() > limit;
+        let data = if truncated {
+            bytes[..limit].to_vec()
+        } else {
+            bytes.clone()
+        };
+        Ok(GuestFileData { data, truncated })
+    }
+
+    /// Writes a file to the virtual in-memory filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError::Fs`] if the path is invalid or parent dir is missing.
+    pub fn write_file(
+        &self,
+        raw_path: &str,
+        data: Vec<u8>,
+        mode: Option<u32>,
+        create_parents: bool,
+    ) -> Result<u64, InMemoryRuntimeError> {
+        let path = normalize_virtual_path(raw_path)?;
+        if path == "/" {
+            return Err(InMemoryRuntimeError::Fs("cannot write to /".to_owned()));
+        }
+        let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        let parent = Path::new(&path)
+            .parent()
+            .map_or_else(|| "/".to_owned(), |p| p.display().to_string());
+        if !guard.dirs.contains(&parent) {
+            if create_parents {
+                ensure_virtual_parent_dirs(&mut guard.dirs, &path);
+            } else {
+                return Err(InMemoryRuntimeError::Fs(format!(
+                    "parent directory does not exist: {parent}"
+                )));
+            }
+        }
+        let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        guard.files.insert(path, (data, mode.unwrap_or(0o644)));
+        Ok(len)
+    }
+
+    /// Returns metadata for a virtual path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError::Fs`] if the path is invalid.
+    pub fn stat_path(&self, raw_path: &str) -> Result<GuestPathStat, InMemoryRuntimeError> {
+        let path = normalize_virtual_path(raw_path)?;
+        let guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((bytes, mode)) = guard.files.get(&path) {
+            return Ok(GuestPathStat {
+                exists: true,
+                is_dir: false,
+                is_file: true,
+                size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                mode: *mode,
+            });
+        }
+        if guard.dirs.contains(&path) {
+            return Ok(GuestPathStat {
+                exists: true,
+                is_dir: true,
+                is_file: false,
+                size_bytes: 0,
+                mode: 0o040_755,
+            });
+        }
+        Ok(GuestPathStat {
+            exists: false,
+            is_dir: false,
+            is_file: false,
+            size_bytes: 0,
+            mode: 0,
+        })
+    }
+
+    /// Lists direct entries inside a virtual directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError::Fs`] if the directory does not exist.
+    pub fn list_dir(&self, raw_path: &str) -> Result<Vec<GuestDirEntry>, InMemoryRuntimeError> {
+        let dir = normalize_virtual_path(raw_path)?;
+        let guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.dirs.contains(&dir) {
+            return Err(InMemoryRuntimeError::Fs(format!(
+                "No such directory: {dir}"
+            )));
+        }
+        let prefix = if dir == "/" {
+            "/".to_owned()
+        } else {
+            format!("{dir}/")
+        };
+        let mut entries_map: BTreeMap<String, GuestDirEntry> = BTreeMap::new();
+        for d in &guard.dirs {
+            if let Some(rest) = d.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                entries_map.insert(
+                    rest.to_owned(),
+                    GuestDirEntry {
+                        name: rest.to_owned(),
+                        is_dir: true,
+                        is_file: false,
+                        size_bytes: 0,
+                        mode: 0o040_755,
+                    },
+                );
+            }
+        }
+        for (f, (bytes, mode)) in &guard.files {
+            if let Some(rest) = f.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                entries_map.insert(
+                    rest.to_owned(),
+                    GuestDirEntry {
+                        name: rest.to_owned(),
+                        is_dir: false,
+                        is_file: true,
+                        size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                        mode: *mode,
+                    },
+                );
+            }
+        }
+        Ok(entries_map.into_values().collect())
+    }
+
+    /// Streams a tar archive of a virtual file or directory to `on_chunk`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError::Fs`] if the path is missing or tar generation fails.
+    pub fn archive_download(
+        &self,
+        raw_path: &str,
+        max_bytes: Option<u64>,
+        on_chunk: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<GuestArchiveStats, InMemoryRuntimeError> {
+        let path = normalize_virtual_path(raw_path)?;
+        let limit = max_bytes
+            .unwrap_or(IN_MEMORY_DEFAULT_MAX_ARCHIVE_BYTES)
+            .min(IN_MEMORY_DEFAULT_MAX_ARCHIVE_BYTES);
+
+        let snapshot_items: Vec<(String, Vec<u8>, u32)> = {
+            let guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((bytes, mode)) = guard.files.get(&path) {
+                let name = Path::new(&path)
+                    .file_name()
+                    .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+                vec![(name, bytes.clone(), *mode)]
+            } else if guard.dirs.contains(&path) {
+                let prefix = if path == "/" {
+                    "/".to_owned()
+                } else {
+                    format!("{path}/")
+                };
+                guard
+                    .files
+                    .iter()
+                    .filter_map(|(k, (bytes, mode))| {
+                        k.strip_prefix(&prefix)
+                            .map(|rel| (rel.to_owned(), bytes.clone(), *mode))
+                    })
+                    .collect()
+            } else {
+                return Err(InMemoryRuntimeError::Fs(format!(
+                    "No such file or directory: {path}"
+                )));
+            }
+        };
+
+        let mut tar_buf = Vec::new();
+        let mut entries_count = 0_u64;
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for (rel, bytes, mode) in &snapshot_items {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                hdr.set_mode(*mode);
+                hdr.set_cksum();
+                builder
+                    .append_data(&mut hdr, rel, bytes.as_slice())
+                    .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+                entries_count = entries_count.saturating_add(1);
+            }
+            builder
+                .finish()
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+        }
+        let total_bytes = u64::try_from(tar_buf.len()).unwrap_or(u64::MAX);
+        if total_bytes > limit {
+            return Err(InMemoryRuntimeError::Fs(format!(
+                "archive size {total_bytes} exceeds limit {limit}"
+            )));
+        }
+        for chunk in tar_buf.chunks(IN_MEMORY_ARCHIVE_CHUNK_BYTES) {
+            on_chunk(chunk).map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+        }
+        Ok(GuestArchiveStats {
+            total_bytes,
+            entries: entries_count,
+        })
+    }
+
+    /// Extracts a tar archive safely into `raw_dest_dir` in the virtual filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError::Fs`] on invalid paths, Zip-Slip attempts, or tar errors.
+    pub fn archive_upload(
+        &self,
+        raw_dest_dir: &str,
+        create_parents: bool,
+        max_bytes: Option<u64>,
+        reader: &mut dyn Read,
+    ) -> Result<GuestArchiveStats, InMemoryRuntimeError> {
+        let dest_dir = normalize_virtual_path(raw_dest_dir)?;
+        let limit = max_bytes
+            .unwrap_or(IN_MEMORY_DEFAULT_MAX_ARCHIVE_BYTES)
+            .min(IN_MEMORY_DEFAULT_MAX_ARCHIVE_BYTES);
+        let mut raw_tar = Vec::new();
+        reader
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut raw_tar)
+            .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+        let total_bytes = u64::try_from(raw_tar.len()).unwrap_or(u64::MAX);
+        if total_bytes > limit {
+            return Err(InMemoryRuntimeError::Fs(format!(
+                "uploaded archive exceeds limit {limit}"
+            )));
+        }
+
+        let mut extracted_files: Vec<(String, Vec<u8>, u32)> = Vec::new();
+        let mut extracted_dirs: Vec<String> = Vec::new();
+        let mut archive = tar::Archive::new(io::Cursor::new(&raw_tar));
+        let entries_iter = archive
+            .entries()
+            .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+        for entry_res in entries_iter {
+            let mut entry = entry_res.map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            let entry_path = entry
+                .path()
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?
+                .into_owned();
+            let mut clean = PathBuf::new();
+            for comp in entry_path.components() {
+                match comp {
+                    Component::Normal(p) => clean.push(p),
+                    Component::CurDir => {}
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err(InMemoryRuntimeError::Fs(format!(
+                            "unsafe archive entry path {:?} rejected",
+                            entry_path.display()
+                        )));
+                    }
+                }
+            }
+            if clean.as_os_str().is_empty() {
+                continue;
+            }
+            let full = if dest_dir == "/" {
+                format!("/{}", clean.display())
+            } else {
+                format!("{dest_dir}/{}", clean.display())
+            };
+            let full = normalize_virtual_path(&full)?;
+            if entry.header().entry_type().is_dir() {
+                extracted_dirs.push(full);
+            } else if entry.header().entry_type().is_file() {
+                let mode = entry.header().mode().unwrap_or(0o644);
+                let mut content = Vec::new();
+                entry
+                    .read_to_end(&mut content)
+                    .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+                extracted_files.push((full, content, mode));
+            }
+        }
+
+        let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.dirs.contains(&dest_dir) {
+            if create_parents {
+                ensure_virtual_parent_dirs(&mut guard.dirs, &dest_dir);
+                guard.dirs.insert(dest_dir.clone());
+            } else {
+                return Err(InMemoryRuntimeError::Fs(format!(
+                    "destination directory {dest_dir} does not exist"
+                )));
+            }
+        }
+        let entries_count =
+            u64::try_from(extracted_dirs.len() + extracted_files.len()).unwrap_or(u64::MAX);
+        for d in extracted_dirs {
+            ensure_virtual_parent_dirs(&mut guard.dirs, &d);
+            guard.dirs.insert(d);
+        }
+        for (f, bytes, mode) in extracted_files {
+            ensure_virtual_parent_dirs(&mut guard.dirs, &f);
+            guard.files.insert(f, (bytes, mode));
+        }
+        Ok(GuestArchiveStats {
+            total_bytes,
+            entries: entries_count,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 struct InMemoryRecord {
     state: InMemoryState,
     vcpus: u32,
     memory_mib: u64,
+    data: Arc<Mutex<InMemorySandboxData>>,
 }
 
 /// Errors returned by the in-memory runtime.
@@ -56,6 +676,7 @@ pub enum InMemoryRuntimeError {
     InjectedFailure {
         operation: &'static str,
     },
+    Fs(String),
 }
 
 impl fmt::Display for InMemoryRuntimeError {
@@ -83,18 +704,27 @@ impl fmt::Display for InMemoryRuntimeError {
                     "local runtime injected failure during {operation}"
                 )
             }
+            Self::Fs(message) => write!(formatter, "local runtime fs error: {message}"),
         }
     }
 }
 
 impl std::error::Error for InMemoryRuntimeError {}
 
+#[derive(Clone, Debug)]
+struct InMemoryCheckpoint {
+    vcpus: u32,
+    memory_mib: u64,
+    files: BTreeMap<String, (Vec<u8>, u32)>,
+    dirs: BTreeSet<String>,
+}
+
 /// Runtime implementation for large local state-machine tests.
 #[derive(Debug)]
 pub struct InMemoryRuntime {
     config: InMemoryRuntimeConfig,
     sandboxes: HashMap<SandboxId, InMemoryRecord>,
-    checkpoints: HashMap<String, (u32, u64)>,
+    checkpoints: HashMap<String, InMemoryCheckpoint>,
     used_vcpus: u32,
     used_memory_mib: u64,
     operation_count: usize,
@@ -112,6 +742,27 @@ impl InMemoryRuntime {
             used_memory_mib: 0,
             operation_count: 0,
         }
+    }
+
+    /// Returns a lock-free [`InMemoryExecHandle`] for a running sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError::NotFound`] or [`InMemoryRuntimeError::InvalidTransition`].
+    pub fn exec_handle(&self, id: &SandboxId) -> Result<InMemoryExecHandle, InMemoryRuntimeError> {
+        let record = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| InMemoryRuntimeError::NotFound(id.clone()))?;
+        if record.state != InMemoryState::Running {
+            return Err(InMemoryRuntimeError::InvalidTransition {
+                id: id.clone(),
+                operation: "exec",
+            });
+        }
+        Ok(InMemoryExecHandle {
+            data: Arc::clone(&record.data),
+        })
     }
 
     /// Returns the number of runtime operations observed so far.
@@ -207,9 +858,18 @@ impl InMemoryRuntime {
                 operation: "snapshot",
             });
         }
+        let (files, dirs) = {
+            let guard = record.data.lock().unwrap_or_else(PoisonError::into_inner);
+            (guard.files.clone(), guard.dirs.clone())
+        };
         self.checkpoints.insert(
             checkpoint_key(checkpoint),
-            (record.vcpus, record.memory_mib),
+            InMemoryCheckpoint {
+                vcpus: record.vcpus,
+                memory_mib: record.memory_mib,
+                files,
+                dirs,
+            },
         );
         Ok(())
     }
@@ -236,6 +896,7 @@ impl RuntimeControl for InMemoryRuntime {
                 state: InMemoryState::Running,
                 vcpus,
                 memory_mib,
+                data: Arc::new(Mutex::new(InMemorySandboxData::default())),
             },
         );
         Ok(())
@@ -247,32 +908,8 @@ impl RuntimeControl for InMemoryRuntime {
         request: &ExecRequest,
     ) -> Result<GuestExecResult, Self::Error> {
         self.begin("exec")?;
-        let record = self
-            .sandboxes
-            .get(id)
-            .ok_or_else(|| InMemoryRuntimeError::NotFound(id.clone()))?;
-        if record.state != InMemoryState::Running {
-            return Err(InMemoryRuntimeError::InvalidTransition {
-                id: id.clone(),
-                operation: "exec",
-            });
-        }
-        let mut stdout = Vec::new();
-        let exit_code = if request.program == "/bin/false" || request.program == "false" {
-            1
-        } else if request.program == "/bin/echo" || request.program == "echo" {
-            stdout.extend_from_slice(request.args.join(" ").as_bytes());
-            stdout.push(b'\n');
-            0
-        } else {
-            stdout.extend_from_slice(b"in-memory-runtime\n");
-            0
-        };
-        Ok(GuestExecResult {
-            stdout,
-            stderr: Vec::new(),
-            exit_code,
-        })
+        let handle = self.exec_handle(id)?;
+        handle.exec(request)
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
@@ -301,11 +938,10 @@ impl RuntimeControl for InMemoryRuntime {
         if self.sandboxes.contains_key(id) {
             return Err(InMemoryRuntimeError::AlreadyExists(id.clone()));
         }
-        let (vcpus, memory_mib) = self
-            .checkpoints
-            .get(&checkpoint_key(checkpoint))
-            .copied()
-            .unwrap_or((1, 1));
+        let checkpoint_data = self.checkpoints.get(&checkpoint_key(checkpoint)).cloned();
+        let (vcpus, memory_mib) = checkpoint_data
+            .as_ref()
+            .map_or((1, 1), |cp| (cp.vcpus, cp.memory_mib));
         let available_vcpus = if self.config.capacity_vcpus == 0 {
             None
         } else {
@@ -332,12 +968,19 @@ impl RuntimeControl for InMemoryRuntime {
         }
         self.used_vcpus = self.used_vcpus.saturating_add(vcpus);
         self.used_memory_mib = self.used_memory_mib.saturating_add(memory_mib);
+        let restored_data =
+            checkpoint_data.map_or_else(InMemorySandboxData::default, |cp| InMemorySandboxData {
+                files: cp.files,
+                dirs: cp.dirs,
+                active_execs: HashMap::new(),
+            });
         self.sandboxes.insert(
             id.clone(),
             InMemoryRecord {
                 state: InMemoryState::Running,
                 vcpus,
                 memory_mib,
+                data: Arc::new(Mutex::new(restored_data)),
             },
         );
         Ok(())

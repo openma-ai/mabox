@@ -1821,10 +1821,12 @@ dependencies = [
  "bytes",
  "deadpool-postgres",
  "fjall",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",
  "mabox-core",
+ "mabox-protocol",
  "openssl",
  "papaya",
  "postgres",
@@ -1872,6 +1874,7 @@ dependencies = [
  "nix 0.31.4",
  "portable-pty",
  "serde_json",
+ "tar",
  "vsock",
 ]
 
@@ -1896,6 +1899,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "tar",
  "tokio",
 ]
 

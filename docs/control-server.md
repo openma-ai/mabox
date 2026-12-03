@@ -78,11 +78,25 @@ The initial HTTP surface has the following routes.
 - `GET /v1/exec/{operation_id}` (with optional `?wait_ms=0..=30000`) for the
   durable phase and result
 - `GET /v1/exec/{operation_id}/stream` (with optional `?wait_ms=0..=30000`) for
-  NDJSON streaming events (`phase`, `stdout`, `stderr`, `exit`, `error`)
+  real-time HTTP/1.1 `Transfer-Encoding: chunked` NDJSON streaming events
+  (`accepted`, `stdout`, `stderr`, `finished`, `error`) emitted as guest output
+  chunks arrive without requiring `mabox-edge-proxy`
+- `POST /v1/exec/{operation_id}/signal` (plus convenience aliases `/cancel` for
+  `SIGTERM` and `/kill` for `SIGKILL`) to deliver POSIX signals (`SIGINT`,
+  `SIGTERM`, `SIGKILL`, `SIGHUP`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`) to the active
+  guest process group
+- `GET /v1/sandboxes/{sandbox}/fs`, `PUT /v1/sandboxes/{sandbox}/fs`,
+  `GET /v1/sandboxes/{sandbox}/fs/stat`, and `GET /v1/sandboxes/{sandbox}/fs/list`
+  for direct binary control-plane filesystem operations without spawning `/bin/sh`
+- `PUT /v1/sandboxes/{sandbox}/archive` and `GET /v1/sandboxes/{sandbox}/archive`
+  for streaming tar archive uploads and HTTP chunked tar downloads
 - `GET /v1/operation/{operation_id}` (with optional `?wait_ms=0..=30000`) for
   any durable operation and its optional execution result
 - `POST /v1/event` with a tenant, sandbox, and native `NodeEvent`
-- `POST /v1/exec/event` for a fenced `NodeExecResult`
+- `POST /v1/exec/chunk`, `POST /v1/exec/event`, `POST /v1/exec/signal/event`,
+  and `/v1/node/data-rpc/{rpc_id}/{body,chunk,complete}` for authenticated worker
+  live output chunks, terminal fenced `NodeExecResult` reports, signal delivery
+  confirmations, and binary FS/archive streaming relay
 - `POST /v1/node/poll` for node heartbeat plus durable command polling (accepts
   optional `wait_ms` up to `30000` for lock-free HTTP long-polling via per-node
   `tokio::sync::Notify` wakeups)
@@ -401,6 +415,49 @@ drivers, custom runtimes) or explicit L3 CIDR rules (`network.rules`):
   configured, keeping real credentials strictly in host memory.
 - Air-gapped sandboxes (`mode = "airgapped"`, empty `rules`) continue to attach
   zero guest NICs even when `MABOX_TAP_NETWORKING=true` is enabled on the node.
+
+## Live Streaming Exec, Process Signals & Streaming Tar File Transfer
+
+`mabox-control-server` (and `mabox dev`) exposes live streaming execution,
+process-group cancellation/signaling, direct binary filesystem RPCs, and
+streaming tar transfer directly on the control plane without requiring
+`mabox-edge-proxy` (while keeping full parity on `mabox-edge-proxy` via
+`/_mabox/agent/{sandbox}/exec/signal`, `/exec/processes`, and `GET/PUT /archive`):
+
+- **Real-time HTTP/1.1 chunked NDJSON streaming (`GET /v1/exec/{id}/stream`)**:
+  - Submit with `POST /v1/exec` (`wait_ms: 0`) and immediately attach to
+    `GET /v1/exec/{operation_id}/stream?wait_ms=15000`.
+  - Worker nodes stream `mabox-guest-agent` stdout/stderr chunks incrementally
+    through `POST /v1/exec/chunk` (or zero-JSON `DirectControlTransport` in
+    `mabox dev`) into `LiveExecStreamHub`, flushing each NDJSON event
+    (`accepted`, `stdout`, `stderr`, `finished`, `error`) immediately with
+    `Cache-Control: no-cache` and `X-Accel-Buffering: no`.
+  - Late subscribers receive buffered chunks followed by live chunks, and
+    already-completed operations replay cleanly from durable storage.
+- **Exec cancel / kill / signal API (`POST /v1/exec/{id}/{signal,cancel,kill}`)**:
+  - `mabox-guest-agent` spawns each command in its own process group
+    (`CommandExt::process_group(0)`), tracks active `(exec_id, request_id) -> pid`,
+    and delivers signals to the entire process group via safe `killpg` (`SIGINT`,
+    `SIGTERM`, `SIGKILL`, `SIGHUP`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`) with POSIX
+    `128 + signo` exit status reporting.
+  - Signal dispatches bypass per-node exec concurrency semaphores so hung
+    processes can always be interrupted immediately even at full exec saturation.
+- **Direct control-plane binary FS (`GET/PUT /v1/sandboxes/{id}/fs`, `/fs/stat`, `/fs/list`)**:
+  - Reads and writes arbitrary binary bytes (`application/octet-stream`) directly
+    over `vsock:1024` via `DataRpcHub` without spawning `/bin/sh` or base64
+    encoding. All routes enforce RBAC and tenant ownership.
+  - Runtime backends without direct guest-agent FS RPCs return `501 Not Implemented`
+    so CLI (`mabox cp`) and `@mabox/sdk` (`sb.fs.*`) fall back transparently.
+- **Streaming tar archives (`PUT/GET /v1/sandboxes/{id}/archive`)**:
+  - `PUT /v1/sandboxes/{id}/archive?tenant=...&path=/workspace&create_parents=true`
+    streams an `application/x-tar` archive into `mabox-guest-agent` in 64 KiB
+    protocol chunks and enforces strict Zip-Slip and symlink-escape protection
+    (rejecting `..`, absolute entry paths, symlinks/hardlinks escaping `dest_dir`,
+    and device nodes).
+  - `GET /v1/sandboxes/{id}/archive?tenant=...&path=/workspace` streams tar
+    chunks from the guest directly to the HTTP client via `Transfer-Encoding: chunked`,
+    detecting pre-stream path errors before committing HTTP `200 OK`.
+
 
 
 

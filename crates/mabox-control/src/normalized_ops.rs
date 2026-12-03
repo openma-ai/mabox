@@ -14,6 +14,8 @@
 //! `FOR SHARE`, advisory lock, or global meta-row write is performed on the
 //! hot path.
 
+use std::collections::HashSet;
+
 use deadpool_postgres::Client;
 use serde_json::{Value, json};
 use tokio_postgres::types::Json;
@@ -27,10 +29,11 @@ use crate::{
     AuditEvent, CheckpointRecord, CheckpointRef, CheckpointStatus, ControlError, CreateRequest,
     DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord,
     NodeCommand, NodeCommandKind, NodeEvent, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics,
-    NodeId, Operation, OperationKind, OperationPhase, OperationRef, PersistedOperation,
-    PersistedSandbox, PersistedSpec, PruneStats, SandboxKey, SandboxPolicy, SandboxRecord,
-    SandboxStateWire, StoreError, VolumeRecord, VolumeStatus, command_is_valid_for_state,
-    is_default_pool_id, requested_audit_action, unix_now_ms, validate_checkpoint_id,
+    NodeId, NodeRestartReconcileReport, Operation, OperationKind, OperationPhase, OperationRef,
+    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, SandboxKey, SandboxPolicy,
+    SandboxRecord, SandboxStateWire, StoreError, VolumeRecord, VolumeStatus,
+    command_is_valid_for_state, is_default_pool_id, requested_audit_action, unix_now_ms,
+    validate_checkpoint_id,
 };
 
 fn is_unique_violation(error: &tokio_postgres::Error, constraint: &str) -> bool {
@@ -2040,13 +2043,54 @@ pub(crate) async fn op_reconcile_node_restart_at(
     node: &NodeId,
     at_unix_ms: u64,
 ) -> Result<u64, ControlError> {
+    let empty = HashSet::new();
+    Ok(
+        op_reconcile_node_restart_preserving_at(client, node, &empty, at_unix_ms)
+            .await?
+            .failed_sandboxes,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn op_reconcile_node_restart_preserving_at(
+    client: &Client,
+    node: &NodeId,
+    preserved_sandboxes: &HashSet<String>,
+    at_unix_ms: u64,
+) -> Result<NodeRestartReconcileReport, ControlError> {
     let node_id = node.0.as_str();
     let err_msg = "node agent restarted before runtime reattach";
     let audit_at = u64_to_i64(at_unix_ms, "audit_event.at_unix_ms")?;
     let audit_details = json!({"phase": OperationPhase::Failed, "error": err_msg});
+    let preserved_vec: Vec<String> = preserved_sandboxes.iter().cloned().collect();
     let stmt = client
         .prepare_cached(
-            "WITH updated_sb AS (\
+            "WITH preserved_sb AS MATERIALIZED (\
+                 SELECT tenant_id, sandbox_id, observed, runtime_generation, fence_token \
+                 FROM mabox_sandboxes \
+                 WHERE assigned_node = $1 \
+                   AND observed IN ('Running', 'Paused') \
+                   AND sandbox_id = ANY($5::text[]) \
+                 ORDER BY insert_order ASC\
+             ), ins_preserved_audits AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                        $3, p.tenant_id, p.sandbox_id, \
+                        'node.reattached', \
+                        'control-plane', NULL, \
+                        jsonb_build_object(\
+                            'node_id', $1, \
+                            'observed', p.observed, \
+                            'generation', p.runtime_generation, \
+                            'fence_token', p.fence_token\
+                        ), \
+                        nextval('mabox_order_seq') \
+                 FROM preserved_sb p \
+                 RETURNING sandbox_id\
+             ), updated_sb AS (\
                  UPDATE mabox_sandboxes \
                  SET observed = 'Failed', \
                      desired = 'Stopped', \
@@ -2057,6 +2101,7 @@ pub(crate) async fn op_reconcile_node_restart_at(
                      autopause_due_at_unix_ms = NULL \
                  WHERE assigned_node = $1 \
                    AND observed NOT IN ('Stopped', 'Failed') \
+                   AND NOT (observed IN ('Running', 'Paused') AND sandbox_id = ANY($5::text[])) \
                  RETURNING tenant_id, sandbox_id, spec, runtime_generation, fence_token, insert_order\
              ), ordered_sb AS MATERIALIZED (\
                  SELECT tenant_id, sandbox_id, spec, runtime_generation, fence_token \
@@ -2105,17 +2150,33 @@ pub(crate) async fn op_reconcile_node_restart_at(
                  FROM ordered_sb s \
                  CROSS JOIN (SELECT count(*) FROM ins_audits) AS _after_ops\
              ) \
-             SELECT (SELECT count(*)::bigint FROM updated_sb), nextval('mabox_revision_seq')",
+             SELECT (SELECT count(*)::bigint FROM updated_sb), \
+                    COALESCE((SELECT array_agg(sandbox_id) FROM ins_preserved_audits), ARRAY[]::text[]), \
+                    nextval('mabox_revision_seq')",
         )
         .await
         .map_err(backend_err)?;
     let row = client
-        .query_one(&stmt, &[&node_id, &err_msg, &audit_at, &audit_details])
+        .query_one(
+            &stmt,
+            &[
+                &node_id,
+                &err_msg,
+                &audit_at,
+                &audit_details,
+                &preserved_vec,
+            ],
+        )
         .await
         .map_err(backend_err)?;
     let affected = row.try_get::<_, i64>(0).map_err(backend_err)?;
-    u64::try_from(affected)
-        .map_err(|_| ControlError::Store(StoreError::Backend("negative reconcile count".into())))
+    let preserved: Vec<String> = row.try_get(1).map_err(backend_err)?;
+    let failed_sandboxes = u64::try_from(affected)
+        .map_err(|_| ControlError::Store(StoreError::Backend("negative reconcile count".into())))?;
+    Ok(NodeRestartReconcileReport {
+        failed_sandboxes,
+        preserved_sandboxes: preserved,
+    })
 }
 
 #[allow(clippy::too_many_lines)]

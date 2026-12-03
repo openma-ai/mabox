@@ -16,6 +16,7 @@
 //! 5. **Optional fallback**: [`crate::ContainerRuntime`] (Docker / Podman, explicit
 //!    `--runtime container` or fallback when native VM artifacts are not yet initialized)
 
+use std::collections::HashSet;
 use std::env;
 use std::fmt;
 use std::io;
@@ -37,10 +38,11 @@ use super::{
     GuestDirEntry, GuestExecResult, GuestExecSignalResult, GuestFileData, GuestOutputStream,
     GuestPathStat, HostCapabilities, HostMemoryInfo, InMemoryExecHandle, InMemoryRuntime,
     InMemoryRuntimeError, LazyMemoryCapabilities, LinuxNamespaceCapabilities, LinuxNamespaceError,
-    LinuxNamespaceRuntime, RuntimeControl, SandboxTelemetrySnapshot, TemplateBuildOutcome,
-    VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError, probe_apple_vz_capabilities,
-    probe_container_capabilities, probe_host_capabilities, probe_lazy_memory_capabilities,
-    probe_linux_namespace_capabilities, probe_wsl_capabilities,
+    LinuxNamespaceRuntime, ReattachReport, RuntimeControl, SandboxTelemetrySnapshot,
+    TemplateBuildOutcome, UpgradeDrainReport, VzExecHandle, WslCapabilities, WslRuntime,
+    WslRuntimeError, probe_apple_vz_capabilities, probe_container_capabilities,
+    probe_host_capabilities, probe_lazy_memory_capabilities, probe_linux_namespace_capabilities,
+    probe_wsl_capabilities,
 };
 
 static NEXT_HANDLE_RPC_ID: AtomicU64 = AtomicU64::new(1_000_000);
@@ -768,9 +770,23 @@ impl ManagedRuntime {
     ///
     /// Returns the backend-specific cleanup error.
     pub fn cleanup_orphans(&self) -> Result<usize, ManagedRuntimeError> {
+        let empty = HashSet::new();
+        self.cleanup_orphans_skipping(&empty)
+    }
+
+    /// Cleans up orphaned host resources while skipping live sandboxes that
+    /// were reattached via [`Self::reattach_sandboxes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend-specific cleanup error.
+    pub fn cleanup_orphans_skipping(
+        &self,
+        skip_sandboxes: &HashSet<String>,
+    ) -> Result<usize, ManagedRuntimeError> {
         match self {
             Self::Firecracker(runtime) => runtime
-                .cleanup_orphaned_processes()
+                .cleanup_orphaned_processes_skipping(skip_sandboxes)
                 .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
                 .map_err(ManagedRuntimeError::Firecracker),
             Self::AppleVz(runtime) => runtime
@@ -786,6 +802,53 @@ impl ManagedRuntime {
                 .cleanup_orphaned_containers()
                 .map_err(ManagedRuntimeError::Container),
             Self::InMemory(_) => Ok(0),
+        }
+    }
+
+    /// Scans local runtime state and reattaches live sandboxes owned by this
+    /// backend (currently supported on `Firecracker`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend-specific reattach error.
+    pub fn reattach_sandboxes(&mut self) -> Result<ReattachReport, ManagedRuntimeError> {
+        self.reattach_sandboxes_matching(|_| true)
+    }
+
+    /// Reattaches live sandboxes whose `sandbox_id` satisfies `predicate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend-specific reattach error.
+    pub fn reattach_sandboxes_matching<F>(
+        &mut self,
+        predicate: F,
+    ) -> Result<ReattachReport, ManagedRuntimeError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .reattach_sandboxes_matching(predicate)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => Ok(ReattachReport::default()),
+        }
+    }
+
+    /// Prepares live sandboxes for a rolling worker restart, detaching
+    /// reattachable microVMs without killing them when supported.
+    pub fn prepare_for_upgrade(&mut self) -> UpgradeDrainReport {
+        match self {
+            Self::Firecracker(runtime) => runtime.prepare_for_upgrade(),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => UpgradeDrainReport::default(),
         }
     }
 

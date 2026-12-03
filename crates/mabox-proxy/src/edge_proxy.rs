@@ -597,6 +597,128 @@ impl EdgeProxyStats {
             agent_pty_total: self.agent_pty_total.load(Ordering::Relaxed),
         }
     }
+
+    /// Renders all edge proxy counters and worker gauges in Prometheus `0.0.4` text format.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn render_prometheus(&self, pool: &str, connected_workers: usize) -> String {
+        let snap = self.snapshot();
+        let escaped_pool = pool
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        let mut out = String::with_capacity(1024);
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_requests_total Total public ingress HTTP requests received by mabox-edge-proxy."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_requests_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_requests_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.requests_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_websocket_upgrades_total Total WebSocket upgrades proxied through mabox-edge-proxy."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_websocket_upgrades_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_websocket_upgrades_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.websocket_upgrades
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_connect_tunnels_total Total HTTP CONNECT tunnels proxied through mabox-edge-proxy."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_connect_tunnels_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_connect_tunnels_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.connect_tunnels
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_auth_rejections_total Total preview/agent requests rejected due to authentication failures."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_auth_rejections_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_auth_rejections_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.auth_rejections
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_auto_resume_triggers_total Total transparent auto-resume wakeups triggered for paused sandboxes."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_auto_resume_triggers_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_auto_resume_triggers_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.auto_resume_triggers
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_auto_resume_coalesced_total Total concurrent ingress requests coalesced behind an in-flight auto-resume."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_auto_resume_coalesced_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_auto_resume_coalesced_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.auto_resume_coalesced
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_reroute_retries_total Total tunnel route cache misses or reroute retries."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_reroute_retries_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_reroute_retries_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.reroute_retries
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_agent_exec_total Total direct edge data-plane exec RPCs."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_agent_exec_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_agent_exec_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.agent_exec_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_agent_fs_total Total direct edge data-plane filesystem RPCs."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_agent_fs_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_agent_fs_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.agent_fs_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_agent_pty_total Total direct edge data-plane interactive PTY sessions."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_agent_pty_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_agent_pty_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.agent_pty_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_connected_workers Current number of connected worker reverse tunnels in this pool."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_connected_workers gauge");
+        let _ = writeln!(
+            out,
+            "mabox_edge_connected_workers{{pool=\"{escaped_pool}\"}} {connected_workers}"
+        );
+        out
+    }
 }
 
 #[derive(Clone)]
@@ -1088,6 +1210,13 @@ async fn handle_public_connection(
             !draining
         );
         let _ = send_json_response(&mut client, 200, "OK", &body).await;
+        return;
+    }
+
+    if method == "GET" && matches!(path, "/metrics" | "/_mabox/metrics") {
+        let workers = state.tunnels.connected_nodes().len();
+        let body = state.stats.render_prometheus(&state.config.pool, workers);
+        let _ = send_prometheus_response(&mut client, &body).await;
         return;
     }
 
@@ -2025,6 +2154,15 @@ pub(crate) async fn send_json_response(
     stream.flush().await
 }
 
+async fn send_prometheus_response(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await
+}
+
 async fn send_cookie_redirect(
     stream: &mut TcpStream,
     location: &str,
@@ -2478,5 +2616,55 @@ mod tests {
         assert!(report.deregistered);
         assert_eq!(report.remaining_streams, 0);
         assert!(resolver.deregistered.load(Ordering::Relaxed) >= 1);
+    }
+
+    struct DummyResolver;
+    impl EdgeRouteResolver for DummyResolver {
+        fn lookup_route<'a>(
+            &'a self,
+            _sandbox_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn trigger_resume<'a>(
+            &'a self,
+            _route: &'a SandboxRouteInfo,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn edge_proxy_metrics_endpoint_renders_prometheus_format() {
+        let cfg = EdgeProxyConfig {
+            pool: "us-east-1".to_owned(),
+            ..EdgeProxyConfig::default()
+        };
+        let handle = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().expect("addr"),
+            "127.0.0.1:0".parse().expect("addr"),
+            cfg,
+            Arc::new(DummyResolver),
+        )
+        .await
+        .expect("bind edge proxy");
+
+        for path in ["/metrics", "/_mabox/metrics"] {
+            let mut stream = TcpStream::connect(handle.public_addr())
+                .await
+                .expect("connect");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.expect("read");
+            let text = String::from_utf8(resp).expect("utf8");
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(text.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+            assert!(text.contains("mabox_edge_requests_total{pool=\"us-east-1\"}"));
+            assert!(text.contains("mabox_edge_connected_workers{pool=\"us-east-1\"} 0"));
+        }
     }
 }

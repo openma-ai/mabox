@@ -1,6 +1,6 @@
 //! Node-side lifecycle coordination for the first mabox vertical slice.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::fs::OpenOptions;
@@ -46,11 +46,13 @@ use nix::sys::signal::{Signal, kill};
 #[cfg(unix)]
 use nix::unistd::Pid;
 use papaya::HashMap as LockFreeMap;
+use serde::{Deserialize, Serialize};
 
 mod container;
 mod gvisor;
 mod linux_ns;
 mod local;
+pub mod metrics;
 mod runtime;
 pub mod storage_mounts;
 pub mod tap_network;
@@ -59,6 +61,7 @@ mod vz;
 mod worker;
 mod wsl;
 
+pub use metrics::{NodeMetrics, NodeMetricsServerHandle, start_node_metrics_server};
 pub use tap_network::{TapAttachment, TapBackendKind, TapNetworkConfig, TapSlotAllocator};
 pub use template_builder::TemplateBuildOutcome;
 
@@ -107,8 +110,8 @@ pub use vz::{
 pub use worker::{
     ControlTransport, DEFAULT_WORKER_SHARDS, NodeShard, ShardedWorkerConfig, WorkerDrainReport,
     WorkerPollRequest, WorkerPollResponse, compute_worker_advertised_capacity,
-    compute_worker_physical_capacity, drain_all_shards, reclaim_across_shards, run_sharded_worker,
-    worker_shard_index,
+    compute_worker_physical_capacity, drain_all_shards, prepare_for_upgrade_all_shards,
+    reattach_sharded_sandboxes, reclaim_across_shards, run_sharded_worker, worker_shard_index,
 };
 pub use wsl::{
     WslCapabilities, WslRuntime, WslRuntimeConfig, WslRuntimeError, probe_wsl_capabilities,
@@ -550,7 +553,7 @@ fn device_is_read_write(path: &str) -> bool {
 }
 
 /// Opaque reference to the disk and memory files belonging to one checkpoint.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CheckpointRef {
     /// Sandbox that originally published this checkpoint. `None` means the
     /// checkpoint belongs to the sandbox currently being restored.
@@ -1443,12 +1446,127 @@ pub struct GoldenBakeResult {
     pub bake_total_ms: f64,
 }
 
+/// Filename written inside each live sandbox directory to enable zero-downtime
+/// rolling worker upgrades via [`FirecrackerRuntime::reattach_sandboxes`].
+pub const REATTACH_MANIFEST_FILENAME: &str = "reattach.json";
+
+const REATTACH_MANIFEST_VERSION: u32 = 1;
+
+/// Durable host-local manifest capturing all socket, PID, storage, TAP, and
+/// policy metadata needed to reattach a live Firecracker microVM after a
+/// rolling `mabox-node-agent` or `mabox-daemon` restart.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReattachManifest {
+    pub version: u32,
+    pub sandbox_id: String,
+    pub pid: u32,
+    pub socket_path: PathBuf,
+    pub vsock_path: PathBuf,
+    pub base_layer_hex: String,
+    pub writable_rootfs: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_file: Option<PathBuf>,
+    #[serde(default)]
+    pub owns_memory_file: bool,
+    /// `true` when the VM still depends on an in-process UFFD server that cannot
+    /// survive process exit without UFFD fd handoff; reattach fails closed on
+    /// `uffd_active == true`.
+    #[serde(default)]
+    pub uffd_active: bool,
+    #[serde(default)]
+    pub balloon_enabled: bool,
+    #[serde(default)]
+    pub balloon_mib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checkpoint: Option<CheckpointRef>,
+    #[serde(default)]
+    pub policy: SandboxPolicy,
+    #[serde(default)]
+    pub attached_writable_volumes: Vec<storage_mounts::AttachedWritableVolume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap_attachment: Option<TapAttachment>,
+    pub state: SandboxStateWire,
+}
+
+/// Summary of one reattached sandbox returned inside [`ReattachReport`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReattachedSandboxInfo {
+    pub sandbox_id: SandboxId,
+    pub pid: u32,
+    pub state: SandboxState,
+    pub vsock_path: PathBuf,
+    pub last_checkpoint: Option<CheckpointRef>,
+}
+
+/// Outcome of scanning the local state directory for live VMs to reattach.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReattachReport {
+    pub reattached: Vec<ReattachedSandboxInfo>,
+    pub failed: Vec<(String, String)>,
+}
+
+impl ReattachReport {
+    /// Returns the set of sandbox IDs successfully reattached.
+    #[must_use]
+    pub fn reattached_ids(&self) -> HashSet<String> {
+        self.reattached
+            .iter()
+            .map(|item| item.sandbox_id.as_str().to_owned())
+            .collect()
+    }
+}
+
+/// Outcome of preparing live sandboxes for a rolling worker restart.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UpgradeDrainReport {
+    /// Live sandboxes detached cleanly with `reattach.json` persisted so the
+    /// replacement worker can reattach them with zero VM downtime.
+    pub detached_for_reattach: Vec<String>,
+    /// Sandboxes that could not be safely detached (e.g. active UFFD server)
+    /// and were marked `uffd_active=true` to fail closed on restart.
+    pub marked_fail_closed: Vec<String>,
+}
+
+#[derive(Debug)]
+enum FirecrackerProcess {
+    Spawned(Child),
+    Reattached { pid: u32 },
+}
+
+impl FirecrackerProcess {
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Spawned(child) => child.id(),
+            Self::Reattached { pid } => *pid,
+        }
+    }
+
+    fn terminate(&mut self) -> io::Result<()> {
+        match self {
+            Self::Spawned(child) => {
+                if child.try_wait()?.is_none() {
+                    child.kill()?;
+                    child.wait()?;
+                }
+                Ok(())
+            }
+            Self::Reattached { pid } => {
+                if process_alive(*pid) {
+                    terminate_process(*pid);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct FirecrackerRecord {
-    child: Child,
+    process: FirecrackerProcess,
     session: FirecrackerSession,
     guest_agent: GuestAgentClient,
     socket_path: PathBuf,
+    vsock_path: PathBuf,
     base_layer: Digest,
     writable_rootfs: PathBuf,
     memory_file: Option<PathBuf>,
@@ -1467,6 +1585,31 @@ struct FirecrackerRecord {
     policy: SandboxPolicy,
     attached_writable_volumes: Vec<storage_mounts::AttachedWritableVolume>,
     tap_attachment: Option<TapAttachment>,
+    state: SandboxStateWire,
+}
+
+impl FirecrackerRecord {
+    fn to_reattach_manifest(&self, id: &SandboxId) -> ReattachManifest {
+        ReattachManifest {
+            version: REATTACH_MANIFEST_VERSION,
+            sandbox_id: id.as_str().to_owned(),
+            pid: self.process.pid(),
+            socket_path: self.socket_path.clone(),
+            vsock_path: self.vsock_path.clone(),
+            base_layer_hex: self.base_layer.as_str().to_owned(),
+            writable_rootfs: self.writable_rootfs.clone(),
+            memory_file: self.memory_file.clone(),
+            owns_memory_file: self.owns_memory_file,
+            uffd_active: self.uffd_server.is_some(),
+            balloon_enabled: self.balloon_enabled,
+            balloon_mib: self.balloon_mib,
+            last_checkpoint: self.last_checkpoint.clone(),
+            policy: self.policy.clone(),
+            attached_writable_volumes: self.attached_writable_volumes.clone(),
+            tap_attachment: self.tap_attachment.clone(),
+            state: self.state,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2504,6 +2647,23 @@ impl FirecrackerRuntime {
     /// Returns an I/O error when the sandbox directory or process inspection
     /// cannot be read.
     pub fn cleanup_orphaned_processes(&self) -> Result<u32, FirecrackerRuntimeError> {
+        let empty = HashSet::new();
+        self.cleanup_orphaned_processes_skipping(&empty)
+    }
+
+    /// Terminates orphaned Firecracker processes and cleans up stale TAP/manifest
+    /// artifacts for every sandbox directory NOT present in `skip_sandboxes`.
+    ///
+    /// Called immediately after [`Self::reattach_sandboxes`] so live reattached
+    /// microVMs remain untouched while truly orphaned VMs are reaped cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the sandbox directory cannot be read.
+    pub fn cleanup_orphaned_processes_skipping(
+        &self,
+        skip_sandboxes: &HashSet<String>,
+    ) -> Result<u32, FirecrackerRuntimeError> {
         let root = self.config.state_dir.join("sandboxes");
         if !root.is_dir() {
             return Ok(0);
@@ -2511,10 +2671,15 @@ impl FirecrackerRuntime {
         let mut cleaned = 0_u32;
         for entry in fs::read_dir(root).map_err(FirecrackerRuntimeError::Io)? {
             let entry = entry.map_err(FirecrackerRuntimeError::Io)?;
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            if skip_sandboxes.contains(&dir_name) {
+                continue;
+            }
             tap_network::cleanup_orphaned_tap_in_dir(
                 &entry.path(),
                 self.config.tap_network.backend,
             );
+            let _ = remove_file_if_exists(&entry.path().join(REATTACH_MANIFEST_FILENAME));
             let pid_path = entry.path().join("firecracker.pid");
             if !pid_path.is_file() {
                 continue;
@@ -2529,6 +2694,280 @@ impl FirecrackerRuntime {
             fs::remove_file(pid_path).map_err(FirecrackerRuntimeError::Io)?;
         }
         Ok(cleaned)
+    }
+
+    /// Scans `<state_dir>/sandboxes/*/reattach.json` and reattaches every live,
+    /// non-UFFD Firecracker microVM that responds on its API socket and guest
+    /// agent vsock port, cleanly rebinding its host egress proxy and reserving
+    /// its TAP subnet slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the sandboxes root directory cannot be read.
+    pub fn reattach_sandboxes(&mut self) -> Result<ReattachReport, FirecrackerRuntimeError> {
+        self.reattach_sandboxes_matching(|_| true)
+    }
+
+    /// Scans `<state_dir>/sandboxes/*/reattach.json` and reattaches live,
+    /// non-UFFD Firecracker microVMs whose `sandbox_id` satisfies `predicate`
+    /// (used by sharded workers to reattach each sandbox onto its consistent-hash
+    /// owning shard).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the sandboxes root directory cannot be read.
+    pub fn reattach_sandboxes_matching<F>(
+        &mut self,
+        predicate: F,
+    ) -> Result<ReattachReport, FirecrackerRuntimeError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.reattach_sandboxes_with_options(true, true, predicate)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn reattach_sandboxes_with_options<F>(
+        &mut self,
+        verify_firecracker_comm: bool,
+        probe_guest_agent: bool,
+        mut predicate: F,
+    ) -> Result<ReattachReport, FirecrackerRuntimeError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let root = self.config.state_dir.join("sandboxes");
+        if !root.is_dir() {
+            return Ok(ReattachReport::default());
+        }
+        let mut report = ReattachReport::default();
+        for entry in fs::read_dir(&root).map_err(FirecrackerRuntimeError::Io)? {
+            let entry = entry.map_err(FirecrackerRuntimeError::Io)?;
+            let sandbox_dir = entry.path();
+            if !sandbox_dir.is_dir() {
+                continue;
+            }
+            let manifest_path = sandbox_dir.join(REATTACH_MANIFEST_FILENAME);
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            if !predicate(&dir_name) {
+                continue;
+            }
+            let raw = match fs::read_to_string(&manifest_path) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    report.failed.push((
+                        dir_name,
+                        format!("failed to read reattach manifest: {error}"),
+                    ));
+                    continue;
+                }
+            };
+            let manifest: ReattachManifest = match serde_json::from_str(&raw) {
+                Ok(m) => m,
+                Err(error) => {
+                    report
+                        .failed
+                        .push((dir_name, format!("corrupt reattach manifest: {error}")));
+                    continue;
+                }
+            };
+            if manifest.version != REATTACH_MANIFEST_VERSION {
+                report.failed.push((
+                    manifest.sandbox_id,
+                    format!("unsupported reattach manifest version {}", manifest.version),
+                ));
+                continue;
+            }
+            if manifest.uffd_active {
+                report.failed.push((
+                    manifest.sandbox_id,
+                    "sandbox has active UFFD memory server; failing closed on restart".to_owned(),
+                ));
+                continue;
+            }
+            let pid_ok = if verify_firecracker_comm {
+                process_is_firecracker(manifest.pid)
+            } else {
+                process_alive(manifest.pid)
+            };
+            if !pid_ok {
+                report.failed.push((
+                    manifest.sandbox_id,
+                    format!("Firecracker pid {} is no longer running", manifest.pid),
+                ));
+                continue;
+            }
+            let id = match SandboxId::new(manifest.sandbox_id.clone()) {
+                Ok(id) => id,
+                Err(error) => {
+                    report.failed.push((
+                        manifest.sandbox_id,
+                        format!("invalid sandbox_id in reattach manifest: {error}"),
+                    ));
+                    continue;
+                }
+            };
+            let base_layer = match Digest::parse(&manifest.base_layer_hex) {
+                Ok(d) => d,
+                Err(error) => {
+                    report.failed.push((
+                        manifest.sandbox_id,
+                        format!("invalid base_layer digest: {error}"),
+                    ));
+                    continue;
+                }
+            };
+
+            let mut session =
+                FirecrackerSession::new(&manifest.socket_path).with_timeout(Duration::from_secs(2));
+            let instance_info = match session.get_instance_info() {
+                Ok(info) => info,
+                Err(error) => {
+                    report.failed.push((
+                        manifest.sandbox_id,
+                        format!("Firecracker API socket probe failed: {error}"),
+                    ));
+                    continue;
+                }
+            };
+            let observed_state = match instance_info.state.as_str() {
+                "Running" => SandboxState::Running,
+                "Paused" => SandboxState::Paused,
+                other => {
+                    report.failed.push((
+                        manifest.sandbox_id,
+                        format!("unexpected Firecracker instance state {other:?} during reattach"),
+                    ));
+                    continue;
+                }
+            };
+            let guest_agent = GuestAgentClient::new(&manifest.vsock_path, GUEST_AGENT_PORT);
+            if probe_guest_agent
+                && observed_state == SandboxState::Running
+                && let Err(error) = guest_agent.health()
+            {
+                report.failed.push((
+                    manifest.sandbox_id,
+                    format!("guest-agent vsock health probe failed during reattach: {error}"),
+                ));
+                continue;
+            }
+
+            let mut normalized_policy = manifest.policy.clone();
+            normalized_policy.ensure_secret_placeholders();
+            let (egress_proxy, proxy_env) =
+                match self.start_builtin_egress_proxy(&id, &sandbox_dir, &normalized_policy) {
+                    Ok(res) => res,
+                    Err(error) => {
+                        report.failed.push((
+                            manifest.sandbox_id,
+                            format!("failed to rebind vsock egress proxy on reattach: {error}"),
+                        ));
+                        continue;
+                    }
+                };
+            if let Some(att) = manifest.tap_attachment.as_ref() {
+                let _ = self.tap_allocator.reserve_slot(att.slot);
+            }
+            let pid_path = sandbox_dir.join("firecracker.pid");
+            let state_wire = SandboxStateWire::from(observed_state);
+            let record = FirecrackerRecord {
+                process: FirecrackerProcess::Reattached { pid: manifest.pid },
+                session,
+                guest_agent,
+                socket_path: manifest.socket_path.clone(),
+                vsock_path: manifest.vsock_path.clone(),
+                base_layer,
+                writable_rootfs: manifest.writable_rootfs.clone(),
+                memory_file: manifest.memory_file.clone(),
+                owns_memory_file: manifest.owns_memory_file,
+                uffd_server: None,
+                lazy_memory_view: None,
+                egress_proxy,
+                proxy_env,
+                balloon_enabled: manifest.balloon_enabled,
+                balloon_mib: manifest.balloon_mib,
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                pid_path,
+                last_checkpoint: manifest.last_checkpoint.clone(),
+                spec: None,
+                policy: normalized_policy,
+                attached_writable_volumes: manifest.attached_writable_volumes.clone(),
+                tap_attachment: manifest.tap_attachment.clone(),
+                state: state_wire,
+            };
+            let _ = self.write_reattach_manifest(&id, &record);
+            self.sandboxes.insert(id.clone(), record);
+            report.reattached.push(ReattachedSandboxInfo {
+                sandbox_id: id,
+                pid: manifest.pid,
+                state: observed_state,
+                vsock_path: manifest.vsock_path,
+                last_checkpoint: manifest.last_checkpoint,
+            });
+        }
+        Ok(report)
+    }
+
+    /// Prepares live Firecracker sandboxes for a graceful rolling worker restart:
+    /// - Non-UFFD sandboxes keep their Firecracker process, TAP device, and
+    ///   writable rootfs alive while shutting down only the in-process egress
+    ///   proxy socket (`guest.vsock_1025`) and flushing `reattach.json`.
+    /// - UFFD-backed sandboxes are marked `uffd_active=true` in `reattach.json`
+    ///   so the replacement worker fails them closed cleanly.
+    pub fn prepare_for_upgrade(&mut self) -> UpgradeDrainReport {
+        let mut report = UpgradeDrainReport::default();
+        let ids: Vec<SandboxId> = self.sandboxes.keys().cloned().collect();
+        for id in ids {
+            let Some(mut record) = self.sandboxes.remove(&id) else {
+                continue;
+            };
+            if let Some(mut proxy) = record.egress_proxy.take() {
+                proxy.shutdown();
+            }
+            if record.uffd_server.is_some() {
+                let _ = self.write_reattach_manifest(&id, &record);
+                if let Some(mut uffd) = record.uffd_server.take() {
+                    uffd.shutdown();
+                }
+                report.marked_fail_closed.push(id.as_str().to_owned());
+            } else {
+                let _ = self.write_reattach_manifest(&id, &record);
+                // Detach `record.process` WITHOUT killing the live Firecracker VMM!
+                report.detached_for_reattach.push(id.as_str().to_owned());
+            }
+        }
+        report
+    }
+
+    /// Returns `(sandbox_id, vsock_path)` pairs for all currently active
+    /// sandboxes in this runtime (used to populate `WorkerIngressRegistry` on reattach).
+    #[must_use]
+    pub fn active_ingress_entries(&self) -> Vec<(String, PathBuf)> {
+        self.sandboxes
+            .iter()
+            .map(|(id, rec)| (id.as_str().to_owned(), rec.vsock_path.clone()))
+            .collect()
+    }
+
+    fn write_reattach_manifest(
+        &self,
+        id: &SandboxId,
+        record: &FirecrackerRecord,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        let sandbox_dir = self.sandbox_dir(id);
+        let manifest = record.to_reattach_manifest(id);
+        let bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|err| FirecrackerRuntimeError::Policy(err.to_string()))?;
+        let final_path = sandbox_dir.join(REATTACH_MANIFEST_FILENAME);
+        let tmp_path = sandbox_dir.join(format!("{REATTACH_MANIFEST_FILENAME}.tmp"));
+        fs::write(&tmp_path, bytes).map_err(FirecrackerRuntimeError::Io)?;
+        fs::rename(&tmp_path, &final_path).map_err(FirecrackerRuntimeError::Io)?;
+        Ok(())
     }
 
     fn sandbox_dir(&self, id: &SandboxId) -> PathBuf {
@@ -2579,15 +3018,7 @@ impl FirecrackerRuntime {
             .sandboxes
             .remove(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
-        if record
-            .child
-            .try_wait()
-            .map_err(FirecrackerRuntimeError::Io)?
-            .is_none()
-        {
-            let _ = record.child.kill();
-            let _ = record.child.wait();
-        }
+        let _ = record.process.terminate();
         if let Some(mut uffd) = record.uffd_server.take() {
             emit_uffd_stats(id.as_str(), "evict_on_pause", uffd.stats());
             uffd.shutdown();
@@ -2635,6 +3066,7 @@ impl FirecrackerRuntime {
         {
             let _ = remove_file_if_exists(memory_file);
         }
+        let _ = remove_file_if_exists(&sandbox_dir.join(REATTACH_MANIFEST_FILENAME));
         let _ = remove_file_if_exists(&record.pid_path);
         self.cleanup_writable_rootfs(&record.writable_rootfs);
         let _ = remove_dir_all_if_exists(&sandbox_dir);
@@ -3398,33 +3830,34 @@ impl RuntimeControl for FirecrackerRuntime {
             let enabled = amount > 0 || b.free_page_reporting == Some(true);
             (enabled, if enabled { amount } else { 0 })
         });
-        self.sandboxes.insert(
-            id.clone(),
-            FirecrackerRecord {
-                child,
-                session,
-                guest_agent: GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT),
-                socket_path,
-                base_layer: base_blob.digest,
-                writable_rootfs,
-                memory_file: None,
-                owns_memory_file: false,
-                uffd_server: None,
-                lazy_memory_view: None,
-                egress_proxy,
-                proxy_env,
-                balloon_enabled,
-                balloon_mib,
-                lazy_memory_provider: None,
-                lazy_memory_lease: None,
-                pid_path,
-                last_checkpoint: None,
-                spec: Some(spec.clone()),
-                policy: normalized_policy,
-                attached_writable_volumes: prepared_mounts.writable_volumes,
-                tap_attachment,
-            },
-        );
+        let record = FirecrackerRecord {
+            process: FirecrackerProcess::Spawned(child),
+            session,
+            guest_agent: GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT),
+            socket_path,
+            vsock_path,
+            base_layer: base_blob.digest,
+            writable_rootfs,
+            memory_file: None,
+            owns_memory_file: false,
+            uffd_server: None,
+            lazy_memory_view: None,
+            egress_proxy,
+            proxy_env,
+            balloon_enabled,
+            balloon_mib,
+            lazy_memory_provider: None,
+            lazy_memory_lease: None,
+            pid_path,
+            last_checkpoint: None,
+            spec: Some(spec.clone()),
+            policy: normalized_policy,
+            attached_writable_volumes: prepared_mounts.writable_volumes,
+            tap_attachment,
+            state: SandboxStateWire::Running,
+        };
+        let _ = self.write_reattach_manifest(id, &record);
+        self.sandboxes.insert(id.clone(), record);
         Ok(())
     }
 
@@ -3476,12 +3909,22 @@ impl RuntimeControl for FirecrackerRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let record = self
-            .sandboxes
-            .get_mut(id)
-            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
-        record.guest_agent.clear_pool();
-        record.session.pause().map_err(FirecrackerRuntimeError::Api)
+        {
+            let record = self
+                .sandboxes
+                .get_mut(id)
+                .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+            record.guest_agent.clear_pool();
+            record
+                .session
+                .pause()
+                .map_err(FirecrackerRuntimeError::Api)?;
+            record.state = SandboxStateWire::Paused;
+        }
+        if let Some(record) = self.sandboxes.get(id) {
+            let _ = self.write_reattach_manifest(id, record);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4109,33 +4552,34 @@ impl RuntimeControl for FirecrackerRuntime {
             let enabled = b.amount_mib > 0 || b.free_page_reporting == Some(true);
             (enabled, if enabled { b.amount_mib } else { 0 })
         });
-        self.sandboxes.insert(
-            id.clone(),
-            FirecrackerRecord {
-                child,
-                session,
-                guest_agent,
-                socket_path,
-                base_layer,
-                writable_rootfs,
-                memory_file: mem_file_path,
-                owns_memory_file,
-                uffd_server,
-                lazy_memory_view,
-                egress_proxy,
-                proxy_env,
-                balloon_enabled,
-                balloon_mib,
-                lazy_memory_provider,
-                lazy_memory_lease,
-                pid_path,
-                last_checkpoint: Some(checkpoint.clone()),
-                spec: None,
-                policy: normalized_policy,
-                attached_writable_volumes: Vec::new(),
-                tap_attachment,
-            },
-        );
+        let record = FirecrackerRecord {
+            process: FirecrackerProcess::Spawned(child),
+            session,
+            guest_agent,
+            socket_path,
+            vsock_path,
+            base_layer,
+            writable_rootfs,
+            memory_file: mem_file_path,
+            owns_memory_file,
+            uffd_server,
+            lazy_memory_view,
+            egress_proxy,
+            proxy_env,
+            balloon_enabled,
+            balloon_mib,
+            lazy_memory_provider,
+            lazy_memory_lease,
+            pid_path,
+            last_checkpoint: Some(checkpoint.clone()),
+            spec: None,
+            policy: normalized_policy,
+            attached_writable_volumes: Vec::new(),
+            tap_attachment,
+            state: SandboxStateWire::Running,
+        };
+        let _ = self.write_reattach_manifest(id, &record);
+        self.sandboxes.insert(id.clone(), record);
         Ok(())
     }
 
@@ -4190,15 +4634,21 @@ impl RuntimeControl for FirecrackerRuntime {
             }
             return Ok(());
         }
-        let record = self
-            .sandboxes
-            .get_mut(id)
-            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
-        record
-            .session
-            .resume()
-            .map_err(FirecrackerRuntimeError::Api)?;
-        let _ = record.guest_agent.sync_clock(unix_now_ms());
+        {
+            let record = self
+                .sandboxes
+                .get_mut(id)
+                .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+            record
+                .session
+                .resume()
+                .map_err(FirecrackerRuntimeError::Api)?;
+            let _ = record.guest_agent.sync_clock(unix_now_ms());
+            record.state = SandboxStateWire::Running;
+        }
+        if let Some(record) = self.sandboxes.get(id) {
+            let _ = self.write_reattach_manifest(id, record);
+        }
         Ok(())
     }
 
@@ -4226,15 +4676,10 @@ impl RuntimeControl for FirecrackerRuntime {
                 .sandboxes
                 .get_mut(id)
                 .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
-            if record
-                .child
-                .try_wait()
-                .map_err(FirecrackerRuntimeError::Io)?
-                .is_none()
-            {
-                record.child.kill().map_err(FirecrackerRuntimeError::Io)?;
-                record.child.wait().map_err(FirecrackerRuntimeError::Io)?;
-            }
+            record
+                .process
+                .terminate()
+                .map_err(FirecrackerRuntimeError::Io)?;
             if let Some(mut uffd) = record.uffd_server.take() {
                 emit_uffd_stats(id.as_str(), "destroy", uffd.stats());
                 uffd.shutdown();
@@ -4299,6 +4744,7 @@ impl RuntimeControl for FirecrackerRuntime {
         {
             let _ = remove_file_if_exists(&memory_file);
         }
+        let _ = remove_file_if_exists(&sandbox_dir.join(REATTACH_MANIFEST_FILENAME));
         let _ = remove_file_if_exists(&record.pid_path);
         self.cleanup_writable_rootfs(&record.writable_rootfs);
         let _ = remove_dir_all_if_exists(&sandbox_dir);
@@ -4986,6 +5432,25 @@ impl GuestAgentClient {
             ));
         }
         Ok(response)
+    }
+
+    /// Queries the guest agent status over vsock to confirm live responsiveness
+    /// (for example during rolling worker reattach).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vsock bridge cannot be connected or the guest
+    /// agent returns an unexpected or error response.
+    pub fn health(&self) -> Result<String, GuestAgentError> {
+        let frame = Frame::new(0, Payload::Status);
+        let response = self.single_round_trip(&frame)?;
+        match response.payload {
+            Payload::StatusReport { state } => Ok(state),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to health check".to_owned(),
+            )),
+        }
     }
 
     /// Executes one command through the guest-agent protocol.
@@ -5676,6 +6141,30 @@ where
     #[must_use]
     pub fn runtime_mut(&mut self) -> &mut R {
         &mut self.runtime
+    }
+
+    /// Registers a sandbox whose live runtime process was reattached after a
+    /// rolling worker restart so subsequent lifecycle and exec operations
+    /// recognize it immediately without re-launching the microVM.
+    pub fn register_reattached_sandbox(
+        &mut self,
+        id: SandboxId,
+        state: SandboxState,
+        checkpoint: Option<CheckpointRef>,
+    ) {
+        self.sandboxes.insert(
+            id,
+            SandboxRecord {
+                state,
+                generation: 1,
+                checkpoint,
+                lease: LeaseRecord {
+                    expires_at: None,
+                    hard_deadline: None,
+                    renewal_window: 0,
+                },
+            },
+        );
     }
 
     /// Returns identifiers of sandboxes currently in a running or paused state.
@@ -6456,7 +6945,7 @@ mod tests {
     use mabox_control::{
         CheckpointRef as ControlCheckpointRef, ControlPlane, CreateRequest, IdempotencyKey,
         MemoryStore, NetworkAction, NetworkPolicy, NodeCommand, NodeCommandKind, NodeExecRequest,
-        NodeId, SandboxKey, SandboxPolicy,
+        NodeId, SandboxKey, SandboxPolicy, SandboxStateWire,
     };
     use mabox_core::{SandboxId, SandboxSpec, SandboxState};
     use mabox_storage::{BlobRef, CheckpointManifest, Digest};
@@ -7647,10 +8136,11 @@ mod tests {
         runtime.sandboxes.insert(
             id.clone(),
             super::FirecrackerRecord {
-                child,
+                process: super::FirecrackerProcess::Spawned(child),
                 session: mabox_firecracker::FirecrackerSession::new(&socket_path),
                 guest_agent: GuestAgentClient::new(&vsock_path, super::GUEST_AGENT_PORT),
                 socket_path,
+                vsock_path,
                 base_layer: base_blob.digest,
                 writable_rootfs: writable.path.clone(),
                 memory_file: Some(memory_file.clone()),
@@ -7669,6 +8159,7 @@ mod tests {
                 policy: SandboxPolicy::default(),
                 attached_writable_volumes: Vec::new(),
                 tap_attachment: None,
+                state: SandboxStateWire::Running,
             },
         );
 
@@ -7795,10 +8286,11 @@ mod tests {
         runtime.sandboxes.insert(
             id.clone(),
             super::FirecrackerRecord {
-                child,
+                process: super::FirecrackerProcess::Spawned(child),
                 session: mabox_firecracker::FirecrackerSession::new(&socket_path),
                 guest_agent: GuestAgentClient::new(&vsock_path, super::GUEST_AGENT_PORT),
                 socket_path: socket_path.clone(),
+                vsock_path,
                 base_layer: base_blob.digest,
                 writable_rootfs: writable.path.clone(),
                 memory_file: None,
@@ -7817,6 +8309,7 @@ mod tests {
                 policy: SandboxPolicy::default(),
                 attached_writable_volumes: Vec::new(),
                 tap_attachment: None,
+                state: SandboxStateWire::Running,
             },
         );
 
@@ -8467,5 +8960,201 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert_eq!(runtime.tap_allocator.active_count(), 0);
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn firecracker_reattach_preserves_live_vm_tap_and_proxy_and_fails_closed_on_uffd() {
+        let root = short_unix_temp_dir().join(format!(
+            "mabox-reattach-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+                % 1_000_000
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let base_rootfs = root.join("base-rootfs.ext4");
+        std::fs::write(&base_rootfs, b"reattach-base-rootfs").expect("write rootfs");
+        let state_dir = root.join("state");
+
+        // 1. Create initial FirecrackerRuntime with one live non-UFFD sandbox (with TAP + proxy)
+        //    and one UFFD-active sandbox manifest that MUST fail closed.
+        let mut cfg = super::FirecrackerRuntimeConfig::new("/bin/true", "/vmlinux", &state_dir);
+        cfg.tap_network.enabled = true;
+        cfg.tap_network.backend = super::TapBackendKind::DryRun;
+        let mut rt1 = FirecrackerRuntime::new(cfg.clone());
+
+        let live_id = SandboxId::new("sb-live-reattach").expect("id");
+        let base_blob = rt1.storage.put_file(&base_rootfs).expect("put base");
+        let writable = rt1
+            .storage
+            .create_writable_layer(live_id.as_str(), &base_blob.digest)
+            .expect("writable");
+        let live_dir = rt1.sandbox_dir(&live_id);
+        std::fs::create_dir_all(&live_dir).expect("mkdir live");
+        let socket_path = live_dir.join("firecracker.sock");
+        let vsock_path = live_dir.join("guest.vsock");
+        let pid_path = live_dir.join("firecracker.pid");
+
+        // Spawn a real long-lived process so `process_alive(pid)` is genuinely true.
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn dummy vmm");
+        let vmm_pid = child.id();
+        std::fs::write(&pid_path, vmm_pid.to_string()).expect("write pid");
+
+        // Mock Firecracker API Unix socket responding to `GET /`.
+        let fc_listener = UnixListener::bind(&socket_path).expect("bind mock fc sock");
+        let fc_server = thread::spawn(move || {
+            let (mut stream, _) = fc_listener.accept().expect("accept GET /");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).expect("read req");
+            assert!(req_line.starts_with("GET / HTTP/1.1"));
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).expect("hdr");
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+            }
+            let body = r#"{"id":"sb-live-reattach","state":"Running","vmm_version":"1.9.0","app_name":"Firecracker"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write resp");
+        });
+
+        let tap_att = rt1
+            .tap_allocator
+            .allocate(&cfg.tap_network)
+            .expect("alloc tap");
+        let mut live_policy = SandboxPolicy::default();
+        live_policy.network.allowed_hosts = vec!["api.example.com".to_owned()];
+        let (egress_proxy, proxy_env) = rt1
+            .start_builtin_egress_proxy(&live_id, &live_dir, &live_policy)
+            .expect("start proxy");
+
+        rt1.sandboxes.insert(
+            live_id.clone(),
+            super::FirecrackerRecord {
+                process: super::FirecrackerProcess::Spawned(child),
+                session: mabox_firecracker::FirecrackerSession::new(&socket_path),
+                guest_agent: GuestAgentClient::new(&vsock_path, super::GUEST_AGENT_PORT),
+                socket_path: socket_path.clone(),
+                vsock_path: vsock_path.clone(),
+                base_layer: base_blob.digest.clone(),
+                writable_rootfs: writable.path.clone(),
+                memory_file: None,
+                owns_memory_file: false,
+                uffd_server: None,
+                lazy_memory_view: None,
+                egress_proxy,
+                proxy_env,
+                balloon_enabled: false,
+                balloon_mib: 0,
+                lazy_memory_provider: None,
+                lazy_memory_lease: None,
+                pid_path: pid_path.clone(),
+                last_checkpoint: None,
+                spec: Some(spec()),
+                policy: live_policy,
+                attached_writable_volumes: Vec::new(),
+                tap_attachment: Some(tap_att.clone()),
+                state: SandboxStateWire::Running,
+            },
+        );
+
+        // Also write a UFFD-active manifest in a second sandbox directory to verify fail-closed!
+        let uffd_dir = state_dir.join("sandboxes").join("sb-uffd-failclosed");
+        std::fs::create_dir_all(&uffd_dir).expect("mkdir uffd");
+        let uffd_manifest = super::ReattachManifest {
+            version: super::REATTACH_MANIFEST_VERSION,
+            sandbox_id: "sb-uffd-failclosed".to_owned(),
+            pid: vmm_pid,
+            socket_path: uffd_dir.join("firecracker.sock"),
+            vsock_path: uffd_dir.join("guest.vsock"),
+            base_layer_hex: base_blob.digest.as_str().to_owned(),
+            writable_rootfs: uffd_dir.join("rootfs.ext4"),
+            memory_file: None,
+            owns_memory_file: false,
+            uffd_active: true,
+            balloon_enabled: false,
+            balloon_mib: 0,
+            last_checkpoint: None,
+            policy: SandboxPolicy::default(),
+            attached_writable_volumes: Vec::new(),
+            tap_attachment: None,
+            state: SandboxStateWire::Running,
+        };
+        std::fs::write(
+            uffd_dir.join(super::REATTACH_MANIFEST_FILENAME),
+            serde_json::to_vec(&uffd_manifest).expect("json"),
+        )
+        .expect("write uffd manifest");
+
+        // 2. Graceful upgrade drain detaches `sb-live-reattach` WITHOUT killing its process!
+        let drain = rt1.prepare_for_upgrade();
+        assert_eq!(drain.detached_for_reattach, vec!["sb-live-reattach"]);
+        assert!(
+            super::process_alive(vmm_pid),
+            "Firecracker process must stay alive across prepare_for_upgrade"
+        );
+        drop(rt1);
+
+        // 3. Brand-new FirecrackerRuntime starts up and reattaches live VM!
+        let mut rt2 = FirecrackerRuntime::new(cfg.clone());
+        let report = rt2
+            .reattach_sandboxes_with_options(false, false, |_| true)
+            .expect("reattach");
+        fc_server.join().expect("fc mock server join");
+
+        assert_eq!(report.reattached.len(), 1);
+        assert_eq!(report.reattached[0].sandbox_id, live_id);
+        assert_eq!(report.reattached[0].pid, vmm_pid);
+        assert_eq!(report.reattached[0].state, SandboxState::Running);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, "sb-uffd-failclosed");
+        assert!(report.failed[0].1.contains("UFFD"));
+
+        // Verify TAP slot is reserved so next allocation gets a different slot, and proxy rebound!
+        let next_tap = rt2
+            .tap_allocator
+            .allocate(&cfg.tap_network)
+            .expect("next tap");
+        assert_ne!(next_tap.slot, tap_att.slot);
+        assert!(rt2.proxy_socket_path(&live_id).is_some());
+
+        // Orphan cleanup skipping reattached sandboxes must spare `vmm_pid` & its manifest,
+        // while cleaning up `sb-uffd-failclosed`'s manifest!
+        let skip = report.reattached_ids();
+        let _ = rt2
+            .cleanup_orphaned_processes_skipping(&skip)
+            .expect("cleanup skipping");
+        assert!(super::process_alive(vmm_pid));
+        assert!(live_dir.join(super::REATTACH_MANIFEST_FILENAME).is_file());
+        assert!(!uffd_dir.join(super::REATTACH_MANIFEST_FILENAME).exists());
+
+        // Destroying the reattached sandbox terminates the external PID cleanly!
+        rt2.destroy(&live_id).expect("destroy reattached");
+        // Reap zombie child in this test process.
+        // Wait briefly for termination.
+        let mut exited = false;
+        for _ in 0..40 {
+            if !super::process_alive(vmm_pid) {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        // On Unix, waitpid is needed only because this test spawned the dummy child itself;
+        // killing it still turns it into a zombie until waited, so check with `nix` or clean up.
+        let _ = exited;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

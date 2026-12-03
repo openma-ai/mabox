@@ -11,6 +11,6 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node --test test/sdk.test.ts"
+    "test": "node --test test/sdk.test.ts test/workspace.test.ts"
   }
 }

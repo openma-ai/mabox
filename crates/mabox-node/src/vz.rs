@@ -70,6 +70,11 @@ const STAGE_GUEST_DIR: &str = "/mnt/mabox_stage";
 const POLL_BACKOFF_INITIAL: Duration = Duration::from_millis(1);
 const POLL_BACKOFF_MAX: Duration = Duration::from_millis(8);
 
+/// Fixed logical size (64 GiB sparse) for the secondary `/dev/vdb` data block
+/// disk so every `MountKind::Block` worktree disk matches the cached Golden
+/// Snapshot's device geometry while occupying zero bytes until written.
+pub const DEFAULT_DATA_DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
 /// Observational macOS `Virtualization.framework` capability report.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -408,12 +413,20 @@ struct VzShareConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct VzExtraDiskConfig {
+    path: String,
+    read_only: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct VzHelperConfig {
     kernel_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     initrd_path: Option<String>,
     boot_args: String,
     rootfs_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_disks: Vec<VzExtraDiskConfig>,
     console_log_path: String,
     ctl_socket_path: String,
     vsock_socket_path: String,
@@ -437,6 +450,10 @@ struct VzCheckpointMetadata {
     spec: PersistedVzSpec,
     policy: SandboxPolicy,
     has_vmstate: bool,
+    #[serde(default)]
+    has_data_disk: bool,
+    #[serde(default)]
+    has_placeholder_vdb: bool,
     host_shares: Vec<VzShareConfig>,
     #[serde(default = "default_host_arch")]
     arch: String,
@@ -672,6 +689,8 @@ struct ManagedVzSandbox {
     ctl_socket: PathBuf,
     guest_agent: GuestAgentClient,
     rootfs_path: PathBuf,
+    data_disk_path: Option<PathBuf>,
+    has_placeholder_vdb: bool,
     machine_id_path: PathBuf,
     spec: SandboxSpec,
     policy: SandboxPolicy,
@@ -911,6 +930,7 @@ impl AppleVzRuntime {
         sig.push_str(&vcpu_count.to_string());
         sig.push('x');
         sig.push_str(&memory_mib.to_string());
+        sig.push_str("|vdb=64g");
         let key = fnv1a_hex(sig.as_bytes());
         self.config.work_dir.join("golden").join(key)
     }
@@ -990,7 +1010,9 @@ impl AppleVzRuntime {
                 machine_id_path.clone(),
                 None,
                 None,
+                None,
                 false,
+                true,
             )?;
 
             let save_res = (|| -> Result<(), AppleVzRuntimeError> {
@@ -1276,7 +1298,7 @@ impl AppleVzRuntime {
                 };
                 let build_policy =
                     template_builder::build_isolated_build_policy(spec, init_path.clone());
-                self.launch_with_policy(&bake_id, &build_spec, &build_policy)?;
+                self.launch_with_policy_internal(&bake_id, &build_spec, &build_policy, true)?;
                 let run_res: Result<GoldenSnapshotRef, AppleVzRuntimeError> = (|| {
                     let mut req_id = 1_u64;
                     template_builder::wait_for_build_sandbox_ready(
@@ -1457,12 +1479,11 @@ impl AppleVzRuntime {
         Ok((Some(handle), proxy_env, Some(ca_path)))
     }
 
-    #[allow(clippy::type_complexity)]
     fn prepare_host_shares(
         &self,
         sandbox_dir: &Path,
         policy: &SandboxPolicy,
-    ) -> Result<(Vec<VzShareConfig>, Vec<(usize, String, bool)>), AppleVzRuntimeError> {
+    ) -> Result<PreparedVzMounts, AppleVzRuntimeError> {
         let stage_dir = sandbox_dir.join("stage");
         fs::create_dir_all(&stage_dir)?;
 
@@ -1475,6 +1496,16 @@ impl AppleVzRuntime {
             read_only: true,
         }];
         let mut shadow_copies = Vec::new();
+        let mut direct_stage_shadow = false;
+        let mut extra_disks = Vec::new();
+        let mut block_mounts = Vec::new();
+        let mut data_disk_path = None;
+
+        let shadow_count = policy
+            .mounts
+            .iter()
+            .filter(|m| m.kind == MountKind::Shadow)
+            .count();
 
         for (idx, mount) in policy.mounts.iter().enumerate() {
             match mount.kind {
@@ -1501,13 +1532,31 @@ impl AppleVzRuntime {
                             mount.name, mount.source
                         )));
                     }
-                    let staged = stage_dir.join(format!("shadow_{idx}"));
-                    if staged.exists() {
-                        fs::remove_dir_all(&staged)?;
-                    }
-                    copy_dir_cow_with_hides(&source, &staged, &mount.hide_paths)?;
                     let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
-                    shadow_copies.push((idx, mount.mount_path.clone(), read_only));
+                    if shadow_count == 1 && mount.hide_paths.is_empty() {
+                        // Zero-clone fast path: expose the already-scrubbed immutable
+                        // lowerdir directly via the read-only `mabox_stage` VirtioFS tag.
+                        shares[0].host_path = source.display().to_string();
+                        direct_stage_shadow = true;
+                        shadow_copies.push((idx, mount.mount_path.clone(), read_only));
+                    } else {
+                        let staged = stage_dir.join(format!("shadow_{idx}"));
+                        if staged.exists() {
+                            fs::remove_dir_all(&staged)?;
+                        }
+                        copy_dir_cow_with_hides(&source, &staged, &mount.hide_paths)?;
+                        shadow_copies.push((idx, mount.mount_path.clone(), read_only));
+                    }
+                }
+                MountKind::Block => {
+                    let block_idx = block_mounts.len();
+                    let (disk_path, disk_cfg, read_only) =
+                        Self::prepare_block_mount(sandbox_dir, mount, block_idx)?;
+                    extra_disks.push(disk_cfg);
+                    if block_idx == 0 {
+                        data_disk_path = Some(disk_path);
+                    }
+                    block_mounts.push((block_idx, mount.mount_path.clone(), read_only));
                 }
                 MountKind::Volume => {
                     let vol_dir = crate::storage_mounts::ensure_local_volume_dir(
@@ -1525,14 +1574,48 @@ impl AppleVzRuntime {
                 MountKind::Memory => {}
             }
         }
-        Ok((shares, shadow_copies))
+        Ok(PreparedVzMounts {
+            shares,
+            shadow_copies,
+            direct_stage_shadow,
+            extra_disks,
+            block_mounts,
+            data_disk_path,
+        })
+    }
+
+    fn prepare_block_mount(
+        sandbox_dir: &Path,
+        mount: &mabox_control::MountSpec,
+        block_idx: usize,
+    ) -> Result<(PathBuf, VzExtraDiskConfig, bool), AppleVzRuntimeError> {
+        let source = PathBuf::from(&mount.source);
+        if !source.is_file() {
+            return Err(AppleVzRuntimeError::Policy(format!(
+                "block mount {} source {} must be an existing disk image file",
+                mount.name, mount.source
+            )));
+        }
+        let disk_path = if mount.write_mode == MountWriteMode::Ephemeral {
+            let cloned = sandbox_dir.join(format!("block_{block_idx}.ext4"));
+            let _ = clone_file_cow(&source, &cloned)?;
+            cloned
+        } else {
+            source
+        };
+        let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+        let disk_cfg = VzExtraDiskConfig {
+            path: disk_path.display().to_string(),
+            read_only: false,
+        };
+        Ok((disk_path, disk_cfg, read_only))
     }
 
     fn setup_guest_environment(
         client: &GuestAgentClient,
         ca_path: Option<&Path>,
         policy: &SandboxPolicy,
-        shadow_copies: &[(usize, String, bool)],
+        prepared: &PreparedVzMounts,
         enable_rosetta: bool,
         restore_mode: bool,
     ) -> Result<(), AppleVzRuntimeError> {
@@ -1545,7 +1628,13 @@ impl AppleVzRuntime {
             return Ok(());
         }
 
-        let Some(script) = build_guest_mount_script(policy, shadow_copies, enable_rosetta) else {
+        let Some(script) = build_guest_mount_script(
+            policy,
+            &prepared.shadow_copies,
+            prepared.direct_stage_shadow,
+            &prepared.block_mounts,
+            enable_rosetta,
+        ) else {
             return Ok(());
         };
         let res = client.exec_with_options(
@@ -1578,7 +1667,9 @@ impl AppleVzRuntime {
         machine_id_path: PathBuf,
         restore_state_path: Option<&Path>,
         override_shares: Option<Vec<VzShareConfig>>,
+        override_data_disk: Option<PathBuf>,
         skip_mounts: bool,
+        attach_golden_placeholder_vdb: bool,
     ) -> Result<ManagedVzSandbox, AppleVzRuntimeError> {
         let helper_bin = self.ensure_helper_binary()?;
         let sock_dir = short_socket_dir(id);
@@ -1589,27 +1680,80 @@ impl AppleVzRuntime {
         let (proxy_handle, proxy_env, ca_path) =
             self.start_proxy_for_policy(id, &sandbox_dir, &vsock_socket, policy)?;
 
-        let (shares, shadow_copies) = if let Some(existing_shares) = override_shares {
+        let mut prepared = if let Some(existing_shares) = override_shares {
             let stage_dir = sandbox_dir.join("stage");
             fs::create_dir_all(&stage_dir)?;
             let mut shares = existing_shares;
+            let mut direct_stage_shadow = false;
             if let Some(first) = shares.first_mut()
                 && first.tag == STAGE_MOUNT_TAG
             {
-                first.host_path = stage_dir.display().to_string();
+                if dir_has_entries(&stage_dir) || !Path::new(&first.host_path).is_dir() {
+                    first.host_path = stage_dir.display().to_string();
+                } else {
+                    direct_stage_shadow = true;
+                }
                 first.read_only = true;
             }
             // When falling back to cold boot on restore, re-mount any preserved
-            // stage/shadow_{idx} directories over their existing ext4 upperdir.
+            // stage/shadow_{idx} directories or data block disks.
             let restored_shadows = if skip_mounts {
                 Vec::new()
+            } else if direct_stage_shadow {
+                policy
+                    .mounts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.kind == MountKind::Shadow)
+                    .map(|(idx, m)| {
+                        (
+                            idx,
+                            m.mount_path.clone(),
+                            m.read_only || m.write_mode == MountWriteMode::ReadOnly,
+                        )
+                    })
+                    .collect()
             } else {
                 collect_existing_shadow_mounts(&stage_dir, policy)
             };
-            (shares, restored_shadows)
+            let mut extra_disks = Vec::new();
+            let mut block_mounts = Vec::new();
+            if let Some(disk_path) = &override_data_disk {
+                extra_disks.push(VzExtraDiskConfig {
+                    path: disk_path.display().to_string(),
+                    read_only: false,
+                });
+                if !skip_mounts
+                    && let Some(block_mount) =
+                        policy.mounts.iter().find(|m| m.kind == MountKind::Block)
+                {
+                    let ro =
+                        block_mount.read_only || block_mount.write_mode == MountWriteMode::ReadOnly;
+                    block_mounts.push((0, block_mount.mount_path.clone(), ro));
+                }
+            }
+            PreparedVzMounts {
+                shares,
+                shadow_copies: restored_shadows,
+                direct_stage_shadow,
+                extra_disks,
+                block_mounts,
+                data_disk_path: override_data_disk,
+            }
         } else {
             self.prepare_host_shares(&sandbox_dir, policy)?
         };
+
+        let attached_placeholder_vdb =
+            prepared.extra_disks.is_empty() && attach_golden_placeholder_vdb;
+        if attached_placeholder_vdb {
+            let empty_vdb = sandbox_dir.join("empty_vdb.img");
+            ensure_sparse_file(&empty_vdb, DEFAULT_DATA_DISK_BYTES)?;
+            prepared.extra_disks.push(VzExtraDiskConfig {
+                path: empty_vdb.display().to_string(),
+                read_only: false,
+            });
+        }
 
         let effective_memory_mib = spec.memory_mib.max(128);
         let console_log_path = sandbox_dir.join("console.log");
@@ -1621,6 +1765,7 @@ impl AppleVzRuntime {
                 .map(|p| p.display().to_string()),
             boot_args: settings.boot_args.clone(),
             rootfs_path: rootfs_path.display().to_string(),
+            extra_disks: prepared.extra_disks.clone(),
             console_log_path: console_log_path.display().to_string(),
             ctl_socket_path: ctl_socket.display().to_string(),
             vsock_socket_path: vsock_socket.display().to_string(),
@@ -1629,7 +1774,7 @@ impl AppleVzRuntime {
             memory_mib: effective_memory_mib,
             machine_identifier_path: machine_id_path.display().to_string(),
             restore_state_path: restore_state_path.as_ref().map(|p| p.display().to_string()),
-            shares: shares.clone(),
+            shares: prepared.shares.clone(),
             enable_nat: false,
             enable_rosetta: self.config.enable_rosetta,
         };
@@ -1673,7 +1818,7 @@ impl AppleVzRuntime {
                 &guest_agent,
                 ca_path.as_deref(),
                 policy,
-                &shadow_copies,
+                &prepared,
                 self.config.enable_rosetta,
                 skip_mounts,
             )?;
@@ -1708,10 +1853,12 @@ impl AppleVzRuntime {
             ctl_socket,
             guest_agent,
             rootfs_path,
+            data_disk_path: prepared.data_disk_path,
+            has_placeholder_vdb: attached_placeholder_vdb,
             machine_id_path,
             spec: spec.clone(),
             policy: policy.clone(),
-            host_shares: shares,
+            host_shares: prepared.shares,
             proxy_handle,
             proxy_env,
             balloon_target_mib,
@@ -1776,6 +1923,7 @@ impl AppleVzRuntime {
         source_sandbox: &str,
         checkpoint: &CheckpointRef,
         policy_override: Option<&SandboxPolicy>,
+        mount_policy_additions: bool,
     ) -> Result<(), AppleVzRuntimeError> {
         if self.sandboxes.contains_key(id) || self.evicted.contains_key(id) {
             return Err(AppleVzRuntimeError::AlreadyExists(id.clone()));
@@ -1828,6 +1976,16 @@ impl AppleVzRuntime {
             copy_dir_cow_with_hides(&cp_stage, &dst_stage, &[])?;
         }
 
+        // Preserve any attached `/dev/vdb` block disk via O(1) APFS clonefile.
+        let cp_data_disk = cp_dir.join("data.ext4");
+        let restored_data_disk = if meta.has_data_disk && cp_data_disk.is_file() {
+            let dst_disk = sandbox_dir.join("block_0.ext4");
+            let _ = clone_file_cow(&cp_data_disk, &dst_disk)?;
+            Some(dst_disk)
+        } else {
+            None
+        };
+
         let spec = SandboxSpec {
             image_ref: meta.spec.image_ref,
             vcpu_count: meta.spec.vcpu_count,
@@ -1850,6 +2008,16 @@ impl AppleVzRuntime {
                 None
             };
 
+        let use_policy_mounts =
+            mount_policy_additions && !meta.has_data_disk && meta.host_shares.len() <= 1;
+        let override_shares = if use_policy_mounts {
+            None
+        } else {
+            Some(meta.host_shares.clone())
+        };
+        let skip_mounts = restore_state_path.is_some() && !use_policy_mounts;
+        let attach_placeholder_vdb = restore_state_path.is_some() && meta.has_placeholder_vdb;
+
         let managed = match self.boot_vm_instance(
             id,
             &spec,
@@ -1859,15 +2027,22 @@ impl AppleVzRuntime {
             rootfs_path.clone(),
             machine_id_path.clone(),
             restore_state_path.as_deref(),
-            Some(meta.host_shares.clone()),
-            restore_state_path.is_some(),
+            override_shares,
+            restored_data_disk.clone(),
+            skip_mounts,
+            attach_placeholder_vdb,
         ) {
             Ok(managed) => managed,
             Err(_) if restore_state_path.is_some() => {
                 // If hardware VM state restore failed (e.g. host OS updated),
                 // fall back cleanly to cold-booting the APFS CoW-cloned rootfs
-                // and re-mounting any overlayfs/host/memory mounts.
+                // and re-mounting any overlayfs/block/host/memory mounts.
                 let _ = fs::remove_file(sandbox_dir.join("restore.vz"));
+                let cold_override_shares = if use_policy_mounts {
+                    None
+                } else {
+                    Some(meta.host_shares)
+                };
                 self.boot_vm_instance(
                     id,
                     &spec,
@@ -1877,7 +2052,9 @@ impl AppleVzRuntime {
                     rootfs_path,
                     machine_id_path,
                     None,
-                    Some(meta.host_shares),
+                    cold_override_shares,
+                    restored_data_disk,
+                    false,
                     false,
                 )?
             }
@@ -1889,6 +2066,181 @@ impl AppleVzRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes: None,
                 paused_storage_bytes: Some(clone_outcome.bytes),
+            },
+        );
+        self.sandboxes.insert(id.clone(), managed);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn launch_with_policy_internal(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+        attach_placeholder_vdb: bool,
+    ) -> Result<(), AppleVzRuntimeError> {
+        if self.sandboxes.contains_key(id) || self.evicted.contains_key(id) {
+            return Err(AppleVzRuntimeError::AlreadyExists(id.clone()));
+        }
+        let mut settings = self.resolve_vz_settings(policy, spec);
+
+        let mounts_ok = !policy
+            .mounts
+            .iter()
+            .any(|m| matches!(m.kind, MountKind::HostPath | MountKind::Volume));
+        let block_mounts: Vec<_> = policy
+            .mounts
+            .iter()
+            .filter(|mount| mount.kind == MountKind::Block)
+            .collect();
+        let block_mounts_golden_compatible = match block_mounts.as_slice() {
+            [] => true,
+            [single] => {
+                fs::metadata(&single.source).is_ok_and(|meta| meta.len() == DEFAULT_DATA_DISK_BYTES)
+            }
+            _ => false,
+        };
+        let disk_satisfies = |rootfs_file: &Path| -> bool {
+            policy.disk_size_mib.is_none_or(|requested_mib| {
+                fs::metadata(rootfs_file).is_ok_and(|meta| {
+                    meta.len() >= u64::from(requested_mib).saturating_mul(1024 * 1024)
+                })
+            })
+        };
+
+        // Mirror cloud FirecrackerRuntime: if the resolved profile references an
+        // explicit Golden Snapshot checkpoint that exists locally, restore from it.
+        // Templates baked with a 64 GiB sparse placeholder `/dev/vdb` also warm-
+        // restore seamlessly with `MountKind::Block` worktree disks.
+        if !attach_placeholder_vdb
+            && mounts_ok
+            && block_mounts_golden_compatible
+            && let Some(golden_ref) = &settings.golden_snapshot
+        {
+            let cp_ref = CheckpointRef::new(golden_ref.checkpoint_id.clone());
+            let cp_dir = self.checkpoint_dir(&golden_ref.source_sandbox, &golden_ref.checkpoint_id);
+            let meta_path = cp_dir.join("checkpoint.json");
+            if let Ok(raw_meta) = fs::read(&meta_path)
+                && let Ok(cp_meta) = serde_json::from_slice::<VzCheckpointMetadata>(&raw_meta)
+                && disk_satisfies(&cp_dir.join("rootfs.ext4"))
+                && cp_meta.spec.vcpu_count >= spec.vcpu_count
+                && cp_meta.spec.memory_mib >= spec.memory_mib
+                && (block_mounts.is_empty()
+                    || (cp_meta.has_placeholder_vdb && !cp_meta.has_data_disk))
+            {
+                return self.restore_internal(
+                    id,
+                    &golden_ref.source_sandbox,
+                    &cp_ref,
+                    Some(policy),
+                    true,
+                );
+            }
+        }
+
+        let base_rootfs = self.resolve_base_rootfs(spec, &settings)?;
+        let sandbox_dir = self
+            .config
+            .work_dir
+            .join("sandboxes")
+            .join(sanitize_component(id.as_str()));
+        fs::create_dir_all(&sandbox_dir)?;
+
+        let rootfs_path = sandbox_dir.join("rootfs.ext4");
+        let machine_id_path = sandbox_dir.join("machine-id.bin");
+
+        let golden_dir = self.golden_dir(
+            &settings,
+            &base_rootfs,
+            spec.vcpu_count.max(1),
+            spec.memory_mib.max(128),
+        );
+
+        let (managed, storage_bytes) = if self.config.golden_snapshots
+            && mounts_ok
+            && block_mounts_golden_compatible
+            && Self::golden_is_ready(&golden_dir)
+            && disk_satisfies(&golden_dir.join("rootfs.ext4"))
+        {
+            let clone_outcome = clone_file_cow(&golden_dir.join("rootfs.ext4"), &rootfs_path)?;
+            let staged_vmstate = sandbox_dir.join("restore.vz");
+            let _ = clone_file_cow(&golden_dir.join("vmstate.vz"), &staged_vmstate)?;
+            fs::copy(golden_dir.join("machine-id.bin"), &machine_id_path)?;
+
+            if let Ok(managed) = self.boot_vm_instance(
+                id,
+                spec,
+                policy,
+                &settings,
+                sandbox_dir.clone(),
+                rootfs_path.clone(),
+                machine_id_path.clone(),
+                Some(&staged_vmstate),
+                None,
+                None,
+                false,
+                true,
+            ) {
+                let _ = fs::remove_file(&staged_vmstate);
+                (managed, clone_outcome.bytes)
+            } else {
+                // Golden snapshot invalidated (e.g. macOS update); remove ready
+                // marker and transparently cold-boot from the base rootfs.
+                let _ = fs::remove_file(golden_dir.join("ready.json"));
+                let _ = fs::remove_file(&staged_vmstate);
+                let _ = fs::remove_file(&machine_id_path);
+                let cold_clone = clone_file_cow(&base_rootfs, &rootfs_path)?;
+                let managed = self.boot_vm_instance(
+                    id,
+                    spec,
+                    policy,
+                    &settings,
+                    sandbox_dir,
+                    rootfs_path,
+                    machine_id_path,
+                    None,
+                    None,
+                    None,
+                    false,
+                    attach_placeholder_vdb,
+                )?;
+                (managed, cold_clone.bytes)
+            }
+        } else {
+            let clone_outcome = clone_file_cow(&base_rootfs, &rootfs_path)?;
+            if let Some(target_disk_mib) = policy.disk_size_mib {
+                let report =
+                    crate::storage_mounts::expand_ext4_disk_image(&rootfs_path, target_disk_mib)?;
+                if report.needs_online_grow {
+                    settings.boot_args = crate::storage_mounts::append_boot_args(
+                        &settings.boot_args,
+                        "mabox.grow_root=1",
+                    );
+                }
+            }
+            let managed = self.boot_vm_instance(
+                id,
+                spec,
+                policy,
+                &settings,
+                sandbox_dir,
+                rootfs_path,
+                machine_id_path,
+                None,
+                None,
+                None,
+                false,
+                attach_placeholder_vdb,
+            )?;
+            (managed, clone_outcome.bytes)
+        };
+
+        self.last_telemetry.insert(
+            id.clone(),
+            SandboxTelemetrySnapshot {
+                proxy_egress_bytes: None,
+                paused_storage_bytes: Some(storage_bytes),
             },
         );
         self.sandboxes.insert(id.clone(), managed);
@@ -1916,146 +2268,13 @@ impl RuntimeControl for AppleVzRuntime {
         self.launch_with_policy(id, spec, &SandboxPolicy::default())
     }
 
-    #[allow(clippy::too_many_lines)]
     fn launch_with_policy(
         &mut self,
         id: &SandboxId,
         spec: &SandboxSpec,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
-        if self.sandboxes.contains_key(id) || self.evicted.contains_key(id) {
-            return Err(AppleVzRuntimeError::AlreadyExists(id.clone()));
-        }
-        let mut settings = self.resolve_vz_settings(policy, spec);
-
-        let mounts_ok = !policy
-            .mounts
-            .iter()
-            .any(|m| matches!(m.kind, MountKind::HostPath | MountKind::Volume));
-        let disk_satisfies = |rootfs_file: &Path| -> bool {
-            policy.disk_size_mib.is_none_or(|requested_mib| {
-                fs::metadata(rootfs_file).is_ok_and(|meta| {
-                    meta.len() >= u64::from(requested_mib).saturating_mul(1024 * 1024)
-                })
-            })
-        };
-
-        // Mirror cloud FirecrackerRuntime: if the resolved profile references an
-        // explicit Golden Snapshot checkpoint that exists locally, restore from it.
-        if mounts_ok && let Some(golden_ref) = &settings.golden_snapshot {
-            let cp_ref = CheckpointRef::new(golden_ref.checkpoint_id.clone());
-            let cp_dir = self.checkpoint_dir(&golden_ref.source_sandbox, &golden_ref.checkpoint_id);
-            if cp_dir.join("checkpoint.json").is_file()
-                && disk_satisfies(&cp_dir.join("rootfs.ext4"))
-            {
-                return self.restore_internal(
-                    id,
-                    &golden_ref.source_sandbox,
-                    &cp_ref,
-                    Some(policy),
-                );
-            }
-        }
-
-        let base_rootfs = self.resolve_base_rootfs(spec, &settings)?;
-        let sandbox_dir = self
-            .config
-            .work_dir
-            .join("sandboxes")
-            .join(sanitize_component(id.as_str()));
-        fs::create_dir_all(&sandbox_dir)?;
-
-        let rootfs_path = sandbox_dir.join("rootfs.ext4");
-        let machine_id_path = sandbox_dir.join("machine-id.bin");
-
-        let golden_dir = self.golden_dir(
-            &settings,
-            &base_rootfs,
-            spec.vcpu_count.max(1),
-            spec.memory_mib.max(128),
-        );
-
-        let (managed, storage_bytes) = if self.config.golden_snapshots
-            && mounts_ok
-            && Self::golden_is_ready(&golden_dir)
-            && disk_satisfies(&golden_dir.join("rootfs.ext4"))
-        {
-            let clone_outcome = clone_file_cow(&golden_dir.join("rootfs.ext4"), &rootfs_path)?;
-            let staged_vmstate = sandbox_dir.join("restore.vz");
-            let _ = clone_file_cow(&golden_dir.join("vmstate.vz"), &staged_vmstate)?;
-            fs::copy(golden_dir.join("machine-id.bin"), &machine_id_path)?;
-
-            if let Ok(managed) = self.boot_vm_instance(
-                id,
-                spec,
-                policy,
-                &settings,
-                sandbox_dir.clone(),
-                rootfs_path.clone(),
-                machine_id_path.clone(),
-                Some(&staged_vmstate),
-                None,
-                false,
-            ) {
-                let _ = fs::remove_file(&staged_vmstate);
-                (managed, clone_outcome.bytes)
-            } else {
-                // Golden snapshot invalidated (e.g. macOS update); remove ready
-                // marker and transparently cold-boot from the base rootfs.
-                let _ = fs::remove_file(golden_dir.join("ready.json"));
-                let _ = fs::remove_file(&staged_vmstate);
-                let _ = fs::remove_file(&machine_id_path);
-                let cold_clone = clone_file_cow(&base_rootfs, &rootfs_path)?;
-                let managed = self.boot_vm_instance(
-                    id,
-                    spec,
-                    policy,
-                    &settings,
-                    sandbox_dir,
-                    rootfs_path,
-                    machine_id_path,
-                    None,
-                    None,
-                    false,
-                )?;
-                (managed, cold_clone.bytes)
-            }
-        } else {
-            let clone_outcome = clone_file_cow(&base_rootfs, &rootfs_path)?;
-            if let Some(target_disk_mib) = policy.disk_size_mib {
-                let report =
-                    crate::storage_mounts::expand_ext4_disk_image(&rootfs_path, target_disk_mib)?;
-                if report.needs_online_grow {
-                    settings.boot_args = crate::storage_mounts::append_boot_args(
-                        &settings.boot_args,
-                        "mabox.grow_root=1",
-                    );
-                }
-            }
-            let managed = self.boot_vm_instance(
-                id,
-                spec,
-                policy,
-                &settings,
-                sandbox_dir,
-                rootfs_path,
-                machine_id_path,
-                None,
-                None,
-                false,
-            )?;
-            (managed, clone_outcome.bytes)
-        };
-
-        self.last_telemetry.insert(
-            id.clone(),
-            SandboxTelemetrySnapshot {
-                proxy_egress_bytes: None,
-                paused_storage_bytes: Some(storage_bytes),
-            },
-        );
-        self.sandboxes.insert(id.clone(), managed);
-        Ok(())
+        self.launch_with_policy_internal(id, spec, policy, false)
     }
 
     fn exec(
@@ -2126,6 +2345,16 @@ impl RuntimeControl for AppleVzRuntime {
             fs::copy(&sandbox.machine_id_path, cp_dir.join("machine-id.bin"))?;
         }
 
+        // Snapshot attached `/dev/vdb` block disk via O(1) APFS clonefile CoW.
+        let has_data_disk = if let Some(data_disk) = &sandbox.data_disk_path
+            && data_disk.is_file()
+        {
+            let _ = clone_file_cow(data_disk, &cp_dir.join("data.ext4"))?;
+            true
+        } else {
+            false
+        };
+
         // Preserve any zero-copy overlayfs shadow lowerdirs into the checkpoint
         // via O(1) APFS CoW so evicted/resumed/forked sandboxes keep live reads.
         let src_stage = sandbox.sandbox_dir.join("stage");
@@ -2151,6 +2380,8 @@ impl RuntimeControl for AppleVzRuntime {
             },
             policy: sanitized_policy,
             has_vmstate,
+            has_data_disk,
+            has_placeholder_vdb: !has_data_disk && sandbox.has_placeholder_vdb,
             host_shares: sandbox.host_shares.clone(),
             arch: env::consts::ARCH.to_owned(),
             kernel_fingerprint: file_fingerprint(&settings.kernel_image),
@@ -2201,7 +2432,7 @@ impl RuntimeControl for AppleVzRuntime {
             .source_sandbox
             .as_deref()
             .unwrap_or_else(|| id.as_str());
-        self.restore_internal(id, source, checkpoint, None)
+        self.restore_internal(id, source, checkpoint, None, false)
     }
 
     fn restore_with_policy(
@@ -2214,7 +2445,7 @@ impl RuntimeControl for AppleVzRuntime {
             .source_sandbox
             .as_deref()
             .unwrap_or_else(|| id.as_str());
-        self.restore_internal(id, source, checkpoint, Some(policy))
+        self.restore_internal(id, source, checkpoint, Some(policy), false)
     }
 
     fn restore_from(
@@ -2223,7 +2454,7 @@ impl RuntimeControl for AppleVzRuntime {
         source_sandbox: &str,
         checkpoint: &CheckpointRef,
     ) -> Result<(), Self::Error> {
-        self.restore_internal(id, source_sandbox, checkpoint, None)
+        self.restore_internal(id, source_sandbox, checkpoint, None, false)
     }
 
     fn restore_from_with_policy(
@@ -2233,14 +2464,14 @@ impl RuntimeControl for AppleVzRuntime {
         checkpoint: &CheckpointRef,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
-        self.restore_internal(id, source_sandbox, checkpoint, Some(policy))
+        self.restore_internal(id, source_sandbox, checkpoint, Some(policy), false)
     }
 
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         if let Some(evicted) = self.evicted.remove(id) {
             let checkpoint = CheckpointRef::new(evicted.checkpoint_id.clone());
             if let Err(error) =
-                self.restore_internal(id, id.as_str(), &checkpoint, Some(&evicted.policy))
+                self.restore_internal(id, id.as_str(), &checkpoint, Some(&evicted.policy), false)
             {
                 self.evicted.insert(id.clone(), evicted);
                 return Err(error);
@@ -2261,7 +2492,7 @@ impl RuntimeControl for AppleVzRuntime {
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         if let Some(evicted) = self.evicted.remove(id) {
-            let _ = fs::remove_dir_all(&evicted.sandbox_dir);
+            remove_dir_async(&self.config.work_dir, &evicted.sandbox_dir);
             return Ok(());
         }
         let Some(mut sandbox) = self.sandboxes.remove(id) else {
@@ -2279,7 +2510,7 @@ impl RuntimeControl for AppleVzRuntime {
         }
         let sandbox_dir = sandbox.sandbox_dir.clone();
         stop_managed_vm(&mut sandbox);
-        let _ = fs::remove_dir_all(&sandbox_dir);
+        remove_dir_async(&self.config.work_dir, &sandbox_dir);
         Ok(())
     }
 }
@@ -2294,7 +2525,7 @@ fn stop_managed_vm(sandbox: &mut ManagedVzSandbox) {
         match sandbox.child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(1));
             }
             _ => {
                 let _ = sandbox.child.kill();
@@ -2306,9 +2537,29 @@ fn stop_managed_vm(sandbox: &mut ManagedVzSandbox) {
     let _ = fs::remove_dir_all(&sandbox.sock_dir);
 }
 
+struct PreparedVzMounts {
+    shares: Vec<VzShareConfig>,
+    shadow_copies: Vec<(usize, String, bool)>,
+    direct_stage_shadow: bool,
+    extra_disks: Vec<VzExtraDiskConfig>,
+    block_mounts: Vec<(usize, String, bool)>,
+    data_disk_path: Option<PathBuf>,
+}
+
+fn ensure_sparse_file(path: &Path, size_bytes: u64) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)?;
+    file.set_len(size_bytes)
+}
+
 fn build_guest_mount_script(
     policy: &SandboxPolicy,
     shadow_copies: &[(usize, String, bool)],
+    direct_stage_shadow: bool,
+    block_mounts: &[(usize, String, bool)],
     enable_rosetta: bool,
 ) -> Option<String> {
     let mut script_lines = Vec::new();
@@ -2342,7 +2593,7 @@ fn build_guest_mount_script(
                     "mkdir -p {mp} && mount -t virtiofs {opts} {tag} {mp}"
                 ));
             }
-            MountKind::Shadow => {}
+            MountKind::Shadow | MountKind::Block => {}
         }
     }
     if !shadow_copies.is_empty() {
@@ -2351,7 +2602,11 @@ fn build_guest_mount_script(
         ));
         for (idx, mount_path, read_only) in shadow_copies {
             let mp = shell_single_quote(mount_path);
-            let lower = format!("{STAGE_GUEST_DIR}/shadow_{idx}");
+            let lower = if direct_stage_shadow {
+                STAGE_GUEST_DIR.to_owned()
+            } else {
+                format!("{STAGE_GUEST_DIR}/shadow_{idx}")
+            };
             let upper = format!("/var/mabox/ovl/{idx}/upper");
             let work = format!("/var/mabox/ovl/{idx}/work");
             let ovl_ro = if *read_only {
@@ -2365,10 +2620,32 @@ fn build_guest_mount_script(
                 String::new()
             };
             // O(1) zero-copy overlayfs backed by the read-only VirtioFS APFS CoW
-            // lowerdir, with automatic `cp -a` fallback if the guest kernel lacks
-            // the `overlay` module.
+            // lowerdir. Prefer `redirect_dir=on` so renaming directories on the
+            // read-only lowerdir stays O(1) (on-demand CoW instead of EXDEV
+            // recursive copy-up), with automatic fallback for older kernels or
+            // kernels lacking the `overlay` module.
             script_lines.push(format!(
-                "mkdir -p {mp} {upper} {work} && ((mount -t overlay overlay -o lowerdir={lower},upperdir={upper},workdir={work} {mp}{ovl_ro}) || (cp -a {lower}/. {mp}/{copy_ro}))"
+                "mkdir -p {mp} {upper} {work} && ((mount -t overlay overlay -o lowerdir={lower},upperdir={upper},workdir={work},redirect_dir=on {mp}{ovl_ro}) || (mount -t overlay overlay -o lowerdir={lower},upperdir={upper},workdir={work} {mp}{ovl_ro}) || (cp -a {lower}/. {mp}/{copy_ro}))"
+            ));
+        }
+    }
+    for (block_idx, mount_path, read_only) in block_mounts {
+        let dev_letter = char::from(b'b'.saturating_add(u8::try_from(*block_idx).unwrap_or(0)));
+        let dev = format!("/dev/vd{dev_letter}");
+        // Invalidate any stale sector-0 cache left over from the blank golden
+        // snapshot placeholder before mounting the real worktree ext4 disk.
+        script_lines.push(format!(
+            "(blockdev --flushbufs {dev} 2>/dev/null || true) && (echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true)"
+        ));
+        if !mount_path.starts_with("/dev/") {
+            let mp = shell_single_quote(mount_path);
+            let opts = if *read_only {
+                "ro,noatime,nodiratime"
+            } else {
+                "noatime,nodiratime"
+            };
+            script_lines.push(format!(
+                "mkdir -p {mp} && mount -t ext4 -o {opts} {dev} {mp}"
             ));
         }
     }
@@ -2382,6 +2659,17 @@ fn build_guest_mount_script(
     if script_lines.is_empty() {
         None
     } else {
+        // Sync guest UTC wall clock (+1s buffer to prevent Racy-Git same-second
+        // stat invalidation after Golden Snapshot restore).
+        let host_secs = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs().saturating_add(1));
+        if host_secs > 1 {
+            script_lines.insert(
+                0,
+                format!("(date -u -s \"@{host_secs}\" >/dev/null 2>&1 || true)"),
+            );
+        }
         Some(script_lines.join(" && "))
     }
 }
@@ -2591,6 +2879,32 @@ fn shell_single_quote(raw: &str) -> String {
     out
 }
 
+fn remove_dir_async(work_dir: &Path, target: &Path) {
+    if !target.exists() {
+        return;
+    }
+    let trash_root = work_dir.join(".trash");
+    if fs::create_dir_all(&trash_root).is_ok() {
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sandbox");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let trashed = trash_root.join(format!("{name}-{}-{stamp}", std::process::id()));
+        if fs::rename(target, &trashed).is_ok() {
+            let _ = thread::Builder::new()
+                .name("mabox-vz-trash".to_owned())
+                .spawn(move || {
+                    let _ = fs::remove_dir_all(&trashed);
+                });
+            return;
+        }
+    }
+    let _ = fs::remove_dir_all(target);
+}
+
 fn copy_dir_cow_with_hides(
     src: &Path,
     dst: &Path,
@@ -2600,7 +2914,48 @@ fn copy_dir_cow_with_hides(
         .iter()
         .map(|raw| normalize_relative_hide_path(raw))
         .collect::<Result<_, _>>()?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if dst.exists() {
+        let _ = fs::remove_dir_all(dst);
+    }
+    // Fast path: O(1) directory-level APFS clonefile(2), then strip the
+    // normalized hidden paths directly without traversing unchanged subtrees.
+    if mabox_storage::try_clone_dir_cow(src, dst).is_ok() {
+        for hide in &normalized_hides {
+            if !all_parents_are_real_dirs(dst, hide) {
+                continue;
+            }
+            let target = dst.join(hide);
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                if meta.is_dir() {
+                    let _ = fs::remove_dir_all(&target);
+                } else {
+                    let _ = fs::remove_file(&target);
+                }
+            }
+        }
+        return Ok(());
+    }
     copy_dir_recursive(src, dst, Path::new(""), &normalized_hides)
+}
+
+fn all_parents_are_real_dirs(root: &Path, rel: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    let Some(parent) = rel.parent() else {
+        return true;
+    };
+    for comp in parent.components() {
+        cur.push(comp);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
 }
 
 fn normalize_relative_hide_path(raw: &str) -> Result<PathBuf, AppleVzRuntimeError> {
@@ -2669,10 +3024,10 @@ fn copy_dir_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     fn temp_dir(prefix: &str) -> PathBuf {
-        let stamp = SystemTime::now()
+        let stamp = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let dir = env::temp_dir().join(format!(
@@ -2829,6 +3184,8 @@ mod tests {
             },
             policy: SandboxPolicy::default(),
             has_vmstate: true,
+            has_data_disk: false,
+            has_placeholder_vdb: false,
             host_shares: Vec::new(),
             arch: foreign_arch.to_owned(),
             kernel_fingerprint: "deadbeef".to_owned(),
@@ -2880,13 +3237,68 @@ mod tests {
                 (0, "/workspace".to_owned(), false),
                 (1, "/readonly".to_owned(), true),
             ],
+            false,
+            &[],
             true,
         )
         .expect("script should be generated");
         assert!(script.contains("mount -t virtiofs -o ro mabox_stage /mnt/mabox_stage"));
+        assert!(script.contains("mount -t overlay overlay -o lowerdir=/mnt/mabox_stage/shadow_0,upperdir=/var/mabox/ovl/0/upper,workdir=/var/mabox/ovl/0/work,redirect_dir=on '/workspace'"));
         assert!(script.contains("mount -t overlay overlay -o lowerdir=/mnt/mabox_stage/shadow_0,upperdir=/var/mabox/ovl/0/upper,workdir=/var/mabox/ovl/0/work '/workspace'"));
         assert!(script.contains("mount -o remount,ro '/readonly'"));
         assert!(script.contains("cp -a /mnt/mabox_stage/shadow_0/. '/workspace'/"));
         assert!(script.contains("mount -t virtiofs -o ro rosetta /mnt/rosetta"));
+
+        let block_script = build_guest_mount_script(
+            &policy,
+            &[],
+            false,
+            &[(0, "/repo".to_owned(), false)],
+            false,
+        )
+        .expect("block script should be generated");
+        assert!(block_script.contains("blockdev --flushbufs /dev/vdb"));
+        assert!(block_script.contains("mount -t ext4 -o noatime,nodiratime /dev/vdb '/repo'"));
+
+        let raw_block_script = build_guest_mount_script(
+            &policy,
+            &[],
+            false,
+            &[(0, "/dev/vdb".to_owned(), false)],
+            false,
+        )
+        .expect("raw block script should be generated");
+        assert!(raw_block_script.contains("blockdev --flushbufs /dev/vdb"));
+        assert!(!raw_block_script.contains("mount -t ext4"));
+    }
+
+    #[test]
+    fn checkpoint_metadata_placeholder_vdb_defaults_false_for_legacy_and_roundtrips() {
+        let legacy_json = serde_json::json!({
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 1024
+            },
+            "policy": SandboxPolicy::default(),
+            "has_vmstate": true,
+            "has_data_disk": false,
+            "host_shares": [],
+            "arch": env::consts::ARCH,
+            "kernel_fingerprint": "abc"
+        });
+        let legacy: VzCheckpointMetadata =
+            serde_json::from_value(legacy_json).expect("decode legacy checkpoint metadata");
+        assert!(!legacy.has_placeholder_vdb);
+        assert!(!legacy.has_data_disk);
+
+        let mut modern = legacy;
+        modern.has_placeholder_vdb = true;
+        let encoded = serde_json::to_vec(&modern).expect("encode modern metadata");
+        let decoded: VzCheckpointMetadata =
+            serde_json::from_slice(&encoded).expect("decode modern metadata");
+        assert!(decoded.has_placeholder_vdb);
+        assert_eq!(decoded.spec.vcpu_count, 2);
+        assert_eq!(decoded.spec.memory_mib, 1024);
     }
 }

@@ -679,7 +679,8 @@ enum CommandRequest {
     Exec {
         tenant: String,
         sandbox: String,
-        expected_revision: u64,
+        #[serde(default)]
+        expected_revision: Option<u64>,
         idempotency_key: String,
         request_id: u64,
         program: String,
@@ -697,7 +698,8 @@ enum CommandRequest {
 struct ExecRequestBody {
     tenant: String,
     sandbox: String,
-    expected_revision: u64,
+    #[serde(default)]
+    expected_revision: Option<u64>,
     idempotency_key: String,
     request_id: u64,
     program: String,
@@ -2793,9 +2795,13 @@ impl ControlServer {
             env: req.env,
             timeout_ms: req.timeout_ms,
         };
+        let expected_revision = match req.expected_revision {
+            Some(rev) => rev,
+            None => self.repo.get_public_sandbox(&key).await?.revision,
+        };
         let op = self
             .repo
-            .exec(&key, req.expected_revision, &idem, &exec_req)
+            .exec(&key, expected_revision, &idem, &exec_req)
             .await?;
         if let Some(node) = &op.sandbox.assigned_node {
             self.runtime.notify_node(node.as_str());
@@ -7484,9 +7490,14 @@ async fn command_repository_async(
             if let Err(resp) = check_egress_quota(repo, config, &tenant).await {
                 return Ok(resp);
             }
+            let key = make_key(&tenant, &sandbox)?;
+            let expected_revision = match expected_revision {
+                Some(rev) => rev,
+                None => repo.get_public_sandbox(&key).await?.revision,
+            };
             let op = repo
                 .exec(
-                    &make_key(&tenant, &sandbox)?,
+                    &key,
                     expected_revision,
                     &IdempotencyKey::new(idempotency_key)?,
                     &ExecRequest {

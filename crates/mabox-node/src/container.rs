@@ -929,6 +929,12 @@ impl ContainerRuntime {
                     }
                     args.push(spec);
                 }
+                MountKind::Block => {
+                    return Err(ContainerRuntimeError::Mount(format!(
+                        "block mount {} is only supported on microVM runtimes",
+                        mount.mount_path
+                    )));
+                }
             }
         }
         Ok((args, shadows))
@@ -1173,6 +1179,7 @@ impl ContainerRuntime {
             .stderr(Stdio::null())
             .status();
 
+        let shm_size_mib = (memory_mib / 2).clamp(64, 2048);
         let mut command = Command::new(&self.config.engine_bin);
         command
             .arg("run")
@@ -1183,6 +1190,8 @@ impl ContainerRuntime {
             .arg(vcpu_count.to_string())
             .arg("--memory")
             .arg(format!("{memory_mib}m"))
+            .arg("--shm-size")
+            .arg(format!("{shm_size_mib}m"))
             .arg("--pids-limit")
             .arg(DEFAULT_PIDS_LIMIT)
             .arg("--cap-drop")

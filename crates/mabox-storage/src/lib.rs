@@ -1283,6 +1283,18 @@ pub fn clone_file_cow(source: &Path, destination: &Path) -> Result<DiskCloneOutc
     ReflinkWritableCloneBackend.clone_writable(source, destination, false)
 }
 
+/// Attempts a zero-copy `O(1)` directory `CoW` clone (`clonefile(2)` on macOS
+/// APFS).
+///
+/// # Errors
+///
+/// Returns an I/O error on platforms or filesystems where directory-level
+/// reflinks are unsupported (such as Linux `ext4` or Windows `NTFS`), allowing
+/// callers to fall back to recursive file-by-file cloning.
+pub fn try_clone_dir_cow(source: &Path, destination: &Path) -> io::Result<()> {
+    reflink_copy::reflink(source, destination)
+}
+
 /// A sandbox-private writable rootfs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WritableLayer {

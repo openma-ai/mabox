@@ -113,6 +113,8 @@ pub struct DevServerOptions {
     pub balloon_reclaim_pct: u8,
     pub golden_snapshots: bool,
     pub evict_on_pause: bool,
+    pub quiet: bool,
+    pub auto_exit_idle_secs: Option<u64>,
 }
 
 impl DevServerOptions {
@@ -141,6 +143,8 @@ impl DevServerOptions {
             balloon_reclaim_pct: DEFAULT_LOCAL_BALLOON_RECLAIM_PCT,
             golden_snapshots: true,
             evict_on_pause: true,
+            quiet: false,
+            auto_exit_idle_secs: None,
         }
     }
 
@@ -360,6 +364,7 @@ pub struct RunningDevServer {
     pub concurrency: usize,
     pub advertised_cpu: u32,
     pub advertised_memory_mib: u64,
+    control_server: Arc<ControlServer>,
     shutdown_tx: watch::Sender<bool>,
     http_task: tokio::task::JoinHandle<io::Result<()>>,
     worker_task: tokio::task::JoinHandle<()>,
@@ -565,11 +570,6 @@ pub async fn start_dev_server(
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let http_server = Arc::clone(&server);
-    let http_shutdown = shutdown_rx.clone();
-    let http_task = tokio::spawn(async move {
-        serve_on_listener_with_shutdown(http_server, listener, http_shutdown).await
-    });
 
     if backend_kind == RuntimeBackendKind::AppleVz && options.golden_snapshots {
         let baker = Arc::new(GoldenBaker {
@@ -590,19 +590,27 @@ pub async fn start_dev_server(
         }));
     }
 
+    // Register the local worker node BEFORE accepting HTTP requests so that
+    // the very first `/healthz` 200 OK guarantees a schedulable node exists.
     let transport = DirectControlTransport::new(Arc::clone(&server));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let worker_shutdown = shutdown_rx.clone();
     let worker_task = tokio::spawn(async move {
         let _ = run_sharded_worker(
             transport,
             shards,
             worker_config,
-            shutdown_rx,
+            worker_shutdown,
             Some(ready_tx),
         )
         .await;
     });
     let _ = ready_rx.await;
+
+    let http_server = Arc::clone(&server);
+    let http_task = tokio::spawn(async move {
+        serve_on_listener_with_shutdown(http_server, listener, shutdown_rx).await
+    });
 
     Ok(RunningDevServer {
         addr: local_addr,
@@ -612,13 +620,16 @@ pub async fn start_dev_server(
         concurrency,
         advertised_cpu,
         advertised_memory_mib,
+        control_server: server,
         shutdown_tx,
         http_task,
         worker_task,
     })
 }
 
-/// Runs `mabox dev` until `Ctrl-C` / `SIGTERM`, printing connection details.
+/// Runs `mabox dev` until `Ctrl-C` / `SIGTERM` (or idle auto-exit when
+/// `options.auto_exit_idle_secs` is set), printing connection details unless
+/// `options.quiet` is enabled.
 ///
 /// # Errors
 ///
@@ -629,26 +640,81 @@ pub async fn run_dev_foreground(
     let state_dir_display = options.state_dir.display().to_string();
     let golden_enabled = options.golden_snapshots;
     let evict_enabled = options.evict_on_pause;
+    let quiet = options.quiet;
+    let auto_exit_idle_secs = options.auto_exit_idle_secs.filter(|secs| *secs > 0);
     let running = start_dev_server(options).await?;
-    eprintln!(
-        "mabox dev ready\n  endpoint:    http://{}\n  runtime:     {} (golden={} evict_on_pause={})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
-        running.addr,
-        running.backend,
-        golden_enabled,
-        evict_enabled,
-        running.store,
-        running.concurrency,
-        running.advertised_cpu,
-        running.advertised_memory_mib,
-        running.node_id,
-        state_dir_display,
-        running.addr
-    );
-    wait_for_shutdown_signal().await;
-    eprintln!("\nmabox dev shutting down and draining active sandboxes...");
+    if !quiet {
+        eprintln!(
+            "mabox dev ready\n  endpoint:    http://{}\n  runtime:     {} (golden={} evict_on_pause={})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox wt init && mabox wt fork demo\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
+            running.addr,
+            running.backend,
+            golden_enabled,
+            evict_enabled,
+            running.store,
+            running.concurrency,
+            running.advertised_cpu,
+            running.advertised_memory_mib,
+            running.node_id,
+            state_dir_display,
+            running.addr
+        );
+    }
+    if let Some(idle_secs) = auto_exit_idle_secs {
+        let server_ref = Arc::clone(&running.control_server);
+        tokio::select! {
+            () = wait_for_shutdown_signal() => {}
+            () = wait_for_auto_exit_idle(server_ref, Duration::from_secs(idle_secs)) => {
+                if !quiet {
+                    eprintln!("mabox dev idle for {idle_secs}s with 0 active sandboxes; auto-exiting");
+                }
+            }
+        }
+    } else {
+        wait_for_shutdown_signal().await;
+    }
+    if !quiet {
+        eprintln!("\nmabox dev shutting down and draining active sandboxes...");
+    }
     running.shutdown().await;
-    eprintln!("mabox dev stopped cleanly");
+    if !quiet {
+        eprintln!("mabox dev stopped cleanly");
+    }
     Ok(())
+}
+
+/// Polls embedded control state until zero non-`Stopped` sandboxes remain and
+/// no new control operations arrive for `idle_duration`.
+pub async fn wait_for_auto_exit_idle(server: Arc<ControlServer>, idle_duration: Duration) {
+    let poll_interval = if idle_duration <= Duration::from_secs(2) {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_secs(1)
+    };
+    let mut idle_since = tokio::time::Instant::now();
+    let mut last_ops_count: usize = 0;
+
+    loop {
+        tokio::time::sleep(poll_interval).await;
+        let (_status, body) = server.dispatch_json("GET", "/v1/state", None, &[]).await;
+        let Ok(state) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            continue;
+        };
+        let active_sandboxes = state["sandboxes"].as_array().map_or(0, |list| {
+            list.iter()
+                .filter(|sb| sb["observed"].as_str() != Some("Stopped"))
+                .count()
+        });
+        let ops_count = state["operations"].as_array().map_or(0, Vec::len);
+
+        if active_sandboxes > 0 || ops_count != last_ops_count {
+            last_ops_count = ops_count;
+            idle_since = tokio::time::Instant::now();
+            continue;
+        }
+        if idle_since.elapsed() >= idle_duration {
+            return;
+        }
+    }
 }
 
 fn build_managed_runtime(
@@ -1416,6 +1482,101 @@ mod tests {
             .expect("list volumes");
         assert_eq!(listed["volumes"].as_array().expect("arr").len(), 0);
 
+        running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dev_server_auto_exit_idle_waits_for_active_sandbox_then_exits() {
+        let state_dir = TempDir::new("auto-exit");
+        let opts = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            state_dir.0.clone(),
+            "local-idle-node".to_owned(),
+            RuntimeSelection::parse(Some("in-memory")).expect("parse runtime"),
+            LocalStoreKind::Sqlite,
+        );
+        let running = start_dev_server(opts).await.expect("start dev server");
+        let client = ApiClient::new(&format!("http://{}", running.addr), None).expect("client");
+
+        // Create and start an active sandbox; auto-exit watcher must NOT fire while active.
+        let created: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "create",
+                    "tenant": "default",
+                    "sandbox": "sb-idle",
+                    "spec": { "image_ref": "/rootfs.ext4", "vcpu_count": 1, "memory_mib": 128, "renewal_window_ms": 30_000 },
+                    "idempotency_key": "idle-create",
+                    "now_unix_ms": unix_now_ms(),
+                }),
+            )
+            .await
+            .expect("create");
+        let assign: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "assign",
+                    "tenant": "default",
+                    "sandbox": "sb-idle",
+                    "node_id": "local-idle-node",
+                    "expected_revision": created["sandbox"]["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "idle-assign",
+                }),
+            )
+            .await
+            .expect("assign");
+        let _wait: Value = client
+            .get_json(&format!(
+                "/v1/operation/{}?wait_ms=5000",
+                assign["operation_id"].as_str().expect("op")
+            ))
+            .await
+            .expect("wait assign");
+
+        let watcher = tokio::spawn(wait_for_auto_exit_idle(
+            Arc::clone(&running.control_server),
+            Duration::from_millis(200),
+        ));
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            !watcher.is_finished(),
+            "auto-exit must not trigger while an active sandbox exists"
+        );
+
+        // Destroy sandbox -> watcher should cleanly trigger auto-exit after the idle window.
+        let latest: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({ "op": "get", "tenant": "default", "sandbox": "sb-idle" }),
+            )
+            .await
+            .expect("get");
+        let destroyed: Value = client
+            .post_json(
+                "/v1/command",
+                &json!({
+                    "op": "destroy",
+                    "tenant": "default",
+                    "sandbox": "sb-idle",
+                    "expected_revision": latest["revision"].as_u64().expect("rev"),
+                    "idempotency_key": "idle-destroy",
+                }),
+            )
+            .await
+            .expect("destroy");
+        if let Some(op_id) = destroyed["operation_id"].as_str() {
+            let _: Value = client
+                .get_json(&format!("/v1/operation/{op_id}?wait_ms=5000"))
+                .await
+                .expect("wait destroy");
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), watcher)
+            .await
+            .expect("auto-exit watcher should fire promptly once idle")
+            .expect("watcher join");
         running.shutdown().await;
     }
 

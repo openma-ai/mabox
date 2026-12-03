@@ -12,7 +12,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mabox_proxy::edge_proxy::{EdgeProxyConfig, EdgeProxyHandle, HttpControlRouteResolver};
+use mabox_proxy::edge_proxy::{
+    EdgeProxyConfig, EdgeProxyHandle, EdgeRegistrationConfig, HttpControlRouteResolver,
+};
 use mabox_proxy::preview_token::DEFAULT_POOL_ID;
 
 fn env_non_empty(name: &str) -> Option<String> {
@@ -37,6 +39,7 @@ fn env_port_set(name: &str) -> HashSet<u16> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let public_addr: SocketAddr = match env_non_empty("MABOX_EDGE_PUBLIC_ADDR")
         .unwrap_or_else(|| "0.0.0.0:8443".to_owned())
@@ -62,13 +65,14 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| "http://127.0.0.1:8080".to_owned());
     let control_api_token = env_non_empty("MABOX_CONTROL_API_TOKEN");
 
-    let resolver = match HttpControlRouteResolver::parse(&control_endpoint, control_api_token) {
-        Ok(r) => Arc::new(r),
-        Err(err) => {
-            eprintln!("invalid MABOX_CONTROL_ENDPOINT: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let resolver =
+        match HttpControlRouteResolver::parse(&control_endpoint, control_api_token.clone()) {
+            Ok(r) => Arc::new(r),
+            Err(err) => {
+                eprintln!("invalid MABOX_CONTROL_ENDPOINT: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     let config = EdgeProxyConfig {
         pool: env_non_empty("MABOX_EDGE_POOL").unwrap_or_else(|| DEFAULT_POOL_ID.to_owned()),
@@ -76,6 +80,7 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| "preview.mabox.local".to_owned()),
         preview_signing_secret: env_non_empty("MABOX_EDGE_PREVIEW_SECRET")
             .or_else(|| env_non_empty("MABOX_PREVIEW_SIGNING_SECRET")),
+        control_api_token,
         node_registration_token: env_non_empty("MABOX_EDGE_TUNNEL_SECRET")
             .or_else(|| env_non_empty("MABOX_NODE_REGISTRATION_TOKEN")),
         public_ports: env_port_set("MABOX_EDGE_PUBLIC_PORTS"),
@@ -92,6 +97,22 @@ fn main() -> ExitCode {
             env_non_empty("MABOX_EDGE_ROUTE_CACHE_MS")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(2_000),
+        ),
+        registration: env_non_empty("MABOX_EDGE_ADVERTISE_TUNNEL_ADDR").map(
+            |advertise_tunnel_addr| EdgeRegistrationConfig {
+                edge_id: env_non_empty("MABOX_EDGE_ID")
+                    .or_else(|| env_non_empty("HOSTNAME"))
+                    .unwrap_or_else(|| format!("edge-{}", std::process::id())),
+                advertise_tunnel_addr,
+                advertise_public_addr: env_non_empty("MABOX_EDGE_ADVERTISE_PUBLIC_ADDR")
+                    .unwrap_or_default(),
+                heartbeat_interval: Duration::from_secs(
+                    env_non_empty("MABOX_EDGE_HEARTBEAT_SECS")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|&v| v > 0)
+                        .unwrap_or(10),
+                ),
+            },
         ),
     };
 

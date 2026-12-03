@@ -41,8 +41,9 @@ use mabox_control::{
     DesiredState, ExecRequest, FileStore, IdempotencyKey, LsmDurability, LsmStore,
     METERING_TELEMETRY_ACTION, NetworkPolicy, NodeCommandKind, NodeEvent, NodeExecResult,
     NodeHeartbeatMetrics, NodeId, NodeSpec, NormalizedPostgresStore, OperationKind, OperationPhase,
-    PostgresStore, ProfileCatalog, PruneStats, RebalanceConfig, RebalanceExecutionReport,
-    RuntimeProfile, SandboxKey, SandboxPolicy, SandboxStateWire, SchedulerStrategy,
+    PersistedEdge, PostgresStore, ProfileCatalog, PruneStats, RebalanceConfig,
+    RebalanceExecutionReport, RuntimeProfile, SandboxKey, SandboxPolicy, SandboxStateWire,
+    SchedulerStrategy, normalize_pool_id,
 };
 use mabox_core::{SandboxId, SandboxState};
 use papaya::HashMap as LockFreeMap;
@@ -58,6 +59,7 @@ const MAX_LONG_POLL_WAIT_MS: u64 = 30_000;
 const DEFAULT_HEARTBEAT_WRITE_INTERVAL_MS: u64 = 15_000;
 const DEFAULT_REAPER_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_PRUNE_BATCH_ROWS: u64 = 1_000;
+const EDGE_HEARTBEAT_TTL_MS: u64 = 45_000;
 
 const HEALTHZ_OK_JSON: &[u8] = br#"{"status":"ok"}"#;
 const READYZ_OK_JSON: &[u8] = br#"{"status":"ready"}"#;
@@ -77,6 +79,52 @@ struct AuditEventsView<'a> {
 struct PollView<'a> {
     commands: &'a [mabox_control::NodeDispatch],
     execs: &'a [mabox_control::NodeExecDispatch],
+    edge_tunnel_addrs: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct EdgesView {
+    edges: Vec<PersistedEdge>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EdgeHeartbeatRequest {
+    edge_id: String,
+    #[serde(default)]
+    pool: String,
+    tunnel_addr: String,
+    #[serde(default)]
+    public_addr: String,
+    #[serde(default)]
+    connected_workers: u64,
+    #[serde(default)]
+    now_unix_ms: u64,
+    #[serde(default)]
+    registration_token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EdgeDeregisterRequest {
+    #[serde(default)]
+    registration_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentTokenRequest {
+    tenant: String,
+    sandbox: String,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct AgentTokenResponse {
+    token: String,
+    sandbox: String,
+    pool: String,
+    scope: &'static str,
+    expires_at_unix_s: u64,
+    edges: Vec<PersistedEdge>,
 }
 
 #[derive(Serialize)]
@@ -571,6 +619,7 @@ struct WirePreviewClaims<'a> {
     sandbox: &'a str,
     port: u16,
     pool: &'a str,
+    scope: &'a str,
     exp_unix_s: u64,
 }
 
@@ -655,6 +704,7 @@ fn build_preview_url_response(
                 sandbox: &sandbox.sandbox,
                 port: req.port,
                 pool,
+                scope: "preview",
                 exp_unix_s: expires_at_unix_s,
             },
         ) {
@@ -1018,9 +1068,53 @@ struct ServerRuntime {
     heartbeat_cache: LockFreeMap<String, (u64, NodeHeartbeatMetrics)>,
     node_notifiers: LockFreeMap<String, Arc<Notify>>,
     op_notifiers: LockFreeMap<String, Arc<Notify>>,
+    edges: LockFreeMap<String, PersistedEdge>,
 }
 
 impl ServerRuntime {
+    fn upsert_edge(&self, edge: PersistedEdge) -> bool {
+        let guard = self.edges.pin();
+        let topology_changed = guard
+            .get(&edge.edge_id)
+            .is_none_or(|prev| prev.tunnel_addr != edge.tunnel_addr || prev.pool != edge.pool);
+        guard.insert(edge.edge_id.clone(), edge);
+        topology_changed
+    }
+
+    fn delete_edge(&self, edge_id: &str) -> bool {
+        self.edges.pin().remove(edge_id).is_some()
+    }
+
+    fn list_healthy_edges(
+        &self,
+        pool: Option<&str>,
+        min_heartbeat_unix_ms: u64,
+    ) -> Vec<PersistedEdge> {
+        let pool_filter = pool.map(str::trim).filter(|p| !p.is_empty());
+        let guard = self.edges.pin();
+        let mut out: Vec<PersistedEdge> = guard
+            .values()
+            .filter(|edge| {
+                edge.last_heartbeat_unix_ms >= min_heartbeat_unix_ms
+                    && pool_filter.is_none_or(|target| edge.pool == target)
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.edge_id.cmp(&b.edge_id));
+        out
+    }
+
+    fn healthy_edge_tunnel_addrs(&self, pool: &str, now_unix_ms: u64) -> Vec<String> {
+        let cutoff = now_unix_ms.saturating_sub(EDGE_HEARTBEAT_TTL_MS);
+        collect_unique_tunnel_addrs(&self.list_healthy_edges(Some(pool), cutoff))
+    }
+
+    fn notify_all_nodes(&self) {
+        let guard = self.node_notifiers.pin();
+        for notify in guard.values() {
+            notify.notify_waiters();
+        }
+    }
     fn should_persist_heartbeat(
         &self,
         node_id: &str,
@@ -1088,6 +1182,17 @@ impl ServerRuntime {
             }
         }
     }
+}
+
+fn collect_unique_tunnel_addrs(edges: &[PersistedEdge]) -> Vec<String> {
+    let mut out = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let addr = edge.tunnel_addr.trim();
+        if !addr.is_empty() && !out.iter().any(|existing| existing == addr) {
+            out.push(addr.to_owned());
+        }
+    }
+    out
 }
 
 fn env_u64(name: &str) -> Option<u64> {
@@ -2017,6 +2122,25 @@ impl ControlServer {
             };
             return self.handle_autoscaler_reconcile_async(req).await;
         }
+        if method == "POST" && route_path == "/v1/edge/heartbeat" {
+            return self.handle_edge_heartbeat_async(body).await;
+        }
+        if method == "DELETE"
+            && let Some(edge_id) = route_path.strip_prefix("/v1/edge/")
+        {
+            if edge_id.is_empty() || edge_id.contains('/') {
+                return HttpResponse::error(400, "edge_id must not be empty");
+            }
+            return self.handle_edge_deregister_async(edge_id, body).await;
+        }
+        if method == "GET" && route_path == "/v1/edges" {
+            let pool = parse_query_string(query, "pool");
+            let now_ms = parse_query_u64(query, "now_unix_ms").unwrap_or_else(unix_now_ms);
+            return self.handle_list_edges_async(pool.as_deref(), now_ms).await;
+        }
+        if method == "POST" && route_path == "/v1/sandboxes/agent-token" {
+            return self.handle_agent_token_async(body).await;
+        }
         let response = match &self.backend {
             ServerBackend::NormalizedPostgres(store) => {
                 dispatch_normalized_async(
@@ -2056,6 +2180,200 @@ impl ControlServer {
             });
         }
         response
+    }
+
+    async fn handle_edge_heartbeat_async(&self, body: &[u8]) -> HttpResponse {
+        let req = match serde_json::from_slice::<EdgeHeartbeatRequest>(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid edge heartbeat: {error}"));
+            }
+        };
+        if !self
+            .config
+            .node_token_valid(req.registration_token.as_deref())
+        {
+            return HttpResponse::error(401, "invalid edge registration token");
+        }
+        let edge_id = req.edge_id.trim();
+        let tunnel_addr = req.tunnel_addr.trim();
+        if edge_id.is_empty() || tunnel_addr.is_empty() {
+            return HttpResponse::error(400, "edge_id and tunnel_addr must not be empty");
+        }
+        let edge = PersistedEdge {
+            edge_id: edge_id.to_owned(),
+            pool: normalize_pool_id(&req.pool).to_owned(),
+            tunnel_addr: tunnel_addr.to_owned(),
+            public_addr: req.public_addr.trim().to_owned(),
+            connected_workers: req.connected_workers,
+            last_heartbeat_unix_ms: if req.now_unix_ms == 0 {
+                unix_now_ms()
+            } else {
+                req.now_unix_ms
+            },
+        };
+        let topology_changed = self.runtime.upsert_edge(edge.clone());
+        if let ServerBackend::NormalizedPostgres(store) = &self.backend
+            && let Err(error) = store.upsert_edge_async(&edge).await
+        {
+            return error_response(ControlError::Store(error));
+        }
+        if topology_changed {
+            self.runtime.notify_all_nodes();
+        }
+        HttpResponse::json(200, &edge)
+    }
+
+    async fn handle_edge_deregister_async(&self, edge_id: &str, body: &[u8]) -> HttpResponse {
+        let req = if body.iter().all(u8::is_ascii_whitespace) {
+            EdgeDeregisterRequest::default()
+        } else {
+            match serde_json::from_slice::<EdgeDeregisterRequest>(body) {
+                Ok(req) => req,
+                Err(error) => {
+                    return HttpResponse::error(400, format!("invalid edge deregister: {error}"));
+                }
+            }
+        };
+        if !self
+            .config
+            .node_token_valid(req.registration_token.as_deref())
+        {
+            return HttpResponse::error(401, "invalid edge registration token");
+        }
+        let mut removed = self.runtime.delete_edge(edge_id);
+        if let ServerBackend::NormalizedPostgres(store) = &self.backend {
+            match store.delete_edge_async(edge_id).await {
+                Ok(pg_removed) => removed |= pg_removed,
+                Err(error) => return error_response(ControlError::Store(error)),
+            }
+        }
+        if removed {
+            self.runtime.notify_all_nodes();
+        }
+        HttpResponse::json(
+            200,
+            serde_json::json!({ "deleted": removed, "edge_id": edge_id }),
+        )
+    }
+
+    async fn handle_list_edges_async(&self, pool: Option<&str>, now_unix_ms: u64) -> HttpResponse {
+        let cutoff = now_unix_ms.saturating_sub(EDGE_HEARTBEAT_TTL_MS);
+        let edges = match &self.backend {
+            ServerBackend::NormalizedPostgres(store) => {
+                match store.list_healthy_edges_async(pool, cutoff).await {
+                    Ok(edges) => edges,
+                    Err(error) => return error_response(ControlError::Store(error)),
+                }
+            }
+            ServerBackend::Lsm(_) | ServerBackend::Legacy(_) => {
+                self.runtime.list_healthy_edges(pool, cutoff)
+            }
+        };
+        HttpResponse::json(200, EdgesView { edges })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_agent_token_async(&self, body: &[u8]) -> HttpResponse {
+        let req = match serde_json::from_slice::<AgentTokenRequest>(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid agent-token request: {error}"));
+            }
+        };
+        let Some(secret) = self.config.preview_signing_secret.as_deref() else {
+            return HttpResponse::error(
+                503,
+                "MABOX_PREVIEW_SIGNING_SECRET must be configured to mint scoped agent tokens",
+            );
+        };
+        let route_info: Option<(String, String, String)> = match &self.backend {
+            ServerBackend::NormalizedPostgres(store) => {
+                match store.find_sandbox_by_id_async(&req.sandbox).await {
+                    Ok(Some(sb)) if sb.tenant == req.tenant => Some((
+                        sb.tenant.clone(),
+                        sb.sandbox.clone(),
+                        sb.pool_id().to_owned(),
+                    )),
+                    Ok(_) => None,
+                    Err(error) => return error_response(ControlError::Store(error)),
+                }
+            }
+            ServerBackend::Lsm(store) => store
+                .find_sandbox_by_id(&req.sandbox)
+                .filter(|sb| sb.tenant == req.tenant)
+                .map(|sb| {
+                    (
+                        sb.tenant.clone(),
+                        sb.sandbox.clone(),
+                        sb.pool_id().to_owned(),
+                    )
+                }),
+            ServerBackend::Legacy(actor) => {
+                let resp = actor
+                    .dispatch_async(
+                        "GET",
+                        &format!("/v1/ingress/route/{}", req.sandbox),
+                        Vec::new(),
+                    )
+                    .await;
+                if resp.status == 200 {
+                    serde_json::from_slice::<Value>(&resp.body)
+                        .ok()
+                        .and_then(|v| {
+                            let tenant = v["tenant"].as_str()?;
+                            let sandbox = v["sandbox"].as_str()?;
+                            let pool = v["pool"].as_str().unwrap_or(mabox_control::DEFAULT_POOL_ID);
+                            (tenant == req.tenant)
+                                .then(|| (tenant.to_owned(), sandbox.to_owned(), pool.to_owned()))
+                        })
+                } else {
+                    None
+                }
+            }
+        };
+        let Some((tenant, sandbox, pool)) = route_info else {
+            return HttpResponse::error(404, "sandbox not found");
+        };
+        let ttl_secs = req.ttl_secs.unwrap_or(3600).clamp(10, 86_400);
+        let expires_at_unix_s = (unix_now_ms() / 1_000).saturating_add(ttl_secs);
+        let token = match sign_wire_preview_token(
+            secret,
+            &WirePreviewClaims {
+                tenant: &tenant,
+                sandbox: &sandbox,
+                port: 0,
+                pool: &pool,
+                scope: "agent",
+                exp_unix_s: expires_at_unix_s,
+            },
+        ) {
+            Ok(tok) => tok,
+            Err(err) => {
+                return HttpResponse::error(500, format!("failed to sign agent token: {err}"));
+            }
+        };
+        let cutoff = unix_now_ms().saturating_sub(EDGE_HEARTBEAT_TTL_MS);
+        let edges = match &self.backend {
+            ServerBackend::NormalizedPostgres(store) => store
+                .list_healthy_edges_async(Some(&pool), cutoff)
+                .await
+                .unwrap_or_default(),
+            ServerBackend::Lsm(_) | ServerBackend::Legacy(_) => {
+                self.runtime.list_healthy_edges(Some(&pool), cutoff)
+            }
+        };
+        HttpResponse::json(
+            200,
+            AgentTokenResponse {
+                token,
+                sandbox,
+                pool,
+                scope: "agent",
+                expires_at_unix_s,
+                edges,
+            },
+        )
     }
 
     fn should_fast_wake_autoscaler(
@@ -2427,32 +2745,35 @@ impl ControlServer {
         }
 
         if !dry_run && let Some(driver) = cfg.driver.clone() {
-            for idx in 0..decision.scale_up_count {
-                let role = decision
-                    .scale_up_roles
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(ScaleUpRole::Burst);
-                let name = format!(
-                    "{}-{}-{}-{idx}",
-                    cfg.instance_prefix,
-                    role.as_str(),
-                    now_ms / 1_000
-                );
+            if decision.scale_up_count > 0 {
+                let batch: Vec<(String, ScaleUpRole)> = (0..decision.scale_up_count)
+                    .map(|idx| {
+                        let role = decision
+                            .scale_up_roles
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(ScaleUpRole::Burst);
+                        let name = format!(
+                            "{}-{}-{}-{idx}",
+                            cfg.instance_prefix,
+                            role.as_str(),
+                            now_ms / 1_000
+                        );
+                        (name, role)
+                    })
+                    .collect();
                 let drv = Arc::clone(&driver);
-                match tokio::task::spawn_blocking(move || {
-                    drv.create_instance_with_role(&name, role)
-                })
-                .await
+                match tokio::task::spawn_blocking(move || drv.create_instances_batch_dyn(&batch))
+                    .await
                 {
-                    Ok(Ok(created)) => report.created_instances.push(created),
+                    Ok(Ok(created)) => report.created_instances.extend(created),
                     Ok(Err(error)) => {
                         let _ = self
                             .commit_autoscaler_state_backend(&holder, &updated_idle, true)
                             .await;
                         return HttpResponse::error(
                             502,
-                            format!("autoscaler create_instance failed: {error}"),
+                            format!("autoscaler create_instances_batch failed: {error}"),
                         );
                     }
                     Err(error) => {
@@ -2860,6 +3181,18 @@ fn notify_restored_ops(
     }
 }
 
+fn parse_query_string(query: Option<&str>, name: &str) -> Option<String> {
+    query?.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        let trimmed = value.trim();
+        (key == name && !trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn parse_query_u64(query: Option<&str>, name: &str) -> Option<u64> {
+    parse_query_string(query, name).and_then(|v| v.parse::<u64>().ok())
+}
+
 fn parse_wait_ms_opt(query: Option<&str>) -> Option<u64> {
     query?.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
@@ -3191,14 +3524,27 @@ async fn dispatch_normalized_async(
                 if !config.node_token_valid(req.registration_token.as_deref()) {
                     return HttpResponse::error(401, "invalid node registration token");
                 }
+                let pool = normalize_pool_id(&req.pool).to_owned();
+                let poll_now_ms = req.now_unix_ms;
                 match poll_normalized_async(store, config, runtime, req).await {
-                    Ok((commands, execs)) => HttpResponse::json(
-                        200,
-                        PollView {
-                            commands: &commands,
-                            execs: &execs,
-                        },
-                    ),
+                    Ok((commands, execs)) => {
+                        let cutoff = poll_now_ms.saturating_sub(EDGE_HEARTBEAT_TTL_MS);
+                        let edge_tunnel_addrs = store
+                            .list_healthy_edges_async(Some(&pool), cutoff)
+                            .await
+                            .map_or_else(
+                                |_| runtime.healthy_edge_tunnel_addrs(&pool, poll_now_ms),
+                                |edges| collect_unique_tunnel_addrs(&edges),
+                            );
+                        HttpResponse::json(
+                            200,
+                            PollView {
+                                commands: &commands,
+                                execs: &execs,
+                                edge_tunnel_addrs,
+                            },
+                        )
+                    }
                     Err(error) => error_response(error),
                 }
             }
@@ -3653,6 +3999,8 @@ async fn poll_lsm_async(
     if !config.node_token_valid(req.registration_token.as_deref()) {
         return HttpResponse::error(401, "invalid node registration token");
     }
+    let pool = normalize_pool_id(&req.pool).to_owned();
+    let poll_now_ms = req.now_unix_ms;
     let metrics = req.metrics();
     let should_claim =
         metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting;
@@ -3720,6 +4068,7 @@ async fn poll_lsm_async(
             PollView {
                 commands: &commands,
                 execs: &execs,
+                edge_tunnel_addrs: runtime.healthy_edge_tunnel_addrs(&pool, poll_now_ms),
             },
         ),
         Err(error) => error_response(error),
@@ -3969,6 +4318,8 @@ fn dispatch_lsm_sync(
                 if !config.node_token_valid(req.registration_token.as_deref()) {
                     return HttpResponse::error(401, "invalid node registration token");
                 }
+                let pool = normalize_pool_id(&req.pool).to_owned();
+                let poll_now_ms = req.now_unix_ms;
                 let result = (|| -> Result<_, ControlError> {
                     let metrics = req.metrics();
                     let should_claim = metrics.capacity_cpu > 0
@@ -4004,6 +4355,8 @@ fn dispatch_lsm_sync(
                         PollView {
                             commands: &commands,
                             execs: &execs,
+                            edge_tunnel_addrs: runtime
+                                .healthy_edge_tunnel_addrs(&pool, poll_now_ms),
                         },
                     ),
                     Err(error) => error_response(error),
@@ -4605,12 +4958,17 @@ impl LegacyWorker {
                     {
                         return HttpResponse::error(401, "invalid node registration token");
                     }
+                    let pool = normalize_pool_id(&request.pool).to_owned();
+                    let poll_now_ms = request.now_unix_ms;
                     match self.poll_result(request) {
                         Ok((commands, execs)) => HttpResponse::json(
                             200,
                             PollView {
                                 commands: &commands,
                                 execs: &execs,
+                                edge_tunnel_addrs: self
+                                    .runtime
+                                    .healthy_edge_tunnel_addrs(&pool, poll_now_ms),
                             },
                         ),
                         Err(error) => error_response(error),
@@ -7213,6 +7571,102 @@ mod tests {
                     .expect("url")
                     .starts_with("https://6080-sb-us.gcp-us.mabox.dev/vnc.html?mabox_token=v1.")
             );
+
+            // Wave 9: dynamic Edge registration, pool-scoped discovery on /v1/node/poll,
+            // scoped agent-token minting, and graceful edge deregister.
+            let edge_us_hb = serde_json::to_vec(&serde_json::json!({
+                "edge_id": "edge-us-1",
+                "pool": "gcp-us",
+                "tunnel_addr": "10.0.1.10:9443",
+                "public_addr": "https://edge-us-1.mabox.dev",
+                "connected_workers": 2,
+                "now_unix_ms": 100_000
+            }))
+            .expect("edge us hb");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/edge/heartbeat", None, &edge_us_hb)
+                    .await
+                    .status,
+                200
+            );
+            let edge_eu_hb = serde_json::to_vec(&serde_json::json!({
+                "edge_id": "edge-eu-1",
+                "pool": "hetzner-eu",
+                "tunnel_addr": "10.9.1.10:9443",
+                "public_addr": "https://edge-eu-1.mabox.dev",
+                "connected_workers": 1,
+                "now_unix_ms": 100_000
+            }))
+            .expect("edge eu hb");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/edge/heartbeat", None, &edge_eu_hb)
+                    .await
+                    .status,
+                200
+            );
+
+            let edges_us_resp = server
+                .dispatch_async("GET", "/v1/edges?pool=gcp-us&now_unix_ms=105000", None, b"")
+                .await;
+            assert_eq!(edges_us_resp.status, 200);
+            let edges_us_json: serde_json::Value =
+                serde_json::from_slice(&edges_us_resp.body).expect("edges json");
+            assert_eq!(edges_us_json["edges"].as_array().expect("arr").len(), 1);
+            assert_eq!(edges_us_json["edges"][0]["tunnel_addr"], "10.0.1.10:9443");
+
+            let poll_us = serde_json::to_vec(&serde_json::json!({
+                "node_id": "us-node-1",
+                "pool": "gcp-us",
+                "capacity_cpu": 8,
+                "capacity_memory_mib": 8192,
+                "now_unix_ms": 105_000,
+                "restarted": false
+            }))
+            .expect("poll us");
+            let poll_us_resp = server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_us)
+                .await;
+            assert_eq!(poll_us_resp.status, 200);
+            let poll_us_json: serde_json::Value =
+                serde_json::from_slice(&poll_us_resp.body).expect("poll json");
+            assert_eq!(
+                poll_us_json["edge_tunnel_addrs"],
+                serde_json::json!(["10.0.1.10:9443"])
+            );
+
+            let agent_tok_req = serde_json::to_vec(&serde_json::json!({
+                "tenant": "t-w8",
+                "sandbox": "sb-us",
+                "ttl_secs": 120
+            }))
+            .expect("agent tok req");
+            let agent_tok_resp = server
+                .dispatch_async("POST", "/v1/sandboxes/agent-token", None, &agent_tok_req)
+                .await;
+            assert_eq!(agent_tok_resp.status, 200);
+            let agent_tok_json: serde_json::Value =
+                serde_json::from_slice(&agent_tok_resp.body).expect("agent tok json");
+            assert_eq!(agent_tok_json["scope"], "agent");
+            assert_eq!(agent_tok_json["pool"], "gcp-us");
+            assert!(
+                agent_tok_json["token"]
+                    .as_str()
+                    .expect("agent token")
+                    .starts_with("v1.")
+            );
+
+            let del_resp = server
+                .dispatch_async("DELETE", "/v1/edge/edge-us-1", None, b"")
+                .await;
+            assert_eq!(del_resp.status, 200);
+            let poll_after_del = server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_us)
+                .await;
+            let poll_after_json: serde_json::Value =
+                serde_json::from_slice(&poll_after_del.body).expect("poll after del");
+            assert_eq!(poll_after_json["edge_tunnel_addrs"], serde_json::json!([]));
 
             drop(server);
             let _ = std::fs::remove_dir_all(&base);

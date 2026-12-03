@@ -57,6 +57,29 @@ fn default_pool() -> String {
     DEFAULT_POOL_ID.to_owned()
 }
 
+/// Heartbeat payload sent by `mabox-edge-proxy` to `POST /v1/edge/heartbeat`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EdgeHeartbeatReport {
+    pub edge_id: String,
+    pub pool: String,
+    pub tunnel_addr: String,
+    pub public_addr: String,
+    pub connected_workers: u64,
+    pub now_unix_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registration_token: Option<String>,
+}
+
+/// Optional self-registration configuration enabling elastic `2 -> N -> 2` Edge
+/// auto-discovery without static `MABOX_EDGE_TUNNEL_ADDRS` configuration.
+#[derive(Clone, Debug)]
+pub struct EdgeRegistrationConfig {
+    pub edge_id: String,
+    pub advertise_tunnel_addr: String,
+    pub advertise_public_addr: String,
+    pub heartbeat_interval: Duration,
+}
+
 /// Pluggable control-plane route lookup and transparent auto-resume backend.
 pub trait EdgeRouteResolver: Send + Sync {
     /// Looks up live routing metadata for `sandbox_id`.
@@ -70,6 +93,23 @@ pub trait EdgeRouteResolver: Send + Sync {
         &'a self,
         route: &'a SandboxRouteInfo,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    /// Registers or refreshes this edge instance in the control-plane edge registry.
+    fn register_edge<'a>(
+        &'a self,
+        _report: &'a EdgeHeartbeatReport,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Gracefully removes this edge instance from the control-plane edge registry.
+    fn deregister_edge<'a>(
+        &'a self,
+        _edge_id: &'a str,
+        _registration_token: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// HTTP/HTTPS route resolver talking directly to `mabox-control-server`.
@@ -310,6 +350,48 @@ impl EdgeRouteResolver for HttpControlRouteResolver {
             ))
         })
     }
+
+    fn register_edge<'a>(
+        &'a self,
+        report: &'a EdgeHeartbeatReport,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let body = serde_json::to_vec(report).map_err(|err| err.to_string())?;
+            let (status, resp) = self
+                .http_request("POST", "/v1/edge/heartbeat", Some(&body))
+                .await?;
+            if status == 200 {
+                return Ok(());
+            }
+            Err(format!(
+                "POST /v1/edge/heartbeat returned HTTP {status}: {}",
+                String::from_utf8_lossy(&resp).trim()
+            ))
+        })
+    }
+
+    fn deregister_edge<'a>(
+        &'a self,
+        edge_id: &'a str,
+        registration_token: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let body = serde_json::json!({
+                "edge_id": edge_id,
+                "registration_token": registration_token,
+            });
+            let encoded = serde_json::to_vec(&body).map_err(|err| err.to_string())?;
+            let path = format!("/v1/edge/{edge_id}");
+            let (status, resp) = self.http_request("DELETE", &path, Some(&encoded)).await?;
+            if matches!(status, 200 | 204 | 404) {
+                return Ok(());
+            }
+            Err(format!(
+                "DELETE {path} returned HTTP {status}: {}",
+                String::from_utf8_lossy(&resp).trim()
+            ))
+        })
+    }
 }
 
 /// Configuration for [`EdgeProxyHandle`].
@@ -319,9 +401,13 @@ pub struct EdgeProxyConfig {
     pub pool: String,
     /// Wildcard base domain for subdomain routing (e.g. `"preview.mabox.dev"`).
     pub preview_domain: String,
-    /// Optional HMAC-SHA256 secret required for preview URLs and scoped cookies.
-    /// When `None`, requests are forwarded without preview token verification.
+    /// Optional HMAC-SHA256 secret required for preview URLs, scoped cookies,
+    /// and `scope == "agent"` edge data-plane tokens.
+    /// When `None`, preview requests are forwarded without preview token verification.
     pub preview_signing_secret: Option<String>,
+    /// Optional control-plane API bearer token (`MABOX_CONTROL_API_TOKEN`) accepted
+    /// on `/_mabox/agent/*` data-plane routes alongside `scope == "agent"` HMAC tokens.
+    pub control_api_token: Option<String>,
     /// Optional shared registration token required from outbound worker tunnels.
     pub node_registration_token: Option<String>,
     /// Ports explicitly exempted from preview token auth (e.g. intentionally public web previews).
@@ -338,6 +424,8 @@ pub struct EdgeProxyConfig {
     pub auto_resume_timeout: Duration,
     /// Route cache TTL before re-checking control plane.
     pub route_cache_ttl: Duration,
+    /// Optional dynamic service discovery self-registration settings.
+    pub registration: Option<EdgeRegistrationConfig>,
 }
 
 impl Default for EdgeProxyConfig {
@@ -346,6 +434,7 @@ impl Default for EdgeProxyConfig {
             pool: DEFAULT_POOL_ID.to_owned(),
             preview_domain: "preview.mabox.local".to_owned(),
             preview_signing_secret: None,
+            control_api_token: None,
             node_registration_token: None,
             public_ports: HashSet::new(),
             blocked_ports: HashSet::new(),
@@ -354,6 +443,7 @@ impl Default for EdgeProxyConfig {
             auto_resume: true,
             auto_resume_timeout: DEFAULT_AUTO_RESUME_TIMEOUT,
             route_cache_ttl: DEFAULT_ROUTE_CACHE_TTL,
+            registration: None,
         }
     }
 }
@@ -368,6 +458,9 @@ pub struct EdgeProxyStats {
     pub auto_resume_triggers: AtomicU64,
     pub auto_resume_coalesced: AtomicU64,
     pub reroute_retries: AtomicU64,
+    pub agent_exec_total: AtomicU64,
+    pub agent_fs_total: AtomicU64,
+    pub agent_pty_total: AtomicU64,
 }
 
 /// Snapshot of [`EdgeProxyStats`].
@@ -380,6 +473,9 @@ pub struct EdgeProxyStatsSnapshot {
     pub auto_resume_triggers: u64,
     pub auto_resume_coalesced: u64,
     pub reroute_retries: u64,
+    pub agent_exec_total: u64,
+    pub agent_fs_total: u64,
+    pub agent_pty_total: u64,
 }
 
 impl EdgeProxyStats {
@@ -393,6 +489,9 @@ impl EdgeProxyStats {
             auto_resume_triggers: self.auto_resume_triggers.load(Ordering::Relaxed),
             auto_resume_coalesced: self.auto_resume_coalesced.load(Ordering::Relaxed),
             reroute_retries: self.reroute_retries.load(Ordering::Relaxed),
+            agent_exec_total: self.agent_exec_total.load(Ordering::Relaxed),
+            agent_fs_total: self.agent_fs_total.load(Ordering::Relaxed),
+            agent_pty_total: self.agent_pty_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -403,13 +502,13 @@ struct CachedRoute {
     cached_at: Instant,
 }
 
-struct EdgeProxyState {
-    config: EdgeProxyConfig,
-    tunnels: Arc<EdgeTunnelRegistry>,
+pub(crate) struct EdgeProxyState {
+    pub(crate) config: EdgeProxyConfig,
+    pub(crate) tunnels: Arc<EdgeTunnelRegistry>,
     resolver: Arc<dyn EdgeRouteResolver>,
     route_cache: ConcurrentHashMap<String, CachedRoute>,
     resuming: ConcurrentHashMap<String, Arc<Notify>>,
-    stats: EdgeProxyStats,
+    pub(crate) stats: EdgeProxyStats,
 }
 
 /// Parsed ingress target extracted from wildcard subdomain `Host` or explicit headers.
@@ -500,6 +599,7 @@ impl EdgeProxyHandle {
     /// # Errors
     ///
     /// Returns [`ProxyError`] when either listener fails to bind.
+    #[allow(clippy::too_many_lines)]
     pub async fn bind(
         public_bind: SocketAddr,
         tunnel_bind: SocketAddr,
@@ -546,7 +646,7 @@ impl EdgeProxyHandle {
         });
 
         let public_state = Arc::clone(&state);
-        let mut public_shutdown = shutdown_rx;
+        let mut public_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -564,6 +664,54 @@ impl EdgeProxyHandle {
                 }
             }
         });
+
+        if let Some(reg) = state.config.registration.clone() {
+            let hb_state = Arc::clone(&state);
+            let mut hb_shutdown = shutdown_rx;
+            let initial_report = EdgeHeartbeatReport {
+                edge_id: reg.edge_id.clone(),
+                pool: hb_state.config.pool.clone(),
+                tunnel_addr: reg.advertise_tunnel_addr.clone(),
+                public_addr: reg.advertise_public_addr.clone(),
+                connected_workers: 0,
+                now_unix_ms: unix_now_ms(),
+                registration_token: hb_state.config.node_registration_token.clone(),
+            };
+            let _ = hb_state.resolver.register_edge(&initial_report).await;
+            tokio::spawn(async move {
+                let interval = reg.heartbeat_interval.max(Duration::from_millis(200));
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = hb_shutdown.changed() => {
+                            let _ = hb_state
+                                .resolver
+                                .deregister_edge(
+                                    &reg.edge_id,
+                                    hb_state.config.node_registration_token.as_deref(),
+                                )
+                                .await;
+                            break;
+                        }
+                        _ = ticker.tick() => {
+                            let report = EdgeHeartbeatReport {
+                                edge_id: reg.edge_id.clone(),
+                                pool: hb_state.config.pool.clone(),
+                                tunnel_addr: reg.advertise_tunnel_addr.clone(),
+                                public_addr: reg.advertise_public_addr.clone(),
+                                connected_workers: u64::try_from(hb_state.tunnels.connected_nodes().len())
+                                    .unwrap_or(u64::MAX),
+                                now_unix_ms: unix_now_ms(),
+                                registration_token: hb_state.config.node_registration_token.clone(),
+                            };
+                            let _ = hb_state.resolver.register_edge(&report).await;
+                        }
+                    }
+                }
+            });
+        }
 
         Ok(Self {
             public_addr,
@@ -647,10 +795,15 @@ async fn handle_public_connection(
     let mut header_port: Option<String> = None;
     let mut header_pool: Option<String> = None;
     let mut token_header: Option<String> = None;
+    let mut agent_token_header: Option<String> = None;
     let mut auth_bearer: Option<String> = None;
     let mut cookie_header: Option<String> = None;
     let mut forwarded_proto: Option<String> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
     let mut is_websocket_upgrade = false;
+    let mut ws_key: Option<String> = None;
+    let mut ws_protocols: Option<String> = None;
 
     for hdr in req.headers.iter() {
         let val = String::from_utf8_lossy(hdr.value).trim().to_owned();
@@ -664,6 +817,8 @@ async fn handle_public_connection(
             header_pool = Some(val);
         } else if hdr.name.eq_ignore_ascii_case("x-mabox-preview-token") {
             token_header = Some(val);
+        } else if hdr.name.eq_ignore_ascii_case("x-mabox-agent-token") {
+            agent_token_header = Some(val);
         } else if hdr.name.eq_ignore_ascii_case("authorization") {
             if let Some(bearer) = val
                 .strip_prefix("Bearer ")
@@ -675,10 +830,42 @@ async fn handle_public_connection(
             cookie_header = Some(val);
         } else if hdr.name.eq_ignore_ascii_case("x-forwarded-proto") {
             forwarded_proto = Some(val);
+        } else if hdr.name.eq_ignore_ascii_case("content-length") {
+            content_length = val.parse::<usize>().ok();
+        } else if hdr.name.eq_ignore_ascii_case("transfer-encoding")
+            && val.to_ascii_lowercase().contains("chunked")
+        {
+            is_chunked = true;
         } else if hdr.name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket")
         {
             is_websocket_upgrade = true;
+        } else if hdr.name.eq_ignore_ascii_case("sec-websocket-key") {
+            ws_key = Some(val);
+        } else if hdr.name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            ws_protocols = Some(val);
         }
+    }
+
+    // Zero-DB Edge Data-Plane guest-agent endpoints (strictly isolated from browser preview auth).
+    if path.starts_with("/_mabox/agent/") {
+        crate::edge_agent::handle_agent_request(
+            client,
+            method,
+            path,
+            crate::edge_agent::AgentRequestHeaders {
+                auth_bearer,
+                agent_token_header,
+                content_length,
+                is_chunked,
+                is_websocket_upgrade,
+                ws_key,
+                ws_protocols,
+            },
+            leftover,
+            state,
+        )
+        .await;
+        return;
     }
 
     let is_connect = method.eq_ignore_ascii_case("CONNECT");
@@ -858,6 +1045,53 @@ async fn handle_public_connection(
     }
     let _ = mux_stream.flush().await;
     let _ = tokio::io::copy_bidirectional(&mut client, &mut mux_stream).await;
+}
+
+pub(crate) async fn open_agent_stream_with_reroute(
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+) -> Result<MuxStream, (u16, &'static str, String)> {
+    for attempt in 0..2 {
+        let force_refresh = attempt > 0;
+        let route = resolve_active_route(state, sandbox_id, force_refresh).await?;
+        if route.pool != state.config.pool {
+            return Err((
+                421,
+                "Misdirected Request",
+                format!(
+                    "sandbox {} belongs to pool {}, not {}",
+                    route.sandbox, route.pool, state.config.pool
+                ),
+            ));
+        }
+        let Some(node_id) = route.assigned_node.as_deref() else {
+            return Err((
+                503,
+                "Service Unavailable",
+                format!("sandbox {} has no assigned worker yet", route.sandbox),
+            ));
+        };
+        match state
+            .tunnels
+            .open_agent_stream(node_id, &route.sandbox)
+            .await
+        {
+            Ok(stream) => return Ok(stream),
+            Err(err) if attempt == 0 => {
+                state.route_cache.pin().remove(sandbox_id);
+                state.stats.reroute_retries.fetch_add(1, Ordering::Relaxed);
+                let _ = err;
+            }
+            Err(err) => {
+                return Err((502, "Bad Gateway", err.to_string()));
+            }
+        }
+    }
+    Err((
+        502,
+        "Bad Gateway",
+        "unable to reach sandbox guest agent".to_owned(),
+    ))
 }
 
 async fn open_sandbox_stream_with_reroute(
@@ -1243,7 +1477,7 @@ async fn read_http_head(stream: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u
     }
 }
 
-async fn send_simple_response(
+pub(crate) async fn send_simple_response(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
@@ -1257,7 +1491,7 @@ async fn send_simple_response(
     stream.flush().await
 }
 
-async fn send_json_response(
+pub(crate) async fn send_json_response(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
@@ -1287,10 +1521,16 @@ async fn send_cookie_redirect(
     stream.flush().await
 }
 
-fn unix_now_s() -> u64 {
+pub(crate) fn unix_now_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

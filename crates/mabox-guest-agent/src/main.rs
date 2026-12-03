@@ -107,7 +107,7 @@ fn main() -> io::Result<()> {
 
     let agent = GuestAgent::default();
     for connection in listener.incoming() {
-        let mut reader = match connection {
+        let reader = match connection {
             Ok(stream) => stream,
             Err(error) => {
                 eprintln!("mabox guest-agent accept failed: {error}");
@@ -123,7 +123,7 @@ fn main() -> io::Result<()> {
         };
         let agent = agent.clone();
         thread::spawn(move || {
-            if let Err(error) = agent.serve_one(&mut reader, &mut writer) {
+            if let Err(error) = agent.serve_stream(reader, &mut writer) {
                 eprintln!("mabox guest-agent request failed: {error}");
             }
         });

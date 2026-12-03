@@ -7,6 +7,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +19,7 @@ const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
 const EXIT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const INTERACTIVE_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Guest agent implementation with bounded streaming command output and native
 /// filesystem operations.
@@ -49,6 +52,40 @@ impl GuestAgent {
         Self { max_output_bytes }
     }
 
+    /// Handles one request stream using an owned full-duplex `reader`,
+    /// enabling real-time bidirectional [`Payload::InteractiveStart`] sessions
+    /// alongside all standard single-request RPCs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when framing fails or the response cannot be sent.
+    pub fn serve_stream<R: Read + Send + 'static, W: Write>(
+        &self,
+        mut reader: R,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        let request = read_frame(&mut reader)?;
+        let request_id = request.request_id;
+        if let Payload::InteractiveStart {
+            program,
+            args,
+            cwd,
+            env,
+        } = request.payload
+        {
+            return self.handle_interactive_stream(
+                request_id,
+                &program,
+                &args,
+                cwd.as_deref(),
+                &env,
+                reader,
+                writer,
+            );
+        }
+        self.dispatch_request(request_id, request.payload, &mut reader, writer)
+    }
+
     /// Handles one request frame and writes the corresponding response frames.
     ///
     /// The transport is deliberately generic. The production entrypoint can
@@ -60,8 +97,17 @@ impl GuestAgent {
     /// Returns an I/O error when framing fails or the response cannot be sent.
     pub fn serve_one<R: Read, W: Write>(&self, reader: &mut R, writer: &mut W) -> io::Result<()> {
         let request = read_frame(reader)?;
-        let request_id = request.request_id;
-        match request.payload {
+        self.dispatch_request(request.request_id, request.payload, reader, writer)
+    }
+
+    fn dispatch_request<R: Read, W: Write>(
+        &self,
+        request_id: u64,
+        payload: Payload,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        match payload {
             Payload::Exec {
                 program,
                 args,
@@ -77,6 +123,20 @@ impl GuestAgent {
                     env,
                     timeout_ms,
                 },
+                writer,
+            ),
+            Payload::InteractiveStart {
+                program,
+                args,
+                cwd,
+                env,
+            } => self.handle_interactive_buffered(
+                request_id,
+                &program,
+                &args,
+                cwd.as_deref(),
+                &env,
+                reader,
                 writer,
             ),
             Payload::ReadFile { path, max_bytes } => {
@@ -129,6 +189,208 @@ impl GuestAgent {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_interactive_stream<R: Read + Send + 'static, W: Write>(
+        &self,
+        request_id: u64,
+        program: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        mut reader: R,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        let mut command = Command::new(program);
+        command.args(args);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        command.envs(env);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "exec_failed".to_owned(),
+                            message: error.to_string(),
+                        },
+                    ),
+                );
+            }
+        };
+
+        write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))?;
+
+        let peer_disconnected = Arc::new(AtomicBool::new(false));
+        let disconnect_flag = Arc::clone(&peer_disconnected);
+        let child_stdin = child.stdin.take();
+        thread::spawn(move || {
+            let Some(mut stdin) = child_stdin else {
+                return;
+            };
+            loop {
+                let Ok(frame) = read_frame(&mut reader) else {
+                    drop(stdin);
+                    disconnect_flag.store(true, Ordering::Release);
+                    break;
+                };
+                match frame.payload {
+                    Payload::InteractiveInput { data } => {
+                        if !data.is_empty()
+                            && (stdin.write_all(&data).is_err() || stdin.flush().is_err())
+                        {
+                            break;
+                        }
+                    }
+                    Payload::InteractiveEof => {
+                        drop(stdin);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let interrupted = stream_child_output(
+            &mut child,
+            request_id,
+            self.max_output_bytes,
+            None,
+            Some(&peer_disconnected),
+            writer,
+        )?;
+        if interrupted {
+            kill_and_reap(&mut child);
+            return Ok(());
+        }
+
+        let status = match wait_child_with_deadline(&mut child, None) {
+            Ok(Some(status)) => status,
+            Ok(None) => {
+                kill_and_reap(&mut child);
+                return Ok(());
+            }
+            Err(error) => {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "exec_failed".to_owned(),
+                            message: error.to_string(),
+                        },
+                    ),
+                );
+            }
+        };
+
+        write_and_flush(
+            writer,
+            &Frame::new(
+                request_id,
+                Payload::ExecFinished {
+                    exit_code: status.code().unwrap_or(128),
+                },
+            ),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_interactive_buffered<R: Read, W: Write>(
+        &self,
+        request_id: u64,
+        program: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        let mut command = Command::new(program);
+        command.args(args);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        command.envs(env);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "exec_failed".to_owned(),
+                            message: error.to_string(),
+                        },
+                    ),
+                );
+            }
+        };
+
+        write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            while let Ok(frame) = read_frame(reader) {
+                match frame.payload {
+                    Payload::InteractiveInput { data } => {
+                        if !data.is_empty() && stdin.write_all(&data).is_err() {
+                            break;
+                        }
+                    }
+                    Payload::InteractiveEof => break,
+                    _ => {}
+                }
+            }
+            let _ = stdin.flush();
+        }
+
+        let _ = stream_child_output(
+            &mut child,
+            request_id,
+            self.max_output_bytes,
+            None,
+            None,
+            writer,
+        )?;
+        let status = match child.wait() {
+            Ok(status) => status,
+            Err(error) => {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "exec_failed".to_owned(),
+                            message: error.to_string(),
+                        },
+                    ),
+                );
+            }
+        };
+        write_and_flush(
+            writer,
+            &Frame::new(
+                request_id,
+                Payload::ExecFinished {
+                    exit_code: status.code().unwrap_or(128),
+                },
+            ),
+        )
+    }
+
     fn handle_exec<W: Write>(&self, params: ExecParams, writer: &mut W) -> io::Result<()> {
         let request_id = params.request_id;
         write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))?;
@@ -168,6 +430,7 @@ impl GuestAgent {
             request_id,
             self.max_output_bytes,
             deadline,
+            None,
             writer,
         )?;
         if timed_out {
@@ -212,6 +475,7 @@ fn stream_child_output<W: Write>(
     request_id: u64,
     max_output_bytes: usize,
     deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
     writer: &mut W,
 ) -> io::Result<bool> {
     let (tx, rx) = mpsc::sync_channel::<(OutputStream, Vec<u8>)>(STREAM_CHANNEL_CAPACITY);
@@ -226,13 +490,18 @@ fn stream_child_output<W: Write>(
     drop(tx);
 
     let mut remaining_budget = max_output_bytes;
-    let mut timed_out = false;
+    let mut interrupted = false;
     loop {
-        let received = match recv_chunk(&rx, deadline) {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            interrupted = true;
+            break;
+        }
+        let received = match recv_chunk(&rx, deadline, cancel.is_some()) {
             ChunkRecv::Chunk(stream, data) => Some((stream, data)),
             ChunkRecv::Closed => None,
+            ChunkRecv::PollAgain => continue,
             ChunkRecv::TimedOut => {
-                timed_out = true;
+                interrupted = true;
                 break;
             }
         };
@@ -254,7 +523,7 @@ fn stream_child_output<W: Write>(
         }
     }
 
-    if timed_out {
+    if interrupted {
         drop(rx);
         return Ok(true);
     }
@@ -271,14 +540,23 @@ fn stream_child_output<W: Write>(
 enum ChunkRecv {
     Chunk(OutputStream, Vec<u8>),
     Closed,
+    PollAgain,
     TimedOut,
 }
 
 fn recv_chunk(
     rx: &mpsc::Receiver<(OutputStream, Vec<u8>)>,
     deadline: Option<Instant>,
+    poll_for_cancel: bool,
 ) -> ChunkRecv {
     let Some(deadline) = deadline else {
+        if poll_for_cancel {
+            return match rx.recv_timeout(INTERACTIVE_CANCEL_POLL_INTERVAL) {
+                Ok((stream, data)) => ChunkRecv::Chunk(stream, data),
+                Err(mpsc::RecvTimeoutError::Timeout) => ChunkRecv::PollAgain,
+                Err(mpsc::RecvTimeoutError::Disconnected) => ChunkRecv::Closed,
+            };
+        }
         return match rx.recv() {
             Ok((stream, data)) => ChunkRecv::Chunk(stream, data),
             Err(_) => ChunkRecv::Closed,
@@ -287,9 +565,20 @@ fn recv_chunk(
     let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
         return ChunkRecv::TimedOut;
     };
-    match rx.recv_timeout(remaining) {
+    let wait = if poll_for_cancel {
+        remaining.min(INTERACTIVE_CANCEL_POLL_INTERVAL)
+    } else {
+        remaining
+    };
+    match rx.recv_timeout(wait) {
         Ok((stream, data)) => ChunkRecv::Chunk(stream, data),
-        Err(mpsc::RecvTimeoutError::Timeout) => ChunkRecv::TimedOut,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if Instant::now() >= deadline {
+                ChunkRecv::TimedOut
+            } else {
+                ChunkRecv::PollAgain
+            }
+        }
         Err(mpsc::RecvTimeoutError::Disconnected) => ChunkRecv::Closed,
     }
 }
@@ -1003,5 +1292,93 @@ mod tests {
             &frames[0].payload,
             Payload::Error { code, .. } if code == "renew_requires_control_plane"
         ));
+    }
+
+    #[test]
+    fn interactive_stream_supports_bidirectional_stdin_stdout_and_clean_exit() {
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp");
+        let addr = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("accept");
+            let reader = sock.try_clone().expect("clone");
+            let mut writer = sock;
+            GuestAgent::default()
+                .serve_stream(reader, &mut writer)
+                .expect("serve interactive");
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set timeout");
+        write_frame(
+            &mut client,
+            &Frame::new(
+                77,
+                Payload::InteractiveStart {
+                    program: "/bin/sh".to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::from([("MABOX_INTERACTIVE".to_owned(), "wave9".to_owned())]),
+                },
+            ),
+        )
+        .expect("send start");
+        client.flush().expect("flush");
+
+        assert_eq!(
+            read_frame(&mut client).expect("accepted").payload,
+            Payload::Accepted
+        );
+
+        write_frame(
+            &mut client,
+            &Frame::new(
+                77,
+                Payload::InteractiveInput {
+                    data: b"printf 'hello-%s\\n' \"$MABOX_INTERACTIVE\"\n".to_vec(),
+                },
+            ),
+        )
+        .expect("send first input");
+        client.flush().expect("flush");
+
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains("hello-wave9\n") {
+            let frame = read_frame(&mut client).expect("read first stdout");
+            if let Payload::ExecOutput { data, .. } = frame.payload {
+                seen.extend_from_slice(&data);
+            }
+        }
+
+        write_frame(
+            &mut client,
+            &Frame::new(
+                77,
+                Payload::InteractiveInput {
+                    data: b"echo bye; exit 7\n".to_vec(),
+                },
+            ),
+        )
+        .expect("send second input");
+        client.flush().expect("flush");
+
+        let exit_code = loop {
+            let frame = read_frame(&mut client).expect("read trailing frame");
+            match frame.payload {
+                Payload::ExecOutput { data, .. } => seen.extend_from_slice(&data),
+                Payload::ExecFinished { exit_code: code } => {
+                    break code;
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        };
+        assert_eq!(exit_code, 7);
+        assert!(String::from_utf8_lossy(&seen).contains("bye\n"));
+        drop(client);
+        server.join().expect("server thread join");
     }
 }

@@ -3897,13 +3897,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
             + 300;
         let wrong_port_tok = sign_preview_token(
             signing_secret,
-            &PreviewTokenClaims {
-                tenant: "t-w8".to_owned(),
-                sandbox: "sb-us-vnc".to_owned(),
-                port: 6080,
-                pool: "gcp-us".to_owned(),
-                exp_unix_s: exp,
-            },
+            &PreviewTokenClaims::preview("t-w8", "sb-us-vnc", 6080, "gcp-us", exp),
         )
         .expect("sign wrong port");
         let forbidden = send_http(
@@ -3918,13 +3912,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
         // 3c. Valid query token -> 302 Found stripping secret + host-only Set-Cookie (NO Domain=!).
         let valid_http_tok = sign_preview_token(
             signing_secret,
-            &PreviewTokenClaims {
-                tenant: "t-w8".to_owned(),
-                sandbox: "sb-us-vnc".to_owned(),
-                port: 3000,
-                pool: "gcp-us".to_owned(),
-                exp_unix_s: exp,
-            },
+            &PreviewTokenClaims::preview("t-w8", "sb-us-vnc", 3000, "gcp-us", exp),
         )
         .expect("sign valid http");
         let redirect = send_http(
@@ -4080,13 +4068,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
         // Raw TCP CONNECT tunnel through Edge-B -> vsock:1026 -> guest port 5900!
         let connect_tok = sign_preview_token(
             signing_secret,
-            &PreviewTokenClaims {
-                tenant: "t-w8".to_owned(),
-                sandbox: "sb-us-vnc".to_owned(),
-                port: 5900,
-                pool: "gcp-us".to_owned(),
-                exp_unix_s: exp,
-            },
+            &PreviewTokenClaims::preview("t-w8", "sb-us-vnc", 5900, "gcp-us", exp),
         )
         .expect("sign connect");
         let mut conn_tcp = TokioTcpStream::connect(edge_b.public_addr())
@@ -4118,13 +4100,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
         // ---------------------------------------------------------------------
         let idle_tok = sign_preview_token(
             signing_secret,
-            &PreviewTokenClaims {
-                tenant: "t-w8".to_owned(),
-                sandbox: "sb-us-idle".to_owned(),
-                port: 3000,
-                pool: "gcp-us".to_owned(),
-                exp_unix_s: exp,
-            },
+            &PreviewTokenClaims::preview("t-w8", "sb-us-idle", 3000, "gcp-us", exp),
         )
         .expect("sign idle");
         let mut wake_handles = Vec::with_capacity(8);
@@ -4212,4 +4188,649 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
         vsock_task.abort();
     });
     let _ = std::fs::remove_file(&vsock_path);
+}
+
+/// Oracle 14 (Wave 9): End-to-end Zero-DB Edge Data Plane (`exec`, chunked NDJSON
+/// `exec/stream`, native `fs/{write,stat,read,list}`, RFC 6455 WebSocket bidirectional
+/// interactive `pty`) + Ironclad Preview/Agent Scope Isolation + Dynamic `1->2->1`
+/// Edge Discovery & Tunnel Reconciliation + Concurrent GCE `bulkInsert` Batch Scaling.
+#[test]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
+fn wave9_zero_db_edge_dataplane_dynamic_edge_discovery_and_bulk_insert_oracle() {
+    use std::future::Future;
+    use std::io::{Read as _, Write as _};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use mabox_control::autoscaler::{
+        CloudWorkerDriver, GceWorkerConfig, GceWorkerDriver, ScaleUpRole,
+    };
+    use mabox_guest_agent::GuestAgent;
+    use mabox_proxy::edge_agent::compute_ws_accept;
+    use mabox_proxy::edge_proxy::{
+        EdgeHeartbeatReport, EdgeProxyConfig, EdgeProxyHandle, EdgeRegistrationConfig,
+        EdgeRouteResolver, SandboxRouteInfo,
+    };
+    use mabox_proxy::ingress_tunnel::{
+        SandboxIngressTarget, WorkerIngressRegistry, WorkerTunnelPoolHandle,
+    };
+    use mabox_proxy::preview_token::{PreviewTokenClaims, sign_preview_token};
+    use papaya::HashMap as LockFreeMap;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpStream as TokioTcpStream, UnixListener as TokioUnixListener};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    let temp_dir = std::env::temp_dir().join(format!("mabox-o14-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("create o14 dir");
+    let vsock_path = temp_dir.join("vsock.sock");
+    let _ = std::fs::remove_file(&vsock_path);
+
+    struct Wave9Resolver {
+        routes: LockFreeMap<String, SandboxRouteInfo>,
+        edges: LockFreeMap<String, String>,
+    }
+
+    impl EdgeRouteResolver for Wave9Resolver {
+        fn lookup_route<'a>(
+            &'a self,
+            sandbox_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>
+        {
+            let res = self.routes.pin().get(sandbox_id).cloned();
+            Box::pin(async move { Ok(res) })
+        }
+
+        fn trigger_resume<'a>(
+            &'a self,
+            _route: &'a SandboxRouteInfo,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn register_edge<'a>(
+            &'a self,
+            report: &'a EdgeHeartbeatReport,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.edges
+                .pin()
+                .insert(report.edge_id.clone(), report.tunnel_addr.clone());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn deregister_edge<'a>(
+            &'a self,
+            edge_id: &'a str,
+            _registration_token: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.edges.pin().remove(edge_id);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    async fn send_http_raw(addr: std::net::SocketAddr, raw: &str) -> String {
+        let mut sock = TokioTcpStream::connect(addr).await.expect("connect edge");
+        sock.write_all(raw.as_bytes()).await.expect("write req");
+        sock.flush().await.expect("flush req");
+        let mut out = Vec::new();
+        sock.read_to_end(&mut out).await.expect("read resp");
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    async fn post_json(
+        addr: std::net::SocketAddr,
+        path: &str,
+        extra_headers: &str,
+        body: &str,
+    ) -> (u16, String, String) {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: edge.mabox.local\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let raw = send_http_raw(addr, &req).await;
+        let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_owned(), resp_body.to_owned())
+    }
+
+    fn decode_chunked_str(raw: &str) -> String {
+        let mut out = String::new();
+        let mut rest = raw;
+        while let Some((len_line, after_len)) = rest.split_once("\r\n") {
+            let len = usize::from_str_radix(len_line.trim(), 16).unwrap_or(0);
+            if len == 0 {
+                break;
+            }
+            if after_len.len() < len {
+                break;
+            }
+            out.push_str(&after_len[..len]);
+            rest = after_len[len..].strip_prefix("\r\n").unwrap_or("");
+        }
+        out
+    }
+
+    rt.block_on(async {
+        // ---------------------------------------------------------------------
+        // 1) Real Firecracker-style vsock UDS serving BOTH `CONNECT 1024`
+        //    (real `GuestAgent::serve_stream`) AND `CONNECT 1026` (preview HTTP)
+        // ---------------------------------------------------------------------
+        let uds_listener = TokioUnixListener::bind(&vsock_path).expect("bind vsock uds");
+        let vsock_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.is_err() {
+                        return;
+                    }
+                    let mut stream = reader.into_inner();
+                    if line.trim() == "CONNECT 1024" {
+                        if stream.write_all(b"OK 1024\n").await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            return;
+                        }
+                        if let Ok(std_stream) = stream.into_std() {
+                            let _ = std_stream.set_nonblocking(false);
+                            if let Ok(mut writer) = std_stream.try_clone() {
+                                std::thread::spawn(move || {
+                                    let _ = GuestAgent::default()
+                                        .serve_stream(std_stream, &mut writer);
+                                });
+                            }
+                        }
+                    } else if line.trim() == "CONNECT 1026" {
+                        if stream.write_all(b"OK 1026\n").await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            return;
+                        }
+                        let mut port_buf = [0_u8; 2];
+                        if stream.read_exact(&mut port_buf).await.is_err() {
+                            return;
+                        }
+                        let mut req_buf = [0_u8; 2048];
+                        let _ = stream.read(&mut req_buf).await;
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\npreview-ok",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let signing_secret = "wave9-oracle14-hmac-secret";
+        let api_token = "wave9-control-api-bearer";
+        let resolver = Arc::new(Wave9Resolver {
+            routes: LockFreeMap::new(),
+            edges: LockFreeMap::new(),
+        });
+        resolver.routes.pin().insert(
+            "sb-w9".to_owned(),
+            SandboxRouteInfo {
+                tenant: "t-w9".to_owned(),
+                sandbox: "sb-w9".to_owned(),
+                pool: "gcp-us".to_owned(),
+                observed: "running".to_owned(),
+                assigned_node: Some("worker-w9-1".to_owned()),
+                revision: 2,
+                runtime_generation: 1,
+                fence_token: 1,
+            },
+        );
+
+        // Bind Edge-A with self-registration enabled (dynamic discovery).
+        let edge_a = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            EdgeProxyConfig {
+                pool: "gcp-us".to_owned(),
+                preview_domain: "mabox.dev".to_owned(),
+                preview_signing_secret: Some(signing_secret.to_owned()),
+                control_api_token: Some(api_token.to_owned()),
+                node_registration_token: Some("tunnel-sec-w9".to_owned()),
+                registration: Some(EdgeRegistrationConfig {
+                    edge_id: "edge-a".to_owned(),
+                    advertise_tunnel_addr: String::new(), // populated below via explicit check
+                    advertise_public_addr: String::new(),
+                    heartbeat_interval: Duration::from_secs(10),
+                }),
+                ..EdgeProxyConfig::default()
+            },
+            Arc::clone(&resolver) as Arc<dyn EdgeRouteResolver>,
+        )
+        .await
+        .expect("bind edge-a");
+        resolver
+            .edges
+            .pin()
+            .insert("edge-a".to_owned(), edge_a.tunnel_addr().to_string());
+
+        let worker_reg = Arc::new(WorkerIngressRegistry::new());
+        worker_reg.register(
+            "sb-w9".to_owned(),
+            SandboxIngressTarget::firecracker_vsock(vsock_path.clone()),
+        );
+        // Worker starts with ZERO static edge addresses and reconciles dynamically!
+        let mut worker_pool = WorkerTunnelPoolHandle::spawn(
+            Vec::new(),
+            "worker-w9-1".to_owned(),
+            "gcp-us".to_owned(),
+            "tunnel-sec-w9".to_owned(),
+            Duration::from_millis(40),
+            Arc::clone(&worker_reg),
+        )
+        .expect("spawn dynamic worker pool");
+        let discovered_1: Vec<String> = resolver.edges.pin().values().cloned().collect();
+        worker_pool.reconcile_endpoints(discovered_1);
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while edge_a.tunnel_registry().get("worker-w9-1").is_none() {
+            assert!(tokio::time::Instant::now() < wait_deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // ---------------------------------------------------------------------
+        // 2) Ironclad Security Isolation: Preview Cookie/Query/Token REJECTED on /_mabox/agent/*
+        //    and Agent Token REJECTED on preview subdomains!
+        // ---------------------------------------------------------------------
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 300;
+        let preview_tok = sign_preview_token(
+            signing_secret,
+            &PreviewTokenClaims::preview("t-w9", "sb-w9", 3000, "gcp-us", exp),
+        )
+        .expect("sign preview");
+        let agent_tok = sign_preview_token(
+            signing_secret,
+            &PreviewTokenClaims::agent("t-w9", "sb-w9", "gcp-us", exp),
+        )
+        .expect("sign agent");
+
+        let exec_body = r#"{"program":"/bin/echo","args":["wave9-direct"]}"#;
+        // 2a. Valid preview cookie MUST be rejected with 401 on agent route!
+        let (st_cookie, _, _) = post_json(
+            edge_a.public_addr(),
+            "/_mabox/agent/sb-w9/exec",
+            &format!("Cookie: mabox_preview={preview_tok}\r\n"),
+            exec_body,
+        )
+        .await;
+        assert_eq!(st_cookie, 401, "preview cookie must never authorize agent exec");
+
+        // 2b. Valid preview query param MUST be rejected with 401 on agent route!
+        let (st_query, _, _) = post_json(
+            edge_a.public_addr(),
+            &format!("/_mabox/agent/sb-w9/exec?mabox_token={preview_tok}"),
+            "",
+            exec_body,
+        )
+        .await;
+        assert_eq!(st_query, 401, "preview query token must never authorize agent exec");
+
+        // 2c. Valid preview Bearer token (scope="preview") MUST be rejected with 403!
+        let (st_preview_bearer, _, _) = post_json(
+            edge_a.public_addr(),
+            "/_mabox/agent/sb-w9/exec",
+            &format!("Authorization: Bearer {preview_tok}\r\n"),
+            exec_body,
+        )
+        .await;
+        assert_eq!(
+            st_preview_bearer, 403,
+            "scope=preview bearer must be rejected on /_mabox/agent/*"
+        );
+
+        // 2d. Valid agent Bearer token (scope="agent") MUST be rejected with 403 on preview subdomain!
+        let preview_with_agent = send_http_raw(
+            edge_a.public_addr(),
+            &format!(
+                "GET / HTTP/1.1\r\nHost: 3000-sb-w9.gcp-us.mabox.dev\r\nAuthorization: Bearer {agent_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            preview_with_agent.starts_with("HTTP/1.1 403"),
+            "scope=agent token must be rejected on preview subdomain: {preview_with_agent}"
+        );
+
+        // ---------------------------------------------------------------------
+        // 3) Zero-DB Direct Edge `exec`, chunked NDJSON `exec/stream`, and native `fs/*`
+        // ---------------------------------------------------------------------
+        let (st_exec, head_exec, body_exec) = post_json(
+            edge_a.public_addr(),
+            "/_mabox/agent/sb-w9/exec",
+            &format!("Authorization: Bearer {agent_tok}\r\n"),
+            exec_body,
+        )
+        .await;
+        assert_eq!(st_exec, 200, "exec failed: {head_exec}\n{body_exec}");
+        assert!(head_exec.contains("X-Mabox-Data-Plane: edge-direct"));
+        let exec_json: serde_json::Value = serde_json::from_str(&body_exec).expect("exec json");
+        assert_eq!(exec_json["exit_code"], 0);
+        assert_eq!(exec_json["stdout_text"], "wave9-direct\n");
+
+        // Streaming chunked NDJSON `/_mabox/agent/sb-w9/exec/stream` with API bearer token.
+        let stream_body =
+            r#"{"program":"/bin/sh","args":["-c","printf 'chunk-1\\n'; printf 'chunk-2\\n'"]}"#;
+        let (st_stream, head_stream, raw_stream) = post_json(
+            edge_a.public_addr(),
+            "/_mabox/agent/sb-w9/exec/stream",
+            &format!("Authorization: Bearer {api_token}\r\n"),
+            stream_body,
+        )
+        .await;
+        assert_eq!(st_stream, 200);
+        assert!(head_stream.contains("application/x-ndjson"));
+        let decoded_ndjson = decode_chunked_str(&raw_stream);
+        let events: Vec<serde_json::Value> = decoded_ndjson
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("ndjson event"))
+            .collect();
+        assert_eq!(events.first().expect("first")["kind"], "accepted");
+        assert_eq!(events.last().expect("last")["kind"], "finished");
+        assert_eq!(events.last().expect("last")["exit_code"], 0);
+        let mut streamed_bytes = Vec::new();
+        for ev in &events {
+            if ev["kind"] == "stdout"
+                && let Some(arr) = ev["data"].as_array()
+            {
+                for v in arr {
+                    streamed_bytes.push(u8::try_from(v.as_u64().unwrap_or(0)).unwrap_or(0));
+                }
+            }
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&streamed_bytes),
+            "chunk-1\nchunk-2\n"
+        );
+
+        // Native `fs/write`, `fs/stat`, `fs/read`, `fs/list` directly through vsock:1024!
+        let test_file = temp_dir.join("nested").join("wave9.txt");
+        let test_file_str = test_file.to_string_lossy().into_owned();
+        let nested_dir_str = temp_dir.join("nested").to_string_lossy().into_owned();
+        let (st_w, _, body_w) = post_json(
+            edge_a.public_addr(),
+            "/_mabox/agent/sb-w9/fs/write",
+            &format!("Authorization: Bearer {agent_tok}\r\n"),
+            &serde_json::json!({
+                "path": test_file_str,
+                "content": "hello-zero-db-fs",
+                "create_parents": true,
+                "mode": 0o640
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st_w, 200, "fs/write failed: {body_w}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body_w).unwrap()["bytes"],
+            16
+        );
+
+        let (st_stat, _, body_stat) = post_json(
+            edge_a.public_addr(),
+            "/_mabox/agent/sb-w9/fs/stat",
+            &format!("Authorization: Bearer {agent_tok}\r\n"),
+            &serde_json::json!({ "path": test_file_str }).to_string(),
+        )
+        .await;
+        assert_eq!(st_stat, 200);
+        let stat_json: serde_json::Value = serde_json::from_str(&body_stat).unwrap();
+        assert_eq!(stat_json["exists"], true);
+        assert_eq!(stat_json["size_bytes"], 16);
+
+        let (st_r, _, body_r) = post_json(
+            edge_a.public_addr(),
+            "/_mabox/agent/sb-w9/fs/read",
+            &format!("Authorization: Bearer {agent_tok}\r\n"),
+            &serde_json::json!({ "path": test_file_str }).to_string(),
+        )
+        .await;
+        assert_eq!(st_r, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body_r).unwrap()["text"],
+            "hello-zero-db-fs"
+        );
+
+        let (st_l, _, body_l) = post_json(
+            edge_a.public_addr(),
+            "/_mabox/agent/sb-w9/fs/list",
+            &format!("Authorization: Bearer {agent_tok}\r\n"),
+            &serde_json::json!({ "path": nested_dir_str }).to_string(),
+        )
+        .await;
+        assert_eq!(st_l, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body_l).unwrap()["entries"][0]["name"],
+            "wave9.txt"
+        );
+
+        // ---------------------------------------------------------------------
+        // 4) Real RFC 6455 WebSocket Interactive PTY (`GET /_mabox/agent/sb-w9/pty`)
+        // ---------------------------------------------------------------------
+        let mut pty_sock = TokioTcpStream::connect(edge_a.public_addr())
+            .await
+            .expect("connect pty ws");
+        let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let pty_req = format!(
+            "GET /_mabox/agent/sb-w9/pty?program=%2Fbin%2Fsh&mode=text HTTP/1.1\r\nHost: edge.mabox.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {agent_tok}\r\n\r\n"
+        );
+        pty_sock.write_all(pty_req.as_bytes()).await.expect("write pty");
+        let mut resp_head = Vec::new();
+        let mut b = [0_u8; 1];
+        while !resp_head.ends_with(b"\r\n\r\n") {
+            pty_sock.read_exact(&mut b).await.expect("read ws head");
+            resp_head.push(b[0]);
+        }
+        let resp_head_str = String::from_utf8_lossy(&resp_head);
+        assert!(resp_head_str.starts_with("HTTP/1.1 101"), "got: {resp_head_str}");
+        assert!(
+            resp_head_str.contains(&format!("Sec-WebSocket-Accept: {}", compute_ws_accept(ws_key)))
+        );
+
+        // Send masked RFC 6455 text frame into live guest `/bin/sh` stdin!
+        let cmd_bytes = b"printf 'pty-live-ok\\n'; exit 0\n";
+        let mask = [0xAA_u8, 0xBB, 0xCC, 0xDD];
+        let mut masked_frame = vec![0x81_u8, 0x80 | u8::try_from(cmd_bytes.len()).unwrap()];
+        masked_frame.extend_from_slice(&mask);
+        for (i, byte) in cmd_bytes.iter().enumerate() {
+            masked_frame.push(*byte ^ mask[i & 3]);
+        }
+        pty_sock.write_all(&masked_frame).await.expect("write ws cmd");
+        pty_sock.flush().await.expect("flush ws cmd");
+
+        // Read unmasked server WS frames until Close frame (opcode 0x8) arrives!
+        let mut pty_stdout = Vec::new();
+        let mut close_reason = String::new();
+        loop {
+            let mut hdr = [0_u8; 2];
+            pty_sock.read_exact(&mut hdr).await.expect("read ws frame hdr");
+            let opcode = hdr[0] & 0x0F;
+            let len_code = hdr[1] & 0x7F;
+            let len: usize = match len_code {
+                0..=125 => usize::from(len_code),
+                126 => {
+                    let mut ext = [0_u8; 2];
+                    pty_sock.read_exact(&mut ext).await.expect("ext16");
+                    usize::from(u16::from_be_bytes(ext))
+                }
+                _ => panic!("unexpected 64-bit ws frame in test"),
+            };
+            let mut payload = vec![0_u8; len];
+            if len > 0 {
+                pty_sock.read_exact(&mut payload).await.expect("ws payload");
+            }
+            if opcode == 0x1 || opcode == 0x2 {
+                pty_stdout.extend_from_slice(&payload);
+            } else if opcode == 0x8 {
+                if payload.len() >= 2 {
+                    close_reason = String::from_utf8_lossy(&payload[2..]).into_owned();
+                }
+                break;
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&pty_stdout).contains("pty-live-ok\n"),
+            "unexpected pty output: {}",
+            String::from_utf8_lossy(&pty_stdout)
+        );
+        assert_eq!(close_reason, "exit:0");
+        assert_eq!(edge_a.stats().agent_pty_total, 1);
+        assert_eq!(edge_a.stats().agent_exec_total, 2);
+        assert_eq!(edge_a.stats().agent_fs_total, 4);
+
+        // ---------------------------------------------------------------------
+        // 5) Dynamic `1 -> 2 -> 1` Elastic Edge Scaling (Zero Worker Restart!)
+        // ---------------------------------------------------------------------
+        let edge_b = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            EdgeProxyConfig {
+                pool: "gcp-us".to_owned(),
+                preview_domain: "mabox.dev".to_owned(),
+                preview_signing_secret: Some(signing_secret.to_owned()),
+                control_api_token: Some(api_token.to_owned()),
+                node_registration_token: Some("tunnel-sec-w9".to_owned()),
+                ..EdgeProxyConfig::default()
+            },
+            Arc::clone(&resolver) as Arc<dyn EdgeRouteResolver>,
+        )
+        .await
+        .expect("bind edge-b");
+        resolver
+            .edges
+            .pin()
+            .insert("edge-b".to_owned(), edge_b.tunnel_addr().to_string());
+
+        // Scale out 1 -> 2: worker dynamically opens tunnel to Edge-B without touching Edge-A!
+        let discovered_2: Vec<String> = resolver.edges.pin().values().cloned().collect();
+        worker_pool.reconcile_endpoints(discovered_2);
+        let b_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while edge_b.tunnel_registry().get("worker-w9-1").is_none() {
+            assert!(tokio::time::Instant::now() < b_deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Scale in 2 -> 1: Edge-A shuts down & deregisters; Edge-B serves seamlessly!
+        edge_a.shutdown();
+        resolver.edges.pin().remove("edge-a");
+        let discovered_after: Vec<String> = resolver.edges.pin().values().cloned().collect();
+        worker_pool.reconcile_endpoints(discovered_after);
+        let (st_b, _, body_b) = post_json(
+            edge_b.public_addr(),
+            "/_mabox/agent/sb-w9/exec",
+            &format!("Authorization: Bearer {agent_tok}\r\n"),
+            exec_body,
+        )
+        .await;
+        assert_eq!(st_b, 200, "Edge-B exec after Edge-A scale-in failed: {body_b}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body_b).unwrap()["stdout_text"],
+            "wave9-direct\n"
+        );
+
+        // ---------------------------------------------------------------------
+        // 6) Concurrent GCE `bulkInsert` Batch Scaling (6 Burst VMs in 1 Call + Zone Fallback)
+        // ---------------------------------------------------------------------
+        let mock_gce_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gce mock");
+        let mock_gce_addr = mock_gce_listener.local_addr().expect("gce mock addr");
+        let gce_calls = Arc::new(AtomicUsize::new(0));
+        let gce_calls_clone = Arc::clone(&gce_calls);
+        let mock_gce_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = mock_gce_listener.accept().expect("accept gce");
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let hdr_end = loop {
+                    let n = sock.read(&mut buf).expect("read gce");
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..hdr_end]);
+                let cl = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < hdr_end + 4 + cl {
+                    let n = sock.read(&mut buf).expect("read gce body");
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let seq = gce_calls_clone.fetch_add(1, Ordering::SeqCst);
+                if seq == 0 {
+                    let msg = r#"{"error":{"code":503,"message":"ZONE_RESOURCE_POOL_EXHAUSTED"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                        msg.len()
+                    );
+                    sock.write_all(resp.as_bytes()).expect("write 503");
+                } else {
+                    let msg = r#"{"name":"op-o14-bulk","status":"RUNNING"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                        msg.len()
+                    );
+                    sock.write_all(resp.as_bytes()).expect("write 200");
+                }
+            }
+        });
+
+        let gce_driver = GceWorkerDriver::new(GceWorkerConfig {
+            project: "mabox-oracle14".to_owned(),
+            zone: "us-central1-a".to_owned(),
+            fallback_zones: vec!["us-central1-b".to_owned()],
+            machine_type: "n4-highcpu-8".to_owned(),
+            spot: true,
+            use_bulk_insert: true,
+            no_external_ip: true,
+            compute_api_base: Some(format!("http://{mock_gce_addr}")),
+            access_token: Some("ya29.oracle14".to_owned()),
+            ..GceWorkerConfig::default()
+        })
+        .expect("gce driver");
+        let batch: Vec<(String, ScaleUpRole)> = (0..6)
+            .map(|i| (format!("mabox-w-burst-o14-{i}"), ScaleUpRole::Burst))
+            .collect();
+        let created_vms = gce_driver
+            .create_instances_batch_dyn(&batch)
+            .expect("bulkInsert 6 VMs");
+        assert_eq!(created_vms.len(), 6);
+        assert!(created_vms.iter().all(|vm| vm.zone == "us-central1-b"));
+        assert_eq!(gce_calls.load(Ordering::SeqCst), 2);
+        mock_gce_thread.join().expect("mock gce join");
+
+        worker_pool.shutdown();
+        edge_b.shutdown();
+        vsock_task.abort();
+    });
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

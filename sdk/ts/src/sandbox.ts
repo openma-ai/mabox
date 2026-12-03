@@ -6,7 +6,7 @@ import {
   type ExecOptions,
   type ExecStreamEvent,
 } from "./exec.ts";
-import { SandboxFS } from "./fs.ts";
+import { SandboxFS, type DirEntry, type PathStat } from "./fs.ts";
 import {
   buildPolicyWire,
   type MountConfig,
@@ -192,11 +192,51 @@ export interface PreviewUrlView {
   expires_at_unix_s: number;
 }
 
+export interface EdgeInstanceView {
+  edge_id: string;
+  pool: string;
+  tunnel_addr: string;
+  public_addr: string;
+  connected_workers: number;
+  last_heartbeat_unix_ms: number;
+}
+
+export interface AgentTokenView {
+  token: string;
+  sandbox: string;
+  pool: string;
+  scope: "agent";
+  expires_at_unix_s: number;
+  edges: EdgeInstanceView[];
+}
+
+export interface PtyUrlOptions {
+  /** Shell or executable to launch (default `"/bin/sh"`). */
+  program?: string;
+  /** Optional argv arguments passed to `program`. */
+  args?: string[];
+  /** Optional working directory inside the guest VM. */
+  cwd?: string;
+  /** Optional WebSocket frame mode (`"binary"` default, or `"text"`). */
+  mode?: "binary" | "text";
+}
+
 export interface MaboxClientOptions {
   /** Base URL of `mabox-control-server` (e.g. `http://127.0.0.1:8080`). */
   endpoint: string;
   /** Optional Bearer API token (`MABOX_CONTROL_API_TOKEN`). */
   token?: string;
+  /**
+   * Optional base URL of `mabox-edge-proxy` (e.g. `https://edge-us.mabox.dev`).
+   * When set, `sandbox.exec()` and `sandbox.fs.*` bypass the control-plane database
+   * completely and stream directly over `Edge -> MaboxMux -> vsock:1024`.
+   */
+  edgeEndpoint?: string;
+  /**
+   * Optional bearer token for `edgeEndpoint` (`scope="agent"` token from
+   * `createAgentToken()` or `MABOX_CONTROL_API_TOKEN`). Defaults to `token`.
+   */
+  edgeToken?: string;
   /** Default tenant namespace (default `"default"`). */
   tenant?: string;
   /** Default long-poll wait window in milliseconds (default `15_000`). */
@@ -271,14 +311,95 @@ export class MaboxApiError extends Error {
 export class MaboxClient {
   readonly endpoint: string;
   readonly token?: string;
+  readonly edgeEndpoint?: string;
+  readonly edgeToken?: string;
   readonly tenant: string;
   readonly defaultWaitMs: number;
 
   constructor(options: MaboxClientOptions) {
     this.endpoint = options.endpoint.replace(/\/+$/, "");
     this.token = options.token;
+    this.edgeEndpoint = options.edgeEndpoint?.replace(/\/+$/, "");
+    this.edgeToken = options.edgeToken ?? options.token;
     this.tenant = options.tenant ?? "default";
     this.defaultWaitMs = options.defaultWaitMs ?? 15_000;
+  }
+
+  #edgeHeaders(extra?: Record<string, string>): Record<string, string> {
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      ...extra,
+    };
+    if (this.edgeToken) {
+      headers.authorization = `Bearer ${this.edgeToken}`;
+    }
+    return headers;
+  }
+
+  async edgeRequest<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+    if (!this.edgeEndpoint) {
+      throw new Error("edgeEndpoint is not configured on MaboxClient");
+    }
+    const response = await fetch(`${this.edgeEndpoint}${path}`, {
+      method,
+      headers: this.#edgeHeaders(),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = { error: text };
+      }
+    }
+    if (!response.ok) {
+      const msg =
+        parsed && typeof parsed === "object" && "error" in parsed
+          ? String((parsed as { error: unknown }).error)
+          : text || response.statusText;
+      throw new MaboxApiError(response.status, msg);
+    }
+    return parsed as T;
+  }
+
+  async *streamEdgeNdjson<T>(path: string, body: unknown): AsyncIterable<T> {
+    if (!this.edgeEndpoint) {
+      throw new Error("edgeEndpoint is not configured on MaboxClient");
+    }
+    const response = await fetch(`${this.edgeEndpoint}${path}`, {
+      method: "POST",
+      headers: this.#edgeHeaders({ accept: "application/x-ndjson" }),
+      body: JSON.stringify(body),
+    });
+    if (!response.ok || !response.body) {
+      throw new MaboxApiError(response.status, await response.text());
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let carry = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        carry += decoder.decode(value, { stream: true });
+        const lines = carry.split(/\r?\n/);
+        carry = lines.pop() ?? "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed.length > 0) {
+            yield JSON.parse(trimmed) as T;
+          }
+        }
+      }
+      carry += decoder.decode();
+      if (carry.trim().length > 0) {
+        yield JSON.parse(carry.trim()) as T;
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
 
   #headers(extra?: Record<string, string>): Record<string, string> {
@@ -608,6 +729,31 @@ export class MaboxClient {
     }
     return this.request<PreviewUrlView>("POST", "/v1/sandboxes/preview-url", payload);
   }
+
+  /** Lists healthy dynamically registered pool-local `mabox-edge-proxy` instances. */
+  async listEdges(pool?: string): Promise<EdgeInstanceView[]> {
+    const qs = pool ? `?pool=${encodeURIComponent(pool)}` : "";
+    const res = await this.request<{ edges: EdgeInstanceView[] }>("GET", `/v1/edges${qs}`);
+    return res.edges;
+  }
+
+  /**
+   * Mints a short-lived `scope="agent"` HMAC token strictly scoped to
+   * `/_mabox/agent/{sandbox}/*` data-plane endpoints (rejected on browser preview subdomains).
+   */
+  async createAgentToken(
+    sandboxId: string,
+    options?: { ttlSecs?: number; tenant?: string },
+  ): Promise<AgentTokenView> {
+    const payload: Record<string, unknown> = {
+      tenant: options?.tenant ?? this.tenant,
+      sandbox: sandboxId,
+    };
+    if (options?.ttlSecs !== undefined) {
+      payload.ttl_secs = options.ttlSecs;
+    }
+    return this.request<AgentTokenView>("POST", "/v1/sandboxes/agent-token", payload);
+  }
 }
 
 /**
@@ -697,7 +843,72 @@ export class Sandbox {
     this.id = record.sandbox;
     this.tenant = record.tenant;
     this.#record = record;
-    this.fs = new SandboxFS((cmd, opts) => this.exec(cmd, opts));
+    const directEdgeFs = client.edgeEndpoint
+      ? {
+          readFile: async (path: string, maxBytes?: number): Promise<Uint8Array> => {
+            const res = await client.edgeRequest<{
+              data?: number[];
+              data_base64?: string;
+            }>("POST", `/_mabox/agent/${encodeURIComponent(this.id)}/fs/read`, {
+              path,
+              ...(maxBytes !== undefined ? { max_bytes: maxBytes } : {}),
+            });
+            if (res.data) {
+              return new Uint8Array(res.data);
+            }
+            return Uint8Array.from(Buffer.from(res.data_base64 ?? "", "base64"));
+          },
+          writeFile: async (
+            path: string,
+            data: Uint8Array,
+            options?: { createParents?: boolean; mode?: number },
+          ): Promise<void> => {
+            await client.edgeRequest("POST", `/_mabox/agent/${encodeURIComponent(this.id)}/fs/write`, {
+              path,
+              data_base64: Buffer.from(data).toString("base64"),
+              ...(options?.createParents !== undefined
+                ? { create_parents: options.createParents }
+                : {}),
+              ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+            });
+          },
+          stat: async (path: string): Promise<PathStat> => {
+            const res = await client.edgeRequest<{
+              exists: boolean;
+              is_dir: boolean;
+              is_file: boolean;
+              size_bytes: number;
+              mode: number;
+            }>("POST", `/_mabox/agent/${encodeURIComponent(this.id)}/fs/stat`, { path });
+            return {
+              exists: res.exists,
+              isDir: res.is_dir,
+              isFile: res.is_file,
+              sizeBytes: res.size_bytes,
+              mode: res.mode,
+            };
+          },
+          listDir: async (path: string): Promise<DirEntry[]> => {
+            const res = await client.edgeRequest<{
+              entries: Array<{
+                name: string;
+                is_dir: boolean;
+                is_file: boolean;
+                size_bytes: number;
+                mode: number;
+              }>;
+            }>("POST", `/_mabox/agent/${encodeURIComponent(this.id)}/fs/list`, { path });
+            return res.entries.map((e) => ({
+              name: e.name,
+              isDir: e.is_dir,
+              isFile: e.is_file,
+              sizeBytes: e.size_bytes,
+              mode: e.mode,
+            }));
+          },
+        }
+      : undefined;
+    this.fs = new SandboxFS((cmd, opts) => this.exec(cmd, opts), directEdgeFs);
   }
 
   static fromRecord(client: MaboxClient, record: SandboxRecordView): Sandbox {
@@ -807,6 +1018,48 @@ export class Sandbox {
     const requestId = this.#nextRequestId++;
     const waitMs = options?.waitMs ?? this.client.defaultWaitMs;
     const idempotencyKey = options?.idempotencyKey ?? randomId("exec");
+
+    // Wave 9 zero-DB data plane: when `edgeEndpoint` is configured, stream directly
+    // through `mabox-edge-proxy` -> `MaboxMux` -> `vsock:1024` with zero PG writes!
+    if (this.client.edgeEndpoint) {
+      const edgePayload = {
+        request_id: requestId,
+        program,
+        args,
+        cwd: options?.cwd ?? null,
+        ...(options?.env && Object.keys(options.env).length > 0 ? { env: options.env } : {}),
+        ...(options?.timeoutMs !== undefined ? { timeout_ms: options.timeoutMs } : {}),
+      };
+      const basePath = `/_mabox/agent/${encodeURIComponent(this.id)}`;
+      return new ExecProcess({
+        start: async () => ({ operationId: `edge-${this.id}-${requestId}` }),
+        stream: async function* () {
+          for await (const event of this.client.streamEdgeNdjson<ExecStreamEvent>(
+            `${basePath}/exec/stream`,
+            edgePayload,
+          )) {
+            yield event;
+          }
+        }.bind(this),
+        awaitResult: async (operationId: string) => {
+          const res = await this.client.edgeRequest<{
+            stdout: number[];
+            stderr: number[];
+            exit_code: number;
+            error?: string | null;
+          }>("POST", `${basePath}/exec`, edgePayload);
+          if (res.error) {
+            throw new Error(res.error);
+          }
+          return new ExecResult({
+            operationId,
+            stdout: new Uint8Array(res.stdout),
+            stderr: new Uint8Array(res.stderr),
+            exitCode: res.exit_code,
+          });
+        },
+      });
+    }
 
     return new ExecProcess({
       start: async () => {
@@ -1078,6 +1331,33 @@ export class Sandbox {
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.destroy();
+  }
+
+  /**
+   * Builds the WebSocket URL for a live bidirectional interactive PTY session
+   * over `mabox-edge-proxy` (`GET /_mabox/agent/{sandbox}/pty`).
+   */
+  getPtyUrl(options?: PtyUrlOptions): string {
+    if (!this.client.edgeEndpoint) {
+      throw new Error("getPtyUrl requires edgeEndpoint to be configured on MaboxClient");
+    }
+    const wsBase = this.client.edgeEndpoint.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
+    const params = new URLSearchParams();
+    if (options?.program) {
+      params.set("program", options.program);
+    }
+    for (const arg of options?.args ?? []) {
+      params.append("arg", arg);
+    }
+    if (options?.cwd) {
+      params.set("cwd", options.cwd);
+    }
+    if (options?.mode) {
+      params.set("mode", options.mode);
+    }
+    const qs = params.toString();
+    const path = `/_mabox/agent/${encodeURIComponent(this.id)}/pty`;
+    return qs.length > 0 ? `${wsBase}${path}?${qs}` : `${wsBase}${path}`;
   }
 
   /**

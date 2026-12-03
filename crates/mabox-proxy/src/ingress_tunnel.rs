@@ -8,12 +8,13 @@
 //! TCP streams directly into Firecracker `virtio-vsock` port 1026 (`CONNECT 1026\n`
 //! + 2-byte guest port).
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -30,6 +31,12 @@ use tokio::net::UnixStream;
 
 use crate::preview_token::DEFAULT_POOL_ID;
 use crate::{MULTIPLEXED_INGRESS_VSOCK_PORT, ProxyError};
+
+/// Reserved `MaboxMux` `guest_port` value that routes directly to the sandbox's
+/// `mabox-guest-agent` RPC listener (`virtio-vsock` port 1024) rather than a
+/// guest TCP service port (`vsock:1026`). Preview ingress parsers strictly reject
+/// port `0`, ensuring browser preview traffic can never reach the guest agent.
+pub const GUEST_AGENT_MUX_PORT: u16 = 0;
 
 /// Maximum payload per `MaboxMux` frame (64 KiB) to prevent `HoL` blocking across
 /// interleaved VNC/WebSocket/HTTP streams.
@@ -433,9 +440,33 @@ impl EdgeNodeSession {
     ///
     /// # Errors
     ///
-    /// Returns [`ProxyError`] when the tunnel is closed, timed out, or the worker
-    /// rejected the target sandbox/port.
+    /// Returns [`ProxyError`] when `guest_port == 0`, the tunnel is closed, timed
+    /// out, or the worker rejected the target sandbox/port.
     pub async fn open_stream(
+        &self,
+        sandbox_id: &str,
+        guest_port: u16,
+    ) -> Result<MuxStream, ProxyError> {
+        if guest_port == GUEST_AGENT_MUX_PORT {
+            return Err(ProxyError::InvalidRequest(
+                "guest_port must be > 0 for preview ingress streams".to_owned(),
+            ));
+        }
+        self.open_raw_stream(sandbox_id, guest_port).await
+    }
+
+    /// Opens a multiplexed data-plane stream directly into the sandbox's
+    /// `mabox-guest-agent` RPC socket (`vsock:1024`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] when the tunnel is closed, timed out, or the worker
+    /// rejected the target sandbox.
+    pub async fn open_agent_stream(&self, sandbox_id: &str) -> Result<MuxStream, ProxyError> {
+        self.open_raw_stream(sandbox_id, GUEST_AGENT_MUX_PORT).await
+    }
+
+    async fn open_raw_stream(
         &self,
         sandbox_id: &str,
         guest_port: u16,
@@ -570,6 +601,23 @@ impl EdgeTunnelRegistry {
             ProxyError::Runtime(format!("no active reverse tunnel for worker {node_id}"))
         })?;
         session.open_stream(sandbox_id, guest_port).await
+    }
+
+    /// Opens a multiplexed stream directly to `sandbox_id`'s `mabox-guest-agent`
+    /// (`vsock:1024`) on `node_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] when `node_id` has no live tunnel or stream open fails.
+    pub async fn open_agent_stream(
+        &self,
+        node_id: &str,
+        sandbox_id: &str,
+    ) -> Result<MuxStream, ProxyError> {
+        let session = self.get(node_id).ok_or_else(|| {
+            ProxyError::Runtime(format!("no active reverse tunnel for worker {node_id}"))
+        })?;
+        session.open_agent_stream(sandbox_id).await
     }
 
     /// Authenticates and serves one incoming outbound worker reverse-tunnel connection.
@@ -818,7 +866,8 @@ impl EdgeTunnelRegistry {
 /// Target backend inside a running sandbox for worker-side ingress dispatch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SandboxIngressTarget {
-    /// Production Firecracker `virtio-vsock` host Unix domain socket (`CONNECT 1026\n` + 2-byte port).
+    /// Production Firecracker `virtio-vsock` host Unix domain socket (`CONNECT 1026\n`
+    /// + 2-byte port for guest services, and `CONNECT 1024\n` for `mabox-guest-agent`).
     FirecrackerVsock {
         vsock_uds_path: PathBuf,
         vsock_port: u32,
@@ -827,6 +876,11 @@ pub enum SandboxIngressTarget {
     DirectTcp { host_ip: std::net::IpAddr },
     /// Fixed single TCP socket override (testing convenience when backend binds an ephemeral port).
     FixedTcp { addr: SocketAddr },
+    /// Split TCP sockets for ingress services (`guest_port > 0`) and guest agent (`guest_port == 0`).
+    DualTcp {
+        ingress_addr: SocketAddr,
+        agent_addr: SocketAddr,
+    },
 }
 
 impl SandboxIngressTarget {
@@ -958,16 +1012,38 @@ pub async fn run_worker_tunnel_loop(
 /// Zero-lock background handle managing one or more persistent worker outbound
 /// reverse tunnels (`Active-Active` multi-edge fan-out) sharing a single
 /// [`WorkerIngressRegistry`].
+///
+/// Supports live elastic Edge scaling (`2 -> N -> 2`) via
+/// [`WorkerTunnelPoolHandle::reconcile_endpoints`]: newly discovered edges open
+/// outbound tunnels immediately, removed edges close cleanly, and unchanged
+/// healthy edges keep their existing TCP sessions without interruption.
 pub struct WorkerTunnelPoolHandle {
     shutdown_tx: watch::Sender<bool>,
+    endpoints_tx: mpsc::UnboundedSender<Vec<String>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    endpoint_count: usize,
+    endpoint_count: Arc<AtomicUsize>,
+}
+
+fn normalize_tunnel_endpoints(endpoints: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut cleaned = Vec::with_capacity(endpoints.len());
+    for raw in endpoints {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            cleaned.push(trimmed.to_owned());
+        }
+    }
+    cleaned
 }
 
 impl WorkerTunnelPoolHandle {
     /// Spawns a dedicated background Tokio runtime thread that dials and
     /// maintains one concurrent [`run_worker_tunnel_loop`] per endpoint in
-    /// `endpoints`.
+    /// `endpoints`, and accepts live topology updates via
+    /// [`WorkerTunnelPoolHandle::reconcile_endpoints`].
+    ///
+    /// Starting with an empty `endpoints` list is supported so workers can rely
+    /// purely on dynamic Edge discovery from `/v1/node/poll`.
     ///
     /// # Errors
     ///
@@ -980,20 +1056,12 @@ impl WorkerTunnelPoolHandle {
         reconnect_delay: Duration,
         registry: Arc<WorkerIngressRegistry>,
     ) -> Result<Self, ProxyError> {
-        let cleaned: Vec<String> = endpoints
-            .into_iter()
-            .map(|e| e.trim().to_owned())
-            .filter(|e| !e.is_empty())
-            .collect();
-        let endpoint_count = cleaned.len();
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        if cleaned.is_empty() {
-            return Ok(Self {
-                shutdown_tx,
-                thread: None,
-                endpoint_count: 0,
-            });
-        }
+        let initial = normalize_tunnel_endpoints(endpoints);
+        let endpoint_count = Arc::new(AtomicUsize::new(initial.len()));
+        let count_clone = Arc::clone(&endpoint_count);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (endpoints_tx, mut endpoints_rx) = mpsc::unbounded_channel::<Vec<String>>();
+
         let thread = std::thread::Builder::new()
             .name("mabox-edge-tunnels".to_owned())
             .spawn(move || {
@@ -1004,37 +1072,92 @@ impl WorkerTunnelPoolHandle {
                     return;
                 };
                 rt.block_on(async move {
-                    let mut handles = Vec::with_capacity(cleaned.len());
-                    for edge_tunnel_addr in cleaned {
-                        let cfg = WorkerTunnelConfig {
-                            edge_tunnel_addr,
-                            node_id: node_id.clone(),
-                            pool: pool.clone(),
-                            registration_token: registration_token.clone(),
-                            reconnect_delay,
-                        };
-                        let reg = Arc::clone(&registry);
-                        let rx = shutdown_rx.clone();
-                        handles.push(tokio::spawn(async move {
-                            run_worker_tunnel_loop(cfg, reg, rx).await;
-                        }));
+                    let mut active: HashMap<
+                        String,
+                        (watch::Sender<bool>, tokio::task::JoinHandle<()>),
+                    > = HashMap::new();
+
+                    let apply_desired = |desired: Vec<String>,
+                                         active: &mut HashMap<
+                        String,
+                        (watch::Sender<bool>, tokio::task::JoinHandle<()>),
+                    >| {
+                        let desired_set: HashSet<String> = desired.iter().cloned().collect();
+                        let stale: Vec<String> = active
+                            .keys()
+                            .filter(|addr| !desired_set.contains(*addr))
+                            .cloned()
+                            .collect();
+                        for addr in stale {
+                            if let Some((stop_tx, _handle)) = active.remove(&addr) {
+                                let _ = stop_tx.send(true);
+                            }
+                        }
+                        for addr in desired {
+                            if active.contains_key(&addr) {
+                                continue;
+                            }
+                            let (stop_tx, stop_rx) = watch::channel(false);
+                            let cfg = WorkerTunnelConfig {
+                                edge_tunnel_addr: addr.clone(),
+                                node_id: node_id.clone(),
+                                pool: pool.clone(),
+                                registration_token: registration_token.clone(),
+                                reconnect_delay,
+                            };
+                            let reg = Arc::clone(&registry);
+                            let handle = tokio::spawn(async move {
+                                run_worker_tunnel_loop(cfg, reg, stop_rx).await;
+                            });
+                            active.insert(addr, (stop_tx, handle));
+                        }
+                        count_clone.store(active.len(), Ordering::Release);
+                    };
+
+                    apply_desired(initial, &mut active);
+
+                    loop {
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => break,
+                            maybe_next = endpoints_rx.recv() => {
+                                let Some(next_endpoints) = maybe_next else {
+                                    break;
+                                };
+                                apply_desired(next_endpoints, &mut active);
+                            }
+                        }
                     }
-                    for handle in handles {
+
+                    for (stop_tx, _) in active.values() {
+                        let _ = stop_tx.send(true);
+                    }
+                    for (_, handle) in active.into_values() {
                         let _ = handle.await;
                     }
+                    count_clone.store(0, Ordering::Release);
                 });
             })?;
         Ok(Self {
             shutdown_tx,
+            endpoints_tx,
             thread: Some(thread),
             endpoint_count,
         })
     }
 
-    /// Number of configured Active-Active edge tunnel endpoints.
+    /// Reconciles active worker reverse tunnels to match `desired` endpoints.
+    ///
+    /// Newly added endpoints connect immediately; removed endpoints close
+    /// cleanly; unchanged healthy endpoints remain uninterrupted.
+    pub fn reconcile_endpoints(&self, desired: Vec<String>) {
+        let normalized = normalize_tunnel_endpoints(desired);
+        let _ = self.endpoints_tx.send(normalized);
+    }
+
+    /// Current number of active Active-Active edge tunnel endpoints.
     #[must_use]
-    pub const fn endpoint_count(&self) -> usize {
-        self.endpoint_count
+    pub fn endpoint_count(&self) -> usize {
+        self.endpoint_count.load(Ordering::Acquire)
     }
 
     /// Signals all tunnel loops to close and waits for the background thread.
@@ -1132,16 +1255,6 @@ where
                         .await;
                     continue;
                 };
-                if open.guest_port == 0 {
-                    let _ = outbound_tx
-                        .send(MuxFrame {
-                            frame_type: FRAME_OPEN_ERR,
-                            stream_id: frame.stream_id,
-                            payload: Bytes::from_static(b"guest_port must be > 0"),
-                        })
-                        .await;
-                    continue;
-                }
                 let Some(target) = registry.lookup(&open.sandbox_id) else {
                     let _ = outbound_tx
                         .send(MuxFrame {
@@ -1252,17 +1365,43 @@ async fn spawn_worker_backend_splice(
 
     let backend_result: Result<BackendStream, String> = match target {
         SandboxIngressTarget::DirectTcp { host_ip } => {
-            let addr = SocketAddr::new(host_ip, guest_port);
-            match timeout(STREAM_OPEN_TIMEOUT, TcpStream::connect(addr)).await {
-                Ok(Ok(tcp)) => {
-                    let _ = tcp.set_nodelay(true);
-                    Ok(BackendStream::Tcp(tcp))
+            if guest_port == GUEST_AGENT_MUX_PORT {
+                Err("guest agent channel is not configured for DirectTcp target".to_owned())
+            } else {
+                let addr = SocketAddr::new(host_ip, guest_port);
+                match timeout(STREAM_OPEN_TIMEOUT, TcpStream::connect(addr)).await {
+                    Ok(Ok(tcp)) => {
+                        let _ = tcp.set_nodelay(true);
+                        Ok(BackendStream::Tcp(tcp))
+                    }
+                    Ok(Err(err)) => Err(format!("connect {addr}: {err}")),
+                    Err(_) => Err(format!("connect {addr} timed out")),
                 }
-                Ok(Err(err)) => Err(format!("connect {addr}: {err}")),
-                Err(_) => Err(format!("connect {addr} timed out")),
             }
         }
         SandboxIngressTarget::FixedTcp { addr } => {
+            if guest_port == GUEST_AGENT_MUX_PORT {
+                Err("guest agent channel is not configured for FixedTcp target".to_owned())
+            } else {
+                match timeout(STREAM_OPEN_TIMEOUT, TcpStream::connect(addr)).await {
+                    Ok(Ok(tcp)) => {
+                        let _ = tcp.set_nodelay(true);
+                        Ok(BackendStream::Tcp(tcp))
+                    }
+                    Ok(Err(err)) => Err(format!("connect {addr}: {err}")),
+                    Err(_) => Err(format!("connect {addr} timed out")),
+                }
+            }
+        }
+        SandboxIngressTarget::DualTcp {
+            ingress_addr,
+            agent_addr,
+        } => {
+            let addr = if guest_port == GUEST_AGENT_MUX_PORT {
+                agent_addr
+            } else {
+                ingress_addr
+            };
             match timeout(STREAM_OPEN_TIMEOUT, TcpStream::connect(addr)).await {
                 Ok(Ok(tcp)) => {
                     let _ = tcp.set_nodelay(true);
@@ -1278,12 +1417,17 @@ async fn spawn_worker_backend_splice(
         } => {
             #[cfg(unix)]
             {
+                let (dial_vsock_port, target_guest_port) = if guest_port == GUEST_AGENT_MUX_PORT {
+                    (crate::GUEST_AGENT_VSOCK_PORT, None)
+                } else {
+                    (vsock_port, Some(guest_port))
+                };
                 match timeout(STREAM_OPEN_TIMEOUT, UnixStream::connect(&vsock_uds_path)).await {
                     Ok(Ok(mut uds)) => {
                         match crate::perform_vsock_connect_handshake(
                             &mut uds,
-                            vsock_port,
-                            Some(guest_port),
+                            dial_vsock_port,
+                            target_guest_port,
                         )
                         .await
                         {
@@ -1456,5 +1600,133 @@ mod tests {
 
         drop(edge_task);
         drop(worker_task);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    async fn worker_tunnel_pool_dynamically_reconciles_edges_without_interrupting_healthy_tunnels()
+    {
+        async fn spawn_edge_listener(
+            secret: &'static str,
+        ) -> (SocketAddr, Arc<EdgeTunnelRegistry>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind edge");
+            let addr = listener.local_addr().expect("addr");
+            let reg = Arc::new(EdgeTunnelRegistry::new());
+            let reg_clone = Arc::clone(&reg);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let r = Arc::clone(&reg_clone);
+                    tokio::spawn(async move {
+                        let _ = r
+                            .accept_worker_stream(sock, Some(secret), Some("pool-a"))
+                            .await;
+                    });
+                }
+            });
+            (addr, reg)
+        }
+
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind echo");
+        let echo_addr = echo_listener.local_addr().expect("echo addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = echo_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (mut r, mut w) = sock.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+
+        let (edge_a_addr, edge_a) = spawn_edge_listener("tok").await;
+        let (edge_b_addr, edge_b) = spawn_edge_listener("tok").await;
+
+        let worker_reg = Arc::new(WorkerIngressRegistry::new());
+        worker_reg.register(
+            "sb-dyn".to_owned(),
+            SandboxIngressTarget::FixedTcp { addr: echo_addr },
+        );
+
+        // Start with ZERO static endpoints (pure dynamic discovery).
+        let mut pool = WorkerTunnelPoolHandle::spawn(
+            Vec::new(),
+            "worker-dyn-1".to_owned(),
+            "pool-a".to_owned(),
+            "tok".to_owned(),
+            Duration::from_millis(50),
+            Arc::clone(&worker_reg),
+        )
+        .expect("spawn pool");
+        assert_eq!(pool.endpoint_count(), 0);
+
+        // 0 -> 1: discover Edge-A.
+        pool.reconcile_endpoints(vec![edge_a_addr.to_string()]);
+        for _ in 0..50 {
+            if edge_a.get("worker-dyn-1").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(edge_a.get("worker-dyn-1").is_some());
+        assert_eq!(pool.endpoint_count(), 1);
+
+        // Open a long-lived stream on Edge-A BEFORE scaling to [Edge-A, Edge-B].
+        let mut stream_a = edge_a
+            .open_sandbox_stream("worker-dyn-1", "sb-dyn", 8080)
+            .await
+            .expect("open stream on edge-a");
+        stream_a.write_all(b"ping-a1").await.expect("write a1");
+        let mut buf = [0_u8; 7];
+        stream_a.read_exact(&mut buf).await.expect("read a1");
+        assert_eq!(&buf, b"ping-a1");
+
+        // 1 -> 2: scale out to [Edge-A, Edge-B].
+        pool.reconcile_endpoints(vec![edge_a_addr.to_string(), edge_b_addr.to_string()]);
+        for _ in 0..50 {
+            if edge_b.get("worker-dyn-1").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(edge_b.get("worker-dyn-1").is_some());
+        assert_eq!(pool.endpoint_count(), 2);
+
+        // Existing stream on Edge-A MUST remain completely uninterrupted!
+        stream_a.write_all(b"ping-a2").await.expect("write a2");
+        stream_a.read_exact(&mut buf).await.expect("read a2");
+        assert_eq!(&buf, b"ping-a2");
+        drop(stream_a);
+
+        // Open a long-lived stream on Edge-B, then scale in [Edge-A, Edge-B] -> [Edge-B].
+        let mut stream_b = edge_b
+            .open_sandbox_stream("worker-dyn-1", "sb-dyn", 8080)
+            .await
+            .expect("open stream on edge-b");
+        pool.reconcile_endpoints(vec![edge_b_addr.to_string()]);
+        for _ in 0..50 {
+            if edge_a.get("worker-dyn-1").is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(edge_a.get("worker-dyn-1").is_none());
+        assert!(edge_b.get("worker-dyn-1").is_some());
+        assert_eq!(pool.endpoint_count(), 1);
+
+        // Existing stream on Edge-B stays uninterrupted during Edge-A removal!
+        stream_b.write_all(b"ping-b1").await.expect("write b1");
+        stream_b.read_exact(&mut buf).await.expect("read b1");
+        assert_eq!(&buf, b"ping-b1");
+        drop(stream_b);
+        pool.shutdown();
     }
 }

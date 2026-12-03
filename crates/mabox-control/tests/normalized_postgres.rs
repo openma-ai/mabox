@@ -13,8 +13,8 @@ use mabox_control::{
     AutopausePolicy, ControlError, ControlPlane, ControlState, ControlStore, CreateRequest,
     DesiredState, ExecRequest, IdempotencyKey, MemoryStore, MountSpec, NetworkAction,
     NetworkDirection, NetworkPolicy, NetworkRule, NodeEvent, NodeExecResult, NodeId,
-    NormalizedPostgresStore, OperationKind, OperationPhase, PostgresStore, SandboxKey,
-    SandboxPolicy, SandboxStateWire, StoreError, VaultRef,
+    NormalizedPostgresStore, OperationKind, OperationPhase, PersistedEdge, PostgresStore,
+    SandboxKey, SandboxPolicy, SandboxStateWire, StoreError, VaultRef,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde_json::json;
@@ -97,7 +97,9 @@ fn reset_tables(dsn: &str) {
              mabox_nodes, \
              mabox_exec_requests, \
              mabox_exec_results, \
-             mabox_audit_events CASCADE;\
+             mabox_audit_events, \
+             mabox_autoscaler_state, \
+             mabox_edges CASCADE;\
              DROP SEQUENCE IF EXISTS \
              mabox_control_seq, \
              mabox_order_seq, \
@@ -1316,6 +1318,106 @@ fn normalized_postgres_wave8_multi_pool_isolation_active_ingress_and_route_looku
         .expect("us cap");
     assert_eq!(us_cap.pool, "gcp-us");
     assert_eq!(us_cap.active_ingress_count, 1);
+
+    reset_tables(&dsn);
+}
+
+#[test]
+#[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
+fn normalized_postgres_wave9_edge_registry_ttl_pool_isolation_and_deregister() {
+    let schema = TestSchema::new("wave9_edges");
+    let dsn = schema.dsn().to_owned();
+    let store = NormalizedPostgresStore::new(dsn.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    // Upsert edges across two distinct pools + one stale edge.
+    let edges = [
+        PersistedEdge {
+            edge_id: "edge-us-1".to_owned(),
+            pool: "gcp-us".to_owned(),
+            tunnel_addr: "10.0.1.10:9443".to_owned(),
+            public_addr: "https://edge-us-1.mabox.dev".to_owned(),
+            connected_workers: 4,
+            last_heartbeat_unix_ms: 100_000,
+        },
+        PersistedEdge {
+            edge_id: "edge-us-2".to_owned(),
+            pool: "gcp-us".to_owned(),
+            tunnel_addr: "10.0.1.11:9443".to_owned(),
+            public_addr: "https://edge-us-2.mabox.dev".to_owned(),
+            connected_workers: 5,
+            last_heartbeat_unix_ms: 102_000,
+        },
+        PersistedEdge {
+            edge_id: "edge-us-stale".to_owned(),
+            pool: "gcp-us".to_owned(),
+            tunnel_addr: "10.0.1.99:9443".to_owned(),
+            public_addr: String::new(),
+            connected_workers: 0,
+            last_heartbeat_unix_ms: 10_000,
+        },
+        PersistedEdge {
+            edge_id: "edge-eu-1".to_owned(),
+            pool: "hetzner-eu".to_owned(),
+            tunnel_addr: "10.9.1.10:9443".to_owned(),
+            public_addr: "https://edge-eu-1.mabox.dev".to_owned(),
+            connected_workers: 2,
+            last_heartbeat_unix_ms: 101_000,
+        },
+    ];
+    for edge in &edges {
+        rt.block_on(store.upsert_edge_async(edge))
+            .expect("upsert edge");
+    }
+
+    // Pool-scoped healthy listing excludes stale edges and other pools.
+    let us_healthy = rt
+        .block_on(store.list_healthy_edges_async(Some("gcp-us"), 60_000))
+        .expect("list us edges");
+    assert_eq!(us_healthy.len(), 2);
+    assert_eq!(us_healthy[0].edge_id, "edge-us-1");
+    assert_eq!(us_healthy[1].edge_id, "edge-us-2");
+
+    // Global healthy listing returns all pools above cutoff.
+    let all_healthy = rt
+        .block_on(store.list_healthy_edges_async(None, 60_000))
+        .expect("list all edges");
+    assert_eq!(all_healthy.len(), 3);
+
+    // Upsert refreshes connected_workers and heartbeat timestamp cleanly in place.
+    rt.block_on(store.upsert_edge_async(&PersistedEdge {
+        edge_id: "edge-us-1".to_owned(),
+        pool: "gcp-us".to_owned(),
+        tunnel_addr: "10.0.1.10:9443".to_owned(),
+        public_addr: "https://edge-us-1.mabox.dev".to_owned(),
+        connected_workers: 9,
+        last_heartbeat_unix_ms: 110_000,
+    }))
+    .expect("refresh edge-us-1");
+    let refreshed = rt
+        .block_on(store.list_healthy_edges_async(Some("gcp-us"), 105_000))
+        .expect("list refreshed");
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(refreshed[0].edge_id, "edge-us-1");
+    assert_eq!(refreshed[0].connected_workers, 9);
+
+    // Graceful deregister removes edge cleanly.
+    assert!(
+        rt.block_on(store.delete_edge_async("edge-us-1"))
+            .expect("delete edge-us-1")
+    );
+    assert!(
+        !rt.block_on(store.delete_edge_async("edge-us-1"))
+            .expect("second delete is false")
+    );
+    let after_del = rt
+        .block_on(store.list_healthy_edges_async(Some("gcp-us"), 60_000))
+        .expect("list after delete");
+    assert_eq!(after_del.len(), 1);
+    assert_eq!(after_del[0].edge_id, "edge-us-2");
 
     reset_tables(&dsn);
 }

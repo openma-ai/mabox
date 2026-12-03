@@ -1,0 +1,61 @@
+# Official Mabox Python SDK (`mabox`)
+
+Zero-dependency Python 3.9+ SDK (both **sync** and native **`asyncio`**) for
+Mabox Firecracker microVM sandboxes, with full parity to `@mabox/sdk`.
+
+## Features
+
+- **Sync & native `asyncio` clients**: `MaboxClient` / `Sandbox` and `AsyncMaboxClient` / `AsyncSandbox` with deterministic `with` / `async with` cleanup.
+- **Declarative policies**: `allow_hosts`, `deny_all_network`, `tap_network`, `net_rule`, `Secret.from_ref`, `Mount.{memory,readonly,host_path,shadow,volume}`, and metadata `labels`.
+- **Fluent OCI `Template` builder**: `Template.from_image(...).run_cmd(...).copy(...).build(...)` / `.abuild(...)`.
+- **Live chunked NDJSON streaming exec & signals**: `proc.lines()`, `proc.stdout()`, `proc.signal("SIGTERM")`, `proc.cancel()`, `proc.kill("SIGKILL")`.
+- **Direct binary FS & streaming tar archives**: `sb.fs.read_file`, `write_file`, `stat`, `list_dir`, `upload_archive`, `download_archive` with automatic `/bin/sh` fallback for legacy servers.
+- **Checkpoints, CoW Forks & Transactions**: `sb.checkpoint()`, `cp.fork()`, `with sb.transaction():` / `async with sb.transaction():`.
+- **AI Agent & MCP Tool Helpers**: `sb.as_tools()`, `to_mcp_tools`, `to_openai_tools`, `to_anthropic_tools`.
+- **Paginated list & multi-tenant APIs**: `list_sandboxes`, `list_operations`, `Volume`, API keys, quotas, and zero-DB `edge_endpoint` routing.
+
+## Quickstart (Sync)
+
+```python
+from mabox import Mount, Sandbox, Secret, allow_hosts, to_mcp_tools
+
+with Sandbox.create(
+    profile="coding-agent",
+    labels={"env": "dev", "team": "agents"},
+    network=allow_hosts(["api.github.com", "*.pypi.org"]),
+    secrets={"GITHUB_TOKEN": Secret.from_ref("env://GITHUB_TOKEN", ["api.github.com"])},
+    mounts={"/workspace": Mount.memory()},
+) as sb:
+    sb.fs.write_file("/workspace/hello.py", "print('hello from mabox')\n", create_parents=True)
+    for line in sb.exec(["python3", "/workspace/hello.py"], stream=True).lines():
+        print(line)
+
+    mcp_schema = to_mcp_tools(sb.as_tools())
+```
+
+## Quickstart (`asyncio`)
+
+```python
+import asyncio
+from mabox import AsyncSandbox, Mount
+
+async def main() -> None:
+    async with await AsyncSandbox.create(
+        mounts={"/workspace": Mount.memory()},
+        labels={"env": "prod"},
+    ) as sb:
+        res = await sb.exec("uname -a")
+        print(res.text())
+
+        async with sb.transaction():
+            await sb.fs.write_file("/workspace/data.bin", b"\x00\x01\x02")
+
+asyncio.run(main())
+```
+
+## Running Tests
+
+```bash
+cd sdk/python
+python3 -m unittest discover -s tests -v
+```

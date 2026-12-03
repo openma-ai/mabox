@@ -269,6 +269,41 @@ spec:
               subPath: {{ .Values.artifacts.files.rootfs }}
               readOnly: true
             {{- end }}
+        {{- if and .Values.node.lazyMemory.enabled .Values.node.lazyMemory.deployDaemon }}
+        - name: ublk-provider
+          image: {{ include "mabox.image" (dict "image" .Values.node.image) | quote }}
+          imagePullPolicy: {{ .Values.node.image.pullPolicy }}
+          command:
+            - /usr/local/bin/mabox-ublk-daemon
+            - serve
+          env:
+            - name: MABOX_LAZY_MEMORY_SOCKET
+              value: {{ .Values.node.lazyMemory.socketPath | quote }}
+            - name: MABOX_STATE_DIR
+              value: {{ .Values.node.stateDir | quote }}
+            - name: MABOX_UBLK_BACKEND
+              value: {{ default "auto" .Values.node.lazyMemory.backend | quote }}
+            - name: MABOX_UBLK_CACHE_MIB
+              value: {{ default 64 .Values.node.lazyMemory.cacheMib | quote }}
+            {{- if .Values.node.lazyMemory.metricsAddr }}
+            - name: MABOX_UBLK_METRICS_ADDR
+              value: {{ .Values.node.lazyMemory.metricsAddr | quote }}
+            {{- end }}
+          securityContext:
+            privileged: true
+            allowPrivilegeEscalation: true
+          {{- with .Values.node.lazyMemory.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: dev-ublk-control
+              mountPath: /dev/ublk-control
+            - name: lazy-memory-socket
+              mountPath: {{ .Values.node.lazyMemory.mountPath }}
+            - name: mabox-state
+              mountPath: {{ .Values.node.stateDir }}
+        {{- end }}
       volumes:
         - name: dev-kvm
           hostPath:

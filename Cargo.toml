@@ -11,6 +11,7 @@ members = [
     "crates/mabox-protocol",
     "crates/mabox-proxy",
     "crates/mabox-storage",
+    "crates/mabox-ublk",
     "crates/mabox-uffd",
     "crates/mabox-vm-shim",
 ]

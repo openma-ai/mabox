@@ -54,6 +54,7 @@ export interface VaultRefWire {
 
 export interface SandboxPolicyWire {
   profile?: string;
+  pool?: string;
   autopause?: AutopausePolicyWire;
   network?: NetworkPolicyWire;
   secrets?: SecretBindingWire[];
@@ -201,6 +202,7 @@ export const Secret = {
 
 export function buildPolicyWire(input: {
   profile?: string;
+  pool?: string;
   network?: NetworkPolicyWire;
   secrets?: Record<string, SecretConfig>;
   mounts?: Record<string, MountConfig>;
@@ -209,6 +211,9 @@ export function buildPolicyWire(input: {
   const policy: SandboxPolicyWire = {};
   if (input.profile) {
     policy.profile = input.profile;
+  }
+  if (input.pool) {
+    policy.pool = input.pool;
   }
   if (input.autopause) {
     policy.autopause = {

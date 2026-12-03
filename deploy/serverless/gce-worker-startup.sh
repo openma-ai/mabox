@@ -268,6 +268,7 @@ main() {
     [[ -n "$instance_name" ]] || die "failed to read GCE instance name from instance metadata"
 
     local control_endpoint gcs_bucket gcs_region gcs_endpoint profiles_json
+    local node_pool edge_tunnel_addrs edge_tunnel_secret_name edge_tunnel_secret
     local cpu_overcommit_ratio memory_overcommit_ratio memory_reserve_mib
     local memory_max_util_pct balloon_reclaim_pct gcp_preemption_probe
     control_endpoint="$(gce_attr "mabox-control-endpoint")"
@@ -275,6 +276,14 @@ main() {
     gcs_region="$(gce_attr "mabox-gcs-region" "${region:-us-central1}")"
     gcs_endpoint="$(gce_attr "mabox-gcs-endpoint" "https://storage.googleapis.com")"
     profiles_json="$(gce_attr "mabox-profiles-json")"
+    node_pool="$(gce_attr "mabox-node-pool" "default")"
+    edge_tunnel_addrs="$(gce_attr "mabox-edge-tunnel-addrs")"
+    edge_tunnel_secret_name="$(gce_attr "mabox-edge-tunnel-secret-name")"
+    edge_tunnel_secret="$(gce_attr "mabox-edge-tunnel-secret")"
+    if [[ -z "$edge_tunnel_secret" && -n "$edge_tunnel_secret_name" ]]; then
+        log "Fetching MABOX_EDGE_TUNNEL_SECRET from Secret Manager (${edge_tunnel_secret_name})..."
+        edge_tunnel_secret="$(fetch_secret "$project_id" "$edge_tunnel_secret_name")"
+    fi
     cpu_overcommit_ratio="$(gce_attr "mabox-cpu-overcommit-ratio" "1.0")"
     memory_overcommit_ratio="$(gce_attr "mabox-memory-overcommit-ratio" "1.0")"
     memory_reserve_mib="$(gce_attr "mabox-memory-reserve-mib" "512")"
@@ -291,13 +300,14 @@ main() {
     kernel_image="$(gce_attr "mabox-kernel-image" "/opt/mabox/artifacts/vmlinux")"
     staged_rootfs="$(gce_attr "mabox-staged-rootfs" "/opt/mabox/artifacts/rootfs.ext4")"
     artifact_rootfs="$(gce_attr "mabox-artifact-rootfs" "/rootfs.ext4")"
-    boot_args="$(gce_attr "mabox-boot-args" "console=ttyS0 reboot=k panic=1 pci=off init=/usr/local/bin/mabox-guest-agent")"
+    boot_args="$(gce_attr "mabox-boot-args" "console=ttyS0 reboot=k panic=1 pci=off")"
     artifacts_prefix="$(gce_attr "mabox-artifacts-gcs-prefix")"
 
     stage_artifacts_if_needed "$artifacts_prefix" "$node_agent_bin" "$firecracker_bin" "$kernel_image" "$staged_rootfs"
 
     if [[ "$artifact_rootfs" != "$staged_rootfs" ]]; then
-        ln -sfn "$staged_rootfs" "$artifact_rootfs"
+        rm -f "$artifact_rootfs"
+        ln -f "$staged_rootfs" "$artifact_rootfs" 2>/dev/null || cp -f "$staged_rootfs" "$artifact_rootfs"
     fi
 
     # Resolve control plane and node registration tokens from Secret Manager
@@ -325,6 +335,13 @@ main() {
     {
         printf 'MABOX_CLOUD_ONLY=true\n'
         printf 'MABOX_NODE_ID=%s\n' "$instance_name"
+        printf 'MABOX_NODE_POOL=%s\n' "$node_pool"
+        if [[ -n "$edge_tunnel_addrs" ]]; then
+            printf 'MABOX_EDGE_TUNNEL_ADDRS=%s\n' "$edge_tunnel_addrs"
+        fi
+        if [[ -n "$edge_tunnel_secret" ]]; then
+            printf 'MABOX_EDGE_TUNNEL_SECRET=%s\n' "$edge_tunnel_secret"
+        fi
         printf 'MABOX_STATE_DIR=%s\n' "$STATE_DIR"
         printf 'MABOX_CONTROL_ENDPOINT=%s\n' "$control_endpoint"
         printf 'MABOX_CONTROL_API_TOKEN=%s\n' "$control_api_token"

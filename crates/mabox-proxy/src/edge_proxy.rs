@@ -1,0 +1,1427 @@
+//! Zero-lock pool-local Edge Ingress Proxy (`mabox-edge-proxy`) supporting
+//! wildcard subdomain isolation, HMAC-SHA256 preview tokens with strict
+//! host-only cookie scoping, coalesced transparent Auto-Resume on paused
+//! sandboxes, and universal HTTP/1.1 + WebSocket + KasmVNC/noVNC + PTY +
+//! `CONNECT` TCP forwarding over [`crate::ingress_tunnel::EdgeTunnelRegistry`].
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::future::Future;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::BytesMut;
+use papaya::HashMap as ConcurrentHashMap;
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::ServerName;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, watch};
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+
+use crate::ProxyError;
+use crate::ingress_tunnel::{EdgeTunnelRegistry, MuxStream};
+use crate::preview_token::{DEFAULT_POOL_ID, PreviewTokenError, verify_preview_token};
+
+const MAX_INGRESS_HEADER_BYTES: usize = 64 * 1024;
+const MAX_INGRESS_HEADERS: usize = 128;
+const DEFAULT_ROUTE_CACHE_TTL: Duration = Duration::from_secs(2);
+const DEFAULT_AUTO_RESUME_TIMEOUT: Duration = Duration::from_secs(15);
+const AUTO_RESUME_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const PREVIEW_COOKIE_NAME: &str = "mabox_preview";
+const PREVIEW_QUERY_PARAM: &str = "mabox_token";
+
+/// Routing metadata returned by the control plane (`GET /v1/ingress/route/{sandbox}`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SandboxRouteInfo {
+    pub tenant: String,
+    pub sandbox: String,
+    #[serde(default = "default_pool")]
+    pub pool: String,
+    pub observed: String,
+    pub assigned_node: Option<String>,
+    pub revision: u64,
+    pub runtime_generation: u64,
+    pub fence_token: u64,
+}
+
+fn default_pool() -> String {
+    DEFAULT_POOL_ID.to_owned()
+}
+
+/// Pluggable control-plane route lookup and transparent auto-resume backend.
+pub trait EdgeRouteResolver: Send + Sync {
+    /// Looks up live routing metadata for `sandbox_id`.
+    fn lookup_route<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>;
+
+    /// Requests the control plane to restore/resume a `Paused` sandbox.
+    fn trigger_resume<'a>(
+        &'a self,
+        route: &'a SandboxRouteInfo,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+/// HTTP/HTTPS route resolver talking directly to `mabox-control-server`.
+#[derive(Clone, Debug)]
+pub struct HttpControlRouteResolver {
+    use_tls: bool,
+    host: String,
+    port: u16,
+    host_header: String,
+    base_path: String,
+    api_token: Option<String>,
+}
+
+impl HttpControlRouteResolver {
+    /// Parses a control-plane endpoint URL (`http://...` or `https://...`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error when the URL scheme or authority is invalid.
+    pub fn parse(endpoint: &str, api_token: Option<String>) -> Result<Self, String> {
+        let trimmed = endpoint.trim().trim_end_matches('/');
+        let (use_tls, rest) = if let Some(s) = trimmed.strip_prefix("https://") {
+            (true, s)
+        } else if let Some(s) = trimmed.strip_prefix("http://") {
+            (false, s)
+        } else {
+            return Err(format!(
+                "control endpoint must start with http:// or https://: {endpoint:?}"
+            ));
+        };
+        let (authority, base_path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/').to_owned()),
+            None => (rest, String::new()),
+        };
+        let default_port = if use_tls { 443 } else { 80 };
+        let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+            let close = after_bracket
+                .find(']')
+                .ok_or_else(|| format!("unclosed IPv6 host in {endpoint:?}"))?;
+            let host = after_bracket[..close].to_owned();
+            let port = after_bracket[close + 1..]
+                .strip_prefix(':')
+                .map(|p| p.parse::<u16>().map_err(|e| format!("invalid port: {e}")))
+                .transpose()?
+                .unwrap_or(default_port);
+            (host, port)
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            let port = p
+                .parse::<u16>()
+                .map_err(|e| format!("invalid port in {endpoint:?}: {e}"))?;
+            (h.to_owned(), port)
+        } else {
+            (authority.to_owned(), default_port)
+        };
+        if host.is_empty() {
+            return Err(format!("empty host in {endpoint:?}"));
+        }
+        let host_header = if port == default_port {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+        Ok(Self {
+            use_tls,
+            host,
+            port,
+            host_header,
+            base_path,
+            api_token,
+        })
+    }
+
+    async fn http_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let addr = format!("{}:{}", self.host, self.port);
+        let tcp = timeout(CONTROL_HTTP_TIMEOUT, TcpStream::connect(&addr))
+            .await
+            .map_err(|_| format!("connect control plane {addr} timed out"))?
+            .map_err(|err| format!("connect control plane {addr}: {err}"))?;
+        let _ = tcp.set_nodelay(true);
+
+        let full_path = format!("{}{}", self.base_path, path);
+        let payload = body.unwrap_or(&[]);
+        let mut req = format!(
+            "{method} {full_path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n",
+            self.host_header
+        );
+        if let Some(tok) = self.api_token.as_deref().filter(|v| !v.is_empty()) {
+            let _ = write!(req, "Authorization: Bearer {tok}\r\n");
+        }
+        if body.is_some() {
+            let _ = write!(
+                req,
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            );
+        }
+        req.push_str("\r\n");
+
+        if self.use_tls {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let tls_cfg = ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let sni = ServerName::try_from(self.host.clone())
+                .map_err(|err| format!("invalid SNI {}: {err}", self.host))?;
+            let mut tls = timeout(CONTROL_HTTP_TIMEOUT, connector.connect(sni, tcp))
+                .await
+                .map_err(|_| "TLS handshake with control plane timed out".to_owned())?
+                .map_err(|err| format!("TLS handshake with control plane: {err}"))?;
+            execute_http_exchange(&mut tls, req.as_bytes(), payload).await
+        } else {
+            let mut tcp = tcp;
+            execute_http_exchange(&mut tcp, req.as_bytes(), payload).await
+        }
+    }
+}
+
+async fn execute_http_exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    head: &[u8],
+    payload: &[u8],
+) -> Result<(u16, Vec<u8>), String> {
+    timeout(CONTROL_HTTP_TIMEOUT, async {
+        stream.write_all(head).await?;
+        if !payload.is_empty() {
+            stream.write_all(payload).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| "write to control plane timed out".to_owned())?
+    .map_err(|err| format!("write to control plane: {err}"))?;
+
+    let mut raw = Vec::new();
+    let read_res = timeout(CONTROL_HTTP_TIMEOUT, stream.read_to_end(&mut raw)).await;
+    match read_res {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) if !raw.is_empty() => {
+            let _ = err;
+        }
+        Ok(Err(err)) => return Err(format!("read from control plane: {err}")),
+        Err(_) => return Err("read from control plane timed out".to_owned()),
+    }
+    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("malformed HTTP response from control plane".to_owned());
+    };
+    let head_str = std::str::from_utf8(&raw[..header_end])
+        .map_err(|err| format!("non-UTF8 control plane headers: {err}"))?;
+    let status = head_str
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "missing status code from control plane".to_owned())?;
+    let body = raw[header_end + 4..].to_vec();
+    Ok((status, body))
+}
+
+impl EdgeRouteResolver for HttpControlRouteResolver {
+    fn lookup_route<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let path = format!("/v1/ingress/route/{sandbox_id}");
+            let (status, body) = self.http_request("GET", &path, None).await?;
+            if status == 404 {
+                return Ok(None);
+            }
+            if status != 200 {
+                return Err(format!(
+                    "GET {path} returned HTTP {status}: {}",
+                    String::from_utf8_lossy(&body).trim()
+                ));
+            }
+            let route: SandboxRouteInfo =
+                serde_json::from_slice(&body).map_err(|err| format!("decode route JSON: {err}"))?;
+            Ok(Some(route))
+        })
+    }
+
+    fn trigger_resume<'a>(
+        &'a self,
+        route: &'a SandboxRouteInfo,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            // A sandbox still assigned to its worker node must use in-place `resume`
+            // (preserving its existing node-side record); an unassigned/evicted sandbox
+            // restores from object storage onto an auto-selected node in its pool.
+            if route.assigned_node.is_some() {
+                let resume_cmd = serde_json::json!({
+                    "op": "resume",
+                    "tenant": route.tenant,
+                    "sandbox": route.sandbox,
+                    "expected_revision": route.revision,
+                    "idempotency_key": format!("edge-auto-resume-{}-r{}", route.sandbox, route.revision),
+                });
+                let body = serde_json::to_vec(&resume_cmd).map_err(|err| err.to_string())?;
+                let (status, resp) = self
+                    .http_request("POST", "/v1/command", Some(&body))
+                    .await?;
+                if matches!(status, 200 | 202 | 409) {
+                    return Ok(());
+                }
+                if status != 400 {
+                    return Err(format!(
+                        "POST /v1/command resume returned HTTP {status}: {}",
+                        String::from_utf8_lossy(&resp).trim()
+                    ));
+                }
+            }
+
+            let restore_cmd = serde_json::json!({
+                "op": "restore",
+                "tenant": route.tenant,
+                "sandbox": route.sandbox,
+                "node_id": "auto",
+                "expected_revision": route.revision,
+                "idempotency_key": format!("edge-auto-restore-{}-r{}", route.sandbox, route.revision),
+            });
+            let body = serde_json::to_vec(&restore_cmd).map_err(|err| err.to_string())?;
+            let (status, resp) = self
+                .http_request("POST", "/v1/command", Some(&body))
+                .await?;
+            if matches!(status, 200 | 202 | 409) {
+                return Ok(());
+            }
+            Err(format!(
+                "POST /v1/command restore returned HTTP {status}: {}",
+                String::from_utf8_lossy(&resp).trim()
+            ))
+        })
+    }
+}
+
+/// Configuration for [`EdgeProxyHandle`].
+#[derive(Clone, Debug)]
+pub struct EdgeProxyConfig {
+    /// Pool served by this edge proxy instance (e.g. `"default"`, `"gcp-us-central1"`).
+    pub pool: String,
+    /// Wildcard base domain for subdomain routing (e.g. `"preview.mabox.dev"`).
+    pub preview_domain: String,
+    /// Optional HMAC-SHA256 secret required for preview URLs and scoped cookies.
+    /// When `None`, requests are forwarded without preview token verification.
+    pub preview_signing_secret: Option<String>,
+    /// Optional shared registration token required from outbound worker tunnels.
+    pub node_registration_token: Option<String>,
+    /// Ports explicitly exempted from preview token auth (e.g. intentionally public web previews).
+    pub public_ports: HashSet<u16>,
+    /// Ports blocked from external ingress forwarding (security guardrail).
+    pub blocked_ports: HashSet<u16>,
+    /// Rewrite upstream `Host` header to `127.0.0.1:<guest_port>` so Vite/Next.js/Django accept requests.
+    pub rewrite_host_header: bool,
+    /// Emit `Secure` attribute on `mabox_preview` scoped cookies.
+    pub secure_cookies: bool,
+    /// Automatically trigger coalesced control-plane restore when traffic hits a `Paused` sandbox.
+    pub auto_resume: bool,
+    /// Maximum time to wait for a coalesced Auto-Resume to become `Running`.
+    pub auto_resume_timeout: Duration,
+    /// Route cache TTL before re-checking control plane.
+    pub route_cache_ttl: Duration,
+}
+
+impl Default for EdgeProxyConfig {
+    fn default() -> Self {
+        Self {
+            pool: DEFAULT_POOL_ID.to_owned(),
+            preview_domain: "preview.mabox.local".to_owned(),
+            preview_signing_secret: None,
+            node_registration_token: None,
+            public_ports: HashSet::new(),
+            blocked_ports: HashSet::new(),
+            rewrite_host_header: true,
+            secure_cookies: false,
+            auto_resume: true,
+            auto_resume_timeout: DEFAULT_AUTO_RESUME_TIMEOUT,
+            route_cache_ttl: DEFAULT_ROUTE_CACHE_TTL,
+        }
+    }
+}
+
+/// Lock-free telemetry counters for [`EdgeProxyHandle`].
+#[derive(Default)]
+pub struct EdgeProxyStats {
+    pub requests_total: AtomicU64,
+    pub websocket_upgrades: AtomicU64,
+    pub connect_tunnels: AtomicU64,
+    pub auth_rejections: AtomicU64,
+    pub auto_resume_triggers: AtomicU64,
+    pub auto_resume_coalesced: AtomicU64,
+    pub reroute_retries: AtomicU64,
+}
+
+/// Snapshot of [`EdgeProxyStats`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EdgeProxyStatsSnapshot {
+    pub requests_total: u64,
+    pub websocket_upgrades: u64,
+    pub connect_tunnels: u64,
+    pub auth_rejections: u64,
+    pub auto_resume_triggers: u64,
+    pub auto_resume_coalesced: u64,
+    pub reroute_retries: u64,
+}
+
+impl EdgeProxyStats {
+    #[must_use]
+    pub fn snapshot(&self) -> EdgeProxyStatsSnapshot {
+        EdgeProxyStatsSnapshot {
+            requests_total: self.requests_total.load(Ordering::Relaxed),
+            websocket_upgrades: self.websocket_upgrades.load(Ordering::Relaxed),
+            connect_tunnels: self.connect_tunnels.load(Ordering::Relaxed),
+            auth_rejections: self.auth_rejections.load(Ordering::Relaxed),
+            auto_resume_triggers: self.auto_resume_triggers.load(Ordering::Relaxed),
+            auto_resume_coalesced: self.auto_resume_coalesced.load(Ordering::Relaxed),
+            reroute_retries: self.reroute_retries.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedRoute {
+    info: SandboxRouteInfo,
+    cached_at: Instant,
+}
+
+struct EdgeProxyState {
+    config: EdgeProxyConfig,
+    tunnels: Arc<EdgeTunnelRegistry>,
+    resolver: Arc<dyn EdgeRouteResolver>,
+    route_cache: ConcurrentHashMap<String, CachedRoute>,
+    resuming: ConcurrentHashMap<String, Arc<Notify>>,
+    stats: EdgeProxyStats,
+}
+
+/// Parsed ingress target extracted from wildcard subdomain `Host` or explicit headers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedIngressTarget {
+    pub sandbox_id: String,
+    pub guest_port: u16,
+    pub pool_hint: Option<String>,
+}
+
+/// Parses `<port>-<sandbox>.<pool>.<preview_domain>`, `<port>-<sandbox>.<preview_domain>`,
+/// `<port>--<sandbox>.<preview_domain>`, or `X-Mabox-Sandbox` + `X-Mabox-Port` headers.
+#[must_use]
+pub fn parse_ingress_target(
+    host_header: Option<&str>,
+    preview_domain: &str,
+    header_sandbox: Option<&str>,
+    header_port: Option<&str>,
+    header_pool: Option<&str>,
+) -> Option<ParsedIngressTarget> {
+    if let Some(raw_host) = host_header {
+        let host_no_port = raw_host
+            .trim()
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let domain = preview_domain
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        let suffix = format!(".{domain}");
+        if !domain.is_empty()
+            && let Some(prefix) = host_no_port.strip_suffix(&suffix)
+        {
+            let mut labels = prefix.split('.');
+            let first = labels.next().unwrap_or("");
+            let pool_hint = labels.next().filter(|s| !s.is_empty()).map(str::to_owned);
+            // Reject deeper unexpected nesting (> 2 labels before preview_domain).
+            if labels.next().is_none()
+                && let Some((port, sandbox_id)) = parse_port_sandbox_label(first)
+            {
+                return Some(ParsedIngressTarget {
+                    sandbox_id,
+                    guest_port: port,
+                    pool_hint,
+                });
+            }
+        }
+    }
+
+    let sandbox = header_sandbox.map(str::trim).filter(|s| !s.is_empty())?;
+    let port = header_port
+        .map(str::trim)
+        .and_then(|p| p.parse::<u16>().ok())
+        .filter(|&p| p > 0)?;
+    Some(ParsedIngressTarget {
+        sandbox_id: sandbox.to_owned(),
+        guest_port: port,
+        pool_hint: header_pool
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    })
+}
+
+fn parse_port_sandbox_label(label: &str) -> Option<(u16, String)> {
+    let (port_str, sandbox_raw) = label.split_once("--").or_else(|| label.split_once('-'))?;
+    let port = port_str.parse::<u16>().ok()?;
+    if port == 0 || sandbox_raw.is_empty() {
+        return None;
+    }
+    Some((port, sandbox_raw.to_owned()))
+}
+
+/// Running handle for an async edge ingress proxy listening on public HTTP/WS/VNC
+/// and worker reverse-tunnel sockets.
+pub struct EdgeProxyHandle {
+    public_addr: SocketAddr,
+    tunnel_addr: SocketAddr,
+    state: Arc<EdgeProxyState>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl EdgeProxyHandle {
+    /// Spawns the edge proxy listeners on the current Tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] when either listener fails to bind.
+    pub async fn bind(
+        public_bind: SocketAddr,
+        tunnel_bind: SocketAddr,
+        config: EdgeProxyConfig,
+        resolver: Arc<dyn EdgeRouteResolver>,
+    ) -> Result<Self, ProxyError> {
+        let public_listener = TcpListener::bind(public_bind).await?;
+        let tunnel_listener = TcpListener::bind(tunnel_bind).await?;
+        let public_addr = public_listener.local_addr()?;
+        let tunnel_addr = tunnel_listener.local_addr()?;
+
+        let state = Arc::new(EdgeProxyState {
+            config,
+            tunnels: Arc::new(EdgeTunnelRegistry::new()),
+            resolver,
+            route_cache: ConcurrentHashMap::new(),
+            resuming: ConcurrentHashMap::new(),
+            stats: EdgeProxyStats::default(),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let tunnel_state = Arc::clone(&state);
+        let mut tunnel_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tunnel_shutdown.changed() => break,
+                    accepted = tunnel_listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            continue;
+                        };
+                        let _ = stream.set_nodelay(true);
+                        let st = Arc::clone(&tunnel_state);
+                        tokio::spawn(async move {
+                            let _ = st.tunnels.accept_worker_stream(
+                                stream,
+                                st.config.node_registration_token.as_deref(),
+                                Some(st.config.pool.as_str()),
+                            ).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let public_state = Arc::clone(&state);
+        let mut public_shutdown = shutdown_rx;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = public_shutdown.changed() => break,
+                    accepted = public_listener.accept() => {
+                        let Ok((stream, peer_addr)) = accepted else {
+                            continue;
+                        };
+                        let _ = stream.set_nodelay(true);
+                        let st = Arc::clone(&public_state);
+                        tokio::spawn(async move {
+                            handle_public_connection(stream, peer_addr, st).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            public_addr,
+            tunnel_addr,
+            state,
+            shutdown_tx,
+        })
+    }
+
+    /// Public HTTP/WebSocket/VNC/PTY/CONNECT listener address.
+    #[must_use]
+    pub const fn public_addr(&self) -> SocketAddr {
+        self.public_addr
+    }
+
+    /// Worker outbound reverse-tunnel listener address.
+    #[must_use]
+    pub const fn tunnel_addr(&self) -> SocketAddr {
+        self.tunnel_addr
+    }
+
+    /// Returns the lock-free worker reverse-tunnel registry.
+    #[must_use]
+    pub fn tunnel_registry(&self) -> Arc<EdgeTunnelRegistry> {
+        Arc::clone(&self.state.tunnels)
+    }
+
+    /// Returns a lock-free snapshot of proxy metrics.
+    #[must_use]
+    pub fn stats(&self) -> EdgeProxyStatsSnapshot {
+        self.state.stats.snapshot()
+    }
+
+    /// Stops both accept loops.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+impl Drop for EdgeProxyHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_public_connection(
+    mut client: TcpStream,
+    peer_addr: SocketAddr,
+    state: Arc<EdgeProxyState>,
+) {
+    state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
+
+    let Ok(Some((head_bytes, leftover))) = read_http_head(&mut client).await else {
+        return;
+    };
+
+    let mut headers_storage = [httparse::EMPTY_HEADER; MAX_INGRESS_HEADERS];
+    let mut req = httparse::Request::new(&mut headers_storage);
+    let Ok(httparse::Status::Complete(_)) = req.parse(&head_bytes) else {
+        let _ =
+            send_simple_response(&mut client, 400, "Bad Request", "malformed HTTP request").await;
+        return;
+    };
+
+    let method = req.method.unwrap_or("GET");
+    let path = req.path.unwrap_or("/");
+
+    if method == "GET" && matches!(path, "/healthz" | "/readyz") {
+        let workers = state.tunnels.connected_nodes().len();
+        let body = format!(
+            "{{\"status\":\"ok\",\"pool\":{},\"connected_workers\":{workers}}}",
+            serde_json::to_string(&state.config.pool).unwrap_or_else(|_| "\"default\"".to_owned())
+        );
+        let _ = send_json_response(&mut client, 200, "OK", &body).await;
+        return;
+    }
+
+    let mut host_header: Option<String> = None;
+    let mut header_sandbox: Option<String> = None;
+    let mut header_port: Option<String> = None;
+    let mut header_pool: Option<String> = None;
+    let mut token_header: Option<String> = None;
+    let mut auth_bearer: Option<String> = None;
+    let mut cookie_header: Option<String> = None;
+    let mut forwarded_proto: Option<String> = None;
+    let mut is_websocket_upgrade = false;
+
+    for hdr in req.headers.iter() {
+        let val = String::from_utf8_lossy(hdr.value).trim().to_owned();
+        if hdr.name.eq_ignore_ascii_case("host") {
+            host_header = Some(val);
+        } else if hdr.name.eq_ignore_ascii_case("x-mabox-sandbox") {
+            header_sandbox = Some(val);
+        } else if hdr.name.eq_ignore_ascii_case("x-mabox-port") {
+            header_port = Some(val);
+        } else if hdr.name.eq_ignore_ascii_case("x-mabox-pool") {
+            header_pool = Some(val);
+        } else if hdr.name.eq_ignore_ascii_case("x-mabox-preview-token") {
+            token_header = Some(val);
+        } else if hdr.name.eq_ignore_ascii_case("authorization") {
+            if let Some(bearer) = val
+                .strip_prefix("Bearer ")
+                .or_else(|| val.strip_prefix("bearer "))
+            {
+                auth_bearer = Some(bearer.trim().to_owned());
+            }
+        } else if hdr.name.eq_ignore_ascii_case("cookie") {
+            cookie_header = Some(val);
+        } else if hdr.name.eq_ignore_ascii_case("x-forwarded-proto") {
+            forwarded_proto = Some(val);
+        } else if hdr.name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket")
+        {
+            is_websocket_upgrade = true;
+        }
+    }
+
+    let is_connect = method.eq_ignore_ascii_case("CONNECT");
+    let (target, effective_path) = if is_connect {
+        (
+            parse_connect_authority(path, header_pool.as_deref()),
+            path.to_owned(),
+        )
+    } else if let Some(host_target) = parse_ingress_target(
+        host_header.as_deref(),
+        &state.config.preview_domain,
+        header_sandbox.as_deref(),
+        header_port.as_deref(),
+        header_pool.as_deref(),
+    ) {
+        (Some(host_target), path.to_owned())
+    } else if let Some((path_target, stripped_path)) =
+        parse_path_proxy_target(path, header_pool.as_deref())
+    {
+        (Some(path_target), stripped_path)
+    } else {
+        (None, path.to_owned())
+    };
+    let Some(target) = target else {
+        let _ = send_simple_response(
+            &mut client,
+            404,
+            "Not Found",
+            "missing or unrecognized sandbox ingress host (<port>-<sandbox>.<pool>.<domain>) or /_mabox/proxy/<sandbox>/<port>/...",
+        )
+        .await;
+        return;
+    };
+
+    if state.config.blocked_ports.contains(&target.guest_port) {
+        let _ = send_simple_response(&mut client, 403, "Forbidden", "target port is blocked").await;
+        return;
+    }
+    if let Some(pool_hint) = target.pool_hint.as_deref()
+        && pool_hint != state.config.pool
+    {
+        let _ = send_simple_response(
+            &mut client,
+            421,
+            "Misdirected Request",
+            "sandbox pool does not match this edge proxy pool",
+        )
+        .await;
+        return;
+    }
+
+    // Strict HMAC-SHA256 preview auth + browser query-to-host-only-cookie upgrade.
+    let (query_token, cleaned_path) = if is_connect {
+        (None, effective_path)
+    } else {
+        extract_and_strip_query_token(&effective_path)
+    };
+    if let Some(secret) = state.config.preview_signing_secret.as_deref()
+        && !secret.is_empty()
+        && !state.config.public_ports.contains(&target.guest_port)
+    {
+        let cookie_token = cookie_header
+            .as_deref()
+            .and_then(|raw| extract_cookie(raw, PREVIEW_COOKIE_NAME));
+        let candidate = query_token
+            .as_deref()
+            .or(token_header.as_deref())
+            .or(auth_bearer.as_deref())
+            .or(cookie_token.as_deref());
+
+        let Some(token) = candidate else {
+            state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+            let _ = send_simple_response(
+                &mut client,
+                401,
+                "Unauthorized",
+                "missing mabox preview token",
+            )
+            .await;
+            return;
+        };
+
+        let now_s = unix_now_s();
+        if let Err(err) = verify_preview_token(
+            secret,
+            token,
+            &target.sandbox_id,
+            target.guest_port,
+            Some(state.config.pool.as_str()),
+            now_s,
+        ) {
+            state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+            let msg = match err {
+                PreviewTokenError::Expired => "preview token expired",
+                _ => "invalid or mismatched preview token",
+            };
+            let _ = send_simple_response(&mut client, 403, "Forbidden", msg).await;
+            return;
+        }
+
+        // Browser navigation carrying ?mabox_token=... upgrades to a strictly
+        // host-scoped HttpOnly cookie (NO Domain= attribute!) and strips the
+        // secret from the address bar and Referer headers.
+        if query_token.is_some()
+            && !is_connect
+            && !is_websocket_upgrade
+            && matches!(method, "GET" | "HEAD")
+        {
+            let secure = state.config.secure_cookies
+                || forwarded_proto
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https"));
+            let _ = send_cookie_redirect(&mut client, &cleaned_path, token, secure).await;
+            return;
+        }
+    }
+
+    // Resolve active worker route (with coalesced Auto-Resume if Paused) and open MuxStream.
+    let mut mux_stream = match open_sandbox_stream_with_reroute(&state, &target).await {
+        Ok(stream) => stream,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(&mut client, status, reason, &msg).await;
+            return;
+        }
+    };
+
+    if is_connect {
+        state.stats.connect_tunnels.fetch_add(1, Ordering::Relaxed);
+        let ok = b"HTTP/1.1 200 Connection Established\r\nX-Robots-Tag: noindex, nofollow\r\n\r\n";
+        if client.write_all(ok).await.is_err() || client.flush().await.is_err() {
+            return;
+        }
+        if !leftover.is_empty() && mux_stream.write_all(&leftover).await.is_err() {
+            return;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut mux_stream).await;
+        return;
+    }
+
+    if is_websocket_upgrade {
+        state
+            .stats
+            .websocket_upgrades
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    // Rebuild clean upstream HTTP/1.1 request head:
+    // - Strip mabox_token from URL and mabox_preview from Cookie so untrusted guest
+    //   apps never see the platform preview token!
+    // - Rewrite Host to 127.0.0.1:<guest_port> when enabled.
+    let rewritten_head = build_upstream_request_head(
+        method,
+        &cleaned_path,
+        req.version.unwrap_or(1),
+        req.headers,
+        &target,
+        &state.config,
+        host_header.as_deref(),
+        forwarded_proto.as_deref(),
+        peer_addr,
+    );
+
+    if mux_stream.write_all(&rewritten_head).await.is_err() {
+        let _ =
+            send_simple_response(&mut client, 502, "Bad Gateway", "upstream write failed").await;
+        return;
+    }
+    if !leftover.is_empty() && mux_stream.write_all(&leftover).await.is_err() {
+        let _ = send_simple_response(
+            &mut client,
+            502,
+            "Bad Gateway",
+            "upstream body write failed",
+        )
+        .await;
+        return;
+    }
+    let _ = mux_stream.flush().await;
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut mux_stream).await;
+}
+
+async fn open_sandbox_stream_with_reroute(
+    state: &EdgeProxyState,
+    target: &ParsedIngressTarget,
+) -> Result<MuxStream, (u16, &'static str, String)> {
+    for attempt in 0..2 {
+        let force_refresh = attempt > 0;
+        let route = resolve_active_route(state, &target.sandbox_id, force_refresh).await?;
+        if route.pool != state.config.pool {
+            return Err((
+                421,
+                "Misdirected Request",
+                format!(
+                    "sandbox {} belongs to pool {}, not {}",
+                    route.sandbox, route.pool, state.config.pool
+                ),
+            ));
+        }
+        let Some(node_id) = route.assigned_node.as_deref() else {
+            return Err((
+                503,
+                "Service Unavailable",
+                format!("sandbox {} has no assigned worker yet", route.sandbox),
+            ));
+        };
+        match state
+            .tunnels
+            .open_sandbox_stream(node_id, &route.sandbox, target.guest_port)
+            .await
+        {
+            Ok(stream) => return Ok(stream),
+            Err(err) if attempt == 0 => {
+                // Route may be stale right after a Wave 7 hot migration; evict cache and retry once.
+                state.route_cache.pin().remove(&target.sandbox_id);
+                state.stats.reroute_retries.fetch_add(1, Ordering::Relaxed);
+                let _ = err;
+            }
+            Err(err) => {
+                return Err((502, "Bad Gateway", err.to_string()));
+            }
+        }
+    }
+    Err((502, "Bad Gateway", "unable to reach sandbox".to_owned()))
+}
+
+async fn resolve_active_route(
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    force_refresh: bool,
+) -> Result<SandboxRouteInfo, (u16, &'static str, String)> {
+    let now = Instant::now();
+    if !force_refresh
+        && let Some(cached) = state.route_cache.pin().get(sandbox_id).cloned()
+        && now.duration_since(cached.cached_at) <= state.config.route_cache_ttl
+        && cached.info.observed.eq_ignore_ascii_case("running")
+        && cached.info.assigned_node.is_some()
+    {
+        return Ok(cached.info);
+    }
+
+    let route = state
+        .resolver
+        .lookup_route(sandbox_id)
+        .await
+        .map_err(|err| {
+            (
+                502,
+                "Bad Gateway",
+                format!("control-plane route error: {err}"),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                404,
+                "Not Found",
+                format!("sandbox {sandbox_id} was not found"),
+            )
+        })?;
+
+    if route.observed.eq_ignore_ascii_case("running") && route.assigned_node.is_some() {
+        state.route_cache.pin().insert(
+            sandbox_id.to_owned(),
+            CachedRoute {
+                info: route.clone(),
+                cached_at: Instant::now(),
+            },
+        );
+        return Ok(route);
+    }
+
+    if route.observed.eq_ignore_ascii_case("paused") && state.config.auto_resume {
+        return coalesce_auto_resume(state, route).await;
+    }
+
+    Err((
+        503,
+        "Service Unavailable",
+        format!(
+            "sandbox {} is in {} state and not accepting ingress",
+            route.sandbox, route.observed
+        ),
+    ))
+}
+
+async fn coalesce_auto_resume(
+    state: &EdgeProxyState,
+    paused_route: SandboxRouteInfo,
+) -> Result<SandboxRouteInfo, (u16, &'static str, String)> {
+    let sandbox_id = paused_route.sandbox.clone();
+    let new_notify = Arc::new(Notify::new());
+    let winner_or_waiter = {
+        let guard = state.resuming.pin();
+        match guard.try_insert(sandbox_id.clone(), Arc::clone(&new_notify)) {
+            Ok(_) => Ok(new_notify),
+            Err(occupied) => Err(Arc::clone(occupied.current)),
+        }
+    };
+
+    match winner_or_waiter {
+        Ok(notify) => {
+            state
+                .stats
+                .auto_resume_triggers
+                .fetch_add(1, Ordering::Relaxed);
+            let result = async {
+                state
+                    .resolver
+                    .trigger_resume(&paused_route)
+                    .await
+                    .map_err(|err| (502, "Bad Gateway", format!("auto-resume failed: {err}")))?;
+
+                let deadline = Instant::now() + state.config.auto_resume_timeout;
+                loop {
+                    if let Ok(Some(fresh)) = state.resolver.lookup_route(&sandbox_id).await {
+                        if fresh.observed.eq_ignore_ascii_case("running")
+                            && fresh.assigned_node.is_some()
+                        {
+                            state.route_cache.pin().insert(
+                                sandbox_id.clone(),
+                                CachedRoute {
+                                    info: fresh.clone(),
+                                    cached_at: Instant::now(),
+                                },
+                            );
+                            return Ok(fresh);
+                        }
+                        if fresh.observed.eq_ignore_ascii_case("failed")
+                            || fresh.observed.eq_ignore_ascii_case("stopped")
+                        {
+                            return Err((
+                                503,
+                                "Service Unavailable",
+                                format!(
+                                    "sandbox {sandbox_id} entered {} state during auto-resume",
+                                    fresh.observed
+                                ),
+                            ));
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err((
+                            504,
+                            "Gateway Timeout",
+                            format!("timed out waiting for sandbox {sandbox_id} to resume"),
+                        ));
+                    }
+                    tokio::time::sleep(AUTO_RESUME_POLL_INTERVAL).await;
+                }
+            }
+            .await;
+
+            state.resuming.pin().remove(&sandbox_id);
+            notify.notify_waiters();
+            result
+        }
+        Err(existing_notify) => {
+            state
+                .stats
+                .auto_resume_coalesced
+                .fetch_add(1, Ordering::Relaxed);
+            let _ = timeout(state.config.auto_resume_timeout, existing_notify.notified()).await;
+            if let Some(cached) = state.route_cache.pin().get(&sandbox_id).cloned()
+                && cached.info.observed.eq_ignore_ascii_case("running")
+                && cached.info.assigned_node.is_some()
+            {
+                return Ok(cached.info);
+            }
+            let fresh = state
+                .resolver
+                .lookup_route(&sandbox_id)
+                .await
+                .map_err(|err| (502, "Bad Gateway", format!("route refresh failed: {err}")))?
+                .ok_or_else(|| (404, "Not Found", format!("sandbox {sandbox_id} not found")))?;
+            if fresh.observed.eq_ignore_ascii_case("running") && fresh.assigned_node.is_some() {
+                Ok(fresh)
+            } else {
+                Err((
+                    503,
+                    "Service Unavailable",
+                    format!("sandbox {sandbox_id} failed to resume"),
+                ))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_upstream_request_head(
+    method: &str,
+    path: &str,
+    version: u8,
+    headers: &[httparse::Header<'_>],
+    target: &ParsedIngressTarget,
+    config: &EdgeProxyConfig,
+    original_host: Option<&str>,
+    forwarded_proto: Option<&str>,
+    peer_addr: SocketAddr,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(512);
+    let _ = write!(out, "{method} {path} HTTP/1.{version}\r\n");
+    if config.rewrite_host_header {
+        let _ = write!(out, "Host: 127.0.0.1:{}\r\n", target.guest_port);
+    } else if let Some(host) = original_host {
+        let _ = write!(out, "Host: {host}\r\n");
+    }
+
+    for hdr in headers {
+        if hdr.name.eq_ignore_ascii_case("host")
+            || hdr.name.eq_ignore_ascii_case("x-mabox-preview-token")
+            || hdr.name.eq_ignore_ascii_case("x-mabox-sandbox")
+            || hdr.name.eq_ignore_ascii_case("x-mabox-port")
+            || hdr.name.eq_ignore_ascii_case("x-mabox-pool")
+        {
+            continue;
+        }
+        if hdr.name.eq_ignore_ascii_case("cookie") {
+            let raw = String::from_utf8_lossy(hdr.value);
+            if let Some(stripped) = strip_cookie(&raw, PREVIEW_COOKIE_NAME) {
+                out.extend_from_slice(b"Cookie: ");
+                out.extend_from_slice(stripped.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+            continue;
+        }
+        out.extend_from_slice(hdr.name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(hdr.value);
+        out.extend_from_slice(b"\r\n");
+    }
+
+    if let Some(host) = original_host {
+        let _ = write!(out, "X-Forwarded-Host: {host}\r\n");
+    }
+    let proto = forwarded_proto.unwrap_or(if config.secure_cookies {
+        "https"
+    } else {
+        "http"
+    });
+    let _ = write!(out, "X-Forwarded-Proto: {proto}\r\n");
+    let _ = write!(out, "X-Forwarded-For: {}\r\n", peer_addr.ip());
+    let _ = write!(out, "X-Mabox-Sandbox: {}\r\n", target.sandbox_id);
+    let _ = write!(out, "X-Mabox-Pool: {}\r\n", config.pool);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+fn parse_path_proxy_target(
+    path: &str,
+    header_pool: Option<&str>,
+) -> Option<(ParsedIngressTarget, String)> {
+    let rest = path.strip_prefix("/_mabox/proxy/")?;
+    let (sandbox, after_sb) = rest.split_once('/')?;
+    if sandbox.is_empty() {
+        return None;
+    }
+    let (port_str, remainder) = match after_sb.split_once('/') {
+        Some((p, tail)) => (p, format!("/{tail}")),
+        None => match after_sb.split_once('?') {
+            Some((p, query)) => (p, format!("/?{query}")),
+            None => (after_sb, "/".to_owned()),
+        },
+    };
+    let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+    Some((
+        ParsedIngressTarget {
+            sandbox_id: sandbox.to_owned(),
+            guest_port: port,
+            pool_hint: header_pool.map(str::to_owned),
+        },
+        remainder,
+    ))
+}
+
+fn parse_connect_authority(
+    authority: &str,
+    header_pool: Option<&str>,
+) -> Option<ParsedIngressTarget> {
+    let (host, port_str) = authority.trim().rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some(ParsedIngressTarget {
+        sandbox_id: host.to_owned(),
+        guest_port: port,
+        pool_hint: header_pool.map(str::to_owned),
+    })
+}
+
+fn extract_and_strip_query_token(path: &str) -> (Option<String>, String) {
+    let Some((base, query)) = path.split_once('?') else {
+        return (None, path.to_owned());
+    };
+    let mut found = None;
+    let mut kept = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some(val) = pair.strip_prefix(&format!("{PREVIEW_QUERY_PARAM}=")) {
+            if !val.is_empty() {
+                found = Some(val.to_owned());
+            }
+        } else {
+            kept.push(pair);
+        }
+    }
+    if kept.is_empty() {
+        (found, base.to_owned())
+    } else {
+        (found, format!("{base}?{}", kept.join("&")))
+    }
+}
+
+fn extract_cookie(raw_cookie: &str, name: &str) -> Option<String> {
+    for part in raw_cookie.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=')
+            && k.trim() == name
+        {
+            let val = v.trim();
+            if !val.is_empty() {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn strip_cookie(raw_cookie: &str, name: &str) -> Option<String> {
+    let kept: Vec<&str> = raw_cookie
+        .split(';')
+        .map(str::trim)
+        .filter(|part| {
+            !part.is_empty() && part.split_once('=').is_none_or(|(k, _)| k.trim() != name)
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("; "))
+    }
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u8>)>, ()> {
+    let mut buf = BytesMut::with_capacity(2048);
+    let mut chunk = [0_u8; 2048];
+    loop {
+        let n = match timeout(HEADER_READ_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => return Ok(None),
+            Ok(Ok(n)) => n,
+            _ => return Err(()),
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = buf[..pos + 4].to_vec();
+            let leftover = buf[pos + 4..].to_vec();
+            return Ok(Some((head, leftover)));
+        }
+        if buf.len() > MAX_INGRESS_HEADER_BYTES {
+            return Err(());
+        }
+    }
+}
+
+async fn send_simple_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nX-Robots-Tag: noindex, nofollow\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await
+}
+
+async fn send_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await
+}
+
+async fn send_cookie_redirect(
+    stream: &mut TcpStream,
+    location: &str,
+    token: &str,
+    secure: bool,
+) -> std::io::Result<()> {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    // Deliberately omit `Domain=` so the browser enforces strict host-only
+    // Same-Origin Policy on `<port>-<sandbox>.<pool>.<domain>`.
+    let resp = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nSet-Cookie: {PREVIEW_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/{secure_attr}\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex, nofollow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await
+}
+
+fn unix_now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subdomain_and_header_parser_supports_pool_and_double_dash_forms() {
+        assert_eq!(
+            parse_ingress_target(
+                Some("6080-sb-alpha.gcp-us-central1.preview.mabox.dev:443"),
+                "preview.mabox.dev",
+                None,
+                None,
+                None,
+            ),
+            Some(ParsedIngressTarget {
+                sandbox_id: "sb-alpha".to_owned(),
+                guest_port: 6080,
+                pool_hint: Some("gcp-us-central1".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_ingress_target(
+                Some("3000--sb-beta.preview.mabox.dev"),
+                "preview.mabox.dev",
+                None,
+                None,
+                None,
+            ),
+            Some(ParsedIngressTarget {
+                sandbox_id: "sb-beta".to_owned(),
+                guest_port: 3000,
+                pool_hint: None,
+            })
+        );
+        assert_eq!(
+            parse_ingress_target(
+                Some("localhost:8443"),
+                "preview.mabox.dev",
+                Some("sb-local"),
+                Some("8080"),
+                Some("default"),
+            ),
+            Some(ParsedIngressTarget {
+                sandbox_id: "sb-local".to_owned(),
+                guest_port: 8080,
+                pool_hint: Some("default".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_ingress_target(
+                Some("0-sb-bad.preview.mabox.dev"),
+                "preview.mabox.dev",
+                None,
+                None,
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn query_token_and_preview_cookie_stripping_preserve_user_params() {
+        let (tok, clean) =
+            extract_and_strip_query_token("/vnc.html?autoconnect=1&mabox_token=v1.abc.def&scale=1");
+        assert_eq!(tok.as_deref(), Some("v1.abc.def"));
+        assert_eq!(clean, "/vnc.html?autoconnect=1&scale=1");
+
+        let stripped = strip_cookie(
+            "session=xyz; mabox_preview=v1.a.b; theme=dark",
+            PREVIEW_COOKIE_NAME,
+        );
+        assert_eq!(stripped.as_deref(), Some("session=xyz; theme=dark"));
+        assert_eq!(
+            strip_cookie("mabox_preview=v1.a.b", PREVIEW_COOKIE_NAME),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn trigger_resume_prefers_in_place_resume_when_assigned_and_restore_when_unassigned() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let mut ops = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0_u8; 4096];
+                let n = sock.read(&mut buf).await.expect("read");
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let json: serde_json::Value = serde_json::from_str(body).expect("cmd json");
+                ops.push(json["op"].as_str().unwrap_or("").to_owned());
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await
+                .expect("write");
+            }
+            ops
+        });
+
+        let resolver = HttpControlRouteResolver::parse(&format!("http://{addr}"), None)
+            .expect("parse resolver");
+        let assigned = SandboxRouteInfo {
+            tenant: "t1".to_owned(),
+            sandbox: "sb-1".to_owned(),
+            pool: "gcp-us".to_owned(),
+            observed: "paused".to_owned(),
+            assigned_node: Some("gcp-us-kvm-1".to_owned()),
+            revision: 6,
+            runtime_generation: 1,
+            fence_token: 1,
+        };
+        resolver
+            .trigger_resume(&assigned)
+            .await
+            .expect("resume assigned");
+
+        let unassigned = SandboxRouteInfo {
+            assigned_node: None,
+            ..assigned
+        };
+        resolver
+            .trigger_resume(&unassigned)
+            .await
+            .expect("restore unassigned");
+
+        let seen_ops = server.await.expect("server join");
+        assert_eq!(seen_ops, vec!["resume".to_owned(), "restore".to_owned()]);
+    }
+}

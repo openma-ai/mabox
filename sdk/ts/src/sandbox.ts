@@ -161,6 +161,37 @@ export interface AutoscalerReconcileReport {
   defrag_restored: number;
 }
 
+export interface IngressRouteView {
+  tenant: string;
+  sandbox: string;
+  pool: string;
+  observed: string;
+  assigned_node: string | null;
+  revision: number;
+  runtime_generation: number;
+  fence_token: number;
+}
+
+export interface PreviewUrlOptions {
+  /** Optional path & query string (default `"/"`). */
+  path?: string;
+  /** Optional TTL in seconds for HMAC-signed preview tokens (10..86400, default 3600). */
+  ttlSecs?: number;
+  /** Optional URL scheme (`"https"`, `"http"`, `"wss"`, `"ws"`, default `"https"`). */
+  scheme?: "https" | "http" | "wss" | "ws";
+  /** Optional tenant override (defaults to client/sandbox tenant). */
+  tenant?: string;
+}
+
+export interface PreviewUrlView {
+  url: string;
+  host: string;
+  pool: string;
+  port: number;
+  token?: string | null;
+  expires_at_unix_s: number;
+}
+
 export interface MaboxClientOptions {
   /** Base URL of `mabox-control-server` (e.g. `http://127.0.0.1:8080`). */
   endpoint: string;
@@ -181,6 +212,8 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   imageRef?: string;
   /** Workload trimming profile name (e.g. `"micro-tool"`, `"coding-agent"`, `"browser-agent"`). */
   profile?: string;
+  /** Cloud-agnostic worker pool isolation name (e.g. `"gcp-us"`, `"hetzner-eu"`, default `"default"`). */
+  pool?: string;
   vcpuCount?: number;
   memoryMib?: number;
   hardTtlMs?: number;
@@ -541,6 +574,40 @@ export class MaboxClient {
     }
     return this.request<AutoscalerReconcileReport>("POST", "/v1/autoscaler/reconcile", payload);
   }
+
+  /** Looks up live pool/node routing metadata for a sandbox (`GET /v1/ingress/route/{id}`). */
+  async getIngressRoute(sandboxId: string): Promise<IngressRouteView> {
+    return this.request<IngressRouteView>(
+      "GET",
+      `/v1/ingress/route/${encodeURIComponent(sandboxId)}`,
+    );
+  }
+
+  /**
+   * Mints a host-isolated subdomain preview URL (and signed HMAC-SHA256 token
+   * when `MABOX_PREVIEW_SIGNING_SECRET` is configured on the control server).
+   */
+  async createPreviewUrl(
+    sandboxId: string,
+    port: number,
+    options?: PreviewUrlOptions,
+  ): Promise<PreviewUrlView> {
+    const payload: Record<string, unknown> = {
+      tenant: options?.tenant ?? this.tenant,
+      sandbox: sandboxId,
+      port,
+    };
+    if (options?.path !== undefined) {
+      payload.path = options.path;
+    }
+    if (options?.ttlSecs !== undefined) {
+      payload.ttl_secs = options.ttlSecs;
+    }
+    if (options?.scheme !== undefined) {
+      payload.scheme = options.scheme;
+    }
+    return this.request<PreviewUrlView>("POST", "/v1/sandboxes/preview-url", payload);
+  }
 }
 
 /**
@@ -645,12 +712,13 @@ export class Sandbox {
     const sandboxId = options.sandboxId ?? randomId("sb");
     const timeoutMs = options.readyTimeoutMs ?? 30_000;
     const queueIfUnavailable = Boolean(options.queueIfUnavailable);
-    const nodeId = queueIfUnavailable
+    const nodeId = queueIfUnavailable || options.pool
       ? (options.nodeId ?? "auto")
       : (options.nodeId ??
         (await client.selectHealthyNode(options.vcpuCount ?? 1, options.memoryMib ?? 256)));
     const policy = buildPolicyWire({
       profile: options.profile,
+      pool: options.pool,
       network: options.network,
       secrets: options.secrets,
       mounts: options.mounts,
@@ -662,6 +730,7 @@ export class Sandbox {
       tenant: client.tenant,
       sandbox: sandboxId,
       ...(options.profile ? { profile: options.profile } : {}),
+      ...(options.pool ? { pool: options.pool } : {}),
       spec: {
         image_ref: options.imageRef ?? "/rootfs.ext4",
         vcpu_count: options.vcpuCount ?? 1,
@@ -955,6 +1024,31 @@ export class Sandbox {
   async audit(): Promise<AuditEventView[]> {
     const all = await this.client.auditEvents();
     return all.filter((event) => event.sandbox === this.id && event.tenant === this.tenant);
+  }
+
+  /**
+   * Mints a host-isolated preview URL for a guest TCP/HTTP/WebSocket port
+   * routed through `mabox-edge-proxy` -> Firecracker `vsock:1026`.
+   */
+  async getPreviewUrl(port: number, options?: PreviewUrlOptions): Promise<PreviewUrlView> {
+    return this.client.createPreviewUrl(this.id, port, {
+      ...options,
+      tenant: options?.tenant ?? this.tenant,
+    });
+  }
+
+  /**
+   * Convenience helper returning a host-isolated preview URL for a browser
+   * desktop stream (noVNC / KasmVNC, default guest port `6080`, path `"/vnc.html"`).
+   */
+  async getVncUrl(
+    options?: PreviewUrlOptions & { port?: number },
+  ): Promise<PreviewUrlView> {
+    const port = options?.port ?? 6080;
+    return this.getPreviewUrl(port, {
+      path: "/vnc.html",
+      ...options,
+    });
   }
 
   async destroy(timeoutMs = 30_000): Promise<void> {

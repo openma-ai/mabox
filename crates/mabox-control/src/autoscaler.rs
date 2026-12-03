@@ -94,6 +94,10 @@ pub struct AutoscalerPolicy {
     /// Host physical memory usage watermark (`0..=100`) triggering pressure-based rebalance.
     #[serde(default = "default_max_host_memory_used_pct")]
     pub max_host_memory_used_pct: u8,
+    /// Optional worker pool filter (`None` reconciles all pools; `Some("gcp-us-central1")`
+    /// restricts demand, capacity, rebalance, and scale-down strictly to that pool).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 impl Default for AutoscalerPolicy {
@@ -111,6 +115,7 @@ impl Default for AutoscalerPolicy {
             scale_up_on_overcommit: true,
             enable_rebalance: true,
             max_host_memory_used_pct: DEFAULT_MAX_HOST_MEMORY_USED_PCT,
+            pool: None,
         }
     }
 }
@@ -246,17 +251,26 @@ impl AutoscalerState {
         instances: &[CloudWorkerInstance],
         now_unix_ms: u64,
     ) -> AutoscalerDecision {
-        let capacities = control_state.node_capacities();
+        let target_pool = policy.pool.as_deref().map(crate::normalize_pool_id);
+        let capacities: Vec<NodeCapacityView> = control_state
+            .node_capacities()
+            .into_iter()
+            .filter(|node| target_pool.is_none_or(|p| node.pool == p))
+            .collect();
         let node_map: HashMap<&str, &NodeCapacityView> = capacities
             .iter()
             .map(|node| (node.id.as_str(), node))
             .collect();
 
-        // Pending unassigned sandboxes awaiting node placement.
+        // Pending unassigned sandboxes awaiting node placement (filtered to target pool).
         let pending_sandboxes: Vec<(u32, u64)> = control_state
             .sandboxes
             .iter()
-            .filter(|sb| sb.observed == SandboxStateWire::Creating && sb.assigned_node.is_none())
+            .filter(|sb| {
+                sb.observed == SandboxStateWire::Creating
+                    && sb.assigned_node.is_none()
+                    && target_pool.is_none_or(|p| sb.pool_id() == p)
+            })
             .map(|sb| (u32::from(sb.spec.vcpu_count), u64::from(sb.spec.memory_mib)))
             .collect();
         let pending_count = pending_sandboxes.len();
@@ -845,6 +859,7 @@ impl AutoscalerPolicy {
                 .ok()
                 .and_then(|v| v.trim().parse::<u8>().ok())
                 .unwrap_or(defaults.max_host_memory_used_pct),
+            pool: env_non_empty(&["MABOX_AUTOSCALER_POOL"]),
         }
     }
 }
@@ -910,6 +925,14 @@ impl GceWorkerConfig {
         }
         if let Some(profiles) = env_non_empty(&["MABOX_GCE_PROFILES_JSON"]) {
             metadata.insert("mabox-profiles-json".to_owned(), profiles);
+        }
+        if let Some(pool) = env_non_empty(&["MABOX_GCE_NODE_POOL", "MABOX_AUTOSCALER_POOL"]) {
+            metadata.insert("mabox-node-pool".to_owned(), pool);
+        }
+        if let Some(edge_addrs) =
+            env_non_empty(&["MABOX_GCE_EDGE_TUNNEL_ADDRS", "MABOX_EDGE_TUNNEL_ADDRS"])
+        {
+            metadata.insert("mabox-edge-tunnel-addrs".to_owned(), edge_addrs);
         }
 
         Self {
@@ -1444,6 +1467,137 @@ impl CloudWorkerDriver for GceWorkerDriver {
     }
 }
 
+/// Fixed bare-metal / Hetzner / on-premises worker pool driver.
+///
+/// Never provisions or deletes machines; reports a fixed set of known physical
+/// hosts so static pools participate seamlessly in mild overcommit sponge
+/// monitoring, idle-first rebalance, and defragmentation alongside cloud pools.
+#[derive(Clone, Debug, Default)]
+pub struct StaticPoolDriver {
+    instances: Vec<CloudWorkerInstance>,
+}
+
+impl StaticPoolDriver {
+    /// Creates a static driver backed by pre-provisioned physical hosts.
+    #[must_use]
+    pub fn new(host_names: Vec<String>, zone: &str, machine_type: &str) -> Self {
+        let instances = host_names
+            .into_iter()
+            .map(|name| CloudWorkerInstance {
+                name,
+                zone: zone.to_owned(),
+                machine_type: machine_type.to_owned(),
+                spot: false,
+                created_unix_ms: 0,
+            })
+            .collect();
+        Self { instances }
+    }
+}
+
+impl CloudWorkerDriver for StaticPoolDriver {
+    fn list_instances(&self) -> Result<Vec<CloudWorkerInstance>, String> {
+        Ok(self.instances.clone())
+    }
+
+    fn create_instance(&self, name: &str) -> Result<CloudWorkerInstance, String> {
+        Err(format!(
+            "static bare-metal pool does not auto-provision VM {name:?}"
+        ))
+    }
+
+    fn delete_instance(&self, name: &str) -> Result<(), String> {
+        Err(format!(
+            "static bare-metal pool does not auto-terminate host {name:?}"
+        ))
+    }
+}
+
+/// Entry registered inside [`MultiPoolAutoscaler`] for one co-located cloud/region pool.
+pub struct PoolAutoscalerEntry {
+    pub policy: AutoscalerPolicy,
+    pub state: AutoscalerState,
+    pub driver: Box<dyn CloudWorkerDriver>,
+}
+
+/// Multi-cloud / multi-pool autoscaler coordinator routing each worker pool
+/// (`gcp-us-central1`, `hetzner-eu`, etc.) to its own policy and [`CloudWorkerDriver`].
+#[derive(Default)]
+pub struct MultiPoolAutoscaler {
+    pools: BTreeMap<String, PoolAutoscalerEntry>,
+}
+
+impl MultiPoolAutoscaler {
+    /// Creates an empty multi-pool coordinator.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a pool with its policy and cloud driver (automatically scoping `policy.pool`).
+    pub fn register_pool(
+        &mut self,
+        pool: impl Into<String>,
+        mut policy: AutoscalerPolicy,
+        driver: Box<dyn CloudWorkerDriver>,
+    ) {
+        let pool_id = crate::normalize_pool_id(&pool.into()).to_owned();
+        policy.pool = Some(pool_id.clone());
+        self.pools.insert(
+            pool_id,
+            PoolAutoscalerEntry {
+                policy,
+                state: AutoscalerState::new(),
+                driver,
+            },
+        );
+    }
+
+    /// Evaluates one registered pool against `control_state`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pool is not registered or its driver fails to list instances.
+    pub fn reconcile_pool(
+        &mut self,
+        pool: &str,
+        control_state: &ControlState,
+        now_unix_ms: u64,
+    ) -> Result<AutoscalerDecision, String> {
+        let pool_id = crate::normalize_pool_id(pool);
+        let entry = self
+            .pools
+            .get_mut(pool_id)
+            .ok_or_else(|| format!("autoscaler pool {pool_id:?} is not registered"))?;
+        let instances = entry.driver.list_instances()?;
+        Ok(entry
+            .state
+            .reconcile(&entry.policy, control_state, &instances, now_unix_ms))
+    }
+
+    /// Evaluates every registered pool independently and returns per-pool decisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any pool driver fails to list instances.
+    pub fn reconcile_all(
+        &mut self,
+        control_state: &ControlState,
+        now_unix_ms: u64,
+    ) -> Result<BTreeMap<String, AutoscalerDecision>, String> {
+        let mut out = BTreeMap::new();
+        for (pool_id, entry) in &mut self.pools {
+            let instances = entry.driver.list_instances()?;
+            let decision =
+                entry
+                    .state
+                    .reconcile(&entry.policy, control_state, &instances, now_unix_ms);
+            out.insert(pool_id.clone(), decision);
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1552,6 +1706,7 @@ mod tests {
                     physical_memory_mib: 8_192,
                     host_memory_used_pct: 52,
                     preempting: false,
+                    ..NodeHeartbeatMetrics::default()
                 },
                 1_000,
             )
@@ -1620,6 +1775,7 @@ mod tests {
                     physical_memory_mib: 16_384,
                     host_memory_used_pct: 12,
                     preempting: false,
+                    ..NodeHeartbeatMetrics::default()
                 },
                 3_000,
             )

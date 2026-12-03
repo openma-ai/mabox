@@ -139,6 +139,15 @@ spec:
               value: "REPLACE_ME_MABOX_BUCKET"
             - name: MABOX_GCE_ARTIFACTS_GCS_PREFIX
               value: "gs://REPLACE_ME_MABOX_BUCKET/artifacts/v0.1.0"
+            # Multi-pool isolation & Active-Active edge ingress proxy configuration:
+            - name: MABOX_PREVIEW_DOMAIN
+              value: "mabox.dev"
+            - name: MABOX_GCE_POOL
+              value: "default"
+            # Comma-separated pool-local edge tunnel endpoints dialed outbound by every worker
+            # for zero-SPOF Active-Active HA (e.g. "edge-a.internal:9443,edge-b.internal:9443"):
+            - name: MABOX_GCE_EDGE_TUNNEL_ADDRS
+              value: ""
             - name: MABOX_DATABASE_DSN
               valueFrom:
                 secretKeyRef:
@@ -154,6 +163,12 @@ spec:
                 secretKeyRef:
                   name: mabox-node-registration-token
                   key: latest
+            # Uncomment to enable signed HMAC-SHA256 preview URLs (`POST /v1/sandboxes/preview-url`):
+            # - name: MABOX_PREVIEW_SIGNING_SECRET
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: mabox-preview-signing-secret
+            #       key: latest
           startupProbe:
             httpGet:
               path: /readyz

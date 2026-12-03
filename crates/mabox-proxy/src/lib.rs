@@ -1,5 +1,10 @@
 //! Zero-lock `vsock`/TCP egress allowlist, TLS MITM placeholder secret
-//! injection proxy, and TCP-to-Firecracker-`vsock` ingress forwarder.
+//! injection proxy, TCP-to-Firecracker-`vsock` ingress forwarder, multiplexed
+//! worker reverse tunnels, and pool-local edge ingress proxy.
+
+pub mod edge_proxy;
+pub mod ingress_tunnel;
+pub mod preview_token;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -2778,7 +2783,7 @@ async fn handle_ingress_connection(
 }
 
 #[cfg(unix)]
-async fn perform_vsock_connect_handshake(
+pub(crate) async fn perform_vsock_connect_handshake(
     vsock_stream: &mut UnixStream,
     vsock_port: u32,
     target_guest_port: Option<u16>,

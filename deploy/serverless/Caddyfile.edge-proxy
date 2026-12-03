@@ -1,0 +1,27 @@
+# Wildcard TLS front-door for `mabox-edge-proxy` (HTTP/1.1 + WebSocket + noVNC/KasmVNC + PTY).
+#
+# Provides automatic Let's Encrypt wildcard certificates via DNS-01 (Cloudflare example below)
+# and streams HTTP/WebSocket/SSE/VNC directly to the local `mabox-edge-proxy` process with
+# zero buffering and strict per-subdomain Same-Origin isolation.
+#
+# Usage:
+#   export CLOUDFLARE_API_TOKEN="..."
+#   caddy run --config deploy/serverless/Caddyfile.edge-proxy
+
+{
+	# Preserve raw Host header and avoid buffering streaming responses (VNC / PTY / SSE).
+	auto_https disable_redirects
+}
+
+*.mabox.dev, *.gcp-us.mabox.dev, *.hetzner-eu.mabox.dev {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+
+	reverse_proxy 127.0.0.1:8080 {
+		flush_interval -1
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+		header_up X-Forwarded-For {http.request.remote.host}
+	}
+}

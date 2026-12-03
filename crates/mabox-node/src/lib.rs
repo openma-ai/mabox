@@ -1731,6 +1731,15 @@ impl FirecrackerRuntime {
         .map_err(FirecrackerRuntimeError::Proxy)
     }
 
+    /// Returns the host-side Firecracker `vsock` Unix domain socket path for a
+    /// currently running sandbox, if present.
+    #[must_use]
+    pub fn sandbox_vsock_path(&self, id: &SandboxId) -> Option<PathBuf> {
+        self.sandboxes
+            .contains_key(id)
+            .then(|| self.sandbox_dir(id).join("guest.vsock"))
+    }
+
     /// Reads a file from a running sandbox via the native binary guest-agent
     /// filesystem protocol (without spawning a shell).
     ///

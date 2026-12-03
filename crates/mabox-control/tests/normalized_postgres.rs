@@ -124,6 +124,7 @@ fn spec_with_leases(hard_ms: Option<u64>, lease_ms: Option<u64>) -> SandboxSpec 
 fn rich_policy(autopause_enabled: bool, idle_ttl_ms: u64, grace_period_ms: u64) -> SandboxPolicy {
     SandboxPolicy {
         profile: None,
+        pool: mabox_control::DEFAULT_POOL_ID.into(),
         autopause: AutopausePolicy {
             enabled: autopause_enabled,
             idle_ttl_ms,
@@ -1129,6 +1130,7 @@ fn normalized_store_wave7_metrics_rebalance_claim_and_ha_autoscaler_lease() {
             physical_memory_mib: 8_192,
             host_memory_used_pct: 42,
             preempting: false,
+            ..mabox_control::NodeHeartbeatMetrics::default()
         },
         2_000,
     ))
@@ -1181,6 +1183,139 @@ fn normalized_store_wave7_metrics_rebalance_claim_and_ha_autoscaler_lease() {
         )
         .expect("rebalance");
     assert_eq!(rebal.planned.len(), 0);
+
+    reset_tables(&dsn);
+}
+
+#[test]
+#[ignore = "requires MABOX_DATABASE_URL pointing to a live PostgreSQL instance"]
+#[allow(clippy::too_many_lines)]
+fn normalized_postgres_wave8_multi_pool_isolation_active_ingress_and_route_lookup() {
+    let schema = TestSchema::new("wave8");
+    let dsn = schema.dsn().to_owned();
+    reset_tables(&dsn);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let store = NormalizedPostgresStore::new(dsn.clone());
+
+    let us_node = NodeId::new("pg-us-1").expect("us");
+    let eu_node = NodeId::new("pg-eu-1").expect("eu");
+    rt.block_on(store.heartbeat_with_metrics_async(
+        &us_node,
+        mabox_control::NodeHeartbeatMetrics {
+            capacity_cpu: 4,
+            capacity_memory_mib: 8_192,
+            physical_cpu: 4,
+            physical_memory_mib: 8_192,
+            host_memory_used_pct: 20,
+            preempting: false,
+            pool: "gcp-us".to_owned(),
+            active_ingress_sandboxes: vec!["pg-sb-vnc".to_owned()],
+        },
+        1_000,
+    ))
+    .expect("hb us");
+    rt.block_on(store.heartbeat_with_metrics_async(
+        &eu_node,
+        mabox_control::NodeHeartbeatMetrics {
+            capacity_cpu: 4,
+            capacity_memory_mib: 8_192,
+            physical_cpu: 4,
+            physical_memory_mib: 8_192,
+            host_memory_used_pct: 10,
+            preempting: false,
+            pool: "hetzner-eu".to_owned(),
+            active_ingress_sandboxes: Vec::new(),
+        },
+        1_000,
+    ))
+    .expect("hb eu");
+
+    let mut us_policy = rich_policy(true, 5_000, 1_000);
+    us_policy.pool = "gcp-us".to_owned();
+
+    let vnc_key = SandboxKey::new("t-w8", SandboxId::new("pg-sb-vnc").unwrap()).unwrap();
+    let idle_key = SandboxKey::new("t-w8", SandboxId::new("pg-sb-idle").unwrap()).unwrap();
+    for (idx, key) in [&vnc_key, &idle_key].into_iter().enumerate() {
+        rt.block_on(store.create_with_policy_async(
+            &CreateRequest {
+                key: key.clone(),
+                spec: spec_with_leases(None, None),
+                idempotency_key: IdempotencyKey::new(format!("pg-w8-cr-{idx}")).unwrap(),
+                now_unix_ms: 1_000,
+            },
+            &us_policy,
+        ))
+        .expect("create");
+    }
+
+    // 1) 1-RTT SQL cross-pool assignment onto hetzner-eu must fail closed!
+    let cross_err = rt
+        .block_on(store.assign_node_async(
+            &vnc_key,
+            &eu_node,
+            1,
+            &IdempotencyKey::new("pg-bad-cross").unwrap(),
+        ))
+        .expect_err("cross-pool assign must fail closed");
+    assert!(matches!(cross_err, ControlError::InvalidNodeState(_)));
+
+    // 2) Assign both sandboxes onto same-pool pg-us-1 and bring them Running.
+    for (idx, (key, name)) in [(&vnc_key, "pg-sb-vnc"), (&idle_key, "pg-sb-idle")]
+        .into_iter()
+        .enumerate()
+    {
+        let cmd = rt
+            .block_on(store.assign_node_async(
+                key,
+                &us_node,
+                1,
+                &IdempotencyKey::new(format!("pg-good-{idx}")).unwrap(),
+            ))
+            .expect("assign us");
+        rt.block_on(store.apply_node_event_at_async(
+            key,
+            &mabox_control::NodeEvent {
+                operation_id: cmd.operation_id,
+                sandbox: name.to_owned(),
+                generation: cmd.generation,
+                fence_token: cmd.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+            1_500,
+        ))
+        .expect("running");
+    }
+
+    // 3) find_sandbox_by_id_async returns exact pool + node metadata for mabox-edge-proxy.
+    let route = rt
+        .block_on(store.find_sandbox_by_id_async("pg-sb-vnc"))
+        .expect("find route")
+        .expect("some route");
+    assert_eq!(route.pool_id(), "gcp-us");
+    assert_eq!(route.assigned_node.as_deref(), Some("pg-us-1"));
+
+    // 4) Active ingress stream protects `pg-sb-vnc` from autopause while `pg-sb-idle` pauses!
+    let autopaused = rt
+        .block_on(store.reconcile_autopause_async(20_000))
+        .expect("reconcile autopause");
+    assert_eq!(autopaused.len(), 1);
+    assert_eq!(autopaused[0].sandbox.key.sandbox.as_str(), "pg-sb-idle");
+
+    // Verify `pool` and `active_ingress_sandboxes` survive full state reload!
+    let loaded = rt.block_on(store.load_async()).expect("load");
+    let us_cap = loaded
+        .node_capacities()
+        .into_iter()
+        .find(|n| n.id == "pg-us-1")
+        .expect("us cap");
+    assert_eq!(us_cap.pool, "gcp-us");
+    assert_eq!(us_cap.active_ingress_count, 1);
 
     reset_tables(&dsn);
 }

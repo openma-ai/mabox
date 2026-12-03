@@ -70,6 +70,7 @@ export interface SandboxPolicyWire {
   secrets?: SecretBindingWire[];
   vaults?: VaultRefWire[];
   mounts?: MountSpecWire[];
+  labels?: Record<string, string>;
 }
 
 export interface SecretConfig {
@@ -282,6 +283,7 @@ export function buildPolicyWire(input: {
   secrets?: Record<string, SecretConfig>;
   mounts?: Record<string, MountConfig>;
   autopause?: { enabled: boolean; idleTtlMs: number; gracePeriodMs?: number };
+  labels?: Record<string, string>;
 }): SandboxPolicyWire {
   const policy: SandboxPolicyWire = {};
   if (input.profile) {
@@ -321,6 +323,9 @@ export function buildPolicyWire(input: {
       write_mode: cfg.writeMode,
       ...(cfg.hidePaths.length > 0 ? { hide_paths: [...cfg.hidePaths] } : {}),
     }));
+  }
+  if (input.labels && Object.keys(input.labels).length > 0) {
+    policy.labels = { ...input.labels };
   }
   return policy;
 }

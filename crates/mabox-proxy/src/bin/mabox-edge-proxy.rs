@@ -5,17 +5,142 @@
 //! `mabox-node-agent` hosts and routing public wildcard HTTP/1.1, WebSocket,
 //! KasmVNC/noVNC, PTY, and `CONNECT` TCP streams (`MABOX_EDGE_PUBLIC_ADDR`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
+use std::fmt::Write as _;
+use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_proxy::edge_proxy::{
     EdgeProxyConfig, EdgeProxyHandle, EdgeRegistrationConfig, HttpControlRouteResolver,
 };
 use mabox_proxy::preview_token::DEFAULT_POOL_ID;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::registry::LookupSpan;
+
+#[derive(Default)]
+struct EdgeLogVisitor {
+    fields: BTreeMap<String, serde_json::Value>,
+}
+
+impl Visit for EdgeLogVisitor {
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.fields
+            .insert(field.name().to_owned(), serde_json::Value::from(value));
+    }
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.fields
+            .insert(field.name().to_owned(), serde_json::Value::from(value));
+    }
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.fields
+            .insert(field.name().to_owned(), serde_json::Value::from(value));
+    }
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.fields.insert(
+            field.name().to_owned(),
+            serde_json::Value::String(value.to_owned()),
+        );
+    }
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.fields.insert(
+            field.name().to_owned(),
+            serde_json::Value::String(format!("{value:?}")),
+        );
+    }
+}
+
+struct EdgeLogLayer {
+    json: bool,
+    max_level: Level,
+}
+
+impl<S> Layer<S> for EdgeLogLayer
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let meta = event.metadata();
+        if *meta.level() > self.max_level {
+            return;
+        }
+        let mut visitor = EdgeLogVisitor::default();
+        event.record(&mut visitor);
+        let message = visitor
+            .fields
+            .remove("message")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let line = if self.json {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ts_unix_ms".to_owned(), serde_json::Value::from(ts_ms));
+            obj.insert(
+                "level".to_owned(),
+                serde_json::Value::String(meta.level().to_string()),
+            );
+            obj.insert(
+                "service".to_owned(),
+                serde_json::Value::String("mabox-edge-proxy".to_owned()),
+            );
+            obj.insert(
+                "target".to_owned(),
+                serde_json::Value::String(meta.target().to_owned()),
+            );
+            obj.insert("message".to_owned(), serde_json::Value::String(message));
+            for (k, v) in visitor.fields {
+                obj.insert(k, v);
+            }
+            serde_json::to_string(&serde_json::Value::Object(obj)).unwrap_or_default()
+        } else {
+            let mut out = format!(
+                "{} [mabox-edge-proxy] {}: {message}",
+                meta.level(),
+                meta.target()
+            );
+            for (k, v) in visitor.fields {
+                match v {
+                    serde_json::Value::String(s) => {
+                        let _ = write!(out, " {k}={s}");
+                    }
+                    other => {
+                        let _ = write!(out, " {k}={other}");
+                    }
+                }
+            }
+            out
+        };
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "{line}");
+    }
+}
+
+fn init_edge_tracing() {
+    let json = env_non_empty("MABOX_LOG_FORMAT")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "json" | "ndjson"));
+    let max_level = match env_non_empty("MABOX_LOG")
+        .or_else(|| env_non_empty("RUST_LOG"))
+        .unwrap_or_else(|| "info".to_owned())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "error" => Level::ERROR,
+        "warn" | "warning" => Level::WARN,
+        "debug" => Level::DEBUG,
+        "trace" => Level::TRACE,
+        _ => Level::INFO,
+    };
+    let sub = tracing_subscriber::registry().with(EdgeLogLayer { json, max_level });
+    let _ = tracing::subscriber::set_global_default(sub);
+}
 
 fn env_non_empty(name: &str) -> Option<String> {
     env::var(name)
@@ -41,13 +166,14 @@ fn env_port_set(name: &str) -> HashSet<u16> {
 
 #[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
+    init_edge_tracing();
     let public_addr: SocketAddr = match env_non_empty("MABOX_EDGE_PUBLIC_ADDR")
         .unwrap_or_else(|| "0.0.0.0:8443".to_owned())
         .parse()
     {
         Ok(addr) => addr,
         Err(err) => {
-            eprintln!("invalid MABOX_EDGE_PUBLIC_ADDR: {err}");
+            tracing::error!(error = %err, "invalid MABOX_EDGE_PUBLIC_ADDR");
             return ExitCode::FAILURE;
         }
     };
@@ -57,7 +183,7 @@ fn main() -> ExitCode {
     {
         Ok(addr) => addr,
         Err(err) => {
-            eprintln!("invalid MABOX_EDGE_TUNNEL_ADDR: {err}");
+            tracing::error!(error = %err, "invalid MABOX_EDGE_TUNNEL_ADDR");
             return ExitCode::FAILURE;
         }
     };
@@ -69,7 +195,7 @@ fn main() -> ExitCode {
         match HttpControlRouteResolver::parse(&control_endpoint, control_api_token.clone()) {
             Ok(r) => Arc::new(r),
             Err(err) => {
-                eprintln!("invalid MABOX_CONTROL_ENDPOINT: {err}");
+                tracing::error!(error = %err, "invalid MABOX_CONTROL_ENDPOINT");
                 return ExitCode::FAILURE;
             }
         };
@@ -123,7 +249,7 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("failed to build tokio runtime: {err}");
+            tracing::error!(error = %err, "failed to build tokio runtime");
             return ExitCode::FAILURE;
         }
     };
@@ -133,16 +259,16 @@ fn main() -> ExitCode {
             match EdgeProxyHandle::bind(public_addr, tunnel_addr, config.clone(), resolver).await {
                 Ok(h) => h,
                 Err(err) => {
-                    eprintln!("failed to start mabox-edge-proxy: {err}");
+                    tracing::error!(error = %err, "failed to start mabox-edge-proxy");
                     return ExitCode::FAILURE;
                 }
             };
-        eprintln!(
-            "mabox-edge-proxy ready pool={} public={} tunnel={} domain={}",
-            config.pool,
-            handle.public_addr(),
-            handle.tunnel_addr(),
-            config.preview_domain
+        tracing::info!(
+            pool = %config.pool,
+            public = %handle.public_addr(),
+            tunnel = %handle.tunnel_addr(),
+            domain = %config.preview_domain,
+            "mabox-edge-proxy ready"
         );
         // Wait indefinitely until process signal terminates the daemon.
         loop {

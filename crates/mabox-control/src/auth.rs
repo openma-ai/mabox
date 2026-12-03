@@ -661,6 +661,7 @@ pub fn authorize_route(
     }
     // Cluster/worker/admin routes are strictly forbidden to non-admin API roles.
     let is_admin_only = route_path == "/v1/state"
+        || route_path == "/metrics"
         || route_path == "/v1/nodes"
         || route_path == "/v1/schedule"
         || route_path == "/v1/node/poll"

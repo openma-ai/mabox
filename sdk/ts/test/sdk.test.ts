@@ -1999,3 +1999,208 @@ test("Issue #10 live streaming exec, ExecProcess.signal/cancel/kill, direct cont
     await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
   }
 });
+
+test("Issue #11 sandbox labels and paginated listSandboxes / listOperations", async () => {
+  const seenUrls: string[] = [];
+  const createBodies: Array<Record<string, unknown>> = [];
+
+  const allSandboxes = [
+    {
+      tenant: "acme",
+      sandbox: "sb-1",
+      image_ref: "/rootfs.ext4",
+      desired: "Running",
+      observed: "Running",
+      runtime_generation: 1,
+      fence_token: 1,
+      assigned_node: "kvm-1",
+      checkpoint: null,
+      revision: 2,
+      last_activity_unix_ms: 1000,
+      lease: { expires_at_unix_ms: 9000, hard_deadline_unix_ms: 99000, renewal_window_ms: 30000 },
+      policy: { labels: { env: "prod", team: "infra" } },
+    },
+    {
+      tenant: "acme",
+      sandbox: "sb-2",
+      image_ref: "/rootfs.ext4",
+      desired: "Running",
+      observed: "Running",
+      runtime_generation: 1,
+      fence_token: 1,
+      assigned_node: "kvm-1",
+      checkpoint: null,
+      revision: 2,
+      last_activity_unix_ms: 2000,
+      lease: { expires_at_unix_ms: 9000, hard_deadline_unix_ms: 99000, renewal_window_ms: 30000 },
+      policy: { labels: { env: "prod", team: "infra" } },
+    },
+  ];
+  const allOps = [
+    {
+      id: "op-1",
+      kind: "Exec",
+      tenant: "acme",
+      sandbox: "sb-1",
+      phase: "Succeeded",
+      generation: 1,
+      fence_token: 1,
+      error: null,
+    },
+    {
+      id: "op-2",
+      kind: "Exec",
+      tenant: "acme",
+      sandbox: "sb-1",
+      phase: "Succeeded",
+      generation: 1,
+      fence_token: 1,
+      error: null,
+    },
+  ];
+
+  const server = createServer(async (req, res) => {
+    const method = req.method ?? "GET";
+    const fullUrl = req.url ?? "/";
+    const parsedUrl = new URL(fullUrl, "http://127.0.0.1");
+    seenUrls.push(`${method} ${fullUrl}`);
+
+    if (method === "GET" && parsedUrl.pathname === "/v1/nodes") {
+      sendJson(res, 200, {
+        nodes: [{ id: "kvm-1", available_cpu: 8, available_memory_mib: 8192, schedulable: true }],
+      });
+      return;
+    }
+    if (method === "GET" && parsedUrl.pathname === "/v1/sandboxes") {
+      const limit = Number(parsedUrl.searchParams.get("limit") ?? "50");
+      const cursor = parsedUrl.searchParams.get("cursor");
+      const start = cursor === "cur-sb-1" ? 1 : 0;
+      const slice = allSandboxes.slice(start, start + limit);
+      const nextCursor = start + limit < allSandboxes.length ? "cur-sb-1" : null;
+      sendJson(res, 200, { sandboxes: slice, next_cursor: nextCursor });
+      return;
+    }
+    if (method === "GET" && parsedUrl.pathname === "/v1/operations") {
+      const limit = Number(parsedUrl.searchParams.get("limit") ?? "50");
+      const cursor = parsedUrl.searchParams.get("cursor");
+      const start = cursor === "cur-op-1" ? 1 : 0;
+      const slice = allOps.slice(start, start + limit);
+      const nextCursor = start + limit < allOps.length ? "cur-op-1" : null;
+      sendJson(res, 200, { operations: slice, next_cursor: nextCursor });
+      return;
+    }
+    if (
+      method === "GET" &&
+      (parsedUrl.pathname.startsWith("/v1/operation/") ||
+        parsedUrl.pathname.startsWith("/v1/operations/"))
+    ) {
+      sendJson(res, 200, { operation: { phase: "Succeeded", error: null } });
+      return;
+    }
+    if (method === "POST" && parsedUrl.pathname === "/v1/command") {
+      const body = await readJson(req);
+      if (body.op === "create") {
+        createBodies.push(body);
+        sendJson(res, 200, {
+          operation_id: "op-create-lbl",
+          replayed: false,
+          sandbox: allSandboxes[0],
+        });
+        return;
+      }
+      if (body.op === "get") {
+        sendJson(res, 200, allSandboxes[0]);
+        return;
+      }
+      if (body.op === "destroy") {
+        allSandboxes[0]!.observed = "Stopped";
+        allSandboxes[0]!.desired = "Stopped";
+      }
+      sendJson(res, 200, { operation_id: "op-cmd", replayed: false, sandbox: allSandboxes[0] });
+      return;
+    }
+    sendJson(res, 404, { error: "not found" });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  const endpoint = `http://127.0.0.1:${address.port}`;
+
+  try {
+    const wire = buildPolicyWire({ labels: { env: "prod", team: "infra" } });
+    assert.deepEqual(wire.labels, { env: "prod", team: "infra" });
+
+    await using sb = await Sandbox.create({
+      endpoint,
+      token: "test-token",
+      tenant: "acme",
+      sandboxId: "sb-1",
+      labels: { env: "prod", team: "infra" },
+    });
+    assert.deepEqual(sb.policy.labels, { env: "prod", team: "infra" });
+    assert.deepEqual(createBodies[0]?.labels, { env: "prod", team: "infra" });
+
+    const client = new MaboxClient({ endpoint, token: "test-token", tenant: "acme" });
+    const page1 = await client.listSandboxes({
+      tenant: "acme",
+      status: "running",
+      node: "kvm-1",
+      labels: { env: "prod", team: "infra" },
+      limit: 1,
+    });
+    assert.equal(page1.sandboxes.length, 1);
+    assert.equal(page1.sandboxes[0]?.sandbox, "sb-1");
+    assert.equal(page1.next_cursor, "cur-sb-1");
+
+    const page2 = await client.listSandboxes({
+      tenant: "acme",
+      status: "running",
+      node: "kvm-1",
+      labels: { env: "prod", team: "infra" },
+      limit: 1,
+      cursor: page1.next_cursor ?? undefined,
+    });
+    assert.equal(page2.sandboxes.length, 1);
+    assert.equal(page2.sandboxes[0]?.sandbox, "sb-2");
+    assert.equal(page2.next_cursor, null);
+
+    assert.ok(
+      seenUrls.some(
+        (u) =>
+          u.startsWith("GET /v1/sandboxes?") &&
+          u.includes("status=running") &&
+          u.includes("node=kvm-1") &&
+          u.includes("label=env%3Dprod") &&
+          u.includes("label=team%3Dinfra") &&
+          u.includes("limit=1"),
+      ),
+      `unexpected sandbox list URLs: ${seenUrls.join(", ")}`,
+    );
+
+    const ops1 = await client.listOperations({
+      tenant: "acme",
+      sandbox: "sb-1",
+      kind: "exec",
+      phase: "succeeded",
+      limit: 1,
+    });
+    assert.equal(ops1.operations.length, 1);
+    assert.equal(ops1.operations[0]?.id, "op-1");
+    assert.equal(ops1.next_cursor, "cur-op-1");
+
+    const ops2 = await client.listOperations({
+      tenant: "acme",
+      sandbox: "sb-1",
+      kind: "exec",
+      phase: "succeeded",
+      limit: 1,
+      cursor: ops1.next_cursor ?? undefined,
+    });
+    assert.equal(ops2.operations.length, 1);
+    assert.equal(ops2.operations[0]?.id, "op-2");
+    assert.equal(ops2.next_cursor, null);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+  }
+});

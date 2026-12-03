@@ -29,7 +29,8 @@ use mabox_node::{
     OvercommitConfig, RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot,
     ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
     detect_host_memory, detect_local_host_memory_mib, probe_host_runtime_report,
-    probe_lazy_memory_capabilities, require_firecracker_host, run_sharded_worker,
+    probe_lazy_memory_capabilities, reattach_sharded_sandboxes, require_firecracker_host,
+    run_sharded_worker,
 };
 #[cfg(test)]
 use mabox_node::{CheckpointRef, RuntimeControl};
@@ -91,7 +92,9 @@ fn install_shutdown_signal_handler() {
                     }
                     (None, None) => return,
                 }
-                eprintln!("mabox-node-agent received shutdown signal; draining active sandboxes");
+                tracing::info!(
+                    "mabox-node-agent received shutdown signal; draining active sandboxes"
+                );
                 request_shutdown();
             });
         });
@@ -101,6 +104,7 @@ fn install_shutdown_signal_handler() {
 fn install_shutdown_signal_handler() {}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    mabox_control::observability::init_tracing("mabox-node-agent");
     mabox_node::install_default_crypto_provider();
     let command = env::args().nth(1).unwrap_or_else(|| "preflight".to_owned());
     match command.as_str() {
@@ -366,6 +370,7 @@ impl ControlTransport for HttpControlTransport {
             preempting: request.preempting,
             active_ingress_sandboxes: request.active_ingress_sandboxes,
             cached_artifacts: request.cached_artifacts,
+            reattached_sandboxes: request.reattached_sandboxes,
         };
         let mut guard = self.poll_client.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -797,7 +802,12 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         explicit_capacity_memory_mib,
         true,
     )?;
-    let _ = first_runtime.cleanup_orphans()?;
+    let reattach_enabled = env::var("MABOX_REATTACH_ON_RESTART").map_or(true, |raw| {
+        !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    });
 
     let default_shards = if backend_kind == RuntimeBackendKind::InMemory {
         1
@@ -838,6 +848,54 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             mabox_node::NodeAgent::new(rt),
         ))));
     }
+    let node_metrics = Arc::new(mabox_node::NodeMetrics::new());
+    let _metrics_server_handle = if let Some(raw_addr) = env::var("MABOX_NODE_METRICS_ADDR")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
+        let addr: SocketAddr = raw_addr.parse().map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid MABOX_NODE_METRICS_ADDR {raw_addr:?}: {err}"),
+            )
+        })?;
+        let handle = mabox_node::start_node_metrics_server(
+            addr,
+            node_id.clone(),
+            node_pool.clone(),
+            Arc::clone(&node_metrics),
+        )?;
+        tracing::info!(
+            address = %handle.local_addr(),
+            node_id = %node_id,
+            pool = %node_pool,
+            "mabox-node-agent metrics server listening"
+        );
+        Some(handle)
+    } else {
+        None
+    };
+
+    let reattached_sandboxes = if reattach_enabled {
+        let report = reattach_sharded_sandboxes(&shard_vec, Some(ingress_registry.as_ref()))?;
+        node_metrics.record_reattach(report.reattached.len(), report.failed.len());
+        if !report.reattached.is_empty() || !report.failed.is_empty() {
+            tracing::info!(
+                reattached = report.reattached.len(),
+                failed = report.failed.len(),
+                "mabox-node-agent startup reattach complete"
+            );
+        }
+        report.reattached_ids().into_iter().collect()
+    } else {
+        let _ = shard_vec[0]
+            .blocking_lock()
+            .agent()
+            .runtime()
+            .cleanup_orphans()?;
+        Vec::new()
+    };
     let shards = Arc::new(shard_vec);
 
     let preemption_probe = Arc::new(StdMutex::new(PreemptionProbe::from_env()));
@@ -879,6 +937,9 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         preemption_checker: Some(preemption_checker),
         ingress_registry: Some(ingress_registry),
         on_edge_tunnel_addrs: Some(on_edge_tunnel_addrs),
+        reattached_sandboxes,
+        preserve_on_shutdown: reattach_enabled,
+        metrics: Some(node_metrics),
     };
 
     install_shutdown_signal_handler();
@@ -904,9 +965,11 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(mut pool) = tunnel_pool.lock() {
         pool.shutdown();
     }
-    eprintln!(
-        "mabox-node-agent shutdown drain completed checkpointed={} destroyed={} failed={}",
-        report.checkpointed, report.destroyed, report.failed
+    tracing::info!(
+        checkpointed = report.checkpointed,
+        destroyed = report.destroyed,
+        failed = report.failed,
+        "mabox-node-agent shutdown drain completed"
     );
     Ok(())
 }
@@ -1286,6 +1349,8 @@ struct NodePollRequest {
     active_ingress_sandboxes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cached_artifacts: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reattached_sandboxes: Vec<String>,
 }
 
 fn parse_edge_tunnel_addrs(addrs_csv: Option<&str>, single_addr: Option<&str>) -> Vec<String> {
@@ -3162,6 +3227,7 @@ MemAvailable:   12000000 kB
             preempting: false,
             active_ingress_sandboxes: Vec::new(),
             cached_artifacts: Vec::new(),
+            reattached_sandboxes: Vec::new(),
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
@@ -3389,6 +3455,7 @@ MemAvailable:   12000000 kB
             preempting: false,
             active_ingress_sandboxes: vec!["sb-vnc".to_owned()],
             cached_artifacts: vec!["cp:tmpl-py-v1/golden-v1".to_owned()],
+            reattached_sandboxes: Vec::new(),
         };
         let encoded = serde_json::to_value(&req).expect("serialize poll");
         assert_eq!(encoded["pool"], "gcp-us");

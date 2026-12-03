@@ -15,7 +15,7 @@
 //! - [`ControlStoreRepository`]: bounded MPSC actor adapter for any synchronous
 //!   [`ControlStore`] (`FileStore`, JSONB `PostgresStore`, `MemoryStore`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -29,12 +29,13 @@ use crate::{
     ControlState, ControlStore, CreateRequest, DefragConfig, DefragExecutionReport, DesiredState,
     ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LsmDurability, LsmStore,
     NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
-    NodeExecDispatch, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeTemplateBuildDispatch,
-    NodeVolumeDeleteDispatch, NormalizedPostgresStore, OperationKind, OperationRef, PersistedEdge,
-    PersistedExecResult, PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig,
-    RebalanceExecutionReport, SandboxKey, SandboxPolicy, SandboxRecord, SchedulerStrategy,
-    SqliteDurability, SqliteStore, StoreError, TemplateBuildEvent, TemplateRecord,
-    VolumeAttachment, VolumeRecord, VolumeSyncEvent,
+    NodeExecDispatch, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeRestartReconcileReport,
+    NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, NormalizedPostgresStore, OperationKind,
+    OperationListFilter, OperationListPage, OperationRef, PersistedEdge, PersistedExecResult,
+    PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport,
+    SandboxKey, SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord,
+    SchedulerStrategy, SqliteDurability, SqliteStore, StoreError, TemplateBuildEvent,
+    TemplateRecord, VolumeAttachment, VolumeRecord, VolumeSyncEvent,
 };
 
 const LEGACY_REPO_CHANNEL_CAPACITY: usize = 1024;
@@ -218,6 +219,26 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         &'a self,
         node: &'a NodeId,
     ) -> RepoFuture<'a, Result<u64, ControlError>>;
+
+    /// Selectively reconciles a restarted node while preserving live sandboxes
+    /// listed in `preserved_sandboxes`.
+    fn reconcile_node_restart_preserving<'a>(
+        &'a self,
+        node: &'a NodeId,
+        preserved_sandboxes: &'a HashSet<String>,
+    ) -> RepoFuture<'a, Result<NodeRestartReconcileReport, ControlError>>;
+
+    /// Paginated, filtered sandbox listing (`GET /v1/sandboxes`).
+    fn list_sandboxes_page<'a>(
+        &'a self,
+        filter: &'a SandboxListFilter,
+    ) -> RepoFuture<'a, Result<SandboxListPage, ControlError>>;
+
+    /// Paginated newest-first operation listing (`GET /v1/operations`).
+    fn list_operations_page<'a>(
+        &'a self,
+        filter: &'a OperationListFilter,
+    ) -> RepoFuture<'a, Result<OperationListPage, ControlError>>;
 
     /// Reconciles idle sandboxes eligible for autopause.
     fn reconcile_autopause(
@@ -708,6 +729,28 @@ impl ControlRepository for NormalizedPostgresStore {
         node: &'a NodeId,
     ) -> RepoFuture<'a, Result<u64, ControlError>> {
         Box::pin(self.reconcile_node_restart_async(node))
+    }
+
+    fn reconcile_node_restart_preserving<'a>(
+        &'a self,
+        node: &'a NodeId,
+        preserved_sandboxes: &'a HashSet<String>,
+    ) -> RepoFuture<'a, Result<NodeRestartReconcileReport, ControlError>> {
+        Box::pin(self.reconcile_node_restart_preserving_async(node, preserved_sandboxes))
+    }
+
+    fn list_sandboxes_page<'a>(
+        &'a self,
+        filter: &'a SandboxListFilter,
+    ) -> RepoFuture<'a, Result<SandboxListPage, ControlError>> {
+        Box::pin(self.list_sandboxes_page_async(filter))
+    }
+
+    fn list_operations_page<'a>(
+        &'a self,
+        filter: &'a OperationListFilter,
+    ) -> RepoFuture<'a, Result<OperationListPage, ControlError>> {
+        Box::pin(self.list_operations_page_async(filter))
     }
 
     fn reconcile_autopause(
@@ -1415,6 +1458,37 @@ impl ControlRepository for LsmStore {
         Box::pin(run_embedded_write(false, move || {
             store.reconcile_node_restart(&node)
         }))
+    }
+
+    fn reconcile_node_restart_preserving<'a>(
+        &'a self,
+        node: &'a NodeId,
+        preserved_sandboxes: &'a HashSet<String>,
+    ) -> RepoFuture<'a, Result<NodeRestartReconcileReport, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.reconcile_node_restart_preserving(node, preserved_sandboxes);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        let preserved = preserved_sandboxes.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.reconcile_node_restart_preserving(&node, &preserved)
+        }))
+    }
+
+    fn list_sandboxes_page<'a>(
+        &'a self,
+        filter: &'a SandboxListFilter,
+    ) -> RepoFuture<'a, Result<SandboxListPage, ControlError>> {
+        Box::pin(std::future::ready(self.list_sandboxes_page(filter)))
+    }
+
+    fn list_operations_page<'a>(
+        &'a self,
+        filter: &'a OperationListFilter,
+    ) -> RepoFuture<'a, Result<OperationListPage, ControlError>> {
+        Box::pin(std::future::ready(self.list_operations_page(filter)))
     }
 
     fn reconcile_autopause(
@@ -2355,6 +2429,37 @@ impl ControlRepository for SqliteStore {
         }))
     }
 
+    fn reconcile_node_restart_preserving<'a>(
+        &'a self,
+        node: &'a NodeId,
+        preserved_sandboxes: &'a HashSet<String>,
+    ) -> RepoFuture<'a, Result<NodeRestartReconcileReport, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.reconcile_node_restart_preserving(node, preserved_sandboxes);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        let preserved = preserved_sandboxes.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.reconcile_node_restart_preserving(&node, &preserved)
+        }))
+    }
+
+    fn list_sandboxes_page<'a>(
+        &'a self,
+        filter: &'a SandboxListFilter,
+    ) -> RepoFuture<'a, Result<SandboxListPage, ControlError>> {
+        Box::pin(std::future::ready(self.list_sandboxes_page(filter)))
+    }
+
+    fn list_operations_page<'a>(
+        &'a self,
+        filter: &'a OperationListFilter,
+    ) -> RepoFuture<'a, Result<OperationListPage, ControlError>> {
+        Box::pin(std::future::ready(self.list_operations_page(filter)))
+    }
+
     fn reconcile_autopause(
         &self,
         now_unix_ms: u64,
@@ -3077,6 +3182,19 @@ enum ActorRequest {
         reply: oneshot::Sender<Result<AuditEvent, ControlError>>,
     },
     ReconcileNodeRestart(NodeId, oneshot::Sender<Result<u64, ControlError>>),
+    ReconcileNodeRestartPreserving(
+        NodeId,
+        HashSet<String>,
+        oneshot::Sender<Result<NodeRestartReconcileReport, ControlError>>,
+    ),
+    ListSandboxesPage(
+        Box<SandboxListFilter>,
+        oneshot::Sender<Result<SandboxListPage, ControlError>>,
+    ),
+    ListOperationsPage(
+        Box<OperationListFilter>,
+        oneshot::Sender<Result<OperationListPage, ControlError>>,
+    ),
     ReconcileAutopause(
         u64,
         oneshot::Sender<Result<Vec<OperationRef>, ControlError>>,
@@ -3469,6 +3587,15 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::ReconcileNodeRestart(node, reply) => {
             let _ = reply.send(plane.reconcile_node_restart(&node));
+        }
+        ActorRequest::ReconcileNodeRestartPreserving(node, preserved, reply) => {
+            let _ = reply.send(plane.reconcile_node_restart_preserving(&node, &preserved));
+        }
+        ActorRequest::ListSandboxesPage(filter, reply) => {
+            let _ = reply.send(plane.list_sandboxes_page(&filter));
+        }
+        ActorRequest::ListOperationsPage(filter, reply) => {
+            let _ = reply.send(plane.list_operations_page(&filter));
         }
         ActorRequest::ReconcileAutopause(now, reply) => {
             let _ = reply.send(plane.reconcile_autopause(now));
@@ -3901,6 +4028,34 @@ impl ControlRepository for ControlStoreRepository {
     ) -> RepoFuture<'a, Result<u64, ControlError>> {
         let node = node.clone();
         Box::pin(self.call_ctrl(move |reply| ActorRequest::ReconcileNodeRestart(node, reply)))
+    }
+
+    fn reconcile_node_restart_preserving<'a>(
+        &'a self,
+        node: &'a NodeId,
+        preserved_sandboxes: &'a HashSet<String>,
+    ) -> RepoFuture<'a, Result<NodeRestartReconcileReport, ControlError>> {
+        let node = node.clone();
+        let preserved = preserved_sandboxes.clone();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::ReconcileNodeRestartPreserving(node, preserved, reply)
+        }))
+    }
+
+    fn list_sandboxes_page<'a>(
+        &'a self,
+        filter: &'a SandboxListFilter,
+    ) -> RepoFuture<'a, Result<SandboxListPage, ControlError>> {
+        let filter = Box::new(filter.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListSandboxesPage(filter, reply)))
+    }
+
+    fn list_operations_page<'a>(
+        &'a self,
+        filter: &'a OperationListFilter,
+    ) -> RepoFuture<'a, Result<OperationListPage, ControlError>> {
+        let filter = Box::new(filter.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListOperationsPage(filter, reply)))
     }
 
     fn reconcile_autopause(

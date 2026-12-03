@@ -102,6 +102,7 @@ struct CreateFlags {
     secrets: Vec<SecretBinding>,
     mounts: Vec<MountSpec>,
     shadow_hides: Vec<String>,
+    labels: BTreeMap<String, String>,
 }
 
 impl Default for CreateFlags {
@@ -127,6 +128,7 @@ impl Default for CreateFlags {
             secrets: Vec::new(),
             mounts: Vec::new(),
             shadow_hides: Vec::new(),
+            labels: BTreeMap::new(),
         }
     }
 }
@@ -178,6 +180,7 @@ impl CreateFlags {
             vaults: Vec::new(),
             mounts,
             secrets: self.secrets.clone(),
+            labels: self.labels.clone(),
             ..SandboxPolicy::default()
         };
         policy.ensure_secret_placeholders();
@@ -276,6 +279,10 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
         }
         "ps" | "ls" => {
             cmd_ps(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "ops" | "operations" => {
+            cmd_ops(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "nodes" => {
@@ -2266,39 +2273,353 @@ async fn cmd_destroy(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
     Ok(())
 }
 
-async fn cmd_ps(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
-    consume_common_flags(globals, args)?;
-    let client = globals.client()?;
-    let state: Value = client
-        .get_json("/v1/state")
-        .await
-        .map_err(|e| e.to_string())?;
-    if globals.json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&state["sandboxes"]).map_err(|e| e.to_string())?
-        );
-        return Ok(());
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct PsFlags {
+    status: Option<String>,
+    node: Option<String>,
+    labels: BTreeMap<String, String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+    all_pages: bool,
+    all_tenants: bool,
+}
+
+fn parse_label_kv(raw: &str, flag: &str) -> Result<(String, String), String> {
+    let (k, v) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("invalid {flag} {raw:?}; expected KEY=VALUE"))?;
+    let k = k.trim();
+    if k.is_empty() {
+        return Err(format!(
+            "invalid {flag} {raw:?}; label key must not be empty"
+        ));
     }
-    println!(
-        "{:<24} {:<12} {:<10} {:<16} {:<6} IMAGE",
-        "SANDBOX", "TENANT", "STATE", "NODE", "REV"
-    );
-    if let Some(list) = state["sandboxes"].as_array() {
-        for sb in list {
-            println!(
-                "{:<24} {:<12} {:<10} {:<16} {:<6} {}",
-                sb["sandbox"].as_str().unwrap_or("-"),
-                sb["tenant"].as_str().unwrap_or("-"),
-                sb["observed"].as_str().unwrap_or("-"),
-                sb["assigned_node"].as_str().unwrap_or("-"),
-                sb["revision"].as_u64().unwrap_or(0),
-                sb["spec"]["image_ref"]
-                    .as_str()
-                    .or_else(|| sb["image_ref"].as_str())
-                    .unwrap_or("-"),
-            );
+    Ok((k.to_owned(), v.to_owned()))
+}
+
+fn parse_ps_flags(globals: &mut GlobalOpts, args: &[String]) -> Result<PsFlags, String> {
+    let mut flags = PsFlags::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--status" | "--state" => flags.status = Some(take_value(args, &mut i, "--status")?),
+            "--node" => flags.node = Some(take_value(args, &mut i, "--node")?),
+            "--label" | "-l" => {
+                let raw = take_value(args, &mut i, "--label")?;
+                let (k, v) = parse_label_kv(&raw, "--label")?;
+                flags.labels.insert(k, v);
+            }
+            "--limit" => {
+                let raw = take_value(args, &mut i, "--limit")?;
+                flags.limit = Some(
+                    raw.parse::<usize>()
+                        .map_err(|e| format!("invalid --limit: {e}"))?,
+                );
+            }
+            "--cursor" => flags.cursor = Some(take_value(args, &mut i, "--cursor")?),
+            "--all" => {
+                flags.all_pages = true;
+                i += 1;
+            }
+            "--all-tenants" => {
+                flags.all_tenants = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument {other:?} for `mabox ps`; supported: --status, --node, --label K=V, --limit, --cursor, --all, --all-tenants"
+                ));
+            }
         }
+    }
+    Ok(flags)
+}
+
+fn build_sandboxes_query(globals: &GlobalOpts, flags: &PsFlags, cursor: Option<&str>) -> String {
+    let mut params = Vec::new();
+    if !flags.all_tenants {
+        params.push(format!(
+            "tenant={}",
+            percent_encode_query_value(&globals.tenant)
+        ));
+    }
+    if let Some(status) = &flags.status {
+        params.push(format!("status={}", percent_encode_query_value(status)));
+    }
+    if let Some(node) = &flags.node {
+        params.push(format!("node={}", percent_encode_query_value(node)));
+    }
+    for (k, v) in &flags.labels {
+        let kv = format!("{k}={v}");
+        params.push(format!("label={}", percent_encode_query_value(&kv)));
+    }
+    if let Some(limit) = flags.limit {
+        params.push(format!("limit={limit}"));
+    }
+    if let Some(c) = cursor {
+        params.push(format!("cursor={}", percent_encode_query_value(c)));
+    }
+    if params.is_empty() {
+        "/v1/sandboxes".to_owned()
+    } else {
+        format!("/v1/sandboxes?{}", params.join("&"))
+    }
+}
+
+fn format_labels_compact(sb: &Value) -> String {
+    let Some(obj) = sb["policy"]["labels"].as_object() else {
+        return "-".to_owned();
+    };
+    if obj.is_empty() {
+        return "-".to_owned();
+    }
+    obj.iter()
+        .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn cmd_ps(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let flags = parse_ps_flags(globals, args)?;
+    let client = globals.client()?;
+
+    let mut all_sandboxes: Vec<Value> = Vec::new();
+    let mut cursor = flags.cursor.clone();
+    let next_cursor: Option<String>;
+
+    loop {
+        let path = build_sandboxes_query(globals, &flags, cursor.as_deref());
+        match client.get_json::<Value>(&path).await {
+            Ok(page) => {
+                if let Some(items) = page["sandboxes"].as_array() {
+                    all_sandboxes.extend(items.iter().cloned());
+                }
+                let page_next = page["next_cursor"].as_str().map(str::to_owned);
+                if flags.all_pages
+                    && let Some(next) = page_next
+                {
+                    cursor = Some(next);
+                    continue;
+                }
+                if globals.json_output {
+                    if flags.all_pages {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "sandboxes": all_sandboxes,
+                                "next_cursor": Value::Null,
+                            }))
+                            .map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&page).map_err(|e| e.to_string())?
+                        );
+                    }
+                    return Ok(());
+                }
+                next_cursor = page_next;
+                break;
+            }
+            Err(err) if err.to_string().contains("404") || err.to_string().contains("405") => {
+                // Graceful fallback for older control servers without `GET /v1/sandboxes`.
+                let state: Value = client
+                    .get_json("/v1/state")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if globals.json_output {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&state["sandboxes"])
+                            .map_err(|e| e.to_string())?
+                    );
+                    return Ok(());
+                }
+                if let Some(list) = state["sandboxes"].as_array() {
+                    all_sandboxes.extend(list.iter().cloned());
+                }
+                next_cursor = None;
+                break;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+
+    println!(
+        "{:<24} {:<12} {:<10} {:<16} {:<6} {:<24} LABELS",
+        "SANDBOX", "TENANT", "STATE", "NODE", "REV", "IMAGE"
+    );
+    for sb in &all_sandboxes {
+        println!(
+            "{:<24} {:<12} {:<10} {:<16} {:<6} {:<24} {}",
+            sb["sandbox"].as_str().unwrap_or("-"),
+            sb["tenant"].as_str().unwrap_or("-"),
+            sb["observed"].as_str().unwrap_or("-"),
+            sb["assigned_node"].as_str().unwrap_or("-"),
+            sb["revision"].as_u64().unwrap_or(0),
+            sb["spec"]["image_ref"]
+                .as_str()
+                .or_else(|| sb["image_ref"].as_str())
+                .unwrap_or("-"),
+            format_labels_compact(sb),
+        );
+    }
+    if let Some(next) = next_cursor {
+        eprintln!("(more results available; re-run with `--cursor {next}` or `--all`)");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct OpsFlags {
+    sandbox: Option<String>,
+    kind: Option<String>,
+    phase: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+    all_pages: bool,
+    all_tenants: bool,
+}
+
+fn parse_ops_flags(globals: &mut GlobalOpts, args: &[String]) -> Result<OpsFlags, String> {
+    let mut flags = OpsFlags::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--sandbox" => flags.sandbox = Some(take_value(args, &mut i, "--sandbox")?),
+            "--kind" => flags.kind = Some(take_value(args, &mut i, "--kind")?),
+            "--phase" => flags.phase = Some(take_value(args, &mut i, "--phase")?),
+            "--limit" => {
+                let raw = take_value(args, &mut i, "--limit")?;
+                flags.limit = Some(
+                    raw.parse::<usize>()
+                        .map_err(|e| format!("invalid --limit: {e}"))?,
+                );
+            }
+            "--cursor" => flags.cursor = Some(take_value(args, &mut i, "--cursor")?),
+            "--all" => {
+                flags.all_pages = true;
+                i += 1;
+            }
+            "--all-tenants" => {
+                flags.all_tenants = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument {other:?} for `mabox ops`; supported: --sandbox, --kind, --phase, --limit, --cursor, --all, --all-tenants"
+                ));
+            }
+        }
+    }
+    Ok(flags)
+}
+
+fn build_operations_query(globals: &GlobalOpts, flags: &OpsFlags, cursor: Option<&str>) -> String {
+    let mut params = Vec::new();
+    if !flags.all_tenants {
+        params.push(format!(
+            "tenant={}",
+            percent_encode_query_value(&globals.tenant)
+        ));
+    }
+    if let Some(sandbox) = &flags.sandbox {
+        params.push(format!("sandbox={}", percent_encode_query_value(sandbox)));
+    }
+    if let Some(kind) = &flags.kind {
+        params.push(format!("kind={}", percent_encode_query_value(kind)));
+    }
+    if let Some(phase) = &flags.phase {
+        params.push(format!("phase={}", percent_encode_query_value(phase)));
+    }
+    if let Some(limit) = flags.limit {
+        params.push(format!("limit={limit}"));
+    }
+    if let Some(c) = cursor {
+        params.push(format!("cursor={}", percent_encode_query_value(c)));
+    }
+    if params.is_empty() {
+        "/v1/operations".to_owned()
+    } else {
+        format!("/v1/operations?{}", params.join("&"))
+    }
+}
+
+async fn cmd_ops(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let flags = parse_ops_flags(globals, args)?;
+    let client = globals.client()?;
+
+    let mut all_ops: Vec<Value> = Vec::new();
+    let mut cursor = flags.cursor.clone();
+    let next_cursor: Option<String>;
+
+    loop {
+        let path = build_operations_query(globals, &flags, cursor.as_deref());
+        let page: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+        if let Some(items) = page["operations"].as_array() {
+            all_ops.extend(items.iter().cloned());
+        }
+        let page_next = page["next_cursor"].as_str().map(str::to_owned);
+        if flags.all_pages
+            && let Some(next) = page_next
+        {
+            cursor = Some(next);
+            continue;
+        }
+        if globals.json_output {
+            if flags.all_pages {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "operations": all_ops,
+                        "next_cursor": Value::Null,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&page).map_err(|e| e.to_string())?
+                );
+            }
+            return Ok(());
+        }
+        next_cursor = page_next;
+        break;
+    }
+
+    println!(
+        "{:<24} {:<12} {:<20} {:<12} {:<10} ERROR",
+        "OPERATION", "TENANT", "SANDBOX", "KIND", "PHASE"
+    );
+    for op in &all_ops {
+        println!(
+            "{:<24} {:<12} {:<20} {:<12} {:<10} {}",
+            op["id"].as_str().unwrap_or("-"),
+            op["tenant"].as_str().unwrap_or("-"),
+            op["sandbox"].as_str().unwrap_or("-"),
+            op["kind"].as_str().unwrap_or("-"),
+            op["phase"].as_str().unwrap_or("-"),
+            op["error"].as_str().unwrap_or("-"),
+        );
+    }
+    if let Some(next) = next_cursor {
+        eprintln!("(more results available; re-run with `--cursor {next}` or `--all`)");
     }
     Ok(())
 }
@@ -3212,6 +3533,11 @@ fn parse_create_flags(
                 let raw = take_value(args, &mut i, "--secret")?;
                 flags.secrets.push(parse_secret_flag(&raw)?);
             }
+            "--label" | "-l" => {
+                let raw = take_value(args, &mut i, "--label")?;
+                let (k, v) = parse_label_kv(&raw, "--label")?;
+                flags.labels.insert(k, v);
+            }
             "--mount" => {
                 let raw = take_value(args, &mut i, "--mount")?;
                 let idx = flags.mounts.len();
@@ -3452,6 +3778,9 @@ async fn create_and_start_sandbox(
     }
     if let Some(template) = &flags.template {
         create_body["template"] = json!(template);
+    }
+    if !flags.labels.is_empty() {
+        create_body["labels"] = json!(flags.labels);
     }
 
     let created: Value = client
@@ -4033,7 +4362,7 @@ LOCAL SERVER & DIAGNOSTICS
   dev               Start single-process local sandbox server (cloud-identical HTTP API + SQLite/LocalFS CoW)
 
 SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
-  create | up       Create, assign, and wait for a sandbox to become Running
+  create | up       Create, assign, and wait for a sandbox (`--label K=V`, `--template`, `--profile`)
   run               Run one command in an ephemeral sandbox (`--stream`) and destroy it on exit
   exec              Execute a command in a running sandbox (`--stream`, `--detach`)
   kill              Send a POSIX signal to an active exec operation (`--signal SIGTERM|SIGINT|SIGKILL|...`)
@@ -4047,7 +4376,8 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   key               Create, list, and revoke scoped multi-tenant API keys (`key create|ls|rm`)
   quotas            Inspect live tenant quota usage and configured ceilings
   rm | destroy      Destroy a sandbox
-  ps | ls           List sandboxes
+  ps | ls           List sandboxes with pagination & filters (`--status`, `--node`, `--label K=V`, `--limit`, `--cursor`, `--all`)
+  ops | operations  List paginated operations (`--sandbox`, `--kind`, `--phase`, `--limit`, `--cursor`, `--all`)
   nodes             List worker nodes and available capacity
   profiles          List workload trimming profiles
   template          Build, list, inspect, and remove dynamic OCI templates (`template build|ls|inspect|rm`)
@@ -4735,5 +5065,87 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_parses_labels_ps_filters_and_ops_flags() {
+        let mut globals = GlobalOpts {
+            endpoint: "http://127.0.0.1:8080".to_owned(),
+            token: None,
+            tenant: "acme".to_owned(),
+            json_output: false,
+        };
+        let (create_flags, _) = parse_create_flags(
+            &mut globals,
+            &[
+                "--label".to_owned(),
+                "env=prod".to_owned(),
+                "-l".to_owned(),
+                "team=infra".to_owned(),
+            ],
+            false,
+        )
+        .expect("parse create labels");
+        assert_eq!(
+            create_flags.labels.get("env").map(String::as_str),
+            Some("prod")
+        );
+        assert_eq!(
+            create_flags.labels.get("team").map(String::as_str),
+            Some("infra")
+        );
+        let policy = create_flags.build_policy();
+        assert_eq!(policy.labels.get("env").map(String::as_str), Some("prod"));
+
+        let ps_flags = parse_ps_flags(
+            &mut globals,
+            &[
+                "--status".to_owned(),
+                "running".to_owned(),
+                "--node".to_owned(),
+                "kvm-1".to_owned(),
+                "--label".to_owned(),
+                "env=prod".to_owned(),
+                "--limit".to_owned(),
+                "25".to_owned(),
+                "--cursor".to_owned(),
+                "cur-1".to_owned(),
+            ],
+        )
+        .expect("parse ps flags");
+        assert_eq!(ps_flags.status.as_deref(), Some("running"));
+        assert_eq!(ps_flags.node.as_deref(), Some("kvm-1"));
+        assert_eq!(ps_flags.limit, Some(25));
+        let ps_query = build_sandboxes_query(&globals, &ps_flags, ps_flags.cursor.as_deref());
+        assert!(ps_query.starts_with("/v1/sandboxes?"));
+        assert!(ps_query.contains("tenant=acme"));
+        assert!(ps_query.contains("status=running"));
+        assert!(ps_query.contains("node=kvm-1"));
+        assert!(ps_query.contains("label=env%3Dprod"));
+        assert!(ps_query.contains("limit=25"));
+        assert!(ps_query.contains("cursor=cur-1"));
+
+        let ops_flags = parse_ops_flags(
+            &mut globals,
+            &[
+                "--sandbox".to_owned(),
+                "sb-9".to_owned(),
+                "--kind".to_owned(),
+                "exec".to_owned(),
+                "--phase".to_owned(),
+                "succeeded".to_owned(),
+                "--limit".to_owned(),
+                "10".to_owned(),
+                "--all".to_owned(),
+            ],
+        )
+        .expect("parse ops flags");
+        assert!(ops_flags.all_pages);
+        let ops_query = build_operations_query(&globals, &ops_flags, None);
+        assert!(ops_query.starts_with("/v1/operations?"));
+        assert!(ops_query.contains("sandbox=sb-9"));
+        assert!(ops_query.contains("kind=exec"));
+        assert!(ops_query.contains("phase=succeeded"));
+        assert!(ops_query.contains("limit=10"));
     }
 }

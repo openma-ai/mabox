@@ -315,6 +315,15 @@ impl TapSlotAllocator {
         }
     }
 
+    /// Reserves an already-live slot during worker reattach so future
+    /// allocations never collide with a reattached sandbox's `/30` subnet.
+    pub fn reserve_slot(&mut self, slot: u32) -> bool {
+        if slot == 0 || slot > self.max_slots {
+            return false;
+        }
+        self.in_use.insert(slot)
+    }
+
     /// Allocates the next available `/30` point-to-point guest link.
     ///
     /// # Errors

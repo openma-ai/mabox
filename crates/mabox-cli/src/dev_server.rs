@@ -201,6 +201,7 @@ impl ControlTransport for DirectControlTransport {
                 pool: request.pool,
                 active_ingress_sandboxes: request.active_ingress_sandboxes,
                 cached_artifacts: request.cached_artifacts,
+                reattached_sandboxes: request.reattached_sandboxes,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -487,6 +488,9 @@ pub async fn start_dev_server(
         preemption_checker: None,
         ingress_registry: None,
         on_edge_tunnel_addrs: None,
+        reattached_sandboxes: Vec::new(),
+        preserve_on_shutdown: false,
+        metrics: None,
     };
     let (advertised_cpu, advertised_memory_mib) =
         compute_worker_advertised_capacity(&worker_config, detect_local_host_memory_info());

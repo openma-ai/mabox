@@ -5285,3 +5285,84 @@ fn oracle_16_async_volume_sync_and_physical_core_pinning() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn local_single_layer_restore_uses_readonly_file_fastpath_even_with_uffd_enabled() {
+    let root = unique_temp_dir("local-file-fastpath");
+    let fake_fc = write_fake_firecracker(&root);
+    let kernel = root.join("vmlinux");
+    let rootfs = root.join("rootfs.ext4");
+    fs::write(&kernel, b"kernel").expect("write kernel");
+    fs::write(&rootfs, vec![0x5A_u8; 32 * 1024]).expect("write rootfs");
+
+    let mut config = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, root.join("state"));
+    // Even with UFFD lazy memory enabled, a local single-layer (0 incremental layers)
+    // snapshot must bypass userspace UFFD and use Firecracker's zero-copy read-only
+    // File (`O_RDONLY + MAP_PRIVATE`) backend for zero userspace page-fault overhead.
+    config.uffd_lazy_memory = true;
+    let mut runtime = FirecrackerRuntime::new(config);
+
+    let base_blob = runtime.storage().put_file(&rootfs).expect("import base");
+    let seed = runtime
+        .storage()
+        .create_writable_layer("parent-fp", &base_blob.digest)
+        .expect("seed writable");
+    let vmstate = root.join("parent.vmstate");
+    let mem = root.join("parent.mem");
+    fs::write(&vmstate, b"vmstate-fastpath").expect("write vmstate");
+    fs::write(&mem, vec![0x3C_u8; 8 * PAGE]).expect("write mem");
+    runtime
+        .storage()
+        .commit_checkpoint(
+            "parent-fp",
+            "cp-fastpath",
+            &base_blob.digest,
+            &seed.path,
+            &vmstate,
+            &mem,
+        )
+        .expect("commit full checkpoint");
+    runtime.storage().unpin_owner("parent-fp").expect("unpin");
+
+    let child_id = SandboxId::new("child-fp").expect("valid id");
+    let child_dir = root.join("state/sandboxes/child-fp");
+    let (srv, rx) = spawn_mock_fc_server(
+        child_dir.join("firecracker.sock"),
+        child_dir.join("firecracker.pid"),
+        "PATCH /vm ",
+    );
+    runtime
+        .restore_from(&child_id, "parent-fp", &CheckpointRef::new("cp-fastpath"))
+        .expect("fork child-fp");
+    srv.join().expect("server exit");
+    let load_req = &rx.recv().expect("fc reqs")[0].1;
+
+    assert_eq!(
+        load_req["mem_backend"]["backend_type"].as_str(),
+        Some("File"),
+        "local 0-layer restore should use File (MAP_PRIVATE) fast path, got {load_req}"
+    );
+    let backend_path = PathBuf::from(
+        load_req["mem_backend"]["backend_path"]
+            .as_str()
+            .expect("backend_path"),
+    );
+    assert!(
+        backend_path.starts_with(runtime.storage().root().join("objects")),
+        "backend_path must point to pinned immutable CAS object, got {}",
+        backend_path.display()
+    );
+    let snapshot_path = PathBuf::from(load_req["snapshot_path"].as_str().expect("snapshot_path"));
+    assert!(
+        snapshot_path.starts_with(runtime.storage().root().join("objects")),
+        "snapshot_path must point to pinned immutable CAS object, got {}",
+        snapshot_path.display()
+    );
+    assert!(
+        runtime.uffd_stats(&child_id).is_none(),
+        "no userspace UFFD server should spawn for local single-layer snapshot"
+    );
+
+    runtime.destroy(&child_id).expect("destroy child-fp");
+    let _ = fs::remove_dir_all(&root);
+}

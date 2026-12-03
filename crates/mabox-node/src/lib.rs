@@ -1256,7 +1256,8 @@ impl FirecrackerRuntimeConfig {
             firecracker_bin: firecracker_bin.into(),
             kernel_image: kernel_image.into(),
             state_dir: state_dir.into(),
-            boot_args: "console=ttyS0 reboot=k panic=1 pci=off".to_owned(),
+            boot_args: "reboot=k panic=1 pci=off quiet loglevel=0 8250.nr_uarts=0 i8042.noaux"
+                .to_owned(),
             startup_timeout: Duration::from_secs(5),
             incremental_snapshots: false,
             evict_on_pause: false,
@@ -4449,9 +4450,24 @@ impl RuntimeControl for FirecrackerRuntime {
             );
         }
 
+        // Local single-layer full memory snapshots (`memory_layers.is_empty()` and
+        // already present in local CAS) bypass userspace `UffdMemoryServer` and
+        // fall straight through to `resolve_prepared_full_memory_readonly`
+        // (`MemoryBackendType::File`, `O_RDONLY + MAP_PRIVATE`). The Linux kernel
+        // already performs lazy demand paging in-kernel with zero userspace fault
+        // overhead and shares read-only page-cache frames across concurrent forks.
+        // Reserve `UffdMemoryServer` for checkpoints that actually need it:
+        // multi-layer incremental memory merges or remote lazy Range-GET fetches.
+        let needs_uffd = remaining_prepared.as_ref().is_some_and(|prepared_ref| {
+            !prepared_ref.manifest.memory_layers.is_empty()
+                || !self
+                    .storage
+                    .has_local_object(&prepared_ref.manifest.memory.digest)
+        });
         if let Some(prepared_ref) = remaining_prepared.as_ref()
             && settings.prefer_uffd
             && mabox_uffd::is_supported()
+            && needs_uffd
         {
             let view = match self
                 .storage

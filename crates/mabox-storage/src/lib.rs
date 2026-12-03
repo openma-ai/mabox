@@ -19,9 +19,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -46,7 +46,7 @@ const PACK_IN_MEMORY_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_MEMORY_DELTA_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 /// Fixed block granularity (4 KiB) used when computing block-level disk deltas.
 pub const DISK_DELTA_BLOCK_BYTES: u32 = 4096;
-const DISK_DELTA_COMPARE_CHUNK_BYTES: usize = 64 * 1024;
+const DISK_DELTA_COMPARE_CHUNK_BYTES: usize = 1024 * 1024;
 /// Default maximum number of incremental memory layers retained on a checkpoint
 /// before automatic compaction flattens them into a fresh base memory blob.
 pub const DEFAULT_MAX_MEMORY_LAYERS: usize = 8;
@@ -89,7 +89,7 @@ fn with_io_buf<T>(operation: impl FnOnce(&mut [u8]) -> T) -> T {
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct VerifiedFingerprint {
     size: u64,
     #[cfg(unix)]
@@ -102,6 +102,21 @@ struct VerifiedFingerprint {
     mtime_nsec: i64,
     #[cfg(not(unix))]
     modified_ns: u128,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct PersistedSourceImport {
+    fingerprint: VerifiedFingerprint,
+    digest: Digest,
+    bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct PersistedVerifiedIndex {
+    #[serde(default)]
+    verified_blobs: BTreeMap<Digest, VerifiedFingerprint>,
+    #[serde(default)]
+    source_imports: BTreeMap<PathBuf, PersistedSourceImport>,
 }
 
 impl VerifiedFingerprint {
@@ -3354,6 +3369,8 @@ pub struct LayerStore {
     layout_ready: Arc<AtomicBool>,
     gc_active: Arc<AtomicBool>,
     verified_cache: Arc<LockFreeMap<Digest, VerifiedFingerprint>>,
+    source_import_cache: Arc<LockFreeMap<PathBuf, PersistedSourceImport>>,
+    verified_persist_lock: Arc<Mutex<()>>,
     default_runtime_compat: Option<RuntimeCompatFingerprint>,
 }
 
@@ -3410,8 +3427,10 @@ impl LayerStore {
     /// Creates a store handle with explicit policy.
     #[must_use]
     pub fn with_config(root: impl Into<PathBuf>, config: LayerStoreConfig) -> Self {
+        let root = root.into();
+        let (verified_cache, source_import_cache) = Self::load_verified_index(&root);
         Self {
-            root: root.into(),
+            root,
             config,
             memory_delta_chunk_bytes: DEFAULT_MEMORY_DELTA_CHUNK_BYTES,
             max_memory_layers: Some(DEFAULT_MAX_MEMORY_LAYERS),
@@ -3423,7 +3442,9 @@ impl LayerStore {
             clone_stats: Arc::new(DiskCloneStats::default()),
             layout_ready: Arc::new(AtomicBool::new(false)),
             gc_active: Arc::new(AtomicBool::new(false)),
-            verified_cache: Arc::new(LockFreeMap::new()),
+            verified_cache: Arc::new(verified_cache),
+            source_import_cache: Arc::new(source_import_cache),
+            verified_persist_lock: Arc::new(Mutex::new(())),
             default_runtime_compat: None,
         }
     }
@@ -3461,8 +3482,10 @@ impl LayerStore {
         config: LayerStoreConfig,
         remote: Arc<dyn ArtifactBackend>,
     ) -> Self {
+        let root = root.into();
+        let (verified_cache, source_import_cache) = Self::load_verified_index(&root);
         Self {
-            root: root.into(),
+            root,
             config,
             memory_delta_chunk_bytes: DEFAULT_MEMORY_DELTA_CHUNK_BYTES,
             max_memory_layers: Some(DEFAULT_MAX_MEMORY_LAYERS),
@@ -3474,7 +3497,9 @@ impl LayerStore {
             clone_stats: Arc::new(DiskCloneStats::default()),
             layout_ready: Arc::new(AtomicBool::new(false)),
             gc_active: Arc::new(AtomicBool::new(false)),
-            verified_cache: Arc::new(LockFreeMap::new()),
+            verified_cache: Arc::new(verified_cache),
+            source_import_cache: Arc::new(source_import_cache),
+            verified_persist_lock: Arc::new(Mutex::new(())),
             default_runtime_compat: None,
         }
     }
@@ -3554,20 +3579,144 @@ impl LayerStore {
         &self.root
     }
 
+    /// Returns `true` when the immutable CAS object for `digest` is already
+    /// materialized in this node's local object directory.
+    #[must_use]
+    pub fn has_local_object(&self, digest: &Digest) -> bool {
+        self.object_path(digest).is_file()
+    }
+
+    fn verified_index_path(root: &Path) -> PathBuf {
+        root.join("verified-cache.json")
+    }
+
+    fn load_verified_index(
+        root: &Path,
+    ) -> (
+        LockFreeMap<Digest, VerifiedFingerprint>,
+        LockFreeMap<PathBuf, PersistedSourceImport>,
+    ) {
+        let verified_map = LockFreeMap::new();
+        let source_map = LockFreeMap::new();
+        let path = Self::verified_index_path(root);
+        let Ok(bytes) = fs::read(&path) else {
+            return (verified_map, source_map);
+        };
+        let Ok(index) = serde_json::from_slice::<PersistedVerifiedIndex>(&bytes) else {
+            return (verified_map, source_map);
+        };
+        {
+            let v_guard = verified_map.pin();
+            for (digest, fp) in index.verified_blobs {
+                v_guard.insert(digest, fp);
+            }
+        }
+        {
+            let s_guard = source_map.pin();
+            for (src_path, entry) in index.source_imports {
+                s_guard.insert(src_path, entry);
+            }
+        }
+        (verified_map, source_map)
+    }
+
+    fn persist_verified_index(&self) {
+        if !self.root.is_dir() {
+            return;
+        }
+        let Ok(_guard) = self.verified_persist_lock.lock() else {
+            return;
+        };
+        let mut verified_blobs = BTreeMap::new();
+        {
+            let guard = self.verified_cache.pin();
+            for (digest, fp) in &guard {
+                verified_blobs.insert(digest.clone(), *fp);
+            }
+        }
+        let mut source_imports = BTreeMap::new();
+        {
+            let guard = self.source_import_cache.pin();
+            for (path, entry) in &guard {
+                source_imports.insert(path.clone(), entry.clone());
+            }
+        }
+        let index = PersistedVerifiedIndex {
+            verified_blobs,
+            source_imports,
+        };
+        let Ok(encoded) = serde_json::to_vec(&index) else {
+            return;
+        };
+        let target = Self::verified_index_path(&self.root);
+        let temp = self.root.join(format!(
+            ".verified-cache-{}-{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        if fs::write(&temp, encoded).is_ok() {
+            if fs::rename(&temp, &target).is_err() {
+                let _ = fs::remove_file(&temp);
+            }
+        } else {
+            let _ = fs::remove_file(&temp);
+        }
+    }
+
     fn record_verified(&self, digest: &Digest, path: &Path, bytes: u64) {
         if bytes >= VERIFIED_CACHE_MIN_BYTES
             && let Ok(metadata) = fs::metadata(path)
             && metadata.len() == bytes
         {
-            self.verified_cache.pin().insert(
-                digest.clone(),
-                VerifiedFingerprint::from_metadata(&metadata),
-            );
+            let fp = VerifiedFingerprint::from_metadata(&metadata);
+            let changed = self.verified_cache.pin().insert(digest.clone(), fp) != Some(&fp);
+            if changed {
+                self.persist_verified_index();
+            }
+        }
+    }
+
+    fn record_source_import(
+        &self,
+        source: &Path,
+        fingerprint: VerifiedFingerprint,
+        digest: &Digest,
+        bytes: u64,
+    ) {
+        if bytes < VERIFIED_CACHE_MIN_BYTES {
+            return;
+        }
+        let key = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+        let entry = PersistedSourceImport {
+            fingerprint,
+            digest: digest.clone(),
+            bytes,
+        };
+        let changed = self.source_import_cache.pin().insert(key, entry.clone()) != Some(&entry);
+        if changed {
+            self.persist_verified_index();
         }
     }
 
     fn invalidate_verified(&self, digest: &Digest) {
-        self.verified_cache.pin().remove(digest);
+        let removed_verified = self.verified_cache.pin().remove(digest).is_some();
+        let mut removed_source = false;
+        {
+            let guard = self.source_import_cache.pin();
+            let stale_keys: Vec<PathBuf> = guard
+                .iter()
+                .filter(|(_, entry)| entry.digest == *digest)
+                .map(|(path, _)| path.clone())
+                .collect();
+            for key in stale_keys {
+                if guard.remove(&key).is_some() {
+                    removed_source = true;
+                }
+            }
+        }
+        if removed_verified || removed_source {
+            self.persist_verified_index();
+        }
     }
 
     /// Imports bytes into the CAS.
@@ -3638,6 +3787,7 @@ impl LayerStore {
         self.put_file_unlocked_with_remote(source, true)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn put_file_unlocked_with_remote(
         &self,
         source: &Path,
@@ -3648,28 +3798,112 @@ impl LayerStore {
             return Err(StorageError::SourceNotRegularFile(source.to_owned()));
         }
         self.ensure_layout()?;
-        let temp = self.temp_path("blob")?;
-        let mut input = File::open(source).map_err(StorageError::Io)?;
-        let mut output = File::create(&temp).map_err(StorageError::Io)?;
-        let (digest, bytes) = with_io_buf(|buffer| {
-            let mut hasher = Sha256::new();
-            let mut bytes = 0_u64;
-            loop {
-                let read = input.read(buffer).map_err(StorageError::Io)?;
-                if read == 0 {
-                    break;
+
+        // Fast path: if this exact source file (by device/inode/size/mtime) was
+        // already imported into our immutable CAS and the CAS object's own
+        // verified fingerprint still matches, skip re-hashing and copying the
+        // entire (potentially multi-GiB sparse) image across daemon restarts.
+        let source_fp = VerifiedFingerprint::from_metadata(&metadata);
+        if metadata.len() >= VERIFIED_CACHE_MIN_BYTES {
+            let source_key = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+            let cached = self.source_import_cache.pin().get(&source_key).cloned();
+            if let Some(entry) = cached
+                && entry.fingerprint == source_fp
+                && entry.bytes == metadata.len()
+            {
+                let object = self.object_path(&entry.digest);
+                if let Ok(obj_meta) = fs::metadata(&object)
+                    && obj_meta.len() == entry.bytes
+                    && self.verified_cache.pin().get(&entry.digest)
+                        == Some(&VerifiedFingerprint::from_metadata(&obj_meta))
+                {
+                    if publish_remote && let Some(remote) = &self.remote {
+                        remote.publish_verified_blob(&entry.digest, &object, entry.bytes)?;
+                    }
+                    if publish_remote || self.remote.is_none() {
+                        self.promote_hot_with_protected(&entry.digest, &[])?;
+                    } else {
+                        self.promote_hot_without_eviction(&entry.digest)?;
+                    }
+                    return Ok(BlobRef {
+                        digest: entry.digest,
+                        bytes: entry.bytes,
+                    });
                 }
-                hasher.update(&buffer[..read]);
-                output
-                    .write_all(&buffer[..read])
-                    .map_err(StorageError::Io)?;
-                bytes = bytes.saturating_add(read as u64);
             }
-            Ok::<_, StorageError>((Digest(hex_encode(&hasher.finalize())), bytes))
-        })?;
-        output.sync_all().map_err(StorageError::Io)?;
+        }
+
+        let temp = self.temp_path("blob")?;
+        // Prefer an O(1) CoW reflink into our private staging path on XFS/APFS/btrfs
+        // so sparse rootfs images keep 100% of their sparse holes and incur zero
+        // disk writes during import. We hash the private reflinked file (`&temp`),
+        // not `source`, so concurrent mutation of `source` cannot poison the CAS.
+        let (digest, bytes, reflinked) = if reflink_copy::reflink(source, &temp).is_ok() {
+            let mut staged = File::open(&temp).map_err(StorageError::Io)?;
+            let (digest, bytes) = with_io_buf(|buffer| {
+                let mut hasher = Sha256::new();
+                let mut bytes = 0_u64;
+                loop {
+                    let read = staged.read(buffer).map_err(StorageError::Io)?;
+                    if read == 0 {
+                        break;
+                    }
+                    hasher.update(&buffer[..read]);
+                    bytes = bytes.saturating_add(read as u64);
+                }
+                Ok::<_, StorageError>((Digest(hex_encode(&hasher.finalize())), bytes))
+            })?;
+            (digest, bytes, true)
+        } else {
+            let mut input = File::open(source).map_err(StorageError::Io)?;
+            let mut output = File::create(&temp).map_err(StorageError::Io)?;
+            let mut trailing_zeros = false;
+            let (digest, bytes) = with_io_buf(|buffer| {
+                let mut hasher = Sha256::new();
+                let mut bytes = 0_u64;
+                loop {
+                    let read = input.read(buffer).map_err(StorageError::Io)?;
+                    if read == 0 {
+                        break;
+                    }
+                    let slice = &buffer[..read];
+                    hasher.update(slice);
+                    if slice.iter().all(|&b| b == 0) {
+                        let skip = i64::try_from(read).map_err(|_| {
+                            StorageError::Backend("sparse seek delta exceeds i64".into())
+                        })?;
+                        output
+                            .seek(SeekFrom::Current(skip))
+                            .map_err(StorageError::Io)?;
+                        trailing_zeros = true;
+                    } else {
+                        output.write_all(slice).map_err(StorageError::Io)?;
+                        trailing_zeros = false;
+                    }
+                    bytes = bytes.saturating_add(read as u64);
+                }
+                Ok::<_, StorageError>((Digest(hex_encode(&hasher.finalize())), bytes))
+            })?;
+            if trailing_zeros {
+                output.set_len(bytes).map_err(StorageError::Io)?;
+            }
+            if !self.object_path(&digest).is_file() {
+                output.sync_all().map_err(StorageError::Io)?;
+            }
+            (digest, bytes, false)
+        };
         let object = self.object_path(&digest);
-        Self::commit_object(&temp, &object)?;
+        if object.is_file() {
+            let _ = fs::remove_file(&temp);
+        } else {
+            if reflinked {
+                // Ensure the reflinked extent metadata is durable before rename.
+                if let Ok(file) = File::open(&temp) {
+                    let _ = file.sync_all();
+                }
+            }
+            Self::commit_object(&temp, &object)?;
+        }
         if publish_remote && let Some(remote) = &self.remote {
             remote.publish_verified_blob(&digest, &object, bytes)?;
         }
@@ -3679,6 +3913,7 @@ impl LayerStore {
             self.promote_hot_without_eviction(&digest)?;
         }
         self.record_verified(&digest, &object, bytes);
+        self.record_source_import(source, source_fp, &digest, bytes);
         Ok(BlobRef { digest, bytes })
     }
 
@@ -4388,9 +4623,14 @@ impl LayerStore {
             });
         }
         if bytes >= VERIFIED_CACHE_MIN_BYTES {
-            self.verified_cache
+            let changed = self
+                .verified_cache
                 .pin()
-                .insert(digest.clone(), fingerprint);
+                .insert(digest.clone(), fingerprint)
+                != Some(&fingerprint);
+            if changed {
+                self.persist_verified_index();
+            }
         }
         Ok((
             BlobRef {
@@ -5775,7 +6015,7 @@ impl LayerStore {
         }
         self.pin_verified_unlocked(target_owner, &pinned)?;
         Ok(PreparedCheckpoint {
-            snapshot_path: self.resolve_unlocked(&manifest.vm_state.digest)?,
+            snapshot_path: self.object_path(&manifest.vm_state.digest),
             writable_rootfs,
             manifest,
             target_owner: target_owner.to_owned(),
@@ -7159,8 +7399,65 @@ struct FileBlockDiff {
     dirty_bytes: u64,
 }
 
-/// Stream-compares `base_file` and `writable_file` in 64 KiB paired chunks at
-/// `block_bytes` granularity, coalescing contiguous changed blocks.
+/// Computes the block-aligned, coalesced union of allocated data extents across
+/// `base_file` and `writable_file` via `SEEK_DATA`/`SEEK_HOLE`.
+///
+/// Any region that is a sparse hole in BOTH files is guaranteed all-zero on both
+/// sides and can be skipped without reading a single byte. Falls back to the
+/// full `[0, total_bytes)` span when the filesystem does not expose sparse ranges.
+fn sparse_union_block_spans(
+    base_file: &File,
+    writable_file: &File,
+    total_bytes: u64,
+    block_bytes: u32,
+) -> Vec<(u64, u64)> {
+    if total_bytes == 0 {
+        return Vec::new();
+    }
+    let Ok(base_ranges) = sparse_ranges(base_file, total_bytes) else {
+        return vec![(0, total_bytes)];
+    };
+    let Ok(writable_ranges) = sparse_ranges(writable_file, total_bytes) else {
+        return vec![(0, total_bytes)];
+    };
+    let block = u64::from(block_bytes.max(1));
+    let mut intervals: Vec<(u64, u64)> =
+        Vec::with_capacity(base_ranges.len().saturating_add(writable_ranges.len()));
+    for (start, len) in base_ranges.into_iter().chain(writable_ranges) {
+        if len == 0 || start >= total_bytes {
+            continue;
+        }
+        let end_raw = start.saturating_add(len).min(total_bytes);
+        let aligned_start = (start / block) * block;
+        let aligned_end = end_raw
+            .div_ceil(block)
+            .saturating_mul(block)
+            .min(total_bytes);
+        if aligned_end > aligned_start {
+            intervals.push((aligned_start, aligned_end));
+        }
+    }
+    if intervals.is_empty() {
+        return Vec::new();
+    }
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    let mut coalesced: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = coalesced.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            coalesced.push((start, end));
+        }
+    }
+    coalesced
+}
+
+/// Stream-compares `base_file` and `writable_file` in paired chunks at
+/// `block_bytes` granularity across their sparse data union, coalescing
+/// contiguous changed blocks and skipping regions that are sparse holes in both
+/// files.
 ///
 /// Returns `Ok(None)` as soon as `dirty_bytes` exceeds `max_delta_bytes`.
 fn diff_files_by_block(
@@ -7170,47 +7467,64 @@ fn diff_files_by_block(
     block_bytes: u32,
     max_delta_bytes: u64,
 ) -> Result<Option<FileBlockDiff>, StorageError> {
+    let spans = sparse_union_block_spans(base_file, writable_file, total_bytes, block_bytes);
+    if spans.is_empty() {
+        return Ok(Some(FileBlockDiff {
+            ranges: Vec::new(),
+            dirty_bytes: 0,
+        }));
+    }
+
     let mut base_buf = vec![0_u8; DISK_DELTA_COMPARE_CHUNK_BYTES];
     let mut writable_buf = vec![0_u8; DISK_DELTA_COMPARE_CHUNK_BYTES];
     let block_size = block_bytes as usize;
-    let mut offset = 0_u64;
     let mut dirty_bytes = 0_u64;
     let mut ranges: Vec<(u64, u64)> = Vec::new();
 
-    while offset < total_bytes {
-        let remaining = total_bytes - offset;
-        let chunk_len = usize::try_from(remaining.min(DISK_DELTA_COMPARE_CHUNK_BYTES as u64))
-            .unwrap_or(DISK_DELTA_COMPARE_CHUNK_BYTES);
+    for (span_start, span_end) in spans {
         base_file
-            .read_exact(&mut base_buf[..chunk_len])
+            .seek(SeekFrom::Start(span_start))
             .map_err(StorageError::Io)?;
         writable_file
-            .read_exact(&mut writable_buf[..chunk_len])
+            .seek(SeekFrom::Start(span_start))
             .map_err(StorageError::Io)?;
 
-        let mut pos = 0_usize;
-        while pos < chunk_len {
-            let step = (chunk_len - pos).min(block_size);
-            if base_buf[pos..pos + step] != writable_buf[pos..pos + step] {
-                let block_offset = offset + pos as u64;
-                let block_len = step as u64;
-                dirty_bytes = dirty_bytes.checked_add(block_len).ok_or_else(|| {
-                    StorageError::Backend("disk delta dirty byte count overflow".into())
-                })?;
-                if dirty_bytes > max_delta_bytes {
-                    return Ok(None);
+        let mut offset = span_start;
+        while offset < span_end {
+            let remaining = span_end - offset;
+            let chunk_len = usize::try_from(remaining.min(DISK_DELTA_COMPARE_CHUNK_BYTES as u64))
+                .unwrap_or(DISK_DELTA_COMPARE_CHUNK_BYTES);
+            base_file
+                .read_exact(&mut base_buf[..chunk_len])
+                .map_err(StorageError::Io)?;
+            writable_file
+                .read_exact(&mut writable_buf[..chunk_len])
+                .map_err(StorageError::Io)?;
+
+            let mut pos = 0_usize;
+            while pos < chunk_len {
+                let step = (chunk_len - pos).min(block_size);
+                if base_buf[pos..pos + step] != writable_buf[pos..pos + step] {
+                    let block_offset = offset + pos as u64;
+                    let block_len = step as u64;
+                    dirty_bytes = dirty_bytes.checked_add(block_len).ok_or_else(|| {
+                        StorageError::Backend("disk delta dirty byte count overflow".into())
+                    })?;
+                    if dirty_bytes > max_delta_bytes {
+                        return Ok(None);
+                    }
+                    if let Some(last) = ranges.last_mut()
+                        && last.0 + last.1 == block_offset
+                    {
+                        last.1 += block_len;
+                    } else {
+                        ranges.push((block_offset, block_len));
+                    }
                 }
-                if let Some(last) = ranges.last_mut()
-                    && last.0 + last.1 == block_offset
-                {
-                    last.1 += block_len;
-                } else {
-                    ranges.push((block_offset, block_len));
-                }
+                pos += step;
             }
-            pos += step;
+            offset += chunk_len as u64;
         }
-        offset += chunk_len as u64;
     }
 
     Ok(Some(FileBlockDiff {
@@ -12321,5 +12635,149 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_checkpoint_for_lazy_uffd_survives_hot_cache_eviction_of_vm_state() {
+        let dir = TestDirectory::new("uffd-vmstate-hot-evict");
+        let cfg = LayerStoreConfig {
+            hot_cache_capacity_bytes: 64 * 1024,
+            warm_cache_capacity_bytes: 4 * 1024 * 1024,
+            gc_grace: Duration::from_secs(60),
+        };
+        let store = LayerStore::with_config(dir.path.join("store"), cfg);
+
+        let base_path = dir.path.join("base.ext4");
+        let vmstate_path = dir.path.join("vm.state");
+        let mem_path = dir.path.join("mem.bin");
+        fs::write(&base_path, vec![0x11_u8; 32 * 1024]).expect("write base");
+        fs::write(&vmstate_path, vec![0x22_u8; 16 * 1024]).expect("write vmstate");
+        // Larger than hot_cache_capacity_bytes so opening memory evicts cache/hot.
+        fs::write(&mem_path, vec![0x33_u8; 256 * 1024]).expect("write mem");
+
+        let base = store.put_file(&base_path).expect("put base");
+        let writable = store
+            .create_writable_layer("sb-evict", &base.digest)
+            .expect("writable");
+        let manifest = store
+            .commit_checkpoint(
+                "sb-evict",
+                "cp-0",
+                &base.digest,
+                &writable.path,
+                &vmstate_path,
+                &mem_path,
+            )
+            .expect("commit checkpoint");
+        assert!(store.has_local_object(&manifest.memory.digest));
+
+        let prepared = store
+            .prepare_checkpoint_for_lazy_uffd("sb-evict", "sb-evict", "cp-0")
+            .expect("prepare checkpoint");
+        // Opening the 256 KiB memory view promotes it through the 64 KiB hot cache,
+        // evicting vm_state from cache/hot. The pinned CAS snapshot_path must stay readable.
+        let _view = store
+            .open_memory_snapshot_view(&prepared.manifest)
+            .expect("open memory view");
+        assert!(
+            prepared.snapshot_path.is_file(),
+            "prepared snapshot_path must point to pinned immutable CAS object, not volatile cache/hot: {}",
+            prepared.snapshot_path.display()
+        );
+        assert_eq!(
+            fs::read(&prepared.snapshot_path).expect("read snapshot"),
+            vec![0x22_u8; 16 * 1024]
+        );
+    }
+
+    #[test]
+    fn diff_files_by_block_skips_sparse_holes_and_captures_all_mutations() {
+        let dir = TestDirectory::new("sparse-diff-blocks");
+        let base_path = dir.path.join("base.img");
+        let writable_path = dir.path.join("writable.img");
+        let total_bytes: u64 = 16 * 1024 * 1024;
+        let block = u64::from(DISK_DELTA_BLOCK_BYTES);
+
+        let mut base = File::options()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&base_path)
+            .expect("create base");
+        base.set_len(total_bytes).expect("set base len");
+        // Write 2 blocks in base: block 0 (unchanged) and block 1024 (will be zeroed in writable).
+        base.seek(SeekFrom::Start(0)).expect("seek 0");
+        base.write_all(&vec![0xAA_u8; DISK_DELTA_BLOCK_BYTES as usize])
+            .expect("write base blk 0");
+        base.seek(SeekFrom::Start(1024 * block)).expect("seek 1024");
+        base.write_all(&vec![0xBB_u8; DISK_DELTA_BLOCK_BYTES as usize])
+            .expect("write base blk 1024");
+        base.flush().expect("flush base");
+
+        let mut writable = File::options()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&writable_path)
+            .expect("create writable");
+        writable.set_len(total_bytes).expect("set writable len");
+        // Keep block 0 identical, leave block 1024 as a sparse zero hole, and write new data at block 3072.
+        writable.seek(SeekFrom::Start(0)).expect("seek w 0");
+        writable
+            .write_all(&vec![0xAA_u8; DISK_DELTA_BLOCK_BYTES as usize])
+            .expect("write w blk 0");
+        writable
+            .seek(SeekFrom::Start(3072 * block))
+            .expect("seek w 3072");
+        writable
+            .write_all(&vec![0xCC_u8; DISK_DELTA_BLOCK_BYTES as usize])
+            .expect("write w blk 3072");
+        writable.flush().expect("flush writable");
+
+        let diff = diff_files_by_block(
+            &mut base,
+            &mut writable,
+            total_bytes,
+            DISK_DELTA_BLOCK_BYTES,
+            total_bytes / 2,
+        )
+        .expect("diff")
+        .expect("within max_delta");
+        assert_eq!(diff.dirty_bytes, 2 * block);
+        assert_eq!(
+            diff.ranges,
+            vec![(1024 * block, block), (3072 * block, block)]
+        );
+    }
+
+    #[test]
+    fn verified_cache_and_source_imports_persist_across_reopen_and_invalidate_on_change() {
+        let dir = TestDirectory::new("persist-verified-cache");
+        let store_root = dir.path.join("store");
+        let img_path = dir.path.join("template.ext4");
+        let payload_v1 = vec![0x42_u8; 128 * 1024];
+        fs::write(&img_path, &payload_v1).expect("write v1");
+
+        let store1 = LayerStore::new(&store_root);
+        let blob1 = store1.put_file(&img_path).expect("put v1");
+        assert!(store_root.join("verified-cache.json").is_file());
+
+        // Reopen a fresh LayerStore (simulating daemon/node-agent restart).
+        let store2 = LayerStore::new(&store_root);
+        assert!(
+            store2.verified_cache.pin().contains_key(&blob1.digest),
+            "verified_cache must be restored from verified-cache.json on reopen"
+        );
+        let blob1_again = store2.put_file(&img_path).expect("cached put v1");
+        assert_eq!(blob1_again, blob1);
+
+        // Mutating the source image must invalidate the source import cache and yield the new digest.
+        let payload_v2 = vec![0x99_u8; 128 * 1024 + 4096];
+        fs::write(&img_path, &payload_v2).expect("write v2");
+        let blob2 = store2.put_file(&img_path).expect("put v2");
+        assert_ne!(blob2.digest, blob1.digest);
+        assert_eq!(blob2.bytes, payload_v2.len() as u64);
     }
 }

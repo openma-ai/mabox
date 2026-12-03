@@ -266,13 +266,32 @@ fn mount_guest_blk_directive(idx: usize, device: &str, mount_path: &str, mode: G
         }
         GuestBlkMode::ReadWrite => {
             let _ = std::fs::create_dir_all(mount_path);
-            if let Err(err) = nix::mount::mount(
+            let rw_flags = MsFlags::MS_NOSUID
+                | MsFlags::MS_NODEV
+                | MsFlags::MS_NOATIME
+                | MsFlags::MS_NODIRATIME;
+            let mount_res = nix::mount::mount(
                 Some(device),
                 mount_path,
                 Some("ext4"),
-                MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-                Option::<&str>::None,
-            ) && err != nix::errno::Errno::EBUSY
+                rw_flags,
+                Some("barrier=0,commit=60"),
+            )
+            .or_else(|first_err| {
+                if first_err == nix::errno::Errno::EBUSY {
+                    Err(first_err)
+                } else {
+                    nix::mount::mount(
+                        Some(device),
+                        mount_path,
+                        Some("ext4"),
+                        rw_flags,
+                        Option::<&str>::None,
+                    )
+                }
+            });
+            if let Err(err) = mount_res
+                && err != nix::errno::Errno::EBUSY
             {
                 eprintln!(
                     "mabox guest-agent PID 1 blk rw mount {device} -> {mount_path} warning: {err}"
@@ -432,6 +451,34 @@ fn apply_guest_boot_directives() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn tune_guest_runtime_for_throughput() {
+    use nix::mount::MsFlags;
+
+    // Best-effort remount `/` with noatime/nodiratime + relaxed ext4 commit interval
+    // to eliminate atime writes and frequent journal flushes during `pnpm`/`cargo` bursts.
+    // Note: keep guest THP at kernel default (`madvise`); live GCP c4-lssd benchmarks
+    // showed forcing `always` adds ~2.5-3% overhead on short-lived Node/turbo worker forks.
+    let remount_flags = MsFlags::MS_REMOUNT | MsFlags::MS_NOATIME | MsFlags::MS_NODIRATIME;
+    if nix::mount::mount(
+        Option::<&str>::None,
+        "/",
+        Option::<&str>::None,
+        remount_flags,
+        Some("commit=60"),
+    )
+    .is_err()
+    {
+        let _ = nix::mount::mount(
+            Option::<&str>::None,
+            "/",
+            Option::<&str>::None,
+            remount_flags,
+            Option::<&str>::None,
+        );
+    }
+}
+
 /// Performs zero-shell-fork Linux PID 1 guest bootstrap shared by both cloud
 /// Firecracker (`init=/usr/local/bin/mabox-guest-agent`) and local Apple VZ
 /// (`init=/sbin/mabox-init` -> symlink to `mabox-guest-agent`).
@@ -449,6 +496,7 @@ fn bootstrap_pid1_if_needed() -> bool {
         let base_flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
         mount_pseudo_fs("proc", "/proc", "proc", base_flags);
         mount_pseudo_fs("sysfs", "/sys", "sysfs", base_flags);
+        tune_guest_runtime_for_throughput();
         mount_pseudo_fs("devtmpfs", "/dev", "devtmpfs", MsFlags::MS_NOSUID);
         mount_pseudo_fs(
             "devpts",

@@ -1888,6 +1888,7 @@ dependencies = [
  "mabox-proxy",
  "mabox-storage",
  "mabox-uffd",
+ "mabox-vm-shim",
  "nix 0.31.4",
  "openssl",
  "papaya",
@@ -1963,6 +1964,18 @@ dependencies = [
  "nix 0.31.4",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mabox-vm-shim"
+version = "0.1.0"
+dependencies = [
+ "mabox-firecracker",
+ "mabox-storage",
+ "nix 0.31.4",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

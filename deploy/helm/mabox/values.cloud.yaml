@@ -2,7 +2,11 @@ profile: cloud
 
 control:
   enabled: true
-  replicas: 1
+  replicas: 2
+  terminationGracePeriodSeconds: 45
+  drainPreStopMs: 5000
+  drainTimeoutMs: 25000
+  autoMigrate: true
   image:
     repository: ghcr.io/mabox-project/mabox-control-server
   command: ["mabox-control-server"]
@@ -51,7 +55,15 @@ node:
     requireKvm: true
     requireVsock: true
     requireTun: false
-  terminationGracePeriodSeconds: 60
+  updateStrategy:
+    type: OnDelete
+  cpuTemplate: "C3"
+  reattachEnabled: true
+  runtimeSlotsDir: /opt/mabox/slots
+  streamDrainTimeoutSecs: 300
+  supervisor:
+    enabled: false
+  terminationGracePeriodSeconds: 120
   spot:
     enabled: false
   env:

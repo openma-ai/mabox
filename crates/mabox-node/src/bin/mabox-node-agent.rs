@@ -338,6 +338,12 @@ impl ControlTransport for HttpControlTransport {
             preempting: request.preempting,
             active_ingress_sandboxes: request.active_ingress_sandboxes,
             cached_artifacts: request.cached_artifacts,
+            release_id: request.release_id,
+            agent_version: request.agent_version,
+            supported_compat_classes: request.supported_compat_classes,
+            reattach_capable: request.reattach_capable,
+            reattach_mode: request.reattach_mode,
+            reattached_sandboxes: request.reattached_sandboxes,
         };
         let mut guard = self.poll_client.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -418,6 +424,18 @@ impl ControlTransport for HttpControlTransport {
             registration_token: self.registration_token.clone(),
         };
         self.post_event_json("/v1/volumes/event", body).await
+    }
+
+    async fn post_emergency_checkpoint(
+        &self,
+        report: mabox_control::EmergencyCheckpointReport,
+    ) -> Result<(), String> {
+        let body = EmergencyCheckpointRequest {
+            report,
+            registration_token: self.registration_token.clone(),
+        };
+        self.post_event_json("/v1/node/emergency-checkpoint", body)
+            .await
     }
 }
 
@@ -771,6 +789,66 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
 
+    let release_id = env::var("MABOX_RELEASE_ID")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let supported_compat_classes = env::var_os("MABOX_RUNTIME_SLOTS_DIR")
+        .map(PathBuf::from)
+        .and_then(|dir| {
+            mabox_storage::RuntimeSlotRegistry::open(
+                dir,
+                mabox_storage::DEFAULT_RETAINED_RUNTIME_SLOTS,
+            )
+            .ok()
+        })
+        .map_or_default(|reg| reg.supported_compat_classes());
+    let reattach_capable = env::var("MABOX_REATTACH_ENABLED")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let state_dir_for_reattach = env::var_os("MABOX_STATE_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from("/var/lib/mabox/state"), PathBuf::from);
+    let mut initial_reattached_sandboxes = Vec::new();
+    if reattach_capable {
+        let verified = mabox_vm_shim::discover_verified_shims(&state_dir_for_reattach);
+        for item in verified {
+            let observed = match item.descriptor.state {
+                mabox_vm_shim::ShimSandboxState::Running => {
+                    mabox_control::SandboxStateWire::Running
+                }
+                mabox_vm_shim::ShimSandboxState::Paused => mabox_control::SandboxStateWire::Paused,
+                mabox_vm_shim::ShimSandboxState::Stopped => continue,
+            };
+            if observed == mabox_control::SandboxStateWire::Running {
+                ingress_registry.register(
+                    item.descriptor.sandbox_id.clone(),
+                    mabox_proxy::ingress_tunnel::SandboxIngressTarget::firecracker_vsock(
+                        item.descriptor.vsock_uds_path.clone(),
+                    ),
+                );
+            }
+            initial_reattached_sandboxes.push(mabox_control::ReattachedSandbox {
+                tenant: item.descriptor.tenant,
+                sandbox: item.descriptor.sandbox_id,
+                generation: item.descriptor.generation,
+                fence_token: item.descriptor.fence_token,
+                observed,
+            });
+        }
+        if !initial_reattached_sandboxes.is_empty() {
+            eprintln!(
+                "mabox-node-agent verified {} live shim(s) for zero-pause Track A reattach",
+                initial_reattached_sandboxes.len()
+            );
+        }
+    }
+    let handover_flag = Arc::new(AtomicBool::new(false));
+    let stream_drain_timeout = env::var("MABOX_AGENT_STREAM_DRAIN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .map_or(Duration::from_secs(300), Duration::from_secs);
     let worker_config = ShardedWorkerConfig {
         node_id,
         pool: node_pool,
@@ -794,6 +872,12 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         preemption_checker: Some(preemption_checker),
         ingress_registry: Some(ingress_registry),
         on_edge_tunnel_addrs: Some(on_edge_tunnel_addrs),
+        release_id,
+        agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+        supported_compat_classes,
+        reattach_capable,
+        initial_reattached_sandboxes,
+        handover_flag: Some(Arc::clone(&handover_flag)),
     };
 
     install_shutdown_signal_handler();
@@ -801,13 +885,29 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let handover_watcher_flag = Arc::clone(&handover_flag);
     let report = rt.block_on(async move {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(is_shutting_down());
         let watcher = tokio::spawn(async move {
+            #[cfg(unix)]
+            let mut sigusr2 =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2()).ok();
             loop {
                 if is_shutting_down() {
                     let _ = shutdown_tx.send(true);
                     break;
+                }
+                #[cfg(unix)]
+                if let Some(sig) = sigusr2.as_mut() {
+                    tokio::select! {
+                        Some(()) = sig.recv() => {
+                            handover_watcher_flag.store(true, Ordering::Release);
+                            let _ = shutdown_tx.send(true);
+                            break;
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                    continue;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -817,7 +917,14 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         report
     });
     if let Ok(mut pool) = tunnel_pool.lock() {
-        pool.shutdown();
+        if handover_flag.load(Ordering::Acquire) {
+            let drained = pool.drain_and_shutdown(stream_drain_timeout);
+            eprintln!(
+                "mabox-node-agent Track A side-by-side stream drain completed drained_all={drained}"
+            );
+        } else {
+            pool.shutdown();
+        }
     }
     eprintln!(
         "mabox-node-agent shutdown drain completed checkpointed={} destroyed={} failed={}",
@@ -1174,6 +1281,26 @@ struct NodePollRequest {
     active_ingress_sandboxes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cached_artifacts: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    release_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    agent_version: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    supported_compat_classes: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reattach_capable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reattach_mode: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reattached_sandboxes: Vec<mabox_control::ReattachedSandbox>,
+}
+
+#[derive(Serialize)]
+struct EmergencyCheckpointRequest {
+    #[serde(flatten)]
+    report: mabox_control::EmergencyCheckpointReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_token: Option<String>,
 }
 
 fn parse_edge_tunnel_addrs(addrs_csv: Option<&str>, single_addr: Option<&str>) -> Vec<String> {
@@ -2063,6 +2190,19 @@ fn runtime_config(
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0)
         .map_or(config.lazy_memory_timeout, Duration::from_millis);
+    if let Ok(raw_template) = env::var("MABOX_CPU_TEMPLATE")
+        && !raw_template.trim().is_empty()
+    {
+        config.cpu_template = mabox_node::FirecrackerCpuTemplate::parse(&raw_template);
+    }
+    if let Some(path) = env::var_os("MABOX_CPU_CONFIG_FILE").filter(|v| !v.is_empty()) {
+        let raw = std::fs::read_to_string(&path)?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+        config.cpu_config_json = Some(parsed.to_string());
+    }
+    config.runtime_slots_dir = env::var_os("MABOX_RUNTIME_SLOTS_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
     Ok(config)
 }
 
@@ -2982,6 +3122,12 @@ MemAvailable:   12000000 kB
             preempting: false,
             active_ingress_sandboxes: Vec::new(),
             cached_artifacts: Vec::new(),
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            reattach_mode: None,
+            reattached_sandboxes: Vec::new(),
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
@@ -3209,6 +3355,12 @@ MemAvailable:   12000000 kB
             preempting: false,
             active_ingress_sandboxes: vec!["sb-vnc".to_owned()],
             cached_artifacts: vec!["cp:tmpl-py-v1/golden-v1".to_owned()],
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            reattach_mode: None,
+            reattached_sandboxes: Vec::new(),
         };
         let encoded = serde_json::to_value(&req).expect("serialize poll");
         assert_eq!(encoded["pool"], "gcp-us");

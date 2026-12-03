@@ -22,6 +22,7 @@ real Linux/KVM lane.
 - [ADR-004](docs/adr/ADR-004-native-executable-boundary.md) records the executable and restart boundary.
 - [ADR-010](docs/adr/ADR-010-local-dev-parity.md) records the cloud-native & cross-platform local-dev parity contract.
 - [ADR-011](docs/adr/ADR-011-oci-template-builder.md) records the pure-Rust OCI template builder, dynamic template registry, and build/runtime policy decoupling.
+- [ADR-012](docs/adr/ADR-012-native-release-and-sla-architecture.md) records the native release management, live upgrade (`mabox-vm-shim` + Surge-and-Drain), compatibility matrix, and Day-1 SLA architecture.
 - [RFC-0001](docs/rfcs/0001-strong-isolated-resumable-sandbox.md) defines the first public feature.
 - [ROADMAP](ROADMAP.md) describes the current delivery sequence.
 - [Local development](docs/local-dev.md) documents `mabox doctor`, `mabox dev`, and cross-platform local sandboxes on macOS, Windows, and Linux.
@@ -73,8 +74,11 @@ Unix socket for the single-node path.
 The first executable boundary is `mabox-daemon`. It provides a native JSONL
 stdio or Unix-socket API and requires a Linux host with readable and writable
 `/dev/kvm`. The separate `mabox-node-agent` executable supports both the
-framed worker protocol and cloud control polling. A daemon restart uses a
-fail-closed reconciliation path until runtime reattach is implemented.
+framed worker protocol and cloud control polling, pairing per-sandbox
+`mabox-vm-shim` UDS reattach + side-by-side `MaboxMux` stream draining (Track A
+zero-pause agent upgrades) with control-plane-coordinated immutable
+Surge-and-Drain wave rollouts, multi-slot Firecracker compatibility, and
+`<10s` SLO auto-rollback (Track B; see [ADR-012](docs/adr/ADR-012-native-release-and-sla-architecture.md)).
 
 ## Development
 

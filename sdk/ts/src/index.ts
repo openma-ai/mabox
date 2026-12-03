@@ -79,6 +79,27 @@ export {
   type VolumeStatus,
 } from "./sandbox.ts";
 export {
+  type ControlVersionView,
+  type DisruptionPolicy,
+  type NodeCapacityView,
+  type NodeLifecycleState,
+  type ReleaseArtifacts,
+  type ReleaseCompatSpec,
+  type ReleaseImages,
+  type ReleaseManifest,
+  type RolloutPhase,
+  type RolloutPromoteResult,
+  type RolloutRecord,
+  type RolloutRollbackResult,
+  type RolloutStatus,
+  type RolloutStrategy,
+  type RolloutWave,
+  type SloEvaluationReport,
+  type SloGuardrails,
+  type StartRolloutOptions,
+  type VerifiedArtifactRef,
+} from "./release.ts";
+export {
   Template,
   type TemplateBuildOptions,
   type TemplateBuildStepWire,

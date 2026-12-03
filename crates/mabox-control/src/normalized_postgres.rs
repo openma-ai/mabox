@@ -11,6 +11,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+#[cfg(test)]
 use std::time::Duration;
 
 use deadpool_postgres::{
@@ -42,7 +43,7 @@ use crate::{
 
 const DEFAULT_MAX_POOL_CONNECTIONS: usize = 32;
 
-const SCHEMA_SQL: &str = "\
+pub(crate) const SCHEMA_SQL: &str = "\
 CREATE SEQUENCE IF NOT EXISTS mabox_control_seq START WITH 1;\
 CREATE SEQUENCE IF NOT EXISTS mabox_order_seq START WITH 1;\
 CREATE SEQUENCE IF NOT EXISTS mabox_revision_seq START WITH 1;\
@@ -378,38 +379,88 @@ impl NormalizedPostgresStore {
         if self.inner.schema_ready.load(Ordering::Acquire) {
             return Ok(());
         }
-        // Lock-free cold-start DDL check: read catalog first, then retry on
-        // concurrent `pg_type_typname_nsp_index` (23505) / duplicate_table (42P07)
-        // without acquiring `pg_advisory_xact_lock`.
-        for attempt in 0_u64..8 {
-            let exists: bool = client
-                .query_one(
-                    "SELECT to_regclass('mabox_audit_events') IS NOT NULL \
-                        AND to_regclass('mabox_revision_seq') IS NOT NULL",
-                    &[],
-                )
-                .await
-                .map_err(backend_err)?
-                .try_get(0)
-                .map_err(backend_err)?;
-            if exists {
-                self.inner.schema_ready.store(true, Ordering::Release);
-                return Ok(());
-            }
-            match client.batch_execute(SCHEMA_SQL).await {
-                Ok(()) => {
-                    self.inner.schema_ready.store(true, Ordering::Release);
-                    return Ok(());
-                }
-                Err(error) if is_ddl_race_error(&error) && attempt < 7 => {
-                    tokio::time::sleep(Duration::from_millis(5 * (attempt + 1))).await;
-                }
-                Err(error) => return Err(backend_err(error)),
+        let auto_migrate = std::env::var("MABOX_AUTO_MIGRATE").ok().is_none_or(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        });
+        let release_id = std::env::var("MABOX_RELEASE_ID")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        if auto_migrate {
+            crate::migrations::apply_postgres_migrations(
+                client,
+                SCHEMA_SQL,
+                crate::sqlite_store::SQLITE_SCHEMA_DDL,
+                &release_id,
+            )
+            .await?;
+        } else {
+            let report = crate::migrations::check_postgres_migrations(
+                client,
+                SCHEMA_SQL,
+                crate::sqlite_store::SQLITE_SCHEMA_DDL,
+            )
+            .await?;
+            if report.current_version < crate::migrations::MIN_SUPPORTED_SCHEMA_VERSION
+                || !report.pending_versions.is_empty()
+            {
+                return Err(StoreError::Backend(format!(
+                    "MABOX_AUTO_MIGRATE=false and PostgreSQL schema v{} has pending migrations {:?} (run `mabox-control-server migrate --apply` first)",
+                    report.current_version, report.pending_versions
+                )));
             }
         }
-        Err(StoreError::Backend(
-            "failed to initialize normalized PostgreSQL schema after concurrent DDL retries".into(),
-        ))
+        self.inner.schema_ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Inspects PostgreSQL schema migration status without mutating DDL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on connection, checksum, or version-compatibility errors.
+    pub async fn check_migrations_async(
+        &self,
+    ) -> Result<crate::migrations::MigrationStatusReport, StoreError> {
+        let pool = self.build_pool()?;
+        let client = pool.get().await.map_err(|error| {
+            StoreError::Backend(format!("PostgreSQL pool checkout failed: {error}"))
+        })?;
+        crate::migrations::check_postgres_migrations(
+            &client,
+            SCHEMA_SQL,
+            crate::sqlite_store::SQLITE_SCHEMA_DDL,
+        )
+        .await
+    }
+
+    /// Applies all pending Expand-Contract PostgreSQL migrations under an
+    /// advisory lock and marks this store schema-ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on connection, checksum, lock, or DDL errors.
+    pub async fn apply_migrations_async(
+        &self,
+        release_id: &str,
+    ) -> Result<crate::migrations::MigrationStatusReport, StoreError> {
+        let pool = self.build_pool()?;
+        let client = pool.get().await.map_err(|error| {
+            StoreError::Backend(format!("PostgreSQL pool checkout failed: {error}"))
+        })?;
+        let report = crate::migrations::apply_postgres_migrations(
+            &client,
+            SCHEMA_SQL,
+            crate::sqlite_store::SQLITE_SCHEMA_DDL,
+            release_id,
+        )
+        .await?;
+        self.inner.schema_ready.store(true, Ordering::Release);
+        Ok(report)
     }
 
     async fn get_client(&self) -> Result<Client, StoreError> {
@@ -938,6 +989,21 @@ impl NormalizedPostgresStore {
         normalized_ops::op_reconcile_node_restart_at(&client, node, at_unix_ms).await
     }
 
+    /// Async lock-free Track A selective reattach reconciliation (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on backend failure.
+    pub async fn reconcile_node_reattach_async(
+        &self,
+        node: &NodeId,
+        reattached: &[crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> Result<crate::ReattachReconciliationReport, ControlError> {
+        let client = self.get_client().await?;
+        normalized_ops::op_reconcile_node_reattach_at(&client, node, reattached, at_unix_ms).await
+    }
+
     /// Async lock-free `assign_node`.
     ///
     /// # Errors
@@ -1315,6 +1381,18 @@ impl NormalizedPostgresStore {
             .map(|node| node.id.clone())
             .collect();
         preempting_nodes.sort();
+        let mut draining_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.lifecycle_state == crate::NodeLifecycleState::Draining)
+            .map(|node| node.id.clone())
+            .collect();
+        draining_nodes.sort();
+        let mut drained_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.lifecycle_state == crate::NodeLifecycleState::Drained)
+            .map(|node| node.id.clone())
+            .collect();
+        drained_nodes.sort();
 
         Ok(RebalanceExecutionReport {
             planned,
@@ -1322,7 +1400,519 @@ impl NormalizedPostgresStore {
             restored_operations,
             overcommitted_nodes,
             preempting_nodes,
+            draining_nodes,
+            drained_nodes,
         })
+    }
+
+    /// Transitions a worker node's native release/maintenance lifecycle state (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NodeNotFound`] if the node does not exist.
+    pub async fn set_node_lifecycle_state_async(
+        &self,
+        node: &NodeId,
+        requested_state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> Result<crate::NodeCapacityView, ControlError> {
+        let client = self.get_client().await?;
+        let active_on_node: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM mabox_sandboxes \
+                 WHERE assigned_node = $1 AND observed IN ('Creating', 'Running')",
+                &[&node.0],
+            )
+            .await
+            .map_err(backend_err)?
+            .try_get(0)
+            .map_err(backend_err)?;
+        let effective_state =
+            if requested_state == crate::NodeLifecycleState::Draining && active_on_node == 0 {
+                crate::NodeLifecycleState::Drained
+            } else {
+                requested_state
+            };
+        let state_str = effective_state.as_str();
+        let deadline_i64 = deadline_unix_ms
+            .map(|v| u64_to_i64(v, "node.drain_deadline_unix_ms"))
+            .transpose()?;
+        let clear_drain = effective_state == crate::NodeLifecycleState::Active;
+        let rows_updated = client
+            .execute(
+                "UPDATE mabox_nodes SET \
+                     lifecycle_state = $2, \
+                     drain_reason = CASE WHEN $5 THEN NULL ELSE COALESCE($3, drain_reason) END, \
+                     drain_deadline_unix_ms = CASE WHEN $5 THEN NULL ELSE COALESCE($4, drain_deadline_unix_ms) END \
+                 WHERE node_id = $1",
+                &[&node.0, &state_str, &reason, &deadline_i64, &clear_drain],
+            )
+            .await
+            .map_err(backend_err)?;
+        if rows_updated == 0 {
+            return Err(ControlError::NodeNotFound(node.clone()));
+        }
+        let action = format!("node.{state_str}");
+        let details = json!({
+            "node_id": node.as_str(),
+            "lifecycle_state": state_str,
+            "reason": reason,
+            "drain_deadline_unix_ms": deadline_unix_ms,
+            "active_sandboxes": active_on_node,
+        });
+        let _ = self
+            .record_audit_async(
+                "_system",
+                node.as_str(),
+                &action,
+                "control-plane",
+                now_unix_ms,
+                None,
+                &details,
+            )
+            .await?;
+        self.load_async()
+            .await?
+            .node_capacities()
+            .into_iter()
+            .find(|v| v.id == node.0)
+            .ok_or_else(|| ControlError::NodeNotFound(node.clone()))
+    }
+
+    /// Commits a fenced emergency preemption checkpoint in PostgreSQL (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NotFound`] or [`ControlError::StaleFence`] on mismatch.
+    #[allow(clippy::too_many_lines)]
+    pub async fn apply_emergency_checkpoint_async(
+        &self,
+        report: &crate::EmergencyCheckpointReport,
+    ) -> Result<SandboxRecord, ControlError> {
+        let key = SandboxKey::new(
+            report.tenant.clone(),
+            mabox_core::SandboxId::new(report.sandbox.clone())
+                .map_err(|e| ControlError::InvalidIdentity(e.to_string()))?,
+        )?;
+        let client = self.get_client().await?;
+        let current = client
+            .query_opt(
+                &format!(
+                    "SELECT {SELECT_SANDBOX_COLS} FROM mabox_sandboxes \
+                     WHERE tenant_id = $1 AND sandbox_id = $2"
+                ),
+                &[&key.tenant, &key.sandbox.as_str()],
+            )
+            .await
+            .map_err(backend_err)?
+            .map(|row| decode_sandbox(&row, 0))
+            .transpose()?
+            .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+        if current.runtime_generation != report.generation
+            || current.fence_token != report.fence_token
+        {
+            return Err(ControlError::StaleFence {
+                expected_generation: current.runtime_generation,
+                expected_fence: current.fence_token,
+            });
+        }
+        let mut policy = current.policy.clone();
+        if let Some(compat) = report.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
+            policy.required_compat_class = Some(compat.to_owned());
+        }
+        let next_rev = u64_to_i64(current.revision.saturating_add(1), "sandbox.revision")?;
+        let cur_gen = u64_to_i64(report.generation, "sandbox.runtime_generation")?;
+        let cur_fence = u64_to_i64(report.fence_token, "sandbox.fence_token")?;
+        let activity = u64_to_i64(report.at_unix_ms, "sandbox.last_activity_unix_ms")?;
+        let cp_json = Json(&report.checkpoint);
+        let policy_json = Json(&policy);
+        let updated_row = client
+            .query_opt(
+                &format!(
+                    "UPDATE mabox_sandboxes SET \
+                         desired = 'Paused', observed = 'Paused', checkpoint = $5, \
+                         assigned_node = NULL, pending_assignment = FALSE, \
+                         policy = $6, revision = $7, last_activity_unix_ms = $8 \
+                     WHERE tenant_id = $1 AND sandbox_id = $2 \
+                       AND runtime_generation = $3 AND fence_token = $4 \
+                     RETURNING {SELECT_SANDBOX_COLS}"
+                ),
+                &[
+                    &key.tenant,
+                    &key.sandbox.as_str(),
+                    &cur_gen,
+                    &cur_fence,
+                    &cp_json,
+                    &policy_json,
+                    &next_rev,
+                    &activity,
+                ],
+            )
+            .await
+            .map_err(backend_err)?
+            .ok_or(ControlError::StaleFence {
+                expected_generation: current.runtime_generation,
+                expected_fence: current.fence_token,
+            })?;
+        let persisted = decode_sandbox(&updated_row, 0)?;
+        let cp_rec = CheckpointRecord {
+            tenant: key.tenant.clone(),
+            sandbox: report.checkpoint.source_sandbox.clone(),
+            checkpoint_id: report.checkpoint.checkpoint_id.clone(),
+            status: CheckpointStatus::Active,
+            pool: persisted.pool_id().to_owned(),
+            node_id: Some(report.node_id.clone()),
+            storage_bytes: None,
+            compat_class_id: report
+                .compat_class_id
+                .clone()
+                .or_else(|| persisted.policy.required_compat_class.clone()),
+            created_unix_ms: report.at_unix_ms,
+            deleted_unix_ms: None,
+            error: None,
+        };
+        let cp_payload = Json(&cp_rec);
+        let _ = client
+            .execute(
+                "INSERT INTO mabox_checkpoints \
+                 (tenant_id, sandbox_id, checkpoint_id, status, pool, created_unix_ms, payload) \
+                 VALUES ($1, $2, $3, 'active', $4, $5, $6) \
+                 ON CONFLICT (tenant_id, sandbox_id, checkpoint_id) DO UPDATE SET \
+                     status = 'active', pool = EXCLUDED.pool, payload = EXCLUDED.payload",
+                &[
+                    &cp_rec.tenant,
+                    &cp_rec.sandbox,
+                    &cp_rec.checkpoint_id,
+                    &cp_rec.pool,
+                    &activity,
+                    &cp_payload,
+                ],
+            )
+            .await
+            .map_err(backend_err)?;
+        let details = json!({
+            "node_id": report.node_id,
+            "generation": report.generation,
+            "fence_token": report.fence_token,
+            "checkpoint_id": report.checkpoint.checkpoint_id,
+            "compat_class_id": report.compat_class_id,
+        });
+        let _ = self
+            .record_audit_async(
+                &key.tenant,
+                key.sandbox.as_str(),
+                "sandbox.emergency_checkpoint",
+                &report.node_id,
+                report.at_unix_ms,
+                None,
+                &details,
+            )
+            .await?;
+        persisted.to_public()
+    }
+
+    /// Registers an immutable release manifest in PostgreSQL (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid manifest, conflicting duplicate, or DB error.
+    pub async fn register_release_async(
+        &self,
+        manifest: &crate::ReleaseManifest,
+    ) -> Result<crate::ReleaseManifest, ControlError> {
+        manifest.validate()?;
+        let client = self.get_client().await?;
+        if let Some(row) = client
+            .query_opt(
+                "SELECT payload FROM mabox_releases WHERE release_id = $1",
+                &[&manifest.release_id],
+            )
+            .await
+            .map_err(backend_err)?
+        {
+            let existing: Json<crate::ReleaseManifest> = row.try_get(0).map_err(backend_err)?;
+            if &existing.0 == manifest {
+                return Ok(existing.0);
+            }
+            return Err(ControlError::InvalidSpec(format!(
+                "release_id {:?} already registered with a different immutable manifest",
+                manifest.release_id
+            )));
+        }
+        let created_i64 = u64_to_i64(manifest.created_unix_ms, "release.created_unix_ms")?;
+        let payload = Json(manifest);
+        let _ = client
+            .execute(
+                "INSERT INTO mabox_releases (release_id, created_unix_ms, payload) VALUES ($1, $2, $3)",
+                &[&manifest.release_id, &created_i64, &payload],
+            )
+            .await
+            .map_err(backend_err)?;
+        let details = json!({
+            "release_id": manifest.release_id,
+            "git_sha": manifest.git_sha,
+            "compat_class_id": manifest.runtime_compat.compat_class_id,
+        });
+        let _ = self
+            .record_audit_async(
+                "_system",
+                &manifest.release_id,
+                "release.registered",
+                "control-plane",
+                manifest.created_unix_ms,
+                None,
+                &details,
+            )
+            .await?;
+        Ok(manifest.clone())
+    }
+
+    /// Looks up one registered release manifest in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn get_release_async(
+        &self,
+        release_id: &str,
+    ) -> Result<Option<crate::ReleaseManifest>, ControlError> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_opt(
+                "SELECT payload FROM mabox_releases WHERE release_id = $1",
+                &[&release_id],
+            )
+            .await
+            .map_err(backend_err)?;
+        match row {
+            Some(r) => {
+                let payload: Json<crate::ReleaseManifest> = r.try_get(0).map_err(backend_err)?;
+                Ok(Some(payload.0))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists all registered release manifests in PostgreSQL newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn list_releases_async(&self) -> Result<Vec<crate::ReleaseManifest>, ControlError> {
+        let client = self.get_client().await?;
+        let rows = client
+            .query(
+                "SELECT payload FROM mabox_releases ORDER BY created_unix_ms DESC, release_id ASC",
+                &[],
+            )
+            .await
+            .map_err(backend_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let payload: Json<crate::ReleaseManifest> = row.try_get(0).map_err(backend_err)?;
+            out.push(payload.0);
+        }
+        Ok(out)
+    }
+
+    /// Creates a new native rollout record in PostgreSQL (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing release, active pool rollout, or DB error.
+    pub async fn create_rollout_async(
+        &self,
+        rollout: &crate::RolloutRecord,
+    ) -> Result<crate::RolloutRecord, ControlError> {
+        let client = self.get_client().await?;
+        let has_rel = client
+            .query_opt(
+                "SELECT 1 FROM mabox_releases WHERE release_id = $1",
+                &[&rollout.target_release_id],
+            )
+            .await
+            .map_err(backend_err)?
+            .is_some();
+        if !has_rel {
+            return Err(ControlError::InvalidSpec(format!(
+                "target release {:?} is not registered",
+                rollout.target_release_id
+            )));
+        }
+        let norm_pool = crate::normalize_pool_id(&rollout.pool);
+        let has_active = client
+            .query_opt(
+                "SELECT rollout_id FROM mabox_rollouts \
+                 WHERE pool = $1 AND status NOT IN ('succeeded', 'rolled_back', 'failed') LIMIT 1",
+                &[&norm_pool],
+            )
+            .await
+            .map_err(backend_err)?
+            .is_some();
+        if has_active {
+            return Err(ControlError::InvalidSpec(format!(
+                "pool {norm_pool:?} already has an active non-terminal rollout"
+            )));
+        }
+        let updated_i64 = u64_to_i64(rollout.updated_unix_ms, "rollout.updated_unix_ms")?;
+        let status_str = rollout.status.as_str();
+        let payload = Json(rollout);
+        let _ = client
+            .execute(
+                "INSERT INTO mabox_rollouts \
+                 (rollout_id, pool, status, from_release_id, target_release_id, updated_unix_ms, payload) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                &[
+                    &rollout.rollout_id,
+                    &norm_pool,
+                    &status_str,
+                    &rollout.from_release_id,
+                    &rollout.target_release_id,
+                    &updated_i64,
+                    &payload,
+                ],
+            )
+            .await
+            .map_err(backend_err)?;
+        let details = json!({
+            "rollout_id": rollout.rollout_id,
+            "pool": norm_pool,
+            "from_release_id": rollout.from_release_id,
+            "target_release_id": rollout.target_release_id,
+            "effective_strategy": rollout.effective_strategy.as_str(),
+        });
+        let _ = self
+            .record_audit_async(
+                "_system",
+                &rollout.rollout_id,
+                "rollout.created",
+                "control-plane",
+                rollout.created_unix_ms,
+                None,
+                &details,
+            )
+            .await?;
+        Ok(rollout.clone())
+    }
+
+    /// Looks up one rollout record by `rollout_id` in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn get_rollout_async(
+        &self,
+        rollout_id: &str,
+    ) -> Result<Option<crate::RolloutRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_opt(
+                "SELECT payload FROM mabox_rollouts WHERE rollout_id = $1",
+                &[&rollout_id],
+            )
+            .await
+            .map_err(backend_err)?;
+        match row {
+            Some(r) => {
+                let payload: Json<crate::RolloutRecord> = r.try_get(0).map_err(backend_err)?;
+                Ok(Some(payload.0))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists rollout records in PostgreSQL, optionally filtered by `pool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn list_rollouts_async(
+        &self,
+        pool: Option<&str>,
+    ) -> Result<Vec<crate::RolloutRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let rows = if let Some(p) = pool {
+            let norm = crate::normalize_pool_id(p);
+            client
+                .query(
+                    "SELECT payload FROM mabox_rollouts WHERE pool = $1 ORDER BY updated_unix_ms DESC, rollout_id ASC",
+                    &[&norm],
+                )
+                .await
+                .map_err(backend_err)?
+        } else {
+            client
+                .query(
+                    "SELECT payload FROM mabox_rollouts ORDER BY updated_unix_ms DESC, rollout_id ASC",
+                    &[],
+                )
+                .await
+                .map_err(backend_err)?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let payload: Json<crate::RolloutRecord> = row.try_get(0).map_err(backend_err)?;
+            out.push(payload.0);
+        }
+        Ok(out)
+    }
+
+    /// Updates an existing rollout record in PostgreSQL and records an audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing or on DB error.
+    pub async fn update_rollout_async(
+        &self,
+        rollout: &crate::RolloutRecord,
+    ) -> Result<crate::RolloutRecord, ControlError> {
+        let client = self.get_client().await?;
+        let updated_i64 = u64_to_i64(rollout.updated_unix_ms, "rollout.updated_unix_ms")?;
+        let status_str = rollout.status.as_str();
+        let payload = Json(rollout);
+        let updated = client
+            .execute(
+                "UPDATE mabox_rollouts SET status = $2, updated_unix_ms = $3, payload = $4 \
+                 WHERE rollout_id = $1",
+                &[&rollout.rollout_id, &status_str, &updated_i64, &payload],
+            )
+            .await
+            .map_err(backend_err)?;
+        if updated == 0 {
+            return Err(ControlError::InvalidSpec(format!(
+                "rollout {:?} not found",
+                rollout.rollout_id
+            )));
+        }
+        let action = if rollout.status == crate::RolloutStatus::RolledBack {
+            "rollout.rolled_back"
+        } else if rollout.status == crate::RolloutStatus::Succeeded {
+            "rollout.succeeded"
+        } else {
+            "rollout.updated"
+        };
+        let details = json!({
+            "rollout_id": rollout.rollout_id,
+            "pool": rollout.pool,
+            "phase": rollout.phase.as_str(),
+            "status": rollout.status.as_str(),
+            "current_wave_index": rollout.current_wave_index,
+            "rollback_reason": rollout.rollback_reason,
+        });
+        let _ = self
+            .record_audit_async(
+                "_system",
+                &rollout.rollout_id,
+                action,
+                "control-plane",
+                rollout.updated_unix_ms,
+                None,
+                &details,
+            )
+            .await?;
+        Ok(rollout.clone())
     }
 
     /// Durably marks an unassigned `Creating` sandbox as queued for automatic
@@ -3555,12 +4145,6 @@ impl ControlStore for NormalizedPostgresStore {
     }
 }
 
-fn is_ddl_race_error(error: &tokio_postgres::Error) -> bool {
-    error
-        .as_db_error()
-        .is_some_and(|db| matches!(db.code().code(), "23505" | "42P07"))
-}
-
 async fn cas_control_meta(
     tx: &Transaction<'_>,
     version: i32,
@@ -3716,7 +4300,9 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         tx,
         "SELECT node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib, \
                 physical_cpu, physical_memory_mib, host_memory_used_pct, preempting, \
-                pool, active_ingress_sandboxes, cached_artifacts \
+                pool, active_ingress_sandboxes, cached_artifacts, release_id, agent_version, \
+                supported_compat_classes, lifecycle_state, drain_reason, \
+                drain_deadline_unix_ms, reattach_capable \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -3807,6 +4393,26 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     )
     .await?;
 
+    let releases = query_all(
+        tx,
+        "SELECT payload FROM mabox_releases ORDER BY created_unix_ms DESC, release_id ASC",
+        |row| {
+            let payload: Json<crate::ReleaseManifest> = row.try_get(0).map_err(backend_err)?;
+            Ok(payload.0)
+        },
+    )
+    .await?;
+
+    let rollouts = query_all(
+        tx,
+        "SELECT payload FROM mabox_rollouts ORDER BY updated_unix_ms DESC, rollout_id ASC",
+        |row| {
+            let payload: Json<crate::RolloutRecord> = row.try_get(0).map_err(backend_err)?;
+            Ok(payload.0)
+        },
+    )
+    .await?;
+
     Ok(ControlState {
         version,
         store_revision: meta_rev.max(rev_seq),
@@ -3822,6 +4428,8 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         checkpoints,
         volumes,
         api_keys,
+        releases,
+        rollouts,
         next_sequence: meta_seq.max(ctrl_seq),
     })
 }
@@ -4203,6 +4811,15 @@ async fn apply_node_delta(
         let pool = node.pool_id();
         let active_ingress = Json(&node.active_ingress_sandboxes);
         let cached_artifacts = Json(&node.cached_artifacts);
+        let release_id = node.release_id.as_str();
+        let agent_version = node.agent_version.as_str();
+        let supported_compat = Json(&node.supported_compat_classes);
+        let lifecycle_state = node.lifecycle_state.as_str();
+        let drain_deadline = node
+            .drain_deadline_unix_ms
+            .map(|v| u64_to_i64(v, "node.drain_deadline_unix_ms"))
+            .transpose()?;
+        let reattach_capable = node.reattach_capable;
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
             .prepare_cached(
@@ -4210,8 +4827,9 @@ async fn apply_node_delta(
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
                      host_memory_used_pct, preempting, pool, active_ingress_sandboxes, \
-                     cached_artifacts, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+                     cached_artifacts, release_id, agent_version, supported_compat_classes, lifecycle_state, \
+                     drain_reason, drain_deadline_unix_ms, reattach_capable, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -4223,6 +4841,13 @@ async fn apply_node_delta(
                      pool = EXCLUDED.pool, \
                      active_ingress_sandboxes = EXCLUDED.active_ingress_sandboxes, \
                      cached_artifacts = EXCLUDED.cached_artifacts, \
+                     release_id = EXCLUDED.release_id, \
+                     agent_version = EXCLUDED.agent_version, \
+                     supported_compat_classes = EXCLUDED.supported_compat_classes, \
+                     lifecycle_state = EXCLUDED.lifecycle_state, \
+                     drain_reason = EXCLUDED.drain_reason, \
+                     drain_deadline_unix_ms = EXCLUDED.drain_deadline_unix_ms, \
+                     reattach_capable = EXCLUDED.reattach_capable, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -4241,6 +4866,13 @@ async fn apply_node_delta(
                 &pool,
                 &active_ingress,
                 &cached_artifacts,
+                &release_id,
+                &agent_version,
+                &supported_compat,
+                &lifecycle_state,
+                &node.drain_reason,
+                &drain_deadline,
+                &reattach_capable,
                 &insert_order,
             ],
         )
@@ -4537,6 +5169,23 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             .try_get::<_, Json<Vec<String>>>(10)
             .map_err(backend_err)?
             .0,
+        release_id: row.try_get(11).map_err(backend_err)?,
+        agent_version: row.try_get(12).map_err(backend_err)?,
+        supported_compat_classes: row
+            .try_get::<_, Json<Vec<String>>>(13)
+            .map_err(backend_err)?
+            .0,
+        lifecycle_state: crate::NodeLifecycleState::parse(
+            row.try_get::<_, String>(14).map_err(backend_err)?.as_str(),
+        )
+        .unwrap_or(crate::NodeLifecycleState::Active),
+        drain_reason: row.try_get(15).map_err(backend_err)?,
+        drain_deadline_unix_ms: row
+            .try_get::<_, Option<i64>>(16)
+            .map_err(backend_err)?
+            .map(|v| i64_to_u64(v, "node.drain_deadline_unix_ms"))
+            .transpose()?,
+        reattach_capable: row.try_get(17).map_err(backend_err)?,
     })
 }
 

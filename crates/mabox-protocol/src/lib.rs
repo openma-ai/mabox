@@ -5,8 +5,68 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-/// The first wire version supported by the guest agent.
+/// The minimum guest-agent wire version supported for backward-compatible
+/// restore of historical snapshots across releases (ADR-012).
+pub const MIN_SUPPORTED_VERSION: u16 = 1;
+
+/// The default wire version emitted by clients and agents when no higher
+/// version has been negotiated yet.
 pub const CURRENT_VERSION: u16 = 1;
+
+/// The highest guest-agent wire version accepted during N / N+1 rolling
+/// upgrades (ADR-012).
+pub const MAX_SUPPORTED_VERSION: u16 = 2;
+
+/// Inclusive `[min, max]` protocol version range used for N / N+1 handshake
+/// negotiation across control, node, shim, and guest boundaries.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProtocolRange {
+    pub min: u16,
+    pub max: u16,
+}
+
+impl ProtocolRange {
+    /// Creates a new inclusive protocol range (`min <= max`).
+    #[must_use]
+    pub const fn new(min: u16, max: u16) -> Self {
+        Self { min, max }
+    }
+
+    /// Returns whether `version` falls inside `[self.min, self.max]`.
+    #[must_use]
+    pub const fn contains(self, version: u16) -> bool {
+        version >= self.min && version <= self.max
+    }
+
+    /// Negotiates the highest version supported by both `self` and `peer`.
+    #[must_use]
+    pub const fn negotiate(self, peer: Self) -> Option<u16> {
+        let low = if self.min > peer.min {
+            self.min
+        } else {
+            peer.min
+        };
+        let high = if self.max < peer.max {
+            self.max
+        } else {
+            peer.max
+        };
+        if low <= high { Some(high) } else { None }
+    }
+}
+
+/// Returns the inclusive guest-agent wire protocol range supported by this
+/// binary (`[MIN_SUPPORTED_VERSION, MAX_SUPPORTED_VERSION]`).
+#[must_use]
+pub const fn supported_version_range() -> ProtocolRange {
+    ProtocolRange::new(MIN_SUPPORTED_VERSION, MAX_SUPPORTED_VERSION)
+}
+
+/// Returns whether a received frame wire version is accepted by this binary.
+#[must_use]
+pub const fn is_supported_version(version: u16) -> bool {
+    supported_version_range().contains(version)
+}
 
 /// Maximum encoded frame size accepted by either side of the channel.
 ///
@@ -167,11 +227,21 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Creates a frame using the current wire version.
+    /// Creates a frame using the current default wire version.
     #[must_use]
     pub fn new(request_id: u64, payload: Payload) -> Self {
         Self {
             version: CURRENT_VERSION,
+            request_id,
+            payload,
+        }
+    }
+
+    /// Creates a frame tagged with an explicit negotiated wire version.
+    #[must_use]
+    pub fn with_version(version: u16, request_id: u64, payload: Payload) -> Self {
+        Self {
+            version,
             request_id,
             payload,
         }
@@ -278,6 +348,27 @@ pub enum Payload {
     },
     /// Closes `stdin` cleanly on an active interactive session.
     InteractiveEof,
+    /// Initiates protocol version & capability negotiation with the guest agent (ADR-012).
+    Hello {
+        min_version: u16,
+        max_version: u16,
+        #[serde(default)]
+        agent_version: String,
+    },
+    /// Negotiated response returned by the guest agent for [`Payload::Hello`].
+    HelloAck {
+        negotiated_version: u16,
+        #[serde(default)]
+        agent_version: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
+    },
+    /// Advisory notification emitted before a planned release drain checkpoints
+    /// or migrates the microVM, giving guest workloads a grace window to flush state.
+    DrainWarning {
+        reason: String,
+        grace_ms: u64,
+    },
 }
 
 /// Identifies the stream for an execution output message.
@@ -347,10 +438,13 @@ pub fn read_frame_opt<R: Read>(reader: &mut R) -> io::Result<Option<Frame>> {
     let mut encoded = vec![0; length as usize];
     reader.read_exact(&mut encoded)?;
     let frame: Frame = serde_json::from_slice(&encoded).map_err(invalid_data)?;
-    if frame.version != CURRENT_VERSION {
+    if !is_supported_version(frame.version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "unsupported guest-agent protocol version",
+            format!(
+                "unsupported guest-agent protocol version {} (supported: {}..={})",
+                frame.version, MIN_SUPPORTED_VERSION, MAX_SUPPORTED_VERSION
+            ),
         ));
     }
     Ok(Some(frame))
@@ -641,5 +735,43 @@ mod tests {
             read_frame_opt(&mut slice).expect("clean EOF after f2"),
             None
         );
+    }
+
+    #[test]
+    fn negotiates_overlapping_protocol_versions_and_accepts_v1_and_v2_frames() {
+        use super::{ProtocolRange, is_supported_version, supported_version_range};
+
+        let local = supported_version_range();
+        assert_eq!(local.negotiate(ProtocolRange::new(1, 1)), Some(1));
+        assert_eq!(local.negotiate(ProtocolRange::new(1, 2)), Some(2));
+        assert_eq!(local.negotiate(ProtocolRange::new(2, 3)), Some(2));
+        assert_eq!(local.negotiate(ProtocolRange::new(3, 5)), None);
+        assert!(is_supported_version(1));
+        assert!(is_supported_version(2));
+        assert!(!is_supported_version(0));
+        assert!(!is_supported_version(99));
+
+        let mut buf = Vec::new();
+        let hello = Frame::with_version(
+            2,
+            42,
+            Payload::Hello {
+                min_version: 1,
+                max_version: 2,
+                agent_version: "0.2.0".to_owned(),
+            },
+        );
+        let warn = Frame::new(
+            43,
+            Payload::DrainWarning {
+                reason: "release rollout".to_owned(),
+                grace_ms: 5_000,
+            },
+        );
+        write_frame(&mut buf, &hello).expect("encode hello");
+        write_frame(&mut buf, &warn).expect("encode drain warning");
+        let mut slice = buf.as_slice();
+        assert_eq!(read_frame(&mut slice).expect("decode hello"), hello);
+        assert_eq!(read_frame(&mut slice).expect("decode drain warning"), warn);
     }
 }

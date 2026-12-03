@@ -899,6 +899,9 @@ impl SandboxIngressTarget {
 pub struct WorkerIngressRegistry {
     targets: ConcurrentHashMap<String, SandboxIngressTarget>,
     active_streams: ConcurrentHashMap<String, Arc<AtomicU64>>,
+    draining: AtomicBool,
+    total_active_streams: Arc<AtomicU64>,
+    drain_notify: Arc<Notify>,
 }
 
 impl WorkerIngressRegistry {
@@ -906,6 +909,54 @@ impl WorkerIngressRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Transitions this worker ingress registry into Track A Side-by-Side
+    /// Stream Drain mode (ADR-012): rejects any NEW `FRAME_OPEN` requests so
+    /// fresh traffic routes to `v_new`, while keeping all already-open
+    /// WebSocket/PTY/noVNC/HTTP streams piping bytes uninterrupted until close.
+    pub fn begin_stream_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+        if self.total_active_streams.load(Ordering::Acquire) == 0 {
+            self.drain_notify.notify_waiters();
+        }
+    }
+
+    /// Returns `true` when this worker agent is in passive stream-drain handover mode.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Total number of currently open multiplexed ingress streams on this worker agent.
+    #[must_use]
+    pub fn total_active_streams(&self) -> u64 {
+        self.total_active_streams.load(Ordering::Acquire)
+    }
+
+    /// Waits asynchronously until all open multiplexed streams close or `max_wait` elapses.
+    ///
+    /// Returns `true` if every active stream drained cleanly before the deadline.
+    pub async fn wait_for_streams_drained(&self, max_wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            if self.total_active_streams.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+            else {
+                return self.total_active_streams.load(Ordering::Acquire) == 0;
+            };
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.total_active_streams.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return self.total_active_streams.load(Ordering::Acquire) == 0;
+            }
+        }
     }
 
     /// Registers or replaces the ingress backend for `sandbox_id`.
@@ -951,17 +1002,27 @@ impl WorkerIngressRegistry {
             .get_or_insert_with(sandbox_id.to_owned(), || Arc::new(AtomicU64::new(0)))
             .clone();
         counter.fetch_add(1, Ordering::AcqRel);
-        ActiveStreamGuard { counter }
+        self.total_active_streams.fetch_add(1, Ordering::AcqRel);
+        ActiveStreamGuard {
+            counter,
+            total: Arc::clone(&self.total_active_streams),
+            drain_notify: Arc::clone(&self.drain_notify),
+        }
     }
 }
 
 struct ActiveStreamGuard {
     counter: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    drain_notify: Arc<Notify>,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
+        if self.total.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.drain_notify.notify_waiters();
+        }
     }
 }
 
@@ -982,7 +1043,7 @@ pub async fn run_worker_tunnel_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
-        if *shutdown_rx.borrow() {
+        if *shutdown_rx.borrow() || registry.is_draining() {
             return;
         }
         let connect_fut = TcpStream::connect(&config.edge_tunnel_addr);
@@ -1001,6 +1062,9 @@ pub async fn run_worker_tunnel_loop(
                 shutdown_rx.clone(),
             )
             .await;
+        }
+        if registry.is_draining() {
+            return;
         }
         tokio::select! {
             _ = shutdown_rx.changed() => return,
@@ -1022,6 +1086,7 @@ pub struct WorkerTunnelPoolHandle {
     endpoints_tx: mpsc::UnboundedSender<Vec<String>>,
     thread: Option<std::thread::JoinHandle<()>>,
     endpoint_count: Arc<AtomicUsize>,
+    registry: Arc<WorkerIngressRegistry>,
 }
 
 fn normalize_tunnel_endpoints(endpoints: Vec<String>) -> Vec<String> {
@@ -1059,6 +1124,7 @@ impl WorkerTunnelPoolHandle {
         let initial = normalize_tunnel_endpoints(endpoints);
         let endpoint_count = Arc::new(AtomicUsize::new(initial.len()));
         let count_clone = Arc::clone(&endpoint_count);
+        let registry_handle = Arc::clone(&registry);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (endpoints_tx, mut endpoints_rx) = mpsc::unbounded_channel::<Vec<String>>();
 
@@ -1142,7 +1208,24 @@ impl WorkerTunnelPoolHandle {
             endpoints_tx,
             thread: Some(thread),
             endpoint_count,
+            registry: registry_handle,
         })
+    }
+
+    /// Enters Side-by-Side Stream Drain mode (ADR-012 Track A), waits up to
+    /// `max_wait` for existing active ingress streams to close naturally, and
+    /// then shuts down all tunnel loops cleanly.
+    ///
+    /// Returns `true` if all streams drained before `max_wait` elapsed.
+    pub fn drain_and_shutdown(&mut self, max_wait: Duration) -> bool {
+        self.registry.begin_stream_drain();
+        let deadline = std::time::Instant::now() + max_wait;
+        while self.registry.total_active_streams() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let drained = self.registry.total_active_streams() == 0;
+        self.shutdown();
+        drained
     }
 
     /// Reconciles active worker reverse tunnels to match `desired` endpoints.
@@ -1244,6 +1327,18 @@ where
 
         match frame.frame_type {
             FRAME_OPEN => {
+                if registry.is_draining() {
+                    let _ = outbound_tx
+                        .send(MuxFrame {
+                            frame_type: FRAME_OPEN_ERR,
+                            stream_id: frame.stream_id,
+                            payload: Bytes::from_static(
+                                b"worker agent draining streams for hot handover",
+                            ),
+                        })
+                        .await;
+                    continue;
+                }
                 let open_res: Result<OpenPayload, _> = serde_json::from_slice(&frame.payload);
                 let Ok(open) = open_res else {
                     let _ = outbound_tx
@@ -1727,6 +1822,106 @@ mod tests {
         stream_b.read_exact(&mut buf).await.expect("read b1");
         assert_eq!(&buf, b"ping-b1");
         drop(stream_b);
+        pool.shutdown();
+    }
+
+    #[tokio::test]
+    async fn side_by_side_stream_drain_preserves_open_streams_and_rejects_new_opens() {
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind echo");
+        let echo_addr = echo_listener.local_addr().expect("echo addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let edge_hub = Arc::new(EdgeTunnelRegistry::new());
+        let edge_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind edge");
+        let edge_addr = edge_listener.local_addr().expect("edge addr");
+        let hub_bg = Arc::clone(&edge_hub);
+        tokio::spawn(async move {
+            while let Ok((s, _)) = edge_listener.accept().await {
+                let h = Arc::clone(&hub_bg);
+                tokio::spawn(async move {
+                    let _ = h
+                        .accept_worker_stream(s, Some("tok-drain"), Some(DEFAULT_POOL_ID))
+                        .await;
+                });
+            }
+        });
+
+        let registry = Arc::new(WorkerIngressRegistry::new());
+        registry.register(
+            "sb-drain-stream".to_owned(),
+            SandboxIngressTarget::FixedTcp { addr: echo_addr },
+        );
+        let mut pool = WorkerTunnelPoolHandle::spawn(
+            vec![edge_addr.to_string()],
+            "worker-drain-1".to_owned(),
+            DEFAULT_POOL_ID.to_owned(),
+            "tok-drain".to_owned(),
+            Duration::from_millis(20),
+            Arc::clone(&registry),
+        )
+        .expect("spawn tunnel pool");
+
+        for _ in 0..50 {
+            if edge_hub.get("worker-drain-1").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(edge_hub.get("worker-drain-1").is_some());
+
+        // Open a long-lived stream BEFORE entering Track A Side-by-Side Stream Drain.
+        let mut existing = edge_hub
+            .open_sandbox_stream("worker-drain-1", "sb-drain-stream", 8080)
+            .await
+            .expect("open existing stream");
+        existing.write_all(b"before!").await.expect("write before");
+        let mut buf = [0_u8; 7];
+        existing.read_exact(&mut buf).await.expect("read before");
+        assert_eq!(&buf, b"before!");
+        assert_eq!(registry.total_active_streams(), 1);
+
+        // Enter StreamDrain mode: new opens fail immediately, existing stream keeps flowing!
+        registry.begin_stream_drain();
+        let rejected = edge_hub
+            .open_sandbox_stream("worker-drain-1", "sb-drain-stream", 8080)
+            .await;
+        assert!(
+            rejected.is_err(),
+            "new stream opens must be rejected during drain"
+        );
+
+        existing.write_all(b"during!").await.expect("write during");
+        existing.read_exact(&mut buf).await.expect("read during");
+        assert_eq!(&buf, b"during!");
+
+        // Closing the existing stream wakes wait_for_streams_drained immediately.
+        drop(existing);
+        assert!(
+            registry
+                .wait_for_streams_drained(Duration::from_secs(2))
+                .await,
+            "all active streams must drain cleanly"
+        );
         pool.shutdown();
     }
 }

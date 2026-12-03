@@ -1,0 +1,71 @@
+{{- if .Values.migrations.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "mabox.controlName" . }}-migrate-{{ .Release.Revision }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migration
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit | default 3 }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds | default 300 }}
+  template:
+    metadata:
+      labels:
+        {{- include "mabox.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migration
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "mabox.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.control.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: migrate
+          image: {{ include "mabox.image" (dict "image" .Values.control.image) | quote }}
+          imagePullPolicy: {{ .Values.control.image.pullPolicy }}
+          command: ["mabox-control-server"]
+          args: ["migrate", "--apply"]
+          env:
+            - name: MABOX_RELEASE_ID
+              value: {{ default .Chart.AppVersion .Values.releaseId | quote }}
+            - name: MABOX_DATABASE_SCHEMA
+              value: {{ .Values.storage.databaseSchema | quote }}
+            - name: MABOX_DATABASE_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mabox.controlSecretName" . }}
+                  key: database-dsn
+            {{- if .Values.storage.databaseCaSecret }}
+            - name: MABOX_DATABASE_CA_FILE
+              value: /etc/mabox/database-ca/ca.crt
+            {{- end }}
+          {{- with .Values.migrations.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if .Values.storage.databaseCaSecret }}
+          volumeMounts:
+            - name: mabox-database-ca
+              mountPath: /etc/mabox/database-ca
+              readOnly: true
+          {{- end }}
+      {{- if .Values.storage.databaseCaSecret }}
+      volumes:
+        - name: mabox-database-ca
+          secret:
+            secretName: {{ .Values.storage.databaseCaSecret }}
+            items:
+              - key: {{ .Values.storage.databaseCaKey }}
+                path: ca.crt
+      {{- end }}
+{{- end }}

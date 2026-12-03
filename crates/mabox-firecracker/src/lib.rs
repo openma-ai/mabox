@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -60,6 +60,32 @@ impl FirecrackerClient {
         stream: UnixStream,
     ) -> Result<FirecrackerSession, FirecrackerError> {
         FirecrackerSession::from_stream(&self.socket_path, self.timeout, stream)
+    }
+
+    /// Queries Firecracker's reported version (`GET /version`) for runtime
+    /// compatibility fingerprinting (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// the version payload is invalid.
+    pub fn get_version(&self) -> Result<FirecrackerVersionInfo, FirecrackerError> {
+        let body = self.send_empty_request("GET", "/version")?;
+        serde_json::from_slice(&body).map_err(|error| {
+            FirecrackerError::InvalidResponse(format!("invalid /version JSON: {error}"))
+        })
+    }
+
+    /// Configures a custom Firecracker CPU template JSON (`PUT /cpu-config`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the CPU configuration.
+    pub fn put_cpu_config(&self, raw_json: &str) -> Result<(), FirecrackerError> {
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw_json).map_err(FirecrackerError::Serialize)?;
+        self.put_json("/cpu-config", &parsed)
     }
 
     /// Configures the guest kernel and boot arguments.
@@ -224,6 +250,31 @@ impl FirecrackerClient {
             )))
         }
     }
+
+    fn send_empty_request(&self, method: &str, path: &str) -> Result<Vec<u8>, FirecrackerError> {
+        #[cfg(unix)]
+        {
+            let request = render_empty_request_bytes(method, path, "close");
+            let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(&request)
+                .map_err(FirecrackerError::Write)?;
+            let response =
+                read_http_response(&mut reader).map_err(HttpReadError::into_client_error)?;
+            check_http_response(&response)?;
+            Ok(response.body)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (method, path);
+            Err(FirecrackerError::Connect(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Firecracker Unix socket API requires Linux/Unix",
+            )))
+        }
+    }
 }
 
 /// Persistent HTTP/1.1 keep-alive session for the Firecracker Unix-socket API.
@@ -281,6 +332,31 @@ impl FirecrackerSession {
             timeout,
             reader: Some(BufReader::new(stream)),
         })
+    }
+
+    /// Queries Firecracker's reported version (`GET /version`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// the version payload is invalid.
+    pub fn get_version(&mut self) -> Result<FirecrackerVersionInfo, FirecrackerError> {
+        let body = self.request_empty_body("GET", "/version")?;
+        serde_json::from_slice(&body).map_err(|error| {
+            FirecrackerError::InvalidResponse(format!("invalid /version JSON: {error}"))
+        })
+    }
+
+    /// Configures a custom Firecracker CPU template JSON (`PUT /cpu-config`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or
+    /// Firecracker rejects the CPU configuration.
+    pub fn put_cpu_config(&mut self, raw_json: &str) -> Result<(), FirecrackerError> {
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw_json).map_err(FirecrackerError::Serialize)?;
+        self.put_json("/cpu-config", &parsed)
     }
 
     /// Configures the guest kernel and boot arguments.
@@ -474,6 +550,114 @@ impl FirecrackerSession {
             )))
         }
     }
+
+    fn request_empty_body(
+        &mut self,
+        method: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, FirecrackerError> {
+        #[cfg(unix)]
+        {
+            let request = render_empty_request_bytes(method, path, "keep-alive");
+
+            for attempt in 0..2_u8 {
+                let reused = self.reader.is_some();
+                if self.reader.is_none() {
+                    let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
+                    self.reader = Some(BufReader::new(stream));
+                }
+
+                let response_result = {
+                    let reader = self
+                        .reader
+                        .as_mut()
+                        .expect("session stream initialized above");
+                    if let Err(error) = reader.get_mut().write_all(&request) {
+                        Err(SessionAttemptError::Write(error))
+                    } else {
+                        read_http_response(reader).map_err(SessionAttemptError::Read)
+                    }
+                };
+
+                match response_result {
+                    Ok(response) => {
+                        if !response.keep_alive {
+                            self.reader = None;
+                        }
+                        check_http_response(&response)?;
+                        return Ok(response.body);
+                    }
+                    Err(error) => {
+                        self.reader = None;
+                        if reused && attempt == 0 && error.is_retryable_on_reused() {
+                            continue;
+                        }
+                        return Err(error.into_client_error());
+                    }
+                }
+            }
+
+            unreachable!("keep-alive request loop returns on attempt 0 or 1")
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (&self.socket_path, self.timeout, method, path);
+            Err(FirecrackerError::Connect(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Firecracker Unix socket API requires Linux/Unix",
+            )))
+        }
+    }
+}
+
+/// Firecracker VMM version metadata returned by `GET /version`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FirecrackerVersionInfo {
+    pub firecracker_version: String,
+}
+
+/// Portable Firecracker static CPU template used to pin CPUID/MSR features
+/// across heterogeneous worker generations (ADR-012).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum CpuTemplate {
+    C3,
+    T2,
+    T2S,
+    T2CL,
+    T2A,
+    V1N1,
+    None,
+}
+
+impl CpuTemplate {
+    /// Parses a case-insensitive Firecracker CPU template name.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "C3" => Some(Self::C3),
+            "T2" => Some(Self::T2),
+            "T2S" => Some(Self::T2S),
+            "T2CL" => Some(Self::T2CL),
+            "T2A" => Some(Self::T2A),
+            "V1N1" => Some(Self::V1N1),
+            "NONE" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical Firecracker API string for this CPU template.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::C3 => "C3",
+            Self::T2 => "T2",
+            Self::T2S => "T2S",
+            Self::T2CL => "T2CL",
+            Self::T2A => "T2A",
+            Self::V1N1 => "V1N1",
+            Self::None => "None",
+        }
+    }
 }
 
 /// Firecracker boot source configuration.
@@ -503,6 +687,8 @@ pub struct MachineConfig {
     pub smt: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub track_dirty_pages: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_template: Option<CpuTemplate>,
 }
 
 /// Firecracker guest vsock configuration.
@@ -727,6 +913,16 @@ fn configure_unix_stream(stream: &UnixStream, timeout: Duration) -> Result<(), F
         .set_write_timeout(Some(timeout))
         .map_err(FirecrackerError::ConfigureSocket)?;
     Ok(())
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn render_empty_request_bytes(method: &str, path: &str, connection: &str) -> Vec<u8> {
+    let mut request = Vec::with_capacity(96 + path.len());
+    let _ = write!(
+        request,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: {connection}\r\n\r\n",
+    );
+    request
 }
 
 #[cfg_attr(not(any(unix, test)), allow(dead_code))]
@@ -1219,6 +1415,7 @@ mod tests {
                 mem_size_mib: 256,
                 smt: Some(false),
                 track_dirty_pages: Some(true),
+                cpu_template: None,
             })
             .expect("machine config should succeed");
         session
@@ -1607,5 +1804,65 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_queries_version_and_pins_cpu_template() {
+        use super::CpuTemplate;
+
+        let socket_path = unique_socket_path("version-cpu");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("socket should bind");
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("client should connect");
+            let mut reader = BufReader::new(stream);
+            let req1 = read_test_http_request(&mut reader).expect("GET /version");
+            let version_body = br#"{"firecracker_version":"1.18.0"}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                version_body.len()
+            );
+            reader
+                .get_mut()
+                .write_all(resp1.as_bytes())
+                .expect("write version headers");
+            reader
+                .get_mut()
+                .write_all(version_body)
+                .expect("write version body");
+            let req2 = read_test_http_request(&mut reader).expect("PUT /machine-config");
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .expect("write machine-config response");
+            (req1, req2)
+        });
+
+        let client = FirecrackerClient::new(&socket_path).with_timeout(Duration::from_secs(2));
+        let mut session = client.session();
+        let version = session.get_version().expect("get_version should succeed");
+        assert_eq!(version.firecracker_version, "1.18.0");
+        session
+            .put_machine_config(&MachineConfig {
+                vcpu_count: 2,
+                mem_size_mib: 512,
+                smt: Some(false),
+                track_dirty_pages: Some(true),
+                cpu_template: Some(CpuTemplate::T2S),
+            })
+            .expect("put_machine_config with cpu_template should succeed");
+        drop(session);
+
+        let ((line1, _), (line2, body2)) = server.join().expect("server should exit");
+        let _ = std::fs::remove_file(&socket_path);
+
+        assert!(line1.starts_with("GET /version HTTP/1.1"));
+        assert!(line2.starts_with("PUT /machine-config HTTP/1.1"));
+        let parsed: serde_json::Value = serde_json::from_slice(&body2).expect("valid JSON");
+        assert_eq!(parsed["cpu_template"], "T2S");
+        assert_eq!(CpuTemplate::parse("t2s"), Some(CpuTemplate::T2S));
+        assert_eq!(CpuTemplate::T2CL.as_str(), "T2CL");
     }
 }

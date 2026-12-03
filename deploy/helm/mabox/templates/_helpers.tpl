@@ -121,6 +121,10 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{ include "mabox.fullname" . }}-node
 {{- end -}}
 
+{{- define "mabox.edgeName" -}}
+{{ include "mabox.fullname" . }}-edge
+{{- end -}}
+
 {{- define "mabox.postgresName" -}}
 {{ include "mabox.fullname" . }}-postgres
 {{- end -}}

@@ -1,0 +1,15 @@
+{{- if and .Values.edge.enabled .Values.edge.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "mabox.edgeName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: edge
+spec:
+  minAvailable: {{ .Values.edge.pdb.minAvailable | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "mabox.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: edge
+{{- end }}

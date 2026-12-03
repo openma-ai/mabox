@@ -178,31 +178,67 @@ download_gcs_object() {
     fi
 }
 
+verify_sha256_if_present() {
+    local file_path="$1"
+    local expected_sha="$2"
+    if [[ -z "$expected_sha" ]]; then
+        return 0
+    fi
+    local actual_sha
+    actual_sha="$(sha256sum "$file_path" | awk '{print $1}')"
+    if [[ "${actual_sha,,}" != "${expected_sha,,}" ]]; then
+        rm -f "$file_path"
+        die "SHA-256 verification failed for ${file_path}: expected=${expected_sha} actual=${actual_sha}"
+    fi
+    log "Verified SHA-256 (${actual_sha:0:12}...) for ${file_path}"
+}
+
 stage_artifacts_if_needed() {
     local prefix="$1"
     local node_agent_bin="$2"
-    local firecracker_bin="$3"
-    local kernel_image="$4"
-    local artifact_rootfs="$5"
+    local vm_shim_bin="$3"
+    local firecracker_bin="$4"
+    local kernel_image="$5"
+    local artifact_rootfs="$6"
+    local slots_dir="$7"
+    local node_agent_sha="${8:-}"
+    local vm_shim_sha="${9:-}"
+    local firecracker_sha="${10:-}"
+    local kernel_sha="${11:-}"
+
+    mkdir -p "$slots_dir"
 
     if [[ -n "$prefix" ]]; then
         prefix="${prefix%/}"
-        mkdir -p "$(dirname "$node_agent_bin")" "$(dirname "$firecracker_bin")" \
-            "$(dirname "$kernel_image")" "$(dirname "$artifact_rootfs")"
+        mkdir -p "$(dirname "$node_agent_bin")" "$(dirname "$vm_shim_bin")" \
+            "$(dirname "$firecracker_bin")" "$(dirname "$kernel_image")" \
+            "$(dirname "$artifact_rootfs")"
 
         if [[ ! -x "$node_agent_bin" ]]; then
             log "Downloading mabox-node-agent from ${prefix}/mabox-node-agent..."
             download_gcs_object "${prefix}/mabox-node-agent" "$node_agent_bin"
+            verify_sha256_if_present "$node_agent_bin" "$node_agent_sha"
             chmod 0755 "$node_agent_bin"
+        fi
+        if [[ ! -x "$vm_shim_bin" ]]; then
+            log "Downloading optional mabox-vm-shim from ${prefix}/mabox-vm-shim..."
+            if download_gcs_object "${prefix}/mabox-vm-shim" "$vm_shim_bin" 2>/dev/null; then
+                verify_sha256_if_present "$vm_shim_bin" "$vm_shim_sha"
+                chmod 0755 "$vm_shim_bin"
+            else
+                rm -f "$vm_shim_bin"
+            fi
         fi
         if [[ ! -x "$firecracker_bin" ]]; then
             log "Downloading firecracker from ${prefix}/firecracker..."
             download_gcs_object "${prefix}/firecracker" "$firecracker_bin"
+            verify_sha256_if_present "$firecracker_bin" "$firecracker_sha"
             chmod 0755 "$firecracker_bin"
         fi
         if [[ ! -s "$kernel_image" ]]; then
             log "Downloading vmlinux from ${prefix}/vmlinux..."
             download_gcs_object "${prefix}/vmlinux" "$kernel_image"
+            verify_sha256_if_present "$kernel_image" "$kernel_sha"
         fi
         if [[ ! -s "$artifact_rootfs" ]]; then
             log "Downloading rootfs.ext4 from ${prefix}/rootfs.ext4..."
@@ -230,6 +266,11 @@ Wants=network-online.target
 Type=simple
 EnvironmentFile=${ENV_FILE}
 ExecStart=${node_agent_bin} serve-control
+# Track A zero-pause agent handover (ADR-012): KillMode=process ensures
+# systemd sends reload/restart signals ONLY to mabox-node-agent while leaving
+# detached mabox-vm-shim + Firecracker children running with 0ms VM pause.
+KillMode=process
+ExecReload=/bin/kill -USR2 \$MAINPID
 Restart=always
 RestartSec=2
 # Allow graceful SIGTERM checkpoint + GCS upload on GCE Spot preemption
@@ -246,7 +287,7 @@ EOF
 
     systemctl daemon-reload
     systemctl enable --now mabox-node-agent.service
-    log "mabox-node-agent.service enabled and started"
+    log "mabox-node-agent.service enabled and started (KillMode=process)"
 }
 
 main() {
@@ -297,16 +338,30 @@ main() {
     [[ -n "$control_endpoint" ]] || die "instance metadata 'mabox-control-endpoint' is required"
     [[ -n "$gcs_bucket" ]] || die "instance metadata 'mabox-gcs-bucket' is required"
 
-    local node_agent_bin firecracker_bin kernel_image staged_rootfs artifact_rootfs boot_args artifacts_prefix
+    local node_agent_bin vm_shim_bin firecracker_bin kernel_image staged_rootfs artifact_rootfs boot_args artifacts_prefix
+    local release_id cpu_template reattach_enabled runtime_slots_dir stream_drain_timeout_secs
+    local node_agent_sha vm_shim_sha firecracker_sha kernel_sha
     node_agent_bin="$(gce_attr "mabox-node-agent-bin" "/usr/local/bin/mabox-node-agent")"
+    vm_shim_bin="$(gce_attr "mabox-vm-shim-bin" "/usr/local/bin/mabox-vm-shim")"
     firecracker_bin="$(gce_attr "mabox-firecracker-bin" "/opt/mabox/artifacts/firecracker")"
     kernel_image="$(gce_attr "mabox-kernel-image" "/opt/mabox/artifacts/vmlinux")"
     staged_rootfs="$(gce_attr "mabox-staged-rootfs" "/opt/mabox/artifacts/rootfs.ext4")"
     artifact_rootfs="$(gce_attr "mabox-artifact-rootfs" "/rootfs.ext4")"
     boot_args="$(gce_attr "mabox-boot-args" "console=ttyS0 reboot=k panic=1 pci=off")"
     artifacts_prefix="$(gce_attr "mabox-artifacts-gcs-prefix")"
+    release_id="$(gce_attr "mabox-release-id" "0.1.0")"
+    cpu_template="$(gce_attr "mabox-cpu-template" "C3")"
+    reattach_enabled="$(gce_attr "mabox-reattach-enabled" "true")"
+    runtime_slots_dir="$(gce_attr "mabox-runtime-slots-dir" "/opt/mabox/slots")"
+    stream_drain_timeout_secs="$(gce_attr "mabox-agent-stream-drain-timeout-secs" "300")"
+    node_agent_sha="$(gce_attr "mabox-node-agent-sha256")"
+    vm_shim_sha="$(gce_attr "mabox-vm-shim-sha256")"
+    firecracker_sha="$(gce_attr "mabox-firecracker-sha256")"
+    kernel_sha="$(gce_attr "mabox-kernel-sha256")"
 
-    stage_artifacts_if_needed "$artifacts_prefix" "$node_agent_bin" "$firecracker_bin" "$kernel_image" "$staged_rootfs"
+    stage_artifacts_if_needed "$artifacts_prefix" "$node_agent_bin" "$vm_shim_bin" \
+        "$firecracker_bin" "$kernel_image" "$staged_rootfs" "$runtime_slots_dir" \
+        "$node_agent_sha" "$vm_shim_sha" "$firecracker_sha" "$kernel_sha"
 
     if [[ "$artifact_rootfs" != "$staged_rootfs" ]]; then
         rm -f "$artifact_rootfs"
@@ -339,6 +394,11 @@ main() {
         printf 'MABOX_CLOUD_ONLY=true\n'
         printf 'MABOX_NODE_ID=%s\n' "$instance_name"
         printf 'MABOX_NODE_POOL=%s\n' "$node_pool"
+        printf 'MABOX_RELEASE_ID=%s\n' "$release_id"
+        printf 'MABOX_CPU_TEMPLATE=%s\n' "$cpu_template"
+        printf 'MABOX_REATTACH_ENABLED=%s\n' "$reattach_enabled"
+        printf 'MABOX_RUNTIME_SLOTS_DIR=%s\n' "$runtime_slots_dir"
+        printf 'MABOX_AGENT_STREAM_DRAIN_TIMEOUT_SECS=%s\n' "$stream_drain_timeout_secs"
         if [[ -n "$edge_tunnel_addrs" ]]; then
             printf 'MABOX_EDGE_TUNNEL_ADDRS=%s\n' "$edge_tunnel_addrs"
         fi

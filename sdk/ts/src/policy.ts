@@ -68,6 +68,8 @@ export interface SandboxPolicyWire {
   secrets?: SecretBindingWire[];
   vaults?: VaultRefWire[];
   mounts?: MountSpecWire[];
+  disruption?: "migrate_when_idle" | "wait_until_expiry" | "immediate_checkpoint";
+  required_compat_class?: string;
 }
 
 export interface SecretConfig {

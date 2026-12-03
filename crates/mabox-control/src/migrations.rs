@@ -1,0 +1,648 @@
+//! Expand-and-Contract versioned database migration engine shared across
+//! cloud PostgreSQL 17 ([`crate::NormalizedPostgresStore`]) and embedded
+//! SQLite ([`crate::SqliteStore`]) (ADR-012).
+//!
+//! # N / N+1 Compatibility Invariant
+//!
+//! Every migration in release `N+1` MUST belong to [`MigrationPhase::Expand`]
+//! (purely additive tables, nullable/defaulted columns, concurrent indexes) so
+//! that:
+//! 1. Release `N` and release `N+1` control-plane replicas can safely share the
+//!    database simultaneously during rolling or canary cutovers.
+//! 2. Instant rollback from `N+1` to `N` requires **zero** downward migrations.
+//! 3. Destructive [`MigrationPhase::Contract`] steps are only allowed in
+//!    release `N+2` after release `N` is completely retired, and binaries older
+//!    than `max_applied_version` fail closed on startup if a Contract boundary
+//!    was crossed.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+
+use openssl::sha::sha256;
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use tokio_postgres::Client as PgClient;
+
+use crate::{StoreError, unix_now_ms};
+
+/// Latest schema version defined by this binary.
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+/// Lowest database schema version this binary can safely operate against.
+pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
+/// Highest database schema version this binary can safely operate against.
+///
+/// Starting this binary against a database whose highest applied version
+/// exceeds this constant fails closed to prevent silent schema corruption.
+pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 2;
+
+/// Deterministic 64-bit PostgreSQL session advisory lock key (`"mabox_mi"`).
+pub const PG_MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x6D61_626F_785F_6D69;
+
+/// Expand-and-Contract lifecycle phase of a schema migration.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationPhase {
+    /// Additive, backward-compatible DDL (`N` and `N+1` coexist safely).
+    Expand,
+    /// Online non-locking data backfill.
+    Backfill,
+    /// Destructive cleanup allowed only after `N` is retired (`N+2`).
+    Contract,
+}
+
+impl MigrationPhase {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expand => "expand",
+            Self::Backfill => "backfill",
+            Self::Contract => "contract",
+        }
+    }
+}
+
+/// One static, immutable schema migration step.
+#[derive(Clone, Copy, Debug)]
+pub struct SchemaMigration {
+    pub version: u32,
+    pub name: &'static str,
+    pub phase: MigrationPhase,
+    pub pg_sql: &'static str,
+    pub sqlite_sql: &'static str,
+}
+
+impl SchemaMigration {
+    /// Deterministic lowercase SHA-256 hex checksum covering version, phase,
+    /// and canonical SQL definitions.
+    #[must_use]
+    pub fn checksum(&self) -> String {
+        let input = format!(
+            "v={}\nname={}\nphase={}\npg={}\nsqlite={}",
+            self.version,
+            self.name,
+            self.phase.as_str(),
+            self.pg_sql,
+            self.sqlite_sql
+        );
+        let digest = sha256(input.as_bytes());
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    }
+}
+
+/// One applied row recorded in `mabox_schema_migrations`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AppliedMigration {
+    pub version: u32,
+    pub name: String,
+    pub checksum: String,
+    pub phase: String,
+    pub applied_unix_ms: u64,
+    pub release_id: String,
+}
+
+/// Diagnostic summary returned by `migrate --check` and `migrate --apply`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MigrationStatusReport {
+    pub backend: String,
+    pub current_version: u32,
+    pub target_version: u32,
+    pub min_supported_version: u32,
+    pub max_supported_version: u32,
+    pub compatible: bool,
+    pub applied: Vec<AppliedMigration>,
+    pub pending_versions: Vec<u32>,
+}
+
+const PG_LEDGER_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS mabox_schema_migrations (\
+    version INTEGER PRIMARY KEY,\
+    name TEXT NOT NULL,\
+    checksum TEXT NOT NULL,\
+    phase TEXT NOT NULL,\
+    applied_unix_ms BIGINT NOT NULL,\
+    release_id TEXT NOT NULL DEFAULT ''\
+);";
+
+const SQLITE_LEDGER_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS mabox_schema_migrations (\
+    version INTEGER PRIMARY KEY,\
+    name TEXT NOT NULL,\
+    checksum TEXT NOT NULL,\
+    phase TEXT NOT NULL,\
+    applied_unix_ms INTEGER NOT NULL,\
+    release_id TEXT NOT NULL DEFAULT ''\
+);";
+
+const PG_V2_EXPAND_SQL: &str = "\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS release_id TEXT NOT NULL DEFAULT '';\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS agent_version TEXT NOT NULL DEFAULT '';\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS supported_compat_classes JSONB NOT NULL DEFAULT '[]'::jsonb;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS lifecycle_state TEXT NOT NULL DEFAULT 'active';\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS drain_reason TEXT;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS drain_deadline_unix_ms BIGINT;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS reattach_capable BOOLEAN NOT NULL DEFAULT FALSE;\
+ALTER TABLE mabox_edges ADD COLUMN IF NOT EXISTS release_id TEXT NOT NULL DEFAULT '';\
+ALTER TABLE mabox_edges ADD COLUMN IF NOT EXISTS draining BOOLEAN NOT NULL DEFAULT FALSE;\
+CREATE TABLE IF NOT EXISTS mabox_releases (\
+    release_id TEXT PRIMARY KEY,\
+    created_unix_ms BIGINT NOT NULL,\
+    payload JSONB COMPRESSION lz4 NOT NULL\
+);\
+CREATE TABLE IF NOT EXISTS mabox_rollouts (\
+    rollout_id TEXT PRIMARY KEY,\
+    pool TEXT NOT NULL DEFAULT 'default',\
+    status TEXT NOT NULL,\
+    from_release_id TEXT NOT NULL DEFAULT '',\
+    target_release_id TEXT NOT NULL,\
+    updated_unix_ms BIGINT NOT NULL,\
+    payload JSONB COMPRESSION lz4 NOT NULL\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_rollouts_pool_status \
+    ON mabox_rollouts (pool, status);";
+
+const SQLITE_V2_EXPAND_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS mabox_releases (\
+    release_id TEXT PRIMARY KEY,\
+    created_unix_ms INTEGER NOT NULL,\
+    payload_json TEXT NOT NULL\
+);\
+CREATE TABLE IF NOT EXISTS mabox_rollouts (\
+    rollout_id TEXT PRIMARY KEY,\
+    pool TEXT NOT NULL,\
+    status TEXT NOT NULL,\
+    updated_unix_ms INTEGER NOT NULL,\
+    payload_json TEXT NOT NULL\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_rollouts_pool_status \
+    ON mabox_rollouts (pool, status);";
+
+/// Returns the ordered catalog of all embedded Expand-Contract schema migrations.
+#[must_use]
+pub fn migration_catalog(
+    pg_baseline_sql: &'static str,
+    sqlite_baseline_sql: &'static str,
+) -> Vec<SchemaMigration> {
+    vec![
+        SchemaMigration {
+            version: 1,
+            name: "baseline_control_schema",
+            phase: MigrationPhase::Expand,
+            pg_sql: pg_baseline_sql,
+            sqlite_sql: sqlite_baseline_sql,
+        },
+        SchemaMigration {
+            version: 2,
+            name: "native_release_sla_expand",
+            phase: MigrationPhase::Expand,
+            pg_sql: PG_V2_EXPAND_SQL,
+            sqlite_sql: SQLITE_V2_EXPAND_SQL,
+        },
+    ]
+}
+
+/// Validates static catalog invariants (monotonic versions, no duplicates,
+/// non-empty SQL, Expand-Contract compatibility).
+///
+/// # Errors
+///
+/// Returns [`StoreError::Backend`] if the static catalog violates invariants.
+pub fn validate_migration_catalog(catalog: &[SchemaMigration]) -> Result<(), StoreError> {
+    let mut prev = 0_u32;
+    let mut seen = HashSet::new();
+    for m in catalog {
+        if m.version == 0 || m.version <= prev || !seen.insert(m.version) {
+            return Err(StoreError::Backend(format!(
+                "invalid non-monotonic migration version {}",
+                m.version
+            )));
+        }
+        if m.name.trim().is_empty() || m.pg_sql.trim().is_empty() || m.sqlite_sql.trim().is_empty()
+        {
+            return Err(StoreError::Backend(format!(
+                "migration v{} ({}) has empty metadata or SQL",
+                m.version, m.name
+            )));
+        }
+        if m.phase == MigrationPhase::Expand {
+            let pg_upper = m.pg_sql.to_ascii_uppercase();
+            if pg_upper.contains("DROP TABLE") || pg_upper.contains("DROP COLUMN") {
+                return Err(StoreError::Backend(format!(
+                    "Expand migration v{} ({}) must not execute destructive DROP DDL",
+                    m.version, m.name
+                )));
+            }
+        }
+        prev = m.version;
+    }
+    if prev != CURRENT_SCHEMA_VERSION {
+        return Err(StoreError::Backend(format!(
+            "migration catalog max version {prev} != CURRENT_SCHEMA_VERSION {CURRENT_SCHEMA_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates applied ledger rows against the local catalog and supported
+/// `[MIN_SUPPORTED_SCHEMA_VERSION, MAX_SUPPORTED_SCHEMA_VERSION]` window.
+fn verify_applied_ledger(
+    applied: &[AppliedMigration],
+    catalog: &[SchemaMigration],
+) -> Result<(u32, Vec<u32>), StoreError> {
+    let by_version: BTreeMap<u32, &SchemaMigration> =
+        catalog.iter().map(|m| (m.version, m)).collect();
+    let mut max_applied = 0_u32;
+    let mut applied_set = HashSet::new();
+
+    for row in applied {
+        max_applied = max_applied.max(row.version);
+        applied_set.insert(row.version);
+        if row.version > MAX_SUPPORTED_SCHEMA_VERSION {
+            return Err(StoreError::Backend(format!(
+                "database schema version {} exceeds binary max_supported_schema_version {} (refusing to start fail-closed)",
+                row.version, MAX_SUPPORTED_SCHEMA_VERSION
+            )));
+        }
+        if let Some(expected) = by_version.get(&row.version) {
+            let expected_sum = expected.checksum();
+            if row.checksum != expected_sum {
+                return Err(StoreError::Backend(format!(
+                    "migration checksum mismatch for v{} ({}): db={} binary={}",
+                    row.version, expected.name, row.checksum, expected_sum
+                )));
+            }
+        }
+    }
+
+    let pending: Vec<u32> = catalog
+        .iter()
+        .filter(|m| !applied_set.contains(&m.version))
+        .map(|m| m.version)
+        .collect();
+    Ok((max_applied, pending))
+}
+
+/// Inspects the SQLite migration ledger without applying pending migrations.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] on SQLite failure, checksum mismatch, or unsupported
+/// future schema version.
+pub fn check_sqlite_migrations(
+    conn: &Connection,
+    pg_baseline_sql: &'static str,
+    sqlite_baseline_sql: &'static str,
+) -> Result<MigrationStatusReport, StoreError> {
+    let catalog = migration_catalog(pg_baseline_sql, sqlite_baseline_sql);
+    validate_migration_catalog(&catalog)?;
+    conn.execute_batch(SQLITE_LEDGER_DDL)
+        .map_err(|e| StoreError::Backend(format!("sqlite migration ledger init failed: {e}")))?;
+    let applied = load_sqlite_applied(conn)?;
+    let (current_version, pending_versions) = verify_applied_ledger(&applied, &catalog)?;
+    Ok(MigrationStatusReport {
+        backend: "sqlite".to_owned(),
+        current_version,
+        target_version: CURRENT_SCHEMA_VERSION,
+        min_supported_version: MIN_SUPPORTED_SCHEMA_VERSION,
+        max_supported_version: MAX_SUPPORTED_SCHEMA_VERSION,
+        compatible: current_version <= MAX_SUPPORTED_SCHEMA_VERSION,
+        applied,
+        pending_versions,
+    })
+}
+
+/// Applies all pending Expand-Contract migrations to SQLite inside immediate
+/// transactions and records their SHA-256 checksums.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if validation fails, the DB exceeds
+/// [`MAX_SUPPORTED_SCHEMA_VERSION`], or DDL execution fails.
+pub fn apply_sqlite_migrations(
+    conn: &Connection,
+    pg_baseline_sql: &'static str,
+    sqlite_baseline_sql: &'static str,
+    release_id: &str,
+) -> Result<MigrationStatusReport, StoreError> {
+    let catalog = migration_catalog(pg_baseline_sql, sqlite_baseline_sql);
+    validate_migration_catalog(&catalog)?;
+    conn.execute_batch(SQLITE_LEDGER_DDL)
+        .map_err(|e| StoreError::Backend(format!("sqlite migration ledger init failed: {e}")))?;
+
+    let applied_before = load_sqlite_applied(conn)?;
+    let (_, pending_versions) = verify_applied_ledger(&applied_before, &catalog)?;
+    let pending_set: HashSet<u32> = pending_versions.into_iter().collect();
+
+    for migration in &catalog {
+        if !pending_set.contains(&migration.version) {
+            continue;
+        }
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| StoreError::Backend(format!("sqlite begin migration failed: {e}")))?;
+        let apply_res = (|| -> Result<(), StoreError> {
+            conn.execute_batch(migration.sqlite_sql).map_err(|e| {
+                StoreError::Backend(format!(
+                    "sqlite migration v{} ({}) failed: {e}",
+                    migration.version, migration.name
+                ))
+            })?;
+            let now = i64::try_from(unix_now_ms()).unwrap_or(i64::MAX);
+            conn.execute(
+                "INSERT INTO mabox_schema_migrations \
+                 (version, name, checksum, phase, applied_unix_ms, release_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    i64::from(migration.version),
+                    migration.name,
+                    migration.checksum(),
+                    migration.phase.as_str(),
+                    now,
+                    release_id,
+                ],
+            )
+            .map_err(|e| {
+                StoreError::Backend(format!(
+                    "sqlite record migration v{} failed: {e}",
+                    migration.version
+                ))
+            })?;
+            Ok(())
+        })();
+        match apply_res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT;").map_err(|e| {
+                    StoreError::Backend(format!("sqlite commit migration failed: {e}"))
+                })?;
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
+    }
+
+    let applied_after = load_sqlite_applied(conn)?;
+    let (current_version, pending_after) = verify_applied_ledger(&applied_after, &catalog)?;
+    Ok(MigrationStatusReport {
+        backend: "sqlite".to_owned(),
+        current_version,
+        target_version: CURRENT_SCHEMA_VERSION,
+        min_supported_version: MIN_SUPPORTED_SCHEMA_VERSION,
+        max_supported_version: MAX_SUPPORTED_SCHEMA_VERSION,
+        compatible: current_version <= MAX_SUPPORTED_SCHEMA_VERSION,
+        applied: applied_after,
+        pending_versions: pending_after,
+    })
+}
+
+fn load_sqlite_applied(conn: &Connection) -> Result<Vec<AppliedMigration>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT version, name, checksum, phase, applied_unix_ms, release_id \
+             FROM mabox_schema_migrations ORDER BY version ASC",
+        )
+        .map_err(|e| StoreError::Backend(format!("sqlite query migrations failed: {e}")))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let v: i64 = row.get(0)?;
+            let ts: i64 = row.get(4)?;
+            Ok(AppliedMigration {
+                version: u32::try_from(v).unwrap_or(0),
+                name: row.get(1)?,
+                checksum: row.get(2)?,
+                phase: row.get(3)?,
+                applied_unix_ms: u64::try_from(ts).unwrap_or(0),
+                release_id: row.get(5)?,
+            })
+        })
+        .map_err(|e| StoreError::Backend(format!("sqlite read migrations failed: {e}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(
+            row.map_err(|e| StoreError::Backend(format!("sqlite decode migration row: {e}")))?,
+        );
+    }
+    Ok(out)
+}
+
+/// Inspects the PostgreSQL migration ledger without mutating schema state.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] on PostgreSQL failure, checksum mismatch, or
+/// unsupported future schema version.
+pub async fn check_postgres_migrations(
+    client: &PgClient,
+    pg_baseline_sql: &'static str,
+    sqlite_baseline_sql: &'static str,
+) -> Result<MigrationStatusReport, StoreError> {
+    let catalog = migration_catalog(pg_baseline_sql, sqlite_baseline_sql);
+    validate_migration_catalog(&catalog)?;
+    client
+        .batch_execute(PG_LEDGER_DDL)
+        .await
+        .map_err(|e| StoreError::Backend(format!("postgres migration ledger init failed: {e}")))?;
+    let applied = load_postgres_applied(client).await?;
+    let (current_version, pending_versions) = verify_applied_ledger(&applied, &catalog)?;
+    Ok(MigrationStatusReport {
+        backend: "postgres-normalized".to_owned(),
+        current_version,
+        target_version: CURRENT_SCHEMA_VERSION,
+        min_supported_version: MIN_SUPPORTED_SCHEMA_VERSION,
+        max_supported_version: MAX_SUPPORTED_SCHEMA_VERSION,
+        compatible: current_version <= MAX_SUPPORTED_SCHEMA_VERSION,
+        applied,
+        pending_versions,
+    })
+}
+
+/// Applies all pending Expand-Contract migrations to PostgreSQL 17 under a
+/// serialized advisory lock with bounded `lock_timeout` (`5s`) so multi-replica
+/// rollouts never race or block production queries indefinitely.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if validation, locking, or DDL fails.
+pub async fn apply_postgres_migrations(
+    client: &PgClient,
+    pg_baseline_sql: &'static str,
+    sqlite_baseline_sql: &'static str,
+    release_id: &str,
+) -> Result<MigrationStatusReport, StoreError> {
+    let catalog = migration_catalog(pg_baseline_sql, sqlite_baseline_sql);
+    validate_migration_catalog(&catalog)?;
+
+    client
+        .execute(
+            "SELECT pg_advisory_lock($1)",
+            &[&PG_MIGRATION_ADVISORY_LOCK_KEY],
+        )
+        .await
+        .map_err(|e| {
+            StoreError::Backend(format!("postgres migration advisory lock failed: {e}"))
+        })?;
+
+    let result = async {
+        client
+            .batch_execute("SET lock_timeout = '5s';")
+            .await
+            .map_err(|e| StoreError::Backend(format!("postgres set lock_timeout failed: {e}")))?;
+        client.batch_execute(PG_LEDGER_DDL).await.map_err(|e| {
+            StoreError::Backend(format!("postgres migration ledger init failed: {e}"))
+        })?;
+        let applied_before = load_postgres_applied(client).await?;
+        let (_, pending_versions) = verify_applied_ledger(&applied_before, &catalog)?;
+        let pending_set: HashSet<u32> = pending_versions.into_iter().collect();
+
+        for migration in &catalog {
+            if !pending_set.contains(&migration.version) {
+                continue;
+            }
+            client.batch_execute(migration.pg_sql).await.map_err(|e| {
+                StoreError::Backend(format!(
+                    "postgres migration v{} ({}) failed: {e}",
+                    migration.version, migration.name
+                ))
+            })?;
+            let now = i64::try_from(unix_now_ms()).unwrap_or(i64::MAX);
+            let version_i32 = i32::try_from(migration.version).unwrap_or(i32::MAX);
+            client
+                .execute(
+                    "INSERT INTO mabox_schema_migrations \
+                     (version, name, checksum, phase, applied_unix_ms, release_id) \
+                     VALUES ($1, $2, $3, $4, $5, $6) \
+                     ON CONFLICT (version) DO NOTHING",
+                    &[
+                        &version_i32,
+                        &migration.name,
+                        &migration.checksum(),
+                        &migration.phase.as_str(),
+                        &now,
+                        &release_id,
+                    ],
+                )
+                .await
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "postgres record migration v{} failed: {e}",
+                        migration.version
+                    ))
+                })?;
+        }
+
+        let _ = client.batch_execute("RESET lock_timeout;").await;
+        let applied_after = load_postgres_applied(client).await?;
+        let (current_version, pending_after) = verify_applied_ledger(&applied_after, &catalog)?;
+        Ok(MigrationStatusReport {
+            backend: "postgres-normalized".to_owned(),
+            current_version,
+            target_version: CURRENT_SCHEMA_VERSION,
+            min_supported_version: MIN_SUPPORTED_SCHEMA_VERSION,
+            max_supported_version: MAX_SUPPORTED_SCHEMA_VERSION,
+            compatible: current_version <= MAX_SUPPORTED_SCHEMA_VERSION,
+            applied: applied_after,
+            pending_versions: pending_after,
+        })
+    }
+    .await;
+
+    let _ = client
+        .execute(
+            "SELECT pg_advisory_unlock($1)",
+            &[&PG_MIGRATION_ADVISORY_LOCK_KEY],
+        )
+        .await;
+    result
+}
+
+async fn load_postgres_applied(client: &PgClient) -> Result<Vec<AppliedMigration>, StoreError> {
+    let rows = client
+        .query(
+            "SELECT version, name, checksum, phase, applied_unix_ms, release_id \
+             FROM mabox_schema_migrations ORDER BY version ASC",
+            &[],
+        )
+        .await
+        .map_err(|e| StoreError::Backend(format!("postgres query migrations failed: {e}")))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let v: i32 = row.get(0);
+        let ts: i64 = row.get(4);
+        out.push(AppliedMigration {
+            version: u32::try_from(v).unwrap_or(0),
+            name: row.get(1),
+            checksum: row.get(2),
+            phase: row.get(3),
+            applied_unix_ms: u64::try_from(ts).unwrap_or(0),
+            release_id: row.get(5),
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_PG_V1: &str = "CREATE TABLE IF NOT EXISTS t_base (id INT PRIMARY KEY);";
+    const TEST_SQLITE_V1: &str =
+        "CREATE TABLE IF NOT EXISTS t_base (id INTEGER PRIMARY KEY, val TEXT NOT NULL);";
+
+    #[test]
+    fn sqlite_migrations_apply_idempotently_and_reject_tamper_or_future_version() {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+
+        let before = check_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1).expect("check");
+        assert_eq!(before.current_version, 0);
+        assert_eq!(before.pending_versions, vec![1, 2]);
+
+        let applied = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")
+            .expect("apply");
+        assert_eq!(applied.current_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(applied.pending_versions, Vec::<u32>::new());
+        assert_eq!(applied.applied.len(), 2);
+
+        // Idempotent re-apply succeeds and keeps identical ledger.
+        let again = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")
+            .expect("re-apply");
+        assert_eq!(again.current_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(again.pending_versions, Vec::<u32>::new());
+
+        // N (v1) queries still succeed against N+1 (v2) expanded database.
+        conn.execute("INSERT INTO t_base (id, val) VALUES (1, 'ok')", [])
+            .expect("v1 table works after v2 expand");
+
+        // Future schema version (> MAX_SUPPORTED_SCHEMA_VERSION) fails closed.
+        conn.execute(
+            "INSERT INTO mabox_schema_migrations \
+             (version, name, checksum, phase, applied_unix_ms, release_id) \
+             VALUES (999, 'future_contract', 'deadbeef', 'contract', 1, '9.9.9')",
+            [],
+        )
+        .expect("insert future row");
+        let err = check_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1)
+            .expect_err("future schema must fail closed");
+        assert!(
+            err.to_string()
+                .contains("exceeds binary max_supported_schema_version")
+        );
+
+        // Remove future row, tamper v2 checksum -> must fail closed.
+        conn.execute(
+            "DELETE FROM mabox_schema_migrations WHERE version = 999",
+            [],
+        )
+        .expect("cleanup future row");
+        conn.execute(
+            "UPDATE mabox_schema_migrations SET checksum = 'tampered' WHERE version = 2",
+            [],
+        )
+        .expect("tamper checksum");
+        let tamper_err = check_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1)
+            .expect_err("tampered checksum must fail closed");
+        assert!(tamper_err.to_string().contains("checksum mismatch"));
+    }
+}

@@ -210,6 +210,8 @@ struct FjallDriver {
     ks_checkpoints: Keyspace,
     ks_volumes: Keyspace,
     ks_api_keys: Keyspace,
+    ks_releases: Keyspace,
+    ks_rollouts: Keyspace,
     sync_tx: Option<UnboundedSender<Arc<SyncWaiter>>>,
     sync_thread: Option<JoinHandle<()>>,
 }
@@ -640,6 +642,54 @@ impl PersistenceBatch<'_> {
             }
         }
     }
+
+    fn put_release(&mut self, record: &crate::ReleaseManifest) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_releases,
+                    record.release_id.as_bytes(),
+                    encode_lsm_record(record)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                let payload_json =
+                    serde_json::to_string(record).map_err(StoreError::Serialization)?;
+                ops.push(SqliteOp::PutRelease {
+                    release_id: record.release_id.clone(),
+                    created_unix_ms: record.created_unix_ms,
+                    payload_json,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn put_rollout(&mut self, record: &crate::RolloutRecord) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_rollouts,
+                    record.rollout_id.as_bytes(),
+                    encode_lsm_record(record)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                let payload_json =
+                    serde_json::to_string(record).map_err(StoreError::Serialization)?;
+                ops.push(SqliteOp::PutRollout {
+                    rollout_id: record.rollout_id.clone(),
+                    pool: record.pool.clone(),
+                    status: record.status.as_str().to_owned(),
+                    updated_unix_ms: record.updated_unix_ms,
+                    payload_json,
+                });
+                Ok(())
+            }
+        }
+    }
 }
 
 struct LsmBackend {
@@ -665,6 +715,8 @@ struct LsmBackend {
     checkpoints: LockFreeMap<(String, String, String), Arc<CheckpointRecord>>,
     volumes: LockFreeMap<(String, String), Arc<VolumeRecord>>,
     api_keys: LockFreeMap<String, Arc<ApiKeyRecord>>,
+    releases: LockFreeMap<String, Arc<crate::ReleaseManifest>>,
+    rollouts: LockFreeMap<String, Arc<crate::RolloutRecord>>,
 }
 
 impl Drop for LsmBackend {
@@ -907,6 +959,12 @@ impl LsmStore {
         let ks_api_keys = db
             .keyspace("api_keys", KeyspaceCreateOptions::default)
             .map_err(lsm_err)?;
+        let ks_releases = db
+            .keyspace("releases", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
+        let ks_rollouts = db
+            .keyspace("rollouts", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
 
         let meta: LsmMeta = match ks_meta.get(META_KEY).map_err(lsm_err)? {
             Some(bytes) => decode_lsm_record(&bytes)?,
@@ -1120,6 +1178,26 @@ impl LsmStore {
             }
         }
 
+        let releases: LockFreeMap<String, Arc<crate::ReleaseManifest>> = LockFreeMap::new();
+        {
+            let rel_g = releases.pin();
+            for entry in ks_releases.iter() {
+                let (_key, val) = entry.into_inner().map_err(lsm_err)?;
+                let record: crate::ReleaseManifest = decode_lsm_record(&val)?;
+                rel_g.insert(record.release_id.clone(), Arc::new(record));
+            }
+        }
+
+        let rollouts: LockFreeMap<String, Arc<crate::RolloutRecord>> = LockFreeMap::new();
+        {
+            let ro_g = rollouts.pin();
+            for entry in ks_rollouts.iter() {
+                let (_key, val) = entry.into_inner().map_err(lsm_err)?;
+                let record: crate::RolloutRecord = decode_lsm_record(&val)?;
+                ro_g.insert(record.rollout_id.clone(), Arc::new(record));
+            }
+        }
+
         Ok(Self {
             inner: Arc::new(LsmBackend {
                 path,
@@ -1138,6 +1216,8 @@ impl LsmStore {
                     ks_checkpoints,
                     ks_volumes,
                     ks_api_keys,
+                    ks_releases,
+                    ks_rollouts,
                     sync_tx,
                     sync_thread,
                 })),
@@ -1160,6 +1240,8 @@ impl LsmStore {
                 checkpoints,
                 volumes,
                 api_keys,
+                releases,
+                rollouts,
             }),
         })
     }
@@ -1226,6 +1308,20 @@ impl LsmStore {
             let key_g = api_keys.pin();
             for record in loaded.api_keys {
                 key_g.insert(record.key_id.clone(), Arc::new(record));
+            }
+        }
+        let releases: LockFreeMap<String, Arc<crate::ReleaseManifest>> = LockFreeMap::new();
+        {
+            let rel_g = releases.pin();
+            for record in loaded.releases {
+                rel_g.insert(record.release_id.clone(), Arc::new(record));
+            }
+        }
+        let rollouts: LockFreeMap<String, Arc<crate::RolloutRecord>> = LockFreeMap::new();
+        {
+            let ro_g = rollouts.pin();
+            for record in loaded.rollouts {
+                ro_g.insert(record.rollout_id.clone(), Arc::new(record));
             }
         }
 
@@ -1335,6 +1431,8 @@ impl LsmStore {
                 checkpoints,
                 volumes,
                 api_keys,
+                releases,
+                rollouts,
             }),
         })
     }
@@ -1500,6 +1598,32 @@ impl LsmStore {
                 .then_with(|| a.key_id.cmp(&b.key_id))
         });
 
+        let mut releases: Vec<crate::ReleaseManifest> = self
+            .inner
+            .releases
+            .pin()
+            .values()
+            .map(|entry| entry.as_ref().clone())
+            .collect();
+        releases.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.release_id.cmp(&b.release_id))
+        });
+
+        let mut rollouts: Vec<crate::RolloutRecord> = self
+            .inner
+            .rollouts
+            .pin()
+            .values()
+            .map(|entry| entry.as_ref().clone())
+            .collect();
+        rollouts.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.rollout_id.cmp(&b.rollout_id))
+        });
+
         Ok(ControlState {
             version: if version == 0 { STATE_VERSION } else { version },
             store_revision: self.inner.store_revision.load(Ordering::Acquire),
@@ -1515,6 +1639,8 @@ impl LsmStore {
             checkpoints,
             volumes,
             api_keys,
+            releases,
+            rollouts,
             next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
         })
     }
@@ -1796,11 +1922,41 @@ impl LsmStore {
         now_unix_ms: u64,
     ) -> Result<(), ControlError> {
         let node_g = self.inner.nodes.pin();
-        let order = node_g
-            .get(&node.0)
+        let existing_arc = node_g.get(&node.0).cloned();
+        let order = existing_arc
+            .as_ref()
             .map_or_else(|| self.inner.alloc_order(), |existing| existing.order);
         let pool = crate::normalize_pool_id(&metrics.pool).to_owned();
         let cached_artifacts = crate::normalize_cached_artifacts(metrics.cached_artifacts);
+        let (
+            prev_release,
+            prev_agent_ver,
+            prev_compat,
+            lifecycle_state,
+            drain_reason,
+            drain_deadline_unix_ms,
+        ) = existing_arc.as_ref().map_or_else(
+            || {
+                (
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                    crate::NodeLifecycleState::Active,
+                    None,
+                    None,
+                )
+            },
+            |e| {
+                (
+                    e.item.release_id.clone(),
+                    e.item.agent_version.clone(),
+                    e.item.supported_compat_classes.clone(),
+                    e.item.lifecycle_state,
+                    e.item.drain_reason.clone(),
+                    e.item.drain_deadline_unix_ms,
+                )
+            },
+        );
         let persisted = Arc::new(Ordered {
             order,
             item: PersistedNode {
@@ -1815,6 +1971,25 @@ impl LsmStore {
                 pool,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
                 cached_artifacts,
+                release_id: if metrics.release_id.is_empty() {
+                    prev_release
+                } else {
+                    metrics.release_id
+                },
+                agent_version: if metrics.agent_version.is_empty() {
+                    prev_agent_ver
+                } else {
+                    metrics.agent_version
+                },
+                supported_compat_classes: if metrics.supported_compat_classes.is_empty() {
+                    prev_compat
+                } else {
+                    metrics.supported_compat_classes
+                },
+                lifecycle_state,
+                drain_reason,
+                drain_deadline_unix_ms,
+                reattach_capable: metrics.reattach_capable,
             },
         });
         let _ = self.inner.bump_store_revision();
@@ -1823,6 +1998,206 @@ impl LsmStore {
         self.inner.commit_batch(batch)?;
         node_g.insert(node.0.clone(), persisted);
         Ok(())
+    }
+
+    /// Transitions a node's native release/maintenance lifecycle state (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NodeNotFound`] if the node is unknown or
+    /// [`ControlError::Store`] on persistence failure.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn set_node_lifecycle_state(
+        &self,
+        node: &NodeId,
+        requested_state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> Result<crate::NodeCapacityView, ControlError> {
+        let node_g = self.inner.nodes.pin();
+        let Some(existing) = node_g.get(&node.0).cloned() else {
+            return Err(ControlError::NodeNotFound(node.clone()));
+        };
+        let active_on_node = self
+            .inner
+            .sandboxes
+            .pin()
+            .values()
+            .filter(|sb| {
+                sb.item.assigned_node.as_deref() == Some(node.as_str())
+                    && matches!(
+                        sb.item.observed,
+                        SandboxStateWire::Creating | SandboxStateWire::Running
+                    )
+            })
+            .count();
+        let effective_state =
+            if requested_state == crate::NodeLifecycleState::Draining && active_on_node == 0 {
+                crate::NodeLifecycleState::Drained
+            } else {
+                requested_state
+            };
+        let mut updated = existing.item.clone();
+        updated.lifecycle_state = effective_state;
+        if effective_state == crate::NodeLifecycleState::Active {
+            updated.drain_reason = None;
+            updated.drain_deadline_unix_ms = None;
+        } else {
+            if reason.is_some() {
+                updated.drain_reason.clone_from(&reason);
+            }
+            if deadline_unix_ms.is_some() {
+                updated.drain_deadline_unix_ms = deadline_unix_ms;
+            }
+        }
+        let ordered = Arc::new(Ordered {
+            order: existing.order,
+            item: updated,
+        });
+        let audit_seq = self.inner.alloc_seq();
+        let audit_order = self.inner.alloc_order();
+        let audit = AuditEvent {
+            event_id: format!("audit-{audit_seq}"),
+            at_unix_ms: now_unix_ms,
+            tenant: "_system".to_owned(),
+            sandbox: node.as_str().to_owned(),
+            action: format!("node.{}", effective_state.as_str()),
+            actor: "control-plane".to_owned(),
+            operation_id: None,
+            details: serde_json::json!({
+                "node_id": node.as_str(),
+                "lifecycle_state": effective_state.as_str(),
+                "reason": reason,
+                "drain_deadline_unix_ms": deadline_unix_ms,
+                "active_sandboxes": active_on_node,
+            }),
+        };
+        let _ = self.inner.bump_store_revision();
+        let mut batch = self.inner.new_batch();
+        batch.put_node(&node.0, ordered.as_ref())?;
+        batch.put_audit_event(audit_order, &audit)?;
+        self.inner.commit_batch(batch)?;
+        node_g.insert(node.0.clone(), ordered);
+        self.inner
+            .audit_events
+            .pin()
+            .insert(audit_order, Arc::new(audit));
+        self.load_state()?
+            .node_capacities()
+            .into_iter()
+            .find(|v| v.id == node.0)
+            .ok_or_else(|| ControlError::NodeNotFound(node.clone()))
+    }
+
+    /// Commits a fenced emergency preemption checkpoint uploaded by a worker
+    /// during unplanned `SIGTERM` / Spot preemption (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NotFound`] or [`ControlError::StaleFence`] on
+    /// unknown sandbox or stale fence.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_emergency_checkpoint(
+        &self,
+        report: &crate::EmergencyCheckpointReport,
+    ) -> Result<SandboxRecord, ControlError> {
+        let key = SandboxKey::new(
+            report.tenant.clone(),
+            mabox_core::SandboxId::new(report.sandbox.clone())
+                .map_err(|e| ControlError::InvalidIdentity(e.to_string()))?,
+        )?;
+        let sb_g = self.inner.sandboxes.pin();
+        let mut error_out: Option<ControlError> = None;
+        let compute = sb_g.compute(key.clone(), |entry| {
+            let Some((_, current)) = entry else {
+                error_out = Some(ControlError::NotFound(key.clone()));
+                return Operation::Abort(());
+            };
+            if current.item.runtime_generation != report.generation
+                || current.item.fence_token != report.fence_token
+            {
+                error_out = Some(ControlError::StaleFence {
+                    expected_generation: current.item.runtime_generation,
+                    expected_fence: current.item.fence_token,
+                });
+                return Operation::Abort(());
+            }
+            let mut updated = current.item.clone();
+            updated.desired = DesiredState::Paused;
+            updated.observed = SandboxStateWire::Paused;
+            updated.checkpoint = Some(report.checkpoint.clone());
+            updated.assigned_node = None;
+            updated.pending_assignment = false;
+            if let Some(compat) = report.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
+                updated.policy.required_compat_class = Some(compat.to_owned());
+            }
+            updated.revision = updated.revision.saturating_add(1);
+            updated.last_activity_unix_ms = report.at_unix_ms;
+            Operation::Insert(Arc::new(Ordered {
+                order: current.order,
+                item: updated,
+            }))
+        });
+        if let Some(err) = error_out {
+            return Err(err);
+        }
+        let Compute::Updated { new, .. } = compute else {
+            return Err(ControlError::NotFound(key));
+        };
+        let new_sb = Arc::clone(new.1);
+        let public = new_sb.item.to_public()?;
+        let cp_key = (
+            key.tenant.clone(),
+            report.checkpoint.source_sandbox.clone(),
+            report.checkpoint.checkpoint_id.clone(),
+        );
+        let cp_rec = Arc::new(CheckpointRecord {
+            tenant: key.tenant.clone(),
+            sandbox: report.checkpoint.source_sandbox.clone(),
+            checkpoint_id: report.checkpoint.checkpoint_id.clone(),
+            status: CheckpointStatus::Active,
+            pool: new_sb.item.pool_id().to_owned(),
+            node_id: Some(report.node_id.clone()),
+            storage_bytes: None,
+            compat_class_id: report
+                .compat_class_id
+                .clone()
+                .or_else(|| new_sb.item.policy.required_compat_class.clone()),
+            created_unix_ms: report.at_unix_ms,
+            deleted_unix_ms: None,
+            error: None,
+        });
+        let audit_seq = self.inner.alloc_seq();
+        let audit_order = self.inner.alloc_order();
+        let audit = AuditEvent {
+            event_id: format!("audit-{audit_seq}"),
+            at_unix_ms: report.at_unix_ms,
+            tenant: key.tenant.clone(),
+            sandbox: key.sandbox.as_str().to_owned(),
+            action: "sandbox.emergency_checkpoint".to_owned(),
+            actor: report.node_id.clone(),
+            operation_id: None,
+            details: serde_json::json!({
+                "node_id": report.node_id,
+                "generation": report.generation,
+                "fence_token": report.fence_token,
+                "checkpoint_id": report.checkpoint.checkpoint_id,
+                "compat_class_id": report.compat_class_id,
+            }),
+        };
+        let _ = self.inner.bump_store_revision();
+        let mut batch = self.inner.new_batch();
+        batch.put_sandbox(&key, new_sb.as_ref())?;
+        batch.put_checkpoint(cp_rec.as_ref())?;
+        batch.put_audit_event(audit_order, &audit)?;
+        self.inner.commit_batch(batch)?;
+        self.inner.checkpoints.pin().insert(cp_key, cp_rec);
+        self.inner
+            .audit_events
+            .pin()
+            .insert(audit_order, Arc::new(audit));
+        Ok(public)
     }
 
     /// Lock-free `create_with_policy`.
@@ -2737,6 +3112,7 @@ impl LsmStore {
                             pool: new_sb.item.pool_id().to_owned(),
                             node_id: new_sb.item.assigned_node.clone(),
                             storage_bytes: None,
+                            compat_class_id: new_sb.item.policy.required_compat_class.clone(),
                             created_unix_ms: at_unix_ms,
                             deleted_unix_ms: None,
                             error: None,
@@ -3558,6 +3934,212 @@ impl LsmStore {
         Ok(affected.len() as u64)
     }
 
+    /// Lock-free selective Track A reattach reconciliation (ADR-012): preserves
+    /// sandboxes matching a verified live `mabox-vm-shim` fence and fails
+    /// closed any unverified sandboxes assigned to `node`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when LSM persistence fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn reconcile_node_reattach(
+        &self,
+        node: &NodeId,
+        reattached: &[crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> Result<crate::ReattachReconciliationReport, ControlError> {
+        let verified: HashSet<(&str, &str, u64, u64)> = reattached
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.observed,
+                    SandboxStateWire::Running | SandboxStateWire::Paused
+                )
+            })
+            .map(|r| {
+                (
+                    r.tenant.as_str(),
+                    r.sandbox.as_str(),
+                    r.generation,
+                    r.fence_token,
+                )
+            })
+            .collect();
+
+        let mut candidate_keys: Vec<(u64, SandboxKey)> = self
+            .inner
+            .sandboxes
+            .pin()
+            .iter()
+            .filter(|(_, entry)| {
+                entry.item.assigned_node.as_deref() == Some(node.0.as_str())
+                    && !matches!(
+                        entry.item.observed,
+                        SandboxStateWire::Stopped | SandboxStateWire::Failed
+                    )
+            })
+            .map(|(k, entry)| (entry.order, k.clone()))
+            .collect();
+        candidate_keys.sort_by_key(|(order, _)| *order);
+
+        let mut preserved_count = 0_u64;
+        let mut affected = HashSet::new();
+        let mut metering_transitions = Vec::new();
+        let mut batch = self.inner.new_batch();
+        let sb_g = self.inner.sandboxes.pin();
+        for (_, key) in candidate_keys {
+            let mut was_preserved = false;
+            let compute = sb_g.compute(key.clone(), |entry| match entry {
+                Some((_, current))
+                    if current.item.assigned_node.as_deref() == Some(node.0.as_str())
+                        && !matches!(
+                            current.item.observed,
+                            SandboxStateWire::Stopped | SandboxStateWire::Failed
+                        ) =>
+                {
+                    if verified.contains(&(
+                        current.item.tenant.as_str(),
+                        current.item.sandbox.as_str(),
+                        current.item.runtime_generation,
+                        current.item.fence_token,
+                    )) {
+                        was_preserved = true;
+                        return Operation::Abort(());
+                    }
+                    let mut updated = current.item.clone();
+                    updated.observed = SandboxStateWire::Failed;
+                    updated.desired = DesiredState::Stopped;
+                    updated.assigned_node = None;
+                    updated.runtime_generation = updated.runtime_generation.saturating_add(1);
+                    updated.fence_token = updated.fence_token.saturating_add(1);
+                    updated.revision = updated.revision.saturating_add(1);
+                    Operation::Insert(Arc::new(Ordered {
+                        order: current.order,
+                        item: updated,
+                    }))
+                }
+                _ => Operation::Abort(()),
+            });
+            if was_preserved {
+                preserved_count = preserved_count.saturating_add(1);
+            } else if let Compute::Updated { new, .. } = compute {
+                self.inner.sync_autopause_index(&key, &new.1.item);
+                batch.put_sandbox(&key, new.1.as_ref())?;
+                affected.insert((key.tenant.clone(), key.sandbox.as_str().to_owned()));
+                metering_transitions.push((
+                    new.1.item.tenant.clone(),
+                    new.1.item.sandbox.clone(),
+                    new.1.item.spec.vcpu_count,
+                    new.1.item.spec.memory_mib,
+                    new.1.item.runtime_generation,
+                    new.1.item.fence_token,
+                ));
+            }
+        }
+        drop(sb_g);
+
+        if !affected.is_empty() {
+            let mut matching_ops: Vec<(u64, String)> = self
+                .inner
+                .operations
+                .pin()
+                .values()
+                .filter(|entry| {
+                    matches!(
+                        entry.item.phase,
+                        OperationPhase::Pending | OperationPhase::Running
+                    ) && affected.contains(&(entry.item.tenant.clone(), entry.item.sandbox.clone()))
+                })
+                .map(|entry| (entry.order, entry.item.id.clone()))
+                .collect();
+            matching_ops.sort_by_key(|(order, _)| *order);
+
+            let op_g = self.inner.operations.pin();
+            let aud_g = self.inner.audit_events.pin();
+            for (_, op_id) in matching_ops {
+                let compute = op_g.compute(op_id.clone(), |entry| match entry {
+                    Some((_, current))
+                        if matches!(
+                            current.item.phase,
+                            OperationPhase::Pending | OperationPhase::Running
+                        ) =>
+                    {
+                        let mut updated = current.item.clone();
+                        updated.phase = OperationPhase::Failed;
+                        updated.error =
+                            Some("node restarted without verified shim reattach".to_owned());
+                        Operation::Insert(Arc::new(Ordered {
+                            order: current.order,
+                            item: updated,
+                        }))
+                    }
+                    _ => Operation::Abort(()),
+                });
+                if let Compute::Updated { new, .. } = compute {
+                    self.inner.sync_running_op_index(&new.1.item);
+                    batch.put_operation(&op_id, new.1.as_ref())?;
+                    let audit_seq = self.inner.alloc_seq();
+                    let audit_order = self.inner.alloc_order();
+                    let audit = make_op_transitioned_audit_at(audit_seq, &new.1.item, at_unix_ms);
+                    batch.put_audit_event(audit_order, &audit)?;
+                    aud_g.insert(audit_order, Arc::new(audit));
+                }
+            }
+            for (tenant, sandbox, vcpu_count, memory_mib, generation, fence_token) in
+                metering_transitions
+            {
+                let audit_seq = self.inner.alloc_seq();
+                let audit_order = self.inner.alloc_order();
+                let audit = make_metering_state_transition_audit(
+                    audit_seq,
+                    &tenant,
+                    &sandbox,
+                    None,
+                    SandboxStateWire::Failed,
+                    vcpu_count,
+                    memory_mib,
+                    generation,
+                    fence_token,
+                    at_unix_ms,
+                );
+                batch.put_audit_event(audit_order, &audit)?;
+                aud_g.insert(audit_order, Arc::new(audit));
+            }
+        }
+
+        let failed_closed_count = affected.len() as u64;
+        if preserved_count > 0 || failed_closed_count > 0 {
+            let audit_seq = self.inner.alloc_seq();
+            let audit_order = self.inner.alloc_order();
+            let audit = AuditEvent {
+                event_id: format!("audit-{audit_seq}"),
+                at_unix_ms,
+                tenant: "_system".to_owned(),
+                sandbox: node.as_str().to_owned(),
+                action: "node.reattach_reconciled".to_owned(),
+                actor: node.as_str().to_owned(),
+                operation_id: None,
+                details: serde_json::json!({
+                    "node_id": node.as_str(),
+                    "preserved_count": preserved_count,
+                    "failed_closed_count": failed_closed_count,
+                }),
+            };
+            batch.put_audit_event(audit_order, &audit)?;
+            self.inner
+                .audit_events
+                .pin()
+                .insert(audit_order, Arc::new(audit));
+            let _ = self.inner.bump_store_revision();
+            self.inner.commit_batch(batch)?;
+        }
+
+        Ok(crate::ReattachReconciliationReport {
+            preserved_count,
+            failed_closed_count,
+        })
+    }
+
     /// Lock-free `execute_defrag_step`: advances pending fenced defragmentation restores
     /// and initiates pauses for newly planned low-utilization node migrations.
     ///
@@ -3795,6 +4377,18 @@ impl LsmStore {
             .map(|node| node.id.clone())
             .collect();
         preempting_nodes.sort();
+        let mut draining_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.lifecycle_state == crate::NodeLifecycleState::Draining)
+            .map(|node| node.id.clone())
+            .collect();
+        draining_nodes.sort();
+        let mut drained_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.lifecycle_state == crate::NodeLifecycleState::Drained)
+            .map(|node| node.id.clone())
+            .collect();
+        drained_nodes.sort();
 
         Ok(RebalanceExecutionReport {
             planned,
@@ -3802,6 +4396,8 @@ impl LsmStore {
             restored_operations,
             overcommitted_nodes,
             preempting_nodes,
+            draining_nodes,
+            drained_nodes,
         })
     }
 
@@ -4742,6 +5338,18 @@ impl LsmStore {
                 batch.remove_api_key(&stale);
                 key_g.remove(&stale);
             }
+        }
+
+        let releases_g = self.inner.releases.pin();
+        for rel in &state.releases {
+            batch.put_release(rel)?;
+            releases_g.insert(rel.release_id.clone(), Arc::new(rel.clone()));
+        }
+
+        let ro_g = self.inner.rollouts.pin();
+        for ro in &state.rollouts {
+            batch.put_rollout(ro)?;
+            ro_g.insert(ro.rollout_id.clone(), Arc::new(ro.clone()));
         }
 
         let max_len = [
@@ -5709,6 +6317,233 @@ impl LsmStore {
         key_g.remove(key_id);
         self.inner.audit_events.pin().insert(order, Arc::new(audit));
         Ok(Some(removed))
+    }
+
+    /// Registers an immutable release manifest (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation failure, immutable conflict, or LSM commit error.
+    pub fn register_release(
+        &self,
+        manifest: &crate::ReleaseManifest,
+    ) -> Result<crate::ReleaseManifest, ControlError> {
+        manifest.validate()?;
+        let rel_g = self.inner.releases.pin();
+        if let Some(existing) = rel_g.get(&manifest.release_id) {
+            if existing.as_ref() == manifest {
+                return Ok(existing.as_ref().clone());
+            }
+            return Err(ControlError::InvalidSpec(format!(
+                "release_id {:?} already registered with a different immutable manifest",
+                manifest.release_id
+            )));
+        }
+        let audit_seq = self.inner.alloc_seq();
+        let audit_order = self.inner.alloc_order();
+        let audit = AuditEvent {
+            event_id: format!("audit-{audit_seq}"),
+            at_unix_ms: manifest.created_unix_ms,
+            tenant: "_system".to_owned(),
+            sandbox: manifest.release_id.clone(),
+            action: "release.registered".to_owned(),
+            actor: "control-plane".to_owned(),
+            operation_id: None,
+            details: serde_json::json!({
+                "release_id": manifest.release_id,
+                "git_sha": manifest.git_sha,
+                "compat_class_id": manifest.runtime_compat.compat_class_id,
+            }),
+        };
+        let mut batch = self.inner.new_batch();
+        batch.put_release(manifest)?;
+        batch.put_audit_event(audit_order, &audit)?;
+        self.inner.commit_batch_with_meta(batch)?;
+        rel_g.insert(manifest.release_id.clone(), Arc::new(manifest.clone()));
+        self.inner
+            .audit_events
+            .pin()
+            .insert(audit_order, Arc::new(audit));
+        Ok(manifest.clone())
+    }
+
+    /// Looks up one registered release manifest by `release_id`.
+    #[must_use]
+    pub fn get_release(&self, release_id: &str) -> Option<crate::ReleaseManifest> {
+        self.inner
+            .releases
+            .pin()
+            .get(release_id)
+            .map(|r| r.as_ref().clone())
+    }
+
+    /// Lists all registered release manifests newest first.
+    #[must_use]
+    pub fn list_releases(&self) -> Vec<crate::ReleaseManifest> {
+        let mut out: Vec<crate::ReleaseManifest> = self
+            .inner
+            .releases
+            .pin()
+            .values()
+            .map(|r| r.as_ref().clone())
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.release_id.cmp(&b.release_id))
+        });
+        out
+    }
+
+    /// Creates a new native rollout record (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing release, duplicate id, active pool rollout, or commit error.
+    pub fn create_rollout(
+        &self,
+        rollout: &crate::RolloutRecord,
+    ) -> Result<crate::RolloutRecord, ControlError> {
+        if self
+            .inner
+            .releases
+            .pin()
+            .get(&rollout.target_release_id)
+            .is_none()
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "target release {:?} is not registered",
+                rollout.target_release_id
+            )));
+        }
+        let norm_pool = normalize_pool_id(&rollout.pool);
+        let ro_g = self.inner.rollouts.pin();
+        if ro_g.get(&rollout.rollout_id).is_some() {
+            return Err(ControlError::InvalidSpec(format!(
+                "rollout_id {:?} already exists",
+                rollout.rollout_id
+            )));
+        }
+        if ro_g
+            .values()
+            .any(|r| normalize_pool_id(&r.pool) == norm_pool && !r.status.is_terminal())
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "pool {norm_pool:?} already has an active non-terminal rollout"
+            )));
+        }
+        let audit_seq = self.inner.alloc_seq();
+        let audit_order = self.inner.alloc_order();
+        let audit = AuditEvent {
+            event_id: format!("audit-{audit_seq}"),
+            at_unix_ms: rollout.created_unix_ms,
+            tenant: "_system".to_owned(),
+            sandbox: rollout.rollout_id.clone(),
+            action: "rollout.created".to_owned(),
+            actor: "control-plane".to_owned(),
+            operation_id: None,
+            details: serde_json::json!({
+                "rollout_id": rollout.rollout_id,
+                "pool": norm_pool,
+                "from_release_id": rollout.from_release_id,
+                "target_release_id": rollout.target_release_id,
+                "effective_strategy": rollout.effective_strategy.as_str(),
+            }),
+        };
+        let mut batch = self.inner.new_batch();
+        batch.put_rollout(rollout)?;
+        batch.put_audit_event(audit_order, &audit)?;
+        self.inner.commit_batch_with_meta(batch)?;
+        ro_g.insert(rollout.rollout_id.clone(), Arc::new(rollout.clone()));
+        self.inner
+            .audit_events
+            .pin()
+            .insert(audit_order, Arc::new(audit));
+        Ok(rollout.clone())
+    }
+
+    /// Looks up one rollout record by `rollout_id`.
+    #[must_use]
+    pub fn get_rollout(&self, rollout_id: &str) -> Option<crate::RolloutRecord> {
+        self.inner
+            .rollouts
+            .pin()
+            .get(rollout_id)
+            .map(|r| r.as_ref().clone())
+    }
+
+    /// Lists rollout records, optionally filtered by `pool`.
+    #[must_use]
+    pub fn list_rollouts(&self, pool: Option<&str>) -> Vec<crate::RolloutRecord> {
+        let target_pool = pool.map(normalize_pool_id);
+        let mut out: Vec<crate::RolloutRecord> = self
+            .inner
+            .rollouts
+            .pin()
+            .values()
+            .filter(|r| target_pool.is_none_or(|p| normalize_pool_id(&r.pool) == p))
+            .map(|r| r.as_ref().clone())
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.rollout_id.cmp(&b.rollout_id))
+        });
+        out
+    }
+
+    /// Persists an updated rollout record and appends an audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the rollout does not exist or commit fails.
+    pub fn update_rollout(
+        &self,
+        rollout: &crate::RolloutRecord,
+    ) -> Result<crate::RolloutRecord, ControlError> {
+        let ro_g = self.inner.rollouts.pin();
+        if ro_g.get(&rollout.rollout_id).is_none() {
+            return Err(ControlError::InvalidSpec(format!(
+                "rollout {:?} not found",
+                rollout.rollout_id
+            )));
+        }
+        let action = if rollout.status == crate::RolloutStatus::RolledBack {
+            "rollout.rolled_back"
+        } else if rollout.status == crate::RolloutStatus::Succeeded {
+            "rollout.succeeded"
+        } else {
+            "rollout.updated"
+        };
+        let audit_seq = self.inner.alloc_seq();
+        let audit_order = self.inner.alloc_order();
+        let audit = AuditEvent {
+            event_id: format!("audit-{audit_seq}"),
+            at_unix_ms: rollout.updated_unix_ms,
+            tenant: "_system".to_owned(),
+            sandbox: rollout.rollout_id.clone(),
+            action: action.to_owned(),
+            actor: "control-plane".to_owned(),
+            operation_id: None,
+            details: serde_json::json!({
+                "rollout_id": rollout.rollout_id,
+                "pool": rollout.pool,
+                "phase": rollout.phase.as_str(),
+                "status": rollout.status.as_str(),
+                "current_wave_index": rollout.current_wave_index,
+                "rollback_reason": rollout.rollback_reason,
+            }),
+        };
+        let mut batch = self.inner.new_batch();
+        batch.put_rollout(rollout)?;
+        batch.put_audit_event(audit_order, &audit)?;
+        self.inner.commit_batch_with_meta(batch)?;
+        ro_g.insert(rollout.rollout_id.clone(), Arc::new(rollout.clone()));
+        self.inner
+            .audit_events
+            .pin()
+            .insert(audit_order, Arc::new(audit));
+        Ok(rollout.clone())
     }
 }
 

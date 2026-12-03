@@ -46,7 +46,7 @@ use crate::{
     RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxListFilter,
     SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
     TemplateBuildEvent, TemplateRecord, TemplateStatus, VolumeAttachment, VolumeRecord,
-    VolumeStatus, VolumeSyncEvent, apply_template_build_event, check_volume_attach_allowed,
+    VolumeStatus, VolumeSyncEvent, apply_template_build_event, check_volume_attachment_allowed,
     command_is_valid_for_state, decode_operation_cursor, decode_sandbox_cursor,
     encode_operation_cursor, encode_sandbox_cursor, is_default_pool_id,
     metering_state_transition_details, normalize_pool_id, operation_matches_filter,
@@ -6266,12 +6266,9 @@ impl LsmStore {
                 )));
                 return Operation::Abort(());
             };
-            if let Err(err) = check_volume_attach_allowed(
-                current.as_ref(),
-                &attachment.sandbox,
-                attachment.read_only,
-                sandbox_pool,
-            ) {
+            if let Err(err) =
+                check_volume_attachment_allowed(current.as_ref(), attachment, sandbox_pool)
+            {
                 abort_err = Some(err);
                 return Operation::Abort(());
             }

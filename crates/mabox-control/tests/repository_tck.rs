@@ -910,6 +910,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         sandbox: "sb-vol-1".to_owned(),
         mount_path: "/data".to_owned(),
         read_only: false,
+        ephemeral: false,
         attached_unix_ms: 9_100,
     };
     assert!(
@@ -960,6 +961,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         sandbox: "sb-vol-2".to_owned(),
         mount_path: "/data".to_owned(),
         read_only: true,
+        ephemeral: false,
         attached_unix_ms: 9_150,
     };
     assert!(
@@ -968,6 +970,40 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             .is_err(),
         "[{backend}] attaching RO while RW writer is active must be rejected"
     );
+
+    // Concurrent ephemeral CoW cache clones (e.g. CI PR runners) ARE allowed
+    // alongside an active RW writer because they clone the immutable committed
+    // digest and never write back to durable storage.
+    let cow_pr_1 = VolumeAttachment {
+        sandbox: "sb-ci-pr-1".to_owned(),
+        mount_path: "/cache".to_owned(),
+        read_only: false,
+        ephemeral: true,
+        attached_unix_ms: 9_160,
+    };
+    let cow_pr_2 = VolumeAttachment {
+        sandbox: "sb-ci-pr-2".to_owned(),
+        mount_path: "/cache".to_owned(),
+        read_only: false,
+        ephemeral: true,
+        attached_unix_ms: 9_165,
+    };
+    let v_cow1 = repo
+        .attach_volume("tenant-tck", "vol-data", &cow_pr_1, "default", 9_160)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] attach ephemeral CoW 1 alongside RW: {e}"));
+    assert_eq!(v_cow1.attachments.len(), 2);
+    let v_cow2 = repo
+        .attach_volume("tenant-tck", "vol-data", &cow_pr_2, "default", 9_165)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] attach ephemeral CoW 2 alongside RW: {e}"));
+    assert_eq!(v_cow2.attachments.len(), 3);
+    repo.detach_volume("tenant-tck", "vol-data", "sb-ci-pr-1", None, 9_170)
+        .await
+        .expect("detach ephemeral CoW 1");
+    repo.detach_volume("tenant-tck", "vol-data", "sb-ci-pr-2", None, 9_175)
+        .await
+        .expect("detach ephemeral CoW 2");
 
     // Deleting an attached volume fails closed.
     assert!(
@@ -1063,12 +1099,14 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         sandbox: "sb-ro-1".to_owned(),
         mount_path: "/ro".to_owned(),
         read_only: true,
+        ephemeral: false,
         attached_unix_ms: 9_300,
     };
     let ro_2 = VolumeAttachment {
         sandbox: "sb-ro-2".to_owned(),
         mount_path: "/ro".to_owned(),
         read_only: true,
+        ephemeral: false,
         attached_unix_ms: 9_310,
     };
     let v_ro1 = repo

@@ -95,6 +95,11 @@ impl VolumeStatus {
     }
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Active binding of a persistent volume to one sandbox.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VolumeAttachment {
@@ -102,6 +107,12 @@ pub struct VolumeAttachment {
     pub mount_path: String,
     #[serde(default)]
     pub read_only: bool,
+    /// When `true`, the sandbox mounts an isolated `CoW` clone of the volume's
+    /// last committed `storage_digest` (writable inside the guest, never synced
+    /// back to durable storage). Enables concurrent CI PR builds alongside a
+    /// `main` read-write cache writer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ephemeral: bool,
     pub attached_unix_ms: u64,
 }
 
@@ -159,21 +170,26 @@ pub struct VolumeSyncEvent {
     pub at_unix_ms: u64,
 }
 
-/// Validates whether `volume` can be attached to `sandbox` in `sandbox_pool`
-/// with the requested `read_only` mode.
+/// Validates whether `attachment` can bind `volume` in `sandbox_pool`.
 ///
-/// Enforces single-writer exclusivity: a read-write attach requires zero other
-/// attachments; a read-only attach is allowed concurrently with other read-only
-/// attachments as long as no writer is active.
+/// Enforces single-writer exclusivity for durable attachments while allowing
+/// concurrent [`VolumeAttachment::ephemeral`] `CoW` cache clones:
+/// - An `ephemeral` attachment clones the volume's last committed immutable
+///   digest and never writes back, so multiple ephemeral sandboxes may attach
+///   concurrently alongside read-only readers or a single read-write writer.
+/// - A durable read-write attachment (`!read_only && !ephemeral`) requires zero
+///   other durable (non-ephemeral) attachments.
+/// - A durable read-only attachment (`read_only && !ephemeral`) is allowed
+///   concurrently with other readers/ephemeral clones as long as no durable
+///   writer is active.
 ///
 /// # Errors
 ///
 /// Returns [`ControlError::InvalidNodeState`] on pool mismatch, deleting state,
 /// or writer/reader attach conflict.
-pub fn check_volume_attach_allowed(
+pub fn check_volume_attachment_allowed(
     volume: &VolumeRecord,
-    sandbox: &str,
-    read_only: bool,
+    attachment: &VolumeAttachment,
     sandbox_pool: &str,
 ) -> Result<(), ControlError> {
     if volume.status == VolumeStatus::Deleting {
@@ -186,30 +202,58 @@ pub fn check_volume_attach_allowed(
     let sb_pool = normalize_pool_id(sandbox_pool);
     if vol_pool != sb_pool {
         return Err(ControlError::InvalidNodeState(format!(
-            "cross-pool volume attach rejected: volume {} belongs to pool {vol_pool}, sandbox {sandbox} requires pool {sb_pool}",
-            volume.volume_id
+            "cross-pool volume attach rejected: volume {} belongs to pool {vol_pool}, sandbox {} requires pool {sb_pool}",
+            volume.volume_id, attachment.sandbox
         )));
     }
-    let others: Vec<&VolumeAttachment> = volume
+    if attachment.ephemeral {
+        return Ok(());
+    }
+    let durable_others: Vec<&VolumeAttachment> = volume
         .attachments
         .iter()
-        .filter(|att| att.sandbox != sandbox)
+        .filter(|att| att.sandbox != attachment.sandbox && !att.ephemeral)
         .collect();
-    if !read_only && !others.is_empty() {
-        let holders: Vec<&str> = others.iter().map(|a| a.sandbox.as_str()).collect();
+    if !attachment.read_only && !durable_others.is_empty() {
+        let holders: Vec<&str> = durable_others.iter().map(|a| a.sandbox.as_str()).collect();
         return Err(ControlError::InvalidNodeState(format!(
             "volume {} is already attached to sandbox(es) {}",
             volume.volume_id,
             holders.join(", ")
         )));
     }
-    if read_only && let Some(writer) = others.iter().find(|a| !a.read_only) {
+    if attachment.read_only
+        && let Some(writer) = durable_others.iter().find(|a| !a.read_only)
+    {
         return Err(ControlError::InvalidNodeState(format!(
             "volume {} is attached read-write by sandbox {}",
             volume.volume_id, writer.sandbox
         )));
     }
     Ok(())
+}
+
+/// Validates whether `volume` can be attached to `sandbox` in `sandbox_pool`
+/// with the requested durable `read_only` mode (`ephemeral = false`).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidNodeState`] on pool mismatch, deleting state,
+/// or writer/reader attach conflict.
+pub fn check_volume_attach_allowed(
+    volume: &VolumeRecord,
+    sandbox: &str,
+    read_only: bool,
+    sandbox_pool: &str,
+) -> Result<(), ControlError> {
+    let attachment = VolumeAttachment {
+        sandbox: sandbox.to_owned(),
+        mount_path: String::new(),
+        read_only,
+        ephemeral: false,
+        attached_unix_ms: 0,
+    };
+    check_volume_attachment_allowed(volume, &attachment, sandbox_pool)
 }
 
 /// Verifies that `volume` is not attached to or referenced by any active

@@ -7,6 +7,9 @@
       "type": "string",
       "enum": ["singleNode", "cloud", "controlOnly"]
     },
+    "releaseId": {
+      "type": "string"
+    },
     "profilesJson": {
       "type": "string"
     },
@@ -15,6 +18,10 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "replicas": {"type": "integer", "minimum": 1},
+        "terminationGracePeriodSeconds": {"type": "integer", "minimum": 0},
+        "drainPreStopMs": {"type": "integer", "minimum": 0},
+        "drainTimeoutMs": {"type": "integer", "minimum": 0},
+        "autoMigrate": {"type": "boolean"},
         "autoscaling": {
           "type": "object",
           "properties": {
@@ -58,6 +65,22 @@
       "type": "object",
       "properties": {
         "enabled": {"type": "boolean"},
+        "updateStrategy": {
+          "type": "object",
+          "properties": {
+            "type": {"type": "string", "enum": ["OnDelete", "RollingUpdate"]}
+          }
+        },
+        "cpuTemplate": {"type": "string"},
+        "reattachEnabled": {"type": "boolean"},
+        "runtimeSlotsDir": {"type": "string", "minLength": 1},
+        "streamDrainTimeoutSecs": {"type": "integer", "minimum": 0},
+        "supervisor": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"}
+          }
+        },
         "cloudOnly": {"type": "boolean"},
         "privileged": {"type": "boolean"},
         "terminationGracePeriodSeconds": {"type": ["integer", "null"], "minimum": 0},
@@ -207,6 +230,37 @@
         "env": {"type": "array"},
         "apiPort": {"type": "integer", "minimum": 1, "maximum": 65535},
         "consolePort": {"type": "integer", "minimum": 1, "maximum": 65535}
+      }
+    },
+    "migrations": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "backoffLimit": {"type": "integer", "minimum": 0},
+        "activeDeadlineSeconds": {"type": "integer", "minimum": 1}
+      }
+    },
+    "edge": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "replicas": {"type": "integer", "minimum": 1},
+        "pool": {"type": "string", "minLength": 1},
+        "httpPort": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "tunnelPort": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "terminationGracePeriodSeconds": {"type": "integer", "minimum": 0},
+        "lbDrainDelaySecs": {"type": "integer", "minimum": 0},
+        "drainTimeoutSecs": {"type": "integer", "minimum": 0},
+        "image": {
+          "type": "object",
+          "required": ["repository", "tag"],
+          "properties": {
+            "repository": {"type": "string", "minLength": 1},
+            "tag": {"type": "string", "minLength": 1},
+            "digest": {"type": "string"},
+            "pullPolicy": {"type": "string", "minLength": 1}
+          }
+        }
       }
     }
   }

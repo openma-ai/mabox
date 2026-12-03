@@ -1,8 +1,13 @@
 # Cloud Run v1 Service manifest for stateless, scale-to-zero mabox-control-server.
 #
-# Deploy with:
-#   gcloud run services replace deploy/serverless/cloud-run-control.yaml \
-#     --region us-central1
+# Zero-downtime release procedure (ADR-012):
+#   1. Apply Expand-only DB migrations first (idempotent, PG advisory-locked):
+#        mabox-control-server migrate --apply
+#   2. Deploy new revision with --no-traffic and verify GET /v1/version + /readyz:
+#        gcloud run services replace deploy/serverless/cloud-run-control.yaml \
+#          --region us-central1 --no-traffic
+#   3. Shift traffic progressively (10% -> 50% -> 100%); SIGTERM triggers
+#      /readyz=503 + long-poll drain cleanly inside Cloud Run's 10s stop budget.
 #
 # Replace all REPLACE_ME_* placeholders before applying:
 #   - REPLACE_ME_PROJECT_ID   : GCP project ID
@@ -73,6 +78,16 @@ spec:
               value: "true"
             - name: MABOX_DATABASE_SCHEMA
               value: "normalized"
+            # ADR-012 native release metadata & Cloud Run 10s SIGTERM drain budget
+            # (1.5s /readyz=503 + immediate long-poll wakeup, 7s in-flight drain):
+            - name: MABOX_RELEASE_ID
+              value: "0.1.0"
+            - name: MABOX_AUTO_MIGRATE
+              value: "true"
+            - name: MABOX_CONTROL_DRAIN_PRE_STOP_MS
+              value: "1500"
+            - name: MABOX_CONTROL_DRAIN_TIMEOUT_MS
+              value: "7000"
             - name: MABOX_SCHEDULER_STRATEGY
               value: "most_loaded"
             - name: MABOX_ARTIFACT_ROOTFS
@@ -143,6 +158,13 @@ spec:
               value: "REPLACE_ME_MABOX_BUCKET"
             - name: MABOX_GCE_ARTIFACTS_GCS_PREFIX
               value: "gs://REPLACE_ME_MABOX_BUCKET/artifacts/v0.1.0"
+            # ADR-012 worker release compatibility & Track A zero-pause reattach:
+            - name: MABOX_GCE_RELEASE_ID
+              value: "0.1.0"
+            - name: MABOX_GCE_CPU_TEMPLATE
+              value: "C3"
+            - name: MABOX_GCE_REATTACH_ENABLED
+              value: "true"
             # Multi-pool isolation & Active-Active edge ingress proxy configuration:
             - name: MABOX_PREVIEW_DOMAIN
               value: "mabox.dev"

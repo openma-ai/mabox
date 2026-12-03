@@ -427,6 +427,10 @@ impl Daemon {
                 let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
                 let mut config =
                     FirecrackerRuntimeConfig::new(firecracker_bin, kernel_image, &state_dir);
+                if let Ok(boot_args) = env::var("MABOX_BOOT_ARGS") {
+                    config.boot_args = boot_args;
+                }
+                config.storage_config = mabox_node::layer_store_config_from_env();
                 config.incremental_snapshots = parse_bool_env_default(
                     env::var("MABOX_INCREMENTAL_SNAPSHOTS").ok().as_deref(),
                     true,
@@ -437,9 +441,11 @@ impl Daemon {
                     env::var("MABOX_UFFD_LAZY_MEMORY").ok().as_deref(),
                     true,
                 );
+                // Single-node `mabox-daemon` has no remote object store, so skip
+                // building remote Range-GET chunk indices by default unless opted in.
                 config.chunked_lazy_memory = parse_bool_env_default(
                     env::var("MABOX_CHUNKED_LAZY_MEMORY").ok().as_deref(),
-                    true,
+                    false,
                 );
                 config.tap_network = TapNetworkConfig::from_env()
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;

@@ -1366,7 +1366,8 @@ impl FirecrackerRuntimeConfig {
             firecracker_bin: firecracker_bin.into(),
             kernel_image: kernel_image.into(),
             state_dir: state_dir.into(),
-            boot_args: "console=ttyS0 reboot=k panic=1 pci=off".to_owned(),
+            boot_args: "reboot=k panic=1 pci=off quiet loglevel=0 8250.nr_uarts=0 i8042.noaux"
+                .to_owned(),
             startup_timeout: Duration::from_secs(5),
             incremental_snapshots: false,
             evict_on_pause: false,
@@ -4591,6 +4592,12 @@ impl RuntimeControl for FirecrackerRuntime {
             );
         }
 
+        // Local single-layer full memory snapshots (`memory_layers.is_empty()` and
+        // already present in local CAS) bypass userspace `UffdMemoryServer` when
+        // `prefer_shared_local_memory` is enabled (the default), falling straight
+        // through to `resolve_prepared_full_memory_readonly` (`MemoryBackendType::File`,
+        // `O_RDONLY + MAP_PRIVATE`) so the kernel performs lazy demand paging and
+        // shares read-only page-cache frames across concurrent forks.
         let use_shared_local_file = remaining_prepared.as_ref().is_some_and(|prepared_ref| {
             should_use_shared_local_memory_file(
                 self.config.prefer_shared_local_memory,

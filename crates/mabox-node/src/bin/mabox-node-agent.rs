@@ -2433,8 +2433,14 @@ fn runtime_config(
     );
     config.uffd_prefetch_pages =
         parse_uffd_prefetch_pages(env::var("MABOX_UFFD_PREFETCH_PAGES").ok().as_deref());
-    config.chunked_lazy_memory =
-        parse_bool_env_default(env::var("MABOX_CHUNKED_LAZY_MEMORY").ok().as_deref(), true);
+    let remote_storage_configured = env::var("MABOX_STORAGE_BACKEND").is_ok_and(|value| {
+        let trimmed = value.trim();
+        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("local")
+    });
+    config.chunked_lazy_memory = parse_bool_env_default(
+        env::var("MABOX_CHUNKED_LAZY_MEMORY").ok().as_deref(),
+        remote_storage_configured,
+    );
     config.remote_prefetch_chunks = env::var("MABOX_REMOTE_PREFETCH_CHUNKS")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())

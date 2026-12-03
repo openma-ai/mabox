@@ -541,6 +541,16 @@ pub fn render_nftables_ruleset(
         out,
         "    type filter hook forward priority -10; policy accept;"
     );
+    if config.enable_nat {
+        let _ = writeln!(
+            out,
+            "    iifname \"{tap}\" tcp flags syn tcp option maxseg size set rt mtu"
+        );
+        let _ = writeln!(
+            out,
+            "    oifname \"{tap}\" tcp flags syn tcp option maxseg size set rt mtu"
+        );
+    }
     let _ = writeln!(out, "    iifname \"{tap}\" jump egress");
     let _ = writeln!(out, "    oifname \"{tap}\" jump ingress");
     let _ = writeln!(out, "  }}");
@@ -785,6 +795,50 @@ fn rule_matches_packet(
     Ok(dst_port >= rule.port_start && dst_port <= rule.port_end)
 }
 
+/// Parses `/proc/net/route` content and returns the interface name of the
+/// default IPv4 route (`Destination == 00000000` with the `RTF_UP` bit set).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_net_route_default_iface(contents: &str) -> Option<String> {
+    for line in contents.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let iface = fields.next()?;
+        let destination = fields.next()?;
+        let _gateway = fields.next()?;
+        let flags_hex = fields.next()?;
+        if destination == "00000000"
+            && let Ok(flags) = u32::from_str_radix(flags_hex, 16)
+            && (flags & 0x1) != 0
+        {
+            return Some(iface.to_owned());
+        }
+    }
+    None
+}
+
+fn clamp_mtu_to_upstream(configured_mtu: u16, upstream_mtu: Option<u16>) -> u16 {
+    match upstream_mtu {
+        Some(mtu) if (576..=9000).contains(&mtu) => configured_mtu.min(mtu),
+        _ => configured_mtu,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_upstream_mtu(explicit_upstream: Option<&str>) -> Option<u16> {
+    let iface = if let Some(name) = explicit_upstream {
+        name.to_owned()
+    } else {
+        let route_table = fs::read_to_string("/proc/net/route").ok()?;
+        parse_proc_net_route_default_iface(&route_table)?
+    };
+    let raw = fs::read_to_string(format!("/sys/class/net/{iface}/mtu")).ok()?;
+    raw.trim().parse::<u16>().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_linux_upstream_mtu(_explicit_upstream: Option<&str>) -> Option<u16> {
+    None
+}
+
 /// Provisions a per-sandbox TAP interface and atomic `nftables` L3 firewall,
 /// writing `<sandbox_dir>/tap-network.json` and `<sandbox_dir>/nftables.conf`.
 /// Automatically rolls back any partially created host state on failure.
@@ -800,7 +854,11 @@ pub fn provision_tap_network(
     sandbox_dir: &Path,
 ) -> Result<TapAttachment, String> {
     config.validate()?;
-    let attachment = allocator.allocate(config)?;
+    let mut attachment = allocator.allocate(config)?;
+    if config.backend == TapBackendKind::LinuxSystem {
+        let upstream_mtu = detect_linux_upstream_mtu(config.upstream_interface.as_deref());
+        attachment.mtu = clamp_mtu_to_upstream(attachment.mtu, upstream_mtu);
+    }
     let ruleset = match render_nftables_ruleset(&attachment, policy, config) {
         Ok(r) => r,
         Err(err) => {
@@ -1144,6 +1202,24 @@ mod tests {
         assert!(nft.contains("ip daddr 1.1.1.1/32 udp dport 53 accept"));
         assert!(nft.contains("ip saddr 203.0.113.0/24 tcp dport 8000-8080 accept"));
         assert!(nft.contains("ip saddr 172.16.0.6/32 oifname \"eth0\" masquerade"));
+        assert!(
+            nft.contains("iifname \"mbxtap1\" tcp flags syn tcp option maxseg size set rt mtu")
+        );
+        assert!(
+            nft.contains("oifname \"mbxtap1\" tcp flags syn tcp option maxseg size set rt mtu")
+        );
+
+        let route_sample = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+ens4\t00000000\t0100800A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
+        assert_eq!(
+            parse_proc_net_route_default_iface(route_sample).as_deref(),
+            Some("ens4")
+        );
+        assert_eq!(clamp_mtu_to_upstream(1500, Some(1460)), 1460);
+        assert_eq!(clamp_mtu_to_upstream(1400, Some(1460)), 1400);
+        assert_eq!(clamp_mtu_to_upstream(1500, Some(9000)), 1500);
+        assert_eq!(clamp_mtu_to_upstream(1500, None), 1500);
 
         // Verify evaluator matches exact nftables semantics!
         let probe = |dir, src: &str, dst: &str, proto: &str, port| PacketProbe {

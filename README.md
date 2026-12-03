@@ -20,6 +20,7 @@ real Linux/KVM lane.
 - [ADR-002](docs/adr/ADR-002-durable-layer-store.md) records the durable layer and checkpoint store.
 - [ADR-003](docs/adr/ADR-003-native-control-plane.md) records the native cloud control-plane boundary.
 - [ADR-004](docs/adr/ADR-004-native-executable-boundary.md) records the executable and restart boundary.
+- [ADR-008](docs/adr/ADR-008-shared-template-lazy-memory-fast-path.md) records the shared-template lazy-memory fast path (`mabox-ublk-daemon`).
 - [ADR-010](docs/adr/ADR-010-local-dev-parity.md) records the cloud-native & cross-platform local-dev parity contract.
 - [ADR-011](docs/adr/ADR-011-oci-template-builder.md) records the pure-Rust OCI template builder, dynamic template registry, and build/runtime policy decoupling.
 - [RFC-0001](docs/rfcs/0001-strong-isolated-resumable-sandbox.md) defines the first public feature.
@@ -46,7 +47,9 @@ The current storage slice provides a local SHA-256 layer store, hot and warm
 cache tiers, sandbox-private writable rootfs materialization, 4 KiB block-level
 incremental disk deltas (`writable_delta`), packed incremental memory diffs with
 automatic layer compaction (`MABOX_MAX_MEMORY_LAYERS`), built-in zero-lock
-Linux `userfaultfd` lazy-memory restore (`mabox-uffd`), checkpoint manifests,
+Linux `userfaultfd` lazy-memory restore (`mabox-uffd`) plus an optional
+ADR-008 shared-memory `ublk` provider daemon (`mabox-ublk` / `mabox-ublk-daemon`)
+for cross-sandbox template page deduplication, checkpoint manifests,
 pins, and recoverable GC. Its `ArtifactBackend` contract mirrors immutable blobs
 and checkpoint manifests to an object service, while `LayerStore` keeps the
 node-local cache. Firecracker launch and restore use this store instead of
@@ -57,8 +60,9 @@ egress allowlist and TLS MITM placeholder secret injection proxy (`mabox-proxy`,
 with zero guest NIC required, SSRF/DNS-rebinding defense, and cross-host secret
 exfiltration blocking), streaming `exec` with `env`/`timeout_ms` plus native
 binary filesystem RPCs (`ReadFile`/`WriteFile`/`StatPath`/`ListDir`) over
-vsock, workload-aware `RuntimeProfile` trimming (`GET /v1/profiles`), and a
-zero-dependency TypeScript SDK under [sdk/ts](sdk/ts/README.md).
+vsock, workload-aware `RuntimeProfile` trimming (`GET /v1/profiles`), and
+zero-dependency official SDKs for TypeScript ([sdk/ts](sdk/ts/README.md)) and
+Python ([sdk/python](sdk/python/README.md)).
 
 The native control slice is implemented in `mabox-control`. Its PostgreSQL
 backend persists sandbox intent, leases, revisions, operations, policies, audit

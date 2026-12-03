@@ -478,6 +478,43 @@ default `true`):
   - Incoming W3C `traceparent` HTTP headers are parsed and propagated into spans
     and structured JSON logs (`trace_id`, `parent_span_id`).
 
+## ADR-008 Shared-Memory `ublk` Provider Daemon (`mabox-ublk-daemon`)
+
+See [ADR-008](adr/ADR-008-shared-template-lazy-memory-fast-path.md). When many
+microVMs restore from the same golden template or snapshot memory graph on a
+single worker host, `mabox-ublk-daemon` serves a single shared read-only memory
+backing image per deduplicated memory graph digest instead of duplicating page
+cache per VM:
+
+- **Socket contract (`MABOX_LAZY_MEMORY_SOCKET`)**: speaks the newline-delimited
+  JSON v1 protocol expected by `mabox_node::UnixLazyMemoryProvider` (`acquire`,
+  `release`, `status`, `list_leases`), keeping reference-counted per-graph
+  leases and pinning/unpinning `LayerStore` blobs under `ublk:<graph_digest>`.
+- **Backends (`MABOX_UBLK_BACKEND=auto|ublk|shared-file`)**:
+  - `ublk`: native Linux 6.0+ `/dev/ublk-control` + `io_uring` read-only block
+    device (`/dev/ublkb<id>`) backed by a bounded LRU `SharedPageCache` over
+    CAS `MemorySnapshotView`.
+  - `shared-file`: portable deduplicated read-only (`0o444`) page-cache file
+    backing for hosts without `/dev/ublk-control` or non-Linux dev/CI runs.
+  - `auto` (default): prefers native `ublk` on Linux when `/dev/ublk-control`
+    is accessible and transparently falls back to `shared-file`.
+- **Observability & CLI**:
+  - `mabox-ublk-daemon serve` runs the Unix socket server and optional
+    Prometheus endpoint (`MABOX_UBLK_METRICS_ADDR`, exposing
+    `mabox_ublk_active_leases`, `mabox_ublk_active_graphs`,
+    `mabox_ublk_cache_hits_total`, `mabox_ublk_cache_misses_total`,
+    `mabox_ublk_dedup_bytes_saved`, and acquire/read counters).
+  - `mabox-ublk-daemon status --socket <path>` queries live daemon status and
+    active graph leases.
+  - `mabox-ublk-daemon bench --vms 32 --memory-mib 8 --working-set-pct 50 --dirty-pct 10`
+    runs a reproducible RAM-density benchmark comparing per-VM private UFFD
+    restore vs shared-memory `ublk` restore.
+- **Helm deployment**: enable `node.lazyMemory.enabled=true` and
+  `node.lazyMemory.deployDaemon=true` in `deploy/helm/mabox/values.yaml` to
+  deploy `mabox-ublk-daemon` as a privileged sidecar on `mabox-node-agent`
+  DaemonSet pods.
+
+
 
 
 

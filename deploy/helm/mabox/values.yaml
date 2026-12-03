@@ -113,15 +113,26 @@ node:
       limits:
         cpu: 100m
         memory: 64Mi
-  # Optional node-local ublk provider. The chart only wires the socket and
-  # control device. A separate privileged provider daemon must own the
-  # device lifecycle and implement the mabox lazy-memory protocol.
+  # Optional node-local ADR-008 shared-memory ublk provider (`mabox-ublk-daemon`).
+  # When enabled with `deployDaemon: true`, runs as a privileged sidecar in the
+  # node DaemonSet sharing `/dev/ublk-control`, CAS storage, and the Unix socket.
   lazyMemory:
     enabled: false
+    deployDaemon: true
+    backend: auto
+    cacheMib: 64
+    metricsAddr: "127.0.0.1:9103"
     socketPath: /run/mabox/lazy-memory.sock
     mountPath: /run/mabox
     hostPath: /run/mabox
     timeoutMs: 1000
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
   privileged: true
   allowPrivilegeEscalation: true
   terminationGracePeriodSeconds: 60

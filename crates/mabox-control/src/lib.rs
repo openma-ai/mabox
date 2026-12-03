@@ -1501,10 +1501,12 @@ pub trait ControlStore {
             .sandboxes
             .into_iter()
             .filter(|sandbox| {
-                !matches!(
-                    sandbox.observed,
-                    SandboxStateWire::Stopped | SandboxStateWire::Failed
-                ) && sandbox.lease.is_hard_expired_at(now_unix_ms)
+                sandbox.desired != DesiredState::Stopped
+                    && !matches!(
+                        sandbox.observed,
+                        SandboxStateWire::Stopped | SandboxStateWire::Failed
+                    )
+                    && sandbox.lease.is_hard_expired_at(now_unix_ms)
             })
             .collect())
     }
@@ -1523,6 +1525,7 @@ pub trait ControlStore {
             .into_iter()
             .filter(|sandbox| {
                 sandbox.policy.autopause.enabled
+                    && sandbox.desired == DesiredState::Running
                     && sandbox.observed == SandboxStateWire::Running
                     && now_unix_ms
                         >= sandbox
@@ -1567,6 +1570,8 @@ pub trait ControlStore {
                         sandbox.tenant == operation.tenant
                             && sandbox.sandbox == operation.sandbox
                             && sandbox.assigned_node.as_deref() == Some(node.0.as_str())
+                            && sandbox.runtime_generation == operation.generation
+                            && sandbox.fence_token == operation.fence_token
                     })?
                     .clone();
                 Some((operation, sandbox))
@@ -1599,6 +1604,8 @@ pub trait ControlStore {
                         sandbox.tenant == operation.tenant
                             && sandbox.sandbox == operation.sandbox
                             && sandbox.assigned_node.as_deref() == Some(node.0.as_str())
+                            && sandbox.runtime_generation == operation.generation
+                            && sandbox.fence_token == operation.fence_token
                     })?
                     .clone();
                 let request = state
@@ -2863,17 +2870,54 @@ impl ControlState {
     /// across all registered worker nodes.
     #[must_use]
     pub fn active_ingress_sandbox_ids(&self) -> HashSet<&str> {
-        self.nodes
-            .iter()
-            .flat_map(|node| node.active_ingress_sandboxes.iter().map(String::as_str))
-            .collect()
+        self.active_ingress_sandbox_ids_at(0, 0)
+    }
+
+    /// Returns sandbox IDs with live ingress reported by fresh worker nodes
+    /// (`max_heartbeat_age_ms == 0` disables freshness filtering).
+    #[must_use]
+    pub fn active_ingress_sandbox_ids_at(
+        &self,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> HashSet<&str> {
+        let mut active = HashSet::new();
+        for node in &self.nodes {
+            if max_heartbeat_age_ms > 0
+                && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms) > max_heartbeat_age_ms
+            {
+                continue;
+            }
+            for sandbox_id in &node.active_ingress_sandboxes {
+                // Only honor ingress reported by the sandbox's currently assigned node
+                // so a dead/old worker's stale report cannot pin a migrated sandbox forever.
+                if self.sandboxes.iter().any(|sb| {
+                    sb.sandbox == *sandbox_id
+                        && sb.assigned_node.as_deref() == Some(node.id.as_str())
+                }) {
+                    active.insert(sandbox_id.as_str());
+                }
+            }
+        }
+        active
     }
 
     /// Returns the set of `(tenant, sandbox)` keys that currently have an active
-    /// in-flight `Exec` operation (`Pending` or `Running`) OR an active ingress
-    /// stream (WebSocket / noVNC / `KasmVNC` / PTY) reported by their worker node.
+    /// in-flight `Exec` operation (`Pending` or `Running`) matching the sandbox's
+    /// current `(generation, fence_token)` OR an active ingress stream reported by
+    /// their assigned worker node.
     #[must_use]
     pub fn busy_sandbox_keys(&self) -> HashSet<(&str, &str)> {
+        self.busy_sandbox_keys_at(0, 0)
+    }
+
+    /// Freshness-aware variant of [`Self::busy_sandbox_keys`].
+    #[must_use]
+    pub fn busy_sandbox_keys_at(
+        &self,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> HashSet<(&str, &str)> {
         let mut busy: HashSet<(&str, &str)> = self
             .operations
             .iter()
@@ -2881,9 +2925,17 @@ impl ControlState {
                 op.kind == OperationKind::Exec
                     && matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
             })
+            .filter(|op| {
+                self.sandboxes.iter().any(|sb| {
+                    sb.tenant == op.tenant
+                        && sb.sandbox == op.sandbox
+                        && sb.runtime_generation == op.generation
+                        && sb.fence_token == op.fence_token
+                })
+            })
             .map(|op| (op.tenant.as_str(), op.sandbox.as_str()))
             .collect();
-        let active_ingress = self.active_ingress_sandbox_ids();
+        let active_ingress = self.active_ingress_sandbox_ids_at(now_unix_ms, max_heartbeat_age_ms);
         if !active_ingress.is_empty() {
             for sb in &self.sandboxes {
                 if active_ingress.contains(sb.sandbox.as_str()) {
@@ -2892,6 +2944,25 @@ impl ControlState {
             }
         }
         busy
+    }
+
+    /// Returns `(tenant, sandbox)` keys that have ANY in-flight (`Pending`/`Running`)
+    /// lifecycle or exec operation matching the sandbox's current `(generation, fence_token)`.
+    #[must_use]
+    pub(crate) fn in_flight_sandbox_keys(&self) -> HashSet<(&str, &str)> {
+        self.operations
+            .iter()
+            .filter(|op| matches!(op.phase, OperationPhase::Pending | OperationPhase::Running))
+            .filter(|op| {
+                self.sandboxes.iter().any(|sb| {
+                    sb.tenant == op.tenant
+                        && sb.sandbox == op.sandbox
+                        && sb.runtime_generation == op.generation
+                        && sb.fence_token == op.fence_token
+                })
+            })
+            .map(|op| (op.tenant.as_str(), op.sandbox.as_str()))
+            .collect()
     }
 
     /// Computes oversubscription-aware allocated and remaining capacity for every
@@ -3040,18 +3111,42 @@ impl ControlState {
                 // High-density policy: pack active nodes all the way to their worker-advertised
                 // safe overcommit ceiling (e.g. 6x-8x for autonomous agents) while live host RAM
                 // and CPU stay below 75%, immediately steering new placements onto cooler peers
-                // whenever either physical resource heats up.
+                // whenever either physical resource heats up. When all candidates are hot,
+                // prefer lower physical pressure before tightest memory fit.
                 let left_cool = left.host_memory_used_pct < 75 && left.host_cpu_used_pct < 75;
                 let right_cool = right.host_memory_used_pct < 75 && right.host_cpu_used_pct < 75;
                 let left_active = left.active_sandboxes > 0;
                 let right_active = right.active_sandboxes > 0;
                 left_cool
                     .cmp(&right_cool)
-                    .then_with(|| left_active.cmp(&right_active))
-                    .then_with(|| right.available_memory_mib.cmp(&left.available_memory_mib))
-                    .then_with(|| right.available_cpu.cmp(&left.available_cpu))
-                    .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
-                    .then_with(|| right.host_memory_used_pct.cmp(&left.host_memory_used_pct))
+                    .then_with(|| {
+                        if left_cool {
+                            left_active
+                                .cmp(&right_active)
+                                .then_with(|| {
+                                    right.available_memory_mib.cmp(&left.available_memory_mib)
+                                })
+                                .then_with(|| right.available_cpu.cmp(&left.available_cpu))
+                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
+                                .then_with(|| {
+                                    right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
+                                })
+                        } else {
+                            let left_peak = left.host_cpu_used_pct.max(left.host_memory_used_pct);
+                            let right_peak =
+                                right.host_cpu_used_pct.max(right.host_memory_used_pct);
+                            right_peak
+                                .cmp(&left_peak)
+                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
+                                .then_with(|| {
+                                    right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
+                                })
+                                .then_with(|| {
+                                    left.available_memory_mib.cmp(&right.available_memory_mib)
+                                })
+                                .then_with(|| left.available_cpu.cmp(&right.available_cpu))
+                        }
+                    })
                     .then_with(|| right.id.cmp(&left.id))
             }),
         }
@@ -3530,6 +3625,38 @@ impl ControlState {
     pub(crate) fn pending_defrag_restores(
         &self,
     ) -> Result<Vec<PendingDefragRestore>, ControlError> {
+        self.pending_defrag_restores_filtered(0, 0, None)
+    }
+
+    fn is_planned_migration_active(
+        &self,
+        planned_op_id: &str,
+        tenant: &str,
+        sandbox: &str,
+    ) -> bool {
+        let Some(planned_idx) = self.operations.iter().position(|op| op.id == planned_op_id) else {
+            return true;
+        };
+        if self.operations[planned_idx].phase != OperationPhase::Succeeded {
+            return false;
+        }
+        !self.operations[planned_idx + 1..].iter().any(|op| {
+            op.tenant == tenant
+                && op.sandbox == sandbox
+                && matches!(
+                    op.kind,
+                    OperationKind::Resume | OperationKind::Restore | OperationKind::Snapshot
+                )
+        })
+    }
+
+    pub(crate) fn pending_defrag_restores_filtered(
+        &self,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        pool: Option<&str>,
+    ) -> Result<Vec<PendingDefragRestore>, ControlError> {
+        let normalized_pool = pool.map(normalize_pool_id);
         let mut latest_planned: HashMap<(&str, &str), &AuditEvent> = HashMap::new();
         for event in &self.audit_events {
             if event.action == DEFRAG_MIGRATION_PLANNED_ACTION {
@@ -3540,7 +3667,13 @@ impl ControlState {
             .nodes
             .iter()
             .filter(|node| {
-                node.capacity_cpu > 0 && node.capacity_memory_mib > 0 && !node.preempting
+                node.capacity_cpu > 0
+                    && node.capacity_memory_mib > 0
+                    && !node.preempting
+                    && normalized_pool.is_none_or(|p| node.pool_id() == p)
+                    && (max_heartbeat_age_ms == 0
+                        || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                            <= max_heartbeat_age_ms)
             })
             .map(|node| node.id.as_str())
             .collect();
@@ -3554,7 +3687,13 @@ impl ControlState {
 
         let mut restores = Vec::new();
         for sandbox in sandboxes {
-            if sandbox.observed != SandboxStateWire::Paused || sandbox.checkpoint.is_none() {
+            if sandbox.observed != SandboxStateWire::Paused
+                || sandbox.desired != DesiredState::Paused
+                || sandbox.checkpoint.is_none()
+            {
+                continue;
+            }
+            if normalized_pool.is_some_and(|p| sandbox.pool_id() != p) {
                 continue;
             }
             let Some(plan_event) =
@@ -3587,6 +3726,15 @@ impl ControlState {
             {
                 continue;
             }
+            if let Some(planned_op_id) = plan_event.operation_id.as_deref()
+                && !self.is_planned_migration_active(
+                    planned_op_id,
+                    &sandbox.tenant,
+                    &sandbox.sandbox,
+                )
+            {
+                continue;
+            }
             if !schedulable_nodes.contains(target_node) {
                 continue;
             }
@@ -3597,8 +3745,8 @@ impl ControlState {
             )?;
             let target_node_id = NodeId::new(target_node.to_owned())?;
             let idempotency_key = IdempotencyKey::new(format!(
-                "defrag-restore-{}-{}-g{}",
-                sandbox.sandbox, target_node, sandbox.runtime_generation
+                "defrag-restore-{}-{}-g{}-r{}",
+                sandbox.sandbox, target_node, sandbox.runtime_generation, sandbox.revision
             ))?;
             restores.push(PendingDefragRestore {
                 key,
@@ -4997,6 +5145,17 @@ impl<S: ControlStore> ControlPlane<S> {
             };
             operation.error.clone_from(&public.error);
             let updated_op = operation.clone();
+            // Refresh last_activity_unix_ms on exec completion (without bumping revision)
+            // so a long-running Exec does not get autopaused immediately after finishing.
+            let completed_at = unix_now_ms();
+            if let Some(sb) = state
+                .sandboxes
+                .iter_mut()
+                .find(|sb| sb.tenant == key.tenant && sb.sandbox == key.sandbox.as_str())
+                && sb.observed == SandboxStateWire::Running
+            {
+                sb.last_activity_unix_ms = sb.last_activity_unix_ms.max(completed_at);
+            }
             push_operation_transitioned_audit(state, &updated_op);
             Ok(public)
         })
@@ -5425,6 +5584,20 @@ impl<S: ControlStore> ControlPlane<S> {
             let prev_observed = sandbox.observed;
             let mut updated_sandbox = sandbox.clone();
             updated_sandbox.observed = observed;
+            // On failed lifecycle transitions where the VM remains in a steady state
+            // (e.g. failed Pause/Snapshot leaving VM Running, or failed Resume leaving
+            // VM Paused), revert `desired` to match `observed` so EdgeProxy and
+            // reconcilers never wedge in permanent `desired != observed`.
+            if error.is_some() {
+                match observed {
+                    SandboxStateWire::Running => updated_sandbox.desired = DesiredState::Running,
+                    SandboxStateWire::Paused => updated_sandbox.desired = DesiredState::Paused,
+                    SandboxStateWire::Stopped => updated_sandbox.desired = DesiredState::Stopped,
+                    SandboxStateWire::Creating
+                    | SandboxStateWire::Stopping
+                    | SandboxStateWire::Failed => {}
+                }
+            }
             if observed == SandboxStateWire::Running
                 && matches!(
                     operation.kind,
@@ -5803,15 +5976,19 @@ impl<S: ControlStore> ControlPlane<S> {
         now_unix_ms: u64,
     ) -> Result<Vec<OperationRef>, ControlError> {
         let state_snapshot = self.state()?;
-        let busy_sandboxes: HashSet<(String, String)> = state_snapshot
-            .busy_sandbox_keys()
+        let mut busy_sandboxes: HashSet<(String, String)> = state_snapshot
+            .busy_sandbox_keys_at(now_unix_ms, 60_000)
             .into_iter()
             .map(|(tenant, sandbox)| (tenant.to_owned(), sandbox.to_owned()))
             .collect();
+        for (tenant, sandbox) in state_snapshot.in_flight_sandbox_keys() {
+            busy_sandboxes.insert((tenant.to_owned(), sandbox.to_owned()));
+        }
         let candidates = self.autopause_due(now_unix_ms)?;
         let mut operations = Vec::new();
         for sandbox in candidates {
             if sandbox.assigned_node.is_none()
+                || sandbox.desired != DesiredState::Running
                 || busy_sandboxes.contains(&(
                     sandbox.key.tenant.clone(),
                     sandbox.key.sandbox.as_str().to_owned(),
@@ -5827,19 +6004,23 @@ impl<S: ControlStore> ControlPlane<S> {
                 continue;
             }
             let checkpoint_id = format!(
-                "autopause-{}-{}",
-                sandbox.key.sandbox, sandbox.last_activity_unix_ms
+                "autopause-{}-{}-r{}",
+                sandbox.key.sandbox, sandbox.last_activity_unix_ms, sandbox.revision
             );
             let idempotency_key = IdempotencyKey::new(format!(
-                "autopause-{}-{}",
-                sandbox.key.sandbox, sandbox.last_activity_unix_ms
+                "autopause-{}-{}-r{}",
+                sandbox.key.sandbox, sandbox.last_activity_unix_ms, sandbox.revision
             ))?;
-            operations.push(self.pause(
+            match self.pause(
                 &sandbox.key,
                 sandbox.revision,
                 idempotency_key,
                 checkpoint_id,
-            )?);
+            ) {
+                Ok(op) => operations.push(op),
+                Err(ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(operations)
     }
@@ -5873,7 +6054,15 @@ impl<S: ControlStore> ControlPlane<S> {
         let candidates = self.expired_leases_due(now_unix_ms)?;
         let mut operations = Vec::new();
         for sandbox in candidates {
-            let idem_raw = format!("lease-expire-{}-{}", sandbox.key.sandbox, sandbox.revision);
+            if sandbox.desired == DesiredState::Stopped {
+                continue;
+            }
+            // Key by (generation, fence_token) rather than revision so repeated reaper
+            // ticks while a Destroy is in flight are strictly idempotent.
+            let idem_raw = format!(
+                "lease-expire-{}-g{}-f{}",
+                sandbox.key.sandbox, sandbox.runtime_generation, sandbox.fence_token
+            );
             let idempotency_key = IdempotencyKey::new(idem_raw)?;
             if sandbox.assigned_node.is_some()
                 && matches!(
@@ -5972,28 +6161,31 @@ impl<S: ControlStore> ControlPlane<S> {
                         .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
                 )?;
                 let idem = IdempotencyKey::new(format!(
-                    "defrag-pause-{}-g{}",
-                    plan.sandbox, plan.current_generation
+                    "defrag-pause-{}-g{}-r{}",
+                    plan.sandbox, plan.current_generation, plan.current_revision
                 ))?;
                 let checkpoint_id =
                     format!("defrag-g{}-{}", plan.current_generation, plan.target_node);
-                match self.pause(&key, plan.current_revision, idem, checkpoint_id) {
+                match self.pause(&key, plan.current_revision, idem, checkpoint_id.clone()) {
                     Ok(op) => {
                         let op_id = op.operation_id.clone();
-                        self.record_audit(
-                            plan.tenant.clone(),
-                            plan.sandbox.clone(),
-                            DEFRAG_MIGRATION_PLANNED_ACTION,
-                            "control-plane",
-                            audit_at,
-                            Some(op_id.clone()),
-                            json!({
-                                "source_node": plan.source_node,
-                                "target_node": plan.target_node,
-                                "source_generation": plan.current_generation,
-                                "fence_token": plan.current_fence_token,
-                            }),
-                        )?;
+                        if !op.replayed {
+                            self.record_audit(
+                                plan.tenant.clone(),
+                                plan.sandbox.clone(),
+                                DEFRAG_MIGRATION_PLANNED_ACTION,
+                                "control-plane",
+                                audit_at,
+                                Some(op_id.clone()),
+                                json!({
+                                    "source_node": plan.source_node,
+                                    "target_node": plan.target_node,
+                                    "source_generation": plan.current_generation,
+                                    "fence_token": plan.current_fence_token,
+                                    "checkpoint_id": checkpoint_id,
+                                }),
+                            )?;
+                        }
                         paused_operations.push(op_id);
                     }
                     Err(
@@ -6080,8 +6272,8 @@ impl<S: ControlStore> ControlPlane<S> {
                         .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
                 )?;
                 let idem = IdempotencyKey::new(format!(
-                    "rebalance-pause-{}-g{}",
-                    plan.sandbox, plan.current_generation
+                    "rebalance-pause-{}-g{}-r{}",
+                    plan.sandbox, plan.current_generation, plan.current_revision
                 ))?;
                 let checkpoint_id = format!(
                     "rebalance-{}-g{}-{}",
@@ -6089,24 +6281,27 @@ impl<S: ControlStore> ControlPlane<S> {
                     plan.current_generation,
                     plan.target_node
                 );
-                match self.pause(&key, plan.current_revision, idem, checkpoint_id) {
+                match self.pause(&key, plan.current_revision, idem, checkpoint_id.clone()) {
                     Ok(op) => {
                         let op_id = op.operation_id.clone();
-                        self.record_audit(
-                            plan.tenant.clone(),
-                            plan.sandbox.clone(),
-                            DEFRAG_MIGRATION_PLANNED_ACTION,
-                            "control-plane",
-                            audit_at,
-                            Some(op_id.clone()),
-                            json!({
-                                "source_node": plan.source_node,
-                                "target_node": plan.target_node,
-                                "source_generation": plan.current_generation,
-                                "fence_token": plan.current_fence_token,
-                                "reason": entry.reason.as_str(),
-                            }),
-                        )?;
+                        if !op.replayed {
+                            self.record_audit(
+                                plan.tenant.clone(),
+                                plan.sandbox.clone(),
+                                DEFRAG_MIGRATION_PLANNED_ACTION,
+                                "control-plane",
+                                audit_at,
+                                Some(op_id.clone()),
+                                json!({
+                                    "source_node": plan.source_node,
+                                    "target_node": plan.target_node,
+                                    "source_generation": plan.current_generation,
+                                    "fence_token": plan.current_fence_token,
+                                    "checkpoint_id": checkpoint_id,
+                                    "reason": entry.reason.as_str(),
+                                }),
+                            )?;
+                        }
                         paused_operations.push(op_id);
                     }
                     Err(
@@ -6354,10 +6549,22 @@ impl<S: ControlStore> ControlPlane<S> {
             sandbox.desired = DesiredState::Stopped;
             sandbox.observed = SandboxStateWire::Stopped;
             sandbox.assigned_node = None;
+            // Bump fence_token and fail any in-flight operations so an assigned
+            // `Creating` worker finishing late cannot resurrect a hard-expired VM.
+            sandbox.fence_token = sandbox.fence_token.saturating_add(1);
             sandbox.revision = sandbox.revision.saturating_add(1);
             let generation = sandbox.runtime_generation;
             let fence_token = sandbox.fence_token;
             let public_sandbox = sandbox.to_public()?;
+            for op in &mut state.operations {
+                if op.tenant == key.tenant
+                    && op.sandbox == key.sandbox.as_str()
+                    && matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
+                {
+                    op.phase = OperationPhase::Failed;
+                    op.error = Some("sandbox hard lease expired".into());
+                }
+            }
 
             let operation_id = state.next_operation_id();
             let operation = PersistedOperation {
@@ -8952,5 +9159,298 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn failed_pause_reverts_desired_retries_autopause_and_exec_result_refreshes_activity() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let node = NodeId::new("node-ap-fail").expect("node");
+        plane
+            .heartbeat(node.clone(), 4, 4096, 1_000)
+            .expect("register node");
+        let policy = SandboxPolicy {
+            autopause: AutopausePolicy {
+                enabled: true,
+                idle_ttl_ms: 5_000,
+                grace_period_ms: 1_000,
+            },
+            ..SandboxPolicy::default()
+        };
+        let sb_key = key("t-ap-fail", "sb-ap-fail");
+        let created = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: sb_key.clone(),
+                    spec: SandboxSpec {
+                        hard_ttl: None,
+                        lease_ttl: None,
+                        ..spec()
+                    },
+                    idempotency_key: IdempotencyKey::new("ap-fail-c1").expect("key"),
+                    now_unix_ms: 1_000,
+                },
+                policy,
+            )
+            .expect("create");
+        let assigned = plane
+            .assign_node(
+                &sb_key,
+                &node,
+                created.sandbox.revision,
+                IdempotencyKey::new("ap-fail-a1").expect("key"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: assigned.operation_id,
+                    sandbox: "sb-ap-fail".into(),
+                    generation: assigned.generation,
+                    fence_token: assigned.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                2_000,
+            )
+            .expect("running");
+
+        // Trigger autopause at t=8_000, then fail it on the worker while keeping VM Running.
+        let pause_ops = plane.reconcile_autopause(8_000).expect("autopause");
+        assert_eq!(pause_ops.len(), 1);
+        plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: pause_ops[0].operation_id.clone(),
+                    sandbox: "sb-ap-fail".into(),
+                    generation: pause_ops[0].sandbox.runtime_generation,
+                    fence_token: pause_ops[0].sandbox.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: Some("transient snapshot upload error".to_owned()),
+                },
+                8_500,
+            )
+            .expect("apply failed pause");
+
+        // `desired` must revert to Running so the sandbox is not wedged as desired=Paused.
+        let rec = plane
+            .state()
+            .expect("state")
+            .sandboxes
+            .into_iter()
+            .find(|s| s.sandbox == "sb-ap-fail")
+            .expect("sb-ap-fail");
+        assert_eq!(rec.desired, DesiredState::Running);
+        assert_eq!(rec.observed, SandboxStateWire::Running);
+
+        // Next autopause tick must issue a fresh pause op (not replay the failed one).
+        let retry_ops = plane.reconcile_autopause(9_000).expect("retry autopause");
+        assert_eq!(retry_ops.len(), 1);
+        assert!(!retry_ops[0].replayed);
+        assert_ne!(retry_ops[0].operation_id, pause_ops[0].operation_id);
+
+        // Revert second pause, then verify `apply_node_exec_result` refreshes activity without
+        // bumping `revision`.
+        plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: retry_ops[0].operation_id.clone(),
+                    sandbox: "sb-ap-fail".into(),
+                    generation: retry_ops[0].sandbox.runtime_generation,
+                    fence_token: retry_ops[0].sandbox.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: Some("aborted".to_owned()),
+                },
+                9_100,
+            )
+            .expect("revert again");
+        let after_revert_rev = plane
+            .state()
+            .expect("state")
+            .sandboxes
+            .into_iter()
+            .find(|s| s.sandbox == "sb-ap-fail")
+            .expect("rec")
+            .revision;
+        let exec_op = plane
+            .exec(
+                &sb_key,
+                after_revert_rev,
+                IdempotencyKey::new("ap-exec-1").expect("key"),
+                ExecRequest {
+                    request_id: 1,
+                    program: "/bin/true".to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(1_000),
+                },
+            )
+            .expect("exec");
+        let rec_before_exec_res = plane
+            .state()
+            .expect("state")
+            .sandboxes
+            .into_iter()
+            .find(|s| s.sandbox == "sb-ap-fail")
+            .expect("rec");
+        plane
+            .apply_node_exec_result(
+                &sb_key,
+                NodeExecResult {
+                    operation_id: exec_op.operation_id,
+                    sandbox: "sb-ap-fail".into(),
+                    generation: exec_op.request.generation,
+                    fence_token: exec_op.request.fence_token,
+                    request_id: 1,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exit_code: 0,
+                    error: None,
+                },
+            )
+            .expect("exec finished");
+        let rec_after_exec = plane
+            .state()
+            .expect("state")
+            .sandboxes
+            .into_iter()
+            .find(|s| s.sandbox == "sb-ap-fail")
+            .expect("rec");
+        assert!(rec_after_exec.last_activity_unix_ms >= rec_before_exec_res.last_activity_unix_ms);
+        assert_eq!(rec_after_exec.revision, rec_before_exec_res.revision);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn expired_lease_reconcile_is_idempotent_fences_creating_and_stale_ingress_expires() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let node = NodeId::new("node-exp-1").expect("node");
+        plane
+            .heartbeat(node.clone(), 4, 4096, 1_000)
+            .expect("register node");
+        let sb_key = key("t-exp", "sb-exp");
+        let created = plane
+            .create(CreateRequest {
+                key: sb_key.clone(),
+                spec: SandboxSpec {
+                    lease_ttl: Some(Duration::from_secs(5)),
+                    hard_ttl: Some(Duration::from_secs(5)),
+                    ..spec()
+                },
+                idempotency_key: IdempotencyKey::new("exp-c1").expect("key"),
+                now_unix_ms: 1_000,
+            })
+            .expect("create");
+        let assigned = plane
+            .assign_node(
+                &sb_key,
+                &node,
+                created.sandbox.revision,
+                IdempotencyKey::new("exp-a1").expect("key"),
+            )
+            .expect("assign");
+        let old_fence = assigned.fence_token;
+
+        // Expire while still `Creating`: transitions to Stopped, bumps fence, fails in-flight create.
+        let expired_first = plane
+            .reconcile_expired_leases(10_000)
+            .expect("expire first");
+        assert_eq!(expired_first.len(), 1);
+        assert_eq!(expired_first[0].sandbox.desired, DesiredState::Stopped);
+        assert!(expired_first[0].sandbox.fence_token > old_fence);
+
+        // Second tick must NOT re-emit another expire operation.
+        let expired_second = plane
+            .reconcile_expired_leases(11_000)
+            .expect("expire second");
+        assert_eq!(expired_second.len(), 0);
+
+        // Late Running event with stale fence must be rejected.
+        let late = plane.apply_node_event_at(
+            &sb_key,
+            NodeEvent {
+                operation_id: assigned.operation_id,
+                sandbox: "sb-exp".into(),
+                generation: assigned.generation,
+                fence_token: old_fence,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+            11_500,
+        );
+        assert!(matches!(late, Err(ControlError::StaleFence { .. })));
+
+        // Stale node ingress must not block autopause once node heartbeat ages out (>60s).
+        let sb_key2 = key("t-exp", "sb-stale-ing");
+        let created2 = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: sb_key2.clone(),
+                    spec: SandboxSpec {
+                        lease_ttl: Some(Duration::from_secs(500)),
+                        hard_ttl: Some(Duration::from_secs(500)),
+                        ..spec()
+                    },
+                    idempotency_key: IdempotencyKey::new("stale-c1").expect("key"),
+                    now_unix_ms: 1_000,
+                },
+                SandboxPolicy {
+                    autopause: AutopausePolicy {
+                        enabled: true,
+                        idle_ttl_ms: 5_000,
+                        grace_period_ms: 0,
+                    },
+                    ..SandboxPolicy::default()
+                },
+            )
+            .expect("create2");
+        let assigned2 = plane
+            .assign_node(
+                &sb_key2,
+                &node,
+                created2.sandbox.revision,
+                IdempotencyKey::new("stale-a1").expect("key"),
+            )
+            .expect("assign2");
+        plane
+            .apply_node_event_at(
+                &sb_key2,
+                NodeEvent {
+                    operation_id: assigned2.operation_id,
+                    sandbox: "sb-stale-ing".into(),
+                    generation: assigned2.generation,
+                    fence_token: assigned2.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                2_000,
+            )
+            .expect("running2");
+        plane
+            .heartbeat_with_metrics(
+                node,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 4096,
+                    active_ingress_sandboxes: vec!["sb-stale-ing".to_owned()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                3_000,
+            )
+            .expect("hb with ingress");
+        // Fresh heartbeat (t=10_000, age=7s <= 60s): ingress blocks autopause.
+        assert_eq!(plane.reconcile_autopause(10_000).expect("ap1").len(), 0);
+        // Stale heartbeat (t=70_000, age=67s > 60s): dead node's ingress no longer blocks autopause.
+        let ap2 = plane.reconcile_autopause(70_000).expect("ap2");
+        assert_eq!(ap2.len(), 1);
     }
 }

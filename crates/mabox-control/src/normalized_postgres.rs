@@ -326,24 +326,11 @@ impl NormalizedPostgresStore {
         if self.inner.schema_ready.load(Ordering::Acquire) {
             return Ok(());
         }
-        // Lock-free cold-start DDL check: read catalog first, then retry on
-        // concurrent `pg_type_typname_nsp_index` (23505) / duplicate_table (42P07)
-        // without acquiring `pg_advisory_xact_lock`.
+        // Lock-free cold-start DDL check: always run idempotent `SCHEMA_SQL`
+        // (`CREATE TABLE IF NOT EXISTS` + `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`)
+        // once per pool so existing PostgreSQL databases receive new columns/tables
+        // on upgrade, retrying on concurrent DDL races (`23505`/`42P07`).
         for attempt in 0_u64..8 {
-            let exists: bool = client
-                .query_one(
-                    "SELECT to_regclass('mabox_audit_events') IS NOT NULL \
-                        AND to_regclass('mabox_revision_seq') IS NOT NULL",
-                    &[],
-                )
-                .await
-                .map_err(backend_err)?
-                .try_get(0)
-                .map_err(backend_err)?;
-            if exists {
-                self.inner.schema_ready.store(true, Ordering::Release);
-                return Ok(());
-            }
             match client.batch_execute(SCHEMA_SQL).await {
                 Ok(()) => {
                     self.inner.schema_ready.store(true, Ordering::Release);
@@ -520,6 +507,7 @@ impl NormalizedPostgresStore {
              FROM mabox_sandboxes \
              WHERE lease_hard_deadline_unix_ms IS NOT NULL \
                AND lease_hard_deadline_unix_ms <= $1 \
+               AND desired <> 'Stopped' \
                AND observed NOT IN ('Stopped', 'Failed') \
              ORDER BY insert_order ASC"
         );
@@ -549,6 +537,7 @@ impl NormalizedPostgresStore {
                 .into_iter()
                 .filter(|sandbox| {
                     sandbox.policy.autopause.enabled
+                        && sandbox.desired == DesiredState::Running
                         && sandbox.observed == SandboxStateWire::Running
                         && now_unix_ms
                             >= sandbox
@@ -563,6 +552,7 @@ impl NormalizedPostgresStore {
             "SELECT {SELECT_SANDBOX_COLS} \
              FROM mabox_sandboxes \
              WHERE autopause_enabled = TRUE \
+               AND desired = 'Running' \
                AND observed = 'Running' \
                AND autopause_due_at_unix_ms IS NOT NULL \
                AND autopause_due_at_unix_ms <= $1 \
@@ -624,6 +614,8 @@ impl NormalizedPostgresStore {
                  WHERE o.phase = 'Running' \
                    AND o.command IS NOT NULL \
                    AND s.assigned_node = $1 \
+                   AND o.generation = s.runtime_generation \
+                   AND o.fence_token = s.fence_token \
                  ORDER BY o.insert_order ASC",
             )
             .await
@@ -671,6 +663,8 @@ impl NormalizedPostgresStore {
                  WHERE o.kind = 'Exec' \
                    AND o.phase = 'Running' \
                    AND s.assigned_node = $1 \
+                   AND o.generation = s.runtime_generation \
+                   AND o.fence_token = s.fence_token \
                  ORDER BY o.insert_order ASC",
             )
             .await
@@ -1025,8 +1019,8 @@ impl NormalizedPostgresStore {
                         .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
                 )?;
                 let idem = IdempotencyKey::new(format!(
-                    "defrag-pause-{}-g{}",
-                    plan.sandbox, plan.current_generation
+                    "defrag-pause-{}-g{}-r{}",
+                    plan.sandbox, plan.current_generation, plan.current_revision
                 ))?;
                 let checkpoint_id =
                     format!("defrag-g{}-{}", plan.current_generation, plan.target_node);
@@ -1037,27 +1031,32 @@ impl NormalizedPostgresStore {
                         &idem,
                         OperationKind::Snapshot,
                         DesiredState::Paused,
-                        &NodeCommandKind::Snapshot { checkpoint_id },
+                        &NodeCommandKind::Snapshot {
+                            checkpoint_id: checkpoint_id.clone(),
+                        },
                     )
                     .await
                 {
                     Ok(op) => {
                         let op_id = op.operation_id.clone();
-                        self.record_audit_async(
-                            &plan.tenant,
-                            &plan.sandbox,
-                            DEFRAG_MIGRATION_PLANNED_ACTION,
-                            "control-plane",
-                            audit_at,
-                            Some(op_id.as_str()),
-                            &json!({
-                                "source_node": plan.source_node,
-                                "target_node": plan.target_node,
-                                "source_generation": plan.current_generation,
-                                "fence_token": plan.current_fence_token,
-                            }),
-                        )
-                        .await?;
+                        if !op.replayed {
+                            self.record_audit_async(
+                                &plan.tenant,
+                                &plan.sandbox,
+                                DEFRAG_MIGRATION_PLANNED_ACTION,
+                                "control-plane",
+                                audit_at,
+                                Some(op_id.as_str()),
+                                &json!({
+                                    "source_node": plan.source_node,
+                                    "target_node": plan.target_node,
+                                    "source_generation": plan.current_generation,
+                                    "fence_token": plan.current_fence_token,
+                                    "checkpoint_id": checkpoint_id,
+                                }),
+                            )
+                            .await?;
+                        }
                         paused_operations.push(op_id);
                     }
                     Err(
@@ -1146,8 +1145,8 @@ impl NormalizedPostgresStore {
                         .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
                 )?;
                 let idem = IdempotencyKey::new(format!(
-                    "rebalance-pause-{}-g{}",
-                    plan.sandbox, plan.current_generation
+                    "rebalance-pause-{}-g{}-r{}",
+                    plan.sandbox, plan.current_generation, plan.current_revision
                 ))?;
                 let checkpoint_id = format!(
                     "rebalance-{}-g{}-{}",
@@ -1162,28 +1161,33 @@ impl NormalizedPostgresStore {
                         &idem,
                         OperationKind::Snapshot,
                         DesiredState::Paused,
-                        &NodeCommandKind::Snapshot { checkpoint_id },
+                        &NodeCommandKind::Snapshot {
+                            checkpoint_id: checkpoint_id.clone(),
+                        },
                     )
                     .await
                 {
                     Ok(op) => {
                         let op_id = op.operation_id.clone();
-                        self.record_audit_async(
-                            &plan.tenant,
-                            &plan.sandbox,
-                            DEFRAG_MIGRATION_PLANNED_ACTION,
-                            "control-plane",
-                            audit_at,
-                            Some(op_id.as_str()),
-                            &json!({
-                                "source_node": plan.source_node,
-                                "target_node": plan.target_node,
-                                "source_generation": plan.current_generation,
-                                "fence_token": plan.current_fence_token,
-                                "reason": entry.reason.as_str(),
-                            }),
-                        )
-                        .await?;
+                        if !op.replayed {
+                            self.record_audit_async(
+                                &plan.tenant,
+                                &plan.sandbox,
+                                DEFRAG_MIGRATION_PLANNED_ACTION,
+                                "control-plane",
+                                audit_at,
+                                Some(op_id.as_str()),
+                                &json!({
+                                    "source_node": plan.source_node,
+                                    "target_node": plan.target_node,
+                                    "source_generation": plan.current_generation,
+                                    "fence_token": plan.current_fence_token,
+                                    "checkpoint_id": checkpoint_id,
+                                    "reason": entry.reason.as_str(),
+                                }),
+                            )
+                            .await?;
+                        }
                         paused_operations.push(op_id);
                     }
                     Err(
@@ -1284,6 +1288,33 @@ impl NormalizedPostgresStore {
         now_unix_ms: u64,
         max_heartbeat_age_ms: u64,
     ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
+        // O(1) indexed short-circuit: avoid full 8-table `load_async()` on every
+        // worker heartbeat when no sandboxes are queued for placement.
+        {
+            let client = self.get_client().await?;
+            let exists_stmt = client
+                .prepare_cached(
+                    "SELECT EXISTS (\
+                         SELECT 1 FROM mabox_sandboxes \
+                         WHERE pending_assignment = TRUE \
+                           AND observed = 'Creating' \
+                           AND desired = 'Running' \
+                           AND assigned_node IS NULL \
+                         LIMIT 1\
+                     )",
+                )
+                .await
+                .map_err(backend_err)?;
+            let has_pending: bool = client
+                .query_one(&exists_stmt, &[])
+                .await
+                .map_err(backend_err)?
+                .try_get(0)
+                .map_err(backend_err)?;
+            if !has_pending {
+                return Ok(Vec::new());
+            }
+        }
         let mut assigned = Vec::new();
         let mut pending: Vec<(String, String, u8, u32, u64, String)> = self
             .load_async()
@@ -1683,40 +1714,59 @@ impl NormalizedPostgresStore {
         &self,
         now_unix_ms: u64,
     ) -> Result<Vec<OperationRef>, ControlError> {
-        let (active_ingress, busy_execs): (HashSet<String>, HashSet<(String, String)>) = {
+        let (active_ingress, in_flight_ops) = {
             let client = self.get_client().await?;
+            let min_hb = i64::try_from(now_unix_ms.saturating_sub(60_000)).unwrap_or(i64::MAX);
             let stmt = client
-                .prepare_cached("SELECT active_ingress_sandboxes FROM mabox_nodes")
-                .await
-                .map_err(backend_err)?;
-            let rows = client.query(&stmt, &[]).await.map_err(backend_err)?;
-            let mut ingress_set = HashSet::new();
-            for row in rows {
-                let ids: Json<Vec<String>> = row.try_get(0).map_err(backend_err)?;
-                ingress_set.extend(ids.0);
-            }
-            let exec_stmt = client
                 .prepare_cached(
-                    "SELECT tenant_id, sandbox_id FROM mabox_operations \
-                     WHERE kind = 'Exec' AND phase IN ('Pending', 'Running')",
+                    "SELECT node_id, active_ingress_sandboxes \
+                     FROM mabox_nodes \
+                     WHERE last_heartbeat_unix_ms >= $1",
                 )
                 .await
                 .map_err(backend_err)?;
-            let exec_rows = client.query(&exec_stmt, &[]).await.map_err(backend_err)?;
-            let mut exec_set = HashSet::new();
-            for row in exec_rows {
+            let rows = client.query(&stmt, &[&min_hb]).await.map_err(backend_err)?;
+            let mut ingress_set: HashSet<(String, String)> = HashSet::new();
+            for row in rows {
+                let node_id: String = row.try_get(0).map_err(backend_err)?;
+                let ids: Json<Vec<String>> = row.try_get(1).map_err(backend_err)?;
+                for sb_id in ids.0 {
+                    ingress_set.insert((node_id.clone(), sb_id));
+                }
+            }
+            let op_stmt = client
+                .prepare_cached(
+                    "SELECT o.tenant_id, o.sandbox_id \
+                     FROM mabox_operations o \
+                     INNER JOIN mabox_sandboxes s \
+                         ON s.tenant_id = o.tenant_id AND s.sandbox_id = o.sandbox_id \
+                     WHERE o.phase IN ('Pending', 'Running') \
+                       AND o.generation = s.runtime_generation \
+                       AND o.fence_token = s.fence_token",
+                )
+                .await
+                .map_err(backend_err)?;
+            let op_rows = client.query(&op_stmt, &[]).await.map_err(backend_err)?;
+            let mut op_set: HashSet<(String, String)> = HashSet::new();
+            for row in op_rows {
                 let tenant: String = row.try_get(0).map_err(backend_err)?;
                 let sandbox: String = row.try_get(1).map_err(backend_err)?;
-                exec_set.insert((tenant, sandbox));
+                op_set.insert((tenant, sandbox));
             }
-            (ingress_set, exec_set)
+            (ingress_set, op_set)
         };
         let candidates = self.autopause_due_records_async(now_unix_ms).await?;
         let mut operations = Vec::new();
         for sandbox in candidates {
-            if sandbox.assigned_node.is_none()
-                || active_ingress.contains(sandbox.key.sandbox.as_str())
-                || busy_execs.contains(&(
+            let Some(assigned_node) = sandbox.assigned_node.as_ref() else {
+                continue;
+            };
+            if sandbox.desired != DesiredState::Running
+                || active_ingress.contains(&(
+                    assigned_node.as_str().to_owned(),
+                    sandbox.key.sandbox.as_str().to_owned(),
+                ))
+                || in_flight_ops.contains(&(
                     sandbox.key.tenant.clone(),
                     sandbox.key.sandbox.as_str().to_owned(),
                 ))
@@ -1731,12 +1781,12 @@ impl NormalizedPostgresStore {
                 continue;
             }
             let checkpoint_id = format!(
-                "autopause-{}-{}",
-                sandbox.key.sandbox, sandbox.last_activity_unix_ms
+                "autopause-{}-{}-r{}",
+                sandbox.key.sandbox, sandbox.last_activity_unix_ms, sandbox.revision
             );
             let idempotency_key = IdempotencyKey::new(format!(
-                "autopause-{}-{}",
-                sandbox.key.sandbox, sandbox.last_activity_unix_ms
+                "autopause-{}-{}-r{}",
+                sandbox.key.sandbox, sandbox.last_activity_unix_ms, sandbox.revision
             ))?;
             match self
                 .request_node_command_async(
@@ -1788,9 +1838,12 @@ impl NormalizedPostgresStore {
         let candidates = self.expired_leases_due_records_async(now_unix_ms).await?;
         let mut operations = Vec::new();
         for sandbox in candidates {
+            if sandbox.desired == DesiredState::Stopped {
+                continue;
+            }
             let idempotency_key = IdempotencyKey::new(format!(
-                "lease-expire-{}-{}",
-                sandbox.key.sandbox, sandbox.revision
+                "lease-expire-{}-g{}-f{}",
+                sandbox.key.sandbox, sandbox.runtime_generation, sandbox.fence_token
             ))?;
             if sandbox.assigned_node.is_some()
                 && matches!(

@@ -826,6 +826,7 @@ struct ServerRuntime {
     node_notifiers: LockFreeMap<String, Arc<Notify>>,
     op_notifiers: LockFreeMap<String, Arc<Notify>>,
     edges: LockFreeMap<String, PersistedEdge>,
+    autoscaler_inflight: tokio::sync::Mutex<()>,
 }
 
 impl ServerRuntime {
@@ -880,6 +881,11 @@ impl ServerRuntime {
         restarted: bool,
         min_interval_ms: u64,
     ) -> bool {
+        // Never suppress a heartbeat carrying fresh Wave 9 data-plane activity
+        // updates, because workers atomically drain `dirty_activity` per poll.
+        if !metrics.recent_activity_sandboxes.is_empty() {
+            return true;
+        }
         let guard = self.heartbeat_cache.pin();
         if !restarted
             && min_interval_ms > 0
@@ -889,8 +895,18 @@ impl ServerRuntime {
         {
             return false;
         }
-        guard.insert(node_id.to_owned(), (now_unix_ms, metrics.clone()));
         true
+    }
+
+    fn record_persisted_heartbeat(
+        &self,
+        node_id: &str,
+        metrics: &NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) {
+        self.heartbeat_cache
+            .pin()
+            .insert(node_id.to_owned(), (now_unix_ms, metrics.clone()));
     }
 
     fn node_notifier(&self, node_id: &str) -> Arc<Notify> {
@@ -2300,6 +2316,20 @@ impl ControlServer {
         let holder = req.holder.unwrap_or_else(|| cfg.lease_holder.clone());
         let dry_run = req.dry_run.unwrap_or(cfg.default_dry_run);
 
+        // Guard against same-process concurrent reconciles (e.g. bursts of 202
+        // fast-wakes sharing the same process-wide `lease_holder`).
+        let Ok(_in_process_guard) = self.runtime.autoscaler_inflight.try_lock() else {
+            return HttpResponse::json(
+                200,
+                AutoscalerReconcileReport {
+                    skipped_lease_held: true,
+                    lease_holder: Some(holder),
+                    dry_run,
+                    ..AutoscalerReconcileReport::default()
+                },
+            );
+        };
+
         let idle_since = match self
             .repo
             .try_acquire_autoscaler_lease(&holder, now_ms, lease_ttl_ms)
@@ -2463,6 +2493,44 @@ impl ControlServer {
             }
 
             for node_name in &decision.scale_down_nodes {
+                // Soft-cordon before VM deletion and re-check that no sandbox landed on
+                // this node during the reconcile window (eliminating scheduling TOCTOU).
+                if let Ok(node_id) = NodeId::new(node_name.clone()) {
+                    let pool = cfg
+                        .policy
+                        .pool
+                        .clone()
+                        .unwrap_or_else(|| crate::DEFAULT_POOL_ID.to_owned());
+                    let _ = self
+                        .repo
+                        .heartbeat_with_metrics(
+                            &node_id,
+                            NodeHeartbeatMetrics {
+                                capacity_cpu: 0,
+                                capacity_memory_mib: 0,
+                                physical_cpu: 0,
+                                physical_memory_mib: 0,
+                                preempting: true,
+                                pool,
+                                ..NodeHeartbeatMetrics::default()
+                            },
+                            now_ms,
+                        )
+                        .await;
+                    if let Ok(fresh_state) = self.repo.load_state().await
+                        && fresh_state.sandboxes.iter().any(|sb| {
+                            sb.assigned_node.as_deref() == Some(node_name.as_str())
+                                && matches!(
+                                    sb.observed,
+                                    SandboxStateWire::Creating
+                                        | SandboxStateWire::Running
+                                        | SandboxStateWire::Stopping
+                                )
+                        })
+                    {
+                        continue;
+                    }
+                }
                 let target = node_name.clone();
                 let drv = Arc::clone(&driver);
                 match tokio::task::spawn_blocking(move || drv.delete_instance(&target)).await {
@@ -3442,9 +3510,43 @@ async fn command_repository_async(
             expected_revision,
             idempotency_key,
         } => {
+            let key = make_key(&tenant, &sandbox)?;
+            // If the sandbox's formerly assigned node is offline, scaled down, or
+            // preempting and a durable checkpoint exists, reject in-place `resume`
+            // with 400 so callers (including EdgeProxy Auto-Resume) immediately fall
+            // back to cross-node `restore` instead of hanging until 504.
+            if let Ok(state) = repo.load_state().await
+                && let Some(sb) = state
+                    .sandboxes
+                    .iter()
+                    .find(|sb| sb.tenant == key.tenant && sb.sandbox == key.sandbox.as_str())
+                && sb.observed == SandboxStateWire::Paused
+                && sb.checkpoint.is_some()
+                && let Some(assigned) = sb.assigned_node.as_deref()
+            {
+                let now_ms = unix_now_ms();
+                let node_live = state.nodes.iter().any(|node| {
+                    if node.id != assigned || node.preempting {
+                        return false;
+                    }
+                    // Apply wall-clock staleness only to real Unix ms heartbeats (>= year 2001)
+                    // so deterministic small-integer unit tests remain unaffected.
+                    if node.last_heartbeat_unix_ms >= 1_000_000_000_000
+                        && now_ms.saturating_sub(node.last_heartbeat_unix_ms) > 60_000
+                    {
+                        return false;
+                    }
+                    true
+                });
+                if !node_live {
+                    return Err(ControlError::InvalidNodeState(format!(
+                        "assigned node {assigned} is offline or preempting; use restore"
+                    )));
+                }
+            }
             let op = repo
                 .request_node_command(
-                    &make_key(&tenant, &sandbox)?,
+                    &key,
                     expected_revision,
                     &IdempotencyKey::new(idempotency_key)?,
                     OperationKind::Resume,
@@ -3563,9 +3665,16 @@ async fn poll_repository_async(
     req: NodePollRequest,
 ) -> Result<(Vec<crate::NodeDispatch>, Vec<crate::NodeExecDispatch>), ControlError> {
     let metrics = req.metrics();
+    let is_preempting = metrics.preempting;
     let should_claim =
-        metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting;
+        metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !is_preempting;
     let node = NodeId::new(req.node_id)?;
+    // Reconcile any prior node crash/restart BEFORE claiming newly queued sandboxes
+    // so a freshly booted worker (`restarted: true`) never marks its just-claimed
+    // `Creating` sandboxes `Failed` on startup.
+    if req.restarted && repo.reconcile_node_restart(&node).await? > 0 {
+        runtime.notify_all_operations();
+    }
     if runtime.should_persist_heartbeat(
         node.as_str(),
         &metrics,
@@ -3573,8 +3682,10 @@ async fn poll_repository_async(
         req.restarted,
         config.heartbeat_write_interval_ms,
     ) {
+        let cached_metrics = metrics.clone();
         repo.heartbeat_with_metrics(&node, metrics, req.now_unix_ms)
             .await?;
+        runtime.record_persisted_heartbeat(node.as_str(), &cached_metrics, req.now_unix_ms);
         if should_claim {
             for (claimed_node, _) in repo
                 .claim_pending_assignments(config.scheduler_strategy, req.now_unix_ms, 60_000)
@@ -3584,10 +3695,13 @@ async fn poll_repository_async(
             }
         }
     }
-    if req.restarted && repo.reconcile_node_restart(&node).await? > 0 {
-        runtime.notify_all_operations();
-    }
-    let wait_ms = req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS);
+    // Never hold a Spot-preempting worker in long-poll sleep so `should_fast_wake_autoscaler`
+    // fires immediately instead of waiting up to 30s.
+    let wait_ms = if is_preempting {
+        0
+    } else {
+        req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS)
+    };
     if wait_ms == 0 {
         return repo.pending_dispatches(&node).await;
     }
@@ -6002,5 +6116,150 @@ mod tests {
             let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
             let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn restart_poll_reconciles_before_claiming_pending_and_persists_recent_activity() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-http-restart-activity-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let store_path = base.with_extension("db");
+        let config = super::ServerConfig::from_mode(false, None);
+        let server = ControlServer::build_with_config(
+            base.with_extension("json"),
+            Some(store_path.clone()),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            config,
+        )
+        .expect("build server");
+
+        let now = super::unix_now_ms();
+        // Create and queue a pending sandbox before any worker is online.
+        let create_body = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "t-rst",
+                "sandbox": "sb-rst",
+                "spec": { "image_ref": "/rootfs.ext4", "vcpu_count": 1, "memory_mib": 256, "renewal_window_ms": 5000 },
+                "idempotency_key": "rst-c1",
+                "now_unix_ms": now
+            }))
+            .expect("create body");
+        let created = server
+            .dispatch_async("POST", "/v1/command", None, &create_body)
+            .await;
+        assert_eq!(created.status, 200);
+        let assign_queued = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-rst",
+            "sandbox": "sb-rst",
+            "node_id": "auto",
+            "expected_revision": 1,
+            "idempotency_key": "rst-q1",
+            "queue_if_unavailable": true
+        }))
+        .expect("assign queued");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &assign_queued)
+                .await
+                .status,
+            202
+        );
+
+        // Worker polls with `restarted: true`: must reconcile first, THEN claim `sb-rst`
+        // so the freshly claimed sandbox stays Creating and is returned in `commands`.
+        let poll_restart = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-rst-1",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": now + 1_000,
+            "restarted": true
+        }))
+        .expect("poll restart");
+        let poll_resp = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_restart)
+            .await;
+        assert_eq!(poll_resp.status, 200);
+        let poll_json: serde_json::Value =
+            serde_json::from_slice(&poll_resp.body).expect("poll json");
+        let cmds = poll_json["commands"].as_array().expect("commands");
+        assert_eq!(
+            cmds.len(),
+            1,
+            "newly claimed pending sandbox must survive restarted=true poll"
+        );
+        assert_eq!(cmds[0]["request"]["command"]["sandbox"], "sb-rst");
+
+        // Mark `sb-rst` Running.
+        let event_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-rst",
+            "sandbox": "sb-rst",
+            "event": {
+                "operation_id": cmds[0]["request"]["command"]["operation_id"],
+                "sandbox": "sb-rst",
+                "generation": cmds[0]["request"]["command"]["generation"],
+                "fence_token": cmds[0]["request"]["command"]["fence_token"],
+                "observed": "Running",
+                "checkpoint": null,
+                "error": null
+            }
+        }))
+        .expect("event body");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &event_body)
+                .await
+                .status,
+            200
+        );
+
+        // Two consecutive polls with identical metrics except `recent_activity_sandboxes`
+        // within the heartbeat throttle window MUST both persist activity updates.
+        for ts in [now + 3_000, now + 4_000] {
+            let hb = serde_json::to_vec(&serde_json::json!({
+                "node_id": "node-rst-1",
+                "capacity_cpu": 4,
+                "capacity_memory_mib": 4096,
+                "now_unix_ms": ts,
+                "restarted": false,
+                "recent_activity_sandboxes": ["sb-rst"]
+            }))
+            .expect("hb");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/node/poll", None, &hb)
+                    .await
+                    .status,
+                200
+            );
+        }
+        let state_resp = server.dispatch_async("GET", "/v1/state", None, b"").await;
+        assert_eq!(state_resp.status, 200);
+        let state_json: serde_json::Value =
+            serde_json::from_slice(&state_resp.body).expect("state json");
+        let sb = state_json["sandboxes"]
+            .as_array()
+            .expect("sandboxes")
+            .iter()
+            .find(|s| s["sandbox"] == "sb-rst")
+            .expect("sb-rst");
+        assert_eq!(
+            sb["last_activity_unix_ms"].as_u64(),
+            Some(now + 4_000),
+            "consecutive recent_activity_sandboxes polls must not be throttled away"
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_file(base.with_extension("json"));
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
     }
 }

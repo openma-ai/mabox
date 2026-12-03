@@ -403,14 +403,58 @@ impl AutoscalerState {
         now_unix_ms: u64,
     ) -> AutoscalerDecision {
         let target_pool = policy.pool.as_deref().map(crate::normalize_pool_id);
+        let all_node_pools: HashMap<&str, &str> = control_state
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.pool_id()))
+            .collect();
+        // Exclude cloud instances that belong to a DIFFERENT pool in `control_state`
+        // so one pool's autoscaler never deletes or counts another pool's VMs.
+        let pool_instances: Vec<&CloudWorkerInstance> = instances
+            .iter()
+            .filter(|inst| {
+                target_pool.is_none_or(|p| {
+                    all_node_pools
+                        .get(inst.name.as_str())
+                        .is_none_or(|node_pool| *node_pool == p)
+                })
+            })
+            .collect();
+        let instance_names: HashSet<&str> = pool_instances
+            .iter()
+            .map(|inst| inst.name.as_str())
+            .collect();
+        // Filter `control_state.node_capacities()` to live cloud instances in `target_pool`
+        // so ghost rows of already-deleted/dead VMs never inflate spare capacity,
+        // `preempting_count`, or phantom rebalance targets.
         let capacities: Vec<NodeCapacityView> = control_state
             .node_capacities()
             .into_iter()
-            .filter(|node| target_pool.is_none_or(|p| node.pool == p))
+            .filter(|node| {
+                target_pool.is_none_or(|p| node.pool == p)
+                    && instance_names.contains(node.id.as_str())
+            })
             .collect();
         let node_map: HashMap<&str, &NodeCapacityView> = capacities
             .iter()
             .map(|node| (node.id.as_str(), node))
+            .collect();
+        // Nodes owning in-flight `Creating`/`Running`/`Stopping` sandboxes or non-checkpointed
+        // `Paused` sandboxes must never be scaled down.
+        let protected_nodes: HashSet<&str> = control_state
+            .sandboxes
+            .iter()
+            .filter_map(|sb| {
+                let assigned = sb.assigned_node.as_deref()?;
+                let live_or_unbacked = matches!(
+                    sb.observed,
+                    SandboxStateWire::Creating
+                        | SandboxStateWire::Running
+                        | SandboxStateWire::Stopping
+                ) || (sb.observed == SandboxStateWire::Paused
+                    && sb.checkpoint.is_none());
+                live_or_unbacked.then_some(assigned)
+            })
             .collect();
 
         // Pending unassigned sandboxes awaiting node placement (filtered to target pool).
@@ -428,8 +472,6 @@ impl AutoscalerState {
         let pending_cpu: u64 = pending_sandboxes.iter().map(|(c, _)| u64::from(*c)).sum();
         let pending_mem: u64 = pending_sandboxes.iter().map(|(_, m)| *m).sum();
 
-        let instance_names: HashSet<&str> =
-            instances.iter().map(|inst| inst.name.as_str()).collect();
         let mut spare_cpu: u64 = 0;
         let mut spare_mem: u64 = 0;
         let mut comfort_spare_cpu: u64 = 0;
@@ -447,6 +489,7 @@ impl AutoscalerState {
         let mut preempting_count: usize = 0;
         let mut overcommitted_count: usize = 0;
         let mut pressure_count: usize = 0;
+        let mut empty_cool_nodes: usize = 0;
         let mut booting_count: usize = 0;
         let mut total_active_sandboxes: u64 = 0;
         let mut sim_slots: Vec<(u32, u64)> = Vec::new();
@@ -478,6 +521,8 @@ impl AutoscalerState {
                 && node.host_cpu_used_pct >= policy.max_host_cpu_used_pct;
             if under_mem_pressure || under_cpu_pressure {
                 pressure_count += 1;
+            } else if node.schedulable && node.active_sandboxes == 0 {
+                empty_cool_nodes += 1;
             }
             if node.schedulable {
                 spare_cpu = spare_cpu.saturating_add(u64::from(node.available_cpu));
@@ -497,7 +542,7 @@ impl AutoscalerState {
                 sim_slots.push((node.available_cpu, node.available_memory_mib));
             }
         }
-        for inst in instances {
+        for inst in &pool_instances {
             if !node_map.contains_key(inst.name.as_str()) {
                 booting_count += 1;
                 spare_cpu = spare_cpu.saturating_add(u64::from(policy.node_vcpu));
@@ -537,7 +582,7 @@ impl AutoscalerState {
             }
         }
 
-        let current_count = instances.len();
+        let current_count = pool_instances.len();
         let healthy_instance_count = current_count.saturating_sub(preempting_count);
         let max_additional = policy.max_nodes.saturating_sub(current_count);
         let min_deficit = policy.min_nodes.saturating_sub(healthy_instance_count);
@@ -612,17 +657,24 @@ impl AutoscalerState {
             (total_physical_cpu, total_physical_mem)
         };
         let mut watermark_triggered = false;
-        if demand_nodes == 0
-            && booting_count == 0
-            && has_active_demand
-            && policy.scale_up_utilization_pct > 0
-            && watermark_denom_cpu > 0
-            && watermark_denom_mem > 0
-        {
-            let cpu_pct = (u128::from(total_allocated_cpu) * 100) / u128::from(watermark_denom_cpu);
-            let mem_pct = (u128::from(total_allocated_mem) * 100) / u128::from(watermark_denom_mem);
-            let watermark = u128::from(policy.scale_up_utilization_pct);
-            if cpu_pct >= watermark || mem_pct >= watermark || pressure_count > 0 {
+        if demand_nodes == 0 && booting_count == 0 && has_active_demand {
+            let utilization_hit = policy.scale_up_utilization_pct > 0
+                && watermark_denom_cpu > 0
+                && watermark_denom_mem > 0
+                && {
+                    let cpu_pct =
+                        (u128::from(total_allocated_cpu) * 100) / u128::from(watermark_denom_cpu);
+                    let mem_pct =
+                        (u128::from(total_allocated_mem) * 100) / u128::from(watermark_denom_mem);
+                    let watermark = u128::from(policy.scale_up_utilization_pct);
+                    cpu_pct >= watermark || mem_pct >= watermark
+                };
+            // Evaluate physical host pressure independently of `watermark_denom`
+            // (preventing deadlock when all hosts soft-cordon to capacity 0) while
+            // capping pressure-only scale-up once surplus empty cool peers already exist
+            // (preventing runaway scale-to-`max_nodes` when a busy sandbox cannot migrate).
+            let pressure_needs_capacity = pressure_count > 0 && empty_cool_nodes <= pressure_count;
+            if utilization_hit || pressure_needs_capacity {
                 demand_nodes = 1;
                 watermark_triggered = true;
             }
@@ -639,22 +691,26 @@ impl AutoscalerState {
             }
         }
 
-        // Smooth idle-first rebalance evacuation runs whenever pressured/preempting nodes
-        // (or overcommitted nodes in MildSponge/Strict mode) can shed load onto healthy
-        // peers, or when paused migrations are ready to restore on their target nodes.
+        // Build a live-only pool-filtered projection of `control_state` so rebalance
+        // and defrag planning never treat ghost deleted VMs or other pools as targets.
+        let mut live_state = control_state.clone();
+        live_state.nodes.retain(|node| {
+            instance_names.contains(node.id.as_str())
+                && target_pool.is_none_or(|p| node.pool_id() == p)
+        });
         let rebalance_cfg = RebalanceConfig {
             max_host_memory_used_pct: policy.max_host_memory_used_pct,
             max_host_cpu_used_pct: policy.max_host_cpu_used_pct,
             max_heartbeat_age_ms: 0,
-            now_unix_ms: 0,
+            now_unix_ms,
             evacuate_overcommitted: policy.should_evacuate_overcommitted(),
             ..RebalanceConfig::default()
         };
-        let has_pending_migration_restores = control_state
-            .pending_defrag_restores()
+        let has_pending_migration_restores = live_state
+            .pending_defrag_restores_filtered(now_unix_ms, 0, target_pool)
             .is_ok_and(|restores| !restores.is_empty());
         let trigger_rebalance = policy.enable_rebalance
-            && (!control_state.plan_rebalance(&rebalance_cfg).is_empty()
+            && (!live_state.plan_rebalance(&rebalance_cfg).is_empty()
                 || has_pending_migration_restores);
 
         let blocks_consolidation = (!high_density && overcommitted_count > 0) || pressure_count > 0;
@@ -665,7 +721,8 @@ impl AutoscalerState {
 
         // Update idle cooldown timers for every cloud worker instance.
         let mut eligible_idle: Vec<(bool, u64, String, u32, u64)> = Vec::new();
-        for inst in instances {
+        for inst in &pool_instances {
+            let is_booting = !node_map.contains_key(inst.name.as_str());
             let (active_sandboxes, avail_cpu, avail_mem, is_preempting) =
                 node_map.get(inst.name.as_str()).map_or_else(
                     || (0, policy.node_vcpu, policy.node_memory_mib, false),
@@ -687,7 +744,9 @@ impl AutoscalerState {
                     },
                 );
 
+            let boot_grace_ms = 60_000_u64;
             if active_sandboxes == 0
+                && !protected_nodes.contains(inst.name.as_str())
                 && pending_count == 0
                 && scale_up_count == 0
                 && !trigger_rebalance
@@ -699,7 +758,14 @@ impl AutoscalerState {
                     .entry(inst.name.clone())
                     .or_insert(now_unix_ms);
                 let required_cooldown = policy.cooldown_ms_for_instance(&inst.name);
-                if now_unix_ms.saturating_sub(since) >= required_cooldown {
+                let boot_grace_satisfied = if !is_booting {
+                    true
+                } else if inst.created_unix_ms > 0 {
+                    now_unix_ms.saturating_sub(inst.created_unix_ms) >= boot_grace_ms
+                } else {
+                    now_unix_ms.saturating_sub(since) >= boot_grace_ms
+                };
+                if boot_grace_satisfied && now_unix_ms.saturating_sub(since) >= required_cooldown {
                     // Prefer terminating burst/larger nodes before seed nodes when consolidating.
                     let is_seed_like = inst.name.contains("-seed-");
                     eligible_idle.push((
@@ -725,10 +791,10 @@ impl AutoscalerState {
         {
             let defrag_cfg = DefragConfig {
                 max_heartbeat_age_ms: 0,
-                now_unix_ms: 0,
+                now_unix_ms,
                 ..DefragConfig::default()
             };
-            !control_state.plan_defrag(&defrag_cfg).is_empty()
+            !live_state.plan_defrag(&defrag_cfg).is_empty()
         } else {
             false
         };
@@ -3661,6 +3727,41 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::thread;
 
+        fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut chunk).expect("read http request");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    let content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + content_len);
+                }
+                if let Some(total) = expected_total
+                    && raw.len() >= total
+                {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+
         // 1) Cloud-agnostic HttpWorkerDriver end-to-end (GET / POST / DELETE).
         let http_listener = TcpListener::bind("127.0.0.1:0").expect("bind http driver");
         let http_addr = http_listener.local_addr().expect("addr");
@@ -3671,9 +3772,7 @@ mod tests {
                 "DELETE /instances/bm-burst-1 HTTP/1.1",
             ] {
                 let (mut stream, _) = http_listener.accept().expect("accept");
-                let mut buf = [0_u8; 4096];
-                let n = stream.read(&mut buf).expect("read");
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_full_http_request(&mut stream);
                 assert!(
                     req.starts_with(expected_prefix),
                     "expected {expected_prefix}, got {req}"
@@ -3726,9 +3825,7 @@ mod tests {
         let gce_server = thread::spawn(move || {
             for _ in 0..4 {
                 let (mut stream, _) = gce_listener.accept().expect("accept gce");
-                let mut buf = [0_u8; 8192];
-                let n = stream.read(&mut buf).expect("read gce");
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_full_http_request(&mut stream);
                 assert!(req.contains("Authorization: Bearer gce-adc-token"));
                 let (status, body) = if req
                     .starts_with("GET /compute/v1/projects/p1/zones/us-central1-a/instances ")
@@ -3918,5 +4015,113 @@ mod tests {
         );
         assert_eq!(counts, vec![6, 6]);
         assert_eq!(nested, vec![true, true]);
+    }
+
+    #[test]
+    fn filters_ghost_nodes_protects_creating_sandboxes_and_bounds_pressure_scale_up() {
+        // 1) Ghost deleted VM in control-plane state (absent from cloud `instances`)
+        //    must NOT hide capacity deficits or keep `scale_up_count == 0`.
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        plane
+            .heartbeat(
+                NodeId::new("ghost-deleted-1").expect("id"),
+                16,
+                32_768,
+                1_000,
+            )
+            .expect("register ghost");
+        plane
+            .create(CreateRequest {
+                key: test_key("t-ghost", "sb-need-vm"),
+                spec: test_spec(2, 1024),
+                idempotency_key: IdempotencyKey::new("ghost-c1").expect("key"),
+                now_unix_ms: 1_000,
+            })
+            .expect("create pending");
+        let policy = AutoscalerPolicy {
+            min_nodes: 0,
+            max_nodes: 4,
+            node_vcpu: 8,
+            node_memory_mib: 16_384,
+            idle_cooldown_ms: 10_000,
+            headroom_vcpu: 0,
+            headroom_memory_mib: 0,
+            ..AutoscalerPolicy::default()
+        };
+        let mut state = AutoscalerState::default();
+        let d_ghost = state.reconcile(&policy, &plane.state().expect("state"), &[], 2_000);
+        assert_eq!(
+            d_ghost.scale_up_count, 1,
+            "ghost deleted node must not satisfy pending sandbox demand"
+        );
+
+        // 2) A node owning a `Creating` sandbox must NEVER be scaled down even past idle cooldown.
+        let mut plane2 = ControlPlane::new(MemoryStore::default());
+        let w1 = NodeId::new("w-creating-1").expect("id");
+        plane2.heartbeat(w1.clone(), 8, 16_384, 1_000).expect("reg");
+        let sb_key = test_key("t-boot", "sb-booting");
+        let created2 = plane2
+            .create(CreateRequest {
+                key: sb_key.clone(),
+                spec: test_spec(1, 256),
+                idempotency_key: IdempotencyKey::new("boot-c1").expect("key"),
+                now_unix_ms: 1_000,
+            })
+            .expect("create");
+        plane2
+            .assign_node(
+                &sb_key,
+                &w1,
+                created2.sandbox.revision,
+                IdempotencyKey::new("boot-a1").expect("k"),
+            )
+            .expect("assign");
+        let inst2 = vec![make_instance("w-creating-1", 1_000)];
+        let mut st2 = AutoscalerState::default();
+        let _ = st2.reconcile(&policy, &plane2.state().expect("state"), &inst2, 1_000);
+        let d_protect = st2.reconcile(&policy, &plane2.state().expect("state"), &inst2, 100_000);
+        assert!(
+            d_protect.scale_down_nodes.is_empty(),
+            "node with Creating sandbox must be protected from scale-down"
+        );
+
+        // 3) Pressure-only scale-up stops once surplus cool empty nodes exceed pressure_count.
+        let mut plane3 = ControlPlane::new(MemoryStore::default());
+        for (idx, cpu_pct) in [(1, 95_u8), (2, 5), (3, 5)] {
+            let nid = NodeId::new(format!("w-press-{idx}")).expect("nid");
+            plane3
+                .heartbeat_with_metrics(
+                    nid,
+                    NodeHeartbeatMetrics {
+                        capacity_cpu: 8,
+                        capacity_memory_mib: 16_384,
+                        host_cpu_used_pct: cpu_pct,
+                        ..NodeHeartbeatMetrics::default()
+                    },
+                    2_000,
+                )
+                .expect("hb");
+        }
+        let press_policy = AutoscalerPolicy {
+            min_nodes: 0,
+            max_nodes: 8,
+            node_vcpu: 8,
+            node_memory_mib: 16_384,
+            max_host_cpu_used_pct: 80,
+            headroom_vcpu: 0,
+            headroom_memory_mib: 0,
+            ..AutoscalerPolicy::default()
+        };
+        let inst3 = vec![
+            make_instance("w-press-1", 1_000),
+            make_instance("w-press-2", 1_000),
+            make_instance("w-press-3", 1_000),
+        ];
+        let mut st3 = AutoscalerState::default();
+        let d_bounded = st3.reconcile(&press_policy, &plane3.state().expect("st"), &inst3, 3_000);
+        assert_eq!(
+            d_bounded.scale_up_count, 0,
+            "2 cool empty nodes already exceed 1 hot node; must not run away to max_nodes"
+        );
     }
 }

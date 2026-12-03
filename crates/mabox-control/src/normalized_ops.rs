@@ -1010,6 +1010,12 @@ pub(crate) async fn op_apply_node_event_at(
              ), updated_sb AS (\
                  UPDATE mabox_sandboxes s \
                  SET observed = $6, \
+                     desired = CASE \
+                         WHEN $7 = 'Failed' AND $6 = 'Running' THEN 'Running' \
+                         WHEN $7 = 'Failed' AND $6 = 'Paused' THEN 'Paused' \
+                         WHEN $7 = 'Failed' AND $6 = 'Stopped' THEN 'Stopped' \
+                         ELSE s.desired \
+                     END, \
                      checkpoint = COALESCE($9, s.checkpoint), \
                      assigned_node = CASE \
                          WHEN $6 = 'Stopped' AND o.kind = 'Destroy' THEN NULL \
@@ -1025,6 +1031,11 @@ pub(crate) async fn op_apply_node_event_at(
                                  WHEN NOT s.autopause_enabled THEN NULL \
                                  WHEN ($10::bigint::numeric + s.autopause_idle_ttl_ms::numeric) > 9223372036854775807 THEN NULL \
                                  ELSE $10::bigint + s.autopause_idle_ttl_ms \
+                             END \
+                         WHEN $6 = 'Running' AND s.autopause_enabled AND s.autopause_due_at_unix_ms IS NULL THEN \
+                             CASE \
+                                 WHEN (s.last_activity_unix_ms::numeric + s.autopause_idle_ttl_ms::numeric) > 9223372036854775807 THEN NULL \
+                                 ELSE s.last_activity_unix_ms + s.autopause_idle_ttl_ms \
                              END \
                          ELSE s.autopause_due_at_unix_ms \
                      END, \
@@ -1389,6 +1400,18 @@ pub(crate) async fn op_apply_node_exec_result(
                  SET phase = $11, error = $10 \
                  FROM ins_res r \
                  WHERE o.operation_id = r.operation_id\
+             ), upd_sb_act AS (\
+                 UPDATE mabox_sandboxes s \
+                 SET last_activity_unix_ms = GREATEST(s.last_activity_unix_ms, $12), \
+                     autopause_due_at_unix_ms = CASE \
+                         WHEN NOT s.autopause_enabled THEN NULL \
+                         WHEN (GREATEST(s.last_activity_unix_ms, $12)::numeric + s.autopause_idle_ttl_ms::numeric) > 9223372036854775807 THEN NULL \
+                         ELSE GREATEST(s.last_activity_unix_ms, $12) + s.autopause_idle_ttl_ms \
+                     END \
+                 FROM ins_res r \
+                 WHERE s.tenant_id = $2 \
+                   AND s.sandbox_id = $3 \
+                   AND s.observed = 'Running'\
              ), ins_audit AS (\
                  INSERT INTO mabox_audit_events (\
                      event_id, at_unix_ms, tenant_id, sandbox_id, \
@@ -1787,6 +1810,7 @@ pub(crate) async fn op_expire_unassigned_sandbox(
                  observed = 'Stopped', \
                  assigned_node = NULL, \
                  autopause_due_at_unix_ms = NULL, \
+                 fence_token = fence_token + 1, \
                  revision = revision + 1 \
              WHERE tenant_id = $1 \
                AND sandbox_id = $2 \
@@ -1797,6 +1821,13 @@ pub(crate) async fn op_expire_unassigned_sandbox(
                    WHERE tenant_id = $1 AND idempotency_key = $4\
                ) \
              RETURNING {SELECT_SANDBOX_COLS}\
+         ), fail_ops AS (\
+             UPDATE mabox_operations \
+             SET phase = 'Failed', error = 'sandbox hard lease expired' \
+             WHERE tenant_id = $1 \
+               AND sandbox_id = $2 \
+               AND phase IN ('Pending', 'Running') \
+               AND EXISTS (SELECT 1 FROM updated_sb)\
          ), seqs AS MATERIALIZED (\
              SELECT nextval('mabox_control_seq') AS op_seq, \
                     nextval('mabox_control_seq') AS audit_seq, \

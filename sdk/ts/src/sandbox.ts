@@ -4,9 +4,19 @@ import {
   ExecResult,
   normalizeCommand,
   type ExecOptions,
+  type ExecSignal,
+  type ExecSignalResult,
   type ExecStreamEvent,
 } from "./exec.ts";
-import { SandboxFS, type DirEntry, type PathStat } from "./fs.ts";
+import {
+  SandboxFS,
+  type ArchiveDownloadOptions,
+  type ArchiveTransferResult,
+  type ArchiveUploadOptions,
+  type DirectFsDriver,
+  type DirEntry,
+  type PathStat,
+} from "./fs.ts";
 import {
   Mount,
   buildPolicyWire,
@@ -490,6 +500,61 @@ export class MaboxClient {
     return parsed as T;
   }
 
+  async edgeRequestBytes(
+    method: "GET" | "PUT" | "POST",
+    path: string,
+    options?: { body?: Uint8Array; contentType?: string; accept?: string },
+  ): Promise<Uint8Array> {
+    if (!this.edgeEndpoint) {
+      throw new Error("edgeEndpoint is not configured on MaboxClient");
+    }
+    const headers: Record<string, string> = {};
+    if (options?.contentType) {
+      headers["content-type"] = options.contentType;
+    }
+    if (options?.accept) {
+      headers.accept = options.accept;
+    }
+    if (this.edgeToken) {
+      headers.authorization = `Bearer ${this.edgeToken}`;
+    }
+    const response = await fetch(`${this.edgeEndpoint}${path}`, {
+      method,
+      headers,
+      ...(options?.body !== undefined
+        ? { body: Buffer.from(options.body.buffer, options.body.byteOffset, options.body.byteLength) }
+        : {}),
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      let msg = text || response.statusText;
+      try {
+        const parsed = JSON.parse(text) as { error?: unknown };
+        if (parsed && typeof parsed === "object" && "error" in parsed) {
+          msg = String(parsed.error);
+        }
+      } catch {
+        // Keep raw response text.
+      }
+      throw new MaboxApiError(response.status, msg);
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  async edgePutBytesJson<T>(
+    path: string,
+    body: Uint8Array,
+    contentType = "application/octet-stream",
+  ): Promise<T> {
+    const raw = await this.edgeRequestBytes("PUT", path, {
+      body,
+      contentType,
+      accept: "application/json",
+    });
+    const text = new TextDecoder().decode(raw);
+    return (text.length > 0 ? JSON.parse(text) : {}) as T;
+  }
+
   async *streamEdgeNdjson<T>(path: string, body: unknown): AsyncIterable<T> {
     if (!this.edgeEndpoint) {
       throw new Error("edgeEndpoint is not configured on MaboxClient");
@@ -562,6 +627,74 @@ export class MaboxClient {
       throw new MaboxApiError(response.status, msg);
     }
     return parsed as T;
+  }
+
+  async requestBytes(
+    method: "GET" | "PUT" | "POST",
+    path: string,
+    options?: { body?: Uint8Array; contentType?: string; accept?: string },
+  ): Promise<Uint8Array> {
+    const headers: Record<string, string> = {};
+    if (options?.contentType) {
+      headers["content-type"] = options.contentType;
+    }
+    if (options?.accept) {
+      headers.accept = options.accept;
+    }
+    if (this.token) {
+      headers.authorization = `Bearer ${this.token}`;
+    }
+    const response = await fetch(`${this.endpoint}${path}`, {
+      method,
+      headers,
+      ...(options?.body !== undefined
+        ? { body: Buffer.from(options.body.buffer, options.body.byteOffset, options.body.byteLength) }
+        : {}),
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      let msg = text || response.statusText;
+      try {
+        const parsed = JSON.parse(text) as { error?: unknown };
+        if (parsed && typeof parsed === "object" && "error" in parsed) {
+          msg = String(parsed.error);
+        }
+      } catch {
+        // Keep raw response text.
+      }
+      throw new MaboxApiError(response.status, msg);
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  async putBytesJson<T>(
+    path: string,
+    body: Uint8Array,
+    contentType = "application/octet-stream",
+  ): Promise<T> {
+    const raw = await this.requestBytes("PUT", path, {
+      body,
+      contentType,
+      accept: "application/json",
+    });
+    const text = new TextDecoder().decode(raw);
+    return (text.length > 0 ? JSON.parse(text) : {}) as T;
+  }
+
+  /** Delivers a POSIX signal (`SIGTERM`, `SIGINT`, `SIGKILL`, etc.) to an active exec operation. */
+  async signalExec(
+    operationId: string,
+    signal: ExecSignal = "SIGTERM",
+    options?: { waitMs?: number },
+  ): Promise<ExecSignalResult> {
+    return this.request<ExecSignalResult>(
+      "POST",
+      `/v1/exec/${encodeURIComponent(operationId)}/signal`,
+      {
+        signal,
+        ...(options?.waitMs !== undefined ? { wait_ms: options.waitMs } : {}),
+      },
+    );
   }
 
   async *streamNdjson<T>(path: string): AsyncIterable<T> {
@@ -1396,7 +1529,7 @@ export class Sandbox {
     this.id = record.sandbox;
     this.tenant = record.tenant;
     this.#record = record;
-    const directEdgeFs = client.edgeEndpoint
+    const directFs: DirectFsDriver = client.edgeEndpoint
       ? {
           readFile: async (path: string, maxBytes?: number): Promise<Uint8Array> => {
             const res = await client.edgeRequest<{
@@ -1459,9 +1592,154 @@ export class Sandbox {
               mode: e.mode,
             }));
           },
+          uploadArchive: async (
+            destDir: string,
+            tarBytes: Uint8Array,
+            options?: ArchiveUploadOptions,
+          ): Promise<ArchiveTransferResult> => {
+            const params = new URLSearchParams({ path: destDir });
+            if (options?.createParents) {
+              params.set("create_parents", "true");
+            }
+            if (options?.maxBytes !== undefined) {
+              params.set("max_bytes", String(options.maxBytes));
+            }
+            const res = await client.edgePutBytesJson<{ total_bytes: number; entries: number }>(
+              `/_mabox/agent/${encodeURIComponent(this.id)}/archive?${params.toString()}`,
+              tarBytes,
+              "application/x-tar",
+            );
+            return { totalBytes: res.total_bytes, entries: res.entries };
+          },
+          downloadArchive: async (
+            remotePath: string,
+            options?: ArchiveDownloadOptions,
+          ): Promise<Uint8Array> => {
+            const params = new URLSearchParams({ path: remotePath });
+            if (options?.maxBytes !== undefined) {
+              params.set("max_bytes", String(options.maxBytes));
+            }
+            return client.edgeRequestBytes(
+              "GET",
+              `/_mabox/agent/${encodeURIComponent(this.id)}/archive?${params.toString()}`,
+              { accept: "application/x-tar" },
+            );
+          },
         }
-      : undefined;
-    this.fs = new SandboxFS((cmd, opts) => this.exec(cmd, opts), directEdgeFs);
+      : {
+          fallbackOnUnsupported: true,
+          readFile: async (path: string, maxBytes?: number): Promise<Uint8Array> => {
+            const params = new URLSearchParams({ tenant: this.tenant, path });
+            if (maxBytes !== undefined) {
+              params.set("max_bytes", String(maxBytes));
+            }
+            return client.requestBytes(
+              "GET",
+              `/v1/sandboxes/${encodeURIComponent(this.id)}/fs?${params.toString()}`,
+              { accept: "application/octet-stream" },
+            );
+          },
+          writeFile: async (
+            path: string,
+            data: Uint8Array,
+            options?: { createParents?: boolean; mode?: number },
+          ): Promise<void> => {
+            const params = new URLSearchParams({ tenant: this.tenant, path });
+            if (options?.createParents) {
+              params.set("create_parents", "true");
+            }
+            if (options?.mode !== undefined) {
+              params.set("mode", String(options.mode));
+            }
+            await client.putBytesJson(
+              `/v1/sandboxes/${encodeURIComponent(this.id)}/fs?${params.toString()}`,
+              data,
+              "application/octet-stream",
+            );
+          },
+          stat: async (path: string): Promise<PathStat> => {
+            const params = new URLSearchParams({ tenant: this.tenant, path });
+            const res = await client.request<{
+              exists: boolean;
+              is_dir: boolean;
+              is_file: boolean;
+              size_bytes: number;
+              mode: number;
+            }>(
+              "GET",
+              `/v1/sandboxes/${encodeURIComponent(this.id)}/fs/stat?${params.toString()}`,
+            );
+            return {
+              exists: res.exists,
+              isDir: res.is_dir,
+              isFile: res.is_file,
+              sizeBytes: res.size_bytes,
+              mode: res.mode,
+            };
+          },
+          listDir: async (path: string): Promise<DirEntry[]> => {
+            const params = new URLSearchParams({ tenant: this.tenant, path });
+            const res = await client.request<{
+              entries: Array<{
+                name: string;
+                is_dir: boolean;
+                is_file: boolean;
+                size_bytes: number;
+                mode: number;
+              }>;
+            }>(
+              "GET",
+              `/v1/sandboxes/${encodeURIComponent(this.id)}/fs/list?${params.toString()}`,
+            );
+            return res.entries.map((e) => ({
+              name: e.name,
+              isDir: e.is_dir,
+              isFile: e.is_file,
+              sizeBytes: e.size_bytes,
+              mode: e.mode,
+            }));
+          },
+          uploadArchive: async (
+            destDir: string,
+            tarBytes: Uint8Array,
+            options?: ArchiveUploadOptions,
+          ): Promise<ArchiveTransferResult> => {
+            const params = new URLSearchParams({ tenant: this.tenant, path: destDir });
+            if (options?.createParents) {
+              params.set("create_parents", "true");
+            }
+            if (options?.maxBytes !== undefined) {
+              params.set("max_bytes", String(options.maxBytes));
+            }
+            if (options?.waitMs !== undefined) {
+              params.set("wait_ms", String(options.waitMs));
+            }
+            const res = await client.putBytesJson<{ total_bytes: number; entries: number }>(
+              `/v1/sandboxes/${encodeURIComponent(this.id)}/archive?${params.toString()}`,
+              tarBytes,
+              "application/x-tar",
+            );
+            return { totalBytes: res.total_bytes, entries: res.entries };
+          },
+          downloadArchive: async (
+            remotePath: string,
+            options?: ArchiveDownloadOptions,
+          ): Promise<Uint8Array> => {
+            const params = new URLSearchParams({ tenant: this.tenant, path: remotePath });
+            if (options?.maxBytes !== undefined) {
+              params.set("max_bytes", String(options.maxBytes));
+            }
+            if (options?.waitMs !== undefined) {
+              params.set("wait_ms", String(options.waitMs));
+            }
+            return client.requestBytes(
+              "GET",
+              `/v1/sandboxes/${encodeURIComponent(this.id)}/archive?${params.toString()}`,
+              { accept: "application/x-tar" },
+            );
+          },
+        };
+    this.fs = new SandboxFS((cmd, opts) => this.exec(cmd, opts), directFs);
   }
 
   static fromRecord(client: MaboxClient, record: SandboxRecordView): Sandbox {
@@ -1578,8 +1856,10 @@ export class Sandbox {
     // Wave 9 zero-DB data plane: when `edgeEndpoint` is configured, stream directly
     // through `mabox-edge-proxy` -> `MaboxMux` -> `vsock:1024` with zero PG writes!
     if (this.client.edgeEndpoint) {
+      const execId = `edge-${this.id}-${requestId}-${randomBytes(4).toString("hex")}`;
       const edgePayload = {
         request_id: requestId,
+        exec_id: execId,
         program,
         args,
         cwd: options?.cwd ?? null,
@@ -1588,7 +1868,7 @@ export class Sandbox {
       };
       const basePath = `/_mabox/agent/${encodeURIComponent(this.id)}`;
       return new ExecProcess({
-        start: async () => ({ operationId: `edge-${this.id}-${requestId}` }),
+        start: async () => ({ operationId: execId }),
         stream: async function* () {
           for await (const event of this.client.streamEdgeNdjson<ExecStreamEvent>(
             `${basePath}/exec/stream`,
@@ -1614,12 +1894,33 @@ export class Sandbox {
             exitCode: res.exit_code,
           });
         },
+        signal: async (operationId: string, signal: ExecSignal) => {
+          const res = await this.client.edgeRequest<{
+            exec_id?: string;
+            delivered: boolean;
+            pid?: number | null;
+            error?: string | null;
+          }>("POST", `${basePath}/exec/signal`, {
+            exec_id: operationId,
+            signal,
+          });
+          return {
+            operation_id: res.exec_id ?? operationId,
+            signal,
+            delivered: res.delivered,
+            pid: res.pid ?? null,
+            already_finished: !res.delivered && !res.error,
+            error: res.error ?? null,
+          };
+        },
       });
     }
 
     return new ExecProcess({
-      start: async () => {
+      start: async (preferStream?: boolean) => {
         const latest = await this.refresh();
+        const effectiveWaitMs =
+          options?.stream || (preferStream && options?.waitMs === undefined) ? 0 : waitMs;
         const response = await this.client.request<{
           operation_id: string;
           sandbox: SandboxRecordView;
@@ -1642,7 +1943,7 @@ export class Sandbox {
           cwd: options?.cwd ?? null,
           ...(options?.env && Object.keys(options.env).length > 0 ? { env: options.env } : {}),
           ...(options?.timeoutMs !== undefined ? { timeout_ms: options.timeoutMs } : {}),
-          ...(waitMs > 0 ? { wait_ms: waitMs } : {}),
+          wait_ms: effectiveWaitMs,
         });
         this.#record = response.sandbox;
         if (response.phase === "Failed") {
@@ -1713,7 +2014,18 @@ export class Sandbox {
           await new Promise((resolve) => setTimeout(resolve, 25));
         }
       },
+      signal: (operationId: string, signal: ExecSignal, sigOpts?: { waitMs?: number }) =>
+        this.client.signalExec(operationId, signal, sigOpts),
     });
+  }
+
+  /** Sends a POSIX signal to an active exec operation running in this sandbox. */
+  async signalExec(
+    operationId: string,
+    signal: ExecSignal = "SIGTERM",
+    options?: { waitMs?: number },
+  ): Promise<ExecSignalResult> {
+    return this.client.signalExec(operationId, signal, options);
   }
 
   /** Pauses the sandbox, committing an incremental memory + disk checkpoint. */

@@ -1,5 +1,23 @@
 const textDecoder = new TextDecoder();
 
+export type ExecSignal =
+  | "SIGINT"
+  | "SIGTERM"
+  | "SIGKILL"
+  | "SIGHUP"
+  | "SIGQUIT"
+  | "SIGUSR1"
+  | "SIGUSR2";
+
+export interface ExecSignalResult {
+  operation_id: string;
+  signal: string;
+  delivered: boolean;
+  pid?: number | null;
+  already_finished: boolean;
+  error?: string | null;
+}
+
 export interface ExecOptions {
   /** Optional working directory inside the guest VM. */
   cwd?: string;
@@ -9,6 +27,11 @@ export interface ExecOptions {
   timeoutMs?: number;
   /** Optional long-poll wait budget in milliseconds for 1-RTT completion (default 15_000). */
   waitMs?: number;
+  /**
+   * When true, submits with `wait_ms=0` so `operationId` resolves immediately
+   * and `stdout`/`stderr`/`lines()` stream live chunks with zero buffering delay.
+   */
+  stream?: boolean;
   /** Optional idempotency key for safe retries. */
   idempotencyKey?: string;
 }
@@ -81,12 +104,17 @@ export interface ExecStreamEvent {
 }
 
 export interface ExecDriver {
-  start(): Promise<{
+  start(preferStream?: boolean): Promise<{
     operationId: string;
     settled?: ExecResult;
   }>;
   stream(operationId: string): AsyncIterable<ExecStreamEvent>;
   awaitResult(operationId: string): Promise<ExecResult>;
+  signal?(
+    operationId: string,
+    signal: ExecSignal,
+    options?: { waitMs?: number },
+  ): Promise<ExecSignalResult>;
 }
 
 function concatBytes(chunks: Uint8Array[]): Uint8Array {
@@ -118,15 +146,15 @@ export class ExecProcess implements PromiseLike<ExecResult> {
     this.#driver = driver;
   }
 
-  #ensureStarted(): Promise<{ operationId: string; settled?: ExecResult }> {
+  #ensureStarted(preferStream = false): Promise<{ operationId: string; settled?: ExecResult }> {
     if (!this.#startedPromise) {
-      this.#startedPromise = this.#driver.start();
+      this.#startedPromise = this.#driver.start(preferStream);
     }
     return this.#startedPromise;
   }
 
   get operationId(): Promise<string> {
-    return this.#ensureStarted().then((s) => s.operationId);
+    return this.#ensureStarted(true).then((s) => s.operationId);
   }
 
   /** Streams raw stdout chunks as they arrive over the control NDJSON stream. */
@@ -156,13 +184,69 @@ export class ExecProcess implements PromiseLike<ExecResult> {
     }
   }
 
-  /** Stops local stream consumption for this handle. */
-  kill(): void {
+  /** Delivers a POSIX signal to the guest process group running this command. */
+  async signal(
+    signal: ExecSignal = "SIGTERM",
+    options?: { waitMs?: number },
+  ): Promise<ExecSignalResult> {
+    const started = await this.#ensureStarted(true);
+    if (started.settled) {
+      return {
+        operation_id: started.operationId,
+        signal,
+        delivered: false,
+        pid: null,
+        already_finished: true,
+        error: null,
+      };
+    }
+    if (!this.#driver.signal) {
+      throw new Error("exec signal delivery is not supported by this driver");
+    }
+    return this.#driver.signal(started.operationId, signal, options);
+  }
+
+  /** Cancels the remote guest process with SIGTERM and stops local stream consumption. */
+  async cancel(options?: { waitMs?: number }): Promise<ExecSignalResult> {
     this.#aborted = true;
+    return this.signal("SIGTERM", options);
+  }
+
+  /**
+   * Stops local stream consumption and delivers a termination signal (default
+   * `SIGKILL`) to the remote guest process group if the command was started.
+   */
+  async kill(
+    signal: ExecSignal = "SIGKILL",
+    options?: { waitMs?: number },
+  ): Promise<ExecSignalResult> {
+    this.#aborted = true;
+    if (!this.#startedPromise || !this.#driver.signal) {
+      return {
+        operation_id: "",
+        signal,
+        delivered: false,
+        pid: null,
+        already_finished: true,
+        error: null,
+      };
+    }
+    const started = await this.#startedPromise;
+    if (started.settled) {
+      return {
+        operation_id: started.operationId,
+        signal,
+        delivered: false,
+        pid: null,
+        already_finished: true,
+        error: null,
+      };
+    }
+    return this.#driver.signal(started.operationId, signal, options);
   }
 
   async *#streamKind(target: "stdout" | "stderr"): AsyncIterable<Uint8Array> {
-    const started = await this.#ensureStarted();
+    const started = await this.#ensureStarted(true);
     if (started.settled) {
       const bytes = target === "stdout" ? started.settled.stdout : started.settled.stderr;
       if (bytes.length > 0) {

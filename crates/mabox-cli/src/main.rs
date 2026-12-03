@@ -12,9 +12,10 @@ mod worktree;
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::io::{self, Cursor, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,13 +29,14 @@ use mabox_node::{
     ContainerRuntime, ContainerRuntimeConfig, RuntimeBackendKind, RuntimeSelection,
     default_local_artifacts_dir, probe_host_runtime_report,
 };
+use mabox_protocol::ExecSignal;
 use serde_json::{Value, json};
 
 use crate::dev_server::{
     DevServerOptions, LocalStoreKind, default_local_state_dir, read_local_node_metadata,
     run_dev_foreground,
 };
-use crate::http_client::ApiClient;
+use crate::http_client::{ApiClient, ApiError};
 
 const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8080";
 const DEFAULT_TENANT: &str = "default";
@@ -229,6 +231,14 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
         }
         "run" => cmd_run(&mut globals, args).await,
         "exec" => cmd_exec(&mut globals, args).await,
+        "kill" | "signal" | "cancel" => {
+            cmd_kill(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "archive" => {
+            cmd_archive(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         "pause" => {
             cmd_pause(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -739,6 +749,7 @@ async fn cmd_run(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, 
     let mut cwd: Option<String> = None;
     let mut env_vars = BTreeMap::new();
     let mut timeout_ms: Option<u64> = None;
+    let mut stream = false;
 
     // Split on `--` first so guest command flags aren't parsed as mabox flags.
     let (flag_slice, cmd_slice) = match args.iter().position(|a| a == "--") {
@@ -765,6 +776,10 @@ async fn cmd_run(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, 
                         .map_err(|e| format!("invalid --timeout-ms: {e}"))?,
                 );
             }
+            "--stream" => {
+                stream = true;
+                i += 1;
+            }
             _ => {
                 filtered_create_args.push(flag_slice[i].clone());
                 i += 1;
@@ -789,17 +804,31 @@ async fn cmd_run(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, 
         .ok_or_else(|| "control plane omitted sandbox id".to_owned())?
         .to_owned();
 
-    let exec_result = execute_command(
-        &client,
-        &globals.tenant,
-        &sandbox_id,
-        &command,
-        cwd,
-        env_vars,
-        timeout_ms,
-        globals.json_output,
-    )
-    .await;
+    let exec_result = if stream {
+        execute_command_streaming(
+            &client,
+            &globals.tenant,
+            &sandbox_id,
+            &command,
+            cwd,
+            env_vars,
+            timeout_ms,
+            globals.json_output,
+        )
+        .await
+    } else {
+        execute_command(
+            &client,
+            &globals.tenant,
+            &sandbox_id,
+            &command,
+            cwd,
+            env_vars,
+            timeout_ms,
+            globals.json_output,
+        )
+        .await
+    };
 
     let destroy_res = destroy_sandbox(&client, &globals.tenant, &sandbox_id).await;
     if let Err(err) = destroy_res {
@@ -809,11 +838,24 @@ async fn cmd_run(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, 
     exec_result
 }
 
-async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, String> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ExecCmdArgs {
+    sandbox_id: String,
+    cwd: Option<String>,
+    env_vars: BTreeMap<String, String>,
+    timeout_ms: Option<u64>,
+    stream: bool,
+    detach: bool,
+    command: Vec<String>,
+}
+
+fn parse_exec_args(globals: &mut GlobalOpts, args: &[String]) -> Result<ExecCmdArgs, String> {
     let mut sandbox_id: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut env_vars = BTreeMap::new();
     let mut timeout_ms: Option<u64> = None;
+    let mut stream = false;
+    let mut detach = false;
     let mut command: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -845,6 +887,14 @@ async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
                         .map_err(|e| format!("invalid --timeout-ms: {e}"))?,
                 );
             }
+            "--stream" => {
+                stream = true;
+                i += 1;
+            }
+            "--detach" | "-d" => {
+                detach = true;
+                i += 1;
+            }
             other if sandbox_id.is_none() && !other.starts_with('-') => {
                 sandbox_id = Some(other.to_owned());
                 i += 1;
@@ -856,24 +906,568 @@ async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode,
         }
     }
 
-    let sandbox_id = sandbox_id
-        .ok_or_else(|| "usage: mabox exec <sandbox> [OPTIONS] -- <program> [args...]".to_owned())?;
+    if stream && detach {
+        return Err("`--stream` and `--detach` cannot be combined".to_owned());
+    }
+    let sandbox_id = sandbox_id.ok_or_else(|| {
+        "usage: mabox exec <sandbox> [--stream|--detach] [--cwd DIR] [-e KEY=VAL] [--timeout-ms MS] -- <program> [args...]"
+            .to_owned()
+    })?;
     if command.is_empty() {
         return Err("missing command for `mabox exec`".to_owned());
     }
 
-    let client = globals.client()?;
-    execute_command(
-        &client,
-        &globals.tenant,
-        &sandbox_id,
-        &command,
+    Ok(ExecCmdArgs {
+        sandbox_id,
         cwd,
         env_vars,
         timeout_ms,
+        stream,
+        detach,
+        command,
+    })
+}
+
+async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, String> {
+    if args.iter().any(|a| a == "-h" || a == "--help") && !args.iter().any(|a| a == "--") {
+        println!(
+            "Usage: mabox exec <sandbox> [OPTIONS] -- <program> [args...]\n\n  --stream          Stream stdout/stderr chunks live as the process runs\n  --detach, -d      Submit command asynchronously and print its operation_id\n  --cwd, -w DIR     Working directory inside the sandbox\n  --env, -e K=V     Inject environment variable (repeatable)\n  --timeout-ms MS   Guest execution timeout in milliseconds"
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let parsed = parse_exec_args(globals, args)?;
+    let client = globals.client()?;
+    if parsed.detach {
+        let resp = submit_exec_request(
+            &client,
+            &globals.tenant,
+            &parsed.sandbox_id,
+            &parsed.command,
+            parsed.cwd,
+            parsed.env_vars,
+            parsed.timeout_ms,
+            0,
+        )
+        .await?;
+        if globals.json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+        } else {
+            let op_id = resp["operation_id"]
+                .as_str()
+                .ok_or_else(|| "missing operation_id from /v1/exec".to_owned())?;
+            println!("{op_id}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if parsed.stream {
+        return execute_command_streaming(
+            &client,
+            &globals.tenant,
+            &parsed.sandbox_id,
+            &parsed.command,
+            parsed.cwd,
+            parsed.env_vars,
+            parsed.timeout_ms,
+            globals.json_output,
+        )
+        .await;
+    }
+    execute_command(
+        &client,
+        &globals.tenant,
+        &parsed.sandbox_id,
+        &parsed.command,
+        parsed.cwd,
+        parsed.env_vars,
+        parsed.timeout_ms,
         globals.json_output,
     )
     .await
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct KillCmdArgs {
+    operation_id: String,
+    signal: ExecSignal,
+    wait_ms: u64,
+}
+
+fn parse_kill_args(globals: &mut GlobalOpts, args: &[String]) -> Result<KillCmdArgs, String> {
+    let mut operation_id: Option<String> = None;
+    let mut signal = ExecSignal::Terminate;
+    let mut wait_ms = 5_000_u64;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--signal" | "-s" => {
+                let raw = take_value(args, &mut i, "--signal")?;
+                signal = ExecSignal::parse_name(&raw)?;
+            }
+            "--wait-ms" => {
+                let raw = take_value(args, &mut i, "--wait-ms")?;
+                wait_ms = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --wait-ms: {e}"))?;
+            }
+            other if !other.starts_with('-') && operation_id.is_none() => {
+                operation_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox kill`: {other}")),
+        }
+    }
+    let operation_id = operation_id.ok_or_else(|| {
+        "usage: mabox kill <operation_id> [--signal SIGTERM|SIGINT|SIGKILL|...] [--wait-ms MS]"
+            .to_owned()
+    })?;
+    Ok(KillCmdArgs {
+        operation_id,
+        signal,
+        wait_ms,
+    })
+}
+
+async fn cmd_kill(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Usage: mabox kill <operation_id> [OPTIONS]\n\nDeliver a POSIX signal to an active exec operation's guest process group.\n\n  --signal, -s SIG  Signal name or number (default SIGTERM; supports SIGINT, SIGTERM, SIGKILL, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2)\n  --wait-ms MS      Milliseconds to wait for worker delivery confirmation (default 5000)"
+        );
+        return Ok(());
+    }
+    let parsed = parse_kill_args(globals, args)?;
+    let client = globals.client()?;
+    let path = format!(
+        "/v1/exec/{}/signal",
+        percent_encode_query_value(&parsed.operation_id)
+    );
+    let resp: Value = client
+        .post_json(
+            &path,
+            &json!({
+                "signal": parsed.signal.posix_name(),
+                "wait_ms": parsed.wait_ms,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let sig_name = resp["signal"]
+        .as_str()
+        .unwrap_or(parsed.signal.posix_name());
+    if resp["already_finished"].as_bool().unwrap_or(false) {
+        println!("operation {} already finished", parsed.operation_id);
+    } else if resp["delivered"].as_bool().unwrap_or(false) {
+        if let Some(pid) = resp["pid"].as_u64() {
+            println!(
+                "delivered {sig_name} to {} (pid={pid})",
+                parsed.operation_id
+            );
+        } else {
+            println!("delivered {sig_name} to {}", parsed.operation_id);
+        }
+    } else if let Some(err) = resp["error"].as_str() {
+        println!("queued {sig_name} for {}: {err}", parsed.operation_id);
+    } else {
+        println!("queued {sig_name} for {}", parsed.operation_id);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ArchiveCmdArgs {
+    Upload {
+        sandbox_id: String,
+        local_path: PathBuf,
+        remote_dir: String,
+        create_parents: bool,
+        max_bytes: Option<u64>,
+        raw: bool,
+    },
+    Download {
+        sandbox_id: String,
+        remote_path: String,
+        local_dest: PathBuf,
+        max_bytes: Option<u64>,
+        raw: bool,
+    },
+}
+
+fn print_archive_help() {
+    println!(
+        "mabox archive — stream tar archives directly into/out of a running sandbox
+
+USAGE
+  mabox archive upload <SANDBOX> <LOCAL_PATH> <REMOTE_DIR> [--create-parents] [--max-bytes N] [--raw]
+  mabox archive download <SANDBOX> <REMOTE_PATH> <LOCAL_DEST> [--max-bytes N] [--raw]"
+    );
+}
+
+fn parse_archive_args(globals: &mut GlobalOpts, args: &[String]) -> Result<ArchiveCmdArgs, String> {
+    let Some((subcmd, rest)) = args.split_first() else {
+        return Err(
+            "usage: mabox archive upload|download <sandbox> <src> <dst> [OPTIONS]".to_owned(),
+        );
+    };
+    let mut create_parents = false;
+    let mut max_bytes: Option<u64> = None;
+    let mut raw = false;
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(rest, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(rest, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(rest, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--create-parents" | "-p" => {
+                create_parents = true;
+                i += 1;
+            }
+            "--raw" => {
+                raw = true;
+                i += 1;
+            }
+            "--max-bytes" => {
+                let val = take_value(rest, &mut i, "--max-bytes")?;
+                max_bytes = Some(
+                    val.parse::<u64>()
+                        .map_err(|e| format!("invalid --max-bytes: {e}"))?,
+                );
+            }
+            other if !other.starts_with('-') => {
+                positional.push(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument for `mabox archive {subcmd}`: {other}"
+                ));
+            }
+        }
+    }
+    match subcmd.as_str() {
+        "upload" | "put" => {
+            if positional.len() != 3 {
+                return Err(
+                    "usage: mabox archive upload <sandbox> <local_path> <remote_dir> [--create-parents]"
+                        .to_owned(),
+                );
+            }
+            let remote_dir = positional[2].clone();
+            if !remote_dir.starts_with('/') {
+                return Err(format!(
+                    "remote_dir must be an absolute path: {remote_dir:?}"
+                ));
+            }
+            Ok(ArchiveCmdArgs::Upload {
+                sandbox_id: positional[0].clone(),
+                local_path: PathBuf::from(&positional[1]),
+                remote_dir,
+                create_parents,
+                max_bytes,
+                raw,
+            })
+        }
+        "download" | "get" => {
+            if positional.len() != 3 {
+                return Err(
+                    "usage: mabox archive download <sandbox> <remote_path> <local_dest> [--max-bytes N]"
+                        .to_owned(),
+                );
+            }
+            let remote_path = positional[1].clone();
+            if !remote_path.starts_with('/') {
+                return Err(format!(
+                    "remote_path must be an absolute path: {remote_path:?}"
+                ));
+            }
+            Ok(ArchiveCmdArgs::Download {
+                sandbox_id: positional[0].clone(),
+                remote_path,
+                local_dest: PathBuf::from(&positional[2]),
+                max_bytes,
+                raw,
+            })
+        }
+        other => Err(format!(
+            "unknown archive subcommand {other:?}; use `upload` or `download`"
+        )),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_archive(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    if args.is_empty()
+        || matches!(args[0].as_str(), "-h" | "--help" | "help")
+        || args.iter().any(|a| a == "-h" || a == "--help")
+    {
+        print_archive_help();
+        return Ok(());
+    }
+    let parsed = parse_archive_args(globals, args)?;
+    let client = globals.client()?;
+    match parsed {
+        ArchiveCmdArgs::Upload {
+            sandbox_id,
+            local_path,
+            remote_dir,
+            create_parents,
+            max_bytes,
+            raw,
+        } => {
+            let tar_bytes = build_local_tar(&local_path, raw)?;
+            let mut route = format!(
+                "/v1/sandboxes/{}/archive?tenant={}&path={}",
+                percent_encode_query_value(&sandbox_id),
+                percent_encode_query_value(&globals.tenant),
+                percent_encode_query_value(&remote_dir),
+            );
+            if create_parents {
+                route.push_str("&create_parents=true");
+            }
+            if let Some(limit) = max_bytes {
+                let _ = write!(route, "&max_bytes={limit}");
+            }
+            let resp: Value = client
+                .put_bytes_json(&route, "application/x-tar", &tar_bytes)
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "uploaded {} tar bytes ({} entries) -> {sandbox_id}:{remote_dir}",
+                    tar_bytes.len(),
+                    resp["entries"].as_u64().unwrap_or(0),
+                );
+            }
+            Ok(())
+        }
+        ArchiveCmdArgs::Download {
+            sandbox_id,
+            remote_path,
+            local_dest,
+            max_bytes,
+            raw,
+        } => {
+            let mut route = format!(
+                "/v1/sandboxes/{}/archive?tenant={}&path={}",
+                percent_encode_query_value(&sandbox_id),
+                percent_encode_query_value(&globals.tenant),
+                percent_encode_query_value(&remote_path),
+            );
+            if let Some(limit) = max_bytes {
+                let _ = write!(route, "&max_bytes={limit}");
+            }
+            let tar_bytes = client
+                .get_bytes(&route, "application/x-tar")
+                .await
+                .map_err(|e| e.to_string())?;
+            let write_raw_tar = raw
+                || local_dest
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tar"));
+            if write_raw_tar {
+                if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                fs::write(&local_dest, &tar_bytes)
+                    .map_err(|e| format!("failed to write {}: {e}", local_dest.display()))?;
+                if globals.json_output {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "bytes": tar_bytes.len(),
+                            "path": local_dest.display().to_string(),
+                            "extracted": false,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "downloaded {} tar bytes -> {}",
+                        tar_bytes.len(),
+                        local_dest.display()
+                    );
+                }
+            } else {
+                let extracted = extract_tar_safely(&tar_bytes, &local_dest)?;
+                if globals.json_output {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "bytes": tar_bytes.len(),
+                            "entries": extracted,
+                            "path": local_dest.display().to_string(),
+                            "extracted": true,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "downloaded {} tar bytes ({extracted} entries) -> {}",
+                        tar_bytes.len(),
+                        local_dest.display()
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn build_local_tar(local_path: &Path, raw: bool) -> Result<Vec<u8>, String> {
+    if !local_path.exists() {
+        return Err(format!(
+            "local path does not exist: {}",
+            local_path.display()
+        ));
+    }
+    let is_tar_file = local_path.is_file()
+        && local_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tar"));
+    if raw || is_tar_file {
+        return fs::read(local_path)
+            .map_err(|e| format!("failed to read tar archive {}: {e}", local_path.display()));
+    }
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.follow_symlinks(false);
+    if local_path.is_dir() {
+        builder
+            .append_dir_all(".", local_path)
+            .map_err(|e| format!("failed to archive directory {}: {e}", local_path.display()))?;
+    } else if local_path.is_file() {
+        let name = local_path
+            .file_name()
+            .ok_or_else(|| format!("cannot determine filename for {}", local_path.display()))?;
+        builder
+            .append_path_with_name(local_path, name)
+            .map_err(|e| format!("failed to archive file {}: {e}", local_path.display()))?;
+    } else {
+        return Err(format!(
+            "unsupported local archive source: {}",
+            local_path.display()
+        ));
+    }
+    builder
+        .into_inner()
+        .map_err(|e| format!("failed to finalize tar archive: {e}"))
+}
+
+fn sanitize_archive_relative_path(raw: &Path) -> Result<PathBuf, String> {
+    let mut clean = PathBuf::new();
+    for component in raw.components() {
+        match component {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "unsafe archive path rejected (Zip-Slip protection): {}",
+                    raw.display()
+                ));
+            }
+        }
+    }
+    Ok(clean)
+}
+
+fn extract_tar_safely(tar_bytes: &[u8], dest_dir: &Path) -> Result<u64, String> {
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("failed to create destination {}: {e}", dest_dir.display()))?;
+    let canon_dest = fs::canonicalize(dest_dir)
+        .map_err(|e| format!("failed to canonicalize {}: {e}", dest_dir.display()))?;
+
+    let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("invalid tar stream: {e}"))?;
+    let mut count = 0_u64;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("corrupt tar entry: {e}"))?;
+        let raw_path = entry
+            .path()
+            .map_err(|e| format!("invalid tar entry path: {e}"))?
+            .into_owned();
+        let rel = sanitize_archive_relative_path(&raw_path)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = canon_dest.join(&rel);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            fs::create_dir_all(&target)
+                .map_err(|e| format!("failed to create dir {}: {e}", target.display()))?;
+            let canon_target = fs::canonicalize(&target).map_err(|e| e.to_string())?;
+            if !canon_target.starts_with(&canon_dest) {
+                return Err(format!(
+                    "archive directory escapes destination: {}",
+                    raw_path.display()
+                ));
+            }
+            count = count.saturating_add(1);
+        } else if entry_type.is_file() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                let canon_parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
+                if !canon_parent.starts_with(&canon_dest) {
+                    return Err(format!(
+                        "archive file parent escapes destination: {}",
+                        raw_path.display()
+                    ));
+                }
+            }
+            if target
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(format!(
+                    "refusing to overwrite symlink during archive extraction: {}",
+                    raw_path.display()
+                ));
+            }
+            let mut out = fs::File::create(&target)
+                .map_err(|e| format!("failed to create {}: {e}", target.display()))?;
+            io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("failed to extract {}: {e}", target.display()))?;
+            count = count.saturating_add(1);
+        } else if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err(format!(
+                "refusing to extract link entry {} into host directory (pass --raw to save raw .tar)",
+                raw_path.display()
+            ));
+        } else {
+            return Err(format!(
+                "refusing to extract unsupported tar entry type for {}",
+                raw_path.display()
+            ));
+        }
+    }
+    Ok(count)
 }
 
 async fn cmd_pause(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
@@ -3059,6 +3653,7 @@ async fn cmd_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn cmd_cp(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let mut positional = Vec::new();
     let mut i = 0;
@@ -3089,6 +3684,23 @@ async fn cmd_cp(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String>
     match (parse_remote_spec(src), parse_remote_spec(dst)) {
         (None, Some((sandbox, guest_path))) => {
             let bytes = fs::read(src).map_err(|e| format!("failed to read {src}: {e}"))?;
+            let fs_route = format!(
+                "/v1/sandboxes/{}/fs?tenant={}&path={}&create_parents=true",
+                percent_encode_query_value(sandbox),
+                percent_encode_query_value(&globals.tenant),
+                percent_encode_query_value(guest_path),
+            );
+            match client
+                .put_bytes_json::<Value>(&fs_route, "application/octet-stream", &bytes)
+                .await
+            {
+                Ok(_) => {
+                    println!("copied {} bytes -> {sandbox}:{guest_path}", bytes.len());
+                    return Ok(());
+                }
+                Err(err) if should_fallback_to_shell_fs(&err) => {}
+                Err(err) => return Err(err.to_string()),
+            }
             let encoded = base64_encode(&bytes);
             let mut env_vars = BTreeMap::new();
             env_vars.insert("MABOX_CP_B64".to_owned(), encoded);
@@ -3119,30 +3731,45 @@ async fn cmd_cp(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String>
             Ok(())
         }
         (Some((sandbox, guest_path)), None) => {
-            let cmd = vec![
-                "/bin/sh".to_owned(),
-                "-c".to_owned(),
-                r#"base64 "$1" | tr -d "\r\n""#.to_owned(),
-                "--".to_owned(),
-                guest_path.to_owned(),
-            ];
-            let (exit_code, stdout, stderr) = run_exec_capture(
-                &client,
-                &globals.tenant,
-                sandbox,
-                &cmd,
-                None,
-                BTreeMap::new(),
-                Some(30_000),
-            )
-            .await?;
-            if exit_code != 0 {
-                return Err(format!(
-                    "download failed (exit={exit_code}): {}",
-                    String::from_utf8_lossy(&stderr).trim()
-                ));
-            }
-            let decoded = base64_decode(String::from_utf8_lossy(&stdout).trim())?;
+            let fs_route = format!(
+                "/v1/sandboxes/{}/fs?tenant={}&path={}",
+                percent_encode_query_value(sandbox),
+                percent_encode_query_value(&globals.tenant),
+                percent_encode_query_value(guest_path),
+            );
+            let decoded = match client
+                .get_bytes(&fs_route, "application/octet-stream")
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(err) if should_fallback_to_shell_fs(&err) => {
+                    let cmd = vec![
+                        "/bin/sh".to_owned(),
+                        "-c".to_owned(),
+                        r#"base64 "$1" | tr -d "\r\n""#.to_owned(),
+                        "--".to_owned(),
+                        guest_path.to_owned(),
+                    ];
+                    let (exit_code, stdout, stderr) = run_exec_capture(
+                        &client,
+                        &globals.tenant,
+                        sandbox,
+                        &cmd,
+                        None,
+                        BTreeMap::new(),
+                        Some(30_000),
+                    )
+                    .await?;
+                    if exit_code != 0 {
+                        return Err(format!(
+                            "download failed (exit={exit_code}): {}",
+                            String::from_utf8_lossy(&stderr).trim()
+                        ));
+                    }
+                    base64_decode(String::from_utf8_lossy(&stdout).trim())?
+                }
+                Err(err) => return Err(err.to_string()),
+            };
             if let Some(parent) = std::path::Path::new(dst)
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -3781,7 +4408,8 @@ async fn execute_command(
     Ok(ExitCode::from(code))
 }
 
-async fn run_exec_capture(
+#[allow(clippy::too_many_arguments)]
+async fn submit_exec_request(
     client: &ApiClient,
     tenant: &str,
     sandbox_id: &str,
@@ -3789,10 +4417,10 @@ async fn run_exec_capture(
     cwd: Option<String>,
     env_vars: BTreeMap<String, String>,
     timeout_ms: Option<u64>,
-) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    wait_ms: u64,
+) -> Result<Value, String> {
     let program = &command[0];
     let args = &command[1..];
-    let wait_ms = timeout_ms.map_or(DEFAULT_WAIT_MS, |t| t.min(30_000));
 
     let mut payload = json!({
         "tenant": tenant,
@@ -3811,10 +4439,181 @@ async fn run_exec_capture(
         payload["timeout_ms"] = json!(limit);
     }
 
-    let resp: Value = client
+    client
         .post_json("/v1/exec", &payload)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn execute_command_streaming(
+    client: &ApiClient,
+    tenant: &str,
+    sandbox_id: &str,
+    command: &[String],
+    cwd: Option<String>,
+    env_vars: BTreeMap<String, String>,
+    timeout_ms: Option<u64>,
+    json_output: bool,
+) -> Result<ExitCode, String> {
+    let resp = submit_exec_request(
+        client, tenant, sandbox_id, command, cwd, env_vars, timeout_ms, 0,
+    )
+    .await?;
+    if resp["phase"].as_str() == Some("Failed") {
+        let msg = resp["error"]
+            .as_str()
+            .unwrap_or("sandbox exec failed")
+            .to_owned();
+        return Err(msg);
+    }
+    if resp["phase"].as_str() == Some("Succeeded")
+        && let Some(result) = resp.get("result").filter(|v| !v.is_null())
+    {
+        let (exit_code, stdout, stderr) = extract_exec_result(result);
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "kind": "stdout",
+                    "data": stdout,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+            if !stderr.is_empty() {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "kind": "stderr",
+                        "data": stderr,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            }
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "kind": "finished",
+                    "exit_code": exit_code,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(&stdout);
+            let _ = out.flush();
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(&stderr);
+            let _ = err.flush();
+        }
+        let code = u8::try_from(exit_code.clamp(0, 255)).unwrap_or(1);
+        return Ok(ExitCode::from(code));
+    }
+
+    let op_id = resp["operation_id"]
+        .as_str()
+        .ok_or_else(|| "missing operation_id from /v1/exec".to_owned())?;
+    let mut exit_code: Option<i32> = None;
+    let mut stream_err: Option<String> = None;
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_millis(timeout_ms.unwrap_or(300_000).max(30_000));
+
+    loop {
+        let stream_path = format!(
+            "/v1/exec/{}/stream?wait_ms={DEFAULT_WAIT_MS}",
+            percent_encode_query_value(op_id)
+        );
+        let mut terminal = false;
+        client
+            .get_ndjson::<Value>(&stream_path, |event| {
+                if json_output && let Ok(line) = serde_json::to_string(&event) {
+                    let mut out = io::stdout().lock();
+                    let _ = writeln!(out, "{line}");
+                    let _ = out.flush();
+                }
+                match event["kind"].as_str() {
+                    Some("stdout") => {
+                        if !json_output && let Some(arr) = event["data"].as_array() {
+                            let bytes: Vec<u8> = arr
+                                .iter()
+                                .filter_map(|v| v.as_u64().and_then(|b| u8::try_from(b).ok()))
+                                .collect();
+                            let mut out = io::stdout().lock();
+                            let _ = out.write_all(&bytes);
+                            let _ = out.flush();
+                        }
+                    }
+                    Some("stderr") => {
+                        if !json_output && let Some(arr) = event["data"].as_array() {
+                            let bytes: Vec<u8> = arr
+                                .iter()
+                                .filter_map(|v| v.as_u64().and_then(|b| u8::try_from(b).ok()))
+                                .collect();
+                            let mut err = io::stderr().lock();
+                            let _ = err.write_all(&bytes);
+                            let _ = err.flush();
+                        }
+                    }
+                    Some("finished") => {
+                        exit_code = event["exit_code"]
+                            .as_i64()
+                            .map(|c| i32::try_from(c).unwrap_or(-1));
+                        terminal = true;
+                    }
+                    Some("error") => {
+                        stream_err = event["error"].as_str().map(ToOwned::to_owned);
+                        terminal = true;
+                    }
+                    _ => {}
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(err) = stream_err {
+            return Err(err);
+        }
+        if let Some(code) = exit_code {
+            let code = u8::try_from(code.clamp(0, 255)).unwrap_or(1);
+            return Ok(ExitCode::from(code));
+        }
+        if terminal || tokio::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for exec {op_id}"));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn should_fallback_to_shell_fs(err: &ApiError) -> bool {
+    matches!(err.status, Some(405 | 501))
+        || (err.status == Some(404) && !err.message.contains("sandbox not found"))
+}
+
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+async fn run_exec_capture(
+    client: &ApiClient,
+    tenant: &str,
+    sandbox_id: &str,
+    command: &[String],
+    cwd: Option<String>,
+    env_vars: BTreeMap<String, String>,
+    timeout_ms: Option<u64>,
+) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    let wait_ms = timeout_ms.map_or(DEFAULT_WAIT_MS, |t| t.min(30_000));
+    let resp = submit_exec_request(
+        client, tenant, sandbox_id, command, cwd, env_vars, timeout_ms, wait_ms,
+    )
+    .await?;
     if resp["phase"].as_str() == Some("Failed") {
         let msg = resp["error"]
             .as_str()
@@ -4123,8 +4922,10 @@ LOCAL SERVER & DIAGNOSTICS
 
 SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   create | up       Create, assign, and wait for a sandbox to become Running
-  run               Run one command in an ephemeral sandbox and destroy it on exit
-  exec              Execute a command in a running sandbox
+  run               Run one command in an ephemeral sandbox (`--stream`) and destroy it on exit
+  exec              Execute a command in a running sandbox (`--stream`, `--detach`)
+  kill              Send a POSIX signal to an active exec operation (`--signal SIGTERM|SIGINT|SIGKILL|...`)
+  archive           Stream tar archives into/out of a sandbox (`archive upload|download`)
   pause             Pause a sandbox and commit a durable checkpoint
   resume            Resume a paused sandbox
   restore           Restore or roll back a sandbox to a specific checkpoint (`--checkpoint ID`)
@@ -4719,5 +5520,185 @@ mod tests {
         assert_eq!(policy.network.rules[1].port_end, 8080);
         assert_eq!(policy.network.rules[2].action, NetworkAction::Deny);
         assert!(parse_net_rule_flag("egress:allow:bad-cidr:tcp:22").is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_exec_stream_detach_kill_and_archive_flags() {
+        let mut globals = GlobalOpts::from_env();
+        let exec_stream = parse_exec_args(
+            &mut globals,
+            &[
+                "sb-1".to_owned(),
+                "--stream".to_owned(),
+                "--cwd".to_owned(),
+                "/workspace".to_owned(),
+                "-e".to_owned(),
+                "FOO=bar".to_owned(),
+                "--".to_owned(),
+                "pytest".to_owned(),
+                "-q".to_owned(),
+            ],
+        )
+        .expect("parse exec --stream");
+        assert_eq!(exec_stream.sandbox_id, "sb-1");
+        assert!(exec_stream.stream);
+        assert!(!exec_stream.detach);
+        assert_eq!(exec_stream.cwd.as_deref(), Some("/workspace"));
+        assert_eq!(
+            exec_stream.env_vars.get("FOO").map(String::as_str),
+            Some("bar")
+        );
+        assert_eq!(
+            exec_stream.command,
+            vec!["pytest".to_owned(), "-q".to_owned()]
+        );
+
+        let exec_detach = parse_exec_args(
+            &mut globals,
+            &[
+                "sb-1".to_owned(),
+                "--detach".to_owned(),
+                "--".to_owned(),
+                "sleep".to_owned(),
+                "30".to_owned(),
+            ],
+        )
+        .expect("parse exec --detach");
+        assert!(exec_detach.detach);
+        assert!(!exec_detach.stream);
+
+        assert!(
+            parse_exec_args(
+                &mut globals,
+                &[
+                    "sb-1".to_owned(),
+                    "--stream".to_owned(),
+                    "--detach".to_owned(),
+                    "--".to_owned(),
+                    "true".to_owned(),
+                ],
+            )
+            .is_err()
+        );
+
+        let kill_default = parse_kill_args(&mut globals, &["op-123".to_owned()]).expect("kill");
+        assert_eq!(kill_default.operation_id, "op-123");
+        assert_eq!(kill_default.signal, ExecSignal::Terminate);
+
+        let kill_sig = parse_kill_args(
+            &mut globals,
+            &[
+                "op-456".to_owned(),
+                "--signal".to_owned(),
+                "SIGKILL".to_owned(),
+                "--wait-ms".to_owned(),
+                "2000".to_owned(),
+            ],
+        )
+        .expect("kill SIGKILL");
+        assert_eq!(kill_sig.signal, ExecSignal::Kill);
+        assert_eq!(kill_sig.wait_ms, 2000);
+        assert!(
+            parse_kill_args(
+                &mut globals,
+                &[
+                    "op-456".to_owned(),
+                    "--signal".to_owned(),
+                    "SIGBOGUS".to_owned()
+                ]
+            )
+            .is_err()
+        );
+
+        let upload = parse_archive_args(
+            &mut globals,
+            &[
+                "upload".to_owned(),
+                "sb-1".to_owned(),
+                "./src".to_owned(),
+                "/workspace".to_owned(),
+                "--create-parents".to_owned(),
+                "--max-bytes".to_owned(),
+                "4096".to_owned(),
+            ],
+        )
+        .expect("archive upload");
+        assert_eq!(
+            upload,
+            ArchiveCmdArgs::Upload {
+                sandbox_id: "sb-1".to_owned(),
+                local_path: PathBuf::from("./src"),
+                remote_dir: "/workspace".to_owned(),
+                create_parents: true,
+                max_bytes: Some(4096),
+                raw: false,
+            }
+        );
+
+        let download = parse_archive_args(
+            &mut globals,
+            &[
+                "download".to_owned(),
+                "sb-1".to_owned(),
+                "/workspace".to_owned(),
+                "./out.tar".to_owned(),
+            ],
+        )
+        .expect("archive download");
+        assert_eq!(
+            download,
+            ArchiveCmdArgs::Download {
+                sandbox_id: "sb-1".to_owned(),
+                remote_path: "/workspace".to_owned(),
+                local_dest: PathBuf::from("./out.tar"),
+                max_bytes: None,
+                raw: false,
+            }
+        );
+    }
+
+    #[test]
+    fn local_tar_round_trip_and_zip_slip_rejection() {
+        let base = env::temp_dir().join(format!(
+            "mabox-cli-tar-test-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        fs::create_dir_all(src_dir.join("nested")).expect("mkdir");
+        fs::write(src_dir.join("nested/hello.txt"), b"hello tar").expect("write");
+
+        let tar_bytes = build_local_tar(&src_dir, false).expect("build tar");
+        let extracted = extract_tar_safely(&tar_bytes, &dst_dir).expect("extract tar");
+        assert!(extracted >= 2);
+        assert_eq!(
+            fs::read(dst_dir.join("nested/hello.txt")).expect("read"),
+            b"hello tar"
+        );
+
+        // Craft a raw Zip-Slip tar header with `../escape.txt` and ensure rejection.
+        let mut evil_buf = Vec::new();
+        {
+            let mut header = tar::Header::new_gnu();
+            let path_bytes = b"../escape.txt";
+            header.as_gnu_mut().expect("gnu").name[..path_bytes.len()].copy_from_slice(path_bytes);
+            header.set_size(4);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            evil_buf.extend_from_slice(header.as_bytes());
+            evil_buf.extend_from_slice(b"evil");
+            evil_buf.resize(evil_buf.len() + (512 - 4), 0);
+            evil_buf.resize(evil_buf.len() + 1024, 0);
+        }
+        let err = extract_tar_safely(&evil_buf, &dst_dir).expect_err("must reject Zip-Slip");
+        assert!(
+            err.contains("Zip-Slip") || err.contains("unsafe"),
+            "got {err}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

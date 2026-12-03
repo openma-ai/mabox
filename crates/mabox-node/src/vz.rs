@@ -39,8 +39,10 @@ use mabox_storage::{LayerStore, StorageError, clone_file_cow, format_cas_ref, pa
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CheckpointRef, ExecRequest, GUEST_AGENT_PORT, GUEST_EGRESS_PROXY_PORT, GUEST_PROXY_ENV_URL,
-    GuestAgentClient, GuestAgentError, GuestExecResult, RuntimeControl, SandboxTelemetrySnapshot,
+    ActiveExecProcess, CheckpointRef, ExecRequest, ExecSignal, GUEST_AGENT_PORT,
+    GUEST_EGRESS_PROXY_PORT, GUEST_PROXY_ENV_URL, GuestAgentClient, GuestAgentError,
+    GuestArchiveStats, GuestDirEntry, GuestExecResult, GuestExecSignalResult, GuestFileData,
+    GuestOutputStream, GuestPathStat, RuntimeControl, SandboxTelemetrySnapshot,
     TemplateBuildOutcome, template_builder,
 };
 
@@ -503,6 +505,21 @@ impl VzExecHandle {
     ///
     /// Returns [`AppleVzRuntimeError::GuestAgent`] on vsock/protocol failure.
     pub fn exec(&self, request: &ExecRequest) -> Result<GuestExecResult, AppleVzRuntimeError> {
+        let mut noop = |_: GuestOutputStream, _: &[u8]| {};
+        self.exec_streaming(request, None, &mut noop)
+    }
+
+    /// Executes one command over Virtio-VSOCK, forwarding live stdout/stderr chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::GuestAgent`] on vsock/protocol failure.
+    pub fn exec_streaming(
+        &self,
+        request: &ExecRequest,
+        exec_id: Option<&str>,
+        on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+    ) -> Result<GuestExecResult, AppleVzRuntimeError> {
         let mut env_map = self.template_env.clone();
         for (k, v) in &self.proxy_env {
             env_map.insert(k.clone(), v.clone());
@@ -515,14 +532,151 @@ impl VzExecHandle {
             .clone()
             .or_else(|| self.template_workdir.clone());
         self.guest_agent
-            .exec_with_options(
+            .exec_streaming(
                 request.request_id,
                 &request.program,
                 request.args.clone(),
                 cwd,
                 env_map,
                 request.timeout_ms,
+                exec_id.map(ToOwned::to_owned),
+                on_chunk,
             )
+            .map_err(AppleVzRuntimeError::GuestAgent)
+    }
+
+    /// Sends a POSIX signal to a running guest exec process group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::GuestAgent`] on vsock/protocol failure.
+    pub fn signal_exec(
+        &self,
+        request_id: u64,
+        target_request_id: Option<u64>,
+        exec_id: Option<&str>,
+        signal: ExecSignal,
+    ) -> Result<GuestExecSignalResult, AppleVzRuntimeError> {
+        self.guest_agent
+            .signal_exec(
+                request_id,
+                target_request_id,
+                exec_id.map(ToOwned::to_owned),
+                signal,
+            )
+            .map_err(AppleVzRuntimeError::GuestAgent)
+    }
+
+    /// Lists active guest exec processes tracked by `mabox-guest-agent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::GuestAgent`] on vsock/protocol failure.
+    pub fn list_processes(
+        &self,
+        request_id: u64,
+    ) -> Result<Vec<ActiveExecProcess>, AppleVzRuntimeError> {
+        self.guest_agent
+            .list_processes(request_id)
+            .map_err(AppleVzRuntimeError::GuestAgent)
+    }
+
+    /// Reads file contents directly from the guest agent without spawning a shell.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::GuestAgent`] on vsock/protocol failure.
+    pub fn read_file(
+        &self,
+        request_id: u64,
+        path: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<GuestFileData, AppleVzRuntimeError> {
+        self.guest_agent
+            .read_file(request_id, path, max_bytes)
+            .map_err(AppleVzRuntimeError::GuestAgent)
+    }
+
+    /// Writes binary bytes directly to a guest file without spawning a shell.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::GuestAgent`] on vsock/protocol failure.
+    pub fn write_file(
+        &self,
+        request_id: u64,
+        path: &str,
+        data: Vec<u8>,
+        mode: Option<u32>,
+        create_parents: bool,
+    ) -> Result<u64, AppleVzRuntimeError> {
+        self.guest_agent
+            .write_file(request_id, path, data, mode, create_parents)
+            .map_err(AppleVzRuntimeError::GuestAgent)
+    }
+
+    /// Queries metadata for a path inside the guest filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::GuestAgent`] on vsock/protocol failure.
+    pub fn stat_path(
+        &self,
+        request_id: u64,
+        path: &str,
+    ) -> Result<GuestPathStat, AppleVzRuntimeError> {
+        self.guest_agent
+            .stat_path(request_id, path)
+            .map_err(AppleVzRuntimeError::GuestAgent)
+    }
+
+    /// Lists directory entries inside the guest filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::GuestAgent`] on vsock/protocol failure.
+    pub fn list_dir(
+        &self,
+        request_id: u64,
+        path: &str,
+    ) -> Result<Vec<GuestDirEntry>, AppleVzRuntimeError> {
+        self.guest_agent
+            .list_dir(request_id, path)
+            .map_err(AppleVzRuntimeError::GuestAgent)
+    }
+
+    /// Streams a tar archive of a guest path directly from `mabox-guest-agent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::GuestAgent`] on vsock/protocol/archive failure.
+    pub fn archive_download(
+        &self,
+        request_id: u64,
+        path: &str,
+        max_bytes: Option<u64>,
+        on_chunk: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<GuestArchiveStats, AppleVzRuntimeError> {
+        self.guest_agent
+            .archive_download(request_id, path, max_bytes, on_chunk)
+            .map_err(AppleVzRuntimeError::GuestAgent)
+    }
+
+    /// Streams a tar archive upload into `dest_dir` inside the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::GuestAgent`] on vsock/protocol/archive failure.
+    pub fn archive_upload(
+        &self,
+        request_id: u64,
+        dest_dir: &str,
+        create_parents: bool,
+        max_bytes: Option<u64>,
+        reader: &mut dyn io::Read,
+    ) -> Result<GuestArchiveStats, AppleVzRuntimeError> {
+        self.guest_agent
+            .archive_upload(request_id, dest_dir, create_parents, max_bytes, reader)
             .map_err(AppleVzRuntimeError::GuestAgent)
     }
 }

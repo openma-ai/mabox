@@ -87,3 +87,22 @@ export {
   type TemplateSpecWire,
   type TemplateStatus,
 } from "./template.ts";
+export {
+  DEFAULT_MAX_PATCH_BYTES,
+  DEFAULT_WORKSPACE_HIDE_PATHS,
+  Workspace,
+  WorkspaceProject,
+  isWorkspacePathHidden,
+  validateWorkspacePatch,
+  validateWorkspaceRelativePath,
+  type WorkspaceDiffResult,
+  type WorkspaceForkOptions,
+  type WorkspaceMergeResult,
+  type WorkspacePatchSummary,
+  type WorkspaceProjectOptions,
+  type WorkspacePublishMode,
+  type WorkspacePublishOptions,
+  type WorkspacePublishResult,
+  type WorkspaceStepView,
+  type WorkspaceSummary,
+} from "./workspace.ts";

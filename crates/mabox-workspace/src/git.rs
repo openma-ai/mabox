@@ -1,0 +1,870 @@
+//! Hardened host-side Git operations, `CoW` lowerdir freezing, and
+//! case-sensitive deferred staging (`StageStore`).
+//!
+//! Every host `git` command unconditionally disables hooks, fsmonitor,
+//! autocrlf, and `file://` transport so untrusted guest outputs can never
+//! execute code on the host.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::WorkspaceError;
+use crate::patch::{PatchSummary, is_path_hidden, validate_patch, validate_repo_relative_path};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Safe Git configuration flags prepended to EVERY host-side `git` invocation.
+const SAFE_GIT_ARGS: &[&str] = &[
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.autocrlf=false",
+    "-c",
+    "protocol.file.allow=never",
+];
+
+fn git_cmd(repo_root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(SAFE_GIT_ARGS);
+    cmd.arg("-C").arg(repo_root);
+    cmd
+}
+
+/// Discovers the enclosing Git repository root from `start_dir`.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::NotGitRepo`] if `start_dir` is not inside a Git
+/// repository.
+pub fn discover_repo_root(start_dir: &Path) -> Result<PathBuf, WorkspaceError> {
+    let output = git_cmd(start_dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
+    if !output.status.success() {
+        return Err(WorkspaceError::NotGitRepo(start_dir.to_path_buf()));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let path = PathBuf::from(raw);
+    Ok(fs::canonicalize(&path).unwrap_or(path))
+}
+
+/// Resolves a Git revision (e.g. `HEAD`, `main`, `origin/main`, commit SHA)
+/// to its full 40-character commit SHA.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::Git`] if the revision does not exist.
+pub fn resolve_commit(repo_root: &Path, rev: &str) -> Result<String, WorkspaceError> {
+    let output = git_cmd(repo_root)
+        .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "cannot resolve git ref `{rev}`: {stderr}"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Fetches a remote-tracking ref (e.g. `origin/main` -> `git fetch origin main`).
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::Git`] if fetching fails.
+pub fn fetch_remote_ref(repo_root: &Path, remote_ref: &str) -> Result<(), WorkspaceError> {
+    let mut cmd = git_cmd(repo_root);
+    if let Some((remote, branch)) = remote_ref.split_once('/') {
+        cmd.args(["fetch", "--quiet", remote, branch]);
+    } else {
+        cmd.args(["fetch", "--quiet", "--all"]);
+    }
+    let output = cmd.output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "git fetch for `{remote_ref}` failed: {stderr}"
+        )));
+    }
+    Ok(())
+}
+
+/// Exports the clean patch between two commits in the host repository
+/// (`git diff --binary <from> <to>`).
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::Git`] if diff generation fails.
+pub fn export_commit_delta(
+    repo_root: &Path,
+    from_commit: &str,
+    to_ref: &str,
+) -> Result<Vec<u8>, WorkspaceError> {
+    let output = git_cmd(repo_root)
+        .args(["diff", "--binary", from_commit, to_ref])
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "git diff {from_commit}..{to_ref} failed: {stderr}"
+        )));
+    }
+    Ok(output.stdout)
+}
+
+/// Exports the host working tree's uncommitted changes (tracked + non-ignored
+/// untracked files) relative to `HEAD` using an isolated temporary index.
+///
+/// Never mutates the host's `.git/index` or working tree.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::Git`] if diffing fails.
+pub fn export_host_working_tree_delta(
+    repo_root: &Path,
+    base_commit: &str,
+    hide_paths: &[String],
+) -> Result<Vec<u8>, WorkspaceError> {
+    let tmp_index = make_temp_index_path("wt-host-delta");
+    let _guard = TempFileGuard(tmp_index.clone());
+
+    let read_tree = git_cmd(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["read-tree", base_commit])
+        .output()?;
+    if !read_tree.status.success() {
+        let stderr = String::from_utf8_lossy(&read_tree.stderr).trim().to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "git read-tree failed: {stderr}"
+        )));
+    }
+
+    let add_all = git_cmd(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["add", "-A"])
+        .output()?;
+    if !add_all.status.success() {
+        let stderr = String::from_utf8_lossy(&add_all.stderr).trim().to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "git add -A (temp index) failed: {stderr}"
+        )));
+    }
+
+    // Remove hidden paths from the temp index so hidden secrets are never
+    // included in patches pushed to cloud templates.
+    if !hide_paths.is_empty() {
+        let ls = git_cmd(repo_root)
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .args(["ls-files", "-z"])
+            .output()?;
+        if ls.status.success() {
+            let mut to_remove = Vec::new();
+            for raw in ls.stdout.split(|b| *b == 0) {
+                if raw.is_empty() {
+                    continue;
+                }
+                let p = String::from_utf8_lossy(raw);
+                if is_path_hidden(&p, hide_paths) {
+                    to_remove.push(p.into_owned());
+                }
+            }
+            if !to_remove.is_empty() {
+                let mut rm = git_cmd(repo_root);
+                rm.env("GIT_INDEX_FILE", &tmp_index).args([
+                    "rm",
+                    "--cached",
+                    "--quiet",
+                    "--ignore-unmatch",
+                    "--",
+                ]);
+                for path in &to_remove {
+                    rm.arg(path);
+                }
+                let _ = rm.output();
+            }
+        }
+    }
+
+    let diff = git_cmd(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["diff", "--cached", "--binary", base_commit])
+        .output()?;
+    if !diff.status.success() {
+        let stderr = String::from_utf8_lossy(&diff.stderr).trim().to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "git diff --cached failed: {stderr}"
+        )));
+    }
+    Ok(diff.stdout)
+}
+
+/// Result of publishing a validated patch into the host Git repository.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostBranchPublishResult {
+    pub branch: String,
+    pub commit_sha: String,
+    pub parent_commit: String,
+    pub summary: PatchSummary,
+}
+
+/// Publishes a validated patch onto a host Git branch (`refs/heads/<branch>`)
+/// using an isolated temporary `GIT_INDEX_FILE` (`read-tree` -> `apply --cached`
+/// -> `write-tree` -> `commit-tree` -> `update-ref`).
+///
+/// Guarantees:
+/// - **Never touches or disturbs the user's host working directory or staging index.**
+/// - **Zero host Git hook execution** (`core.hooksPath=/dev/null`).
+/// - **Fail-closed patch validation** before invoking Git.
+/// - Refuses overwriting an existing branch whose tip is not `base_commit`
+///   unless `force == true`.
+///
+/// # Errors
+///
+/// Returns an error if validation fails, the patch does not apply cleanly, or
+/// the target branch already exists at a different commit without `force`.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_patch_to_host_branch(
+    repo_root: &Path,
+    base_commit: &str,
+    patch_bytes: &[u8],
+    branch_name: &str,
+    message: &str,
+    hide_paths: &[String],
+    max_patch_bytes: usize,
+    force: bool,
+) -> Result<HostBranchPublishResult, WorkspaceError> {
+    let summary = validate_patch(patch_bytes, hide_paths, max_patch_bytes)?;
+    if summary.is_empty() {
+        return Err(WorkspaceError::InvalidInput(
+            "worktree has no source changes to publish".to_owned(),
+        ));
+    }
+
+    let ref_name = format!("refs/heads/{branch_name}");
+    let existing_tip = resolve_ref_optional(repo_root, &ref_name)?;
+    if let Some(tip) = &existing_tip
+        && tip != base_commit
+        && !force
+    {
+        return Err(WorkspaceError::BranchExists(format!(
+            "branch `{branch_name}` already exists at {tip} (base={base_commit}); pass --force to overwrite or choose another --branch"
+        )));
+    }
+
+    let tmp_index = make_temp_index_path("wt-publish");
+    let _guard = TempFileGuard(tmp_index.clone());
+
+    let read_tree = git_cmd(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["read-tree", base_commit])
+        .output()?;
+    if !read_tree.status.success() {
+        let stderr = String::from_utf8_lossy(&read_tree.stderr).trim().to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "git read-tree {base_commit} failed: {stderr}"
+        )));
+    }
+
+    run_git_with_stdin(
+        repo_root,
+        Some(&tmp_index),
+        &["apply", "--cached", "--whitespace=nowarn"],
+        patch_bytes,
+    )
+    .map_err(|err| WorkspaceError::Git(format!("git apply --cached failed: {err}")))?;
+
+    let tree_out = git_cmd(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .arg("write-tree")
+        .output()?;
+    if !tree_out.status.success() {
+        let stderr = String::from_utf8_lossy(&tree_out.stderr).trim().to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "git write-tree failed: {stderr}"
+        )));
+    }
+    let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
+
+    let commit_out = git_cmd(repo_root)
+        .args([
+            "-c",
+            "user.name=mabox-worktree",
+            "-c",
+            "user.email=worktree@mabox.local",
+            "commit-tree",
+            &tree_sha,
+            "-p",
+            base_commit,
+            "-m",
+            message,
+        ])
+        .output()?;
+    if !commit_out.status.success() {
+        let stderr = String::from_utf8_lossy(&commit_out.stderr)
+            .trim()
+            .to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "git commit-tree failed: {stderr}"
+        )));
+    }
+    let commit_sha = String::from_utf8_lossy(&commit_out.stdout)
+        .trim()
+        .to_owned();
+
+    let mut update = git_cmd(repo_root);
+    update.args(["update-ref", &ref_name, &commit_sha]);
+    if let Some(old_tip) = &existing_tip {
+        update.arg(old_tip);
+    } else {
+        update.arg("0000000000000000000000000000000000000000");
+    }
+    let update_out = update.output()?;
+    if !update_out.status.success() {
+        let stderr = String::from_utf8_lossy(&update_out.stderr)
+            .trim()
+            .to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "git update-ref {ref_name} failed: {stderr}"
+        )));
+    }
+
+    Ok(HostBranchPublishResult {
+        branch: branch_name.to_owned(),
+        commit_sha,
+        parent_commit: base_commit.to_owned(),
+        summary,
+    })
+}
+
+/// Applies a validated patch atomically to the host working tree (checking
+/// cleanly with `git apply --check` before modifying any file).
+///
+/// # Errors
+///
+/// Returns an error if validation fails or `git apply --check` detects a conflict.
+pub fn publish_patch_to_host_working_tree(
+    repo_root: &Path,
+    patch_bytes: &[u8],
+    hide_paths: &[String],
+    max_patch_bytes: usize,
+) -> Result<PatchSummary, WorkspaceError> {
+    let summary = validate_patch(patch_bytes, hide_paths, max_patch_bytes)?;
+    if summary.is_empty() {
+        return Err(WorkspaceError::InvalidInput(
+            "worktree has no source changes to apply".to_owned(),
+        ));
+    }
+
+    run_git_with_stdin(
+        repo_root,
+        None,
+        &["apply", "--check", "--whitespace=nowarn"],
+        patch_bytes,
+    )
+    .map_err(|err| {
+        WorkspaceError::Conflict(format!(
+            "patch does not apply cleanly to host working tree: {err}"
+        ))
+    })?;
+
+    run_git_with_stdin(
+        repo_root,
+        None,
+        &["apply", "--whitespace=nowarn"],
+        patch_bytes,
+    )
+    .map_err(|err| WorkspaceError::Git(format!("git apply failed: {err}")))?;
+
+    Ok(summary)
+}
+
+fn resolve_ref_optional(
+    repo_root: &Path,
+    ref_name: &str,
+) -> Result<Option<String>, WorkspaceError> {
+    let out = git_cmd(repo_root)
+        .args(["rev-parse", "--verify", "--quiet", ref_name])
+        .output()?;
+    if out.status.success() {
+        Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn run_git_with_stdin(
+    repo_root: &Path,
+    temp_index: Option<&Path>,
+    args: &[&str],
+    stdin_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut cmd = git_cmd(repo_root);
+    if let Some(index) = temp_index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_bytes).map_err(|e| e.to_string())?;
+    }
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(stderr);
+    }
+    Ok(output.stdout)
+}
+
+fn make_temp_index_path(prefix: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("mabox-{prefix}-{}-{seq}.idx", std::process::id()))
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Freezes `src_dir` into an immutable `CoW` directory `dst_dir` using
+/// `reflink_copy::reflink_or_copy` (O(1) on APFS/XFS/Btrfs, copy fallback on
+/// ext4), skipping any path matching `hide_paths`.
+///
+/// # Errors
+///
+/// Returns an I/O error if cloning fails.
+pub fn freeze_cow_directory(
+    src_dir: &Path,
+    dst_dir: &Path,
+    hide_paths: &[String],
+) -> Result<(), WorkspaceError> {
+    if dst_dir.exists() {
+        fs::remove_dir_all(dst_dir)?;
+    }
+    fs::create_dir_all(dst_dir)?;
+    clone_tree_recursive(src_dir, src_dir, dst_dir, hide_paths)
+}
+
+fn clone_tree_recursive(
+    root: &Path,
+    cur_src: &Path,
+    cur_dst: &Path,
+    hide_paths: &[String],
+) -> Result<(), WorkspaceError> {
+    let dir_iter = match fs::read_dir(cur_src) {
+        Ok(iter) => iter,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(WorkspaceError::Io(err)),
+    };
+
+    let mut entries = Vec::new();
+    for entry in dir_iter {
+        match entry {
+            Ok(e) => entries.push(e),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        }
+    }
+
+    // Visit `.git/objects/pack` and `.git/objects/info` AFTER loose object
+    // shards (`00`..`ff`): Git always writes new packfiles before pruning loose
+    // objects during background `git gc` / `git maintenance`, so cloning `pack`
+    // last guarantees crash-consistent object visibility even under concurrent
+    // repacking.
+    let cur_rel = cur_src
+        .strip_prefix(root)
+        .unwrap_or(cur_src)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if cur_rel == ".git/objects" {
+        entries.sort_by_key(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            let rank = match s.as_ref() {
+                "pack" => 2u8,
+                "info" => 1u8,
+                _ => 0u8,
+            };
+            (rank, s.into_owned())
+        });
+    }
+
+    for entry in entries {
+        let src_path = entry.path();
+        let file_name = entry.file_name();
+        let rel = src_path
+            .strip_prefix(root)
+            .unwrap_or(&src_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        if is_path_hidden(&rel, hide_paths) {
+            continue;
+        }
+
+        let dst_path = cur_dst.join(&file_name);
+        let meta = match fs::symlink_metadata(&src_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        };
+        let file_type = meta.file_type();
+
+        if file_type.is_dir() {
+            fs::create_dir_all(&dst_path)?;
+            clone_tree_recursive(root, &src_path, &dst_path, hide_paths)?;
+        } else if file_type.is_symlink() {
+            let target = match fs::read_link(&src_path) {
+                Ok(target) => target,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(WorkspaceError::Io(err)),
+            };
+            create_symlink_portable(&target, &dst_path)?;
+        } else if file_type.is_file() {
+            match reflink_copy::reflink_or_copy(&src_path, &dst_path) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(WorkspaceError::Io(err)),
+            }
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(&dst_path, meta.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_symlink_portable(target: &Path, dst: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, dst)
+}
+
+#[cfg(not(unix))]
+fn create_symlink_portable(target: &Path, dst: &Path) -> std::io::Result<()> {
+    let _ = (target, dst);
+    Ok(())
+}
+
+/// Entry inside the case-sensitive pre-VM deferred [`StageStore`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StagedEntry {
+    Write { blob_sha256: String, bytes: usize },
+    Delete,
+}
+
+/// Case-sensitive host-side staging overlay used during the zero-RAM pre-VM
+/// deferred materialization phase.
+///
+/// Payloads are stored by SHA-256 under `<stage_dir>/blobs/` and indexed by
+/// exact POSIX path inside `<stage_dir>/manifest.json`, completely eliminating
+/// macOS APFS case-insensitivity collisions (e.g. `Foo.ts` vs `foo.ts`).
+#[derive(Clone, Debug)]
+pub struct StageStore {
+    root: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StageManifest {
+    entries: BTreeMap<String, StagedEntry>,
+}
+
+impl StageStore {
+    /// Opens (or initializes) a [`StageStore`] at `root`.
+    #[must_use]
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    fn manifest_path(&self) -> PathBuf {
+        self.root.join("manifest.json")
+    }
+
+    fn blobs_dir(&self) -> PathBuf {
+        self.root.join("blobs")
+    }
+
+    fn load_manifest(&self) -> Result<StageManifest, WorkspaceError> {
+        let path = self.manifest_path();
+        if !path.exists() {
+            return Ok(StageManifest::default());
+        }
+        let raw = fs::read_to_string(&path)?;
+        serde_json::from_str(&raw)
+            .map_err(|e| WorkspaceError::Registry(format!("corrupt stage manifest: {e}")))
+    }
+
+    fn save_manifest(&self, manifest: &StageManifest) -> Result<(), WorkspaceError> {
+        fs::create_dir_all(&self.root)?;
+        let encoded = serde_json::to_vec_pretty(manifest)
+            .map_err(|e| WorkspaceError::Registry(format!("encode stage manifest: {e}")))?;
+        let tmp = self.manifest_path().with_extension("json.tmp");
+        fs::write(&tmp, encoded)?;
+        fs::rename(&tmp, self.manifest_path())?;
+        Ok(())
+    }
+
+    /// Returns all currently staged entries (exact POSIX repo-relative paths).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest cannot be read.
+    pub fn entries(&self) -> Result<BTreeMap<String, StagedEntry>, WorkspaceError> {
+        Ok(self.load_manifest()?.entries)
+    }
+
+    /// Returns true if any staged writes or deletes exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest cannot be read.
+    pub fn is_dirty(&self) -> Result<bool, WorkspaceError> {
+        Ok(!self.load_manifest()?.entries.is_empty())
+    }
+
+    /// Stages a file write at `rel_path` (validated against traversal, `.git`,
+    /// and `hide_paths`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path is disallowed or writing the blob fails.
+    pub fn write_file(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        hide_paths: &[String],
+    ) -> Result<(), WorkspaceError> {
+        let normalized = normalize_rel_path(rel_path);
+        validate_repo_relative_path(&normalized, hide_paths)?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let digest = hex_encode(&hasher.finalize());
+
+        fs::create_dir_all(self.blobs_dir())?;
+        let blob_path = self.blobs_dir().join(&digest);
+        if !blob_path.exists() {
+            let tmp = blob_path.with_extension("tmp");
+            fs::write(&tmp, bytes)?;
+            fs::rename(&tmp, &blob_path)?;
+        }
+
+        let mut manifest = self.load_manifest()?;
+        manifest.entries.insert(
+            normalized,
+            StagedEntry::Write {
+                blob_sha256: digest,
+                bytes: bytes.len(),
+            },
+        );
+        self.save_manifest(&manifest)
+    }
+
+    /// Stages a file deletion at `rel_path`.
+    ///
+    /// If `rel_path` does not exist in `frozen_lowerdir`, removes any staged
+    /// entry directly instead of keeping a redundant delete tombstone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path is disallowed or saving the manifest fails.
+    pub fn delete_file(
+        &self,
+        frozen_lowerdir: Option<&Path>,
+        rel_path: &str,
+        hide_paths: &[String],
+    ) -> Result<(), WorkspaceError> {
+        let normalized = normalize_rel_path(rel_path);
+        validate_repo_relative_path(&normalized, hide_paths)?;
+
+        let mut manifest = self.load_manifest()?;
+        let exists_in_lower = frozen_lowerdir.is_none_or(|dir| dir.join(&normalized).exists());
+        if exists_in_lower {
+            manifest.entries.insert(normalized, StagedEntry::Delete);
+        } else {
+            manifest.entries.remove(&normalized);
+        }
+        self.save_manifest(&manifest)
+    }
+
+    /// Reads `rel_path` through the overlay (`StageStore` on top of
+    /// `frozen_lowerdir`), enforcing `hide_paths`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path is forbidden, deleted, or missing.
+    pub fn read_file(
+        &self,
+        frozen_lowerdir: &Path,
+        rel_path: &str,
+        hide_paths: &[String],
+    ) -> Result<Vec<u8>, WorkspaceError> {
+        let normalized = normalize_rel_path(rel_path);
+        validate_repo_relative_path(&normalized, hide_paths)?;
+
+        let manifest = self.load_manifest()?;
+        if let Some(entry) = manifest.entries.get(&normalized) {
+            return match entry {
+                StagedEntry::Write { blob_sha256, .. } => {
+                    Ok(fs::read(self.blobs_dir().join(blob_sha256))?)
+                }
+                StagedEntry::Delete => Err(WorkspaceError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("file `{normalized}` was deleted in staged worktree"),
+                ))),
+            };
+        }
+
+        let lower_path = frozen_lowerdir.join(&normalized);
+        Ok(fs::read(lower_path)?)
+    }
+
+    /// Reads the raw payload of a staged write blob by SHA-256.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the blob is missing.
+    pub fn read_blob(&self, blob_sha256: &str) -> Result<Vec<u8>, WorkspaceError> {
+        Ok(fs::read(self.blobs_dir().join(blob_sha256))?)
+    }
+
+    /// Produces a standard Git unified/binary diff of all staged changes
+    /// against `frozen_lowerdir` without mutating `frozen_lowerdir` or the host
+    /// repo.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if diffing fails.
+    pub fn build_unified_diff(&self, frozen_lowerdir: &Path) -> Result<Vec<u8>, WorkspaceError> {
+        let manifest = self.load_manifest()?;
+        if manifest.entries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut combined = Vec::new();
+        for (rel_path, entry) in &manifest.entries {
+            let lower_file = frozen_lowerdir.join(rel_path);
+            let old_exists = lower_file.is_file();
+
+            match entry {
+                StagedEntry::Write { blob_sha256, .. } => {
+                    let blob_path = self.blobs_dir().join(blob_sha256);
+                    let old_arg = if old_exists {
+                        lower_file.as_path()
+                    } else {
+                        Path::new("/dev/null")
+                    };
+                    let raw = diff_two_files(old_arg, &blob_path)?;
+                    combined.extend(rewrite_no_index_header(&raw, rel_path, old_exists, true));
+                }
+                StagedEntry::Delete => {
+                    if !old_exists {
+                        continue;
+                    }
+                    let raw = diff_two_files(&lower_file, Path::new("/dev/null"))?;
+                    combined.extend(rewrite_no_index_header(&raw, rel_path, true, false));
+                }
+            }
+        }
+        Ok(combined)
+    }
+
+    /// Clears all staged entries once replayed into a materialized VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if cleanup fails.
+    pub fn clear(&self) -> Result<(), WorkspaceError> {
+        if self.root.exists() {
+            fs::remove_dir_all(&self.root)?;
+        }
+        Ok(())
+    }
+}
+
+fn diff_two_files(old_path: &Path, new_path: &Path) -> Result<Vec<u8>, WorkspaceError> {
+    let mut cmd = Command::new("git");
+    cmd.args(SAFE_GIT_ARGS)
+        .args(["diff", "--no-index", "--binary", "--"])
+        .arg(old_path)
+        .arg(new_path);
+    let out = cmd.output()?;
+    // `git diff --no-index` returns exit 0 (equal) or 1 (differences).
+    if matches!(out.status.code(), Some(0 | 1)) {
+        Ok(out.stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(WorkspaceError::Git(format!(
+            "git diff --no-index failed: {stderr}"
+        )))
+    }
+}
+
+fn rewrite_no_index_header(
+    raw: &[u8],
+    rel_path: &str,
+    old_exists: bool,
+    new_exists: bool,
+) -> Vec<u8> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(raw);
+    let mut out = String::with_capacity(text.len() + 64);
+    for line in text.lines() {
+        if line.starts_with("diff --git ") {
+            use std::fmt::Write as _;
+            let _ = writeln!(out, "diff --git a/{rel_path} b/{rel_path}");
+        } else if line.starts_with("--- ") {
+            if old_exists {
+                use std::fmt::Write as _;
+                let _ = writeln!(out, "--- a/{rel_path}");
+            } else {
+                out.push_str("--- /dev/null\n");
+            }
+        } else if line.starts_with("+++ ") {
+            if new_exists {
+                use std::fmt::Write as _;
+                let _ = writeln!(out, "+++ b/{rel_path}");
+            } else {
+                out.push_str("+++ /dev/null\n");
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.into_bytes()
+}
+
+fn normalize_rel_path(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("/repo/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .replace('\\', "/")
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}

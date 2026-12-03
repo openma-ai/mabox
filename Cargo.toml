@@ -12,6 +12,7 @@ members = [
     "crates/mabox-proxy",
     "crates/mabox-storage",
     "crates/mabox-uffd",
+    "crates/mabox-workspace",
 ]
 resolver = "2"
 

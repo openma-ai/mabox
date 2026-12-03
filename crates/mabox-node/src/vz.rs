@@ -2211,10 +2211,12 @@ fn build_guest_mount_script(
                 String::new()
             };
             // O(1) zero-copy overlayfs backed by the read-only VirtioFS APFS CoW
-            // lowerdir, with automatic `cp -a` fallback if the guest kernel lacks
-            // the `overlay` module.
+            // lowerdir. Prefer `redirect_dir=on` so renaming directories on the
+            // read-only lowerdir stays O(1) (on-demand CoW instead of EXDEV
+            // recursive copy-up), with automatic fallback for older kernels or
+            // kernels lacking the `overlay` module.
             script_lines.push(format!(
-                "mkdir -p {mp} {upper} {work} && ((mount -t overlay overlay -o lowerdir={lower},upperdir={upper},workdir={work} {mp}{ovl_ro}) || (cp -a {lower}/. {mp}/{copy_ro}))"
+                "mkdir -p {mp} {upper} {work} && ((mount -t overlay overlay -o lowerdir={lower},upperdir={upper},workdir={work},redirect_dir=on {mp}{ovl_ro}) || (mount -t overlay overlay -o lowerdir={lower},upperdir={upper},workdir={work} {mp}{ovl_ro}) || (cp -a {lower}/. {mp}/{copy_ro}))"
             ));
         }
     }
@@ -2730,6 +2732,7 @@ mod tests {
         )
         .expect("script should be generated");
         assert!(script.contains("mount -t virtiofs -o ro mabox_stage /mnt/mabox_stage"));
+        assert!(script.contains("mount -t overlay overlay -o lowerdir=/mnt/mabox_stage/shadow_0,upperdir=/var/mabox/ovl/0/upper,workdir=/var/mabox/ovl/0/work,redirect_dir=on '/workspace'"));
         assert!(script.contains("mount -t overlay overlay -o lowerdir=/mnt/mabox_stage/shadow_0,upperdir=/var/mabox/ovl/0/upper,workdir=/var/mabox/ovl/0/work '/workspace'"));
         assert!(script.contains("mount -o remount,ro '/readonly'"));
         assert!(script.contains("cp -a /mnt/mabox_stage/shadow_0/. '/workspace'/"));

@@ -280,6 +280,7 @@ rootfs_pkgs = resolve_closure([
     "busybox",
     "ca-certificates",
     "curl",
+    "git",
     "iproute2",
     "coreutils",
 ])
@@ -472,6 +473,7 @@ prod_mods = resolve_modules([
     "virtio_blk",
     "virtio_console",
     "virtio_balloon",
+    "virtio_rng",
     "vsock",
     "vmw_vsock_virtio_transport_common",
     "vmw_vsock_virtio_transport",
@@ -611,7 +613,7 @@ if host_os == "Darwin":
         "run_step apk.static --no-progress --root /mnt/root --initdb --no-cache --no-network --allow-untrusted "
         f"--arch {arch} "
         "--repositories-file /mnt/root/etc/apk/repositories "
-        "add alpine-baselayout busybox ca-certificates curl iproute2 coreutils\n"
+        "add alpine-baselayout busybox ca-certificates curl git iproute2 coreutils\n"
         "run_step umount /mnt/root/proc /mnt/root/dev\n"
         "run_step mkdir -p /mnt/root/dev/pts /mnt/root/tmp /mnt/root/run "
         "/mnt/root/etc/mabox /mnt/root/mnt/mabox_stage "
@@ -747,7 +749,7 @@ elif [[ "$HOST_OS" == "Linux" ]]; then
         "$TMP_WORK/apk.static" --root "$ROOTFS_DIR" --initdb --no-cache --no-network --allow-untrusted \
             --arch "$LINUX_ARCH" \
             --repositories-file "$ROOTFS_DIR/etc/apk/repositories" \
-            add alpine-baselayout busybox ca-certificates curl iproute2 coreutils >/dev/null
+            add alpine-baselayout busybox ca-certificates curl git iproute2 coreutils >/dev/null
         mkdir -p \
             "$ROOTFS_DIR/proc" "$ROOTFS_DIR/sys" "$ROOTFS_DIR/dev" "$ROOTFS_DIR/dev/pts" \
             "$ROOTFS_DIR/tmp" "$ROOTFS_DIR/run" "$ROOTFS_DIR/etc/mabox" "$ROOTFS_DIR/mnt/mabox_stage" \

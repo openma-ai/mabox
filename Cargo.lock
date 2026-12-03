@@ -1802,6 +1802,7 @@ dependencies = [
  "mabox-core",
  "mabox-node",
  "mabox-protocol",
+ "mabox-workspace",
  "reqwest",
  "rustls",
  "rustls-pki-types",
@@ -1963,6 +1964,17 @@ dependencies = [
  "nix 0.31.4",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mabox-workspace"
+version = "0.1.0"
+dependencies = [
+ "reflink-copy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]

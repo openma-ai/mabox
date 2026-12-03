@@ -18,6 +18,7 @@ mabox-control = { path = "../mabox-control", version = "0.1.0" }
 mabox-core = { path = "../mabox-core", version = "0.1.0" }
 mabox-node = { path = "../mabox-node", version = "0.1.0" }
 mabox-protocol = { path = "../mabox-protocol", version = "0.1.0" }
+mabox-workspace = { path = "../mabox-workspace", version = "0.1.0" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-pki-types = "1"

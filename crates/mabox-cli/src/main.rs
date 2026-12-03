@@ -8,6 +8,7 @@
 mod dev_server;
 mod http_client;
 mod local_attach;
+mod worktree;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -269,6 +270,7 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_template(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
+        "worktree" | "wt" => worktree::cmd_worktree(&mut globals, args).await,
         "inspect" => {
             cmd_inspect(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -672,6 +674,17 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
                     raw.parse::<u64>()
                         .map_err(|e| format!("invalid --memory-mib: {e}"))?,
                 );
+            }
+            "--quiet" | "-q" => {
+                opts.quiet = true;
+                i += 1;
+            }
+            "--auto-exit-idle-secs" => {
+                let raw = take_value(args, &mut i, "--auto-exit-idle-secs")?;
+                let secs = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --auto-exit-idle-secs: {e}"))?;
+                opts.auto_exit_idle_secs = (secs > 0).then_some(secs);
             }
             other => return Err(format!("unknown option for `mabox dev`: {other}")),
         }
@@ -3226,6 +3239,7 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   nodes             List worker nodes and available capacity
   profiles          List workload trimming profiles
   template          Build, list, inspect, and remove dynamic OCI templates (`template build|ls|inspect|rm`)
+  worktree | wt     Isolated Agent Worktrees (`wt init|fork|ls|exec|shell|preview|step|diff|merge|publish|rm`)
   inspect           Print full JSON record for one sandbox
   cp                Copy files between host and <sandbox>:/path
   shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, wsl, container)

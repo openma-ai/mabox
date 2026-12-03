@@ -388,6 +388,40 @@ worker pools spanning GCP (`GceWorkerDriver`), AWS/Hetzner/bare-metal
   Compute Engine REST `instances/bulkInsert` with automatic multi-zone and
   Spot→On-Demand fallback.
 
+## Native Release Management & Zero-Downtime K8s Rollouts (ADR-012)
+
+See [ADR-012](adr/ADR-012-native-release-and-sla-architecture.md) for the full
+dual-track live-upgrade architecture. The Helm chart embeds Day-1 release safety
+across all three planes:
+
+- **Expand-Contract Schema Hook (`migrations.enabled`)**: Renders a
+  `pre-install,pre-upgrade` Helm hook Job (`templates/migration-job.yaml`) that
+  runs `mabox-control-server migrate --apply` before new control pods roll out.
+- **Control Plane (`templates/control-deployment.yaml`)**: Uses
+  `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`), `terminationGracePeriodSeconds: 45`,
+  a 5-second `preStop` delay, `/readyz` draining transitions (`503` on `SIGTERM`),
+  and `MABOX_RELEASE_ID` release tagging (`release.id` in `values.yaml`).
+- **Active-Active Edge Plane (`edge.enabled`)**: Deploys `mabox-edge-proxy`
+  with `replicas >= 2`, `maxUnavailable: 0`, `PodDisruptionBudget` (`minAvailable: 1`),
+  `terminationGracePeriodSeconds: 180`, and two-phase `/readyz=503` +
+  `POST /v1/edge/{edge_id}/deregister` stream draining (`MABOX_EDGE_LB_DRAIN_DELAY_SECS`,
+  `MABOX_EDGE_DRAIN_TIMEOUT_SECS`).
+- **KVM Worker DaemonSet (`templates/node-daemonset.yaml`)**: Uses
+  **`updateStrategy.type: OnDelete`** (never Kubernetes `RollingUpdate`, which
+  would `SIGKILL` live Firecracker microVMs in the Pod cgroup).
+  - **Track B (`SurgeAndDrain`)**: Use `mabox rollout` + `plan_k8s_rollout_sync`
+    so `v_old` worker Pods are only deleted once `mabox-control` reports
+    `lifecycle_state == "drained"` with `0` active sandboxes.
+  - **Track A (`InPlaceReattach`)**: Enable `node.supervisor.enabled=true` to run
+    the immutable PID-1 `mabox-node-supervisor` inside each worker Pod, executing
+    SHA-256 verified `mabox-node-agent` hot swaps (`SIGUSR2` + `mabox-vm-shim`
+    UDS reattach + side-by-side `MaboxMux` stream drain) inside the existing Pod
+    cgroup with 0 ms VM pause.
+  - **Cross-Release Snapshot Compatibility**: Configure `release.cpuTemplate`
+    (`MABOX_CPU_TEMPLATE`, default `T2S` on Intel x86_64) and
+    `MABOX_RUNTIME_SLOTS_DIR` so upgraded workers retain `[current, previous]`
+    Firecracker/kernel slots for restoring older checkpoints.
+
 ## Validation
 
 ```bash

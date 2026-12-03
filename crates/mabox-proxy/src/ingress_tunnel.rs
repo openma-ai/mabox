@@ -380,10 +380,12 @@ async fn run_inbound_stream_pump(
             InboundEvent::Rst => {
                 inbound_slot.closed.store(true, Ordering::Release);
                 inbound_slot.window_notify.notify_waiters();
+                let _ = mux_write.shutdown().await;
                 break;
             }
         }
     }
+    let _ = mux_write.shutdown().await;
     drop(mux_write);
     if inbound_halves.fetch_sub(1, Ordering::AcqRel) == 1 {
         inbound_streams.pin().remove(&stream_id);
@@ -401,7 +403,25 @@ async fn run_outbound_stream_pump(
 ) {
     let mut buf = vec![0_u8; MAX_MUX_PAYLOAD_BYTES];
     loop {
-        let read_len = match mux_read.read(&mut buf).await {
+        if slot.closed.load(Ordering::Acquire) {
+            break;
+        }
+        let closed_notify = slot.window_notify.notified();
+        tokio::pin!(closed_notify);
+        closed_notify.as_mut().enable();
+        if slot.closed.load(Ordering::Acquire) {
+            break;
+        }
+        let read_res = tokio::select! {
+            res = mux_read.read(&mut buf) => res,
+            () = &mut closed_notify => {
+                if slot.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                continue;
+            }
+        };
+        let read_len = match read_res {
             Ok(0) => {
                 let _ = outbound_tx
                     .send(MuxFrame {
@@ -581,7 +601,7 @@ impl EdgeNodeSession {
             return Err(ProxyError::Runtime("tunnel writer closed".to_owned()));
         }
 
-        let reply = timeout(STREAM_OPEN_TIMEOUT, async {
+        let Ok(reply) = timeout(STREAM_OPEN_TIMEOUT, async {
             loop {
                 let current = reply_rx.borrow().clone();
                 if current != OpenReply::Pending {
@@ -595,10 +615,28 @@ impl EdgeNodeSession {
             }
         })
         .await
-        .map_err(|_| ProxyError::Handshake("timed out awaiting worker stream OpenOk".to_owned()))?;
+        else {
+            self.pending_opens.pin().remove(&stream_id);
+            self.streams.pin().remove(&stream_id);
+            let _ = self.outbound_tx.try_send(MuxFrame {
+                frame_type: FRAME_RST,
+                stream_id,
+                payload: Bytes::new(),
+            });
+            return Err(ProxyError::Handshake(
+                "timed out awaiting worker stream OpenOk".to_owned(),
+            ));
+        };
 
         self.pending_opens.pin().remove(&stream_id);
-        match reply? {
+        let reply = match reply {
+            Ok(val) => val,
+            Err(err) => {
+                self.streams.pin().remove(&stream_id);
+                return Err(err);
+            }
+        };
+        match reply {
             OpenReply::Ok => {
                 self.streams_opened_total.fetch_add(1, Ordering::Relaxed);
                 let (client_side, mux_side) = tokio::io::duplex(INITIAL_STREAM_WINDOW as usize);
@@ -840,7 +878,8 @@ impl EdgeTunnelRegistry {
             writer_alive.store(false, Ordering::Release);
         });
 
-        while let Ok(Some(frame)) = read_frame(&mut reader).await {
+        let read_idle_timeout = KEEPALIVE_INTERVAL.saturating_mul(3);
+        while let Ok(Ok(Some(frame))) = timeout(read_idle_timeout, read_frame(&mut reader)).await {
             match frame.frame_type {
                 FRAME_OPEN_OK => {
                     if let Some(tx) = pending_opens.pin().get(&frame.stream_id) {
@@ -919,23 +958,29 @@ impl EdgeTunnelRegistry {
                 let _ = tx.send(OpenReply::Err("worker tunnel disconnected".to_owned()));
             }
         }
-        {
-            let guard = streams.pin();
-            for (_, slot) in &guard {
-                slot.closed.store(true, Ordering::Release);
-                slot.window_notify.notify_waiters();
-            }
-        }
-        // Only remove from registry if our exact Arc is still the active entry (a faster reconnect
-        // may already have replaced it).
+        teardown_all_streams(&streams);
+        // Atomically remove from registry only if our exact Arc is still the active entry
+        // (prevents a race where an exiting old session deletes a freshly reconnected session).
         let guard = self.sessions.pin();
-        if guard
-            .get(&auth.node_id)
-            .is_some_and(|current| Arc::ptr_eq(current, &session))
-        {
-            guard.remove(&auth.node_id);
-        }
+        let _ = guard.compute(auth.node_id.clone(), |entry| match entry {
+            Some((_, current)) if Arc::ptr_eq(current, &session) => papaya::Operation::Remove,
+            _ => papaya::Operation::Abort(()),
+        });
         Ok(())
+    }
+}
+
+fn teardown_all_streams(streams: &ConcurrentHashMap<u32, Arc<StreamSlot>>) {
+    let guard = streams.pin();
+    let drained: Vec<(u32, Arc<StreamSlot>)> = guard
+        .iter()
+        .map(|(&id, slot)| (id, Arc::clone(slot)))
+        .collect();
+    for (id, slot) in drained {
+        guard.remove(&id);
+        slot.closed.store(true, Ordering::Release);
+        slot.window_notify.notify_waiters();
+        let _ = slot.inbound_tx.send(InboundEvent::Rst);
     }
 }
 
@@ -1088,17 +1133,47 @@ impl WorkerIngressRegistry {
 
     /// Atomically drains and returns the sorted list of sandbox IDs that observed
     /// real data-plane I/O (including short-lived Wave 9 `exec`/`fs`/`pty` streams
-    /// that already closed) since the previous heartbeat.
+    /// that already closed) since the previous heartbeat, and prunes unregistered
+    /// entries with zero open streams so `active_streams` stays bounded.
     #[must_use]
     pub fn take_recent_activity_sandbox_ids(&self) -> Vec<String> {
+        let targets_guard = self.targets.pin();
         let guard = self.active_streams.pin();
-        let mut out: Vec<String> = guard
-            .iter()
-            .filter(|(_, tracker)| tracker.dirty_activity.swap(false, Ordering::AcqRel))
-            .map(|(id, _)| id.clone())
-            .collect();
+        let mut out = Vec::new();
+        let mut stale = Vec::new();
+        for (id, tracker) in &guard {
+            if tracker.dirty_activity.swap(false, Ordering::AcqRel) {
+                out.push(id.clone());
+            }
+            if !targets_guard.contains_key(id.as_str())
+                && tracker.open_streams.load(Ordering::Acquire) == 0
+                && !tracker.dirty_activity.load(Ordering::Acquire)
+            {
+                stale.push(id.clone());
+            }
+        }
+        for id in stale {
+            let _ = guard.compute(id, |entry| match entry {
+                Some((_, tracker))
+                    if tracker.open_streams.load(Ordering::Acquire) == 0
+                        && !tracker.dirty_activity.load(Ordering::Acquire) =>
+                {
+                    papaya::Operation::Remove
+                }
+                _ => papaya::Operation::Abort(()),
+            });
+        }
         out.sort();
         out
+    }
+
+    /// Re-marks previously drained sandbox IDs as having pending data-plane activity
+    /// (used by workers when a heartbeat/poll RPC fails so activity is never lost).
+    pub fn restore_recent_activity_sandbox_ids(&self, ids: &[String]) {
+        let now_ms = unix_now_ms();
+        for id in ids {
+            self.record_activity_at(id, now_ms);
+        }
     }
 
     fn acquire_stream_guard(&self, sandbox_id: &str) -> ActiveStreamGuard {
@@ -1394,11 +1469,12 @@ where
         }
     });
 
+    let read_idle_timeout = KEEPALIVE_INTERVAL.saturating_mul(3);
     loop {
         let frame = tokio::select! {
             _ = shutdown_rx.changed() => break,
-            res = read_frame(&mut reader) => match res {
-                Ok(Some(frame)) => frame,
+            res = timeout(read_idle_timeout, read_frame(&mut reader)) => match res {
+                Ok(Ok(Some(frame))) => frame,
                 _ => break,
             },
         };
@@ -1504,6 +1580,7 @@ where
         }
     }
 
+    teardown_all_streams(&streams);
     writer_task.abort();
     Ok(())
 }
@@ -1940,5 +2017,93 @@ mod tests {
             vec!["sb-tab".to_owned()]
         );
         drop(zombie_guard);
+
+        // Drain `sb-tab` dirty flag first, then verify restore re-queues `sb-short`
+        // and draining an unregistered sandbox with 0 open streams prunes the entry.
+        assert_eq!(
+            reg.take_recent_activity_sandbox_ids(),
+            vec!["sb-tab".to_owned()]
+        );
+        reg.restore_recent_activity_sandbox_ids(&["sb-short".to_owned()]);
+        assert_eq!(
+            reg.take_recent_activity_sandbox_ids(),
+            vec!["sb-short".to_owned()]
+        );
+        assert!(
+            reg.active_streams.pin().get("sb-short").is_none(),
+            "drained unregistered sandbox with 0 open streams must be pruned to prevent leaks"
+        );
+    }
+
+    #[tokio::test]
+    async fn tunnel_disconnect_tears_down_open_streams_without_hanging() {
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind backend");
+        let backend_addr = backend_listener.local_addr().expect("backend addr");
+        // Hold accepted sockets open without writing so the stream blocks on read until reset.
+        let _backend_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = backend_listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let edge_registry = Arc::new(EdgeTunnelRegistry::new());
+        let edge_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind edge");
+        let edge_addr = edge_listener.local_addr().expect("edge addr");
+        let edge_reg_clone = Arc::clone(&edge_registry);
+        let _edge_accept = tokio::spawn(async move {
+            if let Ok((sock, _)) = edge_listener.accept().await {
+                let _ = edge_reg_clone
+                    .accept_worker_stream(sock, Some("tok-teardown"), Some("default"))
+                    .await;
+            }
+        });
+
+        let worker_registry = Arc::new(WorkerIngressRegistry::new());
+        worker_registry.register(
+            "sb-hang".to_owned(),
+            SandboxIngressTarget::FixedTcp { addr: backend_addr },
+        );
+        let worker_sock = TcpStream::connect(edge_addr).await.expect("connect edge");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let worker_task = tokio::spawn(async move {
+            let _ = serve_worker_tunnel_connection(
+                worker_sock,
+                "w-teardown",
+                "default",
+                "tok-teardown",
+                worker_registry,
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        for _ in 0..50 {
+            if edge_registry.get("w-teardown").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut stream = edge_registry
+            .open_sandbox_stream("w-teardown", "sb-hang", 8080)
+            .await
+            .expect("open stream");
+
+        // Trigger abrupt worker tunnel shutdown while stream is open and blocked in read().
+        let _ = shutdown_tx.send(true);
+        let mut buf = [0_u8; 16];
+        let read_res = timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("blocked stream reader must wake promptly on tunnel disconnect");
+        assert!(
+            matches!(read_res, Ok(0) | Err(_)),
+            "stream must end cleanly on tunnel teardown, got {read_res:?}"
+        );
+        let _ = timeout(Duration::from_secs(2), worker_task).await;
     }
 }

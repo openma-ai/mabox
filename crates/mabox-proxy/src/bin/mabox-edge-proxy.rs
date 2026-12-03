@@ -83,6 +83,7 @@ fn main() -> ExitCode {
         control_api_token,
         node_registration_token: env_non_empty("MABOX_EDGE_TUNNEL_SECRET")
             .or_else(|| env_non_empty("MABOX_NODE_REGISTRATION_TOKEN")),
+        control_registration_token: env_non_empty("MABOX_NODE_REGISTRATION_TOKEN"),
         public_ports: env_port_set("MABOX_EDGE_PUBLIC_PORTS"),
         blocked_ports: env_port_set("MABOX_EDGE_BLOCKED_PORTS"),
         rewrite_host_header: env_bool("MABOX_EDGE_REWRITE_HOST", true),
@@ -144,9 +145,31 @@ fn main() -> ExitCode {
             handle.tunnel_addr(),
             config.preview_domain
         );
-        // Wait indefinitely until process signal terminates the daemon.
-        loop {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        }
+        // Wait for SIGINT / SIGTERM and gracefully deregister from the control plane.
+        wait_for_shutdown_signal().await;
+        handle.shutdown_and_deregister().await;
+        ExitCode::SUCCESS
     })
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

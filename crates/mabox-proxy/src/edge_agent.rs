@@ -1105,12 +1105,20 @@ async fn handle_pty_websocket(
                     }
                 }
                 0x8 => {
+                    // On clean WebSocket Close, send InteractiveEof and close the
+                    // guest stream immediately so the session tears down cleanly.
                     let eof = GuestFrame {
                         version: GUEST_PROTOCOL_VERSION,
                         request_id,
                         payload: GuestPayload::InteractiveEof,
                     };
                     let _ = write_guest_frame(&mut guest_write, &eof).await;
+                    let _ = ws_tx_pong
+                        .send(WsOutbound::Close {
+                            code: 1000,
+                            reason: "client closed".to_owned(),
+                        })
+                        .await;
                     break;
                 }
                 0x9 => {
@@ -1122,10 +1130,17 @@ async fn handle_pty_websocket(
         let _ = guest_write.shutdown().await;
     });
 
-    // Guest ExecOutput / ExecFinished -> WS client.
+    // Guest ExecOutput / ExecFinished -> WS client. Interactive PTY sessions must
+    // NOT be killed after 300s of guest silence (use untimed frame reads), and must
+    // exit cleanly once the client closes the WebSocket.
     let data_opcode = if params.text_mode { 0x1 } else { 0x2 };
+    let mut client_to_guest = client_to_guest;
     loop {
-        let Ok(frame) = read_guest_frame(&mut guest_read).await else {
+        let next_frame = tokio::select! {
+            _ = &mut client_to_guest => break,
+            frame = read_guest_frame_untimed(&mut guest_read) => frame,
+        };
+        let Ok(frame) = next_frame else {
             let _ = ws_tx
                 .send(WsOutbound::Close {
                     code: 1001,
@@ -1310,10 +1325,14 @@ async fn write_guest_frame<W: AsyncWrite + Unpin>(
 }
 
 async fn read_guest_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<GuestFrame> {
-    let mut len_buf = [0_u8; 4];
-    timeout(RPC_IO_TIMEOUT, reader.read_exact(&mut len_buf))
+    timeout(RPC_IO_TIMEOUT, read_guest_frame_untimed(reader))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out reading guest frame"))??;
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out reading guest frame"))?
+}
+
+async fn read_guest_frame_untimed<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<GuestFrame> {
+    let mut len_buf = [0_u8; 4];
+    reader.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_GUEST_FRAME_BYTES {
         return Err(io::Error::new(
@@ -1322,11 +1341,7 @@ async fn read_guest_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Gu
         ));
     }
     let mut buf = vec![0_u8; len];
-    timeout(RPC_IO_TIMEOUT, reader.read_exact(&mut buf))
-        .await
-        .map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "timed out reading guest payload")
-        })??;
+    reader.read_exact(&mut buf).await?;
     let frame: GuestFrame = serde_json::from_slice(&buf)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     if frame.version != GUEST_PROTOCOL_VERSION {
@@ -1448,6 +1463,11 @@ async fn read_chunked_body(
         }
         out.extend_from_slice(&buf[cursor..cursor + chunk_size]);
         cursor += chunk_size + 2;
+        // Compact consumed bytes so large chunk extensions cannot cause unbounded `buf` growth.
+        if cursor >= 64 * 1024 {
+            buf.drain(..cursor);
+            cursor = 0;
+        }
     }
 }
 

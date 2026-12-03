@@ -69,6 +69,17 @@ impl SandboxRouteInfo {
                     .is_some_and(|desired| desired.eq_ignore_ascii_case("paused")))
     }
 
+    /// Returns `true` when the sandbox is in-flight `Creating` (e.g. cross-node
+    /// `Restore`, hot migration, or multi-Edge concurrent Auto-Resume).
+    #[must_use]
+    pub fn is_starting_or_restoring(&self) -> bool {
+        self.observed.eq_ignore_ascii_case("creating")
+            && self
+                .desired
+                .as_deref()
+                .is_none_or(|desired| desired.eq_ignore_ascii_case("running"))
+    }
+
     /// Returns `true` when the sandbox is steadily running on an assigned worker
     /// and safe to receive live ingress streams.
     #[must_use]
@@ -193,10 +204,15 @@ impl HttpControlRouteResolver {
         if host.is_empty() {
             return Err(format!("empty host in {endpoint:?}"));
         }
-        let host_header = if port == default_port {
-            host.clone()
+        let bracketed_host = if host.contains(':') {
+            format!("[{host}]")
         } else {
-            format!("{host}:{port}")
+            host.clone()
+        };
+        let host_header = if port == default_port {
+            bracketed_host
+        } else {
+            format!("{bracketed_host}:{port}")
         };
         Ok(Self {
             use_tls,
@@ -214,7 +230,11 @@ impl HttpControlRouteResolver {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>), String> {
-        let addr = format!("{}:{}", self.host, self.port);
+        let addr = if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        };
         let tcp = timeout(CONTROL_HTTP_TIMEOUT, TcpStream::connect(&addr))
             .await
             .map_err(|_| format!("connect control plane {addr} timed out"))?
@@ -297,8 +317,47 @@ async fn execute_http_exchange<S: AsyncRead + AsyncWrite + Unpin>(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| "missing status code from control plane".to_owned())?;
-    let body = raw[header_end + 4..].to_vec();
+    let is_chunked = head_str.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let raw_body = &raw[header_end + 4..];
+    let body = if is_chunked {
+        decode_http_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
     Ok((status, body))
+}
+
+fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("malformed chunked response from control plane".to_owned());
+        };
+        let size_str = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .map_err(|err| format!("invalid chunk size UTF-8: {err}"))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|err| format!("invalid chunk size {size_str:?}: {err}"))?;
+        pos += rel_end + 2;
+        if size == 0 {
+            break;
+        }
+        if raw.len().saturating_sub(pos) < size + 2 {
+            return Err("truncated chunked response body from control plane".to_owned());
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size + 2;
+    }
+    Ok(out)
 }
 
 impl EdgeRouteResolver for HttpControlRouteResolver {
@@ -367,12 +426,20 @@ impl EdgeRouteResolver for HttpControlRouteResolver {
             let (status, resp) = self
                 .http_request("POST", "/v1/command", Some(&body))
                 .await?;
-            if matches!(status, 200 | 202 | 409) {
+            if matches!(status, 200 | 202) {
+                return Ok(());
+            }
+            let resp_text = String::from_utf8_lossy(&resp);
+            if status == 409
+                && !resp_text
+                    .to_ascii_lowercase()
+                    .contains("no schedulable node")
+            {
                 return Ok(());
             }
             Err(format!(
                 "POST /v1/command restore returned HTTP {status}: {}",
-                String::from_utf8_lossy(&resp).trim()
+                resp_text.trim()
             ))
         })
     }
@@ -436,6 +503,11 @@ pub struct EdgeProxyConfig {
     pub control_api_token: Option<String>,
     /// Optional shared registration token required from outbound worker tunnels.
     pub node_registration_token: Option<String>,
+    /// Optional control-plane node registration token (`MABOX_NODE_REGISTRATION_TOKEN`)
+    /// sent to `/v1/edge/heartbeat` and `DELETE /v1/edge/{id}` when distinct from
+    /// `node_registration_token` (`MABOX_EDGE_TUNNEL_SECRET`). Falls back to
+    /// `node_registration_token` when `None`.
+    pub control_registration_token: Option<String>,
     /// Ports explicitly exempted from preview token auth (e.g. intentionally public web previews).
     pub public_ports: HashSet<u16>,
     /// Ports blocked from external ingress forwarding (security guardrail).
@@ -462,6 +534,7 @@ impl Default for EdgeProxyConfig {
             preview_signing_secret: None,
             control_api_token: None,
             node_registration_token: None,
+            control_registration_token: None,
             public_ports: HashSet::new(),
             blocked_ports: HashSet::new(),
             rewrite_host_header: true,
@@ -600,7 +673,9 @@ pub fn parse_ingress_target(
         }
     }
 
-    let sandbox = header_sandbox.map(str::trim).filter(|s| !s.is_empty())?;
+    let sandbox = header_sandbox
+        .map(str::trim)
+        .filter(|s| is_valid_sandbox_id(s))?;
     let port = header_port
         .map(str::trim)
         .and_then(|p| p.parse::<u16>().ok())
@@ -615,10 +690,22 @@ pub fn parse_ingress_target(
     })
 }
 
+fn is_valid_sandbox_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn parse_port_sandbox_label(label: &str) -> Option<(u16, String)> {
-    let (port_str, sandbox_raw) = label.split_once("--").or_else(|| label.split_once('-'))?;
+    // Always split on the first `-`, then strip an optional second `-` (`3000--sb`
+    // and `3000-my--app` both decode cleanly without mistaking `--` inside a sandbox ID).
+    let (port_str, after_dash) = label.split_once('-')?;
     let port = port_str.parse::<u16>().ok()?;
-    if port == 0 || sandbox_raw.is_empty() {
+    let sandbox_raw = after_dash.strip_prefix('-').unwrap_or(after_dash);
+    if port == 0 || !is_valid_sandbox_id(sandbox_raw) {
         return None;
     }
     Some((port, sandbox_raw.to_owned()))
@@ -708,6 +795,11 @@ impl EdgeProxyHandle {
         if let Some(reg) = state.config.registration.clone() {
             let hb_state = Arc::clone(&state);
             let mut hb_shutdown = shutdown_rx;
+            let control_reg_token = hb_state
+                .config
+                .control_registration_token
+                .clone()
+                .or_else(|| hb_state.config.node_registration_token.clone());
             let initial_report = EdgeHeartbeatReport {
                 edge_id: reg.edge_id.clone(),
                 pool: hb_state.config.pool.clone(),
@@ -715,9 +807,11 @@ impl EdgeProxyHandle {
                 public_addr: reg.advertise_public_addr.clone(),
                 connected_workers: 0,
                 now_unix_ms: unix_now_ms(),
-                registration_token: hb_state.config.node_registration_token.clone(),
+                registration_token: control_reg_token.clone(),
             };
-            let _ = hb_state.resolver.register_edge(&initial_report).await;
+            if let Err(err) = hb_state.resolver.register_edge(&initial_report).await {
+                eprintln!("mabox-edge-proxy initial register_edge failed: {err}");
+            }
             tokio::spawn(async move {
                 let interval = reg.heartbeat_interval.max(Duration::from_millis(200));
                 let mut ticker = tokio::time::interval(interval);
@@ -726,13 +820,13 @@ impl EdgeProxyHandle {
                 loop {
                     tokio::select! {
                         _ = hb_shutdown.changed() => {
-                            let _ = hb_state
+                            if let Err(err) = hb_state
                                 .resolver
-                                .deregister_edge(
-                                    &reg.edge_id,
-                                    hb_state.config.node_registration_token.as_deref(),
-                                )
-                                .await;
+                                .deregister_edge(&reg.edge_id, control_reg_token.as_deref())
+                                .await
+                            {
+                                eprintln!("mabox-edge-proxy deregister_edge failed: {err}");
+                            }
                             break;
                         }
                         _ = ticker.tick() => {
@@ -744,9 +838,11 @@ impl EdgeProxyHandle {
                                 connected_workers: u64::try_from(hb_state.tunnels.connected_nodes().len())
                                     .unwrap_or(u64::MAX),
                                 now_unix_ms: unix_now_ms(),
-                                registration_token: hb_state.config.node_registration_token.clone(),
+                                registration_token: control_reg_token.clone(),
                             };
-                            let _ = hb_state.resolver.register_edge(&report).await;
+                            if let Err(err) = hb_state.resolver.register_edge(&report).await {
+                                eprintln!("mabox-edge-proxy register_edge heartbeat failed: {err}");
+                            }
                         }
                     }
                 }
@@ -788,6 +884,25 @@ impl EdgeProxyHandle {
     /// Stops both accept loops.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Stops both accept loops and explicitly awaits control-plane deregistration
+    /// so scale-in removes this edge immediately instead of waiting for heartbeat TTL.
+    pub async fn shutdown_and_deregister(&self) {
+        self.shutdown();
+        if let Some(reg) = &self.state.config.registration {
+            let token = self
+                .state
+                .config
+                .control_registration_token
+                .as_deref()
+                .or(self.state.config.node_registration_token.as_deref());
+            let _ = self
+                .state
+                .resolver
+                .deregister_edge(&reg.edge_id, token)
+                .await;
+        }
     }
 }
 
@@ -867,7 +982,13 @@ async fn handle_public_connection(
                 auth_bearer = Some(bearer.trim().to_owned());
             }
         } else if hdr.name.eq_ignore_ascii_case("cookie") {
-            cookie_header = Some(val);
+            match &mut cookie_header {
+                Some(existing) => {
+                    existing.push_str("; ");
+                    existing.push_str(&val);
+                }
+                None => cookie_header = Some(val),
+            }
         } else if hdr.name.eq_ignore_ascii_case("x-forwarded-proto") {
             forwarded_proto = Some(val);
         } else if hdr.name.eq_ignore_ascii_case("content-length") {
@@ -882,7 +1003,13 @@ async fn handle_public_connection(
         } else if hdr.name.eq_ignore_ascii_case("sec-websocket-key") {
             ws_key = Some(val);
         } else if hdr.name.eq_ignore_ascii_case("sec-websocket-protocol") {
-            ws_protocols = Some(val);
+            match &mut ws_protocols {
+                Some(existing) => {
+                    existing.push_str(", ");
+                    existing.push_str(&val);
+                }
+                None => ws_protocols = Some(val),
+            }
         }
     }
 
@@ -909,10 +1036,11 @@ async fn handle_public_connection(
     }
 
     let is_connect = method.eq_ignore_ascii_case("CONNECT");
-    let (target, effective_path) = if is_connect {
+    let (target, effective_path, path_proxy_prefix) = if is_connect {
         (
             parse_connect_authority(path, header_pool.as_deref()),
             path.to_owned(),
+            None,
         )
     } else if let Some(host_target) = parse_ingress_target(
         host_header.as_deref(),
@@ -921,13 +1049,17 @@ async fn handle_public_connection(
         header_port.as_deref(),
         header_pool.as_deref(),
     ) {
-        (Some(host_target), path.to_owned())
+        (Some(host_target), path.to_owned(), None)
     } else if let Some((path_target, stripped_path)) =
         parse_path_proxy_target(path, header_pool.as_deref())
     {
-        (Some(path_target), stripped_path)
+        let prefix = format!(
+            "/_mabox/proxy/{}/{}",
+            path_target.sandbox_id, path_target.guest_port
+        );
+        (Some(path_target), stripped_path, Some(prefix))
     } else {
-        (None, path.to_owned())
+        (None, path.to_owned(), None)
     };
     let Some(target) = target else {
         let _ = send_simple_response(
@@ -1018,7 +1150,13 @@ async fn handle_public_connection(
                 || forwarded_proto
                     .as_deref()
                     .is_some_and(|p| p.eq_ignore_ascii_case("https"));
-            let _ = send_cookie_redirect(&mut client, &cleaned_path, token, secure).await;
+            let (redirect_location, cookie_path) = match path_proxy_prefix.as_deref() {
+                Some(prefix) => (format!("{prefix}{cleaned_path}"), prefix),
+                None => (cleaned_path.clone(), "/"),
+            };
+            let _ =
+                send_cookie_redirect(&mut client, &redirect_location, cookie_path, token, secure)
+                    .await;
             return;
         }
     }
@@ -1055,6 +1193,9 @@ async fn handle_public_connection(
     // Rebuild clean upstream HTTP/1.1 request head:
     // - Strip mabox_token from URL and mabox_preview from Cookie so untrusted guest
     //   apps never see the platform preview token!
+    // - For non-WebSocket HTTP/1.1 requests, force `Connection: close` on BOTH the
+    //   request and response so keep-alive reuse cannot bypass header stripping or
+    //   cross-tenant routing behind L7 load balancers!
     // - Rewrite Host to 127.0.0.1:<guest_port> when enabled.
     let rewritten_head = build_upstream_request_head(
         method,
@@ -1066,6 +1207,7 @@ async fn handle_public_connection(
         host_header.as_deref(),
         forwarded_proto.as_deref(),
         peer_addr,
+        is_websocket_upgrade,
     );
 
     if mux_stream.write_all(&rewritten_head).await.is_err() {
@@ -1084,7 +1226,98 @@ async fn handle_public_connection(
         return;
     }
     let _ = mux_stream.flush().await;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut mux_stream).await;
+    if is_websocket_upgrade {
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut mux_stream).await;
+    } else {
+        proxy_single_http_exchange(&mut client, &mut mux_stream, content_length, is_chunked).await;
+    }
+}
+
+/// Proxies a single non-WebSocket HTTP/1.1 exchange while forcing `Connection: close`
+/// in the response headers and bounding upstream forwarding to the single request body,
+/// preventing keep-alive pipelining from leaking tokens or crossing tenant boundaries.
+async fn proxy_single_http_exchange(
+    client: &mut TcpStream,
+    mux_stream: &mut MuxStream,
+    content_length: Option<usize>,
+    is_chunked: bool,
+) {
+    let (mut client_read, mut client_write) = client.split();
+    let (mut mux_read, mut mux_write) = tokio::io::split(mux_stream);
+
+    // Request-body pump: only forward body bytes when the request declared a body
+    // (Content-Length or chunked). For bodyless requests (GET/HEAD/etc.), never copy
+    // subsequent pipelined requests on the same socket into this sandbox!
+    let req_pump = async {
+        if content_length.is_some_and(|n| n > 0) || is_chunked {
+            let _ = tokio::io::copy(&mut client_read, &mut mux_write).await;
+        }
+        let _ = mux_write.shutdown().await;
+    };
+
+    let resp_pump = async {
+        // Buffer upstream response head and inject `Connection: close` so browsers and
+        // L7 load balancers close this TCP connection after Response #1.
+        let mut head_buf = Vec::with_capacity(2048);
+        let mut tmp = [0_u8; 2048];
+        let header_end = loop {
+            match mux_read.read(&mut tmp).await {
+                Ok(0) | Err(_) => {
+                    if !head_buf.is_empty() {
+                        let _ = client_write.write_all(&head_buf).await;
+                    }
+                    let _ = client_write.shutdown().await;
+                    return;
+                }
+                Ok(n) => {
+                    head_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    if head_buf.len() > MAX_INGRESS_HEADER_BYTES {
+                        let _ = client_write.write_all(&head_buf).await;
+                        let _ = tokio::io::copy(&mut mux_read, &mut client_write).await;
+                        let _ = client_write.shutdown().await;
+                        return;
+                    }
+                }
+            }
+        };
+        let rewritten_resp_head = rewrite_response_head_connection_close(&head_buf[..header_end]);
+        if client_write.write_all(&rewritten_resp_head).await.is_err() {
+            return;
+        }
+        let resp_leftover = &head_buf[header_end + 4..];
+        if !resp_leftover.is_empty() && client_write.write_all(resp_leftover).await.is_err() {
+            return;
+        }
+        let _ = tokio::io::copy(&mut mux_read, &mut client_write).await;
+        let _ = client_write.shutdown().await;
+    };
+
+    tokio::join!(req_pump, resp_pump);
+}
+
+fn rewrite_response_head_connection_close(raw_head: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw_head.len() + 32);
+    let head_str = String::from_utf8_lossy(raw_head);
+    let mut lines = head_str.split("\r\n");
+    if let Some(status_line) = lines.next() {
+        out.extend_from_slice(status_line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    for line in lines {
+        if let Some((name, _)) = line.split_once(':')
+            && (name.trim().eq_ignore_ascii_case("connection")
+                || name.trim().eq_ignore_ascii_case("keep-alive"))
+        {
+            continue;
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out
 }
 
 pub(crate) async fn open_agent_stream_with_reroute(
@@ -1222,7 +1455,12 @@ async fn resolve_active_route(
         return Ok(route);
     }
 
-    if (route.observed.eq_ignore_ascii_case("paused") || route.is_pausing())
+    // Evict any expired/stale cached entry whenever the live route is no longer accepting ingress.
+    state.route_cache.pin().remove(sandbox_id);
+
+    if (route.observed.eq_ignore_ascii_case("paused")
+        || route.is_pausing()
+        || route.is_starting_or_restoring())
         && state.config.auto_resume
     {
         return coalesce_auto_resume(state, route).await;
@@ -1334,6 +1572,9 @@ async fn drive_auto_resume_leader(
         cache_active_route(state, sandbox_id, &current);
         return Ok(current);
     }
+    if current.is_starting_or_restoring() {
+        return wait_for_resume_ready(state, sandbox_id, deadline).await;
+    }
     if !current.observed.eq_ignore_ascii_case("paused") {
         return Err((
             503,
@@ -1398,6 +1639,7 @@ async fn coalesce_auto_resume(
                 let _ = timeout(state.config.auto_resume_timeout, notified).await;
             }
             if let Some(cached) = state.route_cache.pin().get(&sandbox_id).cloned()
+                && Instant::now().duration_since(cached.cached_at) <= state.config.route_cache_ttl
                 && cached.info.is_accepting_ingress()
             {
                 return Ok(cached.info);
@@ -1432,6 +1674,7 @@ fn build_upstream_request_head(
     original_host: Option<&str>,
     forwarded_proto: Option<&str>,
     peer_addr: SocketAddr,
+    is_websocket_upgrade: bool,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(512);
     let _ = write!(out, "{method} {path} HTTP/1.{version}\r\n");
@@ -1447,6 +1690,10 @@ fn build_upstream_request_head(
             || hdr.name.eq_ignore_ascii_case("x-mabox-sandbox")
             || hdr.name.eq_ignore_ascii_case("x-mabox-port")
             || hdr.name.eq_ignore_ascii_case("x-mabox-pool")
+            || (!is_websocket_upgrade
+                && (hdr.name.eq_ignore_ascii_case("connection")
+                    || hdr.name.eq_ignore_ascii_case("keep-alive")
+                    || hdr.name.eq_ignore_ascii_case("proxy-connection")))
         {
             continue;
         }
@@ -1465,6 +1712,9 @@ fn build_upstream_request_head(
         out.extend_from_slice(b"\r\n");
     }
 
+    if !is_websocket_upgrade {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
     if let Some(host) = original_host {
         let _ = write!(out, "X-Forwarded-Host: {host}\r\n");
     }
@@ -1487,7 +1737,7 @@ fn parse_path_proxy_target(
 ) -> Option<(ParsedIngressTarget, String)> {
     let rest = path.strip_prefix("/_mabox/proxy/")?;
     let (sandbox, after_sb) = rest.split_once('/')?;
-    if sandbox.is_empty() {
+    if !is_valid_sandbox_id(sandbox) {
         return None;
     }
     let (port_str, remainder) = match after_sb.split_once('/') {
@@ -1630,6 +1880,7 @@ pub(crate) async fn send_json_response(
 async fn send_cookie_redirect(
     stream: &mut TcpStream,
     location: &str,
+    cookie_path: &str,
     token: &str,
     secure: bool,
 ) -> std::io::Result<()> {
@@ -1637,7 +1888,7 @@ async fn send_cookie_redirect(
     // Deliberately omit `Domain=` so the browser enforces strict host-only
     // Same-Origin Policy on `<port>-<sandbox>.<pool>.<domain>`.
     let resp = format!(
-        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nSet-Cookie: {PREVIEW_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/{secure_attr}\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex, nofollow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nSet-Cookie: {PREVIEW_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path={cookie_path}{secure_attr}\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex, nofollow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await
@@ -1899,5 +2150,69 @@ mod tests {
             5,
             "trigger_resume must receive the fresh post-pause revision and node assignment"
         );
+    }
+
+    #[test]
+    fn keep_alive_rewriting_chunked_decode_and_host_label_hardening() {
+        // 1) Non-WebSocket request strips Connection/Keep-Alive and injects Connection: close.
+        let hdrs = [
+            httparse::Header {
+                name: "Connection",
+                value: b"keep-alive",
+            },
+            httparse::Header {
+                name: "Keep-Alive",
+                value: b"timeout=60",
+            },
+            httparse::Header {
+                name: "X-Custom",
+                value: b"ok",
+            },
+        ];
+        let target = ParsedIngressTarget {
+            sandbox_id: "sb-1".to_owned(),
+            guest_port: 3000,
+            pool_hint: None,
+        };
+        let head = build_upstream_request_head(
+            "GET",
+            "/app",
+            1,
+            &hdrs,
+            &target,
+            &EdgeProxyConfig::default(),
+            Some("3000-sb-1.sandbox.example.com"),
+            Some("https"),
+            "127.0.0.1:4321".parse().expect("addr"),
+            false,
+        );
+        let head_str = String::from_utf8(head).expect("utf8");
+        assert!(!head_str.to_ascii_lowercase().contains("keep-alive"));
+        assert!(head_str.contains("Connection: close\r\n"));
+        assert!(head_str.contains("X-Custom: ok\r\n"));
+
+        // 2) Upstream response head rewrites Connection: keep-alive -> Connection: close.
+        let resp_head = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nContent-Length: 2\r\n\r\n";
+        let rewritten = String::from_utf8(rewrite_response_head_connection_close(resp_head))
+            .expect("utf8 resp");
+        assert!(!rewritten.to_ascii_lowercase().contains("keep-alive"));
+        assert!(rewritten.contains("Connection: close\r\n"));
+        assert!(rewritten.contains("Content-Length: 2\r\n"));
+
+        // 3) Chunked HTTP response decoding supports multi-chunk + chunk extensions.
+        let chunked = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(
+            decode_http_chunked_body(chunked).expect("decode"),
+            b"hello world"
+        );
+
+        // 4) Host label parsing handles double-hyphen sandbox IDs and rejects traversal IDs.
+        assert_eq!(
+            parse_port_sandbox_label("3000-my--app"),
+            Some((3000, "my--app".to_owned()))
+        );
+        assert!(!is_valid_sandbox_id("../etc/passwd"));
+        assert!(!is_valid_sandbox_id("sb/nested"));
+        assert!(is_valid_sandbox_id("my--app_1"));
     }
 }

@@ -690,6 +690,23 @@ pub trait RuntimeControl {
         self.restore_from(id, source_sandbox, checkpoint)
     }
 
+    /// Restores a cross-sandbox checkpoint with both its [`SandboxSpec`] (for
+    /// balloon/overcommit accounting) and durable [`SandboxPolicy`] attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend-specific restore error.
+    fn restore_from_with_spec_and_policy(
+        &mut self,
+        id: &SandboxId,
+        _spec: &SandboxSpec,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.restore_from_with_policy(id, source_sandbox, checkpoint, policy)
+    }
+
     /// Resumes a paused runtime in the current process.
     ///
     /// # Errors
@@ -1485,6 +1502,21 @@ impl FirecrackerRuntime {
         .with_max_memory_layers(config.max_memory_layers)
         .with_chunked_lazy_memory(config.chunked_lazy_memory)
         .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
+        Self {
+            storage,
+            config,
+            sandboxes: HashMap::new(),
+            evicted_paused: HashMap::new(),
+            last_telemetry: HashMap::new(),
+            rootfs_cache: LockFreeMap::new(),
+        }
+    }
+
+    /// Creates a Firecracker runtime sharing an already-initialized [`LayerStore`]
+    /// (so all worker shards share one `GcsObjectStore` runtime, one `known_remote`
+    /// set, one `verified_cache`, and one `lazy_memory_cache`).
+    #[must_use]
+    pub fn new_with_shared_storage(config: FirecrackerRuntimeConfig, storage: LayerStore) -> Self {
         Self {
             storage,
             config,
@@ -2923,6 +2955,14 @@ impl RuntimeControl for FirecrackerRuntime {
             .map_err(FirecrackerRuntimeError::Storage);
         let _ = fs::remove_file(&snapshot_path);
         let _ = fs::remove_file(&mem_file_path);
+        if snapshot_result.is_err() && incremental {
+            // `create_snapshot(Diff)` already cleared Firecracker/KVM's dirty-page
+            // bitmap (`KVM_GET_DIRTY_LOG`). Because commit failed, force the next
+            // snapshot to be a `Full` snapshot so dirty pages are never silently lost.
+            if let Some(record) = self.sandboxes.get_mut(id) {
+                record.last_checkpoint = None;
+            }
+        }
         snapshot_result?;
         if settings.evict_on_pause {
             self.evict_paused_sandbox(id, checkpoint)?;
@@ -3139,22 +3179,31 @@ impl RuntimeControl for FirecrackerRuntime {
         }
 
         if let Some(prepared) = remaining_prepared.take() {
-            if prepared.manifest.memory_layers.is_empty() {
-                let restored = self
-                    .storage
-                    .resolve_prepared_full_memory_readonly(prepared)
-                    .map_err(FirecrackerRuntimeError::Storage)?;
-                memory_backend_path = Some(restored.memory_path.clone());
-                mem_file_path = Some(restored.memory_path);
-                owns_memory_file = false;
-            } else {
-                let path = sandbox_dir.join("restore.mem");
-                self.storage
-                    .finish_prepared_checkpoint_ephemeral_to(prepared, &path)
-                    .map_err(FirecrackerRuntimeError::Storage)?;
-                memory_backend_path = Some(path.clone());
-                mem_file_path = Some(path);
-                owns_memory_file = true;
+            let mat_result: Result<(), FirecrackerRuntimeError> =
+                if prepared.manifest.memory_layers.is_empty() {
+                    self.storage
+                        .resolve_prepared_full_memory_readonly(prepared)
+                        .map(|restored| {
+                            memory_backend_path = Some(restored.memory_path.clone());
+                            mem_file_path = Some(restored.memory_path);
+                            owns_memory_file = false;
+                        })
+                        .map_err(FirecrackerRuntimeError::Storage)
+                } else {
+                    let path = sandbox_dir.join("restore.mem");
+                    self.storage
+                        .finish_prepared_checkpoint_ephemeral_to(prepared, &path)
+                        .map(|_| {
+                            memory_backend_path = Some(path.clone());
+                            mem_file_path = Some(path);
+                            owns_memory_file = true;
+                        })
+                        .map_err(FirecrackerRuntimeError::Storage)
+                };
+            if let Err(error) = mat_result {
+                let _ = self.storage.unpin_owner(id.as_str());
+                self.cleanup_writable_rootfs(&writable_rootfs);
+                return Err(error);
             }
             memory_backend_type = MemoryBackendType::File;
         }
@@ -3311,6 +3360,10 @@ impl RuntimeControl for FirecrackerRuntime {
         };
 
         self.evicted_paused.remove(id);
+        let guest_agent = GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT);
+        // Best-effort wall-clock resync after snapshot load so TLS/JWT/SigV4
+        // inside restored microVMs do not fail with stale snapshot timestamps.
+        let _ = guest_agent.sync_clock(unix_now_ms());
         let (balloon_enabled, balloon_mib) = settings.balloon.as_ref().map_or((false, 0), |b| {
             let enabled = b.amount_mib > 0 || b.free_page_reporting == Some(true);
             (enabled, if enabled { b.amount_mib } else { 0 })
@@ -3320,7 +3373,7 @@ impl RuntimeControl for FirecrackerRuntime {
             FirecrackerRecord {
                 child,
                 session,
-                guest_agent: GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT),
+                guest_agent,
                 socket_path,
                 base_layer,
                 writable_rootfs,
@@ -3371,6 +3424,21 @@ impl RuntimeControl for FirecrackerRuntime {
         )
     }
 
+    fn restore_from_with_spec_and_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.restore_from_with_policy(id, source_sandbox, checkpoint, policy)?;
+        if let Some(record) = self.sandboxes.get_mut(id) {
+            record.spec = Some(spec.clone());
+        }
+        Ok(())
+    }
+
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         if let Some(evicted) = self.evicted_paused.get(id).cloned() {
             self.restore_with_policy(id, &evicted.checkpoint, &evicted.policy)?;
@@ -3379,12 +3447,16 @@ impl RuntimeControl for FirecrackerRuntime {
             }
             return Ok(());
         }
-        self.sandboxes
+        let record = self
+            .sandboxes
             .get_mut(id)
-            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        record
             .session
             .resume()
-            .map_err(FirecrackerRuntimeError::Api)
+            .map_err(FirecrackerRuntimeError::Api)?;
+        let _ = record.guest_agent.sync_clock(unix_now_ms());
+        Ok(())
     }
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
@@ -4085,13 +4157,17 @@ impl GuestAgentClient {
         frame: &Frame,
         timeout_ms: Option<u64>,
     ) -> ExecAttempt {
-        let custom_timeout = timeout_ms.map(|ms| {
-            self.timeout
-                .max(Duration::from_millis(ms).saturating_add(Duration::from_secs(2)))
-        });
-        if let Some(io_timeout) = custom_timeout
-            && let Err(error) = connection.set_read_timeout(io_timeout)
-        {
+        // When `timeout_ms` is `None`, raise the socket read timeout well above
+        // the 5s control-RPC default so silent commands >5s do not spuriously fail;
+        // reset back to `self.timeout` before returning the socket to the idle pool.
+        let io_timeout = timeout_ms.map_or_else(
+            || self.timeout.max(Duration::from_secs(3_600)),
+            |ms| {
+                self.timeout
+                    .max(Duration::from_millis(ms).saturating_add(Duration::from_secs(2)))
+            },
+        );
+        if let Err(error) = connection.set_read_timeout(io_timeout) {
             return ExecAttempt::FailedBeforeResponse(error);
         }
         if let Err(error) = connection.send_frame(frame) {
@@ -4133,16 +4209,14 @@ impl GuestAgentClient {
                 },
                 Payload::ExecFinished { exit_code } => {
                     result.exit_code = exit_code;
-                    let reusable = custom_timeout
-                        .is_none_or(|_| connection.set_read_timeout(self.timeout).is_ok());
+                    let reusable = connection.set_read_timeout(self.timeout).is_ok();
                     return ExecAttempt::Done {
                         result: Ok(result),
                         reusable,
                     };
                 }
                 Payload::Error { code, message } => {
-                    let reusable = custom_timeout
-                        .is_none_or(|_| connection.set_read_timeout(self.timeout).is_ok());
+                    let reusable = connection.set_read_timeout(self.timeout).is_ok();
                     return ExecAttempt::Done {
                         result: Err(GuestAgentError::Remote { code, message }),
                         reusable,
@@ -4157,6 +4231,23 @@ impl GuestAgentClient {
                     };
                 }
             }
+        }
+    }
+
+    /// Best-effort wall-clock synchronization RPC sent after VM restore/resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuestAgentError`] when the guest channel fails or rejects the RPC.
+    pub fn sync_clock(&self, unix_ms: u64) -> Result<(), GuestAgentError> {
+        let frame = Frame::new(0, Payload::SyncClock { unix_ms });
+        let response = self.single_round_trip(&frame)?;
+        match response.payload {
+            Payload::ClockSynced => Ok(()),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to sync_clock".to_owned(),
+            )),
         }
     }
 
@@ -4624,7 +4715,7 @@ where
         spec.validate()
             .map_err(|error| NodeError::InvalidSpec(error.to_string()))?;
         self.runtime
-            .restore_from_with_policy(id, source_sandbox, &checkpoint, policy)
+            .restore_from_with_spec_and_policy(id, spec, source_sandbox, &checkpoint, policy)
             .map_err(NodeError::Runtime)?;
         self.sandboxes.insert(
             id.clone(),
@@ -4709,6 +4800,12 @@ where
                 }),
         );
         Ok(record.lease.status_at(now_unix_ms))
+    }
+
+    /// Returns the local lifecycle state of `id` when tracked by this node agent.
+    #[must_use]
+    pub fn sandbox_state(&self, id: &SandboxId) -> Option<SandboxState> {
+        self.sandboxes.get(id).map(|record| record.state)
     }
 
     /// Validates that `id` is currently `Running` and its lease allows work,
@@ -4994,7 +5091,13 @@ where
                     unix_now_ms(),
                 )
             }
-            NodeCommandKind::Destroy => self.agent.destroy(&id),
+            NodeCommandKind::Destroy => {
+                let res = self.agent.destroy(&id);
+                if res.is_ok() {
+                    self.fences.remove(&id);
+                }
+                res
+            }
         }
         .map_err(LoopbackError::Runtime)?;
         let checkpoint = status.checkpoint.map(|checkpoint| ControlCheckpointRef {

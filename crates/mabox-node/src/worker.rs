@@ -212,9 +212,11 @@ pub fn compute_worker_advertised_capacity(
     if config.scale_explicit_with_overcommit {
         let explicit_or_fallback = config.explicit_memory_mib.or(config.fallback_memory_mib);
         let effective_mem = explicit_or_fallback.map_or(host_mem, |total| {
+            // Real physical host memory pressure was already checked against `host_mem`
+            // above; avoid synthesizing a falsely inflated used% when `explicit > host_total`.
             Some(HostMemoryInfo {
                 total_mib: total,
-                available_mib: host_mem.map_or(total, |m| m.available_mib.min(total)),
+                available_mib: total,
             })
         });
         let (computed_cpu, computed_mem) = config.overcommit.effective_advertised_capacity(
@@ -320,11 +322,46 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     let node_notify = transport.node_notifier(&config.node_id);
     let mut restarted = true;
     let mut registered = false;
-    let mut last_pressure_check = Instant::now()
-        .checked_sub(PRESSURE_CHECK_INTERVAL)
-        .unwrap_or_else(Instant::now);
+    // Start pressure window from `Instant::now()` so the first `/proc/stat` delta
+    // spans a full `PRESSURE_CHECK_INTERVAL` instead of microseconds (preventing
+    // spurious 100% CPU soft-cordon on worker startup).
+    let mut last_pressure_check = Instant::now();
     let mut last_local_gc = Instant::now();
+    let local_gc_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut current_idle = config.idle_poll_initial;
+
+    // Background 2s Spot-preemption probe: wakes active long-polls immediately on
+    // preemption transition without blocking the Tokio async thread on metadata HTTP.
+    let preempting_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let preempt_notify = Arc::new(Notify::new());
+    if let Some(checker) = config.preemption_checker.clone() {
+        let flag = Arc::clone(&preempting_flag);
+        let notify = Arc::clone(&preempt_notify);
+        let mut monitor_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(PRESSURE_CHECK_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    changed = monitor_shutdown.changed() => {
+                        if changed.is_err() || *monitor_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let chk = Arc::clone(&checker);
+                        let now_preempting = tokio::task::spawn_blocking(move || chk())
+                            .await
+                            .unwrap_or(false);
+                        let was = flag.swap(now_preempting, std::sync::atomic::Ordering::AcqRel);
+                        if now_preempting && !was {
+                            notify.notify_waiters();
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     let initial_mem = detect_local_host_memory_info();
     let mut host_memory_used_pct = initial_mem.as_ref().map_or(0, HostMemoryInfo::used_pct);
@@ -363,10 +400,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 compute_worker_physical_capacity(&config, host_mem);
         }
 
-        let preempting = config
-            .preemption_checker
-            .as_ref()
-            .is_some_and(|check| check());
+        let preempting = preempting_flag.load(std::sync::atomic::Ordering::Acquire);
         let (poll_cpu, poll_mem) = if preempting
             || config
                 .overcommit
@@ -380,35 +414,54 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         if let Some(gc_interval) = config.local_gc_interval
             && last_local_gc.elapsed() >= gc_interval
             && let Some(first_shard) = shared.shards.first()
+            && local_gc_running
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
         {
             last_local_gc = Instant::now();
-            if let Ok(guard) = first_shard.clone().try_lock_owned() {
-                let prefix = config.log_prefix;
-                let _ = tokio::task::spawn_blocking(move || {
-                    match guard.agent().runtime().run_local_gc(SystemTime::now()) {
-                        Ok(Some(report)) => {
-                            eprintln!(
-                                "{prefix} local gc completed scanned={} deleted={} retained={}",
-                                report.scanned_blobs, report.deleted_blobs, report.retained_blobs
-                            );
+            let shard_clone = Arc::clone(first_shard);
+            let gc_flag = Arc::clone(&local_gc_running);
+            let prefix = config.log_prefix;
+            // Spawn local GC asynchronously so it never stalls the worker heartbeat loop.
+            tokio::spawn(async move {
+                if let Ok(guard) = shard_clone.try_lock_owned() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        match guard.agent().runtime().run_local_gc(SystemTime::now()) {
+                            Ok(Some(report)) => {
+                                eprintln!(
+                                    "{prefix} local gc completed scanned={} deleted={} retained={}",
+                                    report.scanned_blobs,
+                                    report.deleted_blobs,
+                                    report.retained_blobs
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                eprintln!("{prefix} local gc failed: {error}");
+                            }
                         }
-                        Ok(None) => {}
-                        Err(error) => {
-                            eprintln!("{prefix} local gc failed: {error}");
-                        }
-                    }
-                })
-                .await;
-            }
+                    })
+                    .await;
+                }
+                gc_flag.store(false, std::sync::atomic::Ordering::Release);
+            });
         }
 
         // Arm wakeup notifiers BEFORE polling so no wakeup can be missed.
         let done_notified = shared.op_done_notify.notified();
         tokio::pin!(done_notified);
         done_notified.as_mut().enable();
+        let preempt_woken = preempt_notify.notified();
+        tokio::pin!(preempt_woken);
+        preempt_woken.as_mut().enable();
 
         let has_in_flight = shared.in_flight.lock().is_ok_and(|guard| !guard.is_empty());
-        let wait_ms = if restarted || has_in_flight {
+        let wait_ms = if restarted || has_in_flight || preempting {
             Some(0)
         } else {
             config.long_poll_ms
@@ -424,6 +477,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                     )
                 },
             );
+        let sent_recent_activity = recent_activity_sandboxes.clone();
         let poll_req = WorkerPollRequest {
             node_id: config.node_id.clone(),
             pool: node_pool.clone(),
@@ -448,6 +502,14 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             let poll_started = Instant::now();
             let poll_out = tokio::select! {
                 res = transport.poll(poll_req) => Some(res),
+                () = &mut preempt_woken => {
+                    if !sent_recent_activity.is_empty()
+                        && let Some(reg) = &shared.ingress_registry
+                    {
+                        reg.restore_recent_activity_sandbox_ids(&sent_recent_activity);
+                    }
+                    None
+                }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
@@ -496,6 +558,14 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         } else {
             let poll_out = tokio::select! {
                 res = transport.poll(poll_req) => Some(res),
+                () = &mut preempt_woken => {
+                    if !sent_recent_activity.is_empty()
+                        && let Some(reg) = &shared.ingress_registry
+                    {
+                        reg.restore_recent_activity_sandbox_ids(&sent_recent_activity);
+                    }
+                    None
+                }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
@@ -553,6 +623,13 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         };
 
         if let Err(error) = poll_result {
+            // Re-mark drained data-plane activity IDs so a transient poll error or
+            // timeout never silently drops Wave 9 activity and triggers premature autopause.
+            if !sent_recent_activity.is_empty()
+                && let Some(reg) = &shared.ingress_registry
+            {
+                reg.restore_recent_activity_sandbox_ids(&sent_recent_activity);
+            }
             if registered {
                 eprintln!(
                     "{} lost control registration node_id={}: {error}",
@@ -689,7 +766,22 @@ async fn execute_command_dispatch<T: ControlTransport>(
                     &dispatch.request.spec.policy,
                 ) {
                     Ok(event) => event,
-                    Err(error) => failed_event(&dispatch.request.command, error.to_string()),
+                    Err(error) => {
+                        // Preserve actual live runtime state when a transition fails
+                        // recoverably (e.g., Pause snapshot failed & runtime resumed to
+                        // Running, or Resume failed transiently while still Paused) so
+                        // live VMs keep ingress registered and never leak as `Failed`.
+                        let actual_observed =
+                            SandboxId::new(dispatch.request.command.sandbox.clone())
+                                .ok()
+                                .and_then(|id| node.agent().sandbox_state(&id))
+                                .map_or(SandboxStateWire::Failed, SandboxStateWire::from);
+                        failed_event_with_state(
+                            &dispatch.request.command,
+                            actual_observed,
+                            error.to_string(),
+                        )
+                    }
                 },
                 Err(error) => failed_event(&dispatch.request.command, error),
             };
@@ -930,10 +1022,18 @@ where
 }
 
 fn failed_event(command: &NodeCommand, message: String) -> NodeEvent {
+    failed_event_with_state(command, SandboxStateWire::Failed, message)
+}
+
+fn failed_event_with_state(
+    command: &NodeCommand,
+    observed: SandboxStateWire,
+    message: String,
+) -> NodeEvent {
     NodeEvent {
         operation_id: command.operation_id.clone(),
         sandbox: command.sandbox.clone(),
-        observed: SandboxStateWire::Failed,
+        observed,
         generation: command.generation,
         fence_token: command.fence_token,
         checkpoint: None,

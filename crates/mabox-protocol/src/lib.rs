@@ -278,6 +278,13 @@ pub enum Payload {
     },
     /// Closes `stdin` cleanly on an active interactive session.
     InteractiveEof,
+    /// Resynchronizes guest `CLOCK_REALTIME` after snapshot restore or pause
+    /// so TLS/JWT/OAuth timestamps remain accurate.
+    SyncClock {
+        unix_ms: u64,
+    },
+    /// Confirms that guest `CLOCK_REALTIME` was updated.
+    ClockSynced,
 }
 
 /// Identifies the stream for an execution output message.

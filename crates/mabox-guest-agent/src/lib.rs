@@ -1,6 +1,6 @@
 //! Guest-side command execution and native filesystem RPCs for the mabox sandbox runtime.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,19 +23,37 @@ const EXIT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const INTERACTIVE_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// Releases a tracked child PID from [`GuestAgent`]'s active-child set once
+/// its owner finishes waiting on it (or drops early).
+#[derive(Debug)]
+pub struct TrackedChildGuard {
+    pid: u32,
+    tracked_pids: Arc<Mutex<HashSet<u32>>>,
+}
+
+impl Drop for TrackedChildGuard {
+    fn drop(&mut self) {
+        let mut tracked = self
+            .tracked_pids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        tracked.remove(&self.pid);
+    }
+}
+
 /// Guest agent implementation with bounded streaming command output and native
 /// filesystem operations.
 #[derive(Clone, Debug)]
 pub struct GuestAgent {
     max_output_bytes: usize,
-    exec_reap_lock: Arc<RwLock<()>>,
+    tracked_pids: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl Default for GuestAgent {
     fn default() -> Self {
         Self {
             max_output_bytes: 16 * 1024 * 1024,
-            exec_reap_lock: Arc::new(RwLock::new(())),
+            tracked_pids: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
@@ -55,26 +73,121 @@ impl GuestAgent {
     pub fn with_max_output_bytes(max_output_bytes: usize) -> Self {
         Self {
             max_output_bytes,
-            exec_reap_lock: Arc::new(RwLock::new(())),
+            tracked_pids: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
+    /// Runs `spawn` while serializing against [`Self::try_reap_orphans`] and
+    /// registers the spawned child's PID so the PID 1 orphan reaper never steals
+    /// its wait status before the caller reaps it.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `spawn`.
+    pub fn spawn_tracked<T, E, F, P>(
+        &self,
+        spawn: F,
+        pid_of: P,
+    ) -> Result<(T, Option<TrackedChildGuard>), E>
+    where
+        F: FnOnce() -> Result<T, E>,
+        P: FnOnce(&T) -> Option<u32>,
+    {
+        let mut tracked = self
+            .tracked_pids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let child = spawn()?;
+        let guard = pid_of(&child).map(|pid| {
+            tracked.insert(pid);
+            TrackedChildGuard {
+                pid,
+                tracked_pids: Arc::clone(&self.tracked_pids),
+            }
+        });
+        Ok((child, guard))
+    }
+
     /// Reaps any orphaned zombie children when running as Linux PID 1 without
-    /// racing active [`Self::serve_one`] / [`Self::serve_connection`] child
-    /// waits.
+    /// racing active [`Self::serve_one`], [`Self::serve_connection`],
+    /// [`Self::serve_stream`], or PTY child waits, and without starving orphan
+    /// reaping while long-running exec/PTY children are alive.
     #[must_use]
     pub fn try_reap_orphans(&self) -> usize {
         #[cfg(target_os = "linux")]
         {
-            let Ok(_exclusive_guard) = self.exec_reap_lock.try_write() else {
-                return 0;
-            };
+            let my_pid = std::process::id();
             let mut reaped = 0_usize;
+            if let Ok(entries) = fs::read_dir("/proc") {
+                let mut candidate_zombies = Vec::new();
+                for entry in entries.flatten() {
+                    let Ok(pid) = entry
+                        .file_name()
+                        .to_str()
+                        .unwrap_or_default()
+                        .parse::<u32>()
+                    else {
+                        continue;
+                    };
+                    if pid == my_pid {
+                        continue;
+                    }
+                    let stat_path = entry.path().join("stat");
+                    if let Ok(stat) = fs::read_to_string(stat_path)
+                        && parse_proc_stat_state_and_ppid(&stat) == Some(('Z', my_pid))
+                    {
+                        candidate_zombies.push(pid);
+                    }
+                }
+                if !candidate_zombies.is_empty() {
+                    let tracked = self
+                        .tracked_pids
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for pid in candidate_zombies {
+                        if tracked.contains(&pid) {
+                            continue;
+                        }
+                        let Ok(raw_pid) = i32::try_from(pid) else {
+                            continue;
+                        };
+                        if let Ok(status) = nix::sys::wait::waitpid(
+                            Some(nix::unistd::Pid::from_raw(raw_pid)),
+                            Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+                        ) && status != nix::sys::wait::WaitStatus::StillAlive
+                        {
+                            reaped += 1;
+                        }
+                    }
+                }
+                return reaped;
+            }
+            // Fallback when /proc is unavailable: peek with waitid(WNOWAIT) so
+            // tracked children are never stolen, then reap only untracked zombies.
+            let tracked = self
+                .tracked_pids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             loop {
-                match nix::sys::wait::waitpid(
-                    Some(nix::unistd::Pid::from_raw(-1)),
-                    Some(nix::sys::wait::WaitPidFlag::WNOHANG),
-                ) {
+                let Ok(status) = nix::sys::wait::waitid(
+                    nix::sys::wait::Id::All,
+                    nix::sys::wait::WaitPidFlag::WEXITED
+                        | nix::sys::wait::WaitPidFlag::WNOHANG
+                        | nix::sys::wait::WaitPidFlag::WNOWAIT,
+                ) else {
+                    break;
+                };
+                let Some(pid) = status.pid() else {
+                    break;
+                };
+                let Ok(pid_u32) = u32::try_from(pid.as_raw()) else {
+                    break;
+                };
+                if tracked.contains(&pid_u32) {
+                    break;
+                }
+                match nix::sys::wait::waitpid(Some(pid), Some(nix::sys::wait::WaitPidFlag::WNOHANG))
+                {
                     Ok(nix::sys::wait::WaitStatus::StillAlive) | Err(_) => break,
                     Ok(_) => reaped += 1,
                 }
@@ -83,7 +196,7 @@ impl GuestAgent {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = &self.exec_reap_lock;
+            let _ = &self.tracked_pids;
             0
         }
     }
@@ -235,6 +348,7 @@ impl GuestAgent {
             Payload::PreparePause => {
                 write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))
             }
+            Payload::SyncClock { unix_ms } => handle_sync_clock(request_id, unix_ms, writer),
             _ => write_and_flush(
                 writer,
                 &Frame::new(
@@ -270,52 +384,52 @@ impl GuestAgent {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let _reap_guard = self
-            .exec_reap_lock
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                return write_and_flush(
-                    writer,
-                    &Frame::new(
-                        request_id,
-                        Payload::Error {
-                            code: "exec_failed".to_owned(),
-                            message: error.to_string(),
-                        },
-                    ),
-                );
-            }
-        };
+        let (mut child, _tracked_guard) =
+            match self.spawn_tracked(|| command.spawn(), |child| Some(child.id())) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    return write_and_flush(
+                        writer,
+                        &Frame::new(
+                            request_id,
+                            Payload::Error {
+                                code: "exec_failed".to_owned(),
+                                message: error.to_string(),
+                            },
+                        ),
+                    );
+                }
+            };
 
-        write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))?;
+        if let Err(err) = write_and_flush(writer, &Frame::new(request_id, Payload::Accepted)) {
+            kill_and_reap(&mut child);
+            return Err(err);
+        }
 
         let peer_disconnected = Arc::new(AtomicBool::new(false));
         let disconnect_flag = Arc::clone(&peer_disconnected);
-        let child_stdin = child.stdin.take();
+        let mut child_stdin = child.stdin.take();
         thread::spawn(move || {
-            let Some(mut stdin) = child_stdin else {
-                return;
-            };
             loop {
                 let Ok(frame) = read_frame(&mut reader) else {
-                    drop(stdin);
+                    drop(child_stdin.take());
                     disconnect_flag.store(true, Ordering::Release);
                     break;
                 };
                 match frame.payload {
                     Payload::InteractiveInput { data } => {
                         if !data.is_empty()
+                            && let Some(stdin) = child_stdin.as_mut()
                             && (stdin.write_all(&data).is_err() || stdin.flush().is_err())
                         {
-                            break;
+                            drop(child_stdin.take());
                         }
                     }
                     Payload::InteractiveEof => {
-                        drop(stdin);
-                        break;
+                        // Close child stdin without leaving the reader loop so
+                        // subsequent transport disconnect still signals teardown
+                        // for commands that ignore stdin EOF.
+                        drop(child_stdin.take());
                     }
                     _ => {}
                 }
@@ -388,27 +502,27 @@ impl GuestAgent {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let _reap_guard = self
-            .exec_reap_lock
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                return write_and_flush(
-                    writer,
-                    &Frame::new(
-                        request_id,
-                        Payload::Error {
-                            code: "exec_failed".to_owned(),
-                            message: error.to_string(),
-                        },
-                    ),
-                );
-            }
-        };
+        let (mut child, _tracked_guard) =
+            match self.spawn_tracked(|| command.spawn(), |child| Some(child.id())) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    return write_and_flush(
+                        writer,
+                        &Frame::new(
+                            request_id,
+                            Payload::Error {
+                                code: "exec_failed".to_owned(),
+                                message: error.to_string(),
+                            },
+                        ),
+                    );
+                }
+            };
 
-        write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))?;
+        if let Err(err) = write_and_flush(writer, &Frame::new(request_id, Payload::Accepted)) {
+            kill_and_reap(&mut child);
+            return Err(err);
+        }
         if let Some(mut stdin) = child.stdin.take() {
             while let Ok(frame) = read_frame(reader) {
                 match frame.payload {
@@ -481,26 +595,22 @@ impl GuestAgent {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let _exec_guard = self
-            .exec_reap_lock
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                return write_and_flush(
-                    writer,
-                    &Frame::new(
-                        request_id,
-                        Payload::Error {
-                            code: "exec_failed".to_owned(),
-                            message: error.to_string(),
-                        },
-                    ),
-                );
-            }
-        };
+        let (mut child, _tracked_guard) =
+            match self.spawn_tracked(|| command.spawn(), |child| Some(child.id())) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    return write_and_flush(
+                        writer,
+                        &Frame::new(
+                            request_id,
+                            Payload::Error {
+                                code: "exec_failed".to_owned(),
+                                message: error.to_string(),
+                            },
+                        ),
+                    );
+                }
+            };
 
         let deadline = params
             .timeout_ms
@@ -685,8 +795,105 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
     })
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_stat_state_and_ppid(stat: &str) -> Option<(char, u32)> {
+    let close_idx = stat.rfind(')')?;
+    let rest = stat.get(close_idx + 1..)?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    Some((state, ppid))
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_descendants(root_pid: u32) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut children_by_ppid: std::collections::HashMap<u32, Vec<u32>> =
+        std::collections::HashMap::new();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry
+            .file_name()
+            .to_str()
+            .unwrap_or_default()
+            .parse::<u32>()
+        else {
+            continue;
+        };
+        let stat_path = entry.path().join("stat");
+        if let Ok(stat) = fs::read_to_string(stat_path)
+            && let Some((_, ppid)) = parse_proc_stat_state_and_ppid(&stat)
+        {
+            children_by_ppid.entry(ppid).or_default().push(pid);
+        }
+    }
+    let self_pid = std::process::id();
+    let mut visited = HashSet::from([root_pid]);
+    let mut stack = vec![root_pid];
+    let mut descendants = Vec::new();
+    while let Some(parent) = stack.pop() {
+        if let Some(children) = children_by_ppid.get(&parent) {
+            for &child_pid in children {
+                if child_pid > 1 && child_pid != self_pid && visited.insert(child_pid) {
+                    descendants.push(child_pid);
+                    stack.push(child_pid);
+                }
+            }
+        }
+    }
+    descendants
+}
+
+fn handle_sync_clock<W: Write>(request_id: u64, unix_ms: u64, writer: &mut W) -> io::Result<()> {
+    if unix_ms == 0 {
+        return write_and_flush(
+            writer,
+            &Frame::new(
+                request_id,
+                Payload::Error {
+                    code: "clock_sync_failed".to_owned(),
+                    message: "unix_ms must be greater than zero".to_owned(),
+                },
+            ),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let ts = nix::sys::time::TimeSpec::from_duration(Duration::from_millis(unix_ms));
+        match nix::time::clock_settime(nix::time::ClockId::CLOCK_REALTIME, ts) {
+            Ok(()) => write_and_flush(writer, &Frame::new(request_id, Payload::ClockSynced)),
+            Err(err) => write_and_flush(
+                writer,
+                &Frame::new(
+                    request_id,
+                    Payload::Error {
+                        code: "clock_sync_failed".to_owned(),
+                        message: format!("clock_settime(CLOCK_REALTIME) failed: {err}"),
+                    },
+                ),
+            ),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        write_and_flush(writer, &Frame::new(request_id, Payload::ClockSynced))
+    }
+}
+
 fn kill_and_reap(child: &mut Child) {
+    #[cfg(target_os = "linux")]
+    let descendants = collect_linux_descendants(child.id());
     let _ = child.kill();
+    #[cfg(target_os = "linux")]
+    for pid in descendants {
+        if let Ok(raw_pid) = i32::try_from(pid) {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(raw_pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
     let _ = child.wait();
 }
 
@@ -1548,5 +1755,95 @@ mod tests {
             .serve_connection(&mut truncated, &mut out)
             .expect_err("truncated header must fail");
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn sync_clock_proc_stat_parser_and_interactive_eof_disconnect_teardown() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::thread;
+
+        // 1) SyncClock rejects zero and handles positive unix_ms without invalid_request.
+        let zero_resp = serve_frames(
+            &GuestAgent::default(),
+            &Frame::new(90, Payload::SyncClock { unix_ms: 0 }),
+        );
+        assert!(matches!(
+            &zero_resp[0].payload,
+            Payload::Error { code, .. } if code == "clock_sync_failed"
+        ));
+        let ok_or_eperm = serve_frames(
+            &GuestAgent::default(),
+            &Frame::new(
+                91,
+                Payload::SyncClock {
+                    unix_ms: 1_700_000_000_000,
+                },
+            ),
+        );
+        match &ok_or_eperm[0].payload {
+            Payload::ClockSynced => {}
+            Payload::Error { code, .. } if code == "clock_sync_failed" => {}
+            other => panic!("unexpected SyncClock response: {other:?}"),
+        }
+
+        // 2) `/proc/<pid>/stat` parser handles comm names with spaces & nested parentheses.
+        assert_eq!(
+            super::parse_proc_stat_state_and_ppid("42 (weird (proc) name) Z 1 42 42 0"),
+            Some(('Z', 1))
+        );
+        assert_eq!(
+            super::parse_proc_stat_state_and_ppid("99 (sleep) S 50 99 99 0"),
+            Some(('S', 50))
+        );
+
+        // 3) InteractiveEof closes stdin WITHOUT disabling subsequent disconnect teardown
+        //    for commands that ignore stdin EOF (e.g., `sleep 10`).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp");
+        let addr = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("accept");
+            let reader = sock.try_clone().expect("clone");
+            let mut writer = sock;
+            GuestAgent::default()
+                .serve_stream(reader, &mut writer)
+                .expect("serve interactive");
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        write_frame(
+            &mut client,
+            &Frame::new(
+                92,
+                Payload::InteractiveStart {
+                    program: "/bin/sleep".to_owned(),
+                    args: vec!["10".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                },
+            ),
+        )
+        .expect("start");
+        client.flush().expect("flush");
+        assert_eq!(
+            read_frame(&mut client).expect("accepted").payload,
+            Payload::Accepted
+        );
+        write_frame(&mut client, &Frame::new(92, Payload::InteractiveEof)).expect("eof");
+        client.flush().expect("flush");
+        thread::sleep(Duration::from_millis(50));
+        // Now close the transport write side: guest agent must detect disconnect and kill `sleep 10`.
+        let started = Instant::now();
+        let _ = client.shutdown(Shutdown::Both);
+        drop(client);
+        server
+            .join()
+            .expect("server joins promptly after disconnect");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "sleep 10 must be terminated promptly on transport disconnect even after InteractiveEof"
+        );
     }
 }

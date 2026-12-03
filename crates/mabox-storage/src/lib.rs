@@ -3211,7 +3211,16 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
                 serde_json::from_slice(&bytes).map_err(StorageError::Json)
             });
             let _ = fs::remove_file(temporary);
-            manifests.push(result?);
+            match result {
+                Ok(manifest) => manifests.push(manifest),
+                Err(StorageError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(
+                    StorageError::ObjectNotFound(_)
+                    | StorageError::BlobNotFound(_)
+                    | StorageError::ManifestNotFound { .. },
+                ) => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(manifests)
     }
@@ -3225,7 +3234,16 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
                 serde_json::from_slice(&bytes).map_err(StorageError::Json)
             });
             let _ = fs::remove_file(temporary);
-            manifests.push(result?);
+            match result {
+                Ok(manifest) => manifests.push(manifest),
+                Err(StorageError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(
+                    StorageError::ObjectNotFound(_)
+                    | StorageError::BlobNotFound(_)
+                    | StorageError::ManifestNotFound { .. },
+                ) => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(manifests)
     }
@@ -6182,9 +6200,13 @@ impl LayerStore {
             }
         }
         for path in self.pin_paths()? {
+            let raw = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(StorageError::Io(error)),
+            };
             let pins: BTreeSet<Digest> =
-                serde_json::from_slice(&fs::read(path).map_err(StorageError::Io)?)
-                    .map_err(StorageError::Json)?;
+                serde_json::from_slice(&raw).map_err(StorageError::Json)?;
             for digest in pins {
                 *refs.blobs.entry(digest).or_default() += 1;
             }
@@ -6236,7 +6258,10 @@ impl LayerStore {
         }
         self.clean_cache()?;
         self.clean_lazy_cache(&refs, cutoff)?;
-        self.gc_remote_unlocked(&mut report)?;
+        // Deliberately do NOT invoke `gc_remote_unlocked()` during per-node local GC:
+        // running unguarded remote bucket deletion from every worker deletes live
+        // in-flight blobs uploaded by peer workers and poisons `known_remote` caches.
+        // Remote bucket GC is strictly opt-in via explicit single-leader `gc_remote()`.
         Ok(report)
     }
 
@@ -6276,15 +6301,18 @@ impl LayerStore {
         }
         // Keep local references until the remote commit has been observed.
         for path in self.manifest_paths()?.into_iter().chain(self.pin_paths()?) {
+            let raw = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(StorageError::Io(error)),
+            };
             if path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("pins")) {
                 let pins: BTreeSet<Digest> =
-                    serde_json::from_slice(&fs::read(&path).map_err(StorageError::Io)?)
-                        .map_err(StorageError::Json)?;
+                    serde_json::from_slice(&raw).map_err(StorageError::Json)?;
                 live.extend(pins);
             } else {
                 let manifest: CheckpointManifest =
-                    serde_json::from_slice(&fs::read(&path).map_err(StorageError::Io)?)
-                        .map_err(StorageError::Json)?;
+                    serde_json::from_slice(&raw).map_err(StorageError::Json)?;
                 live.extend(manifest_digests(&manifest));
             }
         }
@@ -6441,18 +6469,15 @@ impl LayerStore {
         let mut entries = cache_entries(&directory)?;
         let mut total = entries.iter().map(|entry| entry.bytes).sum::<u64>();
         if total > capacity {
-            let pinned = if !demote_to_warm && self.remote.is_some() {
-                Some(self.load_pinned_digests()?)
-            } else {
-                None
-            };
+            let pinned = self.load_pinned_digests()?;
+            let in_flight_cutoff = SystemTime::now()
+                .checked_sub(Duration::from_secs(5))
+                .unwrap_or(UNIX_EPOCH);
             let is_protected = |digest: &Digest| protected.contains(&digest);
             entries.sort_by_key(|entry| {
                 (
                     is_protected(&entry.digest),
-                    pinned
-                        .as_ref()
-                        .is_some_and(|pins| pins.contains(&entry.digest)),
+                    pinned.contains(&entry.digest),
                     entry.modified,
                 )
             });
@@ -6474,9 +6499,11 @@ impl LayerStore {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(StorageError::Io(error)),
                 }
-                if let Some(pinned) = &pinned
+                if !demote_to_warm
+                    && self.remote.is_some()
                     && !is_protected(&entry.digest)
                     && !pinned.contains(&entry.digest)
+                    && entry.modified <= in_flight_cutoff
                     && !self.cache_path(CacheTier::Hot, &entry.digest).is_file()
                 {
                     self.invalidate_verified(&entry.digest);
@@ -12307,5 +12334,58 @@ mod tests {
             "snapshot_path must remain readable on immutable CAS after opening large memory view"
         );
         store.unpin_owner("sb-clone").expect("unpin");
+    }
+
+    #[test]
+    fn local_gc_does_not_delete_remote_blobs_and_clone_shares_lazy_cache() {
+        let dir = TestDirectory::new("local-gc-remote-safe");
+        let local_root = dir.path.join("local");
+        let remote_root = dir.path.join("remote");
+        let remote_reader = FilesystemObjectStore::new(&remote_root);
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(&remote_root),
+        ));
+        let store = LayerStore::with_backend(
+            &local_root,
+            LayerStoreConfig {
+                hot_cache_capacity_bytes: 16 * 1024 * 1024,
+                warm_cache_capacity_bytes: 64 * 1024 * 1024,
+                gc_grace: Duration::from_secs(0),
+            },
+            Arc::clone(&backend),
+        );
+
+        // Publish a blob into remote store with no local manifest.
+        let foreign_blob = store.put_bytes(b"other-node-checkpoint-data").expect("put");
+        // Verify blob exists in remote store.
+        let remote_keys_before = remote_reader.list("blobs/").expect("list remote before");
+        assert!(
+            !remote_keys_before.is_empty(),
+            "blob must be published to remote store"
+        );
+
+        // Local `gc()` must NEVER delete remote objects (remote GC requires explicit `gc_remote()`).
+        let _report = store
+            .gc(SystemTime::now() + Duration::from_secs(60))
+            .expect("local gc");
+        let remote_keys_after = remote_reader.list("blobs/").expect("list remote after");
+        assert_eq!(
+            remote_keys_after, remote_keys_before,
+            "local worker gc() must never sweep shared multi-node remote blobs"
+        );
+
+        // Cloning `LayerStore` (used across 64 worker shards) shares `verified_cache`,
+        // `lazy_memory_cache`, and the remote `ArtifactBackend`.
+        let cloned = store.clone();
+        assert!(Arc::ptr_eq(&store.verified_cache, &cloned.verified_cache));
+        assert!(Arc::ptr_eq(
+            &store.lazy_memory_cache,
+            &cloned.lazy_memory_cache
+        ));
+        assert!(Arc::ptr_eq(
+            store.remote.as_ref().expect("remote"),
+            cloned.remote.as_ref().expect("remote"),
+        ));
+        let _ = foreign_blob;
     }
 }

@@ -366,6 +366,7 @@ fn build_control_backend_runtime(
     explicit_capacity_cpu: Option<u32>,
     explicit_capacity_memory_mib: Option<u64>,
     emit_banner: bool,
+    shared_storage: Option<mabox_storage::LayerStore>,
 ) -> Result<
     (
         ManagedRuntime,
@@ -415,7 +416,13 @@ fn build_control_backend_runtime(
                     profiles.list().len()
                 );
             }
-            let runtime = ManagedRuntime::Firecracker(Box::new(runtime_from_env(config)?));
+            let runtime = if let Some(storage) = shared_storage {
+                ManagedRuntime::Firecracker(Box::new(FirecrackerRuntime::new_with_shared_storage(
+                    config, storage,
+                )))
+            } else {
+                ManagedRuntime::Firecracker(Box::new(runtime_from_env(config)?))
+            };
             Ok((runtime, profiles, overcommit, None))
         }
         RuntimeBackendKind::AppleVz => {
@@ -639,8 +646,12 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         explicit_capacity_cpu,
         explicit_capacity_memory_mib,
         true,
+        None,
     )?;
     let _ = first_runtime.cleanup_orphans()?;
+    // Share ONE initialized LayerStore (and its single GcsObjectStore Tokio runtime,
+    // `known_remote`, `verified_cache`, and `lazy_memory_cache`) across all worker shards.
+    let shared_storage = first_runtime.shared_storage();
 
     let default_shards = if backend_kind == RuntimeBackendKind::InMemory {
         1
@@ -676,6 +687,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             explicit_capacity_cpu,
             explicit_capacity_memory_mib,
             false,
+            shared_storage.clone(),
         )?;
         shard_vec.push(Arc::new(tokio::sync::Mutex::new(LoopbackNode::new(
             mabox_node::NodeAgent::new(rt),
@@ -915,7 +927,7 @@ fn advertised_node_capacity(
     let effective_mem = explicit_memory_mib.map_or(host_mem, |total| {
         Some(HostMemoryInfo {
             total_mib: total,
-            available_mib: host_mem.map_or(total, |m| m.available_mib.min(total)),
+            available_mib: total,
         })
     });
     let (computed_cpu, computed_mem) = overcommit
@@ -1966,8 +1978,9 @@ fn runtime_from_env(
     let backend = env::var("MABOX_STORAGE_BACKEND").unwrap_or_else(|_| "local".to_owned());
     let endpoint = env::var("MABOX_OBJECT_STORE_ENDPOINT").ok();
     let provider = env::var("MABOX_OBJECT_STORE_PROVIDER").ok();
-    let cloud_only =
-        env::var("MABOX_CLOUD_ONLY").is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+    let cloud_only = env::var("MABOX_CLOUD_ONLY")
+        .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+        || env::var("MABOX_PROFILE").is_ok_and(|value| value.eq_ignore_ascii_case("cloud"));
     validate_storage_config(
         cloud_only,
         &backend,
@@ -2018,8 +2031,9 @@ fn validated_spec(
     profiles: &ProfileCatalog,
 ) -> Result<SandboxSpec, String> {
     let spec = request.spec.to_spec().map_err(|error| error.to_string())?;
-    let cloud_only =
-        env::var("MABOX_CLOUD_ONLY").is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+    let cloud_only = env::var("MABOX_CLOUD_ONLY")
+        .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+        || env::var("MABOX_PROFILE").is_ok_and(|value| value.eq_ignore_ascii_case("cloud"));
     let profile_rootfs = request
         .spec
         .policy

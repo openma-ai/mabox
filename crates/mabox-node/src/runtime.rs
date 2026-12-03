@@ -642,6 +642,19 @@ impl ManagedRuntime {
         }
     }
 
+    /// Returns a cloned handle to the shared local CAS [`mabox_storage::LayerStore`]
+    /// when backed by Firecracker, enabling all worker shards to share one store,
+    /// one GCS client runtime, and one `lazy_memory_cache`.
+    #[must_use]
+    pub fn shared_storage(&self) -> Option<mabox_storage::LayerStore> {
+        match self {
+            Self::Firecracker(runtime) => Some(runtime.storage().clone()),
+            Self::AppleVz(runtime) => Some(runtime.storage().clone()),
+            Self::LinuxNamespace(runtime) => Some(runtime.storage().clone()),
+            Self::Wsl(_) | Self::Container(_) | Self::InMemory(_) => None,
+        }
+    }
+
     /// Runs local storage GC when backed by a CAS layer store.
     ///
     /// # Errors
@@ -911,6 +924,36 @@ impl RuntimeControl for ManagedRuntime {
                 .map_err(ManagedRuntimeError::Container),
             Self::InMemory(runtime) => runtime
                 .restore_from_with_policy(id, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::InMemory),
+        }
+    }
+
+    fn restore_from_with_spec_and_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::LinuxNamespace(runtime) => runtime
+                .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            Self::Wsl(runtime) => runtime
+                .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::Wsl),
+            Self::Container(runtime) => runtime
+                .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::Container),
+            Self::InMemory(runtime) => runtime
+                .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::InMemory),
         }
     }

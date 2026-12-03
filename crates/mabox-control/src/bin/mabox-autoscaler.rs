@@ -69,11 +69,12 @@ fn trigger_rebalance(
     endpoint: &HttpEndpoint,
     token: Option<&str>,
     max_host_memory_used_pct: u8,
+    max_host_cpu_used_pct: u8,
     evacuate_overcommitted: bool,
     dry_run: bool,
 ) -> Result<RebalanceExecutionReport, String> {
     let payload = format!(
-        "{{\"dry_run\":{dry_run},\"max_host_memory_used_pct\":{max_host_memory_used_pct},\"evacuate_overcommitted\":{evacuate_overcommitted}}}"
+        "{{\"dry_run\":{dry_run},\"max_host_memory_used_pct\":{max_host_memory_used_pct},\"max_host_cpu_used_pct\":{max_host_cpu_used_pct},\"evacuate_overcommitted\":{evacuate_overcommitted}}}"
     );
     let (status, body) = http_client::request(
         endpoint,
@@ -188,6 +189,7 @@ fn run_reconcile_cycle(
             &cfg.endpoint,
             cfg.api_token.as_deref(),
             cfg.policy.max_host_memory_used_pct,
+            cfg.policy.max_host_cpu_used_pct,
             cfg.policy.should_evacuate_overcommitted(),
             cfg.dry_run,
         ) {

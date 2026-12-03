@@ -209,6 +209,7 @@ pub(crate) async fn op_heartbeat(
     let physical_cpu = i64::from(metrics.physical_cpu);
     let physical_mem = u64_to_i64(metrics.physical_memory_mib, "node.physical_memory_mib")?;
     let host_mem_pct = i16::from(metrics.host_memory_used_pct);
+    let host_cpu_pct = i16::from(metrics.host_cpu_used_pct);
     let preempting = metrics.preempting;
     let pool = crate::normalize_pool_id(&metrics.pool);
     let active_ingress = Json(&metrics.active_ingress_sandboxes);
@@ -219,8 +220,8 @@ pub(crate) async fn op_heartbeat(
                  INSERT INTO mabox_nodes (\
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
-                     host_memory_used_pct, preempting, pool, active_ingress_sandboxes, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nextval('mabox_order_seq')) \
+                     host_memory_used_pct, host_cpu_used_pct, preempting, pool, active_ingress_sandboxes, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -228,6 +229,7 @@ pub(crate) async fn op_heartbeat(
                      physical_cpu = EXCLUDED.physical_cpu, \
                      physical_memory_mib = EXCLUDED.physical_memory_mib, \
                      host_memory_used_pct = EXCLUDED.host_memory_used_pct, \
+                     host_cpu_used_pct = EXCLUDED.host_cpu_used_pct, \
                      preempting = EXCLUDED.preempting, \
                      pool = EXCLUDED.pool, \
                      active_ingress_sandboxes = EXCLUDED.active_ingress_sandboxes \
@@ -248,6 +250,7 @@ pub(crate) async fn op_heartbeat(
                 &physical_cpu,
                 &physical_mem,
                 &host_mem_pct,
+                &host_cpu_pct,
                 &preempting,
                 &pool,
                 &active_ingress,

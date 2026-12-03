@@ -124,6 +124,10 @@ spec:
               value: "true"
             - name: MABOX_AUTOSCALER_ENABLE_REBALANCE
               value: "true"
+            - name: MABOX_AUTOSCALER_MAX_HOST_MEMORY_USED_PCT
+              value: "80"
+            - name: MABOX_AUTOSCALER_MAX_HOST_CPU_USED_PCT
+              value: "80"
             - name: MABOX_AUTOSCALER_ENABLE_DEFRAG
               value: "true"
             - name: MABOX_GCE_PROJECT

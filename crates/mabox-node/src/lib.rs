@@ -979,8 +979,79 @@ pub fn detect_host_memory() -> Option<HostMemoryInfo> {
         .and_then(|contents| parse_meminfo(&contents))
 }
 
+/// Cumulative Linux `/proc/stat` aggregate CPU jiffy counters used to compute
+/// real-time host CPU utilization between consecutive heartbeats.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostCpuSample {
+    /// Sum of `user + nice + system + idle + iowait + irq + softirq + steal`
+    /// ticks (`guest`/`guest_nice` are already accounted for inside `user`/`nice`).
+    pub total_ticks: u64,
+    /// Sum of `idle + iowait` ticks.
+    pub idle_ticks: u64,
+}
+
+impl HostCpuSample {
+    /// Computes aggregate host physical CPU utilization (`0..=100`) between
+    /// `previous` and `self`, returning `None` when no ticks have elapsed.
+    #[must_use]
+    pub fn used_pct_since(self, previous: Self) -> Option<u8> {
+        let delta_total = self.total_ticks.saturating_sub(previous.total_ticks);
+        if delta_total == 0 {
+            return None;
+        }
+        let delta_idle = self
+            .idle_ticks
+            .saturating_sub(previous.idle_ticks)
+            .min(delta_total);
+        let delta_busy = delta_total.saturating_sub(delta_idle);
+        let pct = (u128::from(delta_busy).saturating_mul(100)) / u128::from(delta_total);
+        Some(u8::try_from(pct.min(100)).unwrap_or(100))
+    }
+}
+
+/// Parses the aggregate `cpu ...` line from Linux `/proc/stat`.
+#[must_use]
+pub fn parse_proc_stat_cpu(proc_stat: &str) -> Option<HostCpuSample> {
+    for line in proc_stat.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("cpu") {
+            continue;
+        }
+        // Standard `/proc/stat` columns: user nice system idle [iowait irq softirq steal]
+        // (`guest` and `guest_nice` at columns 8..9 are already included in `user`/`nice`).
+        let mut cols = [0_u64; 8];
+        let mut count = 0_usize;
+        for (slot, raw) in cols.iter_mut().zip(fields) {
+            *slot = raw.parse::<u64>().ok()?;
+            count += 1;
+        }
+        if count < 4 {
+            return None;
+        }
+        let total_ticks = cols[..count]
+            .iter()
+            .copied()
+            .fold(0_u64, u64::saturating_add);
+        let idle_ticks = cols[3].saturating_add(if count >= 5 { cols[4] } else { 0 });
+        return Some(HostCpuSample {
+            total_ticks,
+            idle_ticks,
+        });
+    }
+    None
+}
+
+/// Reads current host CPU jiffy counters from `/proc/stat` (returns `None` on
+/// non-Linux hosts or when `/proc/stat` is unreadable).
+#[must_use]
+pub fn detect_host_cpu_sample() -> Option<HostCpuSample> {
+    fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|contents| parse_proc_stat_cpu(&contents))
+}
+
 /// Safe CPU and memory oversubscription (overcommit) configuration paired with
-/// physical host RAM pressure guardrails and progressive `virtio-balloon` reclaim.
+/// physical host RAM/CPU pressure guardrails and progressive `virtio-balloon` reclaim.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OvercommitConfig {
     /// CPU oversubscription multiplier applied to physical cores (`>= 1.0`).
@@ -992,6 +1063,9 @@ pub struct OvercommitConfig {
     /// Hard physical RAM utilization watermark (`1..=99`, `0` disables) above
     /// which new launches/restores fail closed and heartbeats soft-cordon to `0`.
     pub max_host_memory_utilization_pct: u8,
+    /// Optional hard physical CPU utilization watermark (`1..=99`, `0` disables)
+    /// above which heartbeats locally soft-cordon capacity to `(0, 0)`.
+    pub max_host_cpu_utilization_pct: u8,
     /// Soft physical RAM utilization watermark (`1..=99`, `0` disables) at which
     /// active microVMs with `virtio-balloon` inflate to return idle pages.
     pub balloon_reclaim_threshold_pct: u8,
@@ -1008,6 +1082,7 @@ impl Default for OvercommitConfig {
             memory_ratio: 1.0,
             host_memory_reserve_mib: 512,
             max_host_memory_utilization_pct: 0,
+            max_host_cpu_utilization_pct: 0,
             balloon_reclaim_threshold_pct: 0,
             max_allocated_cpu: 0,
             max_allocated_memory_mib: 0,
@@ -1021,6 +1096,14 @@ impl OvercommitConfig {
     pub fn is_under_hard_memory_pressure(&self, host_mem: HostMemoryInfo) -> bool {
         self.max_host_memory_utilization_pct > 0
             && host_mem.used_pct() >= self.max_host_memory_utilization_pct
+    }
+
+    /// Returns whether live host physical CPU utilization has crossed the optional
+    /// hard node-local CPU cordon watermark.
+    #[must_use]
+    pub const fn is_under_hard_cpu_pressure(&self, host_cpu_used_pct: u8) -> bool {
+        self.max_host_cpu_utilization_pct > 0
+            && host_cpu_used_pct >= self.max_host_cpu_utilization_pct
     }
 
     /// Returns whether host physical memory has crossed the soft balloon-reclaim watermark.
@@ -6639,5 +6722,27 @@ mod tests {
         assert!(!super::should_use_shared_local_memory_file(
             true, &manifest, true
         ));
+    }
+
+    #[test]
+    fn proc_stat_cpu_parser_computes_utilization_without_double_counting_guest_ticks() {
+        let t0 = "\
+cpu  1000 100 500 8000 400 0 0 0 900 50
+cpu0 500 50 250 4000 200 0 0 0 450 25
+";
+        let t1 = "\
+cpu  1600 100 700 8150 450 0 0 0 1400 50
+cpu0 800 50 350 4075 225 0 0 0 700 25
+";
+        let s0 = super::parse_proc_stat_cpu(t0).expect("parse t0");
+        let s1 = super::parse_proc_stat_cpu(t1).expect("parse t1");
+        assert_eq!(s0.total_ticks, 10_000);
+        assert_eq!(s0.idle_ticks, 8_400);
+        assert_eq!(s1.total_ticks, 11_000);
+        assert_eq!(s1.idle_ticks, 8_600);
+        // Delta total = 1000, delta idle+iowait = 200 -> 80% busy (ignoring guest columns 8..9).
+        assert_eq!(s1.used_pct_since(s0), Some(80));
+        assert_eq!(s0.used_pct_since(s0), None);
+        assert_eq!(super::parse_proc_stat_cpu("intr 123\n"), None);
     }
 }

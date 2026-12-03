@@ -1715,6 +1715,7 @@ pub trait ControlStore {
         if metrics.physical_cpu == 0
             && metrics.physical_memory_mib == 0
             && metrics.host_memory_used_pct == 0
+            && metrics.host_cpu_used_pct == 0
             && !metrics.preempting
             && is_default_pool_id(&metrics.pool)
             && metrics.active_ingress_sandboxes.is_empty()
@@ -2490,6 +2491,7 @@ impl ControlStore for MemoryStore {
             existing.physical_cpu = metrics.physical_cpu;
             existing.physical_memory_mib = metrics.physical_memory_mib;
             existing.host_memory_used_pct = metrics.host_memory_used_pct;
+            existing.host_cpu_used_pct = metrics.host_cpu_used_pct;
             existing.preempting = metrics.preempting;
             existing.pool = pool;
             existing.active_ingress_sandboxes = metrics.active_ingress_sandboxes;
@@ -2503,6 +2505,7 @@ impl ControlStore for MemoryStore {
                 physical_cpu: metrics.physical_cpu,
                 physical_memory_mib: metrics.physical_memory_mib,
                 host_memory_used_pct: metrics.host_memory_used_pct,
+                host_cpu_used_pct: metrics.host_cpu_used_pct,
                 preempting: metrics.preempting,
                 pool,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
@@ -2708,6 +2711,9 @@ pub struct NodeHeartbeatMetrics {
     /// Live host physical memory utilization percentage (`0..=100`, `0` = unreported).
     #[serde(default)]
     pub host_memory_used_pct: u8,
+    /// Live host physical CPU utilization percentage (`0..=100`, `0` = unreported).
+    #[serde(default)]
+    pub host_cpu_used_pct: u8,
     /// Whether the cloud host received a preemption/termination notice (e.g. GCP Spot metadata).
     #[serde(default)]
     pub preempting: bool,
@@ -2727,6 +2733,7 @@ impl Default for NodeHeartbeatMetrics {
             physical_cpu: 0,
             physical_memory_mib: 0,
             host_memory_used_pct: 0,
+            host_cpu_used_pct: 0,
             preempting: false,
             pool: default_pool_id(),
             active_ingress_sandboxes: Vec::new(),
@@ -2746,6 +2753,8 @@ pub struct PersistedNode {
     pub physical_memory_mib: u64,
     #[serde(default)]
     pub host_memory_used_pct: u8,
+    #[serde(default)]
+    pub host_cpu_used_pct: u8,
     #[serde(default)]
     pub preempting: bool,
     #[serde(default = "default_pool_id")]
@@ -2800,6 +2809,9 @@ pub struct NodeCapacityView {
     /// Live host physical RAM usage percentage (`0..=100`, `0` when unreported).
     #[serde(default)]
     pub host_memory_used_pct: u8,
+    /// Live host physical CPU usage percentage (`0..=100`, `0` when unreported).
+    #[serde(default)]
+    pub host_cpu_used_pct: u8,
     /// True when the host reported an imminent Spot/cloud preemption notice.
     #[serde(default)]
     pub preempting: bool,
@@ -2906,6 +2918,7 @@ impl ControlState {
                     physical_cpu,
                     physical_memory_mib,
                     host_memory_used_pct: node.host_memory_used_pct,
+                    host_cpu_used_pct: node.host_cpu_used_pct,
                     preempting: node.preempting,
                     active_ingress_count: node.active_ingress_sandboxes.len(),
                     allocated_cpu,
@@ -2964,6 +2977,7 @@ impl ControlState {
                 left_comfort
                     .cmp(&right_comfort)
                     .then_with(|| right.host_memory_used_pct.cmp(&left.host_memory_used_pct))
+                    .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
                     .then_with(|| left.available_memory_mib.cmp(&right.available_memory_mib))
                     .then_with(|| left.available_cpu.cmp(&right.available_cpu))
                     .then_with(|| right.id.cmp(&left.id))
@@ -2986,11 +3000,12 @@ impl ControlState {
                                 })
                                 .then_with(|| right.available_cpu.cmp(&left.available_cpu))
                         } else {
-                            // Inside mild overcommit sponge zone: prefer lower host RAM pressure
-                            // and more remaining sponge headroom so bursts spread safely.
+                            // Inside mild overcommit sponge zone: prefer lower host RAM/CPU
+                            // pressure and more remaining sponge headroom so bursts spread safely.
                             right
                                 .host_memory_used_pct
                                 .cmp(&left.host_memory_used_pct)
+                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
                                 .then_with(|| {
                                     left.available_memory_mib.cmp(&right.available_memory_mib)
                                 })
@@ -3001,10 +3016,11 @@ impl ControlState {
             }),
             SchedulerStrategy::DensePack => candidates.max_by(|left, right| {
                 // High-density policy: pack active nodes all the way to their worker-advertised
-                // safe overcommit ceiling (ignoring the 1:1 physical boundary while live host RAM
-                // pressure stays below 75%) so empty nodes remain idle for fast scale-down.
-                let left_cool = left.host_memory_used_pct < 75;
-                let right_cool = right.host_memory_used_pct < 75;
+                // safe overcommit ceiling (e.g. 6x-8x for autonomous agents) while live host RAM
+                // and CPU stay below 75%, immediately steering new placements onto cooler peers
+                // whenever either physical resource heats up.
+                let left_cool = left.host_memory_used_pct < 75 && left.host_cpu_used_pct < 75;
+                let right_cool = right.host_memory_used_pct < 75 && right.host_cpu_used_pct < 75;
                 let left_active = left.active_sandboxes > 0;
                 let right_active = right.active_sandboxes > 0;
                 left_cool
@@ -3012,6 +3028,7 @@ impl ControlState {
                     .then_with(|| left_active.cmp(&right_active))
                     .then_with(|| right.available_memory_mib.cmp(&left.available_memory_mib))
                     .then_with(|| right.available_cpu.cmp(&left.available_cpu))
+                    .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
                     .then_with(|| right.host_memory_used_pct.cmp(&left.host_memory_used_pct))
                     .then_with(|| right.id.cmp(&left.id))
             }),
@@ -3285,6 +3302,11 @@ impl ControlState {
             {
                 return Some(RebalanceReason::HostMemoryPressure);
             }
+            if config.max_host_cpu_used_pct > 0
+                && node.host_cpu_used_pct >= config.max_host_cpu_used_pct
+            {
+                return Some(RebalanceReason::HostCpuPressure);
+            }
             if config.evacuate_overcommitted && node.overcommitted {
                 return Some(RebalanceReason::Overcommitted);
             }
@@ -3298,7 +3320,8 @@ impl ControlState {
                 let priority = match reason {
                     RebalanceReason::Preempting => 0,
                     RebalanceReason::HostMemoryPressure => 1,
-                    RebalanceReason::Overcommitted => 2,
+                    RebalanceReason::HostCpuPressure => 2,
+                    RebalanceReason::Overcommitted => 3,
                 };
                 Some((priority, reason, node.id.clone()))
             })
@@ -3367,7 +3390,7 @@ impl ControlState {
                             break;
                         }
                     }
-                    RebalanceReason::HostMemoryPressure => {
+                    RebalanceReason::HostMemoryPressure | RebalanceReason::HostCpuPressure => {
                         if shed_on_source > 0
                             && source_sim.allocated_cpu <= source_sim.physical_cpu
                             && source_sim.allocated_memory_mib <= source_sim.physical_memory_mib
@@ -3399,6 +3422,8 @@ impl ControlState {
                             && !candidate.preempting
                             && (config.max_host_memory_used_pct == 0
                                 || candidate.host_memory_used_pct < config.max_host_memory_used_pct)
+                            && (config.max_host_cpu_used_pct == 0
+                                || candidate.host_cpu_used_pct < config.max_host_cpu_used_pct)
                             && candidate.available_cpu >= need_cpu
                             && candidate.available_memory_mib >= need_mem
                             && fits_policy_bound
@@ -3430,6 +3455,7 @@ impl ControlState {
                         right
                             .host_memory_used_pct
                             .cmp(&left.host_memory_used_pct)
+                            .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
                             .then_with(|| left_headroom_mem.cmp(&right_headroom_mem))
                             .then_with(|| left_headroom_cpu.cmp(&right_headroom_cpu))
                             .then_with(|| right.id.cmp(&left.id))
@@ -3941,6 +3967,8 @@ impl Default for DefragConfig {
 pub enum RebalanceReason {
     Overcommitted,
     HostMemoryPressure,
+    /// Node reported live host physical CPU utilization at or above `max_host_cpu_used_pct`.
+    HostCpuPressure,
     Preempting,
 }
 
@@ -3950,9 +3978,14 @@ impl RebalanceReason {
         match self {
             Self::Overcommitted => "overcommitted",
             Self::HostMemoryPressure => "host_memory_pressure",
+            Self::HostCpuPressure => "host_cpu_pressure",
             Self::Preempting => "preempting",
         }
     }
+}
+
+const fn default_max_host_cpu_used_pct() -> u8 {
+    80
 }
 
 /// Configuration for smooth idle-first overflow evacuation and preemption draining.
@@ -3960,6 +3993,9 @@ impl RebalanceReason {
 pub struct RebalanceConfig {
     /// Host physical memory watermark (`0..=100`, `0` disables pressure-triggered shedding).
     pub max_host_memory_used_pct: u8,
+    /// Host physical CPU watermark (`0..=100`, `0` disables CPU-pressure-triggered shedding).
+    #[serde(default = "default_max_host_cpu_used_pct")]
+    pub max_host_cpu_used_pct: u8,
     /// Maximum migrations to advance/initiate in one rebalance step.
     pub max_migrations: usize,
     /// Maximum node heartbeat age in milliseconds (`0` disables staleness filtering).
@@ -3974,7 +4010,7 @@ pub struct RebalanceConfig {
     pub allow_busy_on_preempting: bool,
     /// When `true` (default, mild-sponge mode), evacuate sandboxes whenever nominal
     /// allocation exceeds 1:1 physical capacity. When `false` (high-density mode),
-    /// only evacuate nodes on real host physical RAM pressure or Spot preemption.
+    /// only evacuate nodes on real host physical RAM/CPU pressure or Spot preemption.
     #[serde(default = "default_true")]
     pub evacuate_overcommitted: bool,
 }
@@ -3983,6 +4019,7 @@ impl Default for RebalanceConfig {
     fn default() -> Self {
         Self {
             max_host_memory_used_pct: 80,
+            max_host_cpu_used_pct: 80,
             max_migrations: 8,
             max_heartbeat_age_ms: 60_000,
             now_unix_ms: 0,
@@ -4604,6 +4641,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 existing.physical_cpu = metrics.physical_cpu;
                 existing.physical_memory_mib = metrics.physical_memory_mib;
                 existing.host_memory_used_pct = metrics.host_memory_used_pct;
+                existing.host_cpu_used_pct = metrics.host_cpu_used_pct;
                 existing.preempting = metrics.preempting;
                 existing.pool.clone_from(&pool);
                 existing
@@ -4618,6 +4656,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     physical_cpu: metrics.physical_cpu,
                     physical_memory_mib: metrics.physical_memory_mib,
                     host_memory_used_pct: metrics.host_memory_used_pct,
+                    host_cpu_used_pct: metrics.host_cpu_used_pct,
                     preempting: metrics.preempting,
                     pool: pool.clone(),
                     active_ingress_sandboxes: metrics.active_ingress_sandboxes.clone(),
@@ -8585,5 +8624,41 @@ mod tests {
             RebalanceReason::HostMemoryPressure
         );
         assert_eq!(pressure_plans[0].migration.target_node, "node-b");
+
+        // Now cool RAM back down (30%) but spike physical CPU to 84% (>= 80%):
+        // DensePack must steer new placements to cool node-b, and high-density rebalance must
+        // shed idle sandboxes with HostCpuPressure!
+        control
+            .heartbeat_with_metrics(
+                NodeId::new("node-a").expect("node-a"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 32,
+                    capacity_memory_mib: 40_960,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    host_memory_used_pct: 30,
+                    host_cpu_used_pct: 84,
+                    preempting: false,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                2_800,
+            )
+            .expect("cpu pressure hb");
+        let state_cpu_hot = control.state().expect("state_cpu_hot");
+        let dense_avoid_hot = state_cpu_hot
+            .select_node_for_spec_with_strategy(
+                2,
+                4096,
+                2_900,
+                60_000,
+                SchedulerStrategy::DensePack,
+            )
+            .expect("dense_pack avoids hot cpu");
+        assert_eq!(dense_avoid_hot.id, "node-b");
+
+        let cpu_plans = state_cpu_hot.plan_rebalance(&hd_cfg);
+        assert_ne!(cpu_plans.len(), 0);
+        assert_eq!(cpu_plans[0].reason, RebalanceReason::HostCpuPressure);
+        assert_eq!(cpu_plans[0].migration.target_node, "node-b");
     }
 }

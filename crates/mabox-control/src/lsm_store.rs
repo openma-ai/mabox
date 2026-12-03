@@ -1466,6 +1466,7 @@ impl LsmStore {
                 physical_cpu: metrics.physical_cpu,
                 physical_memory_mib: metrics.physical_memory_mib,
                 host_memory_used_pct: metrics.host_memory_used_pct,
+                host_cpu_used_pct: metrics.host_cpu_used_pct,
                 preempting: metrics.preempting,
                 pool,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,

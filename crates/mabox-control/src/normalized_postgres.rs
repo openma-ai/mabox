@@ -114,6 +114,7 @@ CREATE UNLOGGED TABLE IF NOT EXISTS mabox_nodes (\
     physical_cpu BIGINT NOT NULL DEFAULT 0,\
     physical_memory_mib BIGINT NOT NULL DEFAULT 0,\
     host_memory_used_pct SMALLINT NOT NULL DEFAULT 0,\
+    host_cpu_used_pct SMALLINT NOT NULL DEFAULT 0,\
     preempting BOOLEAN NOT NULL DEFAULT FALSE,\
     pool TEXT NOT NULL DEFAULT 'default',\
     active_ingress_sandboxes JSONB NOT NULL DEFAULT '[]'::jsonb,\
@@ -122,6 +123,7 @@ CREATE UNLOGGED TABLE IF NOT EXISTS mabox_nodes (\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS physical_cpu BIGINT NOT NULL DEFAULT 0;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS physical_memory_mib BIGINT NOT NULL DEFAULT 0;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS host_memory_used_pct SMALLINT NOT NULL DEFAULT 0;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS host_cpu_used_pct SMALLINT NOT NULL DEFAULT 0;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS preempting BOOLEAN NOT NULL DEFAULT FALSE;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS pool TEXT NOT NULL DEFAULT 'default';\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS active_ingress_sandboxes JSONB NOT NULL DEFAULT '[]'::jsonb;\
@@ -2295,8 +2297,8 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     let nodes = query_all(
         tx,
         "SELECT node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib, \
-                physical_cpu, physical_memory_mib, host_memory_used_pct, preempting, \
-                pool, active_ingress_sandboxes \
+                physical_cpu, physical_memory_mib, host_memory_used_pct, host_cpu_used_pct, \
+                preempting, pool, active_ingress_sandboxes \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -2735,6 +2737,7 @@ async fn apply_node_delta(
         let physical_cpu = i64::from(node.physical_cpu);
         let physical_memory = u64_to_i64(node.physical_memory_mib, "node.physical_memory_mib")?;
         let host_mem_pct = i16::from(node.host_memory_used_pct);
+        let host_cpu_pct = i16::from(node.host_cpu_used_pct);
         let preempting = node.preempting;
         let pool = node.pool_id();
         let active_ingress = Json(&node.active_ingress_sandboxes);
@@ -2744,8 +2747,8 @@ async fn apply_node_delta(
                 "INSERT INTO mabox_nodes (\
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
-                     host_memory_used_pct, preempting, pool, active_ingress_sandboxes, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+                     host_memory_used_pct, host_cpu_used_pct, preempting, pool, active_ingress_sandboxes, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -2753,6 +2756,7 @@ async fn apply_node_delta(
                      physical_cpu = EXCLUDED.physical_cpu, \
                      physical_memory_mib = EXCLUDED.physical_memory_mib, \
                      host_memory_used_pct = EXCLUDED.host_memory_used_pct, \
+                     host_cpu_used_pct = EXCLUDED.host_cpu_used_pct, \
                      preempting = EXCLUDED.preempting, \
                      pool = EXCLUDED.pool, \
                      active_ingress_sandboxes = EXCLUDED.active_ingress_sandboxes, \
@@ -2770,6 +2774,7 @@ async fn apply_node_delta(
                 &physical_cpu,
                 &physical_memory,
                 &host_mem_pct,
+                &host_cpu_pct,
                 &preempting,
                 &pool,
                 &active_ingress,
@@ -3036,6 +3041,8 @@ fn decode_idempotency(row: &Row) -> Result<PersistedIdempotency, StoreError> {
 fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
     let host_mem_pct_raw: i16 = row.try_get(6).map_err(backend_err)?;
     let host_memory_used_pct = u8::try_from(host_mem_pct_raw.clamp(0, 100)).unwrap_or(0);
+    let host_cpu_pct_raw: i16 = row.try_get(7).map_err(backend_err)?;
+    let host_cpu_used_pct = u8::try_from(host_cpu_pct_raw.clamp(0, 100)).unwrap_or(0);
     Ok(PersistedNode {
         id: row.try_get(0).map_err(backend_err)?,
         last_heartbeat_unix_ms: i64_to_u64(
@@ -3059,10 +3066,11 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             "node.physical_memory_mib",
         )?,
         host_memory_used_pct,
-        preempting: row.try_get(7).map_err(backend_err)?,
-        pool: row.try_get(8).map_err(backend_err)?,
+        host_cpu_used_pct,
+        preempting: row.try_get(8).map_err(backend_err)?,
+        pool: row.try_get(9).map_err(backend_err)?,
         active_ingress_sandboxes: row
-            .try_get::<_, Json<Vec<String>>>(9)
+            .try_get::<_, Json<Vec<String>>>(10)
             .map_err(backend_err)?
             .0,
     })

@@ -285,7 +285,7 @@ main() {
     local control_endpoint gcs_bucket gcs_region gcs_endpoint profiles_json
     local node_pool edge_tunnel_addrs edge_tunnel_secret_name edge_tunnel_secret
     local cpu_overcommit_ratio memory_overcommit_ratio memory_reserve_mib
-    local memory_max_util_pct balloon_reclaim_pct gcp_preemption_probe enable_ksm
+    local memory_max_util_pct cpu_max_util_pct balloon_reclaim_pct gcp_preemption_probe enable_ksm
     local prefer_shared_local_memory free_page_reporting
     control_endpoint="$(gce_attr "mabox-control-endpoint")"
     gcs_bucket="$(gce_attr "mabox-gcs-bucket")"
@@ -304,6 +304,7 @@ main() {
     memory_overcommit_ratio="$(gce_attr "mabox-memory-overcommit-ratio" "1.0")"
     memory_reserve_mib="$(gce_attr "mabox-memory-reserve-mib" "512")"
     memory_max_util_pct="$(gce_attr "mabox-memory-max-utilization-pct" "85")"
+    cpu_max_util_pct="$(gce_attr "mabox-cpu-max-utilization-pct" "0")"
     balloon_reclaim_pct="$(gce_attr "mabox-balloon-reclaim-threshold-pct" "75")"
     gcp_preemption_probe="$(gce_attr "mabox-gcp-preemption-probe" "true")"
     enable_ksm="$(gce_attr "mabox-enable-ksm" "true")"
@@ -381,6 +382,7 @@ main() {
         printf 'MABOX_MEMORY_OVERCOMMIT_RATIO=%s\n' "$memory_overcommit_ratio"
         printf 'MABOX_MEMORY_RESERVE_MIB=%s\n' "$memory_reserve_mib"
         printf 'MABOX_MEMORY_MAX_UTILIZATION_PCT=%s\n' "$memory_max_util_pct"
+        printf 'MABOX_CPU_MAX_UTILIZATION_PCT=%s\n' "$cpu_max_util_pct"
         printf 'MABOX_BALLOON_RECLAIM_THRESHOLD_PCT=%s\n' "$balloon_reclaim_pct"
         printf 'MABOX_GCP_PREEMPTION_PROBE=%s\n' "$gcp_preemption_probe"
         printf 'MABOX_UFFD_LAZY_MEMORY=true\n'

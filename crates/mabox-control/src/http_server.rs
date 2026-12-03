@@ -312,6 +312,8 @@ enum CommandRequest {
         #[serde(default)]
         host_memory_used_pct: u8,
         #[serde(default)]
+        host_cpu_used_pct: u8,
+        #[serde(default)]
         preempting: bool,
         #[serde(default)]
         pool: String,
@@ -468,6 +470,8 @@ struct RebalanceRequest {
     #[serde(default)]
     max_host_memory_used_pct: Option<u8>,
     #[serde(default)]
+    max_host_cpu_used_pct: Option<u8>,
+    #[serde(default)]
     max_migrations: Option<usize>,
     #[serde(default)]
     max_heartbeat_age_ms: Option<u64>,
@@ -533,6 +537,8 @@ struct NodePollRequest {
     #[serde(default)]
     host_memory_used_pct: u8,
     #[serde(default)]
+    host_cpu_used_pct: u8,
+    #[serde(default)]
     preempting: bool,
     #[serde(default)]
     pool: String,
@@ -548,6 +554,7 @@ impl NodePollRequest {
             physical_cpu: self.physical_cpu,
             physical_memory_mib: self.physical_memory_mib,
             host_memory_used_pct: self.host_memory_used_pct,
+            host_cpu_used_pct: self.host_cpu_used_pct,
             preempting: self.preempting,
             pool: crate::normalize_pool_id(&self.pool).to_owned(),
             active_ingress_sandboxes: self.active_ingress_sandboxes.clone(),
@@ -1283,6 +1290,7 @@ pub struct TypedNodePoll {
     pub physical_cpu: u32,
     pub physical_memory_mib: u64,
     pub host_memory_used_pct: u8,
+    pub host_cpu_used_pct: u8,
     pub preempting: bool,
     pub pool: String,
     pub active_ingress_sandboxes: Vec<String>,
@@ -1484,6 +1492,7 @@ impl ControlServer {
             physical_cpu: req.physical_cpu,
             physical_memory_mib: req.physical_memory_mib,
             host_memory_used_pct: req.host_memory_used_pct,
+            host_cpu_used_pct: req.host_cpu_used_pct,
             preempting: req.preempting,
             pool: req.pool,
             active_ingress_sandboxes: req.active_ingress_sandboxes,
@@ -2362,6 +2371,7 @@ impl ControlServer {
         if decision.trigger_rebalance {
             let rebalance_cfg = RebalanceConfig {
                 max_host_memory_used_pct: cfg.policy.max_host_memory_used_pct,
+                max_host_cpu_used_pct: cfg.policy.max_host_cpu_used_pct,
                 now_unix_ms: now_ms,
                 evacuate_overcommitted: cfg.policy.should_evacuate_overcommitted(),
                 ..RebalanceConfig::default()
@@ -2606,6 +2616,9 @@ fn parse_rebalance_request(body: &[u8]) -> Result<(RebalanceConfig, bool), Strin
         max_host_memory_used_pct: req
             .max_host_memory_used_pct
             .unwrap_or(defaults.max_host_memory_used_pct),
+        max_host_cpu_used_pct: req
+            .max_host_cpu_used_pct
+            .unwrap_or(defaults.max_host_cpu_used_pct),
         max_migrations: req.max_migrations.unwrap_or(defaults.max_migrations),
         max_heartbeat_age_ms: req
             .max_heartbeat_age_ms
@@ -3274,6 +3287,7 @@ async fn command_repository_async(
             physical_cpu,
             physical_memory_mib,
             host_memory_used_pct,
+            host_cpu_used_pct,
             preempting,
             pool,
             active_ingress_sandboxes,
@@ -3286,6 +3300,7 @@ async fn command_repository_async(
                     physical_cpu,
                     physical_memory_mib,
                     host_memory_used_pct,
+                    host_cpu_used_pct,
                     preempting,
                     pool,
                     active_ingress_sandboxes,

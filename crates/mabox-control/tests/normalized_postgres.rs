@@ -1131,6 +1131,7 @@ fn normalized_store_wave7_metrics_rebalance_claim_and_ha_autoscaler_lease() {
             physical_cpu: 4,
             physical_memory_mib: 8_192,
             host_memory_used_pct: 42,
+            host_cpu_used_pct: 37,
             preempting: false,
             ..mabox_control::NodeHeartbeatMetrics::default()
         },
@@ -1157,6 +1158,7 @@ fn normalized_store_wave7_metrics_rebalance_claim_and_ha_autoscaler_lease() {
     assert_eq!(cap.physical_cpu, 4);
     assert_eq!(cap.physical_memory_mib, 8_192);
     assert_eq!(cap.host_memory_used_pct, 42);
+    assert_eq!(cap.host_cpu_used_pct, 37);
     assert!(!cap.preempting);
 
     // 2) Lock-free 1-RTT SQL CAS autoscaler lease across concurrent Cloud Run replicas!
@@ -1213,6 +1215,7 @@ fn normalized_postgres_wave8_multi_pool_isolation_active_ingress_and_route_looku
             physical_cpu: 4,
             physical_memory_mib: 8_192,
             host_memory_used_pct: 20,
+            host_cpu_used_pct: 0,
             preempting: false,
             pool: "gcp-us".to_owned(),
             active_ingress_sandboxes: vec!["pg-sb-vnc".to_owned()],
@@ -1228,6 +1231,7 @@ fn normalized_postgres_wave8_multi_pool_isolation_active_ingress_and_route_looku
             physical_cpu: 4,
             physical_memory_mib: 8_192,
             host_memory_used_pct: 10,
+            host_cpu_used_pct: 0,
             preempting: false,
             pool: "hetzner-eu".to_owned(),
             active_ingress_sandboxes: Vec::new(),

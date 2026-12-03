@@ -51,6 +51,7 @@ pub struct WorkerPollRequest {
     pub physical_cpu: u32,
     pub physical_memory_mib: u64,
     pub host_memory_used_pct: u8,
+    pub host_cpu_used_pct: u8,
     pub preempting: bool,
     pub active_ingress_sandboxes: Vec<String>,
     pub now_unix_ms: u64,
@@ -326,6 +327,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
 
     let initial_mem = detect_local_host_memory_info();
     let mut host_memory_used_pct = initial_mem.as_ref().map_or(0, HostMemoryInfo::used_pct);
+    let mut prev_cpu_sample = crate::detect_host_cpu_sample();
+    let mut host_cpu_used_pct: u8 = 0;
     let (mut capacity_cpu, mut capacity_memory_mib) =
         compute_worker_advertised_capacity(&config, initial_mem);
     let (mut advertised_physical_cpu, mut advertised_physical_memory_mib) =
@@ -340,6 +343,14 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             last_pressure_check = Instant::now();
             let host_mem = detect_local_host_memory_info();
             host_memory_used_pct = host_mem.as_ref().map_or(0, HostMemoryInfo::used_pct);
+            if let Some(current_cpu) = crate::detect_host_cpu_sample() {
+                if let Some(prev_cpu) = prev_cpu_sample
+                    && let Some(used_pct) = current_cpu.used_pct_since(prev_cpu)
+                {
+                    host_cpu_used_pct = used_pct;
+                }
+                prev_cpu_sample = Some(current_cpu);
+            }
             if let Some(mem) = host_mem
                 && config.overcommit.is_under_balloon_pressure(mem)
             {
@@ -355,7 +366,11 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             .preemption_checker
             .as_ref()
             .is_some_and(|check| check());
-        let (poll_cpu, poll_mem) = if preempting {
+        let (poll_cpu, poll_mem) = if preempting
+            || config
+                .overcommit
+                .is_under_hard_cpu_pressure(host_cpu_used_pct)
+        {
             (0, 0)
         } else {
             (capacity_cpu, capacity_memory_mib)
@@ -410,6 +425,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             physical_cpu: advertised_physical_cpu,
             physical_memory_mib: advertised_physical_memory_mib,
             host_memory_used_pct,
+            host_cpu_used_pct,
             preempting,
             active_ingress_sandboxes,
             now_unix_ms: unix_now_ms(),

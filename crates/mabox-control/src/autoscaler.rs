@@ -30,6 +30,7 @@ const DEFAULT_NODE_VCPU: u32 = 8;
 const DEFAULT_NODE_MEMORY_MIB: u64 = 16_384;
 const DEFAULT_SCALE_UP_UTILIZATION_PCT: u8 = 80;
 const DEFAULT_MAX_HOST_MEMORY_USED_PCT: u8 = 80;
+const DEFAULT_MAX_HOST_CPU_USED_PCT: u8 = 80;
 const DEFAULT_GCE_API_BASE: &str = "https://compute.googleapis.com";
 const GCE_METADATA_TOKEN_ENDPOINT: &str = "http://169.254.169.254";
 const GCE_METADATA_TOKEN_PATH: &str = "/computeMetadata/v1/instance/service-accounts/default/token";
@@ -47,6 +48,10 @@ const fn default_scale_up_utilization_pct() -> u8 {
 
 const fn default_max_host_memory_used_pct() -> u8 {
     DEFAULT_MAX_HOST_MEMORY_USED_PCT
+}
+
+const fn default_max_host_cpu_used_pct() -> u8 {
+    DEFAULT_MAX_HOST_CPU_USED_PCT
 }
 
 /// Role assigned to a newly provisioned worker VM when using mixed seed/burst tiers.
@@ -170,6 +175,10 @@ pub struct AutoscalerPolicy {
     /// and proactive scale-up.
     #[serde(default = "default_max_host_memory_used_pct")]
     pub max_host_memory_used_pct: u8,
+    /// Host physical CPU usage watermark (`0..=100`, `0` disables) triggering CPU-pressure
+    /// rebalance and proactive scale-up (critical for 6x-8x autonomous agent pools).
+    #[serde(default = "default_max_host_cpu_used_pct")]
+    pub max_host_cpu_used_pct: u8,
     /// Optional worker pool filter (`None` reconciles all pools; `Some("pool-name")`
     /// restricts demand, capacity, rebalance, and scale-down strictly to that pool).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,6 +234,7 @@ impl Default for AutoscalerPolicy {
             scale_up_on_overcommit: true,
             enable_rebalance: true,
             max_host_memory_used_pct: DEFAULT_MAX_HOST_MEMORY_USED_PCT,
+            max_host_cpu_used_pct: DEFAULT_MAX_HOST_CPU_USED_PCT,
             pool: None,
         }
     }
@@ -462,9 +472,11 @@ impl AutoscalerState {
                         .saturating_sub(node.physical_memory_mib),
                 );
             }
-            if policy.max_host_memory_used_pct > 0
-                && node.host_memory_used_pct >= policy.max_host_memory_used_pct
-            {
+            let under_mem_pressure = policy.max_host_memory_used_pct > 0
+                && node.host_memory_used_pct >= policy.max_host_memory_used_pct;
+            let under_cpu_pressure = policy.max_host_cpu_used_pct > 0
+                && node.host_cpu_used_pct >= policy.max_host_cpu_used_pct;
+            if under_mem_pressure || under_cpu_pressure {
                 pressure_count += 1;
             }
             if node.schedulable {
@@ -632,6 +644,7 @@ impl AutoscalerState {
         // peers, or when paused migrations are ready to restore on their target nodes.
         let rebalance_cfg = RebalanceConfig {
             max_host_memory_used_pct: policy.max_host_memory_used_pct,
+            max_host_cpu_used_pct: policy.max_host_cpu_used_pct,
             max_heartbeat_age_ms: 0,
             now_unix_ms: 0,
             evacuate_overcommitted: policy.should_evacuate_overcommitted(),
@@ -1132,6 +1145,10 @@ impl AutoscalerPolicy {
                 .ok()
                 .and_then(|v| v.trim().parse::<u8>().ok())
                 .unwrap_or(defaults.max_host_memory_used_pct),
+            max_host_cpu_used_pct: std::env::var("MABOX_AUTOSCALER_MAX_HOST_CPU_USED_PCT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u8>().ok())
+                .unwrap_or(defaults.max_host_cpu_used_pct),
             pool: env_non_empty(&["MABOX_AUTOSCALER_POOL"]),
         }
     }
@@ -3611,6 +3628,29 @@ mod tests {
         assert_eq!(d3.scale_up_count, 1);
         assert!(d3.trigger_rebalance);
         assert_eq!(d3.scale_down_nodes, Vec::<String>::new());
+
+        // Cool RAM back down (35%) and instead spike host physical CPU to 85% (>= 80%):
+        // HighDensity mode must ALSO scale up + trigger CPU-pressure rebalance + block scale-down!
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("mabox-worker-seed-1").expect("seed"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 48,
+                    capacity_memory_mib: 98_304,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    host_memory_used_pct: 35,
+                    host_cpu_used_pct: 85,
+                    preempting: false,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                80_000,
+            )
+            .expect("cpu pressure hb");
+        let d4 = autoscaler.reconcile(&policy, &plane.state().expect("state"), &instances, 81_000);
+        assert_eq!(d4.scale_up_count, 1);
+        assert!(d4.trigger_rebalance);
+        assert_eq!(d4.scale_down_nodes, Vec::<String>::new());
     }
 
     #[test]

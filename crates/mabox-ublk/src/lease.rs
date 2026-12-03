@@ -1,0 +1,745 @@
+//! Content-addressed template graph digesting, reference-counted lease manager,
+//! and lock-free Prometheus telemetry for `mabox-ublk-daemon` (ADR-008).
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use mabox_control::observability::{LatencyHistogram, escape_prom_label};
+use mabox_storage::{CheckpointManifest, Digest, LayerStore};
+
+use crate::UblkError;
+use crate::backend::{
+    DEFAULT_GRAPH_CACHE_BYTES, MemoryBackendFactory, SharedMemoryBackend, SharedPageCache,
+};
+use crate::linux_ublk::is_ublk_supported;
+use crate::protocol::{
+    AcquireResponse, GraphSummary, LAZY_MEMORY_PROTOCOL_VERSION, LeaseSummary,
+    ProviderStatusReport, ReleaseResponse,
+};
+
+/// Computes a deterministic SHA-256 content-addressed digest uniquely identifying
+/// the immutable memory graph of `manifest` (base memory + optional chunk index +
+/// ordered incremental dirty layers).
+///
+/// Any two sandboxes or forks sharing the same base memory and incremental layer
+/// chain produce the exact same [`Digest`] and share one read-only ublk backend
+/// and OS page cache!
+#[must_use]
+pub fn compute_graph_digest(manifest: &CheckpointManifest) -> Digest {
+    let mut canonical = String::with_capacity(256);
+    let _ = writeln!(
+        canonical,
+        "v1|base:{}:{}",
+        manifest.memory.digest.as_str(),
+        manifest.memory.bytes
+    );
+    if let Some(index) = &manifest.memory_chunk_index {
+        let _ = writeln!(
+            canonical,
+            "chunk_index:{}:{}:{}:{}",
+            index.chunked_blob.digest.as_str(),
+            index.chunked_blob.bytes,
+            index.chunk_bytes,
+            index.chunks.len()
+        );
+    }
+    for layer in &manifest.memory_layers {
+        let _ = writeln!(canonical, "layer:logical={}", layer.logical_bytes);
+        if let Some(packed) = &layer.packed_blob {
+            let _ = writeln!(
+                canonical,
+                "  packed:{}:{}",
+                packed.digest.as_str(),
+                packed.bytes
+            );
+        }
+        for chunk in &layer.chunks {
+            let _ = writeln!(
+                canonical,
+                "  chunk:{}@{}:{}:{}",
+                chunk.offset_bytes,
+                chunk.blob_offset_bytes,
+                chunk.blob.digest.as_str(),
+                chunk.blob.bytes
+            );
+        }
+    }
+    Digest::from_bytes(canonical.as_bytes())
+}
+
+/// Lock-free telemetry counters and latency histogram for `mabox-ublk-daemon`.
+pub struct UblkProviderStats {
+    started_at: Instant,
+    acquire_total: AtomicU64,
+    acquire_reused_total: AtomicU64,
+    release_total: AtomicU64,
+    acquire_errors_total: AtomicU64,
+    read_ops_total: AtomicU64,
+    read_bytes_total: AtomicU64,
+    zero_reads_total: AtomicU64,
+    cache_hits_total: AtomicU64,
+    cache_misses_total: AtomicU64,
+    remote_misses_total: AtomicU64,
+    acquire_duration: LatencyHistogram,
+}
+
+impl Default for UblkProviderStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UblkProviderStats {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            acquire_total: AtomicU64::new(0),
+            acquire_reused_total: AtomicU64::new(0),
+            release_total: AtomicU64::new(0),
+            acquire_errors_total: AtomicU64::new(0),
+            read_ops_total: AtomicU64::new(0),
+            read_bytes_total: AtomicU64::new(0),
+            zero_reads_total: AtomicU64::new(0),
+            cache_hits_total: AtomicU64::new(0),
+            cache_misses_total: AtomicU64::new(0),
+            remote_misses_total: AtomicU64::new(0),
+            acquire_duration: LatencyHistogram::new(),
+        }
+    }
+
+    pub fn record_acquire(&self, reused: bool, elapsed: Duration) {
+        self.acquire_total.fetch_add(1, Ordering::Relaxed);
+        if reused {
+            self.acquire_reused_total.fetch_add(1, Ordering::Relaxed);
+        }
+        self.acquire_duration.observe(elapsed);
+    }
+
+    pub fn inc_acquire_error(&self) {
+        self.acquire_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_release(&self) {
+        self.release_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_read_op(&self, bytes: usize) {
+        self.read_ops_total.fetch_add(1, Ordering::Relaxed);
+        self.read_bytes_total
+            .fetch_add(u64::try_from(bytes).unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub fn inc_zero_read(&self) {
+        self.zero_reads_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_cache_hit(&self) {
+        self.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_cache_miss(&self) {
+        self.cache_misses_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn add_remote_misses(&self, count: u64) {
+        self.remote_misses_total.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Renders Prometheus `0.0.4` metrics combining monotonic counters with live lease gauges.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn render_prometheus(&self, status: &ProviderStatusReport) -> String {
+        let mode = escape_prom_label(&status.backend_mode);
+        let mut out = String::with_capacity(2048);
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_acquire_total Total lazy-memory lease acquire requests succeeded."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_acquire_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_ublk_acquire_total{{mode=\"{mode}\"}} {}",
+            self.acquire_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_acquire_reused_total Lease acquire requests deduplicated onto an existing shared graph."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_acquire_reused_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_ublk_acquire_reused_total{{mode=\"{mode}\"}} {}",
+            self.acquire_reused_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_acquire_errors_total Failed lazy-memory lease acquire requests."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_acquire_errors_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_ublk_acquire_errors_total{{mode=\"{mode}\"}} {}",
+            self.acquire_errors_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_release_total Total lazy-memory lease releases."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_release_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_ublk_release_total{{mode=\"{mode}\"}} {}",
+            self.release_total.load(Ordering::Relaxed)
+        );
+
+        self.acquire_duration.render_prometheus(
+            &mut out,
+            "mabox_ublk_acquire_duration_seconds",
+            "Latency of lazy-memory lease acquisition in seconds.",
+            &format!("mode=\"{mode}\""),
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_read_ops_total Total shared page-cache read operations served."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_read_ops_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_ublk_read_ops_total {}",
+            self.read_ops_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_read_bytes_total Total bytes served through the shared memory provider."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_read_bytes_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_ublk_read_bytes_total {}",
+            self.read_bytes_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_cache_hits_total Shared template page-cache chunk hits."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_cache_hits_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_ublk_cache_hits_total {}",
+            self.cache_hits_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_cache_misses_total Shared template page-cache chunk misses."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_cache_misses_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_ublk_cache_misses_total {}",
+            self.cache_misses_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_remote_misses_total Remote CAS Range-GET fetches triggered by cold misses."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_remote_misses_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_ublk_remote_misses_total {}",
+            self.remote_misses_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_active_graphs Current number of deduplicated shared memory graphs."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_active_graphs gauge");
+        let _ = writeln!(out, "mabox_ublk_active_graphs {}", status.active_graphs);
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_active_leases Current number of active VM graph leases."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_active_leases gauge");
+        let _ = writeln!(out, "mabox_ublk_active_leases {}", status.active_leases);
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_logical_bytes_mapped Total guest memory bytes mapped across all active leases."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_logical_bytes_mapped gauge");
+        let _ = writeln!(
+            out,
+            "mabox_ublk_logical_bytes_mapped {}",
+            status.total_logical_bytes_mapped
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_deduplicated_graph_bytes Unique physical template graph bytes backing active leases."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_deduplicated_graph_bytes gauge");
+        let _ = writeln!(
+            out,
+            "mabox_ublk_deduplicated_graph_bytes {}",
+            status.deduplicated_graph_bytes
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_ublk_uptime_seconds Provider daemon uptime in seconds."
+        );
+        let _ = writeln!(out, "# TYPE mabox_ublk_uptime_seconds gauge");
+        let _ = writeln!(
+            out,
+            "mabox_ublk_uptime_seconds {:.3}",
+            self.started_at.elapsed().as_secs_f64()
+        );
+
+        out
+    }
+}
+
+struct GraphEntry {
+    graph_digest: String,
+    backend: Box<dyn SharedMemoryBackend>,
+    cache: Arc<SharedPageCache>,
+    leases: HashSet<String>,
+    created_unix_ms: u64,
+}
+
+struct ActiveLease {
+    lease_id: String,
+    sandbox_id: String,
+    checkpoint_id: String,
+    graph_digest: String,
+    backend_path: PathBuf,
+    acquired_unix_ms: u64,
+}
+
+struct LeaseTable {
+    graphs: HashMap<String, GraphEntry>,
+    leases: HashMap<String, ActiveLease>,
+    next_seq: u64,
+}
+
+/// Reference-counted template graph lease manager (ADR-008).
+pub struct LeaseManager {
+    storage: LayerStore,
+    factory: Arc<dyn MemoryBackendFactory>,
+    stats: Arc<UblkProviderStats>,
+    graph_cache_bytes: usize,
+    table: Mutex<LeaseTable>,
+}
+
+impl LeaseManager {
+    /// Creates a new lease manager backed by `storage` and `factory`.
+    #[must_use]
+    pub fn new(storage: LayerStore, factory: Arc<dyn MemoryBackendFactory>) -> Self {
+        Self {
+            storage,
+            factory,
+            stats: Arc::new(UblkProviderStats::new()),
+            graph_cache_bytes: DEFAULT_GRAPH_CACHE_BYTES,
+            table: Mutex::new(LeaseTable {
+                graphs: HashMap::new(),
+                leases: HashMap::new(),
+                next_seq: 1,
+            }),
+        }
+    }
+
+    /// Overrides the per-graph shared chunk cache budget in bytes.
+    #[must_use]
+    pub fn with_graph_cache_bytes(mut self, bytes: usize) -> Self {
+        self.graph_cache_bytes = bytes;
+        self
+    }
+
+    /// Returns a handle to the provider's lock-free telemetry counters.
+    #[must_use]
+    pub fn stats(&self) -> Arc<UblkProviderStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// Acquires (or reuses via reference counting) a read-only shared memory
+    /// backend for `manifest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UblkError`] if `sandbox_id`/`checkpoint_id` are invalid, the
+    /// manifest memory layers cannot be opened/verified, or backend creation fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn acquire(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        manifest: &CheckpointManifest,
+    ) -> Result<AcquireResponse, UblkError> {
+        let started = Instant::now();
+        if sandbox_id.trim().is_empty() || sandbox_id.chars().any(char::is_control) {
+            self.stats.inc_acquire_error();
+            return Err(UblkError::InvalidRequest(
+                "sandbox_id must be a non-empty printable string".to_owned(),
+            ));
+        }
+        if checkpoint_id.trim().is_empty() || checkpoint_id.chars().any(char::is_control) {
+            self.stats.inc_acquire_error();
+            return Err(UblkError::InvalidRequest(
+                "checkpoint_id must be a non-empty printable string".to_owned(),
+            ));
+        }
+
+        let graph_digest = compute_graph_digest(manifest).as_str().to_owned();
+        let now_ms = unix_now_ms();
+
+        // Fast path: reuse an already-active shared backend for `graph_digest`!
+        {
+            let mut guard = self
+                .table
+                .lock()
+                .map_err(|_| UblkError::Backend("lease table lock poisoned".to_owned()))?;
+            let next_seq = guard.next_seq;
+            let lease_id = format!("lease-{next_seq}-{}", &graph_digest[..12]);
+            if let Some(entry) = guard.graphs.get_mut(&graph_digest) {
+                entry.leases.insert(lease_id.clone());
+                let backend_path = entry.backend.backend_path().to_path_buf();
+                let backend_kind = entry.backend.backend_kind().to_owned();
+                let refcount = entry.leases.len();
+                guard.next_seq = next_seq.saturating_add(1);
+                guard.leases.insert(
+                    lease_id.clone(),
+                    ActiveLease {
+                        lease_id: lease_id.clone(),
+                        sandbox_id: sandbox_id.to_owned(),
+                        checkpoint_id: checkpoint_id.to_owned(),
+                        graph_digest: graph_digest.clone(),
+                        backend_path: backend_path.clone(),
+                        acquired_unix_ms: now_ms,
+                    },
+                );
+                self.stats.record_acquire(true, started.elapsed());
+                tracing::info!(
+                    sandbox_id = sandbox_id,
+                    checkpoint_id = checkpoint_id,
+                    graph_digest = %graph_digest,
+                    lease_id = %lease_id,
+                    refcount = refcount,
+                    backend = %backend_path.display(),
+                    "reused shared lazy-memory graph"
+                );
+                return Ok(AcquireResponse {
+                    version: LAZY_MEMORY_PROTOCOL_VERSION,
+                    ok: true,
+                    lease_id,
+                    backend_path,
+                    graph_digest,
+                    backend_kind,
+                    refcount,
+                    reused: true,
+                });
+            }
+        }
+
+        // Slow path (outside table lock): verify/open MemorySnapshotView and create backend.
+        let view = match self.storage.open_memory_snapshot_view(manifest) {
+            Ok(v) => Arc::new(v),
+            Err(err) => {
+                self.stats.inc_acquire_error();
+                return Err(UblkError::Storage(err));
+            }
+        };
+        let pin_owner = format!("ublk:{graph_digest}");
+        let mut pin_digests = vec![manifest.memory.digest.clone()];
+        if let Some(idx) = &manifest.memory_chunk_index {
+            pin_digests.push(idx.chunked_blob.digest.clone());
+        }
+        for layer in &manifest.memory_layers {
+            if let Some(packed) = &layer.packed_blob {
+                pin_digests.push(packed.digest.clone());
+            } else {
+                for chunk in &layer.chunks {
+                    pin_digests.push(chunk.blob.digest.clone());
+                }
+            }
+        }
+        for digest in &pin_digests {
+            let _ = self.storage.pin(&pin_owner, digest);
+        }
+
+        let cache = Arc::new(SharedPageCache::new(
+            view,
+            Arc::clone(&self.stats),
+            self.graph_cache_bytes,
+        ));
+        let mut backend = match self.factory.create(&graph_digest, Arc::clone(&cache)) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = self.storage.unpin_owner(&pin_owner);
+                self.stats.inc_acquire_error();
+                return Err(err);
+            }
+        };
+
+        let mut guard = self
+            .table
+            .lock()
+            .map_err(|_| UblkError::Backend("lease table lock poisoned".to_owned()))?;
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        let lease_id = format!("lease-{seq}-{}", &graph_digest[..12]);
+
+        // Handle concurrent race where another thread registered the same `graph_digest`
+        // while we were initializing: drop our duplicate backend cleanly and reuse theirs!
+        let (backend_path, backend_kind, refcount, reused) =
+            if let Some(existing) = guard.graphs.get_mut(&graph_digest) {
+                backend.shutdown();
+                existing.leases.insert(lease_id.clone());
+                (
+                    existing.backend.backend_path().to_path_buf(),
+                    existing.backend.backend_kind().to_owned(),
+                    existing.leases.len(),
+                    true,
+                )
+            } else {
+                let path = backend.backend_path().to_path_buf();
+                let kind = backend.backend_kind().to_owned();
+                let mut leases = HashSet::new();
+                leases.insert(lease_id.clone());
+                guard.graphs.insert(
+                    graph_digest.clone(),
+                    GraphEntry {
+                        graph_digest: graph_digest.clone(),
+                        backend,
+                        cache,
+                        leases,
+                        created_unix_ms: now_ms,
+                    },
+                );
+                (path, kind, 1, false)
+            };
+
+        guard.leases.insert(
+            lease_id.clone(),
+            ActiveLease {
+                lease_id: lease_id.clone(),
+                sandbox_id: sandbox_id.to_owned(),
+                checkpoint_id: checkpoint_id.to_owned(),
+                graph_digest: graph_digest.clone(),
+                backend_path: backend_path.clone(),
+                acquired_unix_ms: now_ms,
+            },
+        );
+        self.stats.record_acquire(reused, started.elapsed());
+        tracing::info!(
+            sandbox_id = sandbox_id,
+            checkpoint_id = checkpoint_id,
+            graph_digest = %graph_digest,
+            lease_id = %lease_id,
+            refcount = refcount,
+            reused = reused,
+            backend = %backend_path.display(),
+            "acquired shared lazy-memory graph"
+        );
+        Ok(AcquireResponse {
+            version: LAZY_MEMORY_PROTOCOL_VERSION,
+            ok: true,
+            lease_id,
+            backend_path,
+            graph_digest,
+            backend_kind,
+            refcount,
+            reused,
+        })
+    }
+
+    /// Releases a previously acquired lease, tearing down the shared backend
+    /// and unpinning CAS blobs once its reference count reaches zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UblkError::UnknownLease`] if `lease_id` is not active.
+    pub fn release(&self, lease_id: &str) -> Result<ReleaseResponse, UblkError> {
+        let mut evicted_backend: Option<(String, Box<dyn SharedMemoryBackend>)> = None;
+        let remaining_refcount = {
+            let mut guard = self
+                .table
+                .lock()
+                .map_err(|_| UblkError::Backend("lease table lock poisoned".to_owned()))?;
+            let Some(lease) = guard.leases.remove(lease_id) else {
+                return Err(UblkError::UnknownLease(lease_id.to_owned()));
+            };
+            let remaining = if let Some(entry) = guard.graphs.get_mut(&lease.graph_digest) {
+                entry.leases.remove(lease_id);
+                entry.leases.len()
+            } else {
+                0
+            };
+            if remaining == 0
+                && let Some(entry) = guard.graphs.remove(&lease.graph_digest)
+            {
+                evicted_backend = Some((entry.graph_digest, entry.backend));
+            }
+            remaining
+        };
+
+        if let Some((graph_digest, mut backend)) = evicted_backend {
+            backend.shutdown();
+            let _ = self.storage.unpin_owner(&format!("ublk:{graph_digest}"));
+            tracing::info!(
+                lease_id = lease_id,
+                graph_digest = %graph_digest,
+                "released final lease and destroyed shared memory backend"
+            );
+        } else {
+            tracing::info!(
+                lease_id = lease_id,
+                remaining_refcount = remaining_refcount,
+                "released shared lazy-memory lease"
+            );
+        }
+        self.stats.inc_release();
+        Ok(ReleaseResponse {
+            version: LAZY_MEMORY_PROTOCOL_VERSION,
+            ok: true,
+            released: true,
+            remaining_refcount,
+        })
+    }
+
+    /// Returns a direct shared-cache handle for an active `graph_digest` (used by benchmarks/tests).
+    #[must_use]
+    pub fn graph_cache(&self, graph_digest: &str) -> Option<Arc<SharedPageCache>> {
+        self.table
+            .lock()
+            .ok()
+            .and_then(|g| g.graphs.get(graph_digest).map(|e| Arc::clone(&e.cache)))
+    }
+
+    /// Lists all active sandbox leases sorted deterministically by `lease_id`.
+    #[must_use]
+    pub fn list_leases(&self) -> Vec<LeaseSummary> {
+        let Ok(guard) = self.table.lock() else {
+            return Vec::new();
+        };
+        let mut out: Vec<LeaseSummary> = guard
+            .leases
+            .values()
+            .map(|l| LeaseSummary {
+                lease_id: l.lease_id.clone(),
+                sandbox_id: l.sandbox_id.clone(),
+                checkpoint_id: l.checkpoint_id.clone(),
+                graph_digest: l.graph_digest.clone(),
+                backend_path: l.backend_path.clone(),
+                acquired_unix_ms: l.acquired_unix_ms,
+            })
+            .collect();
+        out.sort_by(|a, b| a.lease_id.cmp(&b.lease_id));
+        out
+    }
+
+    /// Returns a live status snapshot of active graphs, leases, and deduplication savings.
+    #[must_use]
+    pub fn status(&self) -> ProviderStatusReport {
+        let (graphs, active_leases, total_logical, dedup_bytes) =
+            if let Ok(guard) = self.table.lock() {
+                let mut list: Vec<GraphSummary> = guard
+                    .graphs
+                    .values()
+                    .map(|e| GraphSummary {
+                        graph_digest: e.graph_digest.clone(),
+                        backend_kind: e.backend.backend_kind().to_owned(),
+                        backend_path: e.backend.backend_path().to_path_buf(),
+                        device_id: e.backend.device_id(),
+                        logical_bytes: e.backend.logical_bytes(),
+                        refcount: e.leases.len(),
+                        created_unix_ms: e.created_unix_ms,
+                    })
+                    .collect();
+                list.sort_by(|a, b| a.graph_digest.cmp(&b.graph_digest));
+                let total_logical = list.iter().fold(0_u64, |acc, g| {
+                    acc.saturating_add(
+                        g.logical_bytes
+                            .saturating_mul(u64::try_from(g.refcount).unwrap_or(0)),
+                    )
+                });
+                let dedup_bytes = list
+                    .iter()
+                    .fold(0_u64, |acc, g| acc.saturating_add(g.logical_bytes));
+                (list, guard.leases.len(), total_logical, dedup_bytes)
+            } else {
+                (Vec::new(), 0, 0, 0)
+            };
+
+        ProviderStatusReport {
+            backend_mode: self.factory.mode().as_str().to_owned(),
+            ublk_supported: is_ublk_supported(),
+            active_graphs: graphs.len(),
+            active_leases,
+            acquire_total: self.stats.acquire_total.load(Ordering::Relaxed),
+            acquire_reused_total: self.stats.acquire_reused_total.load(Ordering::Relaxed),
+            release_total: self.stats.release_total.load(Ordering::Relaxed),
+            read_ops_total: self.stats.read_ops_total.load(Ordering::Relaxed),
+            read_bytes_total: self.stats.read_bytes_total.load(Ordering::Relaxed),
+            zero_reads_total: self.stats.zero_reads_total.load(Ordering::Relaxed),
+            cache_hits_total: self.stats.cache_hits_total.load(Ordering::Relaxed),
+            cache_misses_total: self.stats.cache_misses_total.load(Ordering::Relaxed),
+            remote_misses_total: self.stats.remote_misses_total.load(Ordering::Relaxed),
+            total_logical_bytes_mapped: total_logical,
+            deduplicated_graph_bytes: dedup_bytes,
+            graphs,
+        }
+    }
+
+    /// Renders Prometheus `0.0.4` exposition metrics for this provider daemon.
+    #[must_use]
+    pub fn render_prometheus(&self) -> String {
+        let status = self.status();
+        self.stats.render_prometheus(&status)
+    }
+
+    /// Shuts down all active devices and releases all CAS owner pins (called on daemon stop).
+    pub fn shutdown_all(&self) {
+        let drained: Vec<(String, Box<dyn SharedMemoryBackend>)> = {
+            let Ok(mut guard) = self.table.lock() else {
+                return;
+            };
+            guard.leases.clear();
+            guard
+                .graphs
+                .drain()
+                .map(|(digest, entry)| (digest, entry.backend))
+                .collect()
+        };
+        for (digest, mut backend) in drained {
+            backend.shutdown();
+            let _ = self.storage.unpin_owner(&format!("ublk:{digest}"));
+        }
+    }
+}
+
+impl Drop for LeaseManager {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}

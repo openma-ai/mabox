@@ -137,16 +137,31 @@ marker, cross-node restore, autopause, TTL, and durable-manifest evidence.
 
 ## Current implementation boundary
 
-The node currently exposes observational capability probes for ublk,
-io_uring, soft-dirty, `process_vm_readv`, and NVMe. It does not create a ublk
-device. An optional Unix-socket provider client now acquires and releases a
-lease for a provider-owned read-only backend. Restore attempts that client
-only when the host advertises ublk and io_uring, and selects the existing
-materialized path when the socket, provider, or capability check fails.
+The node exposes observational capability probes for ublk, io_uring, soft-dirty,
+`process_vm_readv`, and NVMe, together with the `UnixLazyMemoryProvider` client
+(`MABOX_LAZY_MEMORY_SOCKET`). Restore attempts the provider client automatically
+when the host advertises ublk and io_uring, and falls back transparently to
+`mabox-uffd` or materialized restore when the socket, provider, or capability
+check is unavailable.
 
-The Helm chart can mount `/dev/ublk-control` and a node-local provider socket
-when `node.lazyMemory.enabled` is set. The chart does not deploy the provider
-daemon itself.
+The `mabox-ublk` crate and `mabox-ublk-daemon` binary implement the ADR-008
+node-local shared-memory provider daemon:
+- Speaks the newline-delimited JSON v1 protocol (`acquire`, `release`, `status`,
+  `list_leases`) over `MABOX_LAZY_MEMORY_SOCKET`.
+- Content-addresses immutable template memory graphs (`compute_graph_digest`
+  over base memory, chunk index, and ordered incremental layers) and maintains
+  reference-counted leases with CAS owner pins (`ublk:<graph_digest>`).
+- Implements the native Linux 6.0+ `/dev/ublk-control` + `io_uring` read-only
+  block device backend (`UBLK_ATTR_READ_ONLY`, `/dev/ublkb<id>`) backed by a
+  bounded shared chunk cache over `MemorySnapshotView`, plus a portable
+  deduplicated read-only page-cache file backend (`--backend shared-file|auto`)
+  for non-ublk kernels and CI tests.
+- Exposes Prometheus `/metrics` & `/healthz` (`MABOX_UBLK_METRICS_ADDR`) and a
+  reproducible RAM density benchmark (`mabox-ublk-daemon bench`) comparing
+  per-VM private UFFD memory against shared-memory ublk page-cache sharing.
+- The Helm chart (`deploy/helm/mabox`) can deploy `mabox-ublk-daemon` as a
+  privileged sidecar alongside `mabox-node-agent` when `node.lazyMemory.enabled`
+  and `node.lazyMemory.deployDaemon` are set.
 
 The portable restore path now separates prepare from finish. Prepare verifies
 and pins the immutable graph without materializing guest memory. A lazy

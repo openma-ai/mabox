@@ -1968,6 +1968,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mabox-ublk"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "mabox-control",
+ "mabox-node",
+ "mabox-storage",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "mabox-uffd"
 version = "0.1.0"
 dependencies = [

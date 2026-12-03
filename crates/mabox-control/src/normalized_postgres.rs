@@ -29,14 +29,17 @@ use crate::{
     DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
     ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeApplyRequest,
     NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
-    NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec,
-    NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, OperationKind, OperationPhase,
-    OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
+    NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId,
+    NodeRestartReconcileReport, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch,
+    OperationKind, OperationListFilter, OperationListPage, OperationPhase, OperationRef,
+    PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
     PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceConfig,
-    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord,
-    SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord,
-    VolumeAttachment, VolumeRecord, VolumeStatus, VolumeSyncEvent, apply_template_build_event,
-    build_postgres_tls, check_volume_attachment_allowed, normalize_pool_id, unix_now_ms,
+    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxListFilter, SandboxListPage,
+    SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
+    TemplateBuildEvent, TemplateRecord, VolumeAttachment, VolumeRecord, VolumeStatus,
+    VolumeSyncEvent, apply_template_build_event, build_postgres_tls,
+    check_volume_attachment_allowed, decode_operation_cursor, decode_sandbox_cursor,
+    encode_operation_cursor, encode_sandbox_cursor, normalize_pool_id, unix_now_ms,
     validate_api_key_id, validate_api_key_record, validate_checkpoint_id, validate_disk_size_mib,
     validate_pool_name, validate_template_id, validate_volume_id,
 };
@@ -1002,6 +1005,214 @@ impl NormalizedPostgresStore {
     ) -> Result<crate::ReattachReconciliationReport, ControlError> {
         let client = self.get_client().await?;
         normalized_ops::op_reconcile_node_reattach_at(&client, node, reattached, at_unix_ms).await
+    }
+
+    /// Async lock-free selective restart reconciliation preserving reattached sandboxes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on backend failure.
+    pub async fn reconcile_node_restart_preserving_async(
+        &self,
+        node: &NodeId,
+        preserved_sandboxes: &HashSet<String>,
+    ) -> Result<NodeRestartReconcileReport, ControlError> {
+        self.reconcile_node_restart_preserving_at_async(node, preserved_sandboxes, unix_now_ms())
+            .await
+    }
+
+    /// Async lock-free selective restart reconciliation with an explicit audit timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on backend failure.
+    pub async fn reconcile_node_restart_preserving_at_async(
+        &self,
+        node: &NodeId,
+        preserved_sandboxes: &HashSet<String>,
+        at_unix_ms: u64,
+    ) -> Result<NodeRestartReconcileReport, ControlError> {
+        let client = self.get_client().await?;
+        normalized_ops::op_reconcile_node_restart_preserving_at(
+            &client,
+            node,
+            preserved_sandboxes,
+            at_unix_ms,
+        )
+        .await
+    }
+
+    /// Async paginated sandbox listing using keyset pagination directly in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid cursor or database failure.
+    pub async fn list_sandboxes_page_async(
+        &self,
+        filter: &SandboxListFilter,
+    ) -> Result<SandboxListPage, ControlError> {
+        let cursor_pair = match filter.cursor.as_deref() {
+            Some(raw) => {
+                let (ct, cs) = decode_sandbox_cursor(raw).ok_or_else(|| {
+                    ControlError::InvalidSpec(format!("invalid sandbox list cursor: {raw:?}"))
+                })?;
+                Some((ct.to_owned(), cs.to_owned()))
+            }
+            None => None,
+        };
+        let client = self.get_client().await?;
+        let limit = filter.effective_limit();
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let statuses_param: Option<Vec<String>> = if filter.statuses.is_empty() {
+            None
+        } else {
+            Some(
+                filter
+                    .statuses
+                    .iter()
+                    .map(|s| sandbox_state_to_str(*s).to_owned())
+                    .collect(),
+            )
+        };
+        let labels_param: Option<Value> = if filter.labels.is_empty() {
+            None
+        } else {
+            Some(json!(filter.labels))
+        };
+        let cursor_tenant = cursor_pair.as_ref().map(|(t, _)| t.as_str());
+        let cursor_sandbox = cursor_pair.as_ref().map(|(_, s)| s.as_str());
+
+        let sql = format!(
+            "SELECT {SELECT_SANDBOX_COLS} \
+             FROM mabox_sandboxes \
+             WHERE ($1::text IS NULL OR tenant_id = $1) \
+               AND ($2::text[] IS NULL OR observed = ANY($2)) \
+               AND ($3::text IS NULL OR assigned_node = $3) \
+               AND ($4::jsonb IS NULL OR COALESCE(policy->'labels', '{{}}'::jsonb) @> $4) \
+               AND ($5::text IS NULL OR (tenant_id, sandbox_id) > ($5, $6)) \
+             ORDER BY tenant_id ASC, sandbox_id ASC \
+             LIMIT $7"
+        );
+        let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+        let rows = client
+            .query(
+                &stmt,
+                &[
+                    &filter.tenant,
+                    &statuses_param,
+                    &filter.node_id,
+                    &labels_param,
+                    &cursor_tenant,
+                    &cursor_sandbox,
+                    &fetch_limit,
+                ],
+            )
+            .await
+            .map_err(backend_err)?;
+        let mut sandboxes = Vec::with_capacity(rows.len().min(limit));
+        let mut has_more = false;
+        for row in rows {
+            if sandboxes.len() == limit {
+                has_more = true;
+                break;
+            }
+            sandboxes.push(decode_sandbox(&row, 0)?);
+        }
+        let next_cursor = if has_more {
+            sandboxes
+                .last()
+                .map(|sb| encode_sandbox_cursor(&sb.tenant, &sb.sandbox))
+        } else {
+            None
+        };
+        Ok(SandboxListPage {
+            sandboxes,
+            next_cursor,
+        })
+    }
+
+    /// Async newest-first paginated operation listing directly in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid cursor or database failure.
+    pub async fn list_operations_page_async(
+        &self,
+        filter: &OperationListFilter,
+    ) -> Result<OperationListPage, ControlError> {
+        let cursor_pair = match filter.cursor.as_deref() {
+            Some(raw) => {
+                let (ord, op_id) = decode_operation_cursor(raw).ok_or_else(|| {
+                    ControlError::InvalidSpec(format!("invalid operation list cursor: {raw:?}"))
+                })?;
+                let ord_i64 = u64_to_i64(ord, "operation cursor order")?;
+                Some((ord_i64, op_id.to_owned()))
+            }
+            None => None,
+        };
+        let client = self.get_client().await?;
+        let limit = filter.effective_limit();
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let kind_param = filter.kind.map(operation_kind_to_str);
+        let phase_param = filter.phase.map(operation_phase_to_str);
+        let cursor_order = cursor_pair.as_ref().map(|(o, _)| *o);
+        let cursor_id = cursor_pair.as_ref().map(|(_, id)| id.as_str());
+
+        let sql = format!(
+            "SELECT {SELECT_OPERATION_COLS}, insert_order \
+             FROM mabox_operations \
+             WHERE ($1::text IS NULL OR tenant_id = $1) \
+               AND ($2::text IS NULL OR sandbox_id = $2) \
+               AND ($3::text IS NULL OR kind = $3) \
+               AND ($4::text IS NULL OR phase = $4) \
+               AND ($5::bigint IS NULL OR (insert_order, operation_id) < ($5, $6)) \
+             ORDER BY insert_order DESC, operation_id DESC \
+             LIMIT $7"
+        );
+        let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+        let rows = client
+            .query(
+                &stmt,
+                &[
+                    &filter.tenant,
+                    &filter.sandbox,
+                    &kind_param,
+                    &phase_param,
+                    &cursor_order,
+                    &cursor_id,
+                    &fetch_limit,
+                ],
+            )
+            .await
+            .map_err(backend_err)?;
+        let mut operations = Vec::with_capacity(rows.len().min(limit));
+        let mut last_order: Option<u64> = None;
+        let mut has_more = false;
+        for row in rows {
+            if operations.len() == limit {
+                has_more = true;
+                break;
+            }
+            let op = decode_operation(&row, 0)?;
+            let order = i64_to_u64(
+                row.try_get::<_, i64>(9).map_err(backend_err)?,
+                "insert_order",
+            )?;
+            last_order = Some(order);
+            operations.push(op);
+        }
+        let next_cursor = if has_more {
+            match (last_order, operations.last()) {
+                (Some(order), Some(op)) => Some(encode_operation_cursor(order, &op.id)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Ok(OperationListPage {
+            operations,
+            next_cursor,
+        })
     }
 
     /// Async lock-free `assign_node`.
@@ -4060,6 +4271,38 @@ impl ControlStore for NormalizedPostgresStore {
     ) -> Result<Option<u64>, ControlError> {
         self.block_on_control(self.reconcile_node_restart_at_async(node, at_unix_ms))
             .map(Some)
+    }
+
+    fn try_reconcile_node_restart_preserving_at(
+        &mut self,
+        node: &NodeId,
+        preserved_sandboxes: &HashSet<String>,
+        at_unix_ms: u64,
+    ) -> Result<Option<NodeRestartReconcileReport>, ControlError> {
+        self.block_on_control(self.reconcile_node_restart_preserving_at_async(
+            node,
+            preserved_sandboxes,
+            at_unix_ms,
+        ))
+        .map(Some)
+    }
+
+    fn try_list_sandboxes_page(
+        &self,
+        filter: &SandboxListFilter,
+    ) -> Result<Option<SandboxListPage>, StoreError> {
+        self.block_on_control(self.list_sandboxes_page_async(filter))
+            .map(Some)
+            .map_err(|err| StoreError::Backend(err.to_string()))
+    }
+
+    fn try_list_operations_page(
+        &self,
+        filter: &OperationListFilter,
+    ) -> Result<Option<OperationListPage>, StoreError> {
+        self.block_on_control(self.list_operations_page_async(filter))
+            .map(Some)
+            .map_err(|err| StoreError::Backend(err.to_string()))
     }
 
     fn try_assign_node(

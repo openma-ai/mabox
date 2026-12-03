@@ -35,8 +35,9 @@ use mabox_proxy::ingress_tunnel::{SandboxIngressTarget, WorkerIngressRegistry};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 
 use super::{
-    CheckpointRef, HostMemoryInfo, LoopbackNode, ManagedRuntime, OvercommitConfig,
-    PreparedLoopbackExec, RuntimeControl, SandboxTelemetrySnapshot, detect_local_host_memory_info,
+    CheckpointRef, HostMemoryInfo, LoopbackNode, ManagedRuntime, NodeMetrics, OvercommitConfig,
+    PreparedLoopbackExec, ReattachReport, RuntimeControl, SandboxTelemetrySnapshot,
+    UpgradeDrainReport, detect_local_host_memory_info,
 };
 
 /// Default consistent-hash shard count for OS-backed runtimes (`Firecracker`,
@@ -71,6 +72,7 @@ pub struct WorkerPollRequest {
     pub reattach_capable: bool,
     pub reattach_mode: Option<String>,
     pub reattached_sandboxes: Vec<ReattachedSandbox>,
+    pub preserved_sandboxes: Vec<String>,
 }
 
 /// Typed poll response returned by a [`ControlTransport`].
@@ -210,6 +212,7 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
 
 /// Configuration for [`run_sharded_worker`].
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ShardedWorkerConfig {
     pub node_id: String,
     pub pool: String,
@@ -248,10 +251,20 @@ pub struct ShardedWorkerConfig {
     /// Verified surviving sandboxes discovered via `mabox-vm-shim` on startup
     /// (sent on the first `restarted = true` poll with `reattach_mode = "verified_shims"`).
     pub initial_reattached_sandboxes: Vec<ReattachedSandbox>,
+    /// Direct-runtime sandbox IDs successfully reattached on startup, reported
+    /// on the initial `restarted: true` poll so the control plane preserves them.
+    pub preserved_sandboxes: Vec<String>,
     /// Optional flag set on `SIGUSR2` Track A hot handover: when `true` upon
     /// shutdown, the worker exits polling without pausing/destroying running
     /// shims so `v_new` reattaches with 0 ms VM pause.
     pub handover_flag: Option<Arc<AtomicBool>>,
+    /// When `true` and the host is NOT being spot-preempted, graceful SIGTERM
+    /// shutdown detaches live non-UFFD Firecracker microVMs via
+    /// `prepare_for_upgrade` so a rolling worker restart reattaches them with
+    /// zero VM downtime.
+    pub preserve_on_shutdown: bool,
+    /// Optional lock-free Prometheus metrics collector shared with the node `/metrics` endpoint.
+    pub metrics: Option<Arc<NodeMetrics>>,
 }
 
 #[derive(Clone, Debug)]
@@ -297,6 +310,7 @@ struct WorkerShared<T> {
     ingress_registry: Option<Arc<WorkerIngressRegistry>>,
     on_edge_tunnel_addrs: Option<Arc<dyn Fn(Vec<String>) + Send + Sync>>,
     active_fences: Arc<StdMutex<HashMap<String, ActiveSandboxFence>>>,
+    metrics: Option<Arc<NodeMetrics>>,
 }
 
 impl<T: Clone> Clone for WorkerShared<T> {
@@ -319,6 +333,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
             ingress_registry: self.ingress_registry.clone(),
             on_edge_tunnel_addrs: self.on_edge_tunnel_addrs.clone(),
             active_fences: Arc::clone(&self.active_fences),
+            metrics: self.metrics.clone(),
         }
     }
 }
@@ -522,6 +537,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             }
             initial
         })),
+        metrics: config.metrics.clone(),
     };
 
     let node_pool = normalize_pool_id(&config.pool).to_owned();
@@ -553,6 +569,9 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             shared.cache_scan_dirty.store(true, Ordering::Release);
             let host_mem = detect_local_host_memory_info();
             host_memory_used_pct = host_mem.as_ref().map_or(0, HostMemoryInfo::used_pct);
+            if let Some(metrics) = &shared.metrics {
+                metrics.set_host_memory_used_pct(host_memory_used_pct);
+            }
             if let Some(mem) = host_mem
                 && config.overcommit.is_under_balloon_pressure(mem)
             {
@@ -584,14 +603,17 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 let _ = tokio::task::spawn_blocking(move || {
                     match guard.agent().runtime().run_local_gc(SystemTime::now()) {
                         Ok(Some(report)) => {
-                            eprintln!(
-                                "{prefix} local gc completed scanned={} deleted={} retained={}",
-                                report.scanned_blobs, report.deleted_blobs, report.retained_blobs
+                            tracing::info!(
+                                component = prefix,
+                                scanned = report.scanned_blobs,
+                                deleted = report.deleted_blobs,
+                                retained = report.retained_blobs,
+                                "local gc completed"
                             );
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            eprintln!("{prefix} local gc failed: {error}");
+                            tracing::warn!(component = prefix, error = %error, "local gc failed");
                         }
                     }
                 })
@@ -623,6 +645,11 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             .ingress_registry
             .as_ref()
             .map_or_else(Vec::new, |reg| reg.active_sandbox_ids());
+        if let Some(metrics) = &shared.metrics {
+            metrics.set_active_sandboxes(
+                u64::try_from(active_ingress_sandboxes.len()).unwrap_or(u64::MAX),
+            );
+        }
         let poll_req = WorkerPollRequest {
             node_id: config.node_id.clone(),
             pool: node_pool.clone(),
@@ -651,6 +678,11 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             } else {
                 Vec::new()
             },
+            preserved_sandboxes: if restarted {
+                config.preserved_sandboxes.clone()
+            } else {
+                Vec::new()
+            },
         };
 
         let poll_result = if let Some(notify) = &node_notify {
@@ -672,6 +704,9 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             };
             match poll_outcome {
                 Ok(resp) => {
+                    if let Some(metrics) = &shared.metrics {
+                        metrics.inc_poll();
+                    }
                     if !registered {
                         registered = true;
                     }
@@ -720,10 +755,14 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             };
             match poll_outcome {
                 Ok(resp) => {
+                    if let Some(metrics) = &shared.metrics {
+                        metrics.inc_poll();
+                    }
                     if !registered {
-                        eprintln!(
-                            "{} registered with control plane node_id={}",
-                            config.log_prefix, config.node_id
+                        tracing::info!(
+                            component = config.log_prefix,
+                            node_id = %config.node_id,
+                            "registered with control plane"
                         );
                         registered = true;
                     }
@@ -765,14 +804,23 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         };
 
         if let Err(error) = poll_result {
+            if let Some(metrics) = &shared.metrics {
+                metrics.inc_poll_error();
+            }
             if registered {
-                eprintln!(
-                    "{} lost control registration node_id={}: {error}",
-                    config.log_prefix, config.node_id
+                tracing::warn!(
+                    component = config.log_prefix,
+                    node_id = %config.node_id,
+                    error = %error,
+                    "lost control registration"
                 );
                 registered = false;
             } else {
-                eprintln!("{} control poll unavailable: {error}", config.log_prefix);
+                tracing::warn!(
+                    component = config.log_prefix,
+                    error = %error,
+                    "control poll unavailable"
+                );
             }
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_millis(250)) => {}
@@ -800,12 +848,30 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         .as_ref()
         .is_some_and(|flag| flag.load(Ordering::Acquire))
     {
-        eprintln!(
-            "{} Track A hot handover requested: leaving {} live shim(s) untouched for v_new reattach",
-            config.log_prefix,
-            shared.active_fences.lock().map_or(0, |guard| guard.len())
+        tracing::info!(
+            component = config.log_prefix,
+            live_shims = shared.active_fences.lock().map_or(0, |guard| guard.len()),
+            "Track A hot handover requested: leaving live shims untouched for v_new reattach"
         );
         return WorkerDrainReport::default();
+    }
+
+    let host_preempting = config
+        .preemption_checker
+        .as_ref()
+        .is_some_and(|check| check());
+    if config.preserve_on_shutdown && !host_preempting {
+        let upgrade_report = prepare_for_upgrade_all_shards(&shared.shards).await;
+        if !upgrade_report.detached_for_reattach.is_empty()
+            || !upgrade_report.marked_fail_closed.is_empty()
+        {
+            tracing::info!(
+                component = config.log_prefix,
+                detached = upgrade_report.detached_for_reattach.len(),
+                fail_closed = upgrade_report.marked_fail_closed.len(),
+                "prepared rolling upgrade"
+            );
+        }
     }
 
     let drain_report = drain_all_shards_with_reporting(
@@ -875,6 +941,74 @@ async fn flush_completed_async_volume_syncs<T: ControlTransport>(ctx: &WorkerSha
             );
         }
     }
+}
+
+/// Reattaches live Firecracker sandboxes across consistent-hash `shards`,
+/// registers them in each shard's `NodeAgent` and optional
+/// `WorkerIngressRegistry`, and cleans up only non-reattached orphan runtimes.
+///
+/// # Errors
+///
+/// Returns an error if scanning or orphan cleanup fails.
+pub fn reattach_sharded_sandboxes(
+    shards: &[NodeShard],
+    ingress_registry: Option<&WorkerIngressRegistry>,
+) -> Result<ReattachReport, String> {
+    let shard_count = shards.len();
+    if shard_count == 0 {
+        return Ok(ReattachReport::default());
+    }
+    let mut combined = ReattachReport::default();
+    for (idx, shard) in shards.iter().enumerate() {
+        let mut node = shard.blocking_lock();
+        let report = node
+            .agent_mut()
+            .runtime_mut()
+            .reattach_sandboxes_matching(|sb_id| worker_shard_index(sb_id, shard_count) == idx)
+            .map_err(|err| err.to_string())?;
+        for info in &report.reattached {
+            node.agent_mut().register_reattached_sandbox(
+                info.sandbox_id.clone(),
+                info.state,
+                info.last_checkpoint.clone(),
+            );
+            if let Some(reg) = ingress_registry {
+                reg.register(
+                    info.sandbox_id.as_str().to_owned(),
+                    SandboxIngressTarget::firecracker_vsock(info.vsock_path.clone()),
+                );
+            }
+        }
+        combined.reattached.extend(report.reattached);
+        combined.failed.extend(report.failed);
+    }
+    let skip_ids = combined.reattached_ids();
+    if let Some(first) = shards.first() {
+        let node = first.blocking_lock();
+        let _ = node
+            .agent()
+            .runtime()
+            .cleanup_orphans_skipping(&skip_ids)
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(combined)
+}
+
+/// Detaches reattachable live microVMs across all worker shards during a
+/// graceful rolling worker restart.
+pub async fn prepare_for_upgrade_all_shards(shards: &[NodeShard]) -> UpgradeDrainReport {
+    let mut combined = UpgradeDrainReport::default();
+    for shard in shards {
+        let mut node = shard.lock().await;
+        let report = node.agent_mut().runtime_mut().prepare_for_upgrade();
+        combined
+            .detached_for_reattach
+            .extend(report.detached_for_reattach);
+        combined
+            .marked_fail_closed
+            .extend(report.marked_fail_closed);
+    }
+    combined
 }
 
 fn dispatch_batch<T: ControlTransport>(
@@ -1067,9 +1201,10 @@ async fn execute_exec_signal_dispatch<T: ControlTransport>(
     };
 
     if let Err(error) = ctx.transport.post_exec_signal_event(event).await {
-        eprintln!(
-            "{} worker exec signal event delivery failed: {error}",
-            ctx.log_prefix
+        tracing::warn!(
+            component = ctx.log_prefix,
+            error = %error,
+            "worker exec signal event delivery failed"
         );
     }
 }
@@ -1284,9 +1419,10 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
     };
 
     if let Err(error) = ctx.transport.complete_data_rpc(rpc_id, result).await {
-        eprintln!(
-            "{} worker data RPC completion delivery failed: {error}",
-            ctx.log_prefix
+        tracing::warn!(
+            component = ctx.log_prefix,
+            error = %error,
+            "worker data RPC completion delivery failed"
         );
     }
 }
@@ -1336,9 +1472,11 @@ async fn execute_volume_delete_dispatch<T: ControlTransport>(
         },
     };
     if let Err(err) = ctx.transport.post_volume_event(event).await {
-        eprintln!(
-            "{} failed to report volume delete event {op_id}: {err}",
-            ctx.log_prefix
+        tracing::warn!(
+            component = ctx.log_prefix,
+            op_id = %op_id,
+            error = %err,
+            "failed to report volume delete event"
         );
     }
     if let Ok(mut guard) = ctx.in_flight.lock() {
@@ -1398,9 +1536,11 @@ async fn execute_checkpoint_delete_dispatch<T: ControlTransport>(
         },
     };
     if let Err(err) = ctx.transport.post_checkpoint_delete_event(event).await {
-        eprintln!(
-            "{} failed to report checkpoint delete event {op_id}: {err}",
-            ctx.log_prefix
+        tracing::warn!(
+            component = ctx.log_prefix,
+            op_id = %op_id,
+            error = %err,
+            "failed to report checkpoint delete event"
         );
     }
     if let Ok(mut guard) = ctx.in_flight.lock() {
@@ -1501,9 +1641,11 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
         },
     };
     if let Err(err) = ctx.transport.post_template_event(event).await {
-        eprintln!(
-            "{} failed to report template build event {op_id}: {err}",
-            ctx.log_prefix
+        tracing::warn!(
+            component = ctx.log_prefix,
+            op_id = %op_id,
+            error = %err,
+            "failed to report template build event"
         );
     }
     if let Ok(mut guard) = ctx.in_flight.lock() {
@@ -1637,6 +1779,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
         }
     }
 
+    if let Some(metrics) = &ctx.metrics {
+        metrics.record_command(event.error.is_none());
+    }
     if is_start
         && event.observed == SandboxStateWire::Running
         && let Some(hook) = &ctx.on_sandbox_started
@@ -1663,9 +1808,11 @@ async fn execute_command_dispatch<T: ControlTransport>(
             })
             .await
         {
-            eprintln!(
-                "{} worker volume sync event delivery failed volume={volume_id}: {error}",
-                ctx.log_prefix
+            tracing::warn!(
+                component = ctx.log_prefix,
+                volume = %volume_id,
+                error = %error,
+                "worker volume sync event delivery failed"
             );
         }
     }
@@ -1675,7 +1822,11 @@ async fn execute_command_dispatch<T: ControlTransport>(
         .post_event(tenant, sandbox_name, event, telemetry)
         .await
     {
-        eprintln!("{} worker event delivery failed: {error}", ctx.log_prefix);
+        tracing::warn!(
+            component = ctx.log_prefix,
+            error = %error,
+            "worker event delivery failed"
+        );
     }
 
     if let Ok(mut guard) = ctx.in_flight.lock() {
@@ -1690,6 +1841,7 @@ async fn execute_exec_dispatch<T: ControlTransport>(
     dispatch: NodeExecDispatch,
     op_id: String,
 ) {
+    let exec_started = Instant::now();
     let tenant = dispatch.tenant.clone();
     let sandbox_name = dispatch.request.sandbox.clone();
     let shard = Arc::clone(&ctx.shards[worker_shard_index(&sandbox_name, ctx.shards.len())]);
@@ -1774,15 +1926,19 @@ async fn execute_exec_dispatch<T: ControlTransport>(
         }
     };
     drop(permit);
+    if let Some(metrics) = &ctx.metrics {
+        metrics.record_exec(result.error.is_none(), exec_started.elapsed());
+    }
 
     if let Err(error) = ctx
         .transport
         .post_exec_event(tenant, sandbox_name, result)
         .await
     {
-        eprintln!(
-            "{} worker exec event delivery failed: {error}",
-            ctx.log_prefix
+        tracing::warn!(
+            component = ctx.log_prefix,
+            error = %error,
+            "worker exec event delivery failed"
         );
     }
 
@@ -1810,8 +1966,10 @@ pub async fn reclaim_across_shards(shards: &Arc<Vec<NodeShard>>, log_prefix: &st
         }
     }
     if total_reclaimed > 0 {
-        eprintln!(
-            "{log_prefix} virtio-balloon reclaimed memory from {total_reclaimed} active VM(s)"
+        tracing::info!(
+            component = log_prefix,
+            reclaimed_vms = total_reclaimed,
+            "virtio-balloon reclaimed memory"
         );
     }
     total_reclaimed
@@ -1929,9 +2087,11 @@ where
                     committed.push((id.as_str().to_owned(), cp_id, timestamp));
                 }
                 Err(error) => {
-                    eprintln!(
-                        "{log_prefix} shutdown checkpoint failed sandbox_id={} error={error}",
-                        id.as_str()
+                    tracing::warn!(
+                        component = log_prefix,
+                        sandbox_id = %id.as_str(),
+                        error = %error,
+                        "shutdown checkpoint failed"
                     );
                     report.failed += 1;
                 }
@@ -1945,9 +2105,11 @@ where
             match node.agent_mut().destroy(&id) {
                 Ok(_) => report.destroyed += 1,
                 Err(error) => {
-                    eprintln!(
-                        "{log_prefix} shutdown destroy failed sandbox_id={} error={error}",
-                        id.as_str()
+                    tracing::warn!(
+                        component = log_prefix,
+                        sandbox_id = %id.as_str(),
+                        error = %error,
+                        "shutdown destroy failed"
                     );
                     report.failed += 1;
                 }
@@ -2165,7 +2327,10 @@ mod tests {
             supported_compat_classes: Vec::new(),
             reattach_capable: false,
             initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
             handover_flag: None,
+            preserve_on_shutdown: false,
+            metrics: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2329,7 +2494,10 @@ mod tests {
             supported_compat_classes: Vec::new(),
             reattach_capable: false,
             initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
             handover_flag: None,
+            preserve_on_shutdown: false,
+            metrics: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2443,7 +2611,10 @@ mod tests {
             supported_compat_classes: Vec::new(),
             reattach_capable: false,
             initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
             handover_flag: None,
+            preserve_on_shutdown: false,
+            metrics: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2542,7 +2713,10 @@ mod tests {
             supported_compat_classes: Vec::new(),
             reattach_capable: false,
             initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
             handover_flag: None,
+            preserve_on_shutdown: false,
+            metrics: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2668,7 +2842,10 @@ mod tests {
             supported_compat_classes: Vec::new(),
             reattach_capable: true,
             initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
             handover_flag: Some(Arc::clone(&handover_flag)),
+            preserve_on_shutdown: false,
+            metrics: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

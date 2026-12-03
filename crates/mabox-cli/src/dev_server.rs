@@ -207,6 +207,7 @@ impl ControlTransport for DirectControlTransport {
                 reattach_capable: request.reattach_capable,
                 reattach_mode: request.reattach_mode,
                 reattached_sandboxes: request.reattached_sandboxes,
+                preserved_sandboxes: request.preserved_sandboxes,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -509,7 +510,10 @@ pub async fn start_dev_server(
         supported_compat_classes: Vec::new(),
         reattach_capable: false,
         initial_reattached_sandboxes: Vec::new(),
+        preserved_sandboxes: Vec::new(),
         handover_flag: None,
+        preserve_on_shutdown: false,
+        metrics: None,
     };
     let (advertised_cpu, advertised_memory_mib) =
         compute_worker_advertised_capacity(&worker_config, detect_local_host_memory_info());

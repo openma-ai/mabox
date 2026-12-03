@@ -229,6 +229,41 @@ impl FirecrackerClient {
         self.put_json("/snapshot/load", request)
     }
 
+    /// Queries `GET /` on the Firecracker API socket to verify the VMM is live
+    /// and inspect its current state (`Not started`, `Running`, `Paused`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the socket is unreachable or the response
+    /// cannot be decoded.
+    pub fn get_instance_info(&self) -> Result<InstanceInfo, FirecrackerError> {
+        #[cfg(unix)]
+        {
+            let request = render_get_request_bytes("/", "close");
+            let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(&request)
+                .map_err(FirecrackerError::Write)?;
+            let response =
+                read_http_response(&mut reader).map_err(HttpReadError::into_client_error)?;
+            check_http_response(&response)?;
+            serde_json::from_slice(&response.body).map_err(|err| {
+                FirecrackerError::InvalidResponse(format!(
+                    "failed to decode Firecracker instance info: {err}"
+                ))
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Err(FirecrackerError::Connect(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Firecracker Unix socket API requires Linux/Unix",
+            )))
+        }
+    }
+
     fn put_json<T: Serialize>(&self, path: &str, value: &T) -> Result<(), FirecrackerError> {
         self.request_json("PUT", path, value)
     }
@@ -516,6 +551,65 @@ impl FirecrackerSession {
         self.put_json("/snapshot/load", request)
     }
 
+    /// Queries `GET /` over the keep-alive session to verify an existing
+    /// Firecracker VMM process is responsive during worker reattach.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerError`] when the API socket cannot be reached or the
+    /// response cannot be decoded.
+    pub fn get_instance_info(&mut self) -> Result<InstanceInfo, FirecrackerError> {
+        #[cfg(unix)]
+        {
+            let request = render_get_request_bytes("/", "keep-alive");
+            for attempt in 0..2_u8 {
+                let reused = self.reader.is_some();
+                let reader = if let Some(reader) = self.reader.as_mut() {
+                    reader
+                } else {
+                    let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
+                    self.reader.insert(BufReader::new(stream))
+                };
+
+                let response_result = if let Err(error) = reader.get_mut().write_all(&request) {
+                    Err(SessionAttemptError::Write(error))
+                } else {
+                    read_http_response(reader).map_err(SessionAttemptError::Read)
+                };
+
+                match response_result {
+                    Ok(response) => {
+                        if !response.keep_alive {
+                            self.reader = None;
+                        }
+                        check_http_response(&response)?;
+                        return serde_json::from_slice(&response.body).map_err(|err| {
+                            FirecrackerError::InvalidResponse(format!(
+                                "failed to decode Firecracker instance info: {err}"
+                            ))
+                        });
+                    }
+                    Err(error) => {
+                        self.reader = None;
+                        if reused && attempt == 0 && error.is_retryable_on_reused() {
+                            continue;
+                        }
+                        return Err(error.into_client_error());
+                    }
+                }
+            }
+            unreachable!("keep-alive request loop returns on attempt 0 or 1")
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (&self.socket_path, self.timeout);
+            Err(FirecrackerError::Connect(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Firecracker Unix socket API requires Linux/Unix",
+            )))
+        }
+    }
+
     fn put_json<T: Serialize>(&mut self, path: &str, value: &T) -> Result<(), FirecrackerError> {
         self.request_json("PUT", path, value)
     }
@@ -537,21 +631,17 @@ impl FirecrackerSession {
 
             for attempt in 0..2_u8 {
                 let reused = self.reader.is_some();
-                if self.reader.is_none() {
+                let reader = if let Some(reader) = self.reader.as_mut() {
+                    reader
+                } else {
                     let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
-                    self.reader = Some(BufReader::new(stream));
-                }
+                    self.reader.insert(BufReader::new(stream))
+                };
 
-                let response_result = {
-                    let reader = self
-                        .reader
-                        .as_mut()
-                        .expect("session stream initialized above");
-                    if let Err(error) = reader.get_mut().write_all(&request) {
-                        Err(SessionAttemptError::Write(error))
-                    } else {
-                        read_http_response(reader).map_err(SessionAttemptError::Read)
-                    }
+                let response_result = if let Err(error) = reader.get_mut().write_all(&request) {
+                    Err(SessionAttemptError::Write(error))
+                } else {
+                    read_http_response(reader).map_err(SessionAttemptError::Read)
                 };
 
                 match response_result {
@@ -690,6 +780,19 @@ impl CpuTemplate {
             Self::None => "None",
         }
     }
+}
+
+/// Live Firecracker instance metadata returned by `GET /`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InstanceInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub vmm_version: String,
+    #[serde(default)]
+    pub app_name: String,
 }
 
 /// Firecracker boot source configuration.
@@ -1048,6 +1151,11 @@ fn render_empty_request_bytes(method: &str, path: &str, connection: &str) -> Vec
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: {connection}\r\n\r\n",
     );
     request
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn render_get_request_bytes(path: &str, connection: &str) -> Vec<u8> {
+    render_empty_request_bytes("GET", path, connection)
 }
 
 #[cfg_attr(not(any(unix, test)), allow(dead_code))]
@@ -2151,5 +2259,51 @@ mod tests {
 
         assert_eq!(RateLimiter::from_disk_limits(None, None), None);
         assert_eq!(RateLimiter::from_disk_limits(Some(0), Some(0)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_instance_info_reads_live_vmm_state() {
+        let socket_path = std::env::temp_dir().join(format!(
+            "mabox-fc-info-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("bind unix listener");
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).expect("read req line");
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).expect("read hdr");
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+            }
+            let body = r#"{"id":"sb-reattach","state":"Running","vmm_version":"1.9.0","app_name":"Firecracker"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write resp");
+            req_line
+        });
+
+        let mut session = crate::FirecrackerSession::new(&socket_path);
+        let info = session.get_instance_info().expect("get_instance_info");
+        assert_eq!(info.id, "sb-reattach");
+        assert_eq!(info.state, "Running");
+        assert_eq!(info.vmm_version, "1.9.0");
+        assert_eq!(info.app_name, "Firecracker");
+
+        let req_line = server.join().expect("server join");
+        let _ = std::fs::remove_file(&socket_path);
+        assert!(req_line.starts_with("GET / HTTP/1.1"));
     }
 }

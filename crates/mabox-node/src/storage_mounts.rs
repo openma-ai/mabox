@@ -27,6 +27,7 @@ use mabox_control::{
 };
 use mabox_oci::{Ext4PackOptions, pack_ext4_rootfs};
 use mabox_storage::{Digest, GcReport, LayerStore, StorageError, clone_file_cow};
+use serde::{Deserialize, Serialize};
 
 const MIB: u64 = 1024 * 1024;
 const DEFAULT_VOLUME_SIZE_MIB: u32 = 256;
@@ -103,7 +104,7 @@ pub struct PreparedDrive {
 
 /// Writable persistent volume attached to a running sandbox that must be synced
 /// back to durable CAS / object storage when the sandbox pauses or destroys.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AttachedWritableVolume {
     pub volume_id: String,
     pub host_path: PathBuf,

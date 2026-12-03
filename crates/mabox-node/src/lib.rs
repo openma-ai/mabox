@@ -1836,6 +1836,29 @@ impl FirecrackerRuntime {
         &self.storage
     }
 
+    /// Removes one durable checkpoint manifest (remote and local) and runs an
+    /// immediate best-effort GC pass to reclaim unreferenced CAS blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Storage`] when removing the manifest
+    /// fails or GC encounters a fatal storage error (concurrent GC passes are
+    /// tolerated and return `Ok(None)`).
+    pub fn remove_checkpoint(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, FirecrackerRuntimeError> {
+        self.storage
+            .remove_checkpoint(source_sandbox, checkpoint_id)
+            .map_err(FirecrackerRuntimeError::Storage)?;
+        match self.storage.gc(SystemTime::now()) {
+            Ok(report) => Ok(Some(report)),
+            Err(StorageError::GcInProgress) => Ok(None),
+            Err(error) => Err(FirecrackerRuntimeError::Storage(error)),
+        }
+    }
+
     /// Returns a point-in-time snapshot of `userfaultfd` lazy-memory counters
     /// when the sandbox is backed by an active built-in `mabox-uffd` server.
     #[must_use]
@@ -4780,6 +4803,19 @@ where
             .ok_or_else(|| NodeError::NotFound(id.clone()))
     }
 
+    fn clear_existing_for_restore(&mut self, id: &SandboxId) -> Result<(), NodeError<R::Error>> {
+        let Some(state) = self.sandboxes.get(id).map(|record| record.state) else {
+            return Ok(());
+        };
+        if matches!(state, SandboxState::Running | SandboxState::Paused) {
+            self.destroy(id)?;
+        } else {
+            let _ = self.runtime.destroy(id);
+            self.sandboxes.remove(id);
+        }
+        Ok(())
+    }
+
     /// Renews a lease without exceeding its hard deadline.
     ///
     /// A request received after the soft or hard deadline is rejected. A
@@ -5123,17 +5159,19 @@ where
                 .pause(&id, CheckpointRef::new(checkpoint_id.clone())),
             NodeCommandKind::Restore { checkpoint } => {
                 let source_sandbox = checkpoint.source_sandbox.as_str();
-                self.agent.restore_at_from_with_policy(
-                    &id,
-                    spec,
-                    source_sandbox,
-                    CheckpointRef::from_source(
-                        source_sandbox.to_owned(),
-                        checkpoint.checkpoint_id.clone(),
-                    ),
-                    policy,
-                    unix_now_ms(),
-                )
+                self.agent.clear_existing_for_restore(&id).and_then(|()| {
+                    self.agent.restore_at_from_with_policy(
+                        &id,
+                        spec,
+                        source_sandbox,
+                        CheckpointRef::from_source(
+                            source_sandbox.to_owned(),
+                            checkpoint.checkpoint_id.clone(),
+                        ),
+                        policy,
+                        unix_now_ms(),
+                    )
+                })
             }
             NodeCommandKind::Destroy => self.agent.destroy(&id),
         }
@@ -6805,5 +6843,164 @@ mod tests {
         let status = child.wait().expect("reap terminated sleep child");
         assert!(!status.success());
         assert!(!super::process_alive(pid));
+    }
+
+    #[test]
+    fn loopback_node_in_place_restore_replaces_paused_sandbox_with_historical_checkpoint() {
+        let mut node = LoopbackNode::new(NodeAgent::new(crate::InMemoryRuntime::default()));
+        let policy = SandboxPolicy::default();
+        let sb_spec = spec();
+
+        let started = node
+            .apply_with_policy(
+                &NodeCommand {
+                    operation_id: "op-start".to_owned(),
+                    sandbox: "sb-rollback".to_owned(),
+                    generation: 1,
+                    fence_token: 1,
+                    kind: NodeCommandKind::Start,
+                },
+                &sb_spec,
+                &policy,
+            )
+            .expect("start");
+        assert_eq!(started.observed, mabox_control::SandboxStateWire::Running);
+
+        let cp1 = node
+            .apply_with_policy(
+                &NodeCommand {
+                    operation_id: "op-cp1".to_owned(),
+                    sandbox: "sb-rollback".to_owned(),
+                    generation: 1,
+                    fence_token: 1,
+                    kind: NodeCommandKind::Snapshot {
+                        checkpoint_id: "cp-1".to_owned(),
+                    },
+                },
+                &sb_spec,
+                &policy,
+            )
+            .expect("cp-1");
+        assert_eq!(cp1.observed, mabox_control::SandboxStateWire::Paused);
+
+        node.apply_with_policy(
+            &NodeCommand {
+                operation_id: "op-resume".to_owned(),
+                sandbox: "sb-rollback".to_owned(),
+                generation: 1,
+                fence_token: 1,
+                kind: NodeCommandKind::Resume,
+            },
+            &sb_spec,
+            &policy,
+        )
+        .expect("resume");
+
+        let cp2 = node
+            .apply_with_policy(
+                &NodeCommand {
+                    operation_id: "op-cp2".to_owned(),
+                    sandbox: "sb-rollback".to_owned(),
+                    generation: 1,
+                    fence_token: 1,
+                    kind: NodeCommandKind::Snapshot {
+                        checkpoint_id: "cp-2".to_owned(),
+                    },
+                },
+                &sb_spec,
+                &policy,
+            )
+            .expect("cp-2");
+        assert_eq!(cp2.observed, mabox_control::SandboxStateWire::Paused);
+
+        // In-place rollback on the same LoopbackNode from paused cp-2 back to cp-1!
+        let restored = node
+            .apply_with_policy(
+                &NodeCommand {
+                    operation_id: "op-restore-cp1".to_owned(),
+                    sandbox: "sb-rollback".to_owned(),
+                    generation: 2,
+                    fence_token: 2,
+                    kind: NodeCommandKind::Restore {
+                        checkpoint: mabox_control::CheckpointRef {
+                            source_sandbox: "sb-rollback".to_owned(),
+                            checkpoint_id: "cp-1".to_owned(),
+                        },
+                    },
+                },
+                &sb_spec,
+                &policy,
+            )
+            .expect("in-place historical restore must destroy stale instance and succeed");
+        assert_eq!(restored.observed, mabox_control::SandboxStateWire::Running);
+        assert_eq!(
+            restored
+                .checkpoint
+                .as_ref()
+                .map(|c| c.checkpoint_id.as_str()),
+            Some("cp-1")
+        );
+    }
+
+    #[test]
+    fn firecracker_remove_checkpoint_reclaims_unreferenced_cas_blobs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mabox-fc-remove-cp-gc-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let kernel = root.join("vmlinux");
+        let rootfs = root.join("rootfs.ext4");
+        let fc_bin = root.join("firecracker");
+        let vmstate = root.join("vmstate.bin");
+        let mem1 = root.join("mem1.bin");
+        let mem2 = root.join("mem2.bin");
+        std::fs::write(&kernel, b"kernel").expect("kernel");
+        std::fs::write(&rootfs, b"shared-base-rootfs-bytes").expect("rootfs");
+        std::fs::write(&fc_bin, b"fc").expect("fc");
+        std::fs::write(&vmstate, b"shared-vmstate-bytes").expect("vmstate");
+        std::fs::write(&mem1, b"unique-checkpoint-1-memory-bytes").expect("mem1");
+        std::fs::write(&mem2, b"unique-checkpoint-2-memory-bytes").expect("mem2");
+
+        let cfg = super::FirecrackerRuntimeConfig::new(&fc_bin, &kernel, &root);
+        let mut runtime = FirecrackerRuntime::new(cfg);
+        runtime.storage = mabox_storage::LayerStore::with_config(
+            root.join("storage"),
+            mabox_storage::LayerStoreConfig {
+                gc_grace: Duration::ZERO,
+                ..mabox_storage::LayerStoreConfig::default()
+            },
+        );
+
+        let base_blob = runtime
+            .storage()
+            .put_file(&rootfs)
+            .expect("put shared base rootfs");
+        let m1 = runtime
+            .storage()
+            .commit_checkpoint("sb-gc", "cp-1", &base_blob.digest, &rootfs, &vmstate, &mem1)
+            .expect("commit cp-1");
+        let m2 = runtime
+            .storage()
+            .commit_checkpoint("sb-gc", "cp-2", &base_blob.digest, &rootfs, &vmstate, &mem2)
+            .expect("commit cp-2");
+
+        // Deleting cp-1 must remove its manifest and reclaim unique mem1 while retaining shared blobs and cp-2!
+        let gc = runtime
+            .remove_checkpoint("sb-gc", "cp-1")
+            .expect("remove cp-1")
+            .expect("gc report");
+        assert!(gc.deleted_blobs >= 1);
+        assert!(runtime.storage().load_checkpoint("sb-gc", "cp-1").is_err());
+        assert!(runtime.storage().load_checkpoint("sb-gc", "cp-2").is_ok());
+        assert!(runtime.storage().verify(&base_blob.digest).is_ok());
+        assert!(runtime.storage().verify(&m2.memory.digest).is_ok());
+        assert!(runtime.storage().verify(&m1.memory.digest).is_err());
+
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 }

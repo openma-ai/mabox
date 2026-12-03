@@ -222,8 +222,16 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_resume(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
+        "restore" => {
+            cmd_restore(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         "fork" => {
             cmd_fork(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "snapshot" | "snapshots" | "checkpoint" | "checkpoints" => {
+            cmd_snapshot(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "rm" | "destroy" => {
@@ -912,10 +920,78 @@ async fn cmd_resume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
     Ok(())
 }
 
+async fn cmd_restore(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut sandbox_id: Option<String> = None;
+    let mut checkpoint_id: Option<String> = None;
+    let mut node_id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--checkpoint" => checkpoint_id = Some(take_value(args, &mut i, "--checkpoint")?),
+            "--node" => node_id = Some(take_value(args, &mut i, "--node")?),
+            other if !other.starts_with('-') && sandbox_id.is_none() => {
+                sandbox_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox restore`: {other}")),
+        }
+    }
+    let sandbox_id = sandbox_id.ok_or_else(|| {
+        "usage: mabox restore <sandbox> [--checkpoint ID] [--node NODE]".to_owned()
+    })?;
+    let client = globals.client()?;
+    let latest = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
+    let rev = latest["revision"].as_u64().unwrap_or(0);
+    let target_node =
+        match node_id.or_else(|| latest["assigned_node"].as_str().map(ToOwned::to_owned)) {
+            Some(node) => node,
+            None => select_healthy_node(&client, 1, 256).await?,
+        };
+    let mut body = json!({
+        "op": "restore",
+        "tenant": globals.tenant,
+        "sandbox": sandbox_id,
+        "node_id": target_node,
+        "expected_revision": rev,
+        "idempotency_key": next_id("restore"),
+    });
+    if let Some(cp_id) = &checkpoint_id {
+        body["checkpoint_id"] = json!(cp_id);
+    }
+    let resp: Value = client
+        .post_json("/v1/command", &body)
+        .await
+        .map_err(|e| e.to_string())?;
+    let op_id = resp["operation_id"]
+        .as_str()
+        .ok_or_else(|| "missing operation_id from restore".to_owned())?;
+    wait_for_operation(&client, op_id, READY_TIMEOUT_MS).await?;
+    let updated = wait_for_observed(&client, &globals.tenant, &sandbox_id, "Running").await?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?
+        );
+    } else if let Some(cp_id) = checkpoint_id {
+        println!("restored {sandbox_id} to checkpoint {cp_id} on {target_node}");
+    } else {
+        println!("restored {sandbox_id} on {target_node}");
+    }
+    Ok(())
+}
+
 async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let mut source: Option<String> = None;
     let mut child_id: Option<String> = None;
     let mut node_id: Option<String> = None;
+    let mut checkpoint_id: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -928,6 +1004,7 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
             }
             "--id" => child_id = Some(take_value(args, &mut i, "--id")?),
             "--node" => node_id = Some(take_value(args, &mut i, "--node")?),
+            "--checkpoint" => checkpoint_id = Some(take_value(args, &mut i, "--checkpoint")?),
             other if !other.starts_with('-') && source.is_none() => {
                 source = Some(other.to_owned());
                 i += 1;
@@ -936,7 +1013,7 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
         }
     }
     let source = source.ok_or_else(|| {
-        "usage: mabox fork <source-sandbox> [--id CHILD] [--node NODE]".to_owned()
+        "usage: mabox fork <source-sandbox> [--checkpoint ID] [--id CHILD] [--node NODE]".to_owned()
     })?;
     let child = child_id.unwrap_or_else(|| next_id("fork"));
     let client = globals.client()?;
@@ -946,19 +1023,20 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
             Some(node) => node,
             None => select_healthy_node(&client, 1, 256).await?,
         };
+    let mut fork_body = json!({
+        "op": "fork",
+        "source_tenant": globals.tenant,
+        "source_sandbox": source,
+        "child_tenant": globals.tenant,
+        "child_sandbox": child,
+        "idempotency_key": next_id("fork"),
+        "now_unix_ms": unix_now_ms(),
+    });
+    if let Some(cp_id) = checkpoint_id {
+        fork_body["checkpoint_id"] = json!(cp_id);
+    }
     let forked: Value = client
-        .post_json(
-            "/v1/command",
-            &json!({
-                "op": "fork",
-                "source_tenant": globals.tenant,
-                "source_sandbox": source,
-                "child_tenant": globals.tenant,
-                "child_sandbox": child,
-                "idempotency_key": next_id("fork"),
-                "now_unix_ms": unix_now_ms(),
-            }),
-        )
+        .post_json("/v1/command", &fork_body)
         .await
         .map_err(|e| e.to_string())?;
     let child_rev = forked["sandbox"]["revision"].as_u64().unwrap_or(1);
@@ -990,6 +1068,275 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
         println!("{child}");
     }
     Ok(())
+}
+
+async fn cmd_snapshot(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, rest)) = args.split_first() else {
+        print_snapshot_help();
+        return Ok(());
+    };
+    match subcmd.as_str() {
+        "ls" | "list" => cmd_snapshot_ls(globals, rest).await,
+        "inspect" | "get" => cmd_snapshot_inspect(globals, rest).await,
+        "rm" | "delete" => cmd_snapshot_rm(globals, rest).await,
+        "-h" | "--help" | "help" => {
+            print_snapshot_help();
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown snapshot subcommand {other:?}; use `ls`, `inspect`, or `rm`"
+        )),
+    }
+}
+
+fn print_snapshot_help() {
+    println!(
+        "mabox snapshot — manage durable sandbox checkpoints and reclaim storage
+
+USAGE
+  mabox snapshot ls [SANDBOX]
+  mabox snapshot inspect <SANDBOX> <CHECKPOINT_ID>
+  mabox snapshot rm <SANDBOX> <CHECKPOINT_ID> [--no-wait] [--timeout-ms MS]"
+    );
+}
+
+async fn cmd_snapshot_ls(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut sandbox_filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && sandbox_filter.is_none() => {
+                sandbox_filter = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!("unknown argument for `mabox snapshot ls`: {other}"));
+            }
+        }
+    }
+    let client = globals.client()?;
+    let path = match &sandbox_filter {
+        Some(sb) => format!("/v1/sandboxes/{sb}/checkpoints?tenant={}", globals.tenant),
+        None => format!("/v1/checkpoints?tenant={}", globals.tenant),
+    };
+    let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<24} {:<24} {:<10} {:<14} {:<12} CREATED_MS",
+        "SANDBOX", "CHECKPOINT", "STATUS", "NODE", "BYTES"
+    );
+    if let Some(list) = resp["checkpoints"].as_array() {
+        for cp in list {
+            let bytes = cp["storage_bytes"]
+                .as_u64()
+                .map_or_else(|| "-".to_owned(), |b| b.to_string());
+            println!(
+                "{:<24} {:<24} {:<10} {:<14} {:<12} {}",
+                cp["sandbox"].as_str().unwrap_or("-"),
+                cp["checkpoint_id"].as_str().unwrap_or("-"),
+                cp["status"].as_str().unwrap_or("-"),
+                cp["node_id"].as_str().unwrap_or("-"),
+                bytes,
+                cp["created_unix_ms"].as_u64().unwrap_or(0),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_snapshot_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let (sandbox, checkpoint_id) = parse_two_positional_args(
+        globals,
+        args,
+        "mabox snapshot inspect <sandbox> <checkpoint-id>",
+    )?;
+    let client = globals.client()?;
+    let path = format!(
+        "/v1/sandboxes/{sandbox}/checkpoints/{checkpoint_id}?tenant={}",
+        globals.tenant
+    );
+    let record: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_snapshot_rm(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut wait = true;
+    let mut timeout_ms: u64 = 30_000;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--no-wait" => {
+                wait = false;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                let raw = take_value(args, &mut i, "--timeout-ms")?;
+                timeout_ms = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+            }
+            other if !other.starts_with('-') => {
+                positional.push(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown option for `mabox snapshot rm`: {other}")),
+        }
+    }
+    if positional.len() != 2 {
+        return Err(
+            "usage: mabox snapshot rm <sandbox> <checkpoint-id> [--no-wait] [--timeout-ms MS]"
+                .to_owned(),
+        );
+    }
+    let sandbox = &positional[0];
+    let checkpoint_id = &positional[1];
+    let client = globals.client()?;
+    let initial_wait = if wait {
+        timeout_ms.min(DEFAULT_WAIT_MS)
+    } else {
+        0
+    };
+    let delete_path = if initial_wait > 0 {
+        format!(
+            "/v1/sandboxes/{sandbox}/checkpoints/{checkpoint_id}?tenant={}&wait_ms={initial_wait}",
+            globals.tenant
+        )
+    } else {
+        format!(
+            "/v1/sandboxes/{sandbox}/checkpoints/{checkpoint_id}?tenant={}",
+            globals.tenant
+        )
+    };
+    let mut resp: Value = client
+        .delete_json(&delete_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if wait && !resp["deleted"].as_bool().unwrap_or(false) {
+        resp = wait_for_checkpoint_deleted(
+            &client,
+            &globals.tenant,
+            sandbox,
+            checkpoint_id,
+            timeout_ms,
+            resp,
+        )
+        .await?;
+    }
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else if resp["deleted"].as_bool().unwrap_or(false) {
+        println!("deleted checkpoint {sandbox}:{checkpoint_id}");
+    } else {
+        println!("scheduled checkpoint {sandbox}:{checkpoint_id} for deletion");
+    }
+    Ok(())
+}
+
+async fn wait_for_checkpoint_deleted(
+    client: &ApiClient,
+    tenant: &str,
+    sandbox: &str,
+    checkpoint_id: &str,
+    timeout_ms: u64,
+    mut resp: Value,
+) -> Result<Value, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    while !resp["deleted"].as_bool().unwrap_or(false) {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "timed out waiting for checkpoint {sandbox}:{checkpoint_id} deletion after {timeout_ms}ms"
+            ));
+        }
+        let remaining = u64::try_from(deadline.saturating_duration_since(now).as_millis())
+            .unwrap_or(DEFAULT_WAIT_MS)
+            .clamp(100, DEFAULT_WAIT_MS);
+        let poll_path = format!(
+            "/v1/sandboxes/{sandbox}/checkpoints/{checkpoint_id}?tenant={tenant}&wait_ms={remaining}"
+        );
+        match client.get_json::<Value>(&poll_path).await {
+            Ok(val) => {
+                if val["deleted"].as_bool().unwrap_or(false) {
+                    resp = val;
+                    break;
+                }
+                if val["status"].as_str() != Some("deleting") {
+                    return Err(format!(
+                        "checkpoint {sandbox}:{checkpoint_id} deletion aborted (status={})",
+                        val["status"].as_str().unwrap_or("unknown")
+                    ));
+                }
+            }
+            Err(err) if err.to_string().contains("404") => {
+                resp["deleted"] = json!(true);
+                resp["status"] = json!("deleted");
+                break;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(resp)
+}
+
+fn parse_two_positional_args(
+    globals: &mut GlobalOpts,
+    args: &[String],
+    usage: &str,
+) -> Result<(String, String), String> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                positional.push(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown argument {other:?}; usage: {usage}")),
+        }
+    }
+    if positional.len() != 2 {
+        return Err(format!("usage: {usage}"));
+    }
+    let mut iter = positional.into_iter();
+    Ok((
+        iter.next().unwrap_or_default(),
+        iter.next().unwrap_or_default(),
+    ))
 }
 
 async fn cmd_destroy(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
@@ -2537,7 +2884,9 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   exec              Execute a command in a running sandbox
   pause             Pause a sandbox and commit a durable checkpoint
   resume            Resume a paused sandbox
-  fork              Fork a new sandbox from an existing checkpoint
+  restore           Restore or roll back a sandbox to a specific checkpoint (`--checkpoint ID`)
+  fork              Fork a new sandbox from an existing checkpoint (`--checkpoint ID`)
+  snapshot          List, inspect, and delete checkpoints with GC reclaim (`snapshot ls|inspect|rm`)
   rm | destroy      Destroy a sandbox
   ps | ls           List sandboxes
   nodes             List worker nodes and available capacity
@@ -2611,5 +2960,15 @@ mod tests {
         assert_eq!(local, "./app.py");
         assert_eq!(dest, "/workspace/app.py");
         assert!(parse_copy_flag("bad-no-colon").is_err());
+
+        let (sb, cp) = parse_two_positional_args(
+            &mut globals,
+            &["sb-1".to_owned(), "cp-01".to_owned(), "--json".to_owned()],
+            "mabox snapshot inspect <sandbox> <checkpoint-id>",
+        )
+        .expect("two args");
+        assert_eq!(sb, "sb-1");
+        assert_eq!(cp, "cp-01");
+        assert!(globals.json_output);
     }
 }

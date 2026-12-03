@@ -621,6 +621,34 @@ impl LinuxNamespaceRuntime {
             .join(sanitize_name(checkpoint_id))
     }
 
+    /// Removes a persisted Linux-namespace checkpoint directory and CAS
+    /// manifest, then runs best-effort GC to reclaim unreferenced blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxNamespaceError`] when removing the checkpoint files or
+    /// running storage GC fails with a non-contention error.
+    pub fn remove_checkpoint(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, LinuxNamespaceError> {
+        let cp_dir = self.checkpoint_dir(source_sandbox, checkpoint_id);
+        match fs::remove_dir_all(&cp_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(LinuxNamespaceError::Io(error)),
+        }
+        self.config
+            .storage
+            .remove_checkpoint(source_sandbox, checkpoint_id)?;
+        match self.config.storage.gc(std::time::SystemTime::now()) {
+            Ok(report) => Ok(Some(report)),
+            Err(StorageError::GcInProgress) => Ok(None),
+            Err(error) => Err(LinuxNamespaceError::Storage(error)),
+        }
+    }
+
     fn launch_from_rootfs(
         &mut self,
         id: &SandboxId,

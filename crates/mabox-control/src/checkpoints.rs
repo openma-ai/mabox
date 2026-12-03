@@ -1,0 +1,268 @@
+//! Durable sandbox checkpoint/snapshot catalog, deletion safety checks, and
+//! worker GC reclamation dispatch for `mabox`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    CheckpointRef, ControlError, ControlState, NodeCommandKind, OperationPhase, SandboxStateWire,
+    TemplateStatus, default_pool_id, is_default_pool_id,
+};
+
+/// Lifecycle state of a tracked sandbox checkpoint.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointStatus {
+    /// Committed and available for `restore` and `fork`.
+    #[default]
+    Active,
+    /// Marked for asynchronous manifest removal and CAS blob GC on a worker node.
+    Deleting,
+}
+
+impl CheckpointStatus {
+    /// Returns the wire/SQL string representation of this status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Deleting => "deleting",
+        }
+    }
+
+    /// Parses a wire/SQL string into [`CheckpointStatus`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] for unrecognized statuses.
+    pub fn parse(raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active" => Ok(Self::Active),
+            "deleting" => Ok(Self::Deleting),
+            other => Err(ControlError::InvalidSpec(format!(
+                "invalid checkpoint status: {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Durable metadata record for one committed sandbox checkpoint.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointRecord {
+    pub tenant: String,
+    /// Owning sandbox namespace (`source_sandbox`) under which the checkpoint manifest lives.
+    pub sandbox: String,
+    pub checkpoint_id: String,
+    #[serde(default)]
+    pub status: CheckpointStatus,
+    #[serde(
+        default = "default_pool_id",
+        skip_serializing_if = "is_default_pool_id"
+    )]
+    pub pool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_bytes: Option<u64>,
+    pub created_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Checkpoint deletion work dispatched to a worker node on `/v1/node/poll`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeCheckpointDeleteDispatch {
+    pub tenant: String,
+    pub source_sandbox: String,
+    pub checkpoint_id: String,
+    #[serde(
+        default = "default_pool_id",
+        skip_serializing_if = "is_default_pool_id"
+    )]
+    pub pool: String,
+}
+
+/// Worker callback event posted to `POST /v1/checkpoints/event` after removing
+/// a checkpoint manifest from `LayerStore` (and running GC).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointDeleteEvent {
+    pub tenant: String,
+    pub source_sandbox: String,
+    pub checkpoint_id: String,
+    pub node_id: String,
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc_deleted_blobs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub at_unix_ms: u64,
+}
+
+/// Validates a checkpoint identifier so it is safe for URLs, SQL keys, and
+/// `mabox-storage` manifest paths.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when the identifier is empty, too long,
+/// or contains disallowed characters or path traversal sequences.
+pub fn validate_checkpoint_id(id: &str) -> Result<(), ControlError> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(ControlError::InvalidSpec(format!(
+            "checkpoint_id {id:?} must be 1..=128 characters"
+        )));
+    }
+    if id == "."
+        || id == ".."
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(ControlError::InvalidSpec(format!(
+            "checkpoint_id {id:?} must contain only ASCII alphanumeric, '-', '_', or '.' characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Fails closed when `(source_sandbox, checkpoint_id)` is still pinned by any
+/// active template, non-`Stopped` sandbox, or in-flight `Restore` operation.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidNodeState`] describing the active pin.
+pub fn check_checkpoint_delete_safety(
+    state: &ControlState,
+    source_sandbox: &str,
+    checkpoint_id: &str,
+) -> Result<(), ControlError> {
+    for tmpl in &state.templates {
+        if tmpl.status != TemplateStatus::Deleting
+            && let Some(golden) = &tmpl.golden_snapshot
+            && golden.source_sandbox == source_sandbox
+            && golden.checkpoint_id == checkpoint_id
+        {
+            return Err(ControlError::InvalidNodeState(format!(
+                "checkpoint {source_sandbox}/{checkpoint_id} is pinned by template {}",
+                tmpl.template_id
+            )));
+        }
+    }
+
+    for sb in &state.sandboxes {
+        if sb.observed == SandboxStateWire::Stopped {
+            continue;
+        }
+        if let Some(cp) = &sb.checkpoint
+            && cp.source_sandbox == source_sandbox
+            && cp.checkpoint_id == checkpoint_id
+        {
+            return Err(ControlError::InvalidNodeState(format!(
+                "checkpoint {source_sandbox}/{checkpoint_id} is pinned by active sandbox {}",
+                sb.sandbox
+            )));
+        }
+        if let Some(golden) = &sb.policy.template_snapshot
+            && golden.source_sandbox == source_sandbox
+            && golden.checkpoint_id == checkpoint_id
+        {
+            return Err(ControlError::InvalidNodeState(format!(
+                "checkpoint {source_sandbox}/{checkpoint_id} is pinned by active sandbox {} template snapshot",
+                sb.sandbox
+            )));
+        }
+    }
+
+    for op in &state.operations {
+        if matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
+            && let Some(NodeCommandKind::Restore { checkpoint }) = &op.command
+            && checkpoint.source_sandbox == source_sandbox
+            && checkpoint.checkpoint_id == checkpoint_id
+        {
+            return Err(ControlError::InvalidNodeState(format!(
+                "checkpoint {source_sandbox}/{checkpoint_id} is referenced by in-flight restore operation {}",
+                op.id
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Resolves a requested `checkpoint_id` against the sandbox's tracked history
+/// (and backward-compatible latest `sandbox.checkpoint`), rejecting checkpoints
+/// that are missing or marked `Deleting`.
+///
+/// # Errors
+///
+/// Returns [`ControlError::MissingCheckpoint`] or [`ControlError::InvalidNodeState`].
+pub fn resolve_sandbox_checkpoint_in_state(
+    state: &ControlState,
+    tenant: &str,
+    sandbox_id: &str,
+    current_checkpoint: Option<&CheckpointRef>,
+    requested_checkpoint_id: Option<&str>,
+) -> Result<CheckpointRef, ControlError> {
+    if let Some(req_id) = requested_checkpoint_id {
+        validate_checkpoint_id(req_id)?;
+        // First look up an explicit record owned by this sandbox.
+        if let Some(rec) = state.checkpoints.iter().find(|cp| {
+            cp.tenant == tenant && cp.sandbox == sandbox_id && cp.checkpoint_id == req_id
+        }) {
+            if rec.status == CheckpointStatus::Deleting {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "checkpoint {sandbox_id}/{req_id} is being deleted"
+                )));
+            }
+            return Ok(CheckpointRef {
+                source_sandbox: rec.sandbox.clone(),
+                checkpoint_id: rec.checkpoint_id.clone(),
+            });
+        }
+        // Fallback: if this sandbox was forked from another source_sandbox whose
+        // latest checkpoint matches `req_id`, allow restoring/forking it unless
+        // that source checkpoint is Deleting.
+        if let Some(cur) = current_checkpoint
+            && cur.checkpoint_id == req_id
+        {
+            if state.checkpoints.iter().any(|cp| {
+                cp.sandbox == cur.source_sandbox
+                    && cp.checkpoint_id == cur.checkpoint_id
+                    && cp.status == CheckpointStatus::Deleting
+            }) {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "checkpoint {}/{} is being deleted",
+                    cur.source_sandbox, cur.checkpoint_id
+                )));
+            }
+            return Ok(cur.clone());
+        }
+        let key = crate::SandboxKey::new(
+            tenant,
+            mabox_core::SandboxId::new(sandbox_id.to_owned())
+                .map_err(|e| ControlError::InvalidSpec(e.to_string()))?,
+        )?;
+        return Err(ControlError::MissingCheckpoint(key));
+    }
+
+    let Some(cur) = current_checkpoint else {
+        let key = crate::SandboxKey::new(
+            tenant,
+            mabox_core::SandboxId::new(sandbox_id.to_owned())
+                .map_err(|e| ControlError::InvalidSpec(e.to_string()))?,
+        )?;
+        return Err(ControlError::MissingCheckpoint(key));
+    };
+    if state.checkpoints.iter().any(|cp| {
+        cp.sandbox == cur.source_sandbox
+            && cp.checkpoint_id == cur.checkpoint_id
+            && cp.status == CheckpointStatus::Deleting
+    }) {
+        return Err(ControlError::InvalidNodeState(format!(
+            "checkpoint {}/{} is being deleted",
+            cur.source_sandbox, cur.checkpoint_id
+        )));
+    }
+    Ok(cur.clone())
+}

@@ -19,9 +19,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
-    NodeApplyRequest, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch,
-    NodeExecRequest, NodeExecResult, NodeTemplateBuildDispatch, ProfileCatalog, SandboxStateWire,
-    TemplateBuildEvent, TemplateStatus, normalize_pool_id,
+    CheckpointDeleteEvent, NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand,
+    NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult,
+    NodeTemplateBuildDispatch, ProfileCatalog, SandboxStateWire, TemplateBuildEvent,
+    TemplateStatus, normalize_pool_id,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_proxy::ingress_tunnel::{SandboxIngressTarget, WorkerIngressRegistry};
@@ -66,6 +67,7 @@ pub struct WorkerPollResponse {
     pub execs: Vec<NodeExecDispatch>,
     pub edge_tunnel_addrs: Vec<String>,
     pub template_builds: Vec<NodeTemplateBuildDispatch>,
+    pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
 }
 
 /// Summary produced when [`run_sharded_worker`] drains active sandboxes on shutdown.
@@ -109,6 +111,14 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
     fn post_template_event(
         &self,
         _event: TemplateBuildEvent,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    /// Reports a checkpoint deletion and GC completion event.
+    fn post_checkpoint_delete_event(
+        &self,
+        _event: CheckpointDeleteEvent,
     ) -> impl Future<Output = Result<(), String>> + Send {
         std::future::ready(Ok(()))
     }
@@ -635,7 +645,88 @@ fn dispatch_batch<T: ControlTransport>(
         });
     }
 
+    for delete in response.checkpoint_deletes {
+        let op_id = format!(
+            "checkpoint-delete:{}:{}:{}",
+            delete.tenant, delete.source_sandbox, delete.checkpoint_id
+        );
+        let inserted = shared
+            .in_flight
+            .lock()
+            .is_ok_and(|mut guard| guard.insert(op_id.clone()));
+        if !inserted {
+            continue;
+        }
+        dispatched_new += 1;
+        let ctx = shared.clone();
+        tokio::spawn(async move {
+            execute_checkpoint_delete_dispatch(ctx, delete, op_id).await;
+        });
+    }
+
     dispatched_new
+}
+
+async fn execute_checkpoint_delete_dispatch<T: ControlTransport>(
+    ctx: WorkerShared<T>,
+    delete: NodeCheckpointDeleteDispatch,
+    op_id: String,
+) {
+    let shard_idx = worker_shard_index(&delete.source_sandbox, ctx.shards.len());
+    let shard = Arc::clone(&ctx.shards[shard_idx]);
+    let source_sandbox = delete.source_sandbox.clone();
+    let checkpoint_id = delete.checkpoint_id.clone();
+    let node_id = ctx.node_id.clone();
+
+    let delete_res = match ctx.lifecycle_sem.clone().acquire_owned().await {
+        Ok(_permit) => tokio::task::spawn_blocking(move || {
+            let mut guard = shard.blocking_lock();
+            guard
+                .agent
+                .runtime_mut()
+                .remove_checkpoint(&source_sandbox, &checkpoint_id)
+        })
+        .await
+        .map_err(|e| format!("checkpoint delete task panicked: {e}"))
+        .and_then(|res| res.map_err(|e| e.to_string())),
+        Err(_) => Err("worker shutdown while awaiting checkpoint delete permit".to_owned()),
+    };
+
+    let at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let event = match delete_res {
+        Ok(report) => CheckpointDeleteEvent {
+            tenant: delete.tenant,
+            source_sandbox: delete.source_sandbox,
+            checkpoint_id: delete.checkpoint_id,
+            node_id,
+            deleted: true,
+            gc_deleted_blobs: report.map(|r| r.deleted_blobs),
+            error: None,
+            at_unix_ms,
+        },
+        Err(error) => CheckpointDeleteEvent {
+            tenant: delete.tenant,
+            source_sandbox: delete.source_sandbox,
+            checkpoint_id: delete.checkpoint_id,
+            node_id,
+            deleted: false,
+            gc_deleted_blobs: None,
+            error: Some(error),
+            at_unix_ms,
+        },
+    };
+    if let Err(err) = ctx.transport.post_checkpoint_delete_event(event).await {
+        eprintln!(
+            "{} failed to report checkpoint delete event {op_id}: {err}",
+            ctx.log_prefix
+        );
+    }
+    if let Ok(mut guard) = ctx.in_flight.lock() {
+        guard.remove(&op_id);
+    }
+    ctx.op_done_notify.notify_one();
 }
 
 async fn execute_template_build_dispatch<T: ControlTransport>(
@@ -1080,10 +1171,11 @@ mod tests {
     use std::time::Duration;
 
     use mabox_control::{
-        DEFAULT_POOL_ID, ExecRequest as ControlExecRequest, NodeApplyRequest, NodeCommand,
-        NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
-        NodeExecResult, NodeSpec, NodeTemplateBuildDispatch, ProfileCatalog, SandboxPolicy,
-        SandboxStateWire, TemplateBuildEvent, TemplateSpec, TemplateStatus,
+        CheckpointDeleteEvent, DEFAULT_POOL_ID, ExecRequest as ControlExecRequest,
+        NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch,
+        NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeSpec,
+        NodeTemplateBuildDispatch, ProfileCatalog, SandboxPolicy, SandboxStateWire,
+        TemplateBuildEvent, TemplateSpec, TemplateStatus,
     };
     use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 
@@ -1102,6 +1194,7 @@ mod tests {
         events: Arc<StdMutex<Vec<NodeEvent>>>,
         exec_results: Arc<StdMutex<Vec<NodeExecResult>>>,
         template_events: Arc<StdMutex<Vec<TemplateBuildEvent>>>,
+        checkpoint_delete_events: Arc<StdMutex<Vec<CheckpointDeleteEvent>>>,
         notify: Arc<Notify>,
         done_notify: Arc<Notify>,
     }
@@ -1148,6 +1241,18 @@ mod tests {
             self.template_events
                 .lock()
                 .expect("lock template events")
+                .push(event);
+            self.done_notify.notify_waiters();
+            std::future::ready(Ok(()))
+        }
+
+        fn post_checkpoint_delete_event(
+            &self,
+            event: CheckpointDeleteEvent,
+        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            self.checkpoint_delete_events
+                .lock()
+                .expect("lock checkpoint delete events")
                 .push(event);
             self.done_notify.notify_waiters();
             std::future::ready(Ok(()))
@@ -1408,6 +1513,99 @@ mod tests {
             assert!(ready.rootfs_digest.is_some());
             assert_eq!(ready.init_path.as_deref(), Some("/sbin/mabox-init"));
             assert!(ready.cache_key.is_some());
+        }
+
+        let _ = shutdown_tx.send(true);
+        let drain = worker_handle.await.expect("worker stopped cleanly");
+        assert_eq!(drain.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn unified_sharded_worker_executes_checkpoint_delete_and_reports_completion() {
+        let transport = MockTransport::default();
+        let shards: Arc<Vec<NodeShard>> = Arc::new(
+            (0..2)
+                .map(|_| {
+                    Arc::new(AsyncMutex::new(LoopbackNode::new(NodeAgent::new(
+                        ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+                            InMemoryRuntimeConfig::default(),
+                        ))),
+                    ))))
+                })
+                .collect(),
+        );
+        let config = ShardedWorkerConfig {
+            node_id: "gc-node-1".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(8),
+            explicit_memory_mib: Some(4096),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 4,
+            long_poll_ms: Some(100),
+            idle_poll_initial: Duration::from_millis(20),
+            idle_poll_max: Duration::from_millis(100),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-gc",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker registered");
+
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending
+                .checkpoint_deletes
+                .push(NodeCheckpointDeleteDispatch {
+                    tenant: "acme".to_owned(),
+                    source_sandbox: "sb-del-1".to_owned(),
+                    checkpoint_id: "cp-old".to_owned(),
+                    pool: DEFAULT_POOL_ID.to_owned(),
+                });
+        }
+        transport.notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !transport
+                    .checkpoint_delete_events
+                    .lock()
+                    .expect("events")
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("checkpoint delete event delivered");
+
+        {
+            let events = transport.checkpoint_delete_events.lock().expect("events");
+            assert_eq!(events.len(), 1);
+            assert!(events[0].deleted);
+            assert_eq!(events[0].source_sandbox, "sb-del-1");
+            assert_eq!(events[0].checkpoint_id, "cp-old");
+            assert_eq!(events[0].node_id, "gc-node-1");
         }
 
         let _ = shutdown_tx.send(true);

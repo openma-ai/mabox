@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub mod autoscaler;
+pub mod checkpoints;
 pub mod http_client;
 pub mod http_server;
 mod lsm_store;
@@ -28,6 +29,10 @@ mod normalized_postgres;
 pub mod repository;
 mod sqlite_store;
 pub mod templates;
+pub use checkpoints::{
+    CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, NodeCheckpointDeleteDispatch,
+    check_checkpoint_delete_safety, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
+};
 pub use lsm_store::{LsmDurability, LsmStore};
 pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
 pub use repository::{
@@ -2688,6 +2693,8 @@ pub struct ControlState {
     pub autoscaler: autoscaler::PersistedAutoscalerState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub templates: Vec<TemplateRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<CheckpointRecord>,
     next_sequence: u64,
 }
 
@@ -5201,10 +5208,156 @@ impl<S: ControlStore> ControlPlane<S> {
         expected_revision: u64,
         idempotency_key: IdempotencyKey,
     ) -> Result<NodeCommand, ControlError> {
-        if self.get(key)?.checkpoint.is_none() {
-            return Err(ControlError::MissingCheckpoint(key.clone()));
+        self.restore_checkpoint(key, node, expected_revision, idempotency_key, None)
+    }
+
+    /// Assigns a sandbox to restore either its latest checkpoint (`None`) or a
+    /// specific historical `checkpoint_id` (`Some(...)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::MissingCheckpoint`] when the requested checkpoint
+    /// does not exist, [`ControlError::InvalidNodeState`] when the checkpoint is
+    /// being deleted or pool constraints fail, or revision/idempotency errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn restore_checkpoint(
+        &mut self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+        checkpoint_id: Option<&str>,
+    ) -> Result<NodeCommand, ControlError> {
+        if let Some(cp_id) = checkpoint_id {
+            validate_checkpoint_id(cp_id)?;
         }
-        self.assign_node(key, node, expected_revision, idempotency_key)
+        let state = self.store.load()?;
+        if state
+            .idempotency
+            .iter()
+            .any(|entry| entry.tenant == key.tenant && entry.key == idempotency_key.0)
+        {
+            return self.assign_node(key, node, expected_revision, idempotency_key);
+        }
+        let current_sb = find_sandbox(&state, key)?;
+        let resolved = resolve_sandbox_checkpoint_in_state(
+            &state,
+            &key.tenant,
+            key.sandbox.as_str(),
+            current_sb.checkpoint.as_ref(),
+            checkpoint_id,
+        )?;
+        if checkpoint_id.is_none() {
+            return self.assign_node(key, node, expected_revision, idempotency_key);
+        }
+        // Atomically update sandbox.checkpoint + assign + emit Restore command.
+        self.mutate(|state| {
+            if let Some(existing) = state
+                .idempotency
+                .iter()
+                .find(|entry| entry.tenant == key.tenant && entry.key == idempotency_key.0)
+            {
+                let operation = state
+                    .operations
+                    .iter()
+                    .find(|operation| operation.id == existing.operation_id)
+                    .ok_or_else(|| {
+                        ControlError::InvalidNodeState("idempotency record has no operation".into())
+                    })?;
+                if operation.kind != OperationKind::Restore {
+                    return Err(ControlError::IdempotencyConflict);
+                }
+                let command_kind = operation.command.clone().ok_or_else(|| {
+                    ControlError::InvalidNodeState("restore operation has no command".into())
+                })?;
+                return Ok(NodeCommand {
+                    operation_id: operation.id.clone(),
+                    sandbox: key.sandbox.as_str().to_owned(),
+                    generation: operation.generation,
+                    fence_token: operation.fence_token,
+                    kind: command_kind,
+                });
+            }
+            let target_pool = state
+                .nodes
+                .iter()
+                .find(|entry| entry.id == node.0)
+                .map(|entry| entry.pool_id().to_owned())
+                .ok_or_else(|| ControlError::NodeNotFound(node.clone()))?;
+            let sandbox_index = state
+                .sandboxes
+                .iter()
+                .position(|sandbox| {
+                    sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str()
+                })
+                .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            let sandbox_pool = state.sandboxes[sandbox_index].pool_id();
+            if target_pool != sandbox_pool {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cross-pool restore rejected: sandbox {} requires pool {sandbox_pool}, node {} belongs to pool {target_pool}",
+                    key.sandbox, node.0
+                )));
+            }
+            if state.sandboxes[sandbox_index].revision != expected_revision {
+                return Err(ControlError::RevisionConflict {
+                    expected: expected_revision,
+                    actual: state.sandboxes[sandbox_index].revision,
+                });
+            }
+            let resolved_cp = resolve_sandbox_checkpoint_in_state(
+                state,
+                &key.tenant,
+                key.sandbox.as_str(),
+                state.sandboxes[sandbox_index].checkpoint.as_ref(),
+                Some(resolved.checkpoint_id.as_str()),
+            )?;
+            let (generation, fence_token, command_kind) = {
+                let sandbox = &mut state.sandboxes[sandbox_index];
+                if sandbox.fence_token > 0 {
+                    sandbox.runtime_generation = sandbox.runtime_generation.saturating_add(1);
+                }
+                sandbox.desired = DesiredState::Running;
+                sandbox.assigned_node = Some(node.0.clone());
+                sandbox.pending_assignment = false;
+                sandbox.observed = SandboxStateWire::Creating;
+                sandbox.checkpoint = Some(resolved_cp.clone());
+                sandbox.fence_token = sandbox.fence_token.saturating_add(1);
+                sandbox.revision = sandbox.revision.saturating_add(1);
+                (
+                    sandbox.runtime_generation,
+                    sandbox.fence_token,
+                    NodeCommandKind::Restore {
+                        checkpoint: resolved_cp,
+                    },
+                )
+            };
+            let operation_id = state.next_operation_id();
+            let operation = PersistedOperation {
+                id: operation_id.clone(),
+                kind: OperationKind::Restore,
+                tenant: key.tenant.clone(),
+                sandbox: key.sandbox.as_str().to_owned(),
+                phase: OperationPhase::Running,
+                generation,
+                fence_token,
+                command: Some(command_kind.clone()),
+                error: None,
+            };
+            push_operation_requested_audit(state, &operation);
+            state.operations.push(operation);
+            state.idempotency.push(PersistedIdempotency {
+                tenant: key.tenant.clone(),
+                key: idempotency_key.0,
+                operation_id: operation_id.clone(),
+            });
+            Ok(NodeCommand {
+                operation_id,
+                sandbox: key.sandbox.as_str().to_owned(),
+                generation,
+                fence_token,
+                kind: command_kind,
+            })
+        })
     }
 
     /// Requests a pause plus memory-and-disk checkpoint on the assigned node.
@@ -5364,6 +5517,38 @@ impl<S: ControlStore> ControlPlane<S> {
             updated_sandbox.observed = observed;
             if checkpoint.is_some() {
                 updated_sandbox.checkpoint.clone_from(&checkpoint);
+            }
+            if observed == SandboxStateWire::Paused
+                && error.is_none()
+                && let Some(cp) = &checkpoint
+            {
+                let pool = updated_sandbox.pool_id().to_owned();
+                let node_id = updated_sandbox.assigned_node.clone();
+                if let Some(existing) = state.checkpoints.iter_mut().find(|entry| {
+                    entry.tenant == key.tenant
+                        && entry.sandbox == cp.source_sandbox
+                        && entry.checkpoint_id == cp.checkpoint_id
+                }) {
+                    existing.status = CheckpointStatus::Active;
+                    existing.deleted_unix_ms = None;
+                    existing.error = None;
+                    if existing.node_id.is_none() {
+                        existing.node_id = node_id;
+                    }
+                } else {
+                    state.checkpoints.push(CheckpointRecord {
+                        tenant: key.tenant.clone(),
+                        sandbox: cp.source_sandbox.clone(),
+                        checkpoint_id: cp.checkpoint_id.clone(),
+                        status: CheckpointStatus::Active,
+                        pool,
+                        node_id,
+                        storage_bytes: None,
+                        created_unix_ms: at_unix_ms,
+                        deleted_unix_ms: None,
+                        error: None,
+                    });
+                }
             }
             if observed == SandboxStateWire::Stopped && operation.kind == OperationKind::Destroy {
                 updated_sandbox.assigned_node = None;
@@ -5586,7 +5771,6 @@ impl<S: ControlStore> ControlPlane<S> {
     ///
     /// Returns an error when the source has no checkpoint, the child exists,
     /// the policy override is invalid, or metadata cannot be committed.
-    #[allow(clippy::too_many_lines)]
     pub fn fork_with_policy(
         &mut self,
         source: &SandboxKey,
@@ -5595,6 +5779,38 @@ impl<S: ControlStore> ControlPlane<S> {
         now_unix_ms: u64,
         policy_override: Option<SandboxPolicy>,
     ) -> Result<OperationRef, ControlError> {
+        self.fork_from_checkpoint(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            None,
+        )
+    }
+
+    /// Creates a metadata-only child from either the source sandbox's latest
+    /// checkpoint (`None`) or a specific historical `checkpoint_id` (`Some(...)`),
+    /// optionally overriding the child's runtime [`SandboxPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the requested checkpoint does not exist or is being
+    /// deleted, the child exists, the policy override is invalid, or metadata
+    /// cannot be committed.
+    #[allow(clippy::too_many_lines)]
+    pub fn fork_from_checkpoint(
+        &mut self,
+        source: &SandboxKey,
+        child: SandboxKey,
+        idempotency_key: IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<SandboxPolicy>,
+        checkpoint_id: Option<&str>,
+    ) -> Result<OperationRef, ControlError> {
+        if let Some(cp_id) = checkpoint_id {
+            validate_checkpoint_id(cp_id)?;
+        }
         let normalized_override = match policy_override {
             Some(mut policy) => {
                 policy.validate()?;
@@ -5604,6 +5820,7 @@ impl<S: ControlStore> ControlPlane<S> {
             None => None,
         };
         if normalized_override.is_none()
+            && checkpoint_id.is_none()
             && let Some(op_ref) =
                 self.store
                     .try_fork(source, &child, &idempotency_key, now_unix_ms)?
@@ -5666,10 +5883,13 @@ impl<S: ControlStore> ControlPlane<S> {
                 return Err(ControlError::AlreadyExists(child.clone()));
             }
             let source_record = find_sandbox(state, source)?.clone();
-            let checkpoint = source_record
-                .checkpoint
-                .clone()
-                .ok_or_else(|| ControlError::MissingCheckpoint(source.clone()))?;
+            let checkpoint = resolve_sandbox_checkpoint_in_state(
+                state,
+                &source.tenant,
+                source.sandbox.as_str(),
+                source_record.checkpoint.as_ref(),
+                checkpoint_id,
+            )?;
             let mut child_record = source_record;
             child.tenant.clone_into(&mut child_record.tenant);
             child.sandbox.as_str().clone_into(&mut child_record.sandbox);
@@ -5868,6 +6088,200 @@ impl<S: ControlStore> ControlPlane<S> {
                 })?;
             apply_template_build_event(tmpl, event);
             Ok(tmpl.clone())
+        })
+    }
+
+    /// Upserts a durable [`CheckpointRecord`] into control state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when `checkpoint_id` is invalid,
+    /// or [`ControlError::Store`] on persistence failure.
+    pub fn upsert_checkpoint(
+        &mut self,
+        record: &CheckpointRecord,
+    ) -> Result<CheckpointRecord, ControlError> {
+        validate_checkpoint_id(&record.checkpoint_id)?;
+        self.mutate(|state| {
+            if let Some(existing) = state.checkpoints.iter_mut().find(|cp| {
+                cp.tenant == record.tenant
+                    && cp.sandbox == record.sandbox
+                    && cp.checkpoint_id == record.checkpoint_id
+            }) {
+                let created = existing.created_unix_ms.min(record.created_unix_ms);
+                *existing = record.clone();
+                existing.created_unix_ms = created;
+                Ok(existing.clone())
+            } else {
+                state.checkpoints.push(record.clone());
+                Ok(record.clone())
+            }
+        })
+    }
+
+    /// Lists tracked checkpoints filtered by optional `tenant` and `sandbox`,
+    /// ordered newest-first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be loaded.
+    pub fn list_checkpoints(
+        &self,
+        tenant: Option<&str>,
+        sandbox: Option<&str>,
+    ) -> Result<Vec<CheckpointRecord>, ControlError> {
+        let state = self.store.load()?;
+        let mut out: Vec<CheckpointRecord> = state
+            .checkpoints
+            .into_iter()
+            .filter(|cp| {
+                tenant.is_none_or(|t| cp.tenant == t) && sandbox.is_none_or(|s| cp.sandbox == s)
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.checkpoint_id.cmp(&b.checkpoint_id))
+        });
+        Ok(out)
+    }
+
+    /// Fetches one tracked checkpoint by `(tenant, sandbox, checkpoint_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be loaded.
+    pub fn get_checkpoint(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        let state = self.store.load()?;
+        Ok(state.checkpoints.into_iter().find(|cp| {
+            cp.tenant == tenant && cp.sandbox == sandbox && cp.checkpoint_id == checkpoint_id
+        }))
+    }
+
+    /// Marks a checkpoint `Deleting` after verifying fail-closed pin safety
+    /// (rejects if pinned by any active template, non-`Stopped` sandbox, or
+    /// in-flight `Restore` operation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`], [`ControlError::MissingCheckpoint`],
+    /// [`ControlError::InvalidNodeState`] (pinned), or [`ControlError::Store`].
+    pub fn request_delete_checkpoint(
+        &mut self,
+        tenant: &str,
+        sandbox: &str,
+        checkpoint_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<CheckpointRecord, ControlError> {
+        validate_checkpoint_id(checkpoint_id)?;
+        self.mutate(|state| {
+            check_checkpoint_delete_safety(state, sandbox, checkpoint_id)?;
+            let cp = state
+                .checkpoints
+                .iter_mut()
+                .find(|entry| {
+                    entry.tenant == tenant
+                        && entry.sandbox == sandbox
+                        && entry.checkpoint_id == checkpoint_id
+                })
+                .ok_or_else(|| {
+                    SandboxId::new(sandbox.to_owned())
+                        .ok()
+                        .and_then(|sb_id| SandboxKey::new(tenant, sb_id).ok())
+                        .map_or_else(
+                            || {
+                                ControlError::InvalidSpec(format!(
+                                    "checkpoint {tenant}/{sandbox}/{checkpoint_id} not found"
+                                ))
+                            },
+                            ControlError::MissingCheckpoint,
+                        )
+                })?;
+            cp.status = CheckpointStatus::Deleting;
+            cp.deleted_unix_ms = Some(now_unix_ms);
+            cp.error = None;
+            Ok(cp.clone())
+        })
+    }
+
+    /// Returns up to `max_items` checkpoints in `Deleting` status belonging to
+    /// `pool` so a worker node can remove their manifests and trigger GC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if control state cannot be loaded.
+    pub fn pending_checkpoint_deletes(
+        &self,
+        pool: &str,
+        max_items: usize,
+    ) -> Result<Vec<NodeCheckpointDeleteDispatch>, ControlError> {
+        let target_pool = normalize_pool_id(pool);
+        let state = self.store.load()?;
+        Ok(state
+            .checkpoints
+            .into_iter()
+            .filter(|cp| {
+                cp.status == CheckpointStatus::Deleting
+                    && normalize_pool_id(&cp.pool) == target_pool
+            })
+            .take(max_items)
+            .map(|cp| NodeCheckpointDeleteDispatch {
+                tenant: cp.tenant,
+                source_sandbox: cp.sandbox,
+                checkpoint_id: cp.checkpoint_id,
+                pool: cp.pool,
+            })
+            .collect())
+    }
+
+    /// Commits a worker [`CheckpointDeleteEvent`]: removes the `Deleting` record
+    /// when `event.deleted` is true (plus writes an audit event), or records the
+    /// worker error when deletion failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn apply_checkpoint_delete_event(
+        &mut self,
+        event: &CheckpointDeleteEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        self.mutate(|state| {
+            let Some(pos) = state.checkpoints.iter().position(|cp| {
+                cp.tenant == event.tenant
+                    && cp.sandbox == event.source_sandbox
+                    && cp.checkpoint_id == event.checkpoint_id
+            }) else {
+                return Ok(None);
+            };
+            if event.deleted {
+                let mut removed = state.checkpoints.remove(pos);
+                removed.deleted_unix_ms = Some(event.at_unix_ms);
+                removed.error = None;
+                state.next_sequence = state.next_sequence.saturating_add(1);
+                state.audit_events.push(AuditEvent {
+                    event_id: format!("audit-{}", state.next_sequence),
+                    at_unix_ms: event.at_unix_ms,
+                    tenant: event.tenant.clone(),
+                    sandbox: event.source_sandbox.clone(),
+                    action: "checkpoint.deleted".to_owned(),
+                    actor: event.node_id.clone(),
+                    operation_id: None,
+                    details: json!({
+                        "checkpoint_id": event.checkpoint_id,
+                        "gc_deleted_blobs": event.gc_deleted_blobs,
+                    }),
+                });
+                Ok(Some(removed))
+            } else {
+                let cp = &mut state.checkpoints[pos];
+                cp.error.clone_from(&event.error);
+                Ok(Some(cp.clone()))
+            }
         })
     }
 

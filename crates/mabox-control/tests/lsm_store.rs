@@ -109,6 +109,11 @@ fn strip_dynamic_timestamps(mut state: ControlState) -> ControlState {
             sandbox.last_activity_unix_ms = 0;
         }
     }
+    for checkpoint in &mut state.checkpoints {
+        if checkpoint.created_unix_ms > 1_000_000_000_000 {
+            checkpoint.created_unix_ms = 0;
+        }
+    }
     state
 }
 

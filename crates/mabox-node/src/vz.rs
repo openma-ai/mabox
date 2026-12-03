@@ -1556,6 +1556,34 @@ impl AppleVzRuntime {
             .join(sanitize_component(checkpoint_id))
     }
 
+    /// Removes a persisted `AppleVz` checkpoint directory and CAS manifest, then
+    /// runs best-effort local/remote GC to reclaim unreferenced blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError`] when removing the checkpoint files or
+    /// running storage GC fails with a non-contention error.
+    pub fn remove_checkpoint(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, AppleVzRuntimeError> {
+        let cp_dir = self.checkpoint_dir(source_sandbox, checkpoint_id);
+        match fs::remove_dir_all(&cp_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(AppleVzRuntimeError::Io(error)),
+        }
+        self.config
+            .storage
+            .remove_checkpoint(source_sandbox, checkpoint_id)?;
+        match self.config.storage.gc(std::time::SystemTime::now()) {
+            Ok(report) => Ok(Some(report)),
+            Err(StorageError::GcInProgress) => Ok(None),
+            Err(error) => Err(AppleVzRuntimeError::Storage(error)),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn restore_internal(
         &mut self,

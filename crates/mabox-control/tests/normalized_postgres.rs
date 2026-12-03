@@ -1231,6 +1231,7 @@ fn normalized_postgres_wave8_multi_pool_isolation_active_ingress_and_route_looku
             pool: "gcp-us".to_owned(),
             active_ingress_sandboxes: vec!["pg-sb-vnc".to_owned()],
             cached_artifacts: vec!["cp:tmpl-py-v1/golden-v1".to_owned()],
+            ..mabox_control::NodeHeartbeatMetrics::default()
         },
         1_000,
     ))
@@ -1247,6 +1248,7 @@ fn normalized_postgres_wave8_multi_pool_isolation_active_ingress_and_route_looku
             pool: "hetzner-eu".to_owned(),
             active_ingress_sandboxes: Vec::new(),
             cached_artifacts: Vec::new(),
+            ..mabox_control::NodeHeartbeatMetrics::default()
         },
         1_000,
     ))

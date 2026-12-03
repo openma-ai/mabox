@@ -22,6 +22,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::autoscaler::{
@@ -50,7 +51,7 @@ use crate::{
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use hyper::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, RETRY_AFTER};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -70,10 +71,33 @@ const DEFAULT_HEARTBEAT_WRITE_INTERVAL_MS: u64 = 15_000;
 const DEFAULT_REAPER_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_PRUNE_BATCH_ROWS: u64 = 1_000;
 const EDGE_HEARTBEAT_TTL_MS: u64 = 45_000;
+const DEFAULT_DRAIN_PRE_STOP_MS: u64 = 5_000;
+const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 25_000;
+
+/// Minimum control<->node HTTP protocol version supported by this server (ADR-012).
+pub const CONTROL_PROTOCOL_MIN: u16 = 1;
+/// Maximum control<->node HTTP protocol version supported by this server (ADR-012).
+pub const CONTROL_PROTOCOL_MAX: u16 = 1;
 
 const HEALTHZ_OK_JSON: &[u8] = br#"{"status":"ok"}"#;
 const READYZ_OK_JSON: &[u8] = br#"{"status":"ready"}"#;
+const READYZ_DRAINING_JSON: &[u8] = br#"{"status":"draining","ready":false,"draining":true}"#;
 const ACCEPTED_JSON: &[u8] = br#"{"accepted":true}"#;
+
+/// Version, schema, and protocol compatibility metadata returned by `GET /v1/version`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ControlVersionView {
+    pub release_id: String,
+    pub version: String,
+    pub schema_version: u32,
+    pub min_schema_version: u32,
+    pub max_schema_version: u32,
+    pub control_protocol_min: u16,
+    pub control_protocol_max: u16,
+    pub guest_protocol_min: u16,
+    pub guest_protocol_max: u16,
+    pub draining: bool,
+}
 
 #[derive(Serialize)]
 struct ErrorView<'a> {
@@ -619,6 +643,56 @@ struct ScheduleRequest {
     max_heartbeat_age_ms: Option<u64>,
     #[serde(default)]
     now_unix_ms: Option<u64>,
+    #[serde(default)]
+    required_compat_class: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NodeCordonRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    now_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NodeDrainRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    deadline_ms: Option<u64>,
+    #[serde(default)]
+    deadline_unix_ms: Option<u64>,
+    #[serde(default)]
+    max_migrations: Option<usize>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    now_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RolloutPromoteRequest {
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    now_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RolloutRollbackRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    now_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EmergencyCheckpointHttpRequest {
+    #[serde(flatten)]
+    report: crate::EmergencyCheckpointReport,
+    #[serde(default)]
+    registration_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -720,6 +794,18 @@ struct NodePollRequest {
     active_ingress_sandboxes: Vec<String>,
     #[serde(default)]
     cached_artifacts: Vec<String>,
+    #[serde(default)]
+    release_id: String,
+    #[serde(default)]
+    agent_version: String,
+    #[serde(default)]
+    supported_compat_classes: Vec<String>,
+    #[serde(default)]
+    reattach_capable: bool,
+    #[serde(default)]
+    reattach_mode: Option<String>,
+    #[serde(default)]
+    reattached_sandboxes: Vec<crate::ReattachedSandbox>,
 }
 
 impl NodePollRequest {
@@ -734,6 +820,10 @@ impl NodePollRequest {
             pool: crate::normalize_pool_id(&self.pool).to_owned(),
             active_ingress_sandboxes: self.active_ingress_sandboxes.clone(),
             cached_artifacts: crate::normalize_cached_artifacts(self.cached_artifacts.clone()),
+            release_id: self.release_id.clone(),
+            agent_version: self.agent_version.clone(),
+            supported_compat_classes: self.supported_compat_classes.clone(),
+            reattach_capable: self.reattach_capable,
         }
     }
 }
@@ -987,6 +1077,9 @@ struct ServerRuntime {
     volume_notifiers: LockFreeMap<(String, String), Arc<Notify>>,
     edges: LockFreeMap<String, PersistedEdge>,
     rate_limiter: TenantRateLimiter,
+    draining: AtomicBool,
+    in_flight_requests: AtomicU64,
+    in_flight_zero: Notify,
 }
 
 impl Default for ServerRuntime {
@@ -1000,6 +1093,35 @@ impl Default for ServerRuntime {
             volume_notifiers: LockFreeMap::new(),
             edges: LockFreeMap::new(),
             rate_limiter: TenantRateLimiter::new(0, None),
+            draining: AtomicBool::new(false),
+            in_flight_requests: AtomicU64::new(0),
+            in_flight_zero: Notify::new(),
+        }
+    }
+}
+
+struct InFlightGuard {
+    runtime: Arc<ServerRuntime>,
+}
+
+impl InFlightGuard {
+    fn enter(runtime: &Arc<ServerRuntime>) -> Self {
+        runtime.in_flight_requests.fetch_add(1, Ordering::AcqRel);
+        Self {
+            runtime: Arc::clone(runtime),
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self
+            .runtime
+            .in_flight_requests
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.runtime.in_flight_zero.notify_waiters();
         }
     }
 }
@@ -1195,6 +1317,29 @@ impl ServerRuntime {
             }
         }
     }
+
+    fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+        self.notify_all_nodes();
+        self.notify_all_operations();
+        for notify in self.template_notifiers.pin().values() {
+            notify.notify_waiters();
+        }
+        for notify in self.checkpoint_notifiers.pin().values() {
+            notify.notify_waiters();
+        }
+        for notify in self.volume_notifiers.pin().values() {
+            notify.notify_waiters();
+        }
+    }
+
+    fn in_flight(&self) -> u64 {
+        self.in_flight_requests.load(Ordering::Acquire)
+    }
 }
 
 fn collect_unique_tunnel_addrs(edges: &[PersistedEdge]) -> Vec<String> {
@@ -1294,6 +1439,9 @@ struct ServerConfig {
     autoscaler: Option<EmbeddedAutoscalerConfig>,
     preview_domain: String,
     preview_signing_secret: Option<String>,
+    release_id: String,
+    drain_pre_stop_ms: u64,
+    drain_timeout_ms: u64,
 }
 
 #[derive(Serialize)]
@@ -1387,6 +1535,14 @@ impl ServerConfig {
                 .ok()
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty()),
+            release_id: env::var("MABOX_RELEASE_ID")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
+            drain_pre_stop_ms: env_u64("MABOX_CONTROL_DRAIN_PRE_STOP_MS").unwrap_or(0),
+            drain_timeout_ms: env_u64("MABOX_CONTROL_DRAIN_TIMEOUT_MS")
+                .unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS),
         }
     }
 
@@ -1458,6 +1614,10 @@ impl ServerConfig {
             env_u64("MABOX_REAPER_INTERVAL_MS").unwrap_or(DEFAULT_REAPER_INTERVAL_MS);
         self.retention_audit_ms = env_u64("MABOX_RETENTION_AUDIT_MS").filter(|&v| v > 0);
         self.retention_ops_ms = env_u64("MABOX_RETENTION_OPS_MS").filter(|&v| v > 0);
+        self.drain_pre_stop_ms =
+            env_u64("MABOX_CONTROL_DRAIN_PRE_STOP_MS").unwrap_or(DEFAULT_DRAIN_PRE_STOP_MS);
+        self.drain_timeout_ms =
+            env_u64("MABOX_CONTROL_DRAIN_TIMEOUT_MS").unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS);
         let strategy_raw = env::var("MABOX_SCHEDULER_STRATEGY").ok();
         self.scheduler_strategy =
             SchedulerStrategy::parse(strategy_raw.as_deref()).map_err(ControlError::InvalidSpec)?;
@@ -1788,6 +1948,12 @@ pub struct TypedNodePoll {
     pub pool: String,
     pub active_ingress_sandboxes: Vec<String>,
     pub cached_artifacts: Vec<String>,
+    pub release_id: String,
+    pub agent_version: String,
+    pub supported_compat_classes: Vec<String>,
+    pub reattach_capable: bool,
+    pub reattach_mode: Option<String>,
+    pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
 }
 
 /// Shared lock-free native HTTP control-plane server.
@@ -2027,8 +2193,29 @@ impl ControlServer {
             pool: req.pool,
             active_ingress_sandboxes: req.active_ingress_sandboxes,
             cached_artifacts: req.cached_artifacts,
+            release_id: req.release_id,
+            agent_version: req.agent_version,
+            supported_compat_classes: req.supported_compat_classes,
+            reattach_capable: req.reattach_capable,
+            reattach_mode: req.reattach_mode,
+            reattached_sandboxes: req.reattached_sandboxes,
         };
         poll_repository_async(self.repo.as_ref(), &self.config, &self.runtime, poll).await
+    }
+
+    /// Commits a fenced emergency preemption checkpoint directly in-process
+    /// (for embedded `mabox dev` and worker transport parity) (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on unknown sandbox, stale fence, or store error.
+    pub async fn apply_emergency_checkpoint_typed(
+        &self,
+        report: &crate::EmergencyCheckpointReport,
+    ) -> Result<crate::SandboxRecord, ControlError> {
+        let record = self.repo.apply_emergency_checkpoint(report).await?;
+        self.runtime.notify_all_operations();
+        Ok(record)
     }
 
     /// Commits a worker [`VolumeSyncEvent`] directly in-process and wakes
@@ -2667,10 +2854,16 @@ impl ControlServer {
             return HttpResponse::static_json(200, HEALTHZ_OK_JSON);
         }
         if method == "GET" && route_path == "/readyz" {
+            if self.runtime.is_draining() {
+                return HttpResponse::static_json(503, READYZ_DRAINING_JSON);
+            }
             return match self.repo.check_ready().await {
                 Ok(()) => HttpResponse::static_json(200, READYZ_OK_JSON),
                 Err(error) => HttpResponse::error(503, error.to_string()),
             };
+        }
+        if method == "GET" && route_path == "/v1/version" {
+            return HttpResponse::json(200, self.version_view());
         }
         let principal = match self
             .authenticate_request(method, route_path, authorization, peer_tls)
@@ -3260,6 +3453,7 @@ impl ControlServer {
             resolved_oci_digest: req.resolved_oci_digest,
             rootfs_digest: req.rootfs_digest,
             golden_snapshot: req.golden_snapshot,
+            golden_snapshots_by_compat: BTreeMap::new(),
             init_path: req.init_path,
             oci_metadata: req.oci_metadata.unwrap_or_default(),
             cache_key: req.cache_key,
@@ -4456,7 +4650,7 @@ fn handle_schedule_on_state(
     };
     let now = req.now_unix_ms.unwrap_or_else(unix_now_ms);
     let max_age = req.max_heartbeat_age_ms.unwrap_or(60_000);
-    let node = state.select_node_for_spec_with_affinity_in_pool(
+    let node = state.select_node_for_spec_with_affinity_in_pool_and_compat(
         req.vcpu_count,
         req.memory_mib,
         now,
@@ -4464,6 +4658,7 @@ fn handle_schedule_on_state(
         strategy,
         req.pool.as_deref(),
         &req.preferred_artifacts,
+        req.required_compat_class.as_deref(),
     );
     HttpResponse::json(200, ScheduleResponse { strategy, node })
 }
@@ -4501,6 +4696,7 @@ fn is_worker_route(method: &str, route_path: &str) -> bool {
         && matches!(
             route_path,
             "/v1/node/poll"
+                | "/v1/node/emergency-checkpoint"
                 | "/v1/event"
                 | "/v1/exec/event"
                 | "/v1/templates/event"
@@ -4508,6 +4704,9 @@ fn is_worker_route(method: &str, route_path: &str) -> bool {
                 | "/v1/volumes/event"
                 | "/v1/edge/heartbeat"
         ))
+        || (method == "POST"
+            && route_path.starts_with("/v1/edge/")
+            && route_path.ends_with("/deregister"))
         || (method == "DELETE" && route_path.starts_with("/v1/edge/"))
 }
 
@@ -4520,6 +4719,11 @@ fn is_rate_limited_route(method: &str, route_path: &str) -> bool {
         || route_path.starts_with("/v1/autoscaler/")
         || route_path.starts_with("/v1/nodes/")
         || route_path == "/v1/edges"
+        || route_path == "/v1/releases"
+        || route_path.starts_with("/v1/releases/")
+        || route_path == "/v1/rollouts"
+        || route_path.starts_with("/v1/rollouts/")
+        || route_path == "/v1/version"
         || route_path == "/v1/maintenance/prune"
     {
         return false;
@@ -4643,7 +4847,7 @@ fn resolve_auto_node(
     };
     let preferred_artifacts =
         crate::sandbox_preferred_artifacts(sandbox, override_checkpoint_id, Some(profiles));
-    if let Some(node) = state.select_node_for_spec_with_affinity_in_pool(
+    if let Some(node) = state.select_node_for_spec_with_affinity_in_pool_and_compat(
         u32::from(sandbox.spec.vcpu_count),
         u64::from(sandbox.spec.memory_mib),
         unix_now_ms(),
@@ -4651,6 +4855,7 @@ fn resolve_auto_node(
         strategy,
         Some(sandbox.pool_id()),
         &preferred_artifacts,
+        sandbox.policy.required_compat_class.as_deref(),
     ) {
         return NodeId::new(node.id).map(Some).map_err(error_response);
     }
@@ -4891,10 +5096,16 @@ async fn dispatch_repository_async(
     peer_tls: Option<&PeerTlsIdentity>,
 ) -> HttpResponse {
     match (method, path) {
-        ("GET", "/readyz") => match repo.check_ready().await {
-            Ok(()) => HttpResponse::static_json(200, READYZ_OK_JSON),
-            Err(error) => HttpResponse::error(503, error.to_string()),
-        },
+        ("GET", "/readyz") => {
+            if runtime.is_draining() {
+                HttpResponse::static_json(503, READYZ_DRAINING_JSON)
+            } else {
+                match repo.check_ready().await {
+                    Ok(()) => HttpResponse::static_json(200, READYZ_OK_JSON),
+                    Err(error) => HttpResponse::error(503, error.to_string()),
+                }
+            }
+        }
         ("GET", "/v1/state") => match repo.load_state().await {
             Ok(state) => HttpResponse::json(200, &state),
             Err(error) => error_response(ControlError::Store(error)),
@@ -4948,6 +5159,337 @@ async fn dispatch_repository_async(
             }
             Err(error) => HttpResponse::error(400, error),
         },
+        ("POST", path) if path.starts_with("/v1/nodes/") && path.ends_with("/cordon") => {
+            let node_str = path
+                .trim_start_matches("/v1/nodes/")
+                .trim_end_matches("/cordon");
+            let req = if body.is_empty() {
+                NodeCordonRequest::default()
+            } else {
+                match serde_json::from_slice::<NodeCordonRequest>(body) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid cordon request: {error}"),
+                        );
+                    }
+                }
+            };
+            match NodeId::new(node_str.to_owned()) {
+                Ok(node_id) => {
+                    let now_ms = req.now_unix_ms.unwrap_or_else(unix_now_ms);
+                    match repo
+                        .set_node_lifecycle_state(
+                            &node_id,
+                            crate::NodeLifecycleState::Cordoned,
+                            req.reason,
+                            None,
+                            now_ms,
+                        )
+                        .await
+                    {
+                        Ok(view) => HttpResponse::json(200, view),
+                        Err(error) => error_response(error),
+                    }
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", path) if path.starts_with("/v1/nodes/") && path.ends_with("/uncordon") => {
+            let node_str = path
+                .trim_start_matches("/v1/nodes/")
+                .trim_end_matches("/uncordon");
+            let req = if body.is_empty() {
+                NodeCordonRequest::default()
+            } else {
+                match serde_json::from_slice::<NodeCordonRequest>(body) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid uncordon request: {error}"),
+                        );
+                    }
+                }
+            };
+            match NodeId::new(node_str.to_owned()) {
+                Ok(node_id) => {
+                    let now_ms = req.now_unix_ms.unwrap_or_else(unix_now_ms);
+                    match repo
+                        .set_node_lifecycle_state(
+                            &node_id,
+                            crate::NodeLifecycleState::Active,
+                            None,
+                            None,
+                            now_ms,
+                        )
+                        .await
+                    {
+                        Ok(view) => {
+                            if let Ok(claimed) = repo
+                                .claim_pending_assignments(
+                                    config.scheduler_strategy,
+                                    now_ms,
+                                    60_000,
+                                )
+                                .await
+                            {
+                                for (claimed_node, _) in claimed {
+                                    runtime.notify_node(claimed_node.as_str());
+                                }
+                            }
+                            HttpResponse::json(200, view)
+                        }
+                        Err(error) => error_response(error),
+                    }
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", path) if path.starts_with("/v1/nodes/") && path.ends_with("/drain") => {
+            let node_str = path
+                .trim_start_matches("/v1/nodes/")
+                .trim_end_matches("/drain");
+            let req = if body.is_empty() {
+                NodeDrainRequest::default()
+            } else {
+                match serde_json::from_slice::<NodeDrainRequest>(body) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return HttpResponse::error(400, format!("invalid drain request: {error}"));
+                    }
+                }
+            };
+            let node_id = match NodeId::new(node_str.to_owned()) {
+                Ok(id) => id,
+                Err(error) => return error_response(error),
+            };
+            let now_ms = req.now_unix_ms.unwrap_or_else(unix_now_ms);
+            let deadline_unix_ms = req
+                .deadline_unix_ms
+                .or_else(|| req.deadline_ms.map(|ms| now_ms.saturating_add(ms)));
+            let node_view = match repo
+                .set_node_lifecycle_state(
+                    &node_id,
+                    crate::NodeLifecycleState::Draining,
+                    req.reason,
+                    deadline_unix_ms,
+                    now_ms,
+                )
+                .await
+            {
+                Ok(view) => view,
+                Err(error) => return error_response(error),
+            };
+            let rebalance_cfg = RebalanceConfig {
+                max_migrations: req.max_migrations.unwrap_or(16),
+                now_unix_ms: now_ms,
+                ..RebalanceConfig::default()
+            };
+            let drain_report = match repo
+                .execute_rebalance_step(&rebalance_cfg, req.dry_run)
+                .await
+            {
+                Ok(report) => {
+                    if !req.dry_run
+                        && (!report.paused_operations.is_empty()
+                            || !report.restored_operations.is_empty())
+                        && let Ok(state) = repo.load_state().await
+                    {
+                        notify_rebalance_nodes(runtime, &report, &state);
+                    }
+                    report
+                }
+                Err(error) => return error_response(error),
+            };
+            HttpResponse::json(
+                200,
+                serde_json::json!({
+                    "node": node_view,
+                    "drain_report": drain_report,
+                }),
+            )
+        }
+        ("POST", "/v1/releases") => match serde_json::from_slice::<crate::ReleaseManifest>(body) {
+            Ok(mut manifest) => {
+                if manifest.created_unix_ms == 0 {
+                    manifest.created_unix_ms = unix_now_ms();
+                }
+                match repo.register_release(&manifest).await {
+                    Ok(saved) => HttpResponse::json(200, saved),
+                    Err(error) => error_response(error),
+                }
+            }
+            Err(error) => HttpResponse::error(400, format!("invalid release manifest: {error}")),
+        },
+        ("GET", "/v1/releases") => match repo.list_releases().await {
+            Ok(releases) => HttpResponse::json(200, serde_json::json!({ "releases": releases })),
+            Err(error) => error_response(error),
+        },
+        ("GET", path) if path.starts_with("/v1/releases/") => {
+            let release_id = path.trim_start_matches("/v1/releases/");
+            match repo.get_release(release_id).await {
+                Ok(Some(manifest)) => HttpResponse::json(200, manifest),
+                Ok(None) => HttpResponse::error(404, format!("release {release_id:?} not found")),
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", "/v1/rollouts") => {
+            match serde_json::from_slice::<crate::StartRolloutRequest>(body) {
+                Ok(req) => match crate::start_rollout(repo, req, unix_now_ms()).await {
+                    Ok(record) => HttpResponse::json(200, record),
+                    Err(error) => error_response(error),
+                },
+                Err(error) => {
+                    HttpResponse::error(400, format!("invalid start rollout request: {error}"))
+                }
+            }
+        }
+        ("GET", "/v1/rollouts") => {
+            let pool = parse_query_string(query, "pool");
+            match repo.list_rollouts(pool.as_deref()).await {
+                Ok(rollouts) => {
+                    HttpResponse::json(200, serde_json::json!({ "rollouts": rollouts }))
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", path) if path.starts_with("/v1/rollouts/") && path.ends_with("/promote") => {
+            let rollout_id = path
+                .trim_start_matches("/v1/rollouts/")
+                .trim_end_matches("/promote");
+            let req = if body.is_empty() {
+                RolloutPromoteRequest::default()
+            } else {
+                match serde_json::from_slice::<RolloutPromoteRequest>(body) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid promote request: {error}"),
+                        );
+                    }
+                }
+            };
+            let now_ms = req.now_unix_ms.unwrap_or_else(unix_now_ms);
+            match crate::promote_rollout(repo, rollout_id, req.force, now_ms).await {
+                Ok(outcome) => {
+                    if !outcome.drained_nodes.is_empty()
+                        && let Ok(rebal) = repo
+                            .execute_rebalance_step(
+                                &RebalanceConfig {
+                                    now_unix_ms: now_ms,
+                                    ..RebalanceConfig::default()
+                                },
+                                false,
+                            )
+                            .await
+                        && (!rebal.paused_operations.is_empty()
+                            || !rebal.restored_operations.is_empty())
+                        && let Ok(state) = repo.load_state().await
+                    {
+                        notify_rebalance_nodes(runtime, &rebal, &state);
+                    }
+                    HttpResponse::json(200, outcome)
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", path) if path.starts_with("/v1/rollouts/") && path.ends_with("/pause") => {
+            let rollout_id = path
+                .trim_start_matches("/v1/rollouts/")
+                .trim_end_matches("/pause");
+            match crate::pause_rollout(repo, rollout_id, unix_now_ms()).await {
+                Ok(record) => HttpResponse::json(200, record),
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", path) if path.starts_with("/v1/rollouts/") && path.ends_with("/resume") => {
+            let rollout_id = path
+                .trim_start_matches("/v1/rollouts/")
+                .trim_end_matches("/resume");
+            match crate::resume_rollout(repo, rollout_id, unix_now_ms()).await {
+                Ok(record) => HttpResponse::json(200, record),
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", path) if path.starts_with("/v1/rollouts/") && path.ends_with("/rollback") => {
+            let rollout_id = path
+                .trim_start_matches("/v1/rollouts/")
+                .trim_end_matches("/rollback");
+            let req = if body.is_empty() {
+                RolloutRollbackRequest::default()
+            } else {
+                match serde_json::from_slice::<RolloutRollbackRequest>(body) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid rollback request: {error}"),
+                        );
+                    }
+                }
+            };
+            let now_ms = req.now_unix_ms.unwrap_or_else(unix_now_ms);
+            match crate::rollback_rollout(repo, rollout_id, req.reason, now_ms).await {
+                Ok(outcome) => {
+                    if let Ok(claimed) = repo
+                        .claim_pending_assignments(config.scheduler_strategy, now_ms, 60_000)
+                        .await
+                    {
+                        for (claimed_node, _) in claimed {
+                            runtime.notify_node(claimed_node.as_str());
+                        }
+                    }
+                    HttpResponse::json(200, outcome)
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        ("GET", path) if path.starts_with("/v1/rollouts/") => {
+            let rollout_id = path.trim_start_matches("/v1/rollouts/");
+            match repo.get_rollout(rollout_id).await {
+                Ok(Some(mut record)) => {
+                    if let Ok(state) = repo.load_state().await {
+                        let target_rel = repo
+                            .get_release(&record.target_release_id)
+                            .await
+                            .ok()
+                            .flatten();
+                        record.last_slo_report = Some(crate::evaluate_rollout_slo(
+                            &state,
+                            &record,
+                            target_rel.as_ref(),
+                            unix_now_ms(),
+                        ));
+                    }
+                    HttpResponse::json(200, record)
+                }
+                Ok(None) => HttpResponse::error(404, format!("rollout {rollout_id:?} not found")),
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", "/v1/node/emergency-checkpoint") => {
+            match serde_json::from_slice::<EmergencyCheckpointHttpRequest>(body) {
+                Ok(req) => {
+                    if !config.node_token_valid(req.registration_token.as_deref()) {
+                        return HttpResponse::error(401, "invalid node registration token");
+                    }
+                    match repo.apply_emergency_checkpoint(&req.report).await {
+                        Ok(record) => {
+                            runtime.notify_all_operations();
+                            HttpResponse::json(200, RecordView::from_record(&record))
+                        }
+                        Err(error) => error_response(error),
+                    }
+                }
+                Err(error) => HttpResponse::error(
+                    400,
+                    format!("invalid emergency checkpoint request: {error}"),
+                ),
+            }
+        }
         ("POST", "/v1/nodes/claim-pending") => {
             match repo
                 .claim_pending_assignments(config.scheduler_strategy, unix_now_ms(), 60_000)
@@ -5463,6 +6005,7 @@ async fn command_repository_async(
                     pool,
                     active_ingress_sandboxes,
                     cached_artifacts: crate::normalize_cached_artifacts(cached_artifacts),
+                    ..NodeHeartbeatMetrics::default()
                 },
                 now_unix_ms,
             )
@@ -5502,7 +6045,37 @@ async fn command_repository_async(
                     Err(response) => return Ok(response),
                 }
             } else {
-                NodeId::new(node_id)?
+                let explicit_node = NodeId::new(node_id)?;
+                if let Ok(state) = repo.load_state().await
+                    && let Some(sb) = state
+                        .sandboxes
+                        .iter()
+                        .find(|s| s.tenant == key.tenant && s.sandbox == key.sandbox.as_str())
+                    && let Some(target_cap) = state
+                        .node_capacities()
+                        .into_iter()
+                        .find(|n| n.id == explicit_node.as_str())
+                {
+                    if matches!(
+                        target_cap.lifecycle_state,
+                        crate::NodeLifecycleState::Drained | crate::NodeLifecycleState::Retired
+                    ) {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "node {} is {} and cannot accept restore",
+                            explicit_node,
+                            target_cap.lifecycle_state.as_str()
+                        )));
+                    }
+                    if let Some(req_compat) = sb.policy.required_compat_class.as_deref()
+                        && !target_cap.supports_compat(Some(req_compat))
+                    {
+                        return Err(ControlError::IncompatibleRuntimeClass {
+                            node: explicit_node.as_str().to_owned(),
+                            required_compat_class: req_compat.to_owned(),
+                        });
+                    }
+                }
+                explicit_node
             };
             let cmd = repo
                 .assign_node(
@@ -5580,7 +6153,37 @@ async fn command_repository_async(
                     Err(response) => return Ok(response),
                 }
             } else {
-                NodeId::new(node_id)?
+                let explicit_node = NodeId::new(node_id)?;
+                if let Ok(state) = repo.load_state().await
+                    && let Some(sb) = state
+                        .sandboxes
+                        .iter()
+                        .find(|s| s.tenant == key.tenant && s.sandbox == key.sandbox.as_str())
+                    && let Some(target_cap) = state
+                        .node_capacities()
+                        .into_iter()
+                        .find(|n| n.id == explicit_node.as_str())
+                {
+                    if matches!(
+                        target_cap.lifecycle_state,
+                        crate::NodeLifecycleState::Drained | crate::NodeLifecycleState::Retired
+                    ) {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "node {} is {} and cannot accept restore",
+                            explicit_node,
+                            target_cap.lifecycle_state.as_str()
+                        )));
+                    }
+                    if let Some(req_compat) = sb.policy.required_compat_class.as_deref()
+                        && !target_cap.supports_compat(Some(req_compat))
+                    {
+                        return Err(ControlError::IncompatibleRuntimeClass {
+                            node: explicit_node.as_str().to_owned(),
+                            required_compat_class: req_compat.to_owned(),
+                        });
+                    }
+                }
+                explicit_node
             };
             let cmd = repo
                 .restore_checkpoint(
@@ -5815,6 +6418,10 @@ async fn record_builder_template_affinity_async(
         pool: existing.pool.clone(),
         active_ingress_sandboxes: existing.active_ingress_sandboxes.clone(),
         cached_artifacts: normalized,
+        release_id: existing.release_id.clone(),
+        agent_version: existing.agent_version.clone(),
+        supported_compat_classes: existing.supported_compat_classes.clone(),
+        reattach_capable: existing.reattach_capable,
     };
     let ts = existing
         .last_heartbeat_unix_ms
@@ -5859,11 +6466,25 @@ async fn poll_repository_async(
             }
         }
     }
-    if req.restarted && repo.reconcile_node_restart(&node).await? > 0 {
-        runtime.notify_all_operations();
+    if req.restarted {
+        let changed = if req.reattach_mode.as_deref() == Some("verified_shims") {
+            let report = repo
+                .reconcile_node_reattach(&node, &req.reattached_sandboxes, req.now_unix_ms)
+                .await?;
+            report.failed_closed_count > 0
+        } else {
+            repo.reconcile_node_restart(&node).await? > 0
+        };
+        if changed {
+            runtime.notify_all_operations();
+        }
     }
     let pool = normalize_pool_id(&req.pool).to_owned();
-    let wait_ms = req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS);
+    let wait_ms = if runtime.is_draining() {
+        0
+    } else {
+        req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS)
+    };
     if wait_ms == 0 {
         let (commands, execs) = repo.pending_dispatches(&node).await?;
         let template_builds = repo
@@ -6058,13 +6679,23 @@ impl HttpResponse {
         resp
     }
 
-    fn into_hyper(self) -> Response<Full<Bytes>> {
+    fn into_hyper(self, release_id: &str, draining: bool) -> Response<Full<Bytes>> {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let mut builder = Response::builder()
             .status(status)
-            .header(CONTENT_TYPE, self.content_type);
+            .header(CONTENT_TYPE, self.content_type)
+            .header("x-mabox-release", release_id)
+            .header(
+                "x-mabox-protocol",
+                format!("{CONTROL_PROTOCOL_MIN}-{CONTROL_PROTOCOL_MAX}"),
+            );
         if let Some(secs) = self.retry_after_secs {
             builder = builder.header(RETRY_AFTER, secs.to_string());
+        }
+        if draining {
+            builder = builder
+                .header("x-mabox-draining", "1")
+                .header(CONNECTION, "close");
         }
         builder
             .body(Full::new(self.body))
@@ -6083,9 +6714,12 @@ fn error_response(error: impl std::fmt::Display) -> HttpResponse {
         || message.contains("is being deleted")
         || message.contains("is already attached")
         || message.contains("is attached read-write")
+        || message.contains("does not support required runtime compatibility class")
     {
         409
-    } else if message.contains("volume ") && message.ends_with(" not found") {
+    } else if (message.starts_with("node ") && message.ends_with(" was not found"))
+        || (message.contains("volume ") && message.ends_with(" not found"))
+    {
         404
     } else if message.contains("control store") {
         500
@@ -6113,15 +6747,25 @@ async fn handle_hyper_request_with_peer(
         || request.uri().path().to_owned(),
         |pq| pq.as_str().to_owned(),
     );
+    let route_path = split_path_and_query(&path_and_query).0;
+    let release_id = server.config.release_id.as_str();
+
+    if method == "GET" && route_path == "/healthz" {
+        return Ok(HttpResponse::static_json(200, HEALTHZ_OK_JSON)
+            .into_hyper(release_id, server.runtime.is_draining()));
+    }
+
+    let _in_flight = if route_path == "/readyz" || route_path == "/v1/version" {
+        None
+    } else {
+        Some(InFlightGuard::enter(&server.runtime))
+    };
+
     let authorization = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-
-    if method == "GET" && split_path_and_query(&path_and_query).0 == "/healthz" {
-        return Ok(HttpResponse::static_json(200, HEALTHZ_OK_JSON).into_hyper());
-    }
 
     let body = match tokio::time::timeout(
         Duration::from_secs(10),
@@ -6133,11 +6777,12 @@ async fn handle_hyper_request_with_peer(
         Ok(Err(error)) => {
             return Ok(
                 HttpResponse::error(400, format!("invalid HTTP request body: {error}"))
-                    .into_hyper(),
+                    .into_hyper(release_id, server.runtime.is_draining()),
             );
         }
         Err(_) => {
-            return Ok(HttpResponse::error(408, "request body read timed out").into_hyper());
+            return Ok(HttpResponse::error(408, "request body read timed out")
+                .into_hyper(release_id, server.runtime.is_draining()));
         }
     };
 
@@ -6150,7 +6795,52 @@ async fn handle_hyper_request_with_peer(
             &body,
         )
         .await;
-    Ok(response.into_hyper())
+    Ok(response.into_hyper(release_id, server.runtime.is_draining()))
+}
+
+impl ControlServer {
+    /// Returns build, release, schema, protocol range, and draining metadata
+    /// served by `GET /v1/version` (ADR-012).
+    #[must_use]
+    pub fn version_view(&self) -> ControlVersionView {
+        ControlVersionView {
+            release_id: self.config.release_id.clone(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            schema_version: crate::migrations::CURRENT_SCHEMA_VERSION,
+            min_schema_version: crate::migrations::MIN_SUPPORTED_SCHEMA_VERSION,
+            max_schema_version: crate::migrations::MAX_SUPPORTED_SCHEMA_VERSION,
+            control_protocol_min: CONTROL_PROTOCOL_MIN,
+            control_protocol_max: CONTROL_PROTOCOL_MAX,
+            guest_protocol_min: 1,
+            guest_protocol_max: 2,
+            draining: self.runtime.is_draining(),
+        }
+    }
+
+    /// Transitions this control replica into `draining` state: `/readyz`
+    /// returns `503 Service Unavailable`, all long-poll waiters are woken, and
+    /// subsequent responses carry `X-Mabox-Draining: 1` + `Connection: close`.
+    pub fn begin_drain(&self) {
+        self.runtime.begin_drain();
+    }
+
+    /// Returns whether this control replica is draining.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.runtime.is_draining()
+    }
+
+    /// Releases the distributed autoscaler CAS lease immediately if held by
+    /// this replica so a peer replica can take over without waiting for TTL expiry.
+    pub async fn release_autoscaler_lease_if_held(&self) {
+        if let Some(autoscaler) = self.config.autoscaler.as_ref() {
+            let empty = BTreeMap::new();
+            let _ = self
+                .repo
+                .commit_autoscaler_state(&autoscaler.lease_holder, &empty, true)
+                .await;
+        }
+    }
 }
 
 /// Serves the control HTTP/1.1 API on an already bound listener until the
@@ -6169,7 +6859,9 @@ pub async fn serve_on_listener(
 
 /// Serves the control HTTP/1.1 (or native `rustls` HTTPS / mTLS when
 /// configured via `MABOX_TLS_*`) API on an already bound listener until
-/// `shutdown` transitions to `true`.
+/// `shutdown` transitions to `true`, executing the ADR-012 two-phase graceful
+/// drain (`/readyz=503`, autoscaler lease yield, long-poll wakeup, pre-stop LB
+/// propagation delay, and bounded in-flight request drain).
 ///
 /// # Errors
 ///
@@ -6190,6 +6882,7 @@ pub async fn serve_on_listener_with_shutdown(
 ///
 /// Returns an I/O error when TLS configuration is invalid or accepting a
 /// connection fails.
+#[allow(clippy::too_many_lines)]
 pub async fn serve_on_listener_with_tls(
     server: Arc<ControlServer>,
     listener: TcpListener,
@@ -6230,22 +6923,47 @@ pub async fn serve_on_listener_with_tls(
         None
     };
 
+    let mut pre_stop_deadline: Option<tokio::time::Instant> = None;
+
     loop {
-        if *shutdown.borrow() {
-            break;
+        if pre_stop_deadline.is_none() && *shutdown.borrow() {
+            server.begin_drain();
+            if server.config.drain_pre_stop_ms == 0 {
+                break;
+            }
+            pre_stop_deadline = Some(
+                tokio::time::Instant::now()
+                    + Duration::from_millis(server.config.drain_pre_stop_ms),
+            );
         }
-        let accepted = tokio::select! {
-            result = listener.accept() => result?,
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
+
+        let accepted = if let Some(deadline) = pre_stop_deadline {
+            tokio::select! {
+                result = listener.accept() => result?,
+                () = tokio::time::sleep_until(deadline) => break,
+            }
+        } else {
+            tokio::select! {
+                result = listener.accept() => result?,
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        server.begin_drain();
+                        if server.config.drain_pre_stop_ms == 0 {
+                            break;
+                        }
+                        pre_stop_deadline = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_millis(server.config.drain_pre_stop_ms),
+                        );
+                    }
+                    continue;
                 }
-                continue;
             }
         };
         let (stream, _) = accepted;
         let _ = stream.set_nodelay(true);
-        let server = Arc::clone(&server);
+        let conn_server = Arc::clone(&server);
+        let mut conn_shutdown = shutdown.clone();
         if let Some(acceptor) = tls_acceptor.clone() {
             tokio::spawn(async move {
                 let tls_stream = match acceptor.accept(stream).await {
@@ -6259,15 +6977,23 @@ pub async fn serve_on_listener_with_tls(
                     extract_peer_identity(tls_stream.get_ref().1.peer_certificates()).map(Arc::new);
                 let io = TokioIo::new(tls_stream);
                 let service = service_fn(move |req| {
-                    let server = Arc::clone(&server);
+                    let server = Arc::clone(&conn_server);
                     let peer = peer_tls.clone();
                     handle_hyper_request_with_peer(server, req, peer)
                 });
-                if let Err(error) = http1::Builder::new()
+                let conn = http1::Builder::new()
                     .keep_alive(true)
                     .max_buf_size(MAX_HEADER_BYTES)
-                    .serve_connection(io, service)
-                    .await
+                    .serve_connection(io, service);
+                tokio::pin!(conn);
+                let res = tokio::select! {
+                    res = &mut conn => res,
+                    _ = conn_shutdown.changed() => {
+                        conn.as_mut().graceful_shutdown();
+                        conn.await
+                    }
+                };
+                if let Err(error) = res
                     && !error.is_incomplete_message()
                 {
                     eprintln!("mabox-control-server HTTPS connection error: {error}");
@@ -6277,14 +7003,22 @@ pub async fn serve_on_listener_with_tls(
             let io = TokioIo::new(stream);
             tokio::spawn(async move {
                 let service = service_fn(move |req| {
-                    let server = Arc::clone(&server);
+                    let server = Arc::clone(&conn_server);
                     handle_hyper_request_with_peer(server, req, None)
                 });
-                if let Err(error) = http1::Builder::new()
+                let conn = http1::Builder::new()
                     .keep_alive(true)
                     .max_buf_size(MAX_HEADER_BYTES)
-                    .serve_connection(io, service)
-                    .await
+                    .serve_connection(io, service);
+                tokio::pin!(conn);
+                let res = tokio::select! {
+                    res = &mut conn => res,
+                    _ = conn_shutdown.changed() => {
+                        conn.as_mut().graceful_shutdown();
+                        conn.await
+                    }
+                };
+                if let Err(error) = res
                     && !error.is_incomplete_message()
                 {
                     eprintln!("mabox-control-server HTTP connection error: {error}");
@@ -6293,13 +7027,30 @@ pub async fn serve_on_listener_with_tls(
         }
     }
 
+    server.begin_drain();
     if let Some(task) = reaper_task {
         task.abort();
+    }
+    server.release_autoscaler_lease_if_held().await;
+
+    let drain_timeout = Duration::from_millis(server.config.drain_timeout_ms);
+    if !drain_timeout.is_zero() && server.runtime.in_flight() > 0 {
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+        while server.runtime.in_flight() > 0 {
+            let notified = server.runtime.in_flight_zero.notified();
+            if server.runtime.in_flight() == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
+        }
     }
     Ok(())
 }
 
-/// Binds `address` and serves the native HTTP (or TLS/mTLS) control-plane API.
+/// Binds `address` and serves the native HTTP (or TLS/mTLS) control-plane API
+/// with `SIGTERM`/`SIGINT` two-phase graceful shutdown.
 ///
 /// # Errors
 ///
@@ -6312,18 +7063,149 @@ pub async fn bind_and_serve(server: ControlServer, address: &str) -> Result<Sock
         Some(_) => "https (TLS)",
         None => "http",
     };
-    eprintln!("mabox-control-server listening on {local_addr} ({scheme})");
-    serve_on_listener(Arc::new(server), listener).await?;
+    eprintln!(
+        "mabox-control-server listening on {local_addr} ({scheme}) release={}",
+        server.config.release_id
+    );
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_control_shutdown_signal().await;
+        eprintln!("mabox-control-server received shutdown signal; draining");
+        let _ = shutdown_tx.send(true);
+    });
+    serve_on_listener_with_shutdown(Arc::new(server), listener, shutdown_rx).await?;
     Ok(local_addr)
 }
 
-/// Runs the standalone `mabox-control-server` binary configured via `MABOX_*`
-/// environment variables.
+async fn wait_for_control_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sigint =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        match (sigterm.as_mut(), sigint.as_mut()) {
+            (Some(term), Some(int)) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = int.recv() => {}
+                }
+            }
+            (Some(term), None) => {
+                let _ = term.recv().await;
+            }
+            (None, Some(int)) => {
+                let _ = int.recv().await;
+            }
+            (None, None) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Runs `mabox-control-server migrate --check | --apply` against the configured
+/// PostgreSQL or SQLite metadata backend (ADR-012).
 ///
 /// # Errors
 ///
-/// Returns an error if configuration, binding, or serving fails.
+/// Returns an error if database configuration, validation, or migration fails.
+pub async fn run_migrate_from_env(apply: bool) -> Result<crate::MigrationStatusReport, String> {
+    let release_id = env::var("MABOX_RELEASE_ID")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let dsn = env::var("MABOX_DATABASE_DSN")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if let Some(dsn) = dsn {
+        let store = NormalizedPostgresStore::new(dsn);
+        let report = if apply {
+            store.apply_migrations_async(&release_id).await
+        } else {
+            store.check_migrations_async().await
+        }
+        .map_err(|e| e.to_string())?;
+        return Ok(report);
+    }
+    let sqlite_path = env::var_os("MABOX_SQLITE_PATH").map_or_else(
+        || {
+            let state = env::var_os("MABOX_CONTROL_STATE").map_or_else(
+                || PathBuf::from("/var/lib/mabox/control-state.json"),
+                PathBuf::from,
+            );
+            state.with_extension("sqlite")
+        },
+        PathBuf::from,
+    );
+    let conn = rusqlite::Connection::open(&sqlite_path)
+        .map_err(|e| format!("open sqlite {}: {e}", sqlite_path.display()))?;
+    let report = if apply {
+        crate::migrations::apply_sqlite_migrations(
+            &conn,
+            crate::normalized_postgres::SCHEMA_SQL,
+            crate::sqlite_store::SQLITE_SCHEMA_DDL,
+            &release_id,
+        )
+    } else {
+        crate::migrations::check_sqlite_migrations(
+            &conn,
+            crate::normalized_postgres::SCHEMA_SQL,
+            crate::sqlite_store::SQLITE_SCHEMA_DDL,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(report)
+}
+
+/// Runs the standalone `mabox-control-server` binary configured via `MABOX_*`
+/// environment variables, supporting `migrate --check | --apply` as a pre-deploy
+/// subcommand.
+///
+/// # Errors
+///
+/// Returns an error if configuration, binding, migration, or serving fails.
 pub async fn run_from_env() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("migrate") {
+        let apply = args.iter().any(|a| a == "--apply");
+        let check = args.iter().any(|a| a == "--check");
+        if apply && check {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pass either --check or --apply to migrate, not both",
+            )
+            .into());
+        }
+        let report = run_migrate_from_env(apply || !check)
+            .await
+            .map_err(io::Error::other)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if check && (!report.compatible || !report.pending_versions.is_empty()) {
+            return Err(io::Error::other(format!(
+                "pending or incompatible migrations: current={} pending={:?}",
+                report.current_version, report.pending_versions
+            ))
+            .into());
+        }
+        return Ok(());
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-h" | "--help" | "help")
+    ) {
+        println!(
+            "mabox-control-server {}\n\nUsage:\n  mabox-control-server\n  mabox-control-server migrate --check|--apply",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
     let address = env::var("MABOX_CONTROL_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_owned());
     let state_path = env::var_os("MABOX_CONTROL_STATE").map_or_else(
         || PathBuf::from("/var/lib/mabox/control-state.json"),
@@ -9444,6 +10326,80 @@ mod tests {
                 .status,
             404
         );
+
+        drop(server);
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test]
+    async fn control_server_version_and_two_phase_drain_wakes_long_poll_and_flips_readyz() {
+        let store_path = std::env::temp_dir().join(format!(
+            "mabox-control-drain-phase1-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&store_path);
+        let server = Arc::new(ControlServer::open_local_sqlite(&store_path).expect("open sqlite"));
+
+        let v_resp = server.dispatch_async("GET", "/v1/version", None, b"").await;
+        assert_eq!(v_resp.status, 200);
+        let v_json: serde_json::Value = serde_json::from_slice(&v_resp.body).expect("version json");
+        assert_eq!(
+            v_json["schema_version"],
+            serde_json::json!(crate::migrations::CURRENT_SCHEMA_VERSION)
+        );
+        assert_eq!(v_json["draining"], false);
+
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/readyz", None, b"")
+                .await
+                .status,
+            200
+        );
+
+        // Start a 5-second worker long-poll; begin_drain must wake it almost immediately.
+        let poll_server = Arc::clone(&server);
+        let poll_started = std::time::Instant::now();
+        let poll_task = tokio::spawn(async move {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "node_id": "drain-node-1",
+                "capacity_cpu": 4,
+                "capacity_memory_mib": 4096,
+                "now_unix_ms": 1_000,
+                "restarted": false,
+                "wait_ms": 5_000
+            }))
+            .expect("poll body");
+            poll_server
+                .dispatch_async("POST", "/v1/node/poll", None, &body)
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        server.begin_drain();
+
+        let poll_resp = poll_task.await.expect("poll task");
+        assert_eq!(poll_resp.status, 200);
+        assert!(
+            poll_started.elapsed() < std::time::Duration::from_secs(2),
+            "long-poll should wake immediately upon begin_drain"
+        );
+
+        // /healthz stays 200 while /readyz flips to 503 Draining.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/healthz", None, b"")
+                .await
+                .status,
+            200
+        );
+        let ready_drain = server.dispatch_async("GET", "/readyz", None, b"").await;
+        assert_eq!(ready_drain.status, 503);
+        let ready_json: serde_json::Value =
+            serde_json::from_slice(&ready_drain.body).expect("ready json");
+        assert_eq!(ready_json["draining"], true);
 
         drop(server);
         let _ = std::fs::remove_file(&store_path);

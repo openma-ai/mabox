@@ -196,6 +196,7 @@ impl GuestAgent {
         self.dispatch_request(request.request_id, request.payload, reader, writer)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn dispatch_request<R: Read, W: Write>(
         &self,
         request_id: u64,
@@ -268,9 +269,49 @@ impl GuestAgent {
                     },
                 ),
             ),
-            // Explicit quiesce barrier for a host-side snapshot.
-            Payload::PreparePause => {
+            // Explicit quiesce barrier for a host-side snapshot or pre-drain warning.
+            Payload::PreparePause | Payload::DrainWarning { .. } => {
                 write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))
+            }
+            Payload::Hello {
+                min_version,
+                max_version,
+                ..
+            } => {
+                let peer = mabox_protocol::ProtocolRange::new(min_version, max_version);
+                let local = mabox_protocol::supported_version_range();
+                match local.negotiate(peer) {
+                    Some(negotiated_version) => write_and_flush(
+                        writer,
+                        &Frame::with_version(
+                            negotiated_version,
+                            request_id,
+                            Payload::HelloAck {
+                                negotiated_version,
+                                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+                                capabilities: vec![
+                                    "exec".to_owned(),
+                                    "fs".to_owned(),
+                                    "interactive".to_owned(),
+                                    "drain_warning".to_owned(),
+                                ],
+                            },
+                        ),
+                    ),
+                    None => write_and_flush(
+                        writer,
+                        &Frame::new(
+                            request_id,
+                            Payload::Error {
+                                code: "unsupported_protocol_range".to_owned(),
+                                message: format!(
+                                    "peer range {}..={} does not overlap guest range {}..={}",
+                                    peer.min, peer.max, local.min, local.max
+                                ),
+                            },
+                        ),
+                    ),
+                }
             }
             _ => write_and_flush(
                 writer,

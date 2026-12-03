@@ -52,7 +52,7 @@ const COMMIT_ERR: u8 = 2;
 
 const MAX_GROUP_COMMIT_BATCH: usize = 256;
 
-const SQLITE_SCHEMA_DDL: &str = "
+pub(crate) const SQLITE_SCHEMA_DDL: &str = "
 CREATE TABLE IF NOT EXISTS mabox_control_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     version INTEGER NOT NULL,
@@ -383,6 +383,18 @@ pub(crate) enum SqliteOp {
     DeleteApiKey {
         key_id: String,
     },
+    PutRelease {
+        release_id: String,
+        created_unix_ms: u64,
+        payload_json: String,
+    },
+    PutRollout {
+        rollout_id: String,
+        pool: String,
+        status: String,
+        updated_unix_ms: u64,
+        payload_json: String,
+    },
 }
 
 struct CommitWaiter {
@@ -442,6 +454,8 @@ pub(crate) struct LoadedSqliteState {
     pub checkpoints: Vec<CheckpointRecord>,
     pub volumes: Vec<VolumeRecord>,
     pub api_keys: Vec<ApiKeyRecord>,
+    pub releases: Vec<crate::ReleaseManifest>,
+    pub rollouts: Vec<crate::RolloutRecord>,
 }
 
 pub(crate) struct SqliteDriver {
@@ -572,7 +586,17 @@ fn open_configured_connection(
         durability.synchronous_pragma()
     );
     conn.execute_batch(&pragmas).map_err(sqlite_err)?;
-    conn.execute_batch(SQLITE_SCHEMA_DDL).map_err(sqlite_err)?;
+    let release_id = std::env::var("MABOX_RELEASE_ID")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    crate::migrations::apply_sqlite_migrations(
+        &conn,
+        crate::normalized_postgres::SCHEMA_SQL,
+        SQLITE_SCHEMA_DDL,
+        &release_id,
+    )?;
     Ok(conn)
 }
 
@@ -818,6 +842,36 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         items
     };
 
+    let releases = {
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM mabox_releases ORDER BY created_unix_ms DESC, release_id ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: crate::ReleaseManifest =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
+    let rollouts = {
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM mabox_rollouts ORDER BY updated_unix_ms DESC, rollout_id ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: crate::RolloutRecord =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
     Ok(LoadedSqliteState {
         meta,
         sandboxes,
@@ -832,6 +886,8 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         checkpoints,
         volumes,
         api_keys,
+        releases,
+        rollouts,
     })
 }
 
@@ -860,6 +916,8 @@ struct PreparedStatements<'conn> {
     del_volume: rusqlite::Statement<'conn>,
     put_api_key: rusqlite::Statement<'conn>,
     del_api_key: rusqlite::Statement<'conn>,
+    put_release: rusqlite::Statement<'conn>,
+    put_rollout: rusqlite::Statement<'conn>,
 }
 
 impl<'conn> PreparedStatements<'conn> {
@@ -1011,6 +1069,20 @@ impl<'conn> PreparedStatements<'conn> {
                    payload_json = excluded.payload_json",
             )?,
             del_api_key: conn.prepare("DELETE FROM mabox_api_keys WHERE key_id = ?1")?,
+            put_release: conn.prepare(
+                "INSERT INTO mabox_releases (release_id, created_unix_ms, payload_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(release_id) DO UPDATE SET payload_json = excluded.payload_json",
+            )?,
+            put_rollout: conn.prepare(
+                "INSERT INTO mabox_rollouts (rollout_id, pool, status, updated_unix_ms, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(rollout_id) DO UPDATE SET
+                   pool = excluded.pool,
+                   status = excluded.status,
+                   updated_unix_ms = excluded.updated_unix_ms,
+                   payload_json = excluded.payload_json",
+            )?,
         })
     }
 
@@ -1244,6 +1316,32 @@ impl<'conn> PreparedStatements<'conn> {
             }
             SqliteOp::DeleteApiKey { key_id } => {
                 self.del_api_key.execute(params![key_id])?;
+            }
+            SqliteOp::PutRelease {
+                release_id,
+                created_unix_ms,
+                payload_json,
+            } => {
+                self.put_release.execute(params![
+                    release_id,
+                    u64_to_sql(*created_unix_ms),
+                    payload_json
+                ])?;
+            }
+            SqliteOp::PutRollout {
+                rollout_id,
+                pool,
+                status,
+                updated_unix_ms,
+                payload_json,
+            } => {
+                self.put_rollout.execute(params![
+                    rollout_id,
+                    pool,
+                    status,
+                    u64_to_sql(*updated_unix_ms),
+                    payload_json
+                ])?;
             }
         }
         Ok(())
@@ -1800,6 +1898,66 @@ impl SqliteStore {
         self.inner.create_volume(record)
     }
 
+    /// Registers an immutable release manifest (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid manifest, conflicting duplicate, or SQLite failure.
+    pub fn register_release(
+        &self,
+        manifest: &crate::ReleaseManifest,
+    ) -> Result<crate::ReleaseManifest, ControlError> {
+        self.inner.register_release(manifest)
+    }
+
+    /// Fetches one registered release manifest by `release_id`.
+    #[must_use]
+    pub fn get_release(&self, release_id: &str) -> Option<crate::ReleaseManifest> {
+        self.inner.get_release(release_id)
+    }
+
+    /// Lists all registered release manifests newest first.
+    #[must_use]
+    pub fn list_releases(&self) -> Vec<crate::ReleaseManifest> {
+        self.inner.list_releases()
+    }
+
+    /// Creates a new native rollout record (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing release, concurrent active rollout on pool, or SQLite failure.
+    pub fn create_rollout(
+        &self,
+        rollout: &crate::RolloutRecord,
+    ) -> Result<crate::RolloutRecord, ControlError> {
+        self.inner.create_rollout(rollout)
+    }
+
+    /// Fetches one rollout record by `rollout_id`.
+    #[must_use]
+    pub fn get_rollout(&self, rollout_id: &str) -> Option<crate::RolloutRecord> {
+        self.inner.get_rollout(rollout_id)
+    }
+
+    /// Lists rollout records, optionally filtered by `pool`.
+    #[must_use]
+    pub fn list_rollouts(&self, pool: Option<&str>) -> Vec<crate::RolloutRecord> {
+        self.inner.list_rollouts(pool)
+    }
+
+    /// Persists an updated rollout record (phase/wave/status/SLO/rollback).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing or on SQLite failure.
+    pub fn update_rollout(
+        &self,
+        rollout: &crate::RolloutRecord,
+    ) -> Result<crate::RolloutRecord, ControlError> {
+        self.inner.update_rollout(rollout)
+    }
+
     /// Fetches one durable persistent volume by `(tenant, volume_id)`.
     #[must_use]
     pub fn get_volume(&self, tenant: &str, volume_id: &str) -> Option<VolumeRecord> {
@@ -2146,6 +2304,21 @@ impl SqliteStore {
         self.inner.reconcile_node_restart(node)
     }
 
+    /// Lock-free Track A selective reattach reconciliation (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn reconcile_node_reattach(
+        &self,
+        node: &NodeId,
+        reattached: &[crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> Result<crate::ReattachReconciliationReport, ControlError> {
+        self.inner
+            .reconcile_node_reattach(node, reattached, at_unix_ms)
+    }
+
     /// Lock-free `heartbeat_with_metrics` (Wave 7/8 multi-pool + physical headroom).
     ///
     /// # Errors
@@ -2172,6 +2345,40 @@ impl SqliteStore {
         dry_run: bool,
     ) -> Result<RebalanceExecutionReport, ControlError> {
         self.inner.execute_rebalance_step(config, dry_run)
+    }
+
+    /// Transitions a node's native release/maintenance lifecycle state (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when the node is missing or persistence fails.
+    pub fn set_node_lifecycle_state(
+        &self,
+        node: &NodeId,
+        requested_state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> Result<crate::NodeCapacityView, ControlError> {
+        self.inner.set_node_lifecycle_state(
+            node,
+            requested_state,
+            reason,
+            deadline_unix_ms,
+            now_unix_ms,
+        )
+    }
+
+    /// Commits a fenced emergency preemption checkpoint (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing sandbox, stale fence, or persistence failure.
+    pub fn apply_emergency_checkpoint(
+        &self,
+        report: &crate::EmergencyCheckpointReport,
+    ) -> Result<SandboxRecord, ControlError> {
+        self.inner.apply_emergency_checkpoint(report)
     }
 
     /// Lock-free `queue_pending_assignment` (Wave 7 queued pending scale-from-zero).

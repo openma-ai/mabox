@@ -11,7 +11,7 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
@@ -68,6 +68,10 @@ pub struct EdgeHeartbeatReport {
     pub now_unix_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration_token: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_id: String,
+    #[serde(default)]
+    pub draining: bool,
 }
 
 /// Optional self-registration configuration enabling elastic `2 -> N -> 2` Edge
@@ -509,6 +513,39 @@ pub(crate) struct EdgeProxyState {
     route_cache: ConcurrentHashMap<String, CachedRoute>,
     resuming: ConcurrentHashMap<String, Arc<Notify>>,
     pub(crate) stats: EdgeProxyStats,
+    release_id: String,
+    draining: AtomicBool,
+    active_streams: AtomicU64,
+    drain_notify: Notify,
+}
+
+struct ActiveStreamGuard {
+    state: Arc<EdgeProxyState>,
+}
+
+impl ActiveStreamGuard {
+    fn enter(state: &Arc<EdgeProxyState>) -> Self {
+        state.active_streams.fetch_add(1, Ordering::AcqRel);
+        Self {
+            state: Arc::clone(state),
+        }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        if self.state.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.state.drain_notify.notify_waiters();
+        }
+    }
+}
+
+/// Summary returned by [`EdgeProxyHandle::graceful_shutdown`] (ADR-012).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EdgeDrainReport {
+    pub deregistered: bool,
+    pub remaining_streams: u64,
+    pub elapsed_ms: u64,
 }
 
 /// Parsed ingress target extracted from wildcard subdomain `Host` or explicit headers.
@@ -590,6 +627,7 @@ pub struct EdgeProxyHandle {
     public_addr: SocketAddr,
     tunnel_addr: SocketAddr,
     state: Arc<EdgeProxyState>,
+    public_stop_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -610,6 +648,11 @@ impl EdgeProxyHandle {
         let tunnel_listener = TcpListener::bind(tunnel_bind).await?;
         let public_addr = public_listener.local_addr()?;
         let tunnel_addr = tunnel_listener.local_addr()?;
+        let release_id = std::env::var("MABOX_RELEASE_ID")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
         let state = Arc::new(EdgeProxyState {
             config,
@@ -618,7 +661,12 @@ impl EdgeProxyHandle {
             route_cache: ConcurrentHashMap::new(),
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
+            release_id,
+            draining: AtomicBool::new(false),
+            active_streams: AtomicU64::new(0),
+            drain_notify: Notify::new(),
         });
+        let (public_stop_tx, mut public_shutdown) = watch::channel(false);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let tunnel_state = Arc::clone(&state);
@@ -646,7 +694,6 @@ impl EdgeProxyHandle {
         });
 
         let public_state = Arc::clone(&state);
-        let mut public_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -676,6 +723,8 @@ impl EdgeProxyHandle {
                 connected_workers: 0,
                 now_unix_ms: unix_now_ms(),
                 registration_token: hb_state.config.node_registration_token.clone(),
+                release_id: hb_state.release_id.clone(),
+                draining: false,
             };
             let _ = hb_state.resolver.register_edge(&initial_report).await;
             tokio::spawn(async move {
@@ -696,6 +745,9 @@ impl EdgeProxyHandle {
                             break;
                         }
                         _ = ticker.tick() => {
+                            if hb_state.draining.load(Ordering::Acquire) {
+                                continue;
+                            }
                             let report = EdgeHeartbeatReport {
                                 edge_id: reg.edge_id.clone(),
                                 pool: hb_state.config.pool.clone(),
@@ -705,6 +757,8 @@ impl EdgeProxyHandle {
                                     .unwrap_or(u64::MAX),
                                 now_unix_ms: unix_now_ms(),
                                 registration_token: hb_state.config.node_registration_token.clone(),
+                                release_id: hb_state.release_id.clone(),
+                                draining: false,
                             };
                             let _ = hb_state.resolver.register_edge(&report).await;
                         }
@@ -717,6 +771,7 @@ impl EdgeProxyHandle {
             public_addr,
             tunnel_addr,
             state,
+            public_stop_tx,
             shutdown_tx,
         })
     }
@@ -745,8 +800,86 @@ impl EdgeProxyHandle {
         self.state.stats.snapshot()
     }
 
-    /// Stops both accept loops.
+    /// Returns whether this edge proxy replica is currently draining.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.state.draining.load(Ordering::Acquire)
+    }
+
+    /// Returns the live count of non-probe public streams currently being served.
+    #[must_use]
+    pub fn active_streams(&self) -> u64 {
+        self.state.active_streams.load(Ordering::Acquire)
+    }
+
+    /// Transitions `/readyz` immediately to `503 Service Unavailable` while
+    /// keeping `/healthz` healthy and existing streams/tunnels alive (ADR-012).
+    pub fn begin_drain(&self) {
+        self.state.draining.store(true, Ordering::Release);
+    }
+
+    /// Executes the ADR-012 two-phase zero-drop edge drain:
+    /// 1. Flips `/readyz` to `503` and immediately deregisters from control plane
+    ///    so workers stop routing new sessions here while keeping existing tunnels alive.
+    /// 2. Waits `lb_drain_delay` for load-balancer endpoint removal.
+    /// 3. Stops accepting new public connections and waits up to `stream_drain_timeout`
+    ///    for active HTTP/WS/PTY/noVNC/agent streams to finish cleanly.
+    /// 4. Stops reverse-tunnel listener and background heartbeat tasks.
+    pub async fn graceful_shutdown(
+        &self,
+        lb_drain_delay: Duration,
+        stream_drain_timeout: Duration,
+    ) -> EdgeDrainReport {
+        let started = Instant::now();
+        self.begin_drain();
+
+        let deregistered = if let Some(reg) = self.state.config.registration.as_ref() {
+            self.state
+                .resolver
+                .deregister_edge(
+                    &reg.edge_id,
+                    self.state.config.node_registration_token.as_deref(),
+                )
+                .await
+                .is_ok()
+        } else {
+            false
+        };
+
+        if !lb_drain_delay.is_zero() {
+            tokio::time::sleep(lb_drain_delay).await;
+        }
+
+        // Stop accepting new public connections while preserving live worker
+        // reverse tunnels until all active client streams finish.
+        let _ = self.public_stop_tx.send(true);
+
+        if !stream_drain_timeout.is_zero() {
+            let deadline = tokio::time::Instant::now() + stream_drain_timeout;
+            while self.state.active_streams.load(Ordering::Acquire) > 0 {
+                let notified = self.state.drain_notify.notified();
+                if self.state.active_streams.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    break;
+                }
+            }
+        }
+
+        let remaining_streams = self.state.active_streams.load(Ordering::Acquire);
+        let _ = self.shutdown_tx.send(true);
+        EdgeDrainReport {
+            deregistered,
+            remaining_streams,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// Stops both accept loops immediately.
     pub fn shutdown(&self) {
+        self.begin_drain();
+        let _ = self.public_stop_tx.send(true);
         let _ = self.shutdown_tx.send(true);
     }
 }
@@ -780,15 +913,30 @@ async fn handle_public_connection(
     let method = req.method.unwrap_or("GET");
     let path = req.path.unwrap_or("/");
 
-    if method == "GET" && matches!(path, "/healthz" | "/readyz") {
+    if method == "GET" && matches!(path, "/healthz" | "/readyz" | "/version") {
         let workers = state.tunnels.connected_nodes().len();
+        let draining = state.draining.load(Ordering::Acquire);
+        let active_streams = state.active_streams.load(Ordering::Acquire);
+        let pool_json =
+            serde_json::to_string(&state.config.pool).unwrap_or_else(|_| "\"default\"".to_owned());
+        let release_json =
+            serde_json::to_string(&state.release_id).unwrap_or_else(|_| "\"unknown\"".to_owned());
+        if path == "/readyz" && draining {
+            let body = format!(
+                "{{\"status\":\"draining\",\"ready\":false,\"draining\":true,\"pool\":{pool_json},\"release_id\":{release_json},\"connected_workers\":{workers},\"active_streams\":{active_streams}}}"
+            );
+            let _ = send_json_response(&mut client, 503, "Service Unavailable", &body).await;
+            return;
+        }
         let body = format!(
-            "{{\"status\":\"ok\",\"pool\":{},\"connected_workers\":{workers}}}",
-            serde_json::to_string(&state.config.pool).unwrap_or_else(|_| "\"default\"".to_owned())
+            "{{\"status\":\"ok\",\"ready\":{},\"draining\":{draining},\"pool\":{pool_json},\"release_id\":{release_json},\"connected_workers\":{workers},\"active_streams\":{active_streams}}}",
+            !draining
         );
         let _ = send_json_response(&mut client, 200, "OK", &body).await;
         return;
     }
+
+    let _stream_guard = ActiveStreamGuard::enter(&state);
 
     let mut host_header: Option<String> = None;
     let mut header_sandbox: Option<String> = None;
@@ -1663,5 +1811,116 @@ mod tests {
 
         let seen_ops = server.await.expect("server join");
         assert_eq!(seen_ops, vec!["resume".to_owned(), "restore".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn edge_graceful_shutdown_flips_readyz_503_deregisters_and_drains_active_stream() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct MockResolver {
+            registered: AtomicUsize,
+            deregistered: AtomicUsize,
+        }
+
+        impl EdgeRouteResolver for MockResolver {
+            fn lookup_route<'a>(
+                &'a self,
+                _sandbox_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn trigger_resume<'a>(
+                &'a self,
+                _route: &'a SandboxRouteInfo,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn register_edge<'a>(
+                &'a self,
+                _report: &'a EdgeHeartbeatReport,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                self.registered.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(()) })
+            }
+
+            fn deregister_edge<'a>(
+                &'a self,
+                _edge_id: &'a str,
+                _registration_token: Option<&'a str>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                self.deregistered.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        async fn http_get_status(addr: SocketAddr, path: &str) -> (u16, String) {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            let raw = String::from_utf8_lossy(&buf).into_owned();
+            let status = raw
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            (status, raw)
+        }
+
+        let resolver = Arc::new(MockResolver {
+            registered: AtomicUsize::new(0),
+            deregistered: AtomicUsize::new(0),
+        });
+        let config = EdgeProxyConfig {
+            registration: Some(EdgeRegistrationConfig {
+                edge_id: "edge-drain-test".to_owned(),
+                advertise_tunnel_addr: "127.0.0.1:9443".to_owned(),
+                advertise_public_addr: "http://127.0.0.1:8443".to_owned(),
+                heartbeat_interval: Duration::from_secs(60),
+            }),
+            ..EdgeProxyConfig::default()
+        };
+        let handle = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().expect("pub"),
+            "127.0.0.1:0".parse().expect("tun"),
+            config,
+            Arc::clone(&resolver) as Arc<dyn EdgeRouteResolver>,
+        )
+        .await
+        .expect("bind");
+
+        let (h_status, _) = http_get_status(handle.public_addr(), "/healthz").await;
+        let (r_status, _) = http_get_status(handle.public_addr(), "/readyz").await;
+        assert_eq!(h_status, 200);
+        assert_eq!(r_status, 200);
+        assert_eq!(resolver.registered.load(Ordering::Relaxed), 1);
+
+        // Begin drain: /readyz flips to 503 while /healthz stays 200.
+        handle.begin_drain();
+        let (h_drain, _) = http_get_status(handle.public_addr(), "/healthz").await;
+        let (r_drain, r_body) = http_get_status(handle.public_addr(), "/readyz").await;
+        assert_eq!(h_drain, 200);
+        assert_eq!(r_drain, 503);
+        assert!(r_body.contains("\"draining\":true"));
+
+        // Hold an active stream guard briefly and ensure graceful_shutdown waits for it to finish.
+        let held = ActiveStreamGuard::enter(&handle.state);
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            drop(held);
+        });
+        let report = handle
+            .graceful_shutdown(Duration::from_millis(10), Duration::from_secs(2))
+            .await;
+        releaser.await.expect("releaser");
+        assert!(report.deregistered);
+        assert_eq!(report.remaining_streams, 0);
+        assert!(resolver.deregistered.load(Ordering::Relaxed) >= 1);
     }
 }

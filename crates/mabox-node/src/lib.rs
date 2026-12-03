@@ -19,9 +19,9 @@ use mabox_control::{
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
-    BootSource, Drive, FirecrackerClient, FirecrackerError, FirecrackerSession, MachineConfig,
-    MemoryBackend, MemoryBackendType, SnapshotCreate, SnapshotLoad, SnapshotType, Vsock,
-    VsockOverride,
+    BootSource, CpuTemplate, Drive, FirecrackerClient, FirecrackerError, FirecrackerSession,
+    MachineConfig, MemoryBackend, MemoryBackendType, SnapshotCreate, SnapshotLoad, SnapshotType,
+    Vsock, VsockOverride,
 };
 use mabox_protocol::{DirEntry, Frame, Payload, read_frame, write_frame};
 use mabox_proxy::{
@@ -77,7 +77,7 @@ pub use mabox_control::{
     GoldenSnapshotRef as RuntimeGoldenSnapshotRef, ProfileCatalog as RuntimeProfileCatalog,
     RuntimeProfile as WorkloadRuntimeProfile,
 };
-pub use mabox_firecracker::{BalloonConfig, BalloonUpdate};
+pub use mabox_firecracker::{BalloonConfig, BalloonUpdate, CpuTemplate as FirecrackerCpuTemplate};
 pub use mabox_protocol::DirEntry as GuestDirEntry;
 pub use mabox_proxy::{
     EgressProxyPolicy as RuntimeEgressProxyPolicy,
@@ -1136,6 +1136,14 @@ pub struct FirecrackerRuntimeConfig {
     pub profiles: ProfileCatalog,
     /// Node-local CAS hot/warm cache capacities and GC grace policy.
     pub storage_config: LayerStoreConfig,
+    /// Optional portable Firecracker CPU template (`T2`, `T2S`, `T2CL`, etc.)
+    /// used to ensure cross-host snapshot compatibility across Intel/ARM fleets (ADR-012).
+    pub cpu_template: Option<CpuTemplate>,
+    /// Optional custom Firecracker `/cpu-config` JSON payload.
+    pub cpu_config_json: Option<String>,
+    /// Optional multi-slot runtime artifact directory holding `[current, previous]`
+    /// Firecracker & kernel slots indexed by `compat_class_id` (ADR-012).
+    pub runtime_slots_dir: Option<PathBuf>,
 }
 
 /// Resolves [`LayerStoreConfig`] from optional `MABOX_HOT_CACHE_MIB` and
@@ -1201,6 +1209,9 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("overcommit", &self.overcommit)
             .field("profiles", &self.profiles)
             .field("storage_config", &self.storage_config)
+            .field("cpu_template", &self.cpu_template)
+            .field("has_cpu_config_json", &self.cpu_config_json.is_some())
+            .field("runtime_slots_dir", &self.runtime_slots_dir)
             .finish()
     }
 }
@@ -1235,6 +1246,9 @@ impl FirecrackerRuntimeConfig {
             overcommit: OvercommitConfig::default(),
             profiles: ProfileCatalog::builtin(),
             storage_config: LayerStoreConfig::default(),
+            cpu_template: None,
+            cpu_config_json: None,
+            runtime_slots_dir: None,
         }
     }
 }
@@ -2851,8 +2865,14 @@ impl FirecrackerRuntime {
                 mem_size_mib: spec.memory_mib,
                 smt: Some(false),
                 track_dirty_pages: Some(settings.track_dirty_pages),
+                cpu_template: self.config.cpu_template,
             })
             .map_err(FirecrackerRuntimeError::Api)?;
+        if let Some(cpu_cfg) = self.config.cpu_config_json.as_deref() {
+            session
+                .put_cpu_config(cpu_cfg)
+                .map_err(FirecrackerRuntimeError::Api)?;
+        }
         session
             .put_vsock(&Vsock {
                 vsock_id: "vsock0".to_owned(),
@@ -3384,6 +3404,7 @@ impl RuntimeControl for FirecrackerRuntime {
         let snapshot_path = prepared.snapshot_path.clone();
         let writable_rootfs = prepared.writable_rootfs.clone();
         let base_layer = prepared.manifest.base_layer.digest.clone();
+        let checkpoint_compat = prepared.manifest.runtime_compat.clone();
 
         let sandbox_dir = self.sandbox_dir(id);
         if let Err(error) = fs::create_dir_all(&sandbox_dir) {
@@ -3572,8 +3593,24 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
+        let selected_fc_bin = checkpoint_compat
+            .as_ref()
+            .and_then(|compat| {
+                self.config.runtime_slots_dir.as_ref().and_then(|dir| {
+                    mabox_storage::RuntimeSlotRegistry::open(
+                        dir,
+                        mabox_storage::DEFAULT_RETAINED_RUNTIME_SLOTS,
+                    )
+                    .ok()
+                    .and_then(|reg| {
+                        reg.resolve(&compat.compat_class_id)
+                            .map(|slot| slot.firecracker_bin.clone())
+                    })
+                })
+            })
+            .unwrap_or_else(|| self.config.firecracker_bin.clone());
         let firecracker_bin =
-            absolutize_path(&self.config.firecracker_bin).map_err(FirecrackerRuntimeError::Io)?;
+            absolutize_path(&selected_fc_bin).map_err(FirecrackerRuntimeError::Io)?;
         let abs_socket_path = absolutize_path(&socket_path).map_err(FirecrackerRuntimeError::Io)?;
         let mut child = match Command::new(&firecracker_bin)
             .current_dir(&sandbox_dir)
@@ -5696,6 +5733,7 @@ mod tests {
             memory: blob,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            runtime_compat: None,
             created_at_unix_ms: 1,
         };
         let lease = provider
@@ -5746,6 +5784,7 @@ mod tests {
             memory: blob,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            runtime_compat: None,
             created_at_unix_ms: 1,
         };
         let result = provider.acquire("sandbox-a", "checkpoint-1", &manifest);

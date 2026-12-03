@@ -217,6 +217,9 @@ pub struct AutoscalerDecision {
     #[serde(default)]
     pub trigger_rebalance: bool,
     pub trigger_defrag: bool,
+    /// Active target release identifier when scaling up for a progressive rollout (ADR-012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_release_id: Option<String>,
     pub reason: String,
 }
 
@@ -416,7 +419,40 @@ impl AutoscalerState {
 
         let current_count = instances.len();
         let healthy_instance_count = current_count.saturating_sub(preempting_count);
-        let max_additional = policy.max_nodes.saturating_sub(current_count);
+
+        // Release-aware Surge-and-Drain (ADR-012): when a SurgeAndDrain rollout
+        // is actively running on this pool (CanaryWorker / WorkerWaves), ensure
+        // at least `rollout.max_surge` v_new (or booting) workers exist before
+        // draining v_old — including rotating a min_nodes=1 warm seed (1 -> 2 -> 1)!
+        let active_rollout = control_state.rollouts.iter().find(|r| {
+            r.status == crate::RolloutStatus::Running
+                && r.effective_strategy == crate::RolloutStrategy::SurgeAndDrain
+                && matches!(
+                    r.phase,
+                    crate::RolloutPhase::CanaryWorker | crate::RolloutPhase::WorkerWaves
+                )
+                && target_pool.is_none_or(|p| crate::normalize_pool_id(&r.pool) == p)
+        });
+        let (rollout_surge_needed, target_release_id, effective_max_nodes) =
+            if let Some(ro) = active_rollout {
+                let v_new_ready = capacities
+                    .iter()
+                    .filter(|n| {
+                        n.release_id == ro.target_release_id
+                            && n.lifecycle_state == crate::NodeLifecycleState::Active
+                            && !n.preempting
+                    })
+                    .count();
+                let v_new_plus_booting = v_new_ready.saturating_add(booting_count);
+                let desired_new = ro.max_surge.max(1).max(policy.min_nodes);
+                let surge = desired_new.saturating_sub(v_new_plus_booting);
+                let max_with_surge = policy.max_nodes.saturating_add(ro.max_surge.max(1));
+                (surge, Some(ro.target_release_id.clone()), max_with_surge)
+            } else {
+                (0, None, policy.max_nodes)
+            };
+
+        let max_additional = effective_max_nodes.saturating_sub(current_count);
         let min_deficit = policy.min_nodes.saturating_sub(healthy_instance_count);
 
         let has_active_demand = pending_count > 0 || total_active_sandboxes > 0;
@@ -486,7 +522,10 @@ impl AutoscalerState {
             }
         }
 
-        let scale_up_count = min_deficit.max(demand_nodes).min(max_additional);
+        let scale_up_count = min_deficit
+            .max(demand_nodes)
+            .max(rollout_surge_needed)
+            .min(max_additional);
         let seed_slots = min_deficit.min(scale_up_count);
         let mut scale_up_roles = Vec::with_capacity(scale_up_count);
         for idx in 0..scale_up_count {
@@ -518,28 +557,39 @@ impl AutoscalerState {
             .retain(|name, _| instance_names.contains(name.as_str()));
 
         // Update idle cooldown timers for every cloud worker instance.
+        // Also collect immediately-terminable `Drained` nodes (ADR-012) which
+        // bypass idle cooldown once empty so Track B rotation retires v_old fast.
         let mut eligible_idle: Vec<(bool, u64, String, u32, u64)> = Vec::new();
+        let mut immediately_drained: Vec<String> = Vec::new();
         for inst in instances {
-            let (active_sandboxes, avail_cpu, avail_mem, is_preempting) =
-                node_map.get(inst.name.as_str()).map_or_else(
-                    || (0, policy.node_vcpu, policy.node_memory_mib, false),
-                    |node| {
-                        (
-                            node.active_sandboxes,
-                            if node.schedulable {
-                                node.available_cpu
-                            } else {
-                                0
-                            },
-                            if node.schedulable {
-                                node.available_memory_mib
-                            } else {
-                                0
-                            },
-                            node.preempting,
-                        )
-                    },
-                );
+            let node_view = node_map.get(inst.name.as_str()).copied();
+            if let Some(node) = node_view
+                && node.lifecycle_state == crate::NodeLifecycleState::Drained
+                && node.active_sandboxes == 0
+            {
+                immediately_drained.push(inst.name.clone());
+                self.idle_since_ms.remove(&inst.name);
+                continue;
+            }
+            let (active_sandboxes, avail_cpu, avail_mem, is_preempting) = node_view.map_or_else(
+                || (0, policy.node_vcpu, policy.node_memory_mib, false),
+                |node| {
+                    (
+                        node.active_sandboxes,
+                        if node.schedulable {
+                            node.available_cpu
+                        } else {
+                            0
+                        },
+                        if node.schedulable {
+                            node.available_memory_mib
+                        } else {
+                            0
+                        },
+                        node.preempting,
+                    )
+                },
+            );
 
             if active_sandboxes == 0
                 && pending_count == 0
@@ -586,15 +636,22 @@ impl AutoscalerState {
             false
         };
 
-        // Select idle nodes eligible for scale-down while honoring min_nodes
-        // and preserving configured headroom when active sandboxes remain.
+        // Select idle and `Drained` nodes eligible for scale-down while honoring
+        // `min_nodes` and preserving configured headroom.
         let mut scale_down_nodes = Vec::new();
+        if !immediately_drained.is_empty() && current_count > policy.min_nodes {
+            immediately_drained.sort();
+            let max_drained_removable = current_count.saturating_sub(policy.min_nodes);
+            for name in immediately_drained.into_iter().take(max_drained_removable) {
+                scale_down_nodes.push(name);
+            }
+        }
         if scale_up_count == 0
             && !trigger_rebalance
             && overcommitted_count == 0
             && preempting_count == 0
             && pending_count == 0
-            && current_count > policy.min_nodes
+            && current_count.saturating_sub(scale_down_nodes.len()) > policy.min_nodes
         {
             // Non-seed (burst) nodes first (false < true), then oldest idle first.
             eligible_idle.sort_by(|left, right| {
@@ -626,7 +683,11 @@ impl AutoscalerState {
         }
 
         let reason = if scale_up_count > 0 {
-            if preempting_count > 0 {
+            if rollout_surge_needed > 0
+                && let Some(rel) = &target_release_id
+            {
+                format!("scale_up={scale_up_count} for Track B rollout surge target_release={rel}")
+            } else if preempting_count > 0 {
                 format!(
                     "scale_up={scale_up_count} to replace {preempting_count} preempting node(s){}",
                     if trigger_rebalance {
@@ -684,6 +745,7 @@ impl AutoscalerState {
             scale_down_nodes,
             trigger_rebalance,
             trigger_defrag,
+            target_release_id,
             reason,
         }
     }
@@ -927,6 +989,7 @@ impl GceWorkerConfig {
     /// Parses a [`GceWorkerConfig`] from `MABOX_GCE_*` / `MABOX_GCP_*` environment variables,
     /// injecting `control_endpoint` into GCE worker metadata when non-empty.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn from_env(control_endpoint: Option<&str>) -> Self {
         let machine_type =
             env_non_empty(&["MABOX_GCE_MACHINE_TYPE"]).unwrap_or_else(|| "n4-highcpu-8".to_owned());
@@ -997,6 +1060,35 @@ impl GceWorkerConfig {
         {
             metadata.insert("mabox-edge-tunnel-addrs".to_owned(), edge_addrs);
         }
+        let mut labels = BTreeMap::new();
+        if let Some(release_id) = env_non_empty(&["MABOX_GCE_RELEASE_ID", "MABOX_RELEASE_ID"]) {
+            let label_val = release_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .take(63)
+                .collect::<String>();
+            if !label_val.is_empty() {
+                labels.insert("mabox-release".to_owned(), label_val);
+            }
+            metadata.insert("mabox-release-id".to_owned(), release_id);
+        }
+        if let Some(manifest_url) = env_non_empty(&["MABOX_GCE_RELEASE_MANIFEST_URL"]) {
+            metadata.insert("mabox-release-manifest-url".to_owned(), manifest_url);
+        }
+        if let Some(cpu_tpl) = env_non_empty(&["MABOX_GCE_CPU_TEMPLATE", "MABOX_CPU_TEMPLATE"]) {
+            metadata.insert("mabox-cpu-template".to_owned(), cpu_tpl);
+        }
+        if let Some(reattach) =
+            env_non_empty(&["MABOX_GCE_REATTACH_ENABLED", "MABOX_REATTACH_ENABLED"])
+        {
+            metadata.insert("mabox-reattach-enabled".to_owned(), reattach);
+        }
 
         Self {
             project,
@@ -1009,7 +1101,7 @@ impl GceWorkerConfig {
             spot,
             startup_script_path,
             instance_prefix,
-            labels: BTreeMap::new(),
+            labels,
             local_ssd_count,
             service_account,
             network,
@@ -2572,5 +2664,131 @@ mod tests {
         );
         assert_eq!(counts, vec![6, 6]);
         assert_eq!(nested, vec![true, true]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn autoscaler_rotates_warm_seed_surge_before_delete_and_terminates_drained_immediately() {
+        let mut plane = crate::ControlPlane::new(crate::MemoryStore::default());
+        let old_seed = crate::NodeId::new("worker-seed-v1").unwrap();
+        let new_seed = crate::NodeId::new("worker-seed-v2").unwrap();
+
+        plane
+            .heartbeat_with_metrics(
+                old_seed.clone(),
+                crate::NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8_192,
+                    physical_cpu: 4,
+                    physical_memory_mib: 8_192,
+                    pool: "default".to_owned(),
+                    release_id: "rel-v1".to_owned(),
+                    ..crate::NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .unwrap();
+        let _ = plane
+            .register_release(&crate::ReleaseManifest {
+                release_id: "rel-v2".to_owned(),
+                created_unix_ms: 1_000,
+                git_sha: "abc".to_owned(),
+                schema_version: 2,
+                min_protocol_version: 1,
+                max_protocol_version: 2,
+                artifacts: crate::ReleaseArtifacts::default(),
+                images: crate::ReleaseImages::default(),
+                runtime_compat: crate::ReleaseCompatSpec::default(),
+                notes: None,
+            })
+            .unwrap();
+        let _ = plane
+            .create_rollout(&crate::RolloutRecord {
+                rollout_id: "ro-seed-rotate".to_owned(),
+                pool: "default".to_owned(),
+                from_release_id: "rel-v1".to_owned(),
+                target_release_id: "rel-v2".to_owned(),
+                requested_strategy: crate::RolloutStrategy::SurgeAndDrain,
+                effective_strategy: crate::RolloutStrategy::SurgeAndDrain,
+                phase: crate::RolloutPhase::CanaryWorker,
+                status: crate::RolloutStatus::Running,
+                waves: crate::RolloutRecord::default_waves(30),
+                current_wave_index: 0,
+                slo_guardrails: crate::SloGuardrails::default(),
+                auto_promote: true,
+                auto_rollback: true,
+                max_surge: 1,
+                drain_deadline_ms: 60_000,
+                last_slo_report: None,
+                rollback_reason: None,
+                created_unix_ms: 1_100,
+                updated_unix_ms: 1_100,
+                completed_unix_ms: None,
+            })
+            .unwrap();
+
+        let policy = AutoscalerPolicy {
+            min_nodes: 1,
+            max_nodes: 1,
+            idle_cooldown_ms: 300_000,
+            ..AutoscalerPolicy::default()
+        };
+        let mut scaler = AutoscalerState::new();
+
+        // Step 1 (1 -> 2): Warm seed pool with min_nodes=max_nodes=1 MUST surge 1 v_new VM first!
+        let state1 = plane.state().unwrap();
+        let inst1 = vec![CloudWorkerInstance {
+            name: "worker-seed-v1".to_owned(),
+            zone: "us-central1-a".to_owned(),
+            machine_type: "c3-highcpu-4".to_owned(),
+            spot: true,
+            created_unix_ms: 500,
+        }];
+        let d1 = scaler.reconcile(&policy, &state1, &inst1, 2_000);
+        assert_eq!(d1.scale_up_count, 1);
+        assert_eq!(d1.target_release_id.as_deref(), Some("rel-v2"));
+        assert_eq!(d1.scale_down_nodes, Vec::<String>::new());
+
+        // Step 2 (2 -> 1): Once v_new registers Active and v_old transitions to Drained,
+        // v_old is terminated IMMEDIATELY (bypassing 300s idle cooldown)!
+        plane
+            .heartbeat_with_metrics(
+                new_seed,
+                crate::NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8_192,
+                    physical_cpu: 4,
+                    physical_memory_mib: 8_192,
+                    pool: "default".to_owned(),
+                    release_id: "rel-v2".to_owned(),
+                    ..crate::NodeHeartbeatMetrics::default()
+                },
+                2_500,
+            )
+            .unwrap();
+        plane
+            .set_node_lifecycle_state(
+                &old_seed,
+                crate::NodeLifecycleState::Draining,
+                Some("rollout".to_owned()),
+                Some(60_000),
+                2_600,
+            )
+            .unwrap();
+
+        let state2 = plane.state().unwrap();
+        let inst2 = vec![
+            inst1[0].clone(),
+            CloudWorkerInstance {
+                name: "worker-seed-v2".to_owned(),
+                zone: "us-central1-a".to_owned(),
+                machine_type: "c3-highcpu-4".to_owned(),
+                spot: true,
+                created_unix_ms: 2_100,
+            },
+        ];
+        let d2 = scaler.reconcile(&policy, &state2, &inst2, 2_700);
+        assert_eq!(d2.scale_up_count, 0);
+        assert_eq!(d2.scale_down_nodes, vec!["worker-seed-v1".to_owned()]);
     }
 }

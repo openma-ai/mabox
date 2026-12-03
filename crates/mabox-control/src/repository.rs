@@ -219,6 +219,15 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         node: &'a NodeId,
     ) -> RepoFuture<'a, Result<u64, ControlError>>;
 
+    /// Selectively reconciles a Track A zero-pause worker restart (ADR-012):
+    /// preserves verified live shims and fails closed unverified sandboxes.
+    fn reconcile_node_reattach<'a>(
+        &'a self,
+        node: &'a NodeId,
+        reattached: &'a [crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ReattachReconciliationReport, ControlError>>;
+
     /// Reconciles idle sandboxes eligible for autopause.
     fn reconcile_autopause(
         &self,
@@ -517,6 +526,63 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         key_id: &'a str,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>>;
+
+    /// Transitions a worker node's native release/maintenance lifecycle state
+    /// (`Active -> Cordoned -> Draining -> Drained -> Retired`) (ADR-012).
+    fn set_node_lifecycle_state<'a>(
+        &'a self,
+        node: &'a NodeId,
+        state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::NodeCapacityView, ControlError>>;
+
+    /// Commits a fenced emergency preemption checkpoint uploaded by a shutting-down
+    /// worker during unplanned `SIGTERM` / Spot preemption (ADR-012).
+    fn apply_emergency_checkpoint<'a>(
+        &'a self,
+        report: &'a crate::EmergencyCheckpointReport,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>>;
+
+    /// Registers an immutable release manifest (ADR-012).
+    fn register_release<'a>(
+        &'a self,
+        manifest: &'a crate::ReleaseManifest,
+    ) -> RepoFuture<'a, Result<crate::ReleaseManifest, ControlError>>;
+
+    /// Fetches one registered release manifest by `release_id`.
+    fn get_release<'a>(
+        &'a self,
+        release_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ReleaseManifest>, ControlError>>;
+
+    /// Lists all registered release manifests newest first.
+    fn list_releases(&self) -> RepoFuture<'_, Result<Vec<crate::ReleaseManifest>, ControlError>>;
+
+    /// Creates a new native rollout record (ADR-012).
+    fn create_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>>;
+
+    /// Fetches one rollout record by `rollout_id`.
+    fn get_rollout<'a>(
+        &'a self,
+        rollout_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::RolloutRecord>, ControlError>>;
+
+    /// Lists rollout records, optionally filtered by `pool`.
+    fn list_rollouts<'a>(
+        &'a self,
+        pool: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::RolloutRecord>, ControlError>>;
+
+    /// Updates an existing rollout record (phase/wave/status/SLO/rollback).
+    fn update_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -708,6 +774,15 @@ impl ControlRepository for NormalizedPostgresStore {
         node: &'a NodeId,
     ) -> RepoFuture<'a, Result<u64, ControlError>> {
         Box::pin(self.reconcile_node_restart_async(node))
+    }
+
+    fn reconcile_node_reattach<'a>(
+        &'a self,
+        node: &'a NodeId,
+        reattached: &'a [crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ReattachReconciliationReport, ControlError>> {
+        Box::pin(self.reconcile_node_reattach_async(node, reattached, at_unix_ms))
     }
 
     fn reconcile_autopause(
@@ -1068,6 +1143,76 @@ impl ControlRepository for NormalizedPostgresStore {
     ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
         Box::pin(self.revoke_api_key_async(key_id, now_unix_ms))
     }
+
+    fn set_node_lifecycle_state<'a>(
+        &'a self,
+        node: &'a NodeId,
+        state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::NodeCapacityView, ControlError>> {
+        Box::pin(self.set_node_lifecycle_state_async(
+            node,
+            state,
+            reason,
+            deadline_unix_ms,
+            now_unix_ms,
+        ))
+    }
+
+    fn apply_emergency_checkpoint<'a>(
+        &'a self,
+        report: &'a crate::EmergencyCheckpointReport,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        Box::pin(self.apply_emergency_checkpoint_async(report))
+    }
+
+    fn register_release<'a>(
+        &'a self,
+        manifest: &'a crate::ReleaseManifest,
+    ) -> RepoFuture<'a, Result<crate::ReleaseManifest, ControlError>> {
+        Box::pin(self.register_release_async(manifest))
+    }
+
+    fn get_release<'a>(
+        &'a self,
+        release_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(self.get_release_async(release_id))
+    }
+
+    fn list_releases(&self) -> RepoFuture<'_, Result<Vec<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(self.list_releases_async())
+    }
+
+    fn create_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        Box::pin(self.create_rollout_async(rollout))
+    }
+
+    fn get_rollout<'a>(
+        &'a self,
+        rollout_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::RolloutRecord>, ControlError>> {
+        Box::pin(self.get_rollout_async(rollout_id))
+    }
+
+    fn list_rollouts<'a>(
+        &'a self,
+        pool: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::RolloutRecord>, ControlError>> {
+        Box::pin(self.list_rollouts_async(pool))
+    }
+
+    fn update_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        Box::pin(self.update_rollout_async(rollout))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1414,6 +1559,24 @@ impl ControlRepository for LsmStore {
         let node = node.clone();
         Box::pin(run_embedded_write(false, move || {
             store.reconcile_node_restart(&node)
+        }))
+    }
+
+    fn reconcile_node_reattach<'a>(
+        &'a self,
+        node: &'a NodeId,
+        reattached: &'a [crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ReattachReconciliationReport, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.reconcile_node_reattach(node, reattached, at_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        let reattached = reattached.to_vec();
+        Box::pin(run_embedded_write(false, move || {
+            store.reconcile_node_reattach(&node, &reattached, at_unix_ms)
         }))
     }
 
@@ -2034,6 +2197,111 @@ impl ControlRepository for LsmStore {
             store.revoke_api_key(&key_id, now_unix_ms)
         }))
     }
+
+    fn set_node_lifecycle_state<'a>(
+        &'a self,
+        node: &'a NodeId,
+        state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::NodeCapacityView, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.set_node_lifecycle_state(
+                node,
+                state,
+                reason,
+                deadline_unix_ms,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.set_node_lifecycle_state(&node, state, reason, deadline_unix_ms, now_unix_ms)
+        }))
+    }
+
+    fn apply_emergency_checkpoint<'a>(
+        &'a self,
+        report: &'a crate::EmergencyCheckpointReport,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.apply_emergency_checkpoint(report)));
+        }
+        let store = self.clone();
+        let report = report.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_emergency_checkpoint(&report)
+        }))
+    }
+
+    fn register_release<'a>(
+        &'a self,
+        manifest: &'a crate::ReleaseManifest,
+    ) -> RepoFuture<'a, Result<crate::ReleaseManifest, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.register_release(manifest)));
+        }
+        let store = self.clone();
+        let manifest = manifest.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.register_release(&manifest)
+        }))
+    }
+
+    fn get_release<'a>(
+        &'a self,
+        release_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_release(release_id))))
+    }
+
+    fn list_releases(&self) -> RepoFuture<'_, Result<Vec<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_releases())))
+    }
+
+    fn create_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_rollout(rollout)));
+        }
+        let store = self.clone();
+        let rollout = rollout.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_rollout(&rollout)
+        }))
+    }
+
+    fn get_rollout<'a>(
+        &'a self,
+        rollout_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::RolloutRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_rollout(rollout_id))))
+    }
+
+    fn list_rollouts<'a>(
+        &'a self,
+        pool: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::RolloutRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_rollouts(pool))))
+    }
+
+    fn update_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.update_rollout(rollout)));
+        }
+        let store = self.clone();
+        let rollout = rollout.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.update_rollout(&rollout)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2352,6 +2620,24 @@ impl ControlRepository for SqliteStore {
         let node = node.clone();
         Box::pin(run_embedded_write(false, move || {
             store.reconcile_node_restart(&node)
+        }))
+    }
+
+    fn reconcile_node_reattach<'a>(
+        &'a self,
+        node: &'a NodeId,
+        reattached: &'a [crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ReattachReconciliationReport, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.reconcile_node_reattach(node, reattached, at_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        let reattached = reattached.to_vec();
+        Box::pin(run_embedded_write(false, move || {
+            store.reconcile_node_reattach(&node, &reattached, at_unix_ms)
         }))
     }
 
@@ -2972,6 +3258,111 @@ impl ControlRepository for SqliteStore {
             store.revoke_api_key(&key_id, now_unix_ms)
         }))
     }
+
+    fn set_node_lifecycle_state<'a>(
+        &'a self,
+        node: &'a NodeId,
+        state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::NodeCapacityView, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.set_node_lifecycle_state(
+                node,
+                state,
+                reason,
+                deadline_unix_ms,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let node = node.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.set_node_lifecycle_state(&node, state, reason, deadline_unix_ms, now_unix_ms)
+        }))
+    }
+
+    fn apply_emergency_checkpoint<'a>(
+        &'a self,
+        report: &'a crate::EmergencyCheckpointReport,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.apply_emergency_checkpoint(report)));
+        }
+        let store = self.clone();
+        let report = report.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_emergency_checkpoint(&report)
+        }))
+    }
+
+    fn register_release<'a>(
+        &'a self,
+        manifest: &'a crate::ReleaseManifest,
+    ) -> RepoFuture<'a, Result<crate::ReleaseManifest, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.register_release(manifest)));
+        }
+        let store = self.clone();
+        let manifest = manifest.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.register_release(&manifest)
+        }))
+    }
+
+    fn get_release<'a>(
+        &'a self,
+        release_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_release(release_id))))
+    }
+
+    fn list_releases(&self) -> RepoFuture<'_, Result<Vec<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_releases())))
+    }
+
+    fn create_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_rollout(rollout)));
+        }
+        let store = self.clone();
+        let rollout = rollout.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_rollout(&rollout)
+        }))
+    }
+
+    fn get_rollout<'a>(
+        &'a self,
+        rollout_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::RolloutRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_rollout(rollout_id))))
+    }
+
+    fn list_rollouts<'a>(
+        &'a self,
+        pool: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::RolloutRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_rollouts(pool))))
+    }
+
+    fn update_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.update_rollout(rollout)));
+        }
+        let store = self.clone();
+        let rollout = rollout.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.update_rollout(&rollout)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3077,6 +3468,12 @@ enum ActorRequest {
         reply: oneshot::Sender<Result<AuditEvent, ControlError>>,
     },
     ReconcileNodeRestart(NodeId, oneshot::Sender<Result<u64, ControlError>>),
+    ReconcileNodeReattach(
+        NodeId,
+        Vec<crate::ReattachedSandbox>,
+        u64,
+        oneshot::Sender<Result<crate::ReattachReconciliationReport, ControlError>>,
+    ),
     ReconcileAutopause(
         u64,
         oneshot::Sender<Result<Vec<OperationRef>, ControlError>>,
@@ -3276,6 +3673,43 @@ enum ActorRequest {
         u64,
         oneshot::Sender<Result<Option<ApiKeyRecord>, ControlError>>,
     ),
+    SetNodeLifecycleState(
+        NodeId,
+        crate::NodeLifecycleState,
+        Option<String>,
+        Option<u64>,
+        u64,
+        oneshot::Sender<Result<crate::NodeCapacityView, ControlError>>,
+    ),
+    ApplyEmergencyCheckpoint(
+        Box<crate::EmergencyCheckpointReport>,
+        oneshot::Sender<Result<SandboxRecord, ControlError>>,
+    ),
+    RegisterRelease(
+        Box<crate::ReleaseManifest>,
+        oneshot::Sender<Result<crate::ReleaseManifest, ControlError>>,
+    ),
+    GetRelease(
+        String,
+        oneshot::Sender<Result<Option<crate::ReleaseManifest>, ControlError>>,
+    ),
+    ListReleases(oneshot::Sender<Result<Vec<crate::ReleaseManifest>, ControlError>>),
+    CreateRollout(
+        Box<crate::RolloutRecord>,
+        oneshot::Sender<Result<crate::RolloutRecord, ControlError>>,
+    ),
+    GetRollout(
+        String,
+        oneshot::Sender<Result<Option<crate::RolloutRecord>, ControlError>>,
+    ),
+    ListRollouts(
+        Option<String>,
+        oneshot::Sender<Result<Vec<crate::RolloutRecord>, ControlError>>,
+    ),
+    UpdateRollout(
+        Box<crate::RolloutRecord>,
+        oneshot::Sender<Result<crate::RolloutRecord, ControlError>>,
+    ),
 }
 
 /// Lock-free MPSC actor adapter exposing any synchronous [`ControlStore`]
@@ -3470,6 +3904,9 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         ActorRequest::ReconcileNodeRestart(node, reply) => {
             let _ = reply.send(plane.reconcile_node_restart(&node));
         }
+        ActorRequest::ReconcileNodeReattach(node, reattached, at_unix_ms, reply) => {
+            let _ = reply.send(plane.reconcile_node_reattach(&node, &reattached, at_unix_ms));
+        }
         ActorRequest::ReconcileAutopause(now, reply) => {
             let _ = reply.send(plane.reconcile_autopause(now));
         }
@@ -3662,6 +4099,34 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::RevokeApiKey(key_id, now_unix_ms, reply) => {
             let _ = reply.send(plane.revoke_api_key(&key_id, now_unix_ms));
+        }
+        ActorRequest::SetNodeLifecycleState(node, state, reason, deadline, now_ms, reply) => {
+            let _ =
+                reply.send(plane.set_node_lifecycle_state(&node, state, reason, deadline, now_ms));
+        }
+        ActorRequest::ApplyEmergencyCheckpoint(report, reply) => {
+            let _ = reply.send(plane.apply_emergency_checkpoint(&report));
+        }
+        ActorRequest::RegisterRelease(manifest, reply) => {
+            let _ = reply.send(plane.register_release(&manifest));
+        }
+        ActorRequest::GetRelease(release_id, reply) => {
+            let _ = reply.send(plane.get_release(&release_id));
+        }
+        ActorRequest::ListReleases(reply) => {
+            let _ = reply.send(plane.list_releases());
+        }
+        ActorRequest::CreateRollout(rollout, reply) => {
+            let _ = reply.send(plane.create_rollout(&rollout));
+        }
+        ActorRequest::GetRollout(rollout_id, reply) => {
+            let _ = reply.send(plane.get_rollout(&rollout_id));
+        }
+        ActorRequest::ListRollouts(pool, reply) => {
+            let _ = reply.send(plane.list_rollouts(pool.as_deref()));
+        }
+        ActorRequest::UpdateRollout(rollout, reply) => {
+            let _ = reply.send(plane.update_rollout(&rollout));
         }
     }
 }
@@ -3901,6 +4366,19 @@ impl ControlRepository for ControlStoreRepository {
     ) -> RepoFuture<'a, Result<u64, ControlError>> {
         let node = node.clone();
         Box::pin(self.call_ctrl(move |reply| ActorRequest::ReconcileNodeRestart(node, reply)))
+    }
+
+    fn reconcile_node_reattach<'a>(
+        &'a self,
+        node: &'a NodeId,
+        reattached: &'a [crate::ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::ReattachReconciliationReport, ControlError>> {
+        let node = node.clone();
+        let reattached = reattached.to_vec();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::ReconcileNodeReattach(node, reattached, at_unix_ms, reply)
+        }))
     }
 
     fn reconcile_autopause(
@@ -4374,5 +4852,86 @@ impl ControlRepository for ControlStoreRepository {
         Box::pin(
             self.call_ctrl(move |reply| ActorRequest::RevokeApiKey(key_id, now_unix_ms, reply)),
         )
+    }
+
+    fn set_node_lifecycle_state<'a>(
+        &'a self,
+        node: &'a NodeId,
+        state: crate::NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<crate::NodeCapacityView, ControlError>> {
+        let node = node.clone();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::SetNodeLifecycleState(
+                node,
+                state,
+                reason,
+                deadline_unix_ms,
+                now_unix_ms,
+                reply,
+            )
+        }))
+    }
+
+    fn apply_emergency_checkpoint<'a>(
+        &'a self,
+        report: &'a crate::EmergencyCheckpointReport,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        let report = Box::new(report.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ApplyEmergencyCheckpoint(report, reply)))
+    }
+
+    fn register_release<'a>(
+        &'a self,
+        manifest: &'a crate::ReleaseManifest,
+    ) -> RepoFuture<'a, Result<crate::ReleaseManifest, ControlError>> {
+        let manifest = Box::new(manifest.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::RegisterRelease(manifest, reply)))
+    }
+
+    fn get_release<'a>(
+        &'a self,
+        release_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ReleaseManifest>, ControlError>> {
+        let release_id = release_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetRelease(release_id, reply)))
+    }
+
+    fn list_releases(&self) -> RepoFuture<'_, Result<Vec<crate::ReleaseManifest>, ControlError>> {
+        Box::pin(self.call_ctrl(ActorRequest::ListReleases))
+    }
+
+    fn create_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        let rollout = Box::new(rollout.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::CreateRollout(rollout, reply)))
+    }
+
+    fn get_rollout<'a>(
+        &'a self,
+        rollout_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::RolloutRecord>, ControlError>> {
+        let rollout_id = rollout_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetRollout(rollout_id, reply)))
+    }
+
+    fn list_rollouts<'a>(
+        &'a self,
+        pool: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::RolloutRecord>, ControlError>> {
+        let pool = pool.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListRollouts(pool, reply)))
+    }
+
+    fn update_rollout<'a>(
+        &'a self,
+        rollout: &'a crate::RolloutRecord,
+    ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
+        let rollout = Box::new(rollout.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::UpdateRollout(rollout, reply)))
     }
 }

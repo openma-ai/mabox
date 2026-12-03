@@ -24,10 +24,13 @@ pub mod autoscaler;
 pub mod checkpoints;
 pub mod http_client;
 pub mod http_server;
+pub mod k8s_rollout;
 mod lsm_store;
+pub mod migrations;
 mod normalized_ops;
 mod normalized_postgres;
 pub mod quotas;
+pub mod releases;
 pub mod repository;
 mod sqlite_store;
 pub mod templates;
@@ -45,10 +48,24 @@ pub use checkpoints::{
     check_checkpoint_delete_safety, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
 };
 pub use lsm_store::{LsmDurability, LsmStore};
+pub use migrations::{
+    AppliedMigration, CURRENT_SCHEMA_VERSION, MAX_SUPPORTED_SCHEMA_VERSION,
+    MIN_SUPPORTED_SCHEMA_VERSION, MigrationPhase, MigrationStatusReport, SchemaMigration,
+    apply_postgres_migrations, apply_sqlite_migrations, check_postgres_migrations,
+    check_sqlite_migrations, migration_catalog, validate_migration_catalog,
+};
 pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
 pub use quotas::{
     DEFAULT_EGRESS_QUOTA_WINDOW_MS, RateLimitExceeded, TenantQuotaLimits, TenantQuotaUsage,
     TenantQuotaView, TenantRateLimiter, compute_tenant_quota_usage,
+};
+pub use releases::{
+    DEFAULT_WAVE_PERCENTS, ReleaseArtifacts, ReleaseCompatSpec, ReleaseImages, ReleaseManifest,
+    RolloutActionOutcome, RolloutPhase, RolloutRecord, RolloutRollbackOutcome, RolloutStatus,
+    RolloutStrategy, RolloutWave, SloEvaluationReport, SloGuardrails, StartRolloutRequest,
+    VerifiedArtifactRef, evaluate_rollout_slo, pause_rollout, promote_rollout,
+    resolve_effective_strategy, resume_rollout, rollback_rollout, select_wave_drain_nodes,
+    start_rollout,
 };
 pub use repository::{
     ControlRepository, ControlStoreRepository, OperationLookup, PendingNodeDispatches, RepoFuture,
@@ -448,6 +465,121 @@ pub struct SandboxPolicy {
     /// disk and grows the ext4 filesystem before or during boot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_size_mib: Option<u32>,
+    /// Release-drain disruption policy governing how planned node upgrades
+    /// handle this sandbox (ADR-012).
+    #[serde(default)]
+    pub disruption: DisruptionPolicy,
+    /// Optional runtime compatibility class required when scheduling/restoring
+    /// this sandbox onto a worker node (ADR-012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_compat_class: Option<String>,
+}
+
+/// First-class native worker node lifecycle state for zero-downtime releases
+/// and maintenance independent of Kubernetes (ADR-012).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeLifecycleState {
+    /// Healthy and eligible for new sandbox creates, restores, and builds.
+    #[default]
+    Active,
+    /// Cordoned: no new creates/restores; existing sandboxes keep running.
+    Cordoned,
+    /// Actively draining sandboxes to compatible peer workers.
+    Draining,
+    /// Zero active sandboxes/operations; safe to upgrade or terminate.
+    Drained,
+    /// Retired tombstone awaiting cleanup.
+    Retired,
+}
+
+impl NodeLifecycleState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Cordoned => "cordoned",
+            Self::Draining => "draining",
+            Self::Drained => "drained",
+            Self::Retired => "retired",
+        }
+    }
+
+    /// Parses a wire/SQL string into [`NodeLifecycleState`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on unrecognized values.
+    pub fn parse(raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "active" => Ok(Self::Active),
+            "cordoned" => Ok(Self::Cordoned),
+            "draining" => Ok(Self::Draining),
+            "drained" => Ok(Self::Drained),
+            "retired" => Ok(Self::Retired),
+            other => Err(ControlError::InvalidSpec(format!(
+                "invalid node lifecycle state: {other:?}"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_schedulable(self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+/// Per-sandbox disruption policy enforced during planned release drains (ADR-012).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisruptionPolicy {
+    /// Migrate cleanly as soon as no exec or ingress stream is active; if still
+    /// busy past the node's drain deadline, checkpoint-migrate after warning.
+    #[default]
+    MigrateWhenIdle,
+    /// Never forcefully pause during planned release drains; wait for natural
+    /// pause/stop or lease expiry (still evacuated on unplanned Spot preemption).
+    WaitUntilExpiry,
+    /// Eligible for immediate checkpoint+migrate during drains even if busy.
+    ImmediateCheckpoint,
+}
+
+/// Fenced emergency checkpoint submitted by a worker during unplanned host
+/// preemption / `SIGTERM` shutdown so paused state is never orphaned (ADR-012).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EmergencyCheckpointReport {
+    pub tenant: String,
+    pub sandbox: String,
+    pub node_id: String,
+    pub generation: u64,
+    pub fence_token: u64,
+    pub checkpoint: CheckpointRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat_class_id: Option<String>,
+    pub at_unix_ms: u64,
+}
+
+/// Live sandbox verified by `mabox-node-agent` via `mabox-vm-shim` UDS
+/// handshake during zero-pause Track A hot restart (ADR-012).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReattachedSandbox {
+    pub tenant: String,
+    pub sandbox: String,
+    pub generation: u64,
+    pub fence_token: u64,
+    pub observed: SandboxStateWire,
+}
+
+/// Result summary from [`ControlPlane::reconcile_node_reattach`] and
+/// [`ControlRepository::reconcile_node_reattach`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReattachReconciliationReport {
+    /// Active sandboxes on the node whose `(generation, fence_token)` matched
+    /// a verified live `mabox-vm-shim` and therefore remained untouched.
+    pub preserved_count: u64,
+    /// Sandboxes on the node missing from the verified reattach list (or with
+    /// mismatched fence) that failed closed safely.
+    pub failed_closed_count: u64,
 }
 
 impl Default for SandboxPolicy {
@@ -466,6 +598,8 @@ impl Default for SandboxPolicy {
             template_workdir: None,
             template_init_path: None,
             disk_size_mib: None,
+            disruption: DisruptionPolicy::default(),
+            required_compat_class: None,
         }
     }
 }
@@ -2637,6 +2771,16 @@ impl ControlStore for MemoryStore {
             existing.pool = pool;
             existing.active_ingress_sandboxes = metrics.active_ingress_sandboxes;
             existing.cached_artifacts = cached_artifacts;
+            if !metrics.release_id.is_empty() {
+                existing.release_id = metrics.release_id;
+            }
+            if !metrics.agent_version.is_empty() {
+                existing.agent_version = metrics.agent_version;
+            }
+            if !metrics.supported_compat_classes.is_empty() {
+                existing.supported_compat_classes = metrics.supported_compat_classes;
+            }
+            existing.reattach_capable = metrics.reattach_capable;
         } else {
             let index = self.state.nodes.len();
             self.state.nodes.push(PersistedNode {
@@ -2651,6 +2795,13 @@ impl ControlStore for MemoryStore {
                 pool,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
                 cached_artifacts,
+                release_id: metrics.release_id,
+                agent_version: metrics.agent_version,
+                supported_compat_classes: metrics.supported_compat_classes,
+                lifecycle_state: NodeLifecycleState::Active,
+                drain_reason: None,
+                drain_deadline_unix_ms: None,
+                reattach_capable: metrics.reattach_capable,
             });
             self.indexes.node_by_id.insert(node.0.clone(), index);
         }
@@ -2777,6 +2928,10 @@ pub struct ControlState {
     pub volumes: Vec<VolumeRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_keys: Vec<ApiKeyRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub releases: Vec<ReleaseManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollouts: Vec<RolloutRecord>,
     next_sequence: u64,
 }
 
@@ -3005,6 +3160,18 @@ pub struct NodeHeartbeatMetrics {
     /// ready on this host for zero-download template launches and checkpoint restores.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_artifacts: Vec<String>,
+    /// Immutable release identifier currently running on this worker (ADR-012).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_id: String,
+    /// Semantic version / build identifier of `mabox-node-agent`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_version: String,
+    /// Staged runtime compatibility classes (`compat_class_id`) loadable on this worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_compat_classes: Vec<String>,
+    /// Whether this worker runs `mabox-vm-shim` and supports zero-pause agent reattach.
+    #[serde(default)]
+    pub reattach_capable: bool,
 }
 
 impl Default for NodeHeartbeatMetrics {
@@ -3019,6 +3186,10 @@ impl Default for NodeHeartbeatMetrics {
             pool: default_pool_id(),
             active_ingress_sandboxes: Vec::new(),
             cached_artifacts: Vec::new(),
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
         }
     }
 }
@@ -3043,6 +3214,20 @@ pub struct PersistedNode {
     pub active_ingress_sandboxes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_compat_classes: Vec<String>,
+    #[serde(default)]
+    pub lifecycle_state: NodeLifecycleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_deadline_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub reattach_capable: bool,
 }
 
 impl PersistedNode {
@@ -3071,6 +3256,7 @@ impl SandboxRecord {
 
 /// Real-time oversubscription-aware scheduling view for one registered worker node.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct NodeCapacityView {
     pub id: String,
     #[serde(default = "default_pool_id")]
@@ -3111,11 +3297,40 @@ pub struct NodeCapacityView {
     /// into the mild overcommit sponge zone.
     #[serde(default)]
     pub overcommitted: bool,
-    /// Whether the node is accepting new placements (`capacity > 0 && !preempting`).
+    /// Whether the node is accepting new placements (`capacity > 0 && !preempting && lifecycle_state == Active`).
     pub schedulable: bool,
     /// Locally cached template/checkpoint artifact keys reported by this node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_compat_classes: Vec<String>,
+    #[serde(default)]
+    pub lifecycle_state: NodeLifecycleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_deadline_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub reattach_capable: bool,
+}
+
+impl NodeCapacityView {
+    /// Returns whether this worker supports `required_compat_class` (fail-closed
+    /// when a non-empty compatibility class is required).
+    #[must_use]
+    pub fn supports_compat(&self, required_compat_class: Option<&str>) -> bool {
+        let Some(req) = required_compat_class
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return true;
+        };
+        self.supported_compat_classes.iter().any(|c| c == req)
+    }
 }
 
 impl ControlState {
@@ -3212,17 +3427,33 @@ impl ControlState {
                     overcommitted,
                     schedulable: node.capacity_cpu > 0
                         && node.capacity_memory_mib > 0
-                        && !node.preempting,
+                        && !node.preempting
+                        && node.lifecycle_state.is_schedulable(),
                     cached_artifacts: node.cached_artifacts.clone(),
+                    release_id: node.release_id.clone(),
+                    agent_version: node.agent_version.clone(),
+                    supported_compat_classes: node.supported_compat_classes.clone(),
+                    lifecycle_state: if node.lifecycle_state == NodeLifecycleState::Draining
+                        && active_sandboxes == 0
+                    {
+                        NodeLifecycleState::Drained
+                    } else {
+                        node.lifecycle_state
+                    },
+                    drain_reason: node.drain_reason.clone(),
+                    drain_deadline_unix_ms: node.drain_deadline_unix_ms,
+                    reattach_capable: node.reattach_capable,
                 }
             })
             .collect()
     }
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
-    /// the requested [`SchedulerStrategy`], optionally restricted to `pool`.
+    /// the requested [`SchedulerStrategy`], optionally restricted to `pool` and
+    /// `required_compat_class` (ADR-012).
     #[must_use]
-    pub fn select_node_for_spec_with_strategy_in_pool(
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_node_for_spec_with_strategy_in_pool_and_compat(
         &self,
         vcpu_count: u32,
         memory_mib: u64,
@@ -3230,8 +3461,9 @@ impl ControlState {
         max_heartbeat_age_ms: u64,
         strategy: SchedulerStrategy,
         pool: Option<&str>,
+        required_compat_class: Option<&str>,
     ) -> Option<NodeCapacityView> {
-        self.select_node_for_spec_with_affinity_in_pool(
+        self.select_node_for_spec_with_affinity_in_pool_and_compat(
             vcpu_count,
             memory_mib,
             now_unix_ms,
@@ -3239,21 +3471,13 @@ impl ControlState {
             strategy,
             pool,
             &[],
+            required_compat_class,
         )
     }
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
     /// the requested [`SchedulerStrategy`], optionally restricted to `pool`, with
     /// **soft cache affinity** toward nodes already holding `preferred_artifacts`.
-    ///
-    /// Soft affinity never overrides physical capacity health:
-    /// 1. Nodes that fit inside the 1:1 physical comfort zone always beat
-    ///    overcommitted sponge nodes.
-    /// 2. Inside the 1:1 comfort zone, nodes matching an earlier (higher-priority)
-    ///    key in `preferred_artifacts` beat colder nodes, then tie-break via
-    ///    `strategy` (`MostLoaded` / `LeastLoaded`).
-    /// 3. Inside the overcommit sponge zone, lower `host_memory_used_pct` comes
-    ///    first to protect against host OOM, followed by `preferred_artifacts`.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn select_node_for_spec_with_affinity_in_pool(
@@ -3266,6 +3490,44 @@ impl ControlState {
         pool: Option<&str>,
         preferred_artifacts: &[String],
     ) -> Option<NodeCapacityView> {
+        self.select_node_for_spec_with_affinity_in_pool_and_compat(
+            vcpu_count,
+            memory_mib,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            pool,
+            preferred_artifacts,
+            None,
+        )
+    }
+
+    /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
+    /// the requested [`SchedulerStrategy`], optionally restricted to `pool` and
+    /// `required_compat_class` (ADR-012), with **soft cache affinity** toward nodes
+    /// already holding `preferred_artifacts`.
+    ///
+    /// Soft affinity never overrides physical capacity health or compat class:
+    /// 1. Nodes that fit inside the 1:1 physical comfort zone always beat
+    ///    overcommitted sponge nodes.
+    /// 2. Inside the 1:1 comfort zone, nodes matching an earlier (higher-priority)
+    ///    key in `preferred_artifacts` beat colder nodes, then tie-break via
+    ///    `strategy` (`MostLoaded` / `LeastLoaded`).
+    /// 3. Inside the overcommit sponge zone, lower `host_memory_used_pct` comes
+    ///    first to protect against host OOM, followed by `preferred_artifacts`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_node_for_spec_with_affinity_in_pool_and_compat(
+        &self,
+        vcpu_count: u32,
+        memory_mib: u64,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        pool: Option<&str>,
+        preferred_artifacts: &[String],
+        required_compat_class: Option<&str>,
+    ) -> Option<NodeCapacityView> {
         let target_pool = pool.map(normalize_pool_id);
         let candidates = self.node_capacities().into_iter().filter(|node| {
             if !node.schedulable {
@@ -3274,6 +3536,9 @@ impl ControlState {
             if let Some(expected_pool) = target_pool
                 && node.pool != expected_pool
             {
+                return false;
+            }
+            if !node.supports_compat(required_compat_class) {
                 return false;
             }
             if max_heartbeat_age_ms > 0
@@ -3358,6 +3623,29 @@ impl ControlState {
                     .then_with(|| right.id.cmp(&left.id))
             }),
         }
+    }
+
+    /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
+    /// the requested [`SchedulerStrategy`], optionally restricted to `pool`.
+    #[must_use]
+    pub fn select_node_for_spec_with_strategy_in_pool(
+        &self,
+        vcpu_count: u32,
+        memory_mib: u64,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        pool: Option<&str>,
+    ) -> Option<NodeCapacityView> {
+        self.select_node_for_spec_with_strategy_in_pool_and_compat(
+            vcpu_count,
+            memory_mib,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            pool,
+            None,
+        )
     }
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
@@ -3622,6 +3910,9 @@ impl ControlState {
             if node.preempting {
                 return Some(RebalanceReason::Preempting);
             }
+            if node.lifecycle_state == NodeLifecycleState::Draining {
+                return Some(RebalanceReason::Draining);
+            }
             if config.max_host_memory_used_pct > 0
                 && node.host_memory_used_pct >= config.max_host_memory_used_pct
             {
@@ -3639,8 +3930,9 @@ impl ControlState {
                 let reason = classify_source(node)?;
                 let priority = match reason {
                     RebalanceReason::Preempting => 0,
-                    RebalanceReason::HostMemoryPressure => 1,
-                    RebalanceReason::Overcommitted => 2,
+                    RebalanceReason::Draining => 1,
+                    RebalanceReason::HostMemoryPressure => 2,
+                    RebalanceReason::Overcommitted => 3,
                 };
                 Some((priority, reason, node.id.clone()))
             })
@@ -3650,11 +3942,20 @@ impl ControlState {
         let busy_sandboxes = self.busy_sandbox_keys();
         let source_ids: HashSet<String> = sources.iter().map(|(_, _, id)| id.clone()).collect();
         let mut plans = Vec::new();
+        let eval_now = if config.now_unix_ms > 0 {
+            config.now_unix_ms
+        } else {
+            unix_now_ms()
+        };
 
         for (_, reason, source_id) in sources {
             if plans.len() >= config.max_migrations {
                 break;
             }
+            let drain_deadline_passed = sim_nodes
+                .get(&source_id)
+                .and_then(|n| n.drain_deadline_unix_ms)
+                .is_some_and(|dl| eval_now >= dl);
             let mut candidates: Vec<(bool, &PersistedSandbox)> = self
                 .sandboxes
                 .iter()
@@ -3666,6 +3967,22 @@ impl ControlState {
                 .filter_map(|sandbox| {
                     let is_busy = busy_sandboxes
                         .contains(&(sandbox.tenant.as_str(), sandbox.sandbox.as_str()));
+                    if reason == RebalanceReason::Draining {
+                        return match sandbox.policy.disruption {
+                            DisruptionPolicy::WaitUntilExpiry => None,
+                            DisruptionPolicy::ImmediateCheckpoint => Some((is_busy, sandbox)),
+                            DisruptionPolicy::MigrateWhenIdle => {
+                                if !is_busy
+                                    || !config.protect_busy_sandboxes
+                                    || drain_deadline_passed
+                                {
+                                    Some((is_busy, sandbox))
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                    }
                     if is_busy && config.protect_busy_sandboxes {
                         if reason == RebalanceReason::Preempting && config.allow_busy_on_preempting
                         {
@@ -3701,7 +4018,7 @@ impl ControlState {
                     break;
                 };
                 match reason {
-                    RebalanceReason::Preempting => {}
+                    RebalanceReason::Preempting | RebalanceReason::Draining => {}
                     RebalanceReason::Overcommitted => {
                         if source_sim.allocated_cpu <= source_sim.physical_cpu
                             && source_sim.allocated_memory_mib <= source_sim.physical_memory_mib
@@ -3722,6 +4039,7 @@ impl ControlState {
                 let source_pool = source_sim.pool.clone();
                 let need_cpu = u32::from(sandbox.spec.vcpu_count);
                 let need_mem = u64::from(sandbox.spec.memory_mib);
+                let req_compat = sandbox.policy.required_compat_class.as_deref();
 
                 let best_target_id = sim_nodes
                     .values()
@@ -3731,6 +4049,7 @@ impl ControlState {
                             && !source_ids.contains(&candidate.id)
                             && candidate.schedulable
                             && !candidate.preempting
+                            && candidate.supports_compat(req_compat)
                             && (config.max_host_memory_used_pct == 0
                                 || candidate.host_memory_used_pct < config.max_host_memory_used_pct)
                             && candidate.available_cpu >= need_cpu
@@ -4254,6 +4573,7 @@ impl Default for DefragConfig {
 pub enum RebalanceReason {
     Overcommitted,
     HostMemoryPressure,
+    Draining,
     Preempting,
 }
 
@@ -4263,6 +4583,7 @@ impl RebalanceReason {
         match self {
             Self::Overcommitted => "overcommitted",
             Self::HostMemoryPressure => "host_memory_pressure",
+            Self::Draining => "draining",
             Self::Preempting => "preempting",
         }
     }
@@ -4340,6 +4661,10 @@ pub struct RebalanceExecutionReport {
     pub restored_operations: Vec<String>,
     pub overcommitted_nodes: Vec<String>,
     pub preempting_nodes: Vec<String>,
+    #[serde(default)]
+    pub draining_nodes: Vec<String>,
+    #[serde(default)]
+    pub drained_nodes: Vec<String>,
 }
 
 /// Per-sandbox billable compute, storage, and egress metering totals.
@@ -4499,6 +4824,10 @@ pub enum ControlError {
     LeaseHardExpired,
     MissingCheckpoint(SandboxKey),
     InvalidNodeState(String),
+    IncompatibleRuntimeClass {
+        node: String,
+        required_compat_class: String,
+    },
 }
 
 impl fmt::Display for ControlError {
@@ -4531,6 +4860,13 @@ impl fmt::Display for ControlError {
                 write!(formatter, "sandbox {} has no checkpoint", key.sandbox)
             }
             Self::InvalidNodeState(message) => formatter.write_str(message),
+            Self::IncompatibleRuntimeClass {
+                node,
+                required_compat_class,
+            } => write!(
+                formatter,
+                "node {node} does not support required runtime compatibility class {required_compat_class}"
+            ),
         }
     }
 }
@@ -4918,6 +5254,18 @@ impl<S: ControlStore> ControlPlane<S> {
                     .active_ingress_sandboxes
                     .clone_from(&metrics.active_ingress_sandboxes);
                 existing.cached_artifacts.clone_from(&cached_artifacts);
+                if !metrics.release_id.is_empty() {
+                    existing.release_id.clone_from(&metrics.release_id);
+                }
+                if !metrics.agent_version.is_empty() {
+                    existing.agent_version.clone_from(&metrics.agent_version);
+                }
+                if !metrics.supported_compat_classes.is_empty() {
+                    existing
+                        .supported_compat_classes
+                        .clone_from(&metrics.supported_compat_classes);
+                }
+                existing.reattach_capable = metrics.reattach_capable;
             } else {
                 state.nodes.push(PersistedNode {
                     id: node.0.clone(),
@@ -4931,6 +5279,13 @@ impl<S: ControlStore> ControlPlane<S> {
                     pool: pool.clone(),
                     active_ingress_sandboxes: metrics.active_ingress_sandboxes.clone(),
                     cached_artifacts: cached_artifacts.clone(),
+                    release_id: metrics.release_id.clone(),
+                    agent_version: metrics.agent_version.clone(),
+                    supported_compat_classes: metrics.supported_compat_classes.clone(),
+                    lifecycle_state: NodeLifecycleState::Active,
+                    drain_reason: None,
+                    drain_deadline_unix_ms: None,
+                    reattach_capable: metrics.reattach_capable,
                 });
             }
             Ok(())
@@ -5343,6 +5698,143 @@ impl<S: ControlStore> ControlPlane<S> {
         at_unix_ms: u64,
     ) -> Result<u64, ControlError> {
         self.reconcile_node_restart_at(node, at_unix_ms)
+    }
+
+    /// Selectively reconciles a Track A zero-pause worker restart (ADR-012).
+    ///
+    /// Any active sandbox assigned to `node` whose `(tenant, sandbox,
+    /// runtime_generation, fence_token)` matches an entry in `reattached` stays
+    /// uninterrupted with zero generation bump; any sandbox missing from
+    /// `reattached` (or with a mismatched fence) fails closed cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the reconciliation cannot be committed.
+    #[allow(clippy::too_many_lines)]
+    pub fn reconcile_node_reattach(
+        &mut self,
+        node: &NodeId,
+        reattached: &[ReattachedSandbox],
+        at_unix_ms: u64,
+    ) -> Result<ReattachReconciliationReport, ControlError> {
+        let verified: HashSet<(&str, &str, u64, u64)> = reattached
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.observed,
+                    SandboxStateWire::Running | SandboxStateWire::Paused
+                )
+            })
+            .map(|r| {
+                (
+                    r.tenant.as_str(),
+                    r.sandbox.as_str(),
+                    r.generation,
+                    r.fence_token,
+                )
+            })
+            .collect();
+        self.mutate(|state| {
+            let mut preserved_count = 0_u64;
+            let mut failed_closed_count = 0_u64;
+            let mut failed_keys = HashSet::new();
+            let mut metering_transitions = Vec::new();
+
+            for sandbox in &mut state.sandboxes {
+                if sandbox.assigned_node.as_deref() != Some(node.0.as_str())
+                    || matches!(
+                        sandbox.observed,
+                        SandboxStateWire::Stopped | SandboxStateWire::Failed
+                    )
+                {
+                    continue;
+                }
+                if verified.contains(&(
+                    sandbox.tenant.as_str(),
+                    sandbox.sandbox.as_str(),
+                    sandbox.runtime_generation,
+                    sandbox.fence_token,
+                )) {
+                    preserved_count = preserved_count.saturating_add(1);
+                    continue;
+                }
+                failed_keys.insert((sandbox.tenant.clone(), sandbox.sandbox.clone()));
+                sandbox.observed = SandboxStateWire::Failed;
+                sandbox.desired = DesiredState::Stopped;
+                sandbox.assigned_node = None;
+                sandbox.runtime_generation = sandbox.runtime_generation.saturating_add(1);
+                sandbox.fence_token = sandbox.fence_token.saturating_add(1);
+                sandbox.revision = sandbox.revision.saturating_add(1);
+                metering_transitions.push((
+                    sandbox.tenant.clone(),
+                    sandbox.sandbox.clone(),
+                    sandbox.spec.vcpu_count,
+                    sandbox.spec.memory_mib,
+                    sandbox.runtime_generation,
+                    sandbox.fence_token,
+                ));
+                failed_closed_count = failed_closed_count.saturating_add(1);
+            }
+
+            if !failed_keys.is_empty() {
+                let mut transitioned = Vec::new();
+                for operation in &mut state.operations {
+                    if matches!(
+                        operation.phase,
+                        OperationPhase::Pending | OperationPhase::Running
+                    ) && failed_keys
+                        .contains(&(operation.tenant.clone(), operation.sandbox.clone()))
+                    {
+                        operation.phase = OperationPhase::Failed;
+                        operation.error =
+                            Some("node restarted without verified shim reattach".into());
+                        transitioned.push(operation.clone());
+                    }
+                }
+                for operation in &transitioned {
+                    push_operation_transitioned_audit_at(state, operation, at_unix_ms);
+                }
+                for (tenant, sandbox, vcpu_count, memory_mib, generation, fence_token) in
+                    metering_transitions
+                {
+                    push_metering_state_transition_audit(
+                        state,
+                        &tenant,
+                        &sandbox,
+                        None,
+                        SandboxStateWire::Failed,
+                        vcpu_count,
+                        memory_mib,
+                        generation,
+                        fence_token,
+                        at_unix_ms,
+                    );
+                }
+            }
+
+            if preserved_count > 0 || failed_closed_count > 0 {
+                state.next_sequence = state.next_sequence.saturating_add(1);
+                state.audit_events.push(AuditEvent {
+                    event_id: format!("audit-{}", state.next_sequence),
+                    at_unix_ms,
+                    tenant: "_system".to_owned(),
+                    sandbox: node.as_str().to_owned(),
+                    action: "node.reattach_reconciled".to_owned(),
+                    actor: node.as_str().to_owned(),
+                    operation_id: None,
+                    details: json!({
+                        "node_id": node.as_str(),
+                        "preserved_count": preserved_count,
+                        "failed_closed_count": failed_closed_count,
+                    }),
+                });
+            }
+
+            Ok(ReattachReconciliationReport {
+                preserved_count,
+                failed_closed_count,
+            })
+        })
     }
 
     /// Assigns a sandbox to a registered node and advances its fencing token.
@@ -5834,6 +6326,7 @@ impl<S: ControlStore> ControlPlane<S> {
                         pool,
                         node_id,
                         storage_bytes: None,
+                        compat_class_id: updated_sandbox.policy.required_compat_class.clone(),
                         created_unix_ms: at_unix_ms,
                         deleted_unix_ms: None,
                         error: None,
@@ -7339,6 +7832,18 @@ impl<S: ControlStore> ControlPlane<S> {
             .map(|node| node.id.clone())
             .collect();
         preempting_nodes.sort();
+        let mut draining_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.lifecycle_state == NodeLifecycleState::Draining)
+            .map(|node| node.id.clone())
+            .collect();
+        draining_nodes.sort();
+        let mut drained_nodes: Vec<String> = final_caps
+            .iter()
+            .filter(|node| node.lifecycle_state == NodeLifecycleState::Drained)
+            .map(|node| node.id.clone())
+            .collect();
+        drained_nodes.sort();
 
         Ok(RebalanceExecutionReport {
             planned,
@@ -7346,7 +7851,410 @@ impl<S: ControlStore> ControlPlane<S> {
             restored_operations,
             overcommitted_nodes,
             preempting_nodes,
+            draining_nodes,
+            drained_nodes,
         })
+    }
+
+    /// Transitions a worker node's native release/maintenance lifecycle state
+    /// (`Active -> Cordoned -> Draining -> Drained -> Retired`) and persists an
+    /// audit record (ADR-012).
+    ///
+    /// If transitioning to `Draining` while the node already has zero active
+    /// sandboxes, the node transitions directly to `Drained`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NodeNotFound`] if the node is unknown or
+    /// [`ControlError::Store`] on persistence failure.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn set_node_lifecycle_state(
+        &mut self,
+        node: &NodeId,
+        requested_state: NodeLifecycleState,
+        reason: Option<String>,
+        deadline_unix_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> Result<NodeCapacityView, ControlError> {
+        let mut updated_view: Option<NodeCapacityView> = None;
+        self.mutate(|state| {
+            let active_on_node = state
+                .sandboxes
+                .iter()
+                .filter(|sb| {
+                    sb.assigned_node.as_deref() == Some(node.as_str())
+                        && matches!(
+                            sb.observed,
+                            SandboxStateWire::Creating | SandboxStateWire::Running
+                        )
+                })
+                .count();
+            let effective_state =
+                if requested_state == NodeLifecycleState::Draining && active_on_node == 0 {
+                    NodeLifecycleState::Drained
+                } else {
+                    requested_state
+                };
+            let Some(entry) = state.nodes.iter_mut().find(|n| n.id == node.0) else {
+                return Err(ControlError::NodeNotFound(node.clone()));
+            };
+            entry.lifecycle_state = effective_state;
+            if effective_state == NodeLifecycleState::Active {
+                entry.drain_reason = None;
+                entry.drain_deadline_unix_ms = None;
+            } else {
+                if reason.is_some() {
+                    entry.drain_reason.clone_from(&reason);
+                }
+                if deadline_unix_ms.is_some() {
+                    entry.drain_deadline_unix_ms = deadline_unix_ms;
+                }
+            }
+            let action = format!("node.{}", effective_state.as_str());
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: now_unix_ms,
+                tenant: "_system".to_owned(),
+                sandbox: node.as_str().to_owned(),
+                action,
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "node_id": node.as_str(),
+                    "lifecycle_state": effective_state.as_str(),
+                    "reason": reason,
+                    "drain_deadline_unix_ms": deadline_unix_ms,
+                    "active_sandboxes": active_on_node,
+                }),
+            });
+            updated_view = state.node_capacities().into_iter().find(|v| v.id == node.0);
+            Ok(())
+        })?;
+        updated_view.ok_or_else(|| ControlError::NodeNotFound(node.clone()))
+    }
+
+    /// Atomically commits a fenced emergency preemption checkpoint uploaded by
+    /// a shutting-down worker during `SIGTERM` / Spot preemption (ADR-012).
+    ///
+    /// Validates monotonic `(generation, fence_token)` fencing, records the
+    /// checkpoint in `sandbox.checkpoint` and the durable checkpoint catalog,
+    /// clears `assigned_node` so edge auto-resume or scheduler can restore on
+    /// any compatible healthy node, and appends an audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NotFound`] if the sandbox does not exist or
+    /// [`ControlError::StaleFence`] if `(generation, fence_token)` does not match.
+    pub fn apply_emergency_checkpoint(
+        &mut self,
+        report: &EmergencyCheckpointReport,
+    ) -> Result<SandboxRecord, ControlError> {
+        let key = SandboxKey::new(
+            report.tenant.clone(),
+            SandboxId::new(report.sandbox.clone())
+                .map_err(|e| ControlError::InvalidIdentity(e.to_string()))?,
+        )?;
+        let mut out: Option<SandboxRecord> = None;
+        self.mutate(|state| {
+            let Some(sb) = state
+                .sandboxes
+                .iter_mut()
+                .find(|s| s.tenant == key.tenant && s.sandbox == key.sandbox.as_str())
+            else {
+                return Err(ControlError::NotFound(key.clone()));
+            };
+            if sb.runtime_generation != report.generation || sb.fence_token != report.fence_token {
+                return Err(ControlError::StaleFence {
+                    expected_generation: sb.runtime_generation,
+                    expected_fence: sb.fence_token,
+                });
+            }
+            sb.desired = DesiredState::Paused;
+            sb.observed = SandboxStateWire::Paused;
+            sb.checkpoint = Some(report.checkpoint.clone());
+            sb.assigned_node = None;
+            sb.pending_assignment = false;
+            if let Some(compat) = report.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
+                sb.policy.required_compat_class = Some(compat.to_owned());
+            }
+            sb.revision = sb.revision.saturating_add(1);
+            sb.last_activity_unix_ms = report.at_unix_ms;
+            let pool = sb.pool_id().to_owned();
+            let compat_id = report
+                .compat_class_id
+                .clone()
+                .or_else(|| sb.policy.required_compat_class.clone());
+            let public = sb.to_public()?;
+            if let Some(existing) = state.checkpoints.iter_mut().find(|c| {
+                c.tenant == key.tenant
+                    && c.sandbox == report.checkpoint.source_sandbox
+                    && c.checkpoint_id == report.checkpoint.checkpoint_id
+            }) {
+                existing.status = CheckpointStatus::Active;
+                existing.compat_class_id = compat_id;
+                existing.deleted_unix_ms = None;
+                existing.error = None;
+            } else {
+                state.checkpoints.push(CheckpointRecord {
+                    tenant: key.tenant.clone(),
+                    sandbox: report.checkpoint.source_sandbox.clone(),
+                    checkpoint_id: report.checkpoint.checkpoint_id.clone(),
+                    status: CheckpointStatus::Active,
+                    pool,
+                    node_id: Some(report.node_id.clone()),
+                    storage_bytes: None,
+                    compat_class_id: compat_id,
+                    created_unix_ms: report.at_unix_ms,
+                    deleted_unix_ms: None,
+                    error: None,
+                });
+            }
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: report.at_unix_ms,
+                tenant: key.tenant.clone(),
+                sandbox: key.sandbox.as_str().to_owned(),
+                action: "sandbox.emergency_checkpoint".to_owned(),
+                actor: report.node_id.clone(),
+                operation_id: None,
+                details: json!({
+                    "node_id": report.node_id,
+                    "generation": report.generation,
+                    "fence_token": report.fence_token,
+                    "checkpoint_id": report.checkpoint.checkpoint_id,
+                    "compat_class_id": report.compat_class_id,
+                }),
+            });
+            out = Some(public);
+            Ok(())
+        })?;
+        out.ok_or(ControlError::NotFound(key))
+    }
+
+    /// Registers an immutable release manifest (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on invalid manifest or conflicting duplicate.
+    pub fn register_release(
+        &mut self,
+        manifest: &ReleaseManifest,
+    ) -> Result<ReleaseManifest, ControlError> {
+        manifest.validate()?;
+        let mut out: Option<ReleaseManifest> = None;
+        self.mutate(|state| {
+            if let Some(existing) = state
+                .releases
+                .iter()
+                .find(|r| r.release_id == manifest.release_id)
+            {
+                if existing == manifest {
+                    out = Some(existing.clone());
+                    return Ok(());
+                }
+                return Err(ControlError::InvalidSpec(format!(
+                    "release_id {:?} already registered with a different immutable manifest",
+                    manifest.release_id
+                )));
+            }
+            state.releases.push(manifest.clone());
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: manifest.created_unix_ms,
+                tenant: "_system".to_owned(),
+                sandbox: manifest.release_id.clone(),
+                action: "release.registered".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "release_id": manifest.release_id,
+                    "git_sha": manifest.git_sha,
+                    "compat_class_id": manifest.runtime_compat.compat_class_id,
+                }),
+            });
+            out = Some(manifest.clone());
+            Ok(())
+        })?;
+        Ok(out.unwrap_or_else(|| manifest.clone()))
+    }
+
+    /// Fetches one registered release manifest by `release_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn get_release(&self, release_id: &str) -> Result<Option<ReleaseManifest>, ControlError> {
+        let state = self.state()?;
+        Ok(state
+            .releases
+            .into_iter()
+            .find(|r| r.release_id == release_id))
+    }
+
+    /// Lists all registered release manifests newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn list_releases(&self) -> Result<Vec<ReleaseManifest>, ControlError> {
+        let mut out = self.state()?.releases;
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.release_id.cmp(&b.release_id))
+        });
+        Ok(out)
+    }
+
+    /// Creates a new native rollout record (ADR-012).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on missing release, duplicate id, or active pool rollout.
+    pub fn create_rollout(
+        &mut self,
+        rollout: &RolloutRecord,
+    ) -> Result<RolloutRecord, ControlError> {
+        let norm_pool = normalize_pool_id(&rollout.pool).to_owned();
+        self.mutate(|state| {
+            if !state
+                .releases
+                .iter()
+                .any(|r| r.release_id == rollout.target_release_id)
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "target release {:?} is not registered",
+                    rollout.target_release_id
+                )));
+            }
+            if state
+                .rollouts
+                .iter()
+                .any(|r| r.rollout_id == rollout.rollout_id)
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "rollout_id {:?} already exists",
+                    rollout.rollout_id
+                )));
+            }
+            if state
+                .rollouts
+                .iter()
+                .any(|r| normalize_pool_id(&r.pool) == norm_pool && !r.status.is_terminal())
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "pool {norm_pool:?} already has an active non-terminal rollout"
+                )));
+            }
+            state.rollouts.push(rollout.clone());
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: rollout.created_unix_ms,
+                tenant: "_system".to_owned(),
+                sandbox: rollout.rollout_id.clone(),
+                action: "rollout.created".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "rollout_id": rollout.rollout_id,
+                    "pool": norm_pool,
+                    "from_release_id": rollout.from_release_id,
+                    "target_release_id": rollout.target_release_id,
+                    "effective_strategy": rollout.effective_strategy.as_str(),
+                }),
+            });
+            Ok(())
+        })?;
+        Ok(rollout.clone())
+    }
+
+    /// Fetches one rollout record by `rollout_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn get_rollout(&self, rollout_id: &str) -> Result<Option<RolloutRecord>, ControlError> {
+        let state = self.state()?;
+        Ok(state
+            .rollouts
+            .into_iter()
+            .find(|r| r.rollout_id == rollout_id))
+    }
+
+    /// Lists rollout records, optionally filtered by `pool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn list_rollouts(&self, pool: Option<&str>) -> Result<Vec<RolloutRecord>, ControlError> {
+        let target_pool = pool.map(normalize_pool_id);
+        let mut out: Vec<RolloutRecord> = self
+            .state()?
+            .rollouts
+            .into_iter()
+            .filter(|r| target_pool.is_none_or(|p| normalize_pool_id(&r.pool) == p))
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.rollout_id.cmp(&b.rollout_id))
+        });
+        Ok(out)
+    }
+
+    /// Persists an updated rollout record and appends an audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when the rollout does not exist.
+    pub fn update_rollout(
+        &mut self,
+        rollout: &RolloutRecord,
+    ) -> Result<RolloutRecord, ControlError> {
+        self.mutate(|state| {
+            let Some(existing) = state
+                .rollouts
+                .iter_mut()
+                .find(|r| r.rollout_id == rollout.rollout_id)
+            else {
+                return Err(ControlError::InvalidSpec(format!(
+                    "rollout {:?} not found",
+                    rollout.rollout_id
+                )));
+            };
+            *existing = rollout.clone();
+            let action = if rollout.status == RolloutStatus::RolledBack {
+                "rollout.rolled_back"
+            } else if rollout.status == RolloutStatus::Succeeded {
+                "rollout.succeeded"
+            } else {
+                "rollout.updated"
+            };
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: rollout.updated_unix_ms,
+                tenant: "_system".to_owned(),
+                sandbox: rollout.rollout_id.clone(),
+                action: action.to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "rollout_id": rollout.rollout_id,
+                    "pool": rollout.pool,
+                    "phase": rollout.phase.as_str(),
+                    "status": rollout.status.as_str(),
+                    "current_wave_index": rollout.current_wave_index,
+                    "rollback_reason": rollout.rollback_reason,
+                }),
+            });
+            Ok(())
+        })?;
+        Ok(rollout.clone())
     }
 
     /// Marks an unassigned `Creating` sandbox as durably queued for automatic

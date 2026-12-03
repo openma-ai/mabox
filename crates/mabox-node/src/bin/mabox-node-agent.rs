@@ -308,6 +308,7 @@ impl ControlTransport for HttpControlTransport {
                     execs: resp.execs,
                     edge_tunnel_addrs: resp.edge_tunnel_addrs,
                     template_builds: resp.template_builds,
+                    checkpoint_deletes: resp.checkpoint_deletes,
                 })
                 .map_err(|error| error.to_string())
         })
@@ -357,6 +358,17 @@ impl ControlTransport for HttpControlTransport {
             registration_token: self.registration_token.clone(),
         };
         self.post_event_json("/v1/templates/event", body).await
+    }
+
+    async fn post_checkpoint_delete_event(
+        &self,
+        event: mabox_control::CheckpointDeleteEvent,
+    ) -> Result<(), String> {
+        let body = CheckpointDeleteEventRequest {
+            event,
+            registration_token: self.registration_token.clone(),
+        };
+        self.post_event_json("/v1/checkpoints/event", body).await
     }
 }
 
@@ -1039,12 +1051,22 @@ struct NodePollResponse {
     edge_tunnel_addrs: Vec<String>,
     #[serde(default)]
     template_builds: Vec<mabox_control::NodeTemplateBuildDispatch>,
+    #[serde(default)]
+    checkpoint_deletes: Vec<mabox_control::NodeCheckpointDeleteDispatch>,
 }
 
 #[derive(Debug, Serialize)]
 struct TemplateBuildEventRequest {
     #[serde(flatten)]
     event: mabox_control::TemplateBuildEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CheckpointDeleteEventRequest {
+    #[serde(flatten)]
+    event: mabox_control::CheckpointDeleteEvent,
     #[serde(skip_serializing_if = "Option::is_none")]
     registration_token: Option<String>,
 }

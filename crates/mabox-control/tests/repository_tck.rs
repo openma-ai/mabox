@@ -15,11 +15,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
-    CheckpointRef, ControlError, ControlRepository, ControlStoreRepository, CreateRequest,
-    DesiredState, ExecRequest, FileStore, GoldenSnapshotRef, IdempotencyKey, LsmStore, MemoryStore,
-    NetworkAction, NetworkPolicy, NodeCommandKind, NodeEvent, NodeExecResult, NodeId,
-    OperationKind, OperationPhase, SandboxKey, SandboxPolicy, SandboxStateWire, SqliteStore,
-    TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
+    CheckpointDeleteEvent, CheckpointRef, CheckpointStatus, ControlError, ControlRepository,
+    ControlStoreRepository, CreateRequest, DesiredState, ExecRequest, FileStore, GoldenSnapshotRef,
+    IdempotencyKey, LsmStore, MemoryStore, NetworkAction, NetworkPolicy, NodeCommandKind,
+    NodeEvent, NodeExecResult, NodeId, OperationKind, OperationPhase, SandboxKey, SandboxPolicy,
+    SandboxStateWire, SqliteStore, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord,
+    TemplateSpec, TemplateStatus,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde_json::json;
@@ -592,6 +593,284 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             .await
             .expect("get after delete")
             .is_none()
+    );
+
+    // 9. Durable checkpoint history index, historical restore/fork by checkpoint_id,
+    // fail-closed pin safety, and worker deletion completion + audit event.
+    let sb_snap = key("tenant-tck", "sb-snap-history");
+    let snap_created = repo
+        .create_with_policy(
+            &CreateRequest {
+                key: sb_snap.clone(),
+                spec: sample_spec(None, None),
+                idempotency_key: idem("tck-snap-create"),
+                now_unix_ms: 8_000,
+            },
+            &SandboxPolicy::default(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] create sb-snap: {e}"));
+    let snap_assign = repo
+        .assign_node(
+            &sb_snap,
+            &node_b,
+            snap_created.sandbox.revision,
+            &idem("tck-snap-assign"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] assign sb-snap: {e}"));
+    let snap_run = repo
+        .apply_node_event(
+            &sb_snap,
+            &NodeEvent {
+                operation_id: snap_assign.operation_id,
+                sandbox: sb_snap.sandbox.as_str().to_owned(),
+                observed: SandboxStateWire::Running,
+                generation: snap_assign.generation,
+                fence_token: snap_assign.fence_token,
+                checkpoint: None,
+                error: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] sb-snap running: {e}"));
+
+    // Commit cp-hist-1 -> resume -> commit cp-hist-2.
+    let first_cp = CheckpointRef {
+        source_sandbox: sb_snap.sandbox.as_str().to_owned(),
+        checkpoint_id: "cp-hist-1".to_owned(),
+    };
+    let p1 = repo
+        .request_node_command(
+            &sb_snap,
+            snap_run.revision,
+            &idem("tck-snap-pause-1"),
+            OperationKind::Pause,
+            DesiredState::Paused,
+            &NodeCommandKind::Snapshot {
+                checkpoint_id: first_cp.checkpoint_id.clone(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] pause cp-hist-1: {e}"));
+    let p1_done = repo
+        .apply_node_event(
+            &sb_snap,
+            &NodeEvent {
+                operation_id: p1.operation_id,
+                sandbox: sb_snap.sandbox.as_str().to_owned(),
+                observed: SandboxStateWire::Paused,
+                generation: snap_run.runtime_generation,
+                fence_token: snap_run.fence_token,
+                checkpoint: Some(first_cp.clone()),
+                error: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] paused cp-hist-1: {e}"));
+    let r1 = repo
+        .request_node_command(
+            &sb_snap,
+            p1_done.revision,
+            &idem("tck-snap-resume-1"),
+            OperationKind::Resume,
+            DesiredState::Running,
+            &NodeCommandKind::Resume,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] resume after cp-hist-1: {e}"));
+    let r1_done = repo
+        .apply_node_event(
+            &sb_snap,
+            &NodeEvent {
+                operation_id: r1.operation_id,
+                sandbox: sb_snap.sandbox.as_str().to_owned(),
+                observed: SandboxStateWire::Running,
+                generation: p1_done.runtime_generation,
+                fence_token: p1_done.fence_token,
+                checkpoint: Some(first_cp.clone()),
+                error: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] resumed after cp-hist-1: {e}"));
+
+    let second_cp = CheckpointRef {
+        source_sandbox: sb_snap.sandbox.as_str().to_owned(),
+        checkpoint_id: "cp-hist-2".to_owned(),
+    };
+    let p2 = repo
+        .request_node_command(
+            &sb_snap,
+            r1_done.revision,
+            &idem("tck-snap-pause-2"),
+            OperationKind::Pause,
+            DesiredState::Paused,
+            &NodeCommandKind::Snapshot {
+                checkpoint_id: second_cp.checkpoint_id.clone(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] pause cp-hist-2: {e}"));
+    let p2_done = repo
+        .apply_node_event(
+            &sb_snap,
+            &NodeEvent {
+                operation_id: p2.operation_id,
+                sandbox: sb_snap.sandbox.as_str().to_owned(),
+                observed: SandboxStateWire::Paused,
+                generation: r1_done.runtime_generation,
+                fence_token: r1_done.fence_token,
+                checkpoint: Some(second_cp.clone()),
+                error: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] paused cp-hist-2: {e}"));
+
+    let history = repo
+        .list_checkpoints(Some("tenant-tck"), Some("sb-snap-history"))
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] list_checkpoints: {e}"));
+    assert_eq!(history.len(), 2, "[{backend}] must retain both checkpoints");
+    assert!(history.iter().any(|c| c.checkpoint_id == "cp-hist-1"));
+    assert!(history.iter().any(|c| c.checkpoint_id == "cp-hist-2"));
+
+    // Historical fork targeting cp-hist-1 while sandbox latest is cp-hist-2.
+    let sb_hist_fork = key("tenant-tck", "sb-snap-fork-hist1");
+    let hist_fork_op = repo
+        .fork_from_checkpoint(
+            &sb_snap,
+            &sb_hist_fork,
+            &idem("tck-hist-fork-1"),
+            8_500,
+            None,
+            Some("cp-hist-1"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] fork_from_checkpoint: {e}"));
+    assert_eq!(
+        hist_fork_op
+            .sandbox
+            .checkpoint
+            .as_ref()
+            .map(|c| c.checkpoint_id.as_str()),
+        Some("cp-hist-1"),
+        "[{backend}] fork_from_checkpoint must pin child to historical cp-hist-1"
+    );
+
+    // Pin safety: cp-hist-1 is pinned by sb_hist_fork, cp-hist-2 is pinned by sb_snap -> both rejected!
+    assert!(
+        repo.request_delete_checkpoint("tenant-tck", "sb-snap-history", "cp-hist-1", 8_600)
+            .await
+            .is_err(),
+        "[{backend}] deleting cp-hist-1 pinned by active fork child must fail closed"
+    );
+    assert!(
+        repo.request_delete_checkpoint("tenant-tck", "sb-snap-history", "cp-hist-2", 8_600)
+            .await
+            .is_err(),
+        "[{backend}] deleting cp-hist-2 pinned by active parent sandbox must fail closed"
+    );
+
+    // Historical restore: roll sb_snap back from cp-hist-2 to cp-hist-1!
+    let rollback_cmd = repo
+        .restore_checkpoint(
+            &sb_snap,
+            &node_b,
+            p2_done.revision,
+            &idem("tck-hist-restore-1"),
+            Some("cp-hist-1"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] restore_checkpoint: {e}"));
+    assert!(
+        matches!(
+            &rollback_cmd.kind,
+            NodeCommandKind::Restore { checkpoint }
+                if checkpoint.source_sandbox == "sb-snap-history"
+                    && checkpoint.checkpoint_id == "cp-hist-1"
+        ),
+        "[{backend}] restore_checkpoint must emit Restore targeting cp-hist-1, got {:?}",
+        rollback_cmd.kind
+    );
+    let _rolled_back = repo
+        .apply_node_event(
+            &sb_snap,
+            &NodeEvent {
+                operation_id: rollback_cmd.operation_id,
+                sandbox: sb_snap.sandbox.as_str().to_owned(),
+                observed: SandboxStateWire::Running,
+                generation: rollback_cmd.generation,
+                fence_token: rollback_cmd.fence_token,
+                checkpoint: Some(first_cp),
+                error: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] rolled back Running event: {e}"));
+
+    // Now cp-hist-2 is unpinned -> mark Deleting, verify restore/fork reject Deleting, dispatch & finalize!
+    let deleting = repo
+        .request_delete_checkpoint("tenant-tck", "sb-snap-history", "cp-hist-2", 8_700)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] request_delete_checkpoint cp-hist-2: {e}"));
+    assert_eq!(deleting.status, CheckpointStatus::Deleting);
+
+    assert!(
+        repo.fork_from_checkpoint(
+            &sb_snap,
+            &key("tenant-tck", "sb-snap-fork-deleting"),
+            &idem("tck-fork-deleting"),
+            8_750,
+            None,
+            Some("cp-hist-2"),
+        )
+        .await
+        .is_err(),
+        "[{backend}] forking a Deleting checkpoint must be rejected"
+    );
+
+    let pending_deletes = repo
+        .pending_checkpoint_deletes("default", 16)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] pending_checkpoint_deletes: {e}"));
+    assert!(
+        pending_deletes
+            .iter()
+            .any(|d| d.source_sandbox == "sb-snap-history" && d.checkpoint_id == "cp-hist-2"),
+        "[{backend}] pending_checkpoint_deletes must contain cp-hist-2"
+    );
+
+    let finalized = repo
+        .apply_checkpoint_delete_event(&CheckpointDeleteEvent {
+            tenant: "tenant-tck".to_owned(),
+            source_sandbox: "sb-snap-history".to_owned(),
+            checkpoint_id: "cp-hist-2".to_owned(),
+            node_id: node_b.as_str().to_owned(),
+            deleted: true,
+            gc_deleted_blobs: Some(3),
+            error: None,
+            at_unix_ms: 8_800,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] apply_checkpoint_delete_event: {e}"));
+    assert_eq!(
+        finalized.as_ref().and_then(|c| c.deleted_unix_ms),
+        Some(8_800),
+        "[{backend}] deleted=true must return the finalized record with deleted_unix_ms"
+    );
+    assert!(
+        repo.get_checkpoint("tenant-tck", "sb-snap-history", "cp-hist-2")
+            .await
+            .expect("get deleted cp")
+            .is_none(),
+        "[{backend}] deleted checkpoint must be absent"
+    );
+    let post_events = repo.audit_events().await.expect("post audit events");
+    assert!(
+        post_events.iter().any(|e| e.action == "checkpoint.deleted"),
+        "[{backend}] finalized checkpoint delete must append checkpoint.deleted audit event"
     );
 }
 

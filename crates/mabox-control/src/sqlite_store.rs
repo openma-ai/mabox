@@ -34,14 +34,14 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use crate::autoscaler::PersistedAutoscalerState;
 use crate::lsm_store::{LsmDurability, LsmMeta, LsmStore, Ordered};
 use crate::{
-    AuditEvent, ControlError, ControlState, ControlStore, CreateRequest, DefragConfig,
-    DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey,
-    NodeCommand, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId,
-    NodeTemplateBuildDispatch, OperationKind, OperationRef, PersistedExecRequest,
-    PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
-    PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey,
-    SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
-    TemplateBuildEvent, TemplateRecord,
+    AuditEvent, CheckpointDeleteEvent, CheckpointRecord, ControlError, ControlState, ControlStore,
+    CreateRequest, DefragConfig, DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord,
+    ExecRequest, IdempotencyKey, NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind,
+    NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeTemplateBuildDispatch,
+    OperationKind, OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency,
+    PersistedNode, PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig,
+    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord,
+    SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord,
 };
 
 const COMMIT_PENDING: u8 = 0;
@@ -153,6 +153,14 @@ CREATE TABLE IF NOT EXISTS mabox_templates (
     template_id TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     PRIMARY KEY (tenant, template_id)
+);
+
+CREATE TABLE IF NOT EXISTS mabox_checkpoints (
+    tenant TEXT NOT NULL,
+    sandbox TEXT NOT NULL,
+    checkpoint_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (tenant, sandbox, checkpoint_id)
 );
 ";
 
@@ -332,6 +340,17 @@ pub(crate) enum SqliteOp {
         tenant: String,
         template_id: String,
     },
+    PutCheckpoint {
+        tenant: String,
+        sandbox: String,
+        checkpoint_id: String,
+        payload_json: String,
+    },
+    DeleteCheckpoint {
+        tenant: String,
+        sandbox: String,
+        checkpoint_id: String,
+    },
 }
 
 struct CommitWaiter {
@@ -388,6 +407,7 @@ pub(crate) struct LoadedSqliteState {
     pub audit_events: Vec<(u64, AuditEvent)>,
     pub autoscaler: Option<PersistedAutoscalerState>,
     pub templates: Vec<TemplateRecord>,
+    pub checkpoints: Vec<CheckpointRecord>,
 }
 
 pub(crate) struct SqliteDriver {
@@ -717,6 +737,23 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         items
     };
 
+    let checkpoints = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM mabox_checkpoints ORDER BY tenant ASC, sandbox ASC, checkpoint_id ASC",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: CheckpointRecord =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
     Ok(LoadedSqliteState {
         meta,
         sandboxes,
@@ -728,6 +765,7 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         audit_events,
         autoscaler,
         templates,
+        checkpoints,
     })
 }
 
@@ -750,6 +788,8 @@ struct PreparedStatements<'conn> {
     put_autoscaler_state: rusqlite::Statement<'conn>,
     put_template: rusqlite::Statement<'conn>,
     del_template: rusqlite::Statement<'conn>,
+    put_checkpoint: rusqlite::Statement<'conn>,
+    del_checkpoint: rusqlite::Statement<'conn>,
 }
 
 impl<'conn> PreparedStatements<'conn> {
@@ -876,6 +916,14 @@ impl<'conn> PreparedStatements<'conn> {
             )?,
             del_template: conn.prepare(
                 "DELETE FROM mabox_templates WHERE tenant = ?1 AND template_id = ?2",
+            )?,
+            put_checkpoint: conn.prepare(
+                "INSERT INTO mabox_checkpoints (tenant, sandbox, checkpoint_id, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(tenant, sandbox, checkpoint_id) DO UPDATE SET payload_json = excluded.payload_json",
+            )?,
+            del_checkpoint: conn.prepare(
+                "DELETE FROM mabox_checkpoints WHERE tenant = ?1 AND sandbox = ?2 AND checkpoint_id = ?3",
             )?,
         })
     }
@@ -1067,6 +1115,27 @@ impl<'conn> PreparedStatements<'conn> {
                 template_id,
             } => {
                 self.del_template.execute(params![tenant, template_id])?;
+            }
+            SqliteOp::PutCheckpoint {
+                tenant,
+                sandbox,
+                checkpoint_id,
+                payload_json,
+            } => {
+                self.put_checkpoint.execute(params![
+                    tenant,
+                    sandbox,
+                    checkpoint_id,
+                    payload_json
+                ])?;
+            }
+            SqliteOp::DeleteCheckpoint {
+                tenant,
+                sandbox,
+                checkpoint_id,
+            } => {
+                self.del_checkpoint
+                    .execute(params![tenant, sandbox, checkpoint_id])?;
             }
         }
         Ok(())
@@ -1500,6 +1569,118 @@ impl SqliteStore {
     ) -> Result<OperationRef, ControlError> {
         self.inner
             .fork_with_policy(source, child, idempotency_key, now_unix_ms, policy_override)
+    }
+
+    /// Lock-free `fork_from_checkpoint`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing checkpoint, validation, conflict, or SQLite failure.
+    pub fn fork_from_checkpoint(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&SandboxPolicy>,
+        checkpoint_id: Option<&str>,
+    ) -> Result<OperationRef, ControlError> {
+        self.inner.fork_from_checkpoint(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            checkpoint_id,
+        )
+    }
+
+    /// Lock-free `restore_checkpoint`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when checkpoint is missing/deleting or restore fails.
+    pub fn restore_checkpoint(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        checkpoint_id: Option<&str>,
+    ) -> Result<NodeCommand, ControlError> {
+        self.inner
+            .restore_checkpoint(key, node, expected_revision, idempotency_key, checkpoint_id)
+    }
+
+    /// Persists or updates a durable checkpoint metadata record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or SQLite failure.
+    pub fn upsert_checkpoint(
+        &self,
+        record: &CheckpointRecord,
+    ) -> Result<CheckpointRecord, ControlError> {
+        self.inner.upsert_checkpoint(record)
+    }
+
+    /// Fetches one checkpoint record by `(tenant, sandbox, checkpoint_id)`.
+    #[must_use]
+    pub fn get_checkpoint(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Option<CheckpointRecord> {
+        self.inner.get_checkpoint(tenant, sandbox, checkpoint_id)
+    }
+
+    /// Lists checkpoint records filtered by optional `tenant` and `sandbox`.
+    #[must_use]
+    pub fn list_checkpoints(
+        &self,
+        tenant: Option<&str>,
+        sandbox: Option<&str>,
+    ) -> Vec<CheckpointRecord> {
+        self.inner.list_checkpoints(tenant, sandbox)
+    }
+
+    /// Marks a checkpoint `Deleting` after fail-closed pin safety checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when missing, pinned, or on SQLite failure.
+    pub fn request_delete_checkpoint(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        checkpoint_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<CheckpointRecord, ControlError> {
+        self.inner
+            .request_delete_checkpoint(tenant, sandbox, checkpoint_id, now_unix_ms)
+    }
+
+    /// Returns pending `Deleting` checkpoints for `pool`.
+    #[must_use]
+    pub fn pending_checkpoint_deletes(
+        &self,
+        pool: &str,
+        max_items: usize,
+    ) -> Vec<NodeCheckpointDeleteDispatch> {
+        self.inner.pending_checkpoint_deletes(pool, max_items)
+    }
+
+    /// Commits a worker [`CheckpointDeleteEvent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn apply_checkpoint_delete_event(
+        &self,
+        event: &CheckpointDeleteEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        self.inner.apply_checkpoint_delete_event(event)
     }
 
     /// Persists or updates a dynamic template record.

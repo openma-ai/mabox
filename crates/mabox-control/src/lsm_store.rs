@@ -33,19 +33,20 @@ use crate::sqlite_store::{
     make_put_exec_result_op, make_put_node_op, make_put_operation_op, make_put_sandbox_op,
 };
 use crate::{
-    AuditEvent, ControlError, ControlState, ControlStore, CreateRequest,
-    DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
-    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord,
-    METERING_STATE_TRANSITION_ACTION, NodeApplyRequest, NodeCommand, NodeCommandKind, NodeDispatch,
-    NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId,
-    NodeSpec, NodeTemplateBuildDispatch, OperationKind, OperationPhase, OperationRef,
-    PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
-    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceConfig,
-    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord,
-    SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord,
-    TemplateStatus, apply_template_build_event, command_is_valid_for_state, is_default_pool_id,
-    metering_state_transition_details, normalize_pool_id, requested_audit_action,
-    transitioned_audit_action, unix_now_ms, validate_template_id,
+    AuditEvent, CheckpointDeleteEvent, CheckpointRecord, CheckpointRef, CheckpointStatus,
+    ControlError, ControlState, ControlStore, CreateRequest, DEFRAG_MIGRATION_PLANNED_ACTION,
+    DefragConfig, DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest,
+    IdempotencyKey, LeaseRecord, METERING_STATE_TRANSITION_ACTION, NodeApplyRequest,
+    NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
+    NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec,
+    NodeTemplateBuildDispatch, OperationKind, OperationPhase, OperationRef, PersistedExecRequest,
+    PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
+    PersistedSpec, PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION,
+    SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
+    TemplateBuildEvent, TemplateRecord, TemplateStatus, apply_template_build_event,
+    command_is_valid_for_state, is_default_pool_id, metering_state_transition_details,
+    normalize_pool_id, requested_audit_action, transitioned_audit_action, unix_now_ms,
+    validate_checkpoint_id, validate_template_id,
 };
 
 const IDEM_PENDING: u8 = 0;
@@ -203,6 +204,7 @@ struct FjallDriver {
     ks_exec_results: Keyspace,
     ks_audit_events: Keyspace,
     ks_templates: Keyspace,
+    ks_checkpoints: Keyspace,
     sync_tx: Option<UnboundedSender<Arc<SyncWaiter>>>,
     sync_thread: Option<JoinHandle<()>>,
 }
@@ -518,6 +520,48 @@ impl PersistenceBatch<'_> {
             }
         }
     }
+
+    fn put_checkpoint(&mut self, record: &CheckpointRecord) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_checkpoints,
+                    checkpoint_storage_key(&record.tenant, &record.sandbox, &record.checkpoint_id),
+                    encode_lsm_record(record)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                let payload_json =
+                    serde_json::to_string(record).map_err(StoreError::Serialization)?;
+                ops.push(SqliteOp::PutCheckpoint {
+                    tenant: record.tenant.clone(),
+                    sandbox: record.sandbox.clone(),
+                    checkpoint_id: record.checkpoint_id.clone(),
+                    payload_json,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_checkpoint(&mut self, tenant: &str, sandbox: &str, checkpoint_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(
+                    &driver.ks_checkpoints,
+                    checkpoint_storage_key(tenant, sandbox, checkpoint_id),
+                );
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteCheckpoint {
+                    tenant: tenant.to_owned(),
+                    sandbox: sandbox.to_owned(),
+                    checkpoint_id: checkpoint_id.to_owned(),
+                });
+            }
+        }
+    }
 }
 
 struct LsmBackend {
@@ -540,6 +584,7 @@ struct LsmBackend {
     audit_events: LockFreeMap<u64, Arc<AuditEvent>>,
     autoscaler_state: LockFreeMap<u8, Arc<crate::autoscaler::PersistedAutoscalerState>>,
     templates: LockFreeMap<(String, String), Arc<TemplateRecord>>,
+    checkpoints: LockFreeMap<(String, String, String), Arc<CheckpointRecord>>,
 }
 
 impl Drop for LsmBackend {
@@ -773,6 +818,9 @@ impl LsmStore {
         let ks_templates = db
             .keyspace("templates", KeyspaceCreateOptions::default)
             .map_err(lsm_err)?;
+        let ks_checkpoints = db
+            .keyspace("checkpoints", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
 
         let meta: LsmMeta = match ks_meta.get(META_KEY).map_err(lsm_err)? {
             Some(bytes) => decode_lsm_record(&bytes)?,
@@ -945,6 +993,24 @@ impl LsmStore {
             }
         }
 
+        let checkpoints: LockFreeMap<(String, String, String), Arc<CheckpointRecord>> =
+            LockFreeMap::new();
+        {
+            let cp_g = checkpoints.pin();
+            for entry in ks_checkpoints.iter() {
+                let (_key, val) = entry.into_inner().map_err(lsm_err)?;
+                let record: CheckpointRecord = decode_lsm_record(&val)?;
+                cp_g.insert(
+                    (
+                        record.tenant.clone(),
+                        record.sandbox.clone(),
+                        record.checkpoint_id.clone(),
+                    ),
+                    Arc::new(record),
+                );
+            }
+        }
+
         Ok(Self {
             inner: Arc::new(LsmBackend {
                 path,
@@ -960,6 +1026,7 @@ impl LsmStore {
                     ks_exec_results,
                     ks_audit_events,
                     ks_templates,
+                    ks_checkpoints,
                     sync_tx,
                     sync_thread,
                 })),
@@ -979,6 +1046,7 @@ impl LsmStore {
                 audit_events,
                 autoscaler_state,
                 templates,
+                checkpoints,
             }),
         })
     }
@@ -1011,6 +1079,21 @@ impl LsmStore {
             for record in loaded.templates {
                 tmpl_g.insert(
                     (record.tenant.clone(), record.template_id.clone()),
+                    Arc::new(record),
+                );
+            }
+        }
+        let checkpoints: LockFreeMap<(String, String, String), Arc<CheckpointRecord>> =
+            LockFreeMap::new();
+        {
+            let cp_g = checkpoints.pin();
+            for record in loaded.checkpoints {
+                cp_g.insert(
+                    (
+                        record.tenant.clone(),
+                        record.sandbox.clone(),
+                        record.checkpoint_id.clone(),
+                    ),
                     Arc::new(record),
                 );
             }
@@ -1119,6 +1202,7 @@ impl LsmStore {
                 audit_events,
                 autoscaler_state,
                 templates,
+                checkpoints,
             }),
         })
     }
@@ -1150,6 +1234,7 @@ impl LsmStore {
     /// # Errors
     ///
     /// Never fails in-memory, matching [`ControlStore::load`].
+    #[allow(clippy::too_many_lines)]
     pub fn load_state(&self) -> Result<ControlState, StoreError> {
         let mut sandboxes: Vec<(u64, PersistedSandbox)> = self
             .inner
@@ -1240,6 +1325,22 @@ impl LsmStore {
             .map(|entry| entry.as_ref().clone())
             .collect();
         templates.sort_by(|a, b| (&a.tenant, &a.template_id).cmp(&(&b.tenant, &b.template_id)));
+        let mut checkpoints: Vec<CheckpointRecord> = self
+            .inner
+            .checkpoints
+            .pin()
+            .values()
+            .map(|entry| entry.as_ref().clone())
+            .collect();
+        checkpoints.sort_by(|a, b| {
+            b.created_unix_ms.cmp(&a.created_unix_ms).then_with(|| {
+                (&a.tenant, &a.sandbox, &a.checkpoint_id).cmp(&(
+                    &b.tenant,
+                    &b.sandbox,
+                    &b.checkpoint_id,
+                ))
+            })
+        });
 
         Ok(ControlState {
             version: if version == 0 { STATE_VERSION } else { version },
@@ -1253,6 +1354,7 @@ impl LsmStore {
             audit_events: audit_events.into_iter().map(|(_, item)| item).collect(),
             autoscaler,
             templates,
+            checkpoints,
             next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
         })
     }
@@ -1813,6 +1915,18 @@ impl LsmStore {
         expected_revision: u64,
         idempotency_key: &IdempotencyKey,
     ) -> Result<NodeCommand, ControlError> {
+        self.assign_node_inner(key, node, expected_revision, idempotency_key, None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn assign_node_inner(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        override_checkpoint: Option<&CheckpointRef>,
+    ) -> Result<NodeCommand, ControlError> {
         let idem_key = (key.tenant.clone(), idempotency_key.0.clone());
         loop {
             if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
@@ -1898,6 +2012,9 @@ impl LsmStore {
                     updated.assigned_node = Some(node.0.clone());
                     updated.pending_assignment = false;
                     updated.observed = SandboxStateWire::Creating;
+                    if let Some(cp) = override_checkpoint {
+                        updated.checkpoint = Some(cp.clone());
+                    }
                     updated.fence_token = updated.fence_token.saturating_add(1);
                     updated.revision = updated.revision.saturating_add(1);
                     Operation::Insert(Arc::new(Ordered {
@@ -2006,13 +2123,104 @@ impl LsmStore {
         expected_revision: u64,
         idempotency_key: &IdempotencyKey,
     ) -> Result<NodeCommand, ControlError> {
+        self.restore_checkpoint(key, node, expected_revision, idempotency_key, None)
+    }
+
+    /// Lock-free `restore_checkpoint`, restoring either the latest checkpoint
+    /// (`None`) or an explicit historical `checkpoint_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when the checkpoint is missing/deleting or assignment fails.
+    pub fn restore_checkpoint(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        checkpoint_id: Option<&str>,
+    ) -> Result<NodeCommand, ControlError> {
+        if let Some(cp_id) = checkpoint_id {
+            validate_checkpoint_id(cp_id)?;
+        }
+        // Allow idempotent replay even if checkpoint state changed later.
+        let idem_key = (key.tenant.clone(), idempotency_key.0.clone());
+        if self.inner.idempotency.pin().get(&idem_key).is_some() {
+            return self.assign_node_inner(key, node, expected_revision, idempotency_key, None);
+        }
         let sandbox = self
             .get_sandbox_ref(key)
             .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-        if sandbox.checkpoint.is_none() {
+        let resolved =
+            self.resolve_checkpoint_for_sandbox(key, sandbox.checkpoint.as_ref(), checkpoint_id)?;
+        self.assign_node_inner(
+            key,
+            node,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id.map(|_| &resolved),
+        )
+    }
+
+    fn resolve_checkpoint_for_sandbox(
+        &self,
+        key: &SandboxKey,
+        current_checkpoint: Option<&CheckpointRef>,
+        requested_checkpoint_id: Option<&str>,
+    ) -> Result<CheckpointRef, ControlError> {
+        let cp_g = self.inner.checkpoints.pin();
+        if let Some(req_id) = requested_checkpoint_id {
+            validate_checkpoint_id(req_id)?;
+            if let Some(rec) = cp_g.get(&(
+                key.tenant.clone(),
+                key.sandbox.as_str().to_owned(),
+                req_id.to_owned(),
+            )) {
+                if rec.status == CheckpointStatus::Deleting {
+                    return Err(ControlError::InvalidNodeState(format!(
+                        "checkpoint {}/{req_id} is being deleted",
+                        key.sandbox
+                    )));
+                }
+                return Ok(CheckpointRef {
+                    source_sandbox: rec.sandbox.clone(),
+                    checkpoint_id: rec.checkpoint_id.clone(),
+                });
+            }
+            if let Some(cur) = current_checkpoint
+                && cur.checkpoint_id == req_id
+            {
+                let is_deleting = cp_g.values().any(|cp| {
+                    cp.sandbox == cur.source_sandbox
+                        && cp.checkpoint_id == cur.checkpoint_id
+                        && cp.status == CheckpointStatus::Deleting
+                });
+                if is_deleting {
+                    return Err(ControlError::InvalidNodeState(format!(
+                        "checkpoint {}/{} is being deleted",
+                        cur.source_sandbox, cur.checkpoint_id
+                    )));
+                }
+                return Ok(cur.clone());
+            }
             return Err(ControlError::MissingCheckpoint(key.clone()));
         }
-        self.assign_node(key, node, expected_revision, idempotency_key)
+
+        let Some(cur) = current_checkpoint else {
+            return Err(ControlError::MissingCheckpoint(key.clone()));
+        };
+        let is_deleting = cp_g.values().any(|cp| {
+            cp.sandbox == cur.source_sandbox
+                && cp.checkpoint_id == cur.checkpoint_id
+                && cp.status == CheckpointStatus::Deleting
+        });
+        if is_deleting {
+            return Err(ControlError::InvalidNodeState(format!(
+                "checkpoint {}/{} is being deleted",
+                cur.source_sandbox, cur.checkpoint_id
+            )));
+        }
+        Ok(cur.clone())
     }
 
     /// Lock-free node lifecycle command (`pause`, `resume`, `destroy`).
@@ -2349,10 +2557,49 @@ impl LsmStore {
         });
         let _ = self.inner.bump_store_revision();
 
+        let checkpoint_record =
+            if event.observed == SandboxStateWire::Paused && event.error.is_none() {
+                event.checkpoint.as_ref().map(|cp| {
+                    let cp_key = (
+                        key.tenant.clone(),
+                        cp.source_sandbox.clone(),
+                        cp.checkpoint_id.clone(),
+                    );
+                    let existing = self.inner.checkpoints.pin().get(&cp_key).cloned();
+                    let mut rec = existing.map_or_else(
+                        || CheckpointRecord {
+                            tenant: key.tenant.clone(),
+                            sandbox: cp.source_sandbox.clone(),
+                            checkpoint_id: cp.checkpoint_id.clone(),
+                            status: CheckpointStatus::Active,
+                            pool: new_sb.item.pool_id().to_owned(),
+                            node_id: new_sb.item.assigned_node.clone(),
+                            storage_bytes: None,
+                            created_unix_ms: at_unix_ms,
+                            deleted_unix_ms: None,
+                            error: None,
+                        },
+                        |prev| prev.as_ref().clone(),
+                    );
+                    rec.status = CheckpointStatus::Active;
+                    rec.deleted_unix_ms = None;
+                    rec.error = None;
+                    if rec.node_id.is_none() {
+                        rec.node_id.clone_from(&new_sb.item.assigned_node);
+                    }
+                    (cp_key, Arc::new(rec))
+                })
+            } else {
+                None
+            };
+
         let mut batch = self.inner.new_batch();
         let persist_result = (|| -> Result<(), StoreError> {
             batch.put_operation(&new_op.item.id, new_op.as_ref())?;
             batch.put_sandbox(key, new_sb.as_ref())?;
+            if let Some((_, ref rec)) = checkpoint_record {
+                batch.put_checkpoint(rec.as_ref())?;
+            }
             batch.put_audit_event(order, &audit)?;
             if let Some((m_order, ref m_event)) = metering_audit {
                 batch.put_audit_event(m_order, m_event)?;
@@ -2363,6 +2610,10 @@ impl LsmStore {
             self.revert_sandbox(key, &new_sb, &old_sb);
             self.revert_operation(&event.operation_id, &new_op, &old_op);
             return Err(ControlError::Store(error));
+        }
+
+        if let Some((cp_key, rec)) = checkpoint_record {
+            self.inner.checkpoints.pin().insert(cp_key, rec);
         }
 
         self.inner.sync_autopause_index(key, &new_sb.item);
@@ -2743,6 +2994,36 @@ impl LsmStore {
         now_unix_ms: u64,
         policy_override: Option<&SandboxPolicy>,
     ) -> Result<OperationRef, ControlError> {
+        self.fork_from_checkpoint(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            None,
+        )
+    }
+
+    /// Lock-free `fork_from_checkpoint`, cloning either the latest checkpoint
+    /// (`None`) or an explicit historical `checkpoint_id` with optional policy override.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when source/checkpoint is missing or deleting,
+    /// child exists, policy override is invalid, or commit fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn fork_from_checkpoint(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&SandboxPolicy>,
+        checkpoint_id: Option<&str>,
+    ) -> Result<OperationRef, ControlError> {
+        if let Some(cp_id) = checkpoint_id {
+            validate_checkpoint_id(cp_id)?;
+        }
         let normalized_override = match policy_override {
             Some(policy) => {
                 let mut cloned = policy.clone();
@@ -2807,10 +3088,17 @@ impl LsmStore {
                 self.abort_idem(&idem_key, &slot);
                 return Err(ControlError::NotFound(source.clone()));
             };
-            let Some(checkpoint) = source_record.checkpoint.clone() else {
-                self.inner.sandbox_ids.pin().remove(&child_name);
-                self.abort_idem(&idem_key, &slot);
-                return Err(ControlError::MissingCheckpoint(source.clone()));
+            let checkpoint = match self.resolve_checkpoint_for_sandbox(
+                source,
+                source_record.checkpoint.as_ref(),
+                checkpoint_id,
+            ) {
+                Ok(cp) => cp,
+                Err(error) => {
+                    self.inner.sandbox_ids.pin().remove(&child_name);
+                    self.abort_idem(&idem_key, &slot);
+                    return Err(error);
+                }
             };
 
             let mut child_record = source_record;
@@ -4196,6 +4484,26 @@ impl LsmStore {
             }
         }
 
+        let cp_g = self.inner.checkpoints.pin();
+        let existing_cps: Vec<(String, String, String)> = cp_g.keys().cloned().collect();
+        let mut next_cps = HashSet::with_capacity(state.checkpoints.len());
+        for cp in &state.checkpoints {
+            let key = (
+                cp.tenant.clone(),
+                cp.sandbox.clone(),
+                cp.checkpoint_id.clone(),
+            );
+            next_cps.insert(key.clone());
+            batch.put_checkpoint(cp)?;
+            cp_g.insert(key, Arc::new(cp.clone()));
+        }
+        for stale in existing_cps {
+            if !next_cps.contains(&stale) {
+                batch.remove_checkpoint(&stale.0, &stale.1, &stale.2);
+                cp_g.remove(&stale);
+            }
+        }
+
         let max_len = [
             state.sandboxes.len(),
             state.operations.len(),
@@ -4377,6 +4685,285 @@ impl LsmStore {
                 "template {}/{} not found",
                 event.tenant, event.template_id
             ))),
+        }
+    }
+
+    /// Persists or updates a durable checkpoint record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or commit failure.
+    pub fn upsert_checkpoint(
+        &self,
+        record: &CheckpointRecord,
+    ) -> Result<CheckpointRecord, ControlError> {
+        validate_checkpoint_id(&record.checkpoint_id)?;
+        let key = (
+            record.tenant.clone(),
+            record.sandbox.clone(),
+            record.checkpoint_id.clone(),
+        );
+        let cp_g = self.inner.checkpoints.pin();
+        let mut next = record.clone();
+        if let Some(prev) = cp_g.get(&key) {
+            next.created_unix_ms = prev.created_unix_ms.min(record.created_unix_ms);
+        }
+        let mut batch = self.inner.new_batch();
+        batch.put_checkpoint(&next)?;
+        self.inner.commit_batch_with_meta(batch)?;
+        cp_g.insert(key, Arc::new(next.clone()));
+        Ok(next)
+    }
+
+    /// Wait-free lookup of a single checkpoint record.
+    #[must_use]
+    pub fn get_checkpoint(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Option<CheckpointRecord> {
+        self.inner
+            .checkpoints
+            .pin()
+            .get(&(
+                tenant.to_owned(),
+                sandbox.to_owned(),
+                checkpoint_id.to_owned(),
+            ))
+            .map(|entry| entry.as_ref().clone())
+    }
+
+    /// Wait-free listing of tracked checkpoints filtered by optional `tenant`
+    /// and `sandbox`, ordered newest-first.
+    #[must_use]
+    pub fn list_checkpoints(
+        &self,
+        tenant: Option<&str>,
+        sandbox: Option<&str>,
+    ) -> Vec<CheckpointRecord> {
+        let mut out: Vec<CheckpointRecord> = self
+            .inner
+            .checkpoints
+            .pin()
+            .values()
+            .filter(|cp| {
+                tenant.is_none_or(|t| cp.tenant == t) && sandbox.is_none_or(|s| cp.sandbox == s)
+            })
+            .map(|cp| cp.as_ref().clone())
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.checkpoint_id.cmp(&b.checkpoint_id))
+        });
+        out
+    }
+
+    /// Marks a checkpoint `Deleting` after verifying fail-closed pin safety
+    /// against active templates, non-`Stopped` sandboxes, and in-flight restore ops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`], [`ControlError::MissingCheckpoint`],
+    /// [`ControlError::InvalidNodeState`] (pinned), or [`ControlError::Store`].
+    #[allow(clippy::too_many_lines)]
+    pub fn request_delete_checkpoint(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        checkpoint_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<CheckpointRecord, ControlError> {
+        validate_checkpoint_id(checkpoint_id)?;
+        // Fail-closed pin safety checks across templates, sandboxes, and in-flight restores.
+        for tmpl in self.inner.templates.pin().values() {
+            if tmpl.status != TemplateStatus::Deleting
+                && let Some(golden) = &tmpl.golden_snapshot
+                && golden.source_sandbox == sandbox
+                && golden.checkpoint_id == checkpoint_id
+            {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "checkpoint {sandbox}/{checkpoint_id} is pinned by template {}",
+                    tmpl.template_id
+                )));
+            }
+        }
+        for sb in self.inner.sandboxes.pin().values() {
+            if sb.item.observed == SandboxStateWire::Stopped {
+                continue;
+            }
+            if let Some(cp) = &sb.item.checkpoint
+                && cp.source_sandbox == sandbox
+                && cp.checkpoint_id == checkpoint_id
+            {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "checkpoint {sandbox}/{checkpoint_id} is pinned by active sandbox {}",
+                    sb.item.sandbox
+                )));
+            }
+            if let Some(golden) = &sb.item.policy.template_snapshot
+                && golden.source_sandbox == sandbox
+                && golden.checkpoint_id == checkpoint_id
+            {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "checkpoint {sandbox}/{checkpoint_id} is pinned by active sandbox {} template snapshot",
+                    sb.item.sandbox
+                )));
+            }
+        }
+        let ops_g = self.inner.operations.pin();
+        for op_id in self.inner.running_ops.pin().keys() {
+            if let Some(op) = ops_g.get(op_id)
+                && matches!(
+                    op.item.phase,
+                    OperationPhase::Pending | OperationPhase::Running
+                )
+                && let Some(NodeCommandKind::Restore { checkpoint }) = &op.item.command
+                && checkpoint.source_sandbox == sandbox
+                && checkpoint.checkpoint_id == checkpoint_id
+            {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "checkpoint {sandbox}/{checkpoint_id} is referenced by in-flight restore operation {}",
+                    op.item.id
+                )));
+            }
+        }
+        drop(ops_g);
+
+        let key = (
+            tenant.to_owned(),
+            sandbox.to_owned(),
+            checkpoint_id.to_owned(),
+        );
+        let cp_g = self.inner.checkpoints.pin();
+        let res = cp_g.compute(key, |entry| match entry {
+            Some((_, current)) => {
+                let mut next = current.as_ref().clone();
+                next.status = CheckpointStatus::Deleting;
+                next.deleted_unix_ms = Some(now_unix_ms);
+                next.error = None;
+                Operation::Insert(Arc::new(next))
+            }
+            None => Operation::Abort(()),
+        });
+        match res {
+            Compute::Updated {
+                new: (_, updated), ..
+            } => {
+                let mut batch = self.inner.new_batch();
+                batch.put_checkpoint(updated.as_ref())?;
+                self.inner.commit_batch_with_meta(batch)?;
+                Ok(updated.as_ref().clone())
+            }
+            _ => Err(mabox_core::SandboxId::new(sandbox.to_owned())
+                .ok()
+                .and_then(|sb_id| SandboxKey::new(tenant, sb_id).ok())
+                .map_or_else(
+                    || {
+                        ControlError::InvalidSpec(format!(
+                            "checkpoint {tenant}/{sandbox}/{checkpoint_id} not found"
+                        ))
+                    },
+                    ControlError::MissingCheckpoint,
+                )),
+        }
+    }
+
+    /// Returns up to `max_items` pending `Deleting` checkpoints for `pool`.
+    #[must_use]
+    pub fn pending_checkpoint_deletes(
+        &self,
+        pool: &str,
+        max_items: usize,
+    ) -> Vec<NodeCheckpointDeleteDispatch> {
+        if max_items == 0 {
+            return Vec::new();
+        }
+        let target_pool = normalize_pool_id(pool);
+        self.inner
+            .checkpoints
+            .pin()
+            .values()
+            .filter(|cp| {
+                cp.status == CheckpointStatus::Deleting
+                    && normalize_pool_id(&cp.pool) == target_pool
+            })
+            .take(max_items)
+            .map(|cp| NodeCheckpointDeleteDispatch {
+                tenant: cp.tenant.clone(),
+                source_sandbox: cp.sandbox.clone(),
+                checkpoint_id: cp.checkpoint_id.clone(),
+                pool: cp.pool.clone(),
+            })
+            .collect()
+    }
+
+    /// Commits a worker [`CheckpointDeleteEvent`]: deletes the record and appends
+    /// an audit event when `event.deleted` is true, or stores the error otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn apply_checkpoint_delete_event(
+        &self,
+        event: &CheckpointDeleteEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        let key = (
+            event.tenant.clone(),
+            event.source_sandbox.clone(),
+            event.checkpoint_id.clone(),
+        );
+        let cp_g = self.inner.checkpoints.pin();
+        if event.deleted {
+            let Some(prev) = cp_g.get(&key).cloned() else {
+                return Ok(None);
+            };
+            let mut removed = prev.as_ref().clone();
+            removed.deleted_unix_ms = Some(event.at_unix_ms);
+            removed.error = None;
+            let audit_seq = self.inner.alloc_seq();
+            let order = self.inner.alloc_order();
+            let audit = AuditEvent {
+                event_id: format!("audit-{audit_seq}"),
+                at_unix_ms: event.at_unix_ms,
+                tenant: event.tenant.clone(),
+                sandbox: event.source_sandbox.clone(),
+                action: "checkpoint.deleted".to_owned(),
+                actor: event.node_id.clone(),
+                operation_id: None,
+                details: json!({
+                    "checkpoint_id": event.checkpoint_id,
+                    "gc_deleted_blobs": event.gc_deleted_blobs,
+                }),
+            };
+            let mut batch = self.inner.new_batch();
+            batch.remove_checkpoint(&event.tenant, &event.source_sandbox, &event.checkpoint_id);
+            batch.put_audit_event(order, &audit)?;
+            self.inner.commit_batch_with_meta(batch)?;
+            cp_g.remove(&key);
+            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            Ok(Some(removed))
+        } else {
+            let res = cp_g.compute(key, |entry| match entry {
+                Some((_, current)) => {
+                    let mut next = current.as_ref().clone();
+                    next.error.clone_from(&event.error);
+                    Operation::Insert(Arc::new(next))
+                }
+                None => Operation::Abort(()),
+            });
+            match res {
+                Compute::Updated {
+                    new: (_, updated), ..
+                } => {
+                    let mut batch = self.inner.new_batch();
+                    batch.put_checkpoint(updated.as_ref())?;
+                    self.inner.commit_batch_with_meta(batch)?;
+                    Ok(Some(updated.as_ref().clone()))
+                }
+                _ => Ok(None),
+            }
         }
     }
 }
@@ -4624,6 +5211,16 @@ fn template_storage_key(tenant: &str, template_id: &str) -> Vec<u8> {
     out.extend_from_slice(tenant.as_bytes());
     out.push(0);
     out.extend_from_slice(template_id.as_bytes());
+    out
+}
+
+fn checkpoint_storage_key(tenant: &str, sandbox: &str, checkpoint_id: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(tenant.len() + 1 + sandbox.len() + 1 + checkpoint_id.len());
+    out.extend_from_slice(tenant.as_bytes());
+    out.push(0);
+    out.extend_from_slice(sandbox.as_bytes());
+    out.push(0);
+    out.extend_from_slice(checkpoint_id.as_bytes());
     out
 }
 

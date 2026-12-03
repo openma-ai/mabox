@@ -25,9 +25,10 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    AuditEvent, ControlError, ControlPlane, ControlState, ControlStore, CreateRequest,
-    DefragConfig, DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest,
-    IdempotencyKey, LsmDurability, LsmStore, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
+    AuditEvent, CheckpointDeleteEvent, CheckpointRecord, ControlError, ControlPlane, ControlState,
+    ControlStore, CreateRequest, DefragConfig, DefragExecutionReport, DesiredState,
+    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LsmDurability, LsmStore,
+    NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
     NodeExecDispatch, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeTemplateBuildDispatch,
     NormalizedPostgresStore, OperationKind, OperationRef, PersistedEdge, PersistedExecResult,
     PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport,
@@ -364,6 +365,72 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         &'a self,
         event: &'a TemplateBuildEvent,
     ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>>;
+
+    /// Restores a sandbox from either its latest checkpoint (`None`) or a
+    /// specific historical `checkpoint_id` (`Some(...)`).
+    fn restore_checkpoint<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>>;
+
+    /// Forks a child sandbox from either the latest checkpoint (`None`) or a
+    /// specific historical `checkpoint_id` (`Some(...)`), with optional policy override.
+    fn fork_from_checkpoint<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>>;
+
+    /// Persists or updates a durable checkpoint metadata record.
+    fn upsert_checkpoint<'a>(
+        &'a self,
+        record: &'a CheckpointRecord,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>>;
+
+    /// Fetches a single tracked checkpoint by `(tenant, sandbox, checkpoint_id)`.
+    fn get_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>>;
+
+    /// Lists tracked checkpoints filtered by optional `tenant` and `sandbox`.
+    fn list_checkpoints<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+        sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<CheckpointRecord>, ControlError>>;
+
+    /// Marks a checkpoint `Deleting` after fail-closed pin safety checks.
+    fn request_delete_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>>;
+
+    /// Returns up to `max_items` pending `Deleting` checkpoints for `pool`.
+    fn pending_checkpoint_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeCheckpointDeleteDispatch>, ControlError>>;
+
+    /// Commits a worker [`CheckpointDeleteEvent`].
+    fn apply_checkpoint_delete_event<'a>(
+        &'a self,
+        event: &'a CheckpointDeleteEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -732,6 +799,91 @@ impl ControlRepository for NormalizedPostgresStore {
         event: &'a TemplateBuildEvent,
     ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
         Box::pin(self.apply_template_build_event_async(event))
+    }
+
+    fn restore_checkpoint<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        Box::pin(self.restore_checkpoint_async(
+            key,
+            node,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+        ))
+    }
+
+    fn fork_from_checkpoint<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        Box::pin(self.fork_from_checkpoint_async(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            checkpoint_id,
+        ))
+    }
+
+    fn upsert_checkpoint<'a>(
+        &'a self,
+        record: &'a CheckpointRecord,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        Box::pin(self.upsert_checkpoint_async(record))
+    }
+
+    fn get_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        Box::pin(self.get_checkpoint_async(tenant, sandbox, checkpoint_id))
+    }
+
+    fn list_checkpoints<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+        sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<CheckpointRecord>, ControlError>> {
+        Box::pin(self.list_checkpoints_async(tenant, sandbox))
+    }
+
+    fn request_delete_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        Box::pin(self.request_delete_checkpoint_async(tenant, sandbox, checkpoint_id, now_unix_ms))
+    }
+
+    fn pending_checkpoint_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeCheckpointDeleteDispatch>, ControlError>> {
+        Box::pin(self.pending_checkpoint_deletes_async(pool, max_items))
+    }
+
+    fn apply_checkpoint_delete_event<'a>(
+        &'a self,
+        event: &'a CheckpointDeleteEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        Box::pin(self.apply_checkpoint_delete_event_async(event))
     }
 }
 
@@ -1365,6 +1517,163 @@ impl ControlRepository for LsmStore {
             store.apply_template_build_event(&event)
         }))
     }
+
+    fn restore_checkpoint<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.restore_checkpoint(
+                key,
+                node,
+                expected_revision,
+                idempotency_key,
+                checkpoint_id,
+            )));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let node = node.clone();
+        let idempotency_key = idempotency_key.clone();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.restore_checkpoint(
+                &key,
+                &node,
+                expected_revision,
+                &idempotency_key,
+                checkpoint_id.as_deref(),
+            )
+        }))
+    }
+
+    fn fork_from_checkpoint<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.fork_from_checkpoint(
+                source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override,
+                checkpoint_id,
+            )));
+        }
+        let store = self.clone();
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.fork_from_checkpoint(
+                &source,
+                &child,
+                &idempotency_key,
+                now_unix_ms,
+                policy_override.as_ref(),
+                checkpoint_id.as_deref(),
+            )
+        }))
+    }
+
+    fn upsert_checkpoint<'a>(
+        &'a self,
+        record: &'a CheckpointRecord,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.upsert_checkpoint(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.upsert_checkpoint(&record)
+        }))
+    }
+
+    fn get_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_checkpoint(
+            tenant,
+            sandbox,
+            checkpoint_id,
+        ))))
+    }
+
+    fn list_checkpoints<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+        sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<CheckpointRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.list_checkpoints(tenant, sandbox)
+        )))
+    }
+
+    fn request_delete_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.request_delete_checkpoint(
+                tenant,
+                sandbox,
+                checkpoint_id,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let sandbox = sandbox.to_owned();
+        let checkpoint_id = checkpoint_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.request_delete_checkpoint(&tenant, &sandbox, &checkpoint_id, now_unix_ms)
+        }))
+    }
+
+    fn pending_checkpoint_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeCheckpointDeleteDispatch>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.pending_checkpoint_deletes(pool, max_items)
+        )))
+    }
+
+    fn apply_checkpoint_delete_event<'a>(
+        &'a self,
+        event: &'a CheckpointDeleteEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.apply_checkpoint_delete_event(event),
+            ));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_checkpoint_delete_event(&event)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1969,6 +2278,163 @@ impl ControlRepository for SqliteStore {
             store.apply_template_build_event(&event)
         }))
     }
+
+    fn restore_checkpoint<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.restore_checkpoint(
+                key,
+                node,
+                expected_revision,
+                idempotency_key,
+                checkpoint_id,
+            )));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let node = node.clone();
+        let idempotency_key = idempotency_key.clone();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.restore_checkpoint(
+                &key,
+                &node,
+                expected_revision,
+                &idempotency_key,
+                checkpoint_id.as_deref(),
+            )
+        }))
+    }
+
+    fn fork_from_checkpoint<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.fork_from_checkpoint(
+                source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override,
+                checkpoint_id,
+            )));
+        }
+        let store = self.clone();
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        Box::pin(run_embedded_write(false, move || {
+            store.fork_from_checkpoint(
+                &source,
+                &child,
+                &idempotency_key,
+                now_unix_ms,
+                policy_override.as_ref(),
+                checkpoint_id.as_deref(),
+            )
+        }))
+    }
+
+    fn upsert_checkpoint<'a>(
+        &'a self,
+        record: &'a CheckpointRecord,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.upsert_checkpoint(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.upsert_checkpoint(&record)
+        }))
+    }
+
+    fn get_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.get_checkpoint(
+            tenant,
+            sandbox,
+            checkpoint_id,
+        ))))
+    }
+
+    fn list_checkpoints<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+        sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<CheckpointRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.list_checkpoints(tenant, sandbox)
+        )))
+    }
+
+    fn request_delete_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.request_delete_checkpoint(
+                tenant,
+                sandbox,
+                checkpoint_id,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let sandbox = sandbox.to_owned();
+        let checkpoint_id = checkpoint_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.request_delete_checkpoint(&tenant, &sandbox, &checkpoint_id, now_unix_ms)
+        }))
+    }
+
+    fn pending_checkpoint_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeCheckpointDeleteDispatch>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.pending_checkpoint_deletes(pool, max_items)
+        )))
+    }
+
+    fn apply_checkpoint_delete_event<'a>(
+        &'a self,
+        event: &'a CheckpointDeleteEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.apply_checkpoint_delete_event(event),
+            ));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_checkpoint_delete_event(&event)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2163,6 +2629,54 @@ enum ActorRequest {
     ApplyTemplateBuildEvent(
         Box<TemplateBuildEvent>,
         oneshot::Sender<Result<TemplateRecord, ControlError>>,
+    ),
+    RestoreCheckpoint(
+        SandboxKey,
+        NodeId,
+        u64,
+        IdempotencyKey,
+        Option<String>,
+        oneshot::Sender<Result<NodeCommand, ControlError>>,
+    ),
+    ForkFromCheckpoint(
+        SandboxKey,
+        SandboxKey,
+        IdempotencyKey,
+        u64,
+        Option<Box<SandboxPolicy>>,
+        Option<String>,
+        oneshot::Sender<Result<OperationRef, ControlError>>,
+    ),
+    UpsertCheckpoint(
+        Box<CheckpointRecord>,
+        oneshot::Sender<Result<CheckpointRecord, ControlError>>,
+    ),
+    GetCheckpoint(
+        String,
+        String,
+        String,
+        oneshot::Sender<Result<Option<CheckpointRecord>, ControlError>>,
+    ),
+    ListCheckpoints(
+        Option<String>,
+        Option<String>,
+        oneshot::Sender<Result<Vec<CheckpointRecord>, ControlError>>,
+    ),
+    RequestDeleteCheckpoint(
+        String,
+        String,
+        String,
+        u64,
+        oneshot::Sender<Result<CheckpointRecord, ControlError>>,
+    ),
+    PendingCheckpointDeletes(
+        String,
+        usize,
+        oneshot::Sender<Result<Vec<NodeCheckpointDeleteDispatch>, ControlError>>,
+    ),
+    ApplyCheckpointDeleteEvent(
+        Box<CheckpointDeleteEvent>,
+        oneshot::Sender<Result<Option<CheckpointRecord>, ControlError>>,
     ),
 }
 
@@ -2439,6 +2953,69 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::ApplyTemplateBuildEvent(event, reply) => {
             let _ = reply.send(plane.apply_template_build_event(&event));
+        }
+        ActorRequest::RestoreCheckpoint(
+            key,
+            node,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+            reply,
+        ) => {
+            let _ = reply.send(plane.restore_checkpoint(
+                &key,
+                &node,
+                expected_revision,
+                idempotency_key,
+                checkpoint_id.as_deref(),
+            ));
+        }
+        ActorRequest::ForkFromCheckpoint(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            checkpoint_id,
+            reply,
+        ) => {
+            let _ = reply.send(plane.fork_from_checkpoint(
+                &source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override.map(|p| *p),
+                checkpoint_id.as_deref(),
+            ));
+        }
+        ActorRequest::UpsertCheckpoint(record, reply) => {
+            let _ = reply.send(plane.upsert_checkpoint(&record));
+        }
+        ActorRequest::GetCheckpoint(tenant, sandbox, checkpoint_id, reply) => {
+            let _ = reply.send(plane.get_checkpoint(&tenant, &sandbox, &checkpoint_id));
+        }
+        ActorRequest::ListCheckpoints(tenant, sandbox, reply) => {
+            let _ = reply.send(plane.list_checkpoints(tenant.as_deref(), sandbox.as_deref()));
+        }
+        ActorRequest::RequestDeleteCheckpoint(
+            tenant,
+            sandbox,
+            checkpoint_id,
+            now_unix_ms,
+            reply,
+        ) => {
+            let _ = reply.send(plane.request_delete_checkpoint(
+                &tenant,
+                &sandbox,
+                &checkpoint_id,
+                now_unix_ms,
+            ));
+        }
+        ActorRequest::PendingCheckpointDeletes(pool, max_items, reply) => {
+            let _ = reply.send(plane.pending_checkpoint_deletes(&pool, max_items));
+        }
+        ActorRequest::ApplyCheckpointDeleteEvent(event, reply) => {
+            let _ = reply.send(plane.apply_checkpoint_delete_event(&event));
         }
     }
 }
@@ -2883,5 +3460,132 @@ impl ControlRepository for ControlStoreRepository {
     ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
         let event = Box::new(event.clone());
         Box::pin(self.call_ctrl(move |reply| ActorRequest::ApplyTemplateBuildEvent(event, reply)))
+    }
+
+    fn restore_checkpoint<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        let key = key.clone();
+        let node = node.clone();
+        let idempotency_key = idempotency_key.clone();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::RestoreCheckpoint(
+                key,
+                node,
+                expected_revision,
+                idempotency_key,
+                checkpoint_id,
+                reply,
+            )
+        }))
+    }
+
+    fn fork_from_checkpoint<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned().map(Box::new);
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::ForkFromCheckpoint(
+                source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override,
+                checkpoint_id,
+                reply,
+            )
+        }))
+    }
+
+    fn upsert_checkpoint<'a>(
+        &'a self,
+        record: &'a CheckpointRecord,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        let record = Box::new(record.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::UpsertCheckpoint(record, reply)))
+    }
+
+    fn get_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let sandbox = sandbox.to_owned();
+        let checkpoint_id = checkpoint_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::GetCheckpoint(tenant, sandbox, checkpoint_id, reply)
+        }))
+    }
+
+    fn list_checkpoints<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+        sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<CheckpointRecord>, ControlError>> {
+        let tenant = tenant.map(ToOwned::to_owned);
+        let sandbox = sandbox.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListCheckpoints(tenant, sandbox, reply)))
+    }
+
+    fn request_delete_checkpoint<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox: &'a str,
+        checkpoint_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
+        let tenant = tenant.to_owned();
+        let sandbox = sandbox.to_owned();
+        let checkpoint_id = checkpoint_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::RequestDeleteCheckpoint(
+                tenant,
+                sandbox,
+                checkpoint_id,
+                now_unix_ms,
+                reply,
+            )
+        }))
+    }
+
+    fn pending_checkpoint_deletes<'a>(
+        &'a self,
+        pool: &'a str,
+        max_items: usize,
+    ) -> RepoFuture<'a, Result<Vec<NodeCheckpointDeleteDispatch>, ControlError>> {
+        let pool = pool.to_owned();
+        Box::pin(
+            self.call_ctrl(move |reply| {
+                ActorRequest::PendingCheckpointDeletes(pool, max_items, reply)
+            }),
+        )
+    }
+
+    fn apply_checkpoint_delete_event<'a>(
+        &'a self,
+        event: &'a CheckpointDeleteEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        let event = Box::new(event.clone());
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::ApplyCheckpointDeleteEvent(event, reply)),
+        )
     }
 }

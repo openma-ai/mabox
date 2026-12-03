@@ -68,6 +68,27 @@ export interface AuditEventView {
   detail: string;
 }
 
+export type CheckpointStatus = "active" | "deleting";
+
+export interface CheckpointRecordView {
+  tenant: string;
+  sandbox: string;
+  checkpoint_id: string;
+  status: CheckpointStatus;
+  pool?: string;
+  node_id?: string | null;
+  storage_bytes?: number | null;
+  created_unix_ms: number;
+  deleted_unix_ms?: number | null;
+  error?: string | null;
+}
+
+export interface DeleteCheckpointResult {
+  deleted: boolean;
+  status: "deleted" | "deleting";
+  checkpoint: CheckpointRecordView;
+}
+
 export interface SandboxUsage {
   tenant: string;
   sandbox: string;
@@ -280,6 +301,8 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
 export interface ForkOptions {
   /** Optional explicit child sandbox ID; auto-generated if omitted. */
   sandboxId?: string;
+  /** Optional explicit historical checkpoint ID to fork from (defaults to handle/latest checkpoint). */
+  checkpointId?: string;
   /** Optional target worker node ID; defaults to the parent's assigned node. */
   nodeId?: string;
   /** Optional child tenant; defaults to parent tenant. */
@@ -767,6 +790,55 @@ export class MaboxClient {
     }
     return this.request<AgentTokenView>("POST", "/v1/sandboxes/agent-token", payload);
   }
+
+  /** Lists durable checkpoints for a tenant, optionally filtered to one sandbox. */
+  async listCheckpoints(options?: {
+    tenant?: string;
+    sandbox?: string;
+  }): Promise<CheckpointRecordView[]> {
+    const tenant = options?.tenant ?? this.tenant;
+    const qs = new URLSearchParams({ tenant });
+    const path = options?.sandbox
+      ? `/v1/sandboxes/${encodeURIComponent(options.sandbox)}/checkpoints?${qs.toString()}`
+      : `/v1/checkpoints?${qs.toString()}`;
+    const res = await this.request<{ checkpoints: CheckpointRecordView[] }>("GET", path);
+    return res.checkpoints;
+  }
+
+  /** Fetches one durable checkpoint record by `(sandboxId, checkpointId)`. */
+  async getCheckpoint(
+    sandboxId: string,
+    checkpointId: string,
+    options?: { tenant?: string; waitMs?: number },
+  ): Promise<CheckpointRecordView> {
+    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
+    if (options?.waitMs !== undefined && options.waitMs > 0) {
+      params.set("wait_ms", String(options.waitMs));
+    }
+    return this.request<CheckpointRecordView>(
+      "GET",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints/${encodeURIComponent(checkpointId)}?${params.toString()}`,
+    );
+  }
+
+  /**
+   * Deletes an unpinned checkpoint and triggers worker manifest removal + CAS GC reclaim.
+   * Rejects with `MaboxApiError(409)` when pinned by an active sandbox, template, or in-flight restore.
+   */
+  async deleteCheckpoint(
+    sandboxId: string,
+    checkpointId: string,
+    options?: { tenant?: string; waitMs?: number },
+  ): Promise<DeleteCheckpointResult> {
+    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
+    if (options?.waitMs !== undefined && options.waitMs > 0) {
+      params.set("wait_ms", String(options.waitMs));
+    }
+    return this.request<DeleteCheckpointResult>(
+      "DELETE",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints/${encodeURIComponent(checkpointId)}?${params.toString()}`,
+    );
+  }
 }
 
 /**
@@ -816,6 +888,7 @@ export class Checkpoint {
       source_sandbox: this.sourceSandbox,
       child_tenant: childTenant,
       child_sandbox: childId,
+      checkpoint_id: options?.checkpointId ?? this.id,
       idempotency_key: randomId("fork"),
       now_unix_ms: Date.now(),
       ...(policyOverride ? { policy_override: policyOverride } : {}),
@@ -839,6 +912,19 @@ export class Checkpoint {
       timeoutMs,
     );
     return Sandbox.fromRecord(this.#client, running);
+  }
+
+  /** Rolls back the parent sandbox to this exact checkpoint. */
+  async restore(options?: { nodeId?: string; timeoutMs?: number }): Promise<SandboxRecordView> {
+    return this.#parent.restore(this.id, options);
+  }
+
+  /** Deletes this checkpoint (fails with 409 if still pinned) and triggers GC reclaim. */
+  async delete(options?: { waitMs?: number }): Promise<DeleteCheckpointResult> {
+    return this.#client.deleteCheckpoint(this.sourceSandbox, this.id, {
+      tenant: this.tenant,
+      waitMs: options?.waitMs,
+    });
   }
 }
 
@@ -1238,6 +1324,107 @@ export class Sandbox {
     return cp;
   }
 
+  /** Lists all durable checkpoints recorded for this sandbox (newest first). */
+  async listCheckpoints(): Promise<CheckpointRecordView[]> {
+    return this.client.listCheckpoints({ tenant: this.tenant, sandbox: this.id });
+  }
+
+  /** Fetches metadata for one durable checkpoint belonging to this sandbox. */
+  async getCheckpoint(checkpointId: string): Promise<CheckpointRecordView> {
+    return this.client.getCheckpoint(this.id, checkpointId, { tenant: this.tenant });
+  }
+
+  /** Deletes one unpinned checkpoint of this sandbox and triggers CAS GC reclaim. */
+  async deleteCheckpoint(
+    checkpointId: string,
+    options?: { waitMs?: number },
+  ): Promise<DeleteCheckpointResult> {
+    return this.client.deleteCheckpoint(this.id, checkpointId, {
+      tenant: this.tenant,
+      waitMs: options?.waitMs,
+    });
+  }
+
+  /**
+   * Restores or rolls back this sandbox to a specific historical `checkpointId`
+   * (or to its latest checkpoint when omitted).
+   */
+  async restore(
+    checkpointId?: string,
+    options?: { nodeId?: string; timeoutMs?: number },
+  ): Promise<SandboxRecordView> {
+    const timeoutMs = options?.timeoutMs ?? 30_000;
+    const latest = await this.refresh();
+    const targetNode =
+      options?.nodeId ?? latest.assigned_node ?? (await this.client.selectHealthyNode());
+    const restored = await this.client.command<OperationResponseView>({
+      op: "restore",
+      tenant: this.tenant,
+      sandbox: this.id,
+      node_id: targetNode,
+      expected_revision: latest.revision,
+      idempotency_key: randomId("restore"),
+      ...(checkpointId ? { checkpoint_id: checkpointId } : {}),
+    });
+    const opResult = await this.client.waitForOperation(restored.operation_id, timeoutMs);
+    if (opResult.phase === "Failed") {
+      throw new Error(opResult.error ?? `restore failed for ${this.id}`);
+    }
+    this.#record = await this.client.waitForObservedState(
+      this.tenant,
+      this.id,
+      "Running",
+      timeoutMs,
+    );
+    return this.#record;
+  }
+
+  /**
+   * Forks a copy-on-write child sandbox from this sandbox's specified historical
+   * `checkpointId` (or from its latest committed checkpoint when omitted).
+   */
+  async fork(options?: ForkOptions): Promise<Sandbox> {
+    const childId = options?.sandboxId ?? randomId("fork");
+    const childTenant = options?.tenant ?? this.tenant;
+    const timeoutMs = options?.readyTimeoutMs ?? 30_000;
+    const parentState = await this.refresh();
+    const targetNode =
+      options?.nodeId ?? parentState.assigned_node ?? (await this.client.selectHealthyNode());
+    const policyOverride = options?.policyOverride
+      ? buildPolicyWire(options.policyOverride)
+      : undefined;
+    const forked = await this.client.command<OperationResponseView>({
+      op: "fork",
+      source_tenant: this.tenant,
+      source_sandbox: this.id,
+      child_tenant: childTenant,
+      child_sandbox: childId,
+      ...(options?.checkpointId ? { checkpoint_id: options.checkpointId } : {}),
+      idempotency_key: randomId("fork"),
+      now_unix_ms: Date.now(),
+      ...(policyOverride ? { policy_override: policyOverride } : {}),
+    });
+    const assigned = await this.client.command<OperationResponseView>({
+      op: "assign",
+      tenant: childTenant,
+      sandbox: childId,
+      node_id: targetNode,
+      expected_revision: forked.sandbox.revision,
+      idempotency_key: randomId("assign"),
+    });
+    const opResult = await this.client.waitForOperation(assigned.operation_id, timeoutMs);
+    if (opResult.phase === "Failed") {
+      throw new Error(opResult.error ?? `fork assign failed for ${childId}`);
+    }
+    const running = await this.client.waitForObservedState(
+      childTenant,
+      childId,
+      "Running",
+      timeoutMs,
+    );
+    return Sandbox.fromRecord(this.client, running);
+  }
+
   /**
    * Runs `fn` inside a time-travel sandbox transaction:
    * - Takes a lightweight incremental checkpoint before entering `fn`.
@@ -1269,12 +1456,12 @@ export class Sandbox {
         tenant: this.tenant,
         sandbox: this.id,
         node_id: targetNode,
+        checkpoint_id: savepoint.id,
         expected_revision: (await this.refresh()).revision,
         idempotency_key: randomId("tx-rollback"),
       });
       await this.client.waitForOperation(restored.operation_id, 30_000);
       this.#record = await this.client.waitForObservedState(this.tenant, this.id, "Running", 30_000);
-      void savepoint;
       throw error;
     }
   }

@@ -198,4 +198,33 @@ launch directly from `cas://<rootfs_digest>` and the template's Golden Snapshot
 while keeping runtime `policy` strictly decoupled, and `op: "fork"` accepts
 optional `policy_override`.
 
+## Snapshot & Checkpoint Management (`/v1/checkpoints`)
+
+Every successful `pause` / `snapshot` transition records a durable
+`CheckpointRecord` per `(tenant, sandbox, checkpoint_id)` across all
+`ControlRepository` backends (PostgreSQL, SQLite, LSM, and File/Memory),
+retaining full checkpoint history even after newer checkpoints are created:
+
+- `GET /v1/checkpoints[?tenant=...&sandbox=...]` lists checkpoints across a
+  tenant (or filtered to one sandbox).
+- `GET /v1/sandboxes/{sandbox}/checkpoints[?tenant=...]` lists all checkpoints
+  belonging to one sandbox, newest first.
+- `GET /v1/sandboxes/{sandbox}/checkpoints/{checkpoint_id}[?tenant=...&wait_ms=...]`
+  inspects one checkpoint (optionally long-polling when `status == "deleting"`).
+- `DELETE /v1/sandboxes/{sandbox}/checkpoints/{checkpoint_id}[?tenant=...&wait_ms=...]`
+  fails closed with `409 Conflict` if the checkpoint is still pinned by any
+  active template's `golden_snapshot`, any non-`Stopped` sandbox, or any
+  in-flight `Restore` operation. Otherwise it transitions the record to
+  `deleting`, dispatches `checkpoint_deletes` to workers on `/v1/node/poll`,
+  and returns `200 OK` (`deleted: true`) once reclaimed within `wait_ms` (or
+  `202 Accepted` while deletion completes asynchronously).
+- `POST /v1/checkpoints/event` receives authenticated worker deletion + GC
+  reports, removes the `deleting` catalog entry, appends a `checkpoint.deleted`
+  audit event, and wakes `?wait_ms=` waiters.
+
+Both `POST /v1/command` `op: "restore"` and `op: "fork"` accept an optional
+`"checkpoint_id"` field to roll back in place or branch from any retained
+historical `active` checkpoint (rather than only the sandbox's latest pointer).
+
+
 

@@ -530,6 +530,41 @@ impl ContainerRuntime {
             .join(format!("{checkpoint_id}.json")))
     }
 
+    /// Removes a persisted container checkpoint metadata file and best-effort
+    /// deletes its committed image tag from the container engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] when path validation fails or removing
+    /// the metadata file encounters a fatal I/O error.
+    pub fn remove_checkpoint(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), ContainerRuntimeError> {
+        let checkpoint_path = self.checkpoint_path(source_sandbox, checkpoint_id)?;
+        let image_tag = fs::read(&checkpoint_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<PersistedContainerCheckpoint>(&raw).ok())
+            .map_or_else(
+                || checkpoint_image_tag(source_sandbox, checkpoint_id),
+                |meta| meta.image_tag,
+            );
+        match fs::remove_file(&checkpoint_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ContainerRuntimeError::Io(error)),
+        }
+        let mut rmi = Command::new(&self.config.engine_bin);
+        rmi.arg("rmi").arg("-f").arg(&image_tag);
+        let _ = rmi
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        Ok(())
+    }
+
     fn resolve_image(
         &self,
         image_ref: &str,

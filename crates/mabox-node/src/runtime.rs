@@ -664,6 +664,42 @@ impl ManagedRuntime {
         }
     }
 
+    /// Removes one durable checkpoint from the active backend and runs an
+    /// immediate best-effort GC pass to reclaim unreferenced CAS blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] when removing the checkpoint or running
+    /// storage GC fails.
+    pub fn remove_checkpoint(
+        &mut self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<GcReport>, ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .remove_checkpoint(source_sandbox, checkpoint_id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .remove_checkpoint(source_sandbox, checkpoint_id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::LinuxNamespace(runtime) => runtime
+                .remove_checkpoint(source_sandbox, checkpoint_id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            Self::Wsl(runtime) => runtime
+                .remove_checkpoint(source_sandbox, checkpoint_id)
+                .map_err(ManagedRuntimeError::Wsl),
+            Self::Container(runtime) => runtime
+                .remove_checkpoint(source_sandbox, checkpoint_id)
+                .map(|()| None)
+                .map_err(ManagedRuntimeError::Container),
+            Self::InMemory(runtime) => {
+                runtime.remove_checkpoint(source_sandbox, checkpoint_id);
+                Ok(None)
+            }
+        }
+    }
+
     /// Returns the container name for `id` when running on [`ContainerRuntime`].
     #[must_use]
     pub fn container_name(&self, id: &SandboxId) -> Option<String> {

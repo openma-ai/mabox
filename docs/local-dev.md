@@ -101,10 +101,14 @@ mabox cp ./notes.txt dev-agent:/tmp/notes.txt
 mabox shell dev-agent --cwd /repo
 mabox port-forward dev-agent 8080:3000
 
-# Pause -> Checkpoint -> Fork -> Resume -> Destroy
+# Pause -> Checkpoint -> Fork -> Rollback -> Snapshot GC -> Destroy
 mabox pause dev-agent --checkpoint cp-1
-mabox fork dev-agent --id dev-agent-branch
 mabox resume dev-agent
+mabox pause dev-agent --checkpoint cp-2
+mabox snapshot ls dev-agent
+mabox fork dev-agent --checkpoint cp-1 --id dev-agent-branch
+mabox restore dev-agent --checkpoint cp-1
+mabox snapshot rm dev-agent cp-2
 mabox rm dev-agent-branch
 mabox rm dev-agent
 ```

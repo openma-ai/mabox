@@ -70,6 +70,7 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 async function startMockControlServer() {
   const sandboxes = new Map<string, MockSandbox>();
   const templates = new Map<string, Record<string, unknown>>();
+  const checkpoints = new Map<string, Record<string, unknown>>();
   const ops = new Map<string, { phase: string; error: string | null }>();
   const execOps = new Map<string, MockExecOp>();
   const virtualFs = new Map<string, Buffer>();
@@ -180,6 +181,66 @@ async function startMockControlServer() {
         templates.delete(`${String(found.tenant)}/${String(found.template_id)}`);
         sendJson(res, 200, found);
         return;
+      }
+    }
+
+    if (method === "GET" && pathname === "/v1/checkpoints") {
+      const tenant = urlObj.searchParams.get("tenant");
+      const sandboxFilter = urlObj.searchParams.get("sandbox");
+      const list = [...checkpoints.values()].filter(
+        (cp) => (!tenant || cp.tenant === tenant) && (!sandboxFilter || cp.sandbox === sandboxFilter),
+      );
+      sendJson(res, 200, { checkpoints: list });
+      return;
+    }
+
+    if (pathname.startsWith("/v1/sandboxes/") && pathname.includes("/checkpoints")) {
+      const rest = pathname.slice("/v1/sandboxes/".length);
+      const splitIdx = rest.indexOf("/checkpoints");
+      const sandboxId = decodeURIComponent(rest.slice(0, splitIdx));
+      const tail = rest.slice(splitIdx + "/checkpoints".length);
+      const tenant = urlObj.searchParams.get("tenant") ?? "default";
+      if (method === "GET" && (tail === "" || tail === "/")) {
+        const list = [...checkpoints.values()].filter(
+          (cp) => cp.tenant === tenant && cp.sandbox === sandboxId,
+        );
+        sendJson(res, 200, { checkpoints: list });
+        return;
+      }
+      if (tail.startsWith("/") && tail.length > 1) {
+        const cpId = decodeURIComponent(tail.slice(1));
+        const cpKey = `${tenant}/${sandboxId}/${cpId}`;
+        const existing = checkpoints.get(cpKey);
+        if (!existing) {
+          sendJson(res, 404, { error: "checkpoint not found" });
+          return;
+        }
+        if (method === "GET") {
+          sendJson(res, 200, existing);
+          return;
+        }
+        if (method === "DELETE") {
+          const pinnedBy = [...sandboxes.values()].find(
+            (s) =>
+              s.tenant === tenant &&
+              s.observed !== "Stopped" &&
+              s.checkpoint?.source_sandbox === sandboxId &&
+              s.checkpoint?.checkpoint_id === cpId,
+          );
+          if (pinnedBy) {
+            sendJson(res, 409, {
+              error: `checkpoint ${sandboxId}:${cpId} is pinned by active sandbox ${pinnedBy.sandbox}`,
+            });
+            return;
+          }
+          checkpoints.delete(cpKey);
+          sendJson(res, 200, {
+            deleted: true,
+            status: "deleted",
+            checkpoint: { ...existing, status: "deleting", deleted_unix_ms: Date.now() },
+          });
+          return;
+        }
       }
     }
 
@@ -615,11 +676,24 @@ async function startMockControlServer() {
       } else if (op === "pause") {
         sb.desired = "Paused";
         sb.observed = "Paused";
-        sb.checkpoint = { source_sandbox: sandbox, checkpoint_id: String(body.checkpoint_id) };
+        const cpId = String(body.checkpoint_id);
+        sb.checkpoint = { source_sandbox: sandbox, checkpoint_id: cpId };
         sb.revision += 1;
+        checkpoints.set(`${tenant}/${sandbox}/${cpId}`, {
+          tenant,
+          sandbox,
+          checkpoint_id: cpId,
+          status: "active",
+          node_id: sb.assigned_node,
+          storage_bytes: 4096,
+          created_unix_ms: Date.now(),
+        });
       } else if (op === "resume" || op === "restore") {
         sb.desired = "Running";
         sb.observed = "Running";
+        if (op === "restore" && typeof body.checkpoint_id === "string") {
+          sb.checkpoint = { source_sandbox: sandbox, checkpoint_id: body.checkpoint_id };
+        }
         sb.revision += 1;
       } else if (op === "destroy") {
         sb.desired = "Stopped";
@@ -632,6 +706,10 @@ async function startMockControlServer() {
       } else if (op === "fork") {
         const childTenant = String(body.child_tenant ?? tenant);
         const childSandbox = String(body.child_sandbox);
+        const requestedCp =
+          typeof body.checkpoint_id === "string"
+            ? { source_sandbox: sandbox, checkpoint_id: body.checkpoint_id }
+            : sb.checkpoint;
         const child: MockSandbox = {
           ...structuredClone(sb),
           tenant: childTenant,
@@ -639,6 +717,7 @@ async function startMockControlServer() {
           observed: "Paused",
           desired: "Paused",
           assigned_node: null,
+          checkpoint: requestedCp,
           revision: 1,
           ...(body.policy_override
             ? { policy: structuredClone(body.policy_override as Record<string, unknown>) }
@@ -1174,6 +1253,62 @@ test("Template builder, CRUD, Sandbox.create({ template }) isolation, and fork p
       tenant: "acme",
     });
     assert.equal(afterDelete.length, 0);
+  } finally {
+    await mock.close();
+  }
+});
+
+test("Issue #6 snapshot management API: list, historical fork/restore by checkpoint_id, pin 409, and delete", async () => {
+  const mock = await startMockControlServer();
+  try {
+    await using sb = await Sandbox.create({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+      sandboxId: "sb-snap",
+    });
+
+    const cp1 = await sb.checkpoint("cp-1");
+    const cp2 = await sb.checkpoint("cp-2");
+
+    const listed = await sb.listCheckpoints();
+    assert.deepEqual(
+      listed.map((c) => c.checkpoint_id).sort(),
+      ["cp-1", "cp-2"],
+    );
+    const fetched = await sb.getCheckpoint("cp-1");
+    assert.equal(fetched.status, "active");
+    assert.equal(fetched.sandbox, "sb-snap");
+
+    // Forking the older cp1 handle must send `checkpoint_id: "cp-1"` explicitly!
+    await using child = await cp1.fork({ sandboxId: "sb-snap-fork-cp1" });
+    assert.equal(child.record.checkpoint?.checkpoint_id, "cp-1");
+
+    // Active child pins cp-1, active parent pins cp-2 -> both must reject DELETE with 409!
+    await assert.rejects(
+      cp1.delete({ waitMs: 1000 }),
+      (err: unknown) => err instanceof Error && err.message.includes("409"),
+    );
+    await assert.rejects(
+      cp2.delete({ waitMs: 1000 }),
+      (err: unknown) => err instanceof Error && err.message.includes("409"),
+    );
+
+    // Destroy child so cp-1 is unpinned while parent moves back to cp-1 via explicit restore!
+    await child.destroy();
+    const rolledBack = await sb.restore("cp-1");
+    assert.equal(rolledBack.checkpoint?.checkpoint_id, "cp-1");
+
+    // Now cp-2 is no longer pinned -> deleting cp-2 succeeds cleanly!
+    const deleted = await sb.deleteCheckpoint("cp-2", { waitMs: 1000 });
+    assert.equal(deleted.deleted, true);
+    assert.equal(deleted.status, "deleted");
+
+    const remaining = await sb.listCheckpoints();
+    assert.deepEqual(
+      remaining.map((c) => c.checkpoint_id),
+      ["cp-1"],
+    );
   } finally {
     await mock.close();
   }

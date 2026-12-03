@@ -23,17 +23,18 @@ use tokio_postgres::{Config, IsolationLevel, Row};
 
 use crate::normalized_ops;
 use crate::{
-    AuditEvent, CheckpointRef, ControlError, ControlState, ControlStore, CreateRequest,
-    DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
-    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeApplyRequest,
-    NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
-    NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch,
-    OperationKind, OperationPhase, OperationRef, PersistedExecRequest, PersistedExecResult,
-    PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec,
-    PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey,
-    SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
-    TemplateBuildEvent, TemplateRecord, apply_template_build_event, build_postgres_tls,
-    normalize_pool_id, unix_now_ms, validate_template_id,
+    AuditEvent, CheckpointDeleteEvent, CheckpointRecord, CheckpointRef, CheckpointStatus,
+    ControlError, ControlState, ControlStore, CreateRequest, DEFRAG_MIGRATION_PLANNED_ACTION,
+    DefragConfig, DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest,
+    IdempotencyKey, LeaseRecord, NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand,
+    NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult,
+    NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch, OperationKind,
+    OperationPhase, OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency,
+    PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats,
+    RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy,
+    SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent,
+    TemplateRecord, apply_template_build_event, build_postgres_tls, normalize_pool_id, unix_now_ms,
+    validate_checkpoint_id, validate_template_id,
 };
 
 const DEFAULT_MAX_POOL_CONNECTIONS: usize = 32;
@@ -184,7 +185,19 @@ CREATE TABLE IF NOT EXISTS mabox_templates (\
     PRIMARY KEY (tenant_id, template_id)\
 );\
 CREATE INDEX IF NOT EXISTS idx_mabox_templates_pool_status \
-    ON mabox_templates (pool, status);";
+    ON mabox_templates (pool, status);\
+CREATE TABLE IF NOT EXISTS mabox_checkpoints (\
+    tenant_id TEXT NOT NULL,\
+    sandbox_id TEXT NOT NULL,\
+    checkpoint_id TEXT NOT NULL,\
+    status TEXT NOT NULL DEFAULT 'active',\
+    pool TEXT NOT NULL DEFAULT 'default',\
+    created_unix_ms BIGINT NOT NULL,\
+    payload JSONB COMPRESSION lz4 NOT NULL,\
+    PRIMARY KEY (tenant_id, sandbox_id, checkpoint_id)\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_checkpoints_pool_status \
+    ON mabox_checkpoints (pool, status);";
 
 /// Registered pool-local `mabox-edge-proxy` instance stored in `mabox_edges`
 /// (or in-memory lock-free registry on non-PostgreSQL backends).
@@ -935,9 +948,65 @@ impl NormalizedPostgresStore {
         expected_revision: u64,
         idempotency_key: &IdempotencyKey,
     ) -> Result<NodeCommand, ControlError> {
-        let client = self.get_client().await?;
-        normalized_ops::op_assign_node(&client, key, node, expected_revision, idempotency_key, true)
+        self.restore_checkpoint_async(key, node, expected_revision, idempotency_key, None)
             .await
+    }
+
+    /// Async lock-free `restore_checkpoint` targeting either latest (`None`) or
+    /// a specific historical `checkpoint_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when checkpoint is missing/deleting or assignment fails.
+    pub async fn restore_checkpoint_async(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        checkpoint_id: Option<&str>,
+    ) -> Result<NodeCommand, ControlError> {
+        if let Some(cp_id) = checkpoint_id {
+            validate_checkpoint_id(cp_id)?;
+        }
+        let client = self.get_client().await?;
+        let idem_stmt = client
+            .prepare_cached(
+                "SELECT 1 FROM mabox_idempotency_keys WHERE tenant_id = $1 AND idempotency_key = $2",
+            )
+            .await
+            .map_err(backend_err)?;
+        let is_replay = client
+            .query_opt(&idem_stmt, &[&key.tenant, &idempotency_key.0])
+            .await
+            .map_err(backend_err)?
+            .is_some();
+        let override_cp = if is_replay {
+            None
+        } else {
+            let sb = self
+                .get_sandbox_async(key)
+                .await?
+                .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            let resolved = normalized_ops::resolve_pg_checkpoint(
+                &client,
+                key,
+                sb.checkpoint.as_ref(),
+                checkpoint_id,
+            )
+            .await?;
+            checkpoint_id.map(|_| resolved)
+        };
+        normalized_ops::op_assign_node_with_checkpoint(
+            &client,
+            key,
+            node,
+            expected_revision,
+            idempotency_key,
+            true,
+            override_cp.as_ref(),
+        )
+        .await
     }
 
     /// Async lock-free `apply_node_event`.
@@ -1508,14 +1577,42 @@ impl NormalizedPostgresStore {
         now_unix_ms: u64,
         policy_override: Option<&SandboxPolicy>,
     ) -> Result<OperationRef, ControlError> {
+        self.fork_from_checkpoint_async(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            None,
+        )
+        .await
+    }
+
+    /// Async lock-free `fork_from_checkpoint` with optional explicit `checkpoint_id`
+    /// and `policy_override`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing/deleting checkpoint, conflict, invalid
+    /// policy override, or PostgreSQL error.
+    pub async fn fork_from_checkpoint_async(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&SandboxPolicy>,
+        checkpoint_id: Option<&str>,
+    ) -> Result<OperationRef, ControlError> {
         let client = self.get_client().await?;
-        normalized_ops::op_fork_with_policy(
+        normalized_ops::op_fork_from_checkpoint(
             &client,
             source,
             child,
             idempotency_key,
             now_unix_ms,
             policy_override,
+            checkpoint_id,
         )
         .await
     }
@@ -1956,6 +2053,361 @@ impl NormalizedPostgresStore {
             self.upsert_template_async(&record).await
         } else {
             Ok(record)
+        }
+    }
+
+    /// Upserts a durable checkpoint record into `mabox_checkpoints`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or PostgreSQL error.
+    pub async fn upsert_checkpoint_async(
+        &self,
+        record: &CheckpointRecord,
+    ) -> Result<CheckpointRecord, ControlError> {
+        validate_checkpoint_id(&record.checkpoint_id)?;
+        let client = self.get_client().await?;
+        let created_i64 = u64_to_i64(record.created_unix_ms, "checkpoint.created_unix_ms")?;
+        let pool = normalize_pool_id(&record.pool);
+        let stmt = client
+            .prepare_cached(
+                "INSERT INTO mabox_checkpoints \
+                 (tenant_id, sandbox_id, checkpoint_id, status, pool, created_unix_ms, payload) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 ON CONFLICT (tenant_id, sandbox_id, checkpoint_id) DO UPDATE SET \
+                     status = EXCLUDED.status, \
+                     pool = EXCLUDED.pool, \
+                     created_unix_ms = LEAST(mabox_checkpoints.created_unix_ms, EXCLUDED.created_unix_ms), \
+                     payload = jsonb_set(\
+                         EXCLUDED.payload, \
+                         '{created_unix_ms}', \
+                         to_jsonb(LEAST(mabox_checkpoints.created_unix_ms, EXCLUDED.created_unix_ms))\
+                     ) \
+                 RETURNING payload",
+            )
+            .await
+            .map_err(backend_err)?;
+        let row = client
+            .query_one(
+                &stmt,
+                &[
+                    &record.tenant,
+                    &record.sandbox,
+                    &record.checkpoint_id,
+                    &record.status.as_str(),
+                    &pool,
+                    &created_i64,
+                    &Json(record),
+                ],
+            )
+            .await
+            .map_err(backend_err)?;
+        let payload: Json<CheckpointRecord> = row.try_get(0).map_err(backend_err)?;
+        Ok(payload.0)
+    }
+
+    /// Fetches one checkpoint record by `(tenant, sandbox, checkpoint_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on PostgreSQL error.
+    pub async fn get_checkpoint_async(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT payload FROM mabox_checkpoints \
+                 WHERE tenant_id = $1 AND sandbox_id = $2 AND checkpoint_id = $3",
+            )
+            .await
+            .map_err(backend_err)?;
+        let row = client
+            .query_opt(&stmt, &[&tenant, &sandbox, &checkpoint_id])
+            .await
+            .map_err(backend_err)?;
+        match row {
+            Some(row) => {
+                let payload: Json<CheckpointRecord> = row.try_get(0).map_err(backend_err)?;
+                Ok(Some(payload.0))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists checkpoint records filtered by optional `tenant` and `sandbox`, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on PostgreSQL error.
+    pub async fn list_checkpoints_async(
+        &self,
+        tenant: Option<&str>,
+        sandbox: Option<&str>,
+    ) -> Result<Vec<CheckpointRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let rows = match (tenant, sandbox) {
+            (Some(t), Some(s)) => {
+                let stmt = client
+                    .prepare_cached(
+                        "SELECT payload FROM mabox_checkpoints \
+                         WHERE tenant_id = $1 AND sandbox_id = $2 \
+                         ORDER BY created_unix_ms DESC, checkpoint_id ASC",
+                    )
+                    .await
+                    .map_err(backend_err)?;
+                client.query(&stmt, &[&t, &s]).await.map_err(backend_err)?
+            }
+            (Some(t), None) => {
+                let stmt = client
+                    .prepare_cached(
+                        "SELECT payload FROM mabox_checkpoints \
+                         WHERE tenant_id = $1 \
+                         ORDER BY created_unix_ms DESC, checkpoint_id ASC",
+                    )
+                    .await
+                    .map_err(backend_err)?;
+                client.query(&stmt, &[&t]).await.map_err(backend_err)?
+            }
+            (None, Some(s)) => {
+                let stmt = client
+                    .prepare_cached(
+                        "SELECT payload FROM mabox_checkpoints \
+                         WHERE sandbox_id = $1 \
+                         ORDER BY created_unix_ms DESC, checkpoint_id ASC",
+                    )
+                    .await
+                    .map_err(backend_err)?;
+                client.query(&stmt, &[&s]).await.map_err(backend_err)?
+            }
+            (None, None) => {
+                let stmt = client
+                    .prepare_cached(
+                        "SELECT payload FROM mabox_checkpoints \
+                         ORDER BY created_unix_ms DESC, checkpoint_id ASC",
+                    )
+                    .await
+                    .map_err(backend_err)?;
+                client.query(&stmt, &[]).await.map_err(backend_err)?
+            }
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let payload: Json<CheckpointRecord> = row.try_get(0).map_err(backend_err)?;
+            out.push(payload.0);
+        }
+        Ok(out)
+    }
+
+    /// Marks a checkpoint `deleting` after fail-closed pin safety checks against
+    /// active templates, non-`Stopped` sandboxes, and in-flight restore ops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`], [`ControlError::MissingCheckpoint`],
+    /// [`ControlError::InvalidNodeState`] (pinned), or [`ControlError::Store`].
+    #[allow(clippy::too_many_lines)]
+    pub async fn request_delete_checkpoint_async(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        checkpoint_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<CheckpointRecord, ControlError> {
+        validate_checkpoint_id(checkpoint_id)?;
+        let client = self.get_client().await?;
+        let tmpl_pin = client
+            .prepare_cached(
+                "SELECT template_id FROM mabox_templates \
+                 WHERE status <> 'deleting' \
+                   AND payload->'golden_snapshot'->>'source_sandbox' = $1 \
+                   AND payload->'golden_snapshot'->>'checkpoint_id' = $2 \
+                 LIMIT 1",
+            )
+            .await
+            .map_err(backend_err)?;
+        if let Some(row) = client
+            .query_opt(&tmpl_pin, &[&sandbox, &checkpoint_id])
+            .await
+            .map_err(backend_err)?
+        {
+            let tmpl_id: String = row.try_get(0).map_err(backend_err)?;
+            return Err(ControlError::InvalidNodeState(format!(
+                "checkpoint {sandbox}/{checkpoint_id} is pinned by template {tmpl_id}"
+            )));
+        }
+
+        let sb_pin = client
+            .prepare_cached(
+                "SELECT sandbox_id FROM mabox_sandboxes \
+                 WHERE observed <> 'Stopped' \
+                   AND (\
+                     (checkpoint->>'source_sandbox' = $1 AND checkpoint->>'checkpoint_id' = $2) \
+                     OR (policy->'template_snapshot'->>'source_sandbox' = $1 \
+                         AND policy->'template_snapshot'->>'checkpoint_id' = $2)\
+                   ) \
+                 LIMIT 1",
+            )
+            .await
+            .map_err(backend_err)?;
+        if let Some(row) = client
+            .query_opt(&sb_pin, &[&sandbox, &checkpoint_id])
+            .await
+            .map_err(backend_err)?
+        {
+            let sb_id: String = row.try_get(0).map_err(backend_err)?;
+            return Err(ControlError::InvalidNodeState(format!(
+                "checkpoint {sandbox}/{checkpoint_id} is pinned by active sandbox {sb_id}"
+            )));
+        }
+
+        let op_pin = client
+            .prepare_cached(
+                "SELECT operation_id FROM mabox_operations \
+                 WHERE phase IN ('Pending', 'Running') \
+                   AND command->'Restore'->'checkpoint'->>'source_sandbox' = $1 \
+                   AND command->'Restore'->'checkpoint'->>'checkpoint_id' = $2 \
+                 LIMIT 1",
+            )
+            .await
+            .map_err(backend_err)?;
+        if let Some(row) = client
+            .query_opt(&op_pin, &[&sandbox, &checkpoint_id])
+            .await
+            .map_err(backend_err)?
+        {
+            let op_id: String = row.try_get(0).map_err(backend_err)?;
+            return Err(ControlError::InvalidNodeState(format!(
+                "checkpoint {sandbox}/{checkpoint_id} is referenced by in-flight restore operation {op_id}"
+            )));
+        }
+
+        let Some(mut record) = self
+            .get_checkpoint_async(tenant, sandbox, checkpoint_id)
+            .await?
+        else {
+            return Err(mabox_core::SandboxId::new(sandbox.to_owned())
+                .ok()
+                .and_then(|sb_id| SandboxKey::new(tenant, sb_id).ok())
+                .map_or_else(
+                    || {
+                        ControlError::InvalidSpec(format!(
+                            "checkpoint {tenant}/{sandbox}/{checkpoint_id} not found"
+                        ))
+                    },
+                    ControlError::MissingCheckpoint,
+                ));
+        };
+        record.status = CheckpointStatus::Deleting;
+        record.deleted_unix_ms = Some(now_unix_ms);
+        record.error = None;
+        self.upsert_checkpoint_async(&record).await
+    }
+
+    /// Lists up to `max_items` pending `deleting` checkpoints for `pool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on PostgreSQL error.
+    pub async fn pending_checkpoint_deletes_async(
+        &self,
+        pool: &str,
+        max_items: usize,
+    ) -> Result<Vec<NodeCheckpointDeleteDispatch>, ControlError> {
+        if max_items == 0 {
+            return Ok(Vec::new());
+        }
+        let target_pool = normalize_pool_id(pool);
+        let limit = i64::try_from(max_items).unwrap_or(64);
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT tenant_id, sandbox_id, checkpoint_id, pool FROM mabox_checkpoints \
+                 WHERE status = 'deleting' AND pool = $1 \
+                 ORDER BY created_unix_ms ASC \
+                 LIMIT $2",
+            )
+            .await
+            .map_err(backend_err)?;
+        let rows = client
+            .query(&stmt, &[&target_pool, &limit])
+            .await
+            .map_err(backend_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(NodeCheckpointDeleteDispatch {
+                tenant: row.try_get(0).map_err(backend_err)?,
+                source_sandbox: row.try_get(1).map_err(backend_err)?,
+                checkpoint_id: row.try_get(2).map_err(backend_err)?,
+                pool: row.try_get(3).map_err(backend_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Commits a worker [`CheckpointDeleteEvent`] onto `mabox_checkpoints`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on PostgreSQL error.
+    pub async fn apply_checkpoint_delete_event_async(
+        &self,
+        event: &CheckpointDeleteEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        let client = self.get_client().await?;
+        if event.deleted {
+            let del_stmt = client
+                .prepare_cached(
+                    "DELETE FROM mabox_checkpoints \
+                     WHERE tenant_id = $1 AND sandbox_id = $2 AND checkpoint_id = $3 \
+                     RETURNING payload",
+                )
+                .await
+                .map_err(backend_err)?;
+            let Some(row) = client
+                .query_opt(
+                    &del_stmt,
+                    &[&event.tenant, &event.source_sandbox, &event.checkpoint_id],
+                )
+                .await
+                .map_err(backend_err)?
+            else {
+                return Ok(None);
+            };
+            let mut removed: CheckpointRecord = row
+                .try_get::<_, Json<CheckpointRecord>>(0)
+                .map_err(backend_err)?
+                .0;
+            removed.deleted_unix_ms = Some(event.at_unix_ms);
+            removed.error = None;
+            let details = json!({
+                "checkpoint_id": event.checkpoint_id,
+                "gc_deleted_blobs": event.gc_deleted_blobs,
+            });
+            let _ = self
+                .record_audit_async(
+                    &event.tenant,
+                    &event.source_sandbox,
+                    "checkpoint.deleted",
+                    &event.node_id,
+                    event.at_unix_ms,
+                    None,
+                    &details,
+                )
+                .await?;
+            Ok(Some(removed))
+        } else {
+            let Some(mut rec) = self
+                .get_checkpoint_async(&event.tenant, &event.source_sandbox, &event.checkpoint_id)
+                .await?
+            else {
+                return Ok(None);
+            };
+            rec.error.clone_from(&event.error);
+            Ok(Some(self.upsert_checkpoint_async(&rec).await?))
         }
     }
 
@@ -2644,6 +3096,16 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     )
     .await?;
 
+    let checkpoints = query_all(
+        tx,
+        "SELECT payload FROM mabox_checkpoints ORDER BY created_unix_ms DESC, checkpoint_id ASC",
+        |row| {
+            let payload: Json<CheckpointRecord> = row.try_get(0).map_err(backend_err)?;
+            Ok(payload.0)
+        },
+    )
+    .await?;
+
     Ok(ControlState {
         version,
         store_revision: meta_rev.max(rev_seq),
@@ -2656,6 +3118,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         audit_events,
         autoscaler,
         templates,
+        checkpoints,
         next_sequence: meta_seq.max(ctrl_seq),
     })
 }

@@ -29,15 +29,16 @@ use crate::autoscaler::{
     CloudWorkerInstance, GceWorkerConfig, GceWorkerDriver, ScaleUpRole,
 };
 use crate::{
-    ControlError, ControlRepository, ControlStoreRepository, CreateRequest, DefragConfig,
-    DefragExecutionReport, DesiredState, ExecRequest, FileStore, GoldenSnapshotRef, IdempotencyKey,
-    LsmStore, METERING_TELEMETRY_ACTION, NetworkPolicy, NodeCommandKind, NodeEvent, NodeExecResult,
+    CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, ControlError, ControlRepository,
+    ControlStoreRepository, CreateRequest, DefragConfig, DefragExecutionReport, DesiredState,
+    ExecRequest, FileStore, GoldenSnapshotRef, IdempotencyKey, LsmStore, METERING_TELEMETRY_ACTION,
+    NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult,
     NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch, NormalizedPostgresStore,
     OperationKind, OperationLookup, OperationPhase, PersistedEdge, PostgresStore, ProfileCatalog,
     RebalanceConfig, RebalanceExecutionReport, RuntimeProfile, SandboxKey, SandboxPolicy,
     SandboxStateWire, SchedulerStrategy, SqliteStore, TemplateBuildEvent, TemplateOciMetadata,
     TemplateRecord, TemplateSpec, TemplateStatus, is_default_pool_id, normalize_pool_id,
-    validate_template_id,
+    validate_checkpoint_id, validate_template_id,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -83,6 +84,28 @@ struct PollView<'a> {
     edge_tunnel_addrs: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     template_builds: Vec<NodeTemplateBuildDispatch>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
+}
+
+#[derive(Serialize)]
+struct CheckpointsView {
+    checkpoints: Vec<CheckpointRecord>,
+}
+
+#[derive(Serialize)]
+struct CheckpointDeleteResponse {
+    deleted: bool,
+    status: &'static str,
+    checkpoint: CheckpointRecord,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckpointDeleteEventEnvelope {
+    #[serde(flatten)]
+    event: CheckpointDeleteEvent,
+    #[serde(default)]
+    registration_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -401,6 +424,8 @@ enum CommandRequest {
         node_id: String,
         expected_revision: u64,
         idempotency_key: String,
+        #[serde(default)]
+        checkpoint_id: Option<String>,
     },
     Resume {
         tenant: String,
@@ -430,6 +455,8 @@ enum CommandRequest {
         now_unix_ms: u64,
         #[serde(default)]
         policy_override: Option<Box<SandboxPolicy>>,
+        #[serde(default)]
+        checkpoint_id: Option<String>,
     },
     Get {
         tenant: String,
@@ -855,6 +882,7 @@ struct ServerRuntime {
     node_notifiers: LockFreeMap<String, Arc<Notify>>,
     op_notifiers: LockFreeMap<String, Arc<Notify>>,
     template_notifiers: LockFreeMap<(String, String), Arc<Notify>>,
+    checkpoint_notifiers: LockFreeMap<(String, String, String), Arc<Notify>>,
     edges: LockFreeMap<String, PersistedEdge>,
 }
 
@@ -922,6 +950,34 @@ impl ServerRuntime {
             .pin()
             .get(&(tenant.to_owned(), template_id.to_owned()))
         {
+            notify.notify_waiters();
+        }
+    }
+
+    fn checkpoint_notifier(&self, tenant: &str, sandbox: &str, checkpoint_id: &str) -> Arc<Notify> {
+        let key = (
+            tenant.to_owned(),
+            sandbox.to_owned(),
+            checkpoint_id.to_owned(),
+        );
+        let guard = self.checkpoint_notifiers.pin();
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+        let fresh = Arc::new(Notify::new());
+        match guard.try_insert(key, Arc::clone(&fresh)) {
+            Ok(_) => fresh,
+            Err(occupied) => Arc::clone(occupied.current),
+        }
+    }
+
+    fn notify_checkpoint(&self, tenant: &str, sandbox: &str, checkpoint_id: &str) {
+        let key = (
+            tenant.to_owned(),
+            sandbox.to_owned(),
+            checkpoint_id.to_owned(),
+        );
+        if let Some(notify) = self.checkpoint_notifiers.pin().remove(&key) {
             notify.notify_waiters();
         }
     }
@@ -1585,6 +1641,29 @@ impl ControlServer {
         ),
         ControlError,
     > {
+        let (commands, execs, builds, _deletes) = self.poll_node_all_typed(req).await?;
+        Ok((commands, execs, builds))
+    }
+
+    /// Executes a typed in-process node poll returning pending lifecycle
+    /// commands, guest exec dispatches, claimed template builds, and pending
+    /// checkpoint deletions for GC reclaim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the node id is invalid or persistence fails.
+    pub async fn poll_node_all_typed(
+        &self,
+        req: TypedNodePoll,
+    ) -> Result<
+        (
+            Vec<crate::NodeDispatch>,
+            Vec<crate::NodeExecDispatch>,
+            Vec<NodeTemplateBuildDispatch>,
+            Vec<NodeCheckpointDeleteDispatch>,
+        ),
+        ControlError,
+    > {
         let poll = NodePollRequest {
             node_id: req.node_id,
             capacity_cpu: req.capacity_cpu,
@@ -1601,6 +1680,22 @@ impl ControlServer {
             active_ingress_sandboxes: req.active_ingress_sandboxes,
         };
         poll_repository_async(self.repo.as_ref(), &self.config, &self.runtime, poll).await
+    }
+
+    /// Commits a worker [`CheckpointDeleteEvent`] directly in-process and wakes
+    /// any `?wait_ms=` waiters on `/v1/sandboxes/{sandbox}/checkpoints/{id}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if persistence fails.
+    pub async fn apply_checkpoint_delete_event_typed(
+        &self,
+        event: &CheckpointDeleteEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        let updated = self.repo.apply_checkpoint_delete_event(event).await?;
+        self.runtime
+            .notify_checkpoint(&event.tenant, &event.source_sandbox, &event.checkpoint_id);
+        Ok(updated)
     }
 
     /// Commits a worker [`TemplateBuildEvent`] directly in-process and wakes
@@ -2123,6 +2218,59 @@ impl ControlServer {
                 };
             }
         }
+        if method == "GET" && route_path == "/v1/checkpoints" {
+            let tenant = parse_query_string(query, "tenant");
+            let sandbox = parse_query_string(query, "sandbox");
+            return match self
+                .repo
+                .list_checkpoints(tenant.as_deref(), sandbox.as_deref())
+                .await
+            {
+                Ok(checkpoints) => HttpResponse::json(200, CheckpointsView { checkpoints }),
+                Err(error) => error_response(error),
+            };
+        }
+        if method == "POST" && route_path == "/v1/checkpoints/event" {
+            return self.handle_checkpoint_delete_event_async(body).await;
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
+            && let Some((sandbox_id, tail)) = rest.split_once("/checkpoints")
+            && !sandbox_id.is_empty()
+            && !sandbox_id.contains('/')
+        {
+            let tenant =
+                parse_query_string(query, "tenant").unwrap_or_else(|| "default".to_owned());
+            if tail.is_empty() && method == "GET" {
+                return self
+                    .handle_list_sandbox_checkpoints_async(&tenant, sandbox_id)
+                    .await;
+            }
+            if let Some(checkpoint_id) = tail.strip_prefix('/')
+                && !checkpoint_id.is_empty()
+                && !checkpoint_id.contains('/')
+            {
+                if method == "GET" {
+                    return self
+                        .handle_get_checkpoint_async(
+                            &tenant,
+                            sandbox_id,
+                            checkpoint_id,
+                            parse_wait_ms(query),
+                        )
+                        .await;
+                }
+                if method == "DELETE" {
+                    return self
+                        .handle_delete_checkpoint_async(
+                            &tenant,
+                            sandbox_id,
+                            checkpoint_id,
+                            parse_wait_ms(query),
+                        )
+                        .await;
+                }
+            }
+        }
         if method == "POST" && route_path == "/v1/exec" {
             return match serde_json::from_slice::<ExecRequestBody>(body) {
                 Ok(req) => {
@@ -2448,6 +2596,236 @@ impl ControlServer {
                 self.runtime
                     .notify_template(&updated.tenant, &updated.template_id);
                 HttpResponse::json(200, &updated)
+            }
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_list_sandbox_checkpoints_async(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+    ) -> HttpResponse {
+        match self
+            .repo
+            .list_checkpoints(Some(tenant), Some(sandbox_id))
+            .await
+        {
+            Ok(checkpoints) => HttpResponse::json(200, CheckpointsView { checkpoints }),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_get_checkpoint_async(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        wait_ms: u64,
+    ) -> HttpResponse {
+        if let Err(error) = validate_checkpoint_id(checkpoint_id) {
+            return error_response(error);
+        }
+        let initial = match self
+            .repo
+            .get_checkpoint(tenant, sandbox_id, checkpoint_id)
+            .await
+        {
+            Ok(Some(cp)) => cp,
+            Ok(None) => return HttpResponse::error(404, "checkpoint not found"),
+            Err(error) => return error_response(error),
+        };
+        if wait_ms == 0 || initial.status != CheckpointStatus::Deleting {
+            return HttpResponse::json(200, &initial);
+        }
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
+        let notify = self
+            .runtime
+            .checkpoint_notifier(tenant, sandbox_id, checkpoint_id);
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self
+                .repo
+                .get_checkpoint(tenant, sandbox_id, checkpoint_id)
+                .await
+            {
+                Ok(None) => {
+                    return HttpResponse::json(
+                        200,
+                        CheckpointDeleteResponse {
+                            deleted: true,
+                            status: "deleted",
+                            checkpoint: initial,
+                        },
+                    );
+                }
+                Ok(Some(current)) if current.status != CheckpointStatus::Deleting => {
+                    return HttpResponse::json(200, &current);
+                }
+                Ok(Some(current)) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return HttpResponse::json(200, &current);
+                    }
+                    tokio::select! {
+                        () = notified => {}
+                        () = tokio::time::sleep_until(deadline) => {
+                            return match self.repo.get_checkpoint(tenant, sandbox_id, checkpoint_id).await {
+                                Ok(None) => HttpResponse::json(
+                                    200,
+                                    CheckpointDeleteResponse {
+                                        deleted: true,
+                                        status: "deleted",
+                                        checkpoint: initial,
+                                    },
+                                ),
+                                Ok(Some(final_cp)) => HttpResponse::json(200, &final_cp),
+                                Err(error) => error_response(error),
+                            };
+                        }
+                    }
+                }
+                Err(error) => return error_response(error),
+            }
+        }
+    }
+
+    async fn handle_delete_checkpoint_async(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        wait_ms: u64,
+    ) -> HttpResponse {
+        if let Err(error) = validate_checkpoint_id(checkpoint_id) {
+            return error_response(error);
+        }
+        let marking = match self
+            .repo
+            .request_delete_checkpoint(tenant, sandbox_id, checkpoint_id, unix_now_ms())
+            .await
+        {
+            Ok(record) => record,
+            Err(ControlError::MissingCheckpoint(_)) => {
+                return HttpResponse::error(404, "checkpoint not found");
+            }
+            Err(error) => return error_response(error),
+        };
+        // Wake worker nodes so a node in the checkpoint's pool immediately runs
+        // `LayerStore::remove_checkpoint` + GC reclaim.
+        self.runtime.notify_all_nodes();
+        if wait_ms > 0 {
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
+            let notify = self
+                .runtime
+                .checkpoint_notifier(tenant, sandbox_id, checkpoint_id);
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match self
+                    .repo
+                    .get_checkpoint(tenant, sandbox_id, checkpoint_id)
+                    .await
+                {
+                    Ok(None) => {
+                        return HttpResponse::json(
+                            200,
+                            CheckpointDeleteResponse {
+                                deleted: true,
+                                status: "deleted",
+                                checkpoint: marking,
+                            },
+                        );
+                    }
+                    Ok(Some(current)) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return HttpResponse::json(
+                                202,
+                                CheckpointDeleteResponse {
+                                    deleted: false,
+                                    status: "deleting",
+                                    checkpoint: current,
+                                },
+                            );
+                        }
+                        tokio::select! {
+                            () = notified => {}
+                            () = tokio::time::sleep_until(deadline) => {
+                                return match self.repo.get_checkpoint(tenant, sandbox_id, checkpoint_id).await {
+                                    Ok(None) => HttpResponse::json(
+                                        200,
+                                        CheckpointDeleteResponse {
+                                            deleted: true,
+                                            status: "deleted",
+                                            checkpoint: marking,
+                                        },
+                                    ),
+                                    Ok(Some(current)) => HttpResponse::json(
+                                        202,
+                                        CheckpointDeleteResponse {
+                                            deleted: false,
+                                            status: "deleting",
+                                            checkpoint: current,
+                                        },
+                                    ),
+                                    Err(error) => error_response(error),
+                                };
+                            }
+                        }
+                    }
+                    Err(error) => return error_response(error),
+                }
+            }
+        }
+        HttpResponse::json(
+            202,
+            CheckpointDeleteResponse {
+                deleted: false,
+                status: "deleting",
+                checkpoint: marking,
+            },
+        )
+    }
+
+    async fn handle_checkpoint_delete_event_async(&self, body: &[u8]) -> HttpResponse {
+        let envelope = match serde_json::from_slice::<CheckpointDeleteEventEnvelope>(body) {
+            Ok(env) => env,
+            Err(error) => {
+                return HttpResponse::error(
+                    400,
+                    format!("invalid checkpoint delete event: {error}"),
+                );
+            }
+        };
+        if !self
+            .config
+            .node_token_valid(envelope.registration_token.as_deref())
+        {
+            return HttpResponse::error(401, "invalid node registration token");
+        }
+        match self
+            .repo
+            .apply_checkpoint_delete_event(&envelope.event)
+            .await
+        {
+            Ok(updated) => {
+                self.runtime.notify_checkpoint(
+                    &envelope.event.tenant,
+                    &envelope.event.source_sandbox,
+                    &envelope.event.checkpoint_id,
+                );
+                HttpResponse::json(
+                    200,
+                    serde_json::json!({
+                        "accepted": true,
+                        "deleted": envelope.event.deleted,
+                        "checkpoint": updated,
+                    }),
+                )
             }
             Err(error) => error_response(error),
         }
@@ -3071,6 +3449,17 @@ async fn apply_node_event_inner(
 ) -> Result<crate::SandboxRecord, ControlError> {
     let key = make_key(tenant, sandbox)?;
     let record = repo.apply_node_event(&key, event).await?;
+    if event.observed == SandboxStateWire::Paused
+        && event.error.is_none()
+        && let Some(cp) = &event.checkpoint
+        && let Some(bytes) = paused_storage_bytes
+        && let Ok(Some(mut cp_rec)) = repo
+            .get_checkpoint(tenant, &cp.source_sandbox, &cp.checkpoint_id)
+            .await
+    {
+        cp_rec.storage_bytes = Some(bytes);
+        let _ = repo.upsert_checkpoint(&cp_rec).await;
+    }
     if let Some(telemetry_details) =
         build_telemetry_details_fields(event, proxy_egress_bytes, paused_storage_bytes)
     {
@@ -3475,7 +3864,7 @@ async fn dispatch_repository_async(
                 let node_id = req.node_id.clone();
                 let poll_now_ms = req.now_unix_ms;
                 match poll_repository_async(repo, config, runtime, req).await {
-                    Ok((commands, execs, template_builds)) => {
+                    Ok((commands, execs, template_builds, checkpoint_deletes)) => {
                         let cutoff = poll_now_ms.saturating_sub(EDGE_HEARTBEAT_TTL_MS);
                         let edge_tunnel_addrs =
                             match repo.list_healthy_edges(Some(&pool), cutoff).await {
@@ -3492,6 +3881,7 @@ async fn dispatch_repository_async(
                                 execs: &execs,
                                 edge_tunnel_addrs,
                                 template_builds,
+                                checkpoint_deletes,
                             },
                         )
                     }
@@ -3752,6 +4142,7 @@ async fn command_repository_async(
             node_id,
             expected_revision,
             idempotency_key,
+            checkpoint_id,
         } => {
             let key = make_key(&tenant, &sandbox)?;
             let node = if node_id == "auto" {
@@ -3771,11 +4162,12 @@ async fn command_repository_async(
                 NodeId::new(node_id)?
             };
             let cmd = repo
-                .restore(
+                .restore_checkpoint(
                     &key,
                     &node,
                     expected_revision,
                     &IdempotencyKey::new(idempotency_key)?,
+                    checkpoint_id.as_deref(),
                 )
                 .await?;
             runtime.notify_node(node.as_str());
@@ -3846,17 +4238,19 @@ async fn command_repository_async(
             idempotency_key,
             now_unix_ms,
             policy_override,
+            checkpoint_id,
         } => {
             if config.max_sandboxes_per_tenant.is_some() {
                 let active = repo.active_sandbox_count(&child_tenant).await?;
                 config.check_tenant_quota(&child_tenant, active)?;
             }
-            repo.fork_with_policy(
+            repo.fork_from_checkpoint(
                 &make_key(&source_tenant, &source_sandbox)?,
                 &make_key(&child_tenant, &child_sandbox)?,
                 &IdempotencyKey::new(idempotency_key)?,
                 now_unix_ms,
                 policy_override.as_deref(),
+                checkpoint_id.as_deref(),
             )
             .await
             .map(|op| HttpResponse::json(200, OperationView::from_operation(&op)))
@@ -3903,6 +4297,7 @@ async fn command_repository_async(
     }
 }
 
+#[allow(clippy::type_complexity)]
 async fn poll_repository_async(
     repo: &dyn ControlRepository,
     config: &ServerConfig,
@@ -3913,6 +4308,7 @@ async fn poll_repository_async(
         Vec<crate::NodeDispatch>,
         Vec<crate::NodeExecDispatch>,
         Vec<NodeTemplateBuildDispatch>,
+        Vec<NodeCheckpointDeleteDispatch>,
     ),
     ControlError,
 > {
@@ -3948,7 +4344,8 @@ async fn poll_repository_async(
         let builds = repo
             .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
             .await?;
-        return Ok((commands, execs, builds));
+        let deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
+        return Ok((commands, execs, builds, deletes));
     }
     let notify = runtime.node_notifier(node.as_str());
     let notified = notify.notified();
@@ -3958,8 +4355,9 @@ async fn poll_repository_async(
     let builds = repo
         .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
         .await?;
-    if !commands.is_empty() || !execs.is_empty() || !builds.is_empty() {
-        return Ok((commands, execs, builds));
+    let deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
+    if !commands.is_empty() || !execs.is_empty() || !builds.is_empty() || !deletes.is_empty() {
+        return Ok((commands, execs, builds, deletes));
     }
     tokio::select! {
         () = notified => {}
@@ -3969,7 +4367,8 @@ async fn poll_repository_async(
     let builds = repo
         .claim_pending_template_builds(node.as_str(), &pool, 1, unix_now_ms())
         .await?;
-    Ok((commands, execs, builds))
+    let deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
+    Ok((commands, execs, builds, deletes))
 }
 
 fn exec_body_to_command(request: ExecRequestBody) -> CommandRequest {
@@ -4114,6 +4513,9 @@ fn error_response(error: impl std::fmt::Display) -> HttpResponse {
         || message.contains("revision conflict")
         || message.contains("optimistic revision conflict")
         || message.contains("stale")
+        || message.contains("is pinned by")
+        || message.contains("in-flight restore")
+        || message.contains("is being deleted")
     {
         409
     } else if message.contains("control store") {
@@ -6676,6 +7078,410 @@ mod tests {
         assert_eq!(
             server
                 .dispatch_async("GET", "/v1/templates/py-ds?tenant=acme", None, b"")
+                .await
+                .status,
+            404
+        );
+
+        drop(server);
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn http_snapshot_management_list_historical_rollback_pin_conflict_and_gc_delete() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-snapshot-http-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let store_path = base.with_extension("db");
+        let repo = Arc::new(crate::SqliteStore::open(&store_path).expect("open sqlite"));
+        let server = Arc::new(ControlServer::from_repository(repo).expect("build server"));
+
+        // 1. Register node-1.
+        let poll_reg = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-1",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 8192,
+            "now_unix_ms": 100_000
+        }))
+        .expect("poll");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_reg)
+                .await
+                .status,
+            200
+        );
+
+        // 2. Create, assign, start, pause cp-1, resume, pause cp-2.
+        let create_body = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 10_000
+            },
+            "idempotency_key": "snap-create-1",
+            "now_unix_ms": 100_100
+        }))
+        .expect("create");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &create_body)
+                .await
+                .status,
+            200
+        );
+        let assign_body = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "node_id": "node-1",
+            "expected_revision": 1,
+            "idempotency_key": "snap-assign-1"
+        }))
+        .expect("assign");
+        let assign_json: serde_json::Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &assign_body)
+                .await
+                .body,
+        )
+        .expect("assign json");
+        let assign_op = assign_json["operation_id"].as_str().expect("op");
+        let fence = assign_json["fence_token"]
+            .as_u64()
+            .or_else(|| assign_json["command"]["fence_token"].as_u64())
+            .expect("fence");
+
+        let run_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "event": {
+                "operation_id": assign_op,
+                "sandbox": "sb-snap",
+                "observed": "Running",
+                "generation": 1,
+                "fence_token": fence
+            }
+        }))
+        .expect("run ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &run_ev)
+                .await
+                .status,
+            200
+        );
+
+        // Pause cp-1 (with paused_storage_bytes = 8192).
+        let p1_req = serde_json::to_vec(&serde_json::json!({
+            "op": "pause",
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "expected_revision": 3,
+            "idempotency_key": "snap-p1",
+            "checkpoint_id": "cp-1"
+        }))
+        .expect("p1");
+        let p1_json: serde_json::Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &p1_req)
+                .await
+                .body,
+        )
+        .expect("p1 json");
+        let p1_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "paused_storage_bytes": 8192,
+            "event": {
+                "operation_id": p1_json["operation_id"].as_str().expect("p1 op"),
+                "sandbox": "sb-snap",
+                "observed": "Paused",
+                "generation": 1,
+                "fence_token": fence,
+                "checkpoint": { "source_sandbox": "sb-snap", "checkpoint_id": "cp-1" }
+            }
+        }))
+        .expect("p1 ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &p1_ev)
+                .await
+                .status,
+            200
+        );
+
+        // Resume & pause cp-2 (with paused_storage_bytes = 16384).
+        let res_req = serde_json::to_vec(&serde_json::json!({
+            "op": "resume",
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "expected_revision": 5,
+            "idempotency_key": "snap-res1"
+        }))
+        .expect("res");
+        let res_json: serde_json::Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &res_req)
+                .await
+                .body,
+        )
+        .expect("res json");
+        let res_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "event": {
+                "operation_id": res_json["operation_id"].as_str().expect("res op"),
+                "sandbox": "sb-snap",
+                "observed": "Running",
+                "generation": 1,
+                "fence_token": fence,
+                "checkpoint": { "source_sandbox": "sb-snap", "checkpoint_id": "cp-1" }
+            }
+        }))
+        .expect("res ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &res_ev)
+                .await
+                .status,
+            200
+        );
+
+        let p2_req = serde_json::to_vec(&serde_json::json!({
+            "op": "pause",
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "expected_revision": 7,
+            "idempotency_key": "snap-p2",
+            "checkpoint_id": "cp-2"
+        }))
+        .expect("p2");
+        let p2_json: serde_json::Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &p2_req)
+                .await
+                .body,
+        )
+        .expect("p2 json");
+        let p2_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "paused_storage_bytes": 16384,
+            "event": {
+                "operation_id": p2_json["operation_id"].as_str().expect("p2 op"),
+                "sandbox": "sb-snap",
+                "observed": "Paused",
+                "generation": 1,
+                "fence_token": fence,
+                "checkpoint": { "source_sandbox": "sb-snap", "checkpoint_id": "cp-2" }
+            }
+        }))
+        .expect("p2 ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &p2_ev)
+                .await
+                .status,
+            200
+        );
+
+        // 3. List checkpoints (sandbox-scoped & tenant-wide) and inspect cp-1.
+        let list_resp = server
+            .dispatch_async(
+                "GET",
+                "/v1/sandboxes/sb-snap/checkpoints?tenant=acme",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(list_resp.status, 200);
+        let list_json: serde_json::Value =
+            serde_json::from_slice(&list_resp.body).expect("list json");
+        assert_eq!(list_json["checkpoints"].as_array().expect("arr").len(), 2);
+
+        let get_cp1 = server
+            .dispatch_async(
+                "GET",
+                "/v1/sandboxes/sb-snap/checkpoints/cp-1?tenant=acme",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(get_cp1.status, 200);
+        let cp1_json: serde_json::Value = serde_json::from_slice(&get_cp1.body).expect("cp1 json");
+        assert_eq!(cp1_json["storage_bytes"], 8192);
+
+        // 4. Pin conflict: cp-2 is pinned by active sandbox sb-snap -> 409 Conflict!
+        let del_pinned = server
+            .dispatch_async(
+                "DELETE",
+                "/v1/sandboxes/sb-snap/checkpoints/cp-2?tenant=acme",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(del_pinned.status, 409);
+
+        // Register template pinning cp-1 as golden_snapshot -> DELETE cp-1 returns 409 too!
+        let tmpl_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "pin-cp1",
+            "build": false,
+            "rootfs_digest": "c".repeat(64),
+            "golden_snapshot": { "source_sandbox": "sb-snap", "checkpoint_id": "cp-1" },
+            "spec": { "base_image": "alpine:3.20" }
+        }))
+        .expect("tmpl");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &tmpl_body)
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "DELETE",
+                    "/v1/sandboxes/sb-snap/checkpoints/cp-1?tenant=acme",
+                    None,
+                    b"",
+                )
+                .await
+                .status,
+            409
+        );
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/templates/pin-cp1?tenant=acme", None, b"")
+                .await
+                .status,
+            200
+        );
+
+        // 5. Historical fork targeting cp-1 + historical restore rolling sb-snap back to cp-1.
+        let fork_cp1 = serde_json::to_vec(&serde_json::json!({
+            "op": "fork",
+            "source_tenant": "acme",
+            "source_sandbox": "sb-snap",
+            "child_tenant": "acme",
+            "child_sandbox": "sb-fork-cp1",
+            "checkpoint_id": "cp-1",
+            "idempotency_key": "snap-fork-cp1",
+            "now_unix_ms": 100_500
+        }))
+        .expect("fork cp1");
+        let fork_resp = server
+            .dispatch_async("POST", "/v1/command", None, &fork_cp1)
+            .await;
+        assert_eq!(fork_resp.status, 200);
+        let fork_json: serde_json::Value =
+            serde_json::from_slice(&fork_resp.body).expect("fork json");
+        assert_eq!(fork_json["sandbox"]["checkpoint"]["checkpoint_id"], "cp-1");
+
+        let restore_cp1 = serde_json::to_vec(&serde_json::json!({
+            "op": "restore",
+            "tenant": "acme",
+            "sandbox": "sb-snap",
+            "node_id": "node-1",
+            "checkpoint_id": "cp-1",
+            "expected_revision": 9,
+            "idempotency_key": "snap-restore-cp1"
+        }))
+        .expect("restore cp1");
+        let restore_resp = server
+            .dispatch_async("POST", "/v1/command", None, &restore_cp1)
+            .await;
+        assert_eq!(restore_resp.status, 200);
+        let restore_json: serde_json::Value =
+            serde_json::from_slice(&restore_resp.body).expect("restore json");
+        assert_eq!(
+            restore_json["kind"]["Restore"]["checkpoint"]["checkpoint_id"],
+            "cp-1"
+        );
+
+        // 6. Now cp-2 is unpinned -> DELETE returns 202, poll delivers checkpoint_deletes,
+        // and POST /v1/checkpoints/event finalizes deletion and wakes ?wait_ms= waiters!
+        let del_cp2 = server
+            .dispatch_async(
+                "DELETE",
+                "/v1/sandboxes/sb-snap/checkpoints/cp-2?tenant=acme",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(del_cp2.status, 202);
+        let del_cp2_json: serde_json::Value =
+            serde_json::from_slice(&del_cp2.body).expect("del cp2 json");
+        assert_eq!(del_cp2_json["deleted"], false);
+        assert_eq!(del_cp2_json["status"], "deleting");
+
+        // Poll delivers checkpoint_deletes.
+        let poll_after = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_reg)
+            .await;
+        assert_eq!(poll_after.status, 200);
+        let poll_json: serde_json::Value =
+            serde_json::from_slice(&poll_after.body).expect("poll json");
+        assert_eq!(poll_json["checkpoint_deletes"][0]["checkpoint_id"], "cp-2");
+
+        // Test ?wait_ms= wakeup on GET while worker posts /v1/checkpoints/event.
+        let server_bg = Arc::clone(&server);
+        let waiter = tokio::spawn(async move {
+            server_bg
+                .dispatch_async(
+                    "GET",
+                    "/v1/sandboxes/sb-snap/checkpoints/cp-2?tenant=acme&wait_ms=3000",
+                    None,
+                    b"",
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let del_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "source_sandbox": "sb-snap",
+            "checkpoint_id": "cp-2",
+            "node_id": "node-1",
+            "deleted": true,
+            "gc_deleted_blobs": 4,
+            "at_unix_ms": 100_900
+        }))
+        .expect("del ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/checkpoints/event", None, &del_ev)
+                .await
+                .status,
+            200
+        );
+        let wait_resp = waiter.await.expect("waiter join");
+        assert_eq!(wait_resp.status, 200);
+        let wait_json: serde_json::Value =
+            serde_json::from_slice(&wait_resp.body).expect("wait json");
+        assert_eq!(wait_json["deleted"], true);
+
+        // Subsequent GET returns 404.
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/sandboxes/sb-snap/checkpoints/cp-2?tenant=acme",
+                    None,
+                    b"",
+                )
                 .await
                 .status,
             404

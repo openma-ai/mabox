@@ -298,6 +298,30 @@ impl ControlStore for DaemonStore {
         self.inner.try_reconcile_node_restart(node)
     }
 
+    fn try_reconcile_node_restart_preserving_at(
+        &mut self,
+        node: &NodeId,
+        preserved_sandboxes: &std::collections::HashSet<String>,
+        at_unix_ms: u64,
+    ) -> Result<Option<mabox_control::NodeRestartReconcileReport>, ControlError> {
+        self.inner
+            .try_reconcile_node_restart_preserving_at(node, preserved_sandboxes, at_unix_ms)
+    }
+
+    fn try_list_sandboxes_page(
+        &self,
+        filter: &mabox_control::SandboxListFilter,
+    ) -> Result<Option<mabox_control::SandboxListPage>, StoreError> {
+        self.inner.try_list_sandboxes_page(filter)
+    }
+
+    fn try_list_operations_page(
+        &self,
+        filter: &mabox_control::OperationListFilter,
+    ) -> Result<Option<mabox_control::OperationListPage>, StoreError> {
+        self.inner.try_list_operations_page(filter)
+    }
+
     fn try_assign_node(
         &mut self,
         key: &SandboxKey,
@@ -389,12 +413,15 @@ impl Daemon {
             DaemonStoreKind::from_env(env::var("MABOX_DAEMON_STORE").ok().as_deref(), &state_dir)?;
         let store = DaemonStore::open(&state_dir, store_kind)?;
         let profiles = ProfileCatalog::from_env()?;
-        let runtime = match backend_kind {
+        let mut runtime = match backend_kind {
             RuntimeBackendKind::Firecracker => {
                 let capabilities = require_firecracker_host()?;
-                eprintln!(
-                    "mabox-daemon ready runtime=firecracker kvm={} vsock={} tun={}",
-                    capabilities.kvm, capabilities.vsock, capabilities.tun
+                tracing::info!(
+                    runtime = "firecracker",
+                    kvm = capabilities.kvm,
+                    vsock = capabilities.vsock,
+                    tun = capabilities.tun,
+                    "mabox-daemon ready"
                 );
                 let firecracker_bin = required_path("MABOX_FIRECRACKER_BIN")?;
                 let kernel_image = required_path("MABOX_KERNEL_IMAGE")?;
@@ -432,9 +459,10 @@ impl Daemon {
                 })?;
                 let mut cfg = AppleVzRuntimeConfig::new(state_dir.join("vz"), kernel, rootfs);
                 cfg.profiles = profiles.clone();
-                eprintln!(
-                    "mabox-daemon ready runtime=apple-vz save_restore={}",
-                    host_report.apple_vz.save_restore_supported
+                tracing::info!(
+                    runtime = "apple-vz",
+                    save_restore = host_report.apple_vz.save_restore_supported,
+                    "mabox-daemon ready"
                 );
                 ManagedRuntime::AppleVz(Box::new(AppleVzRuntime::new(cfg)))
             }
@@ -446,12 +474,12 @@ impl Daemon {
                     )
                 })?;
                 let cfg = LinuxNamespaceConfig::new(state_dir.join("linux-ns"), rootfs);
-                eprintln!("mabox-daemon ready runtime=linux-ns");
+                tracing::info!(runtime = "linux-ns", "mabox-daemon ready");
                 ManagedRuntime::LinuxNamespace(Box::new(LinuxNamespaceRuntime::new(cfg)))
             }
             RuntimeBackendKind::Wsl => {
                 let cfg = WslRuntimeConfig::new(state_dir.join("wsl"));
-                eprintln!("mabox-daemon ready runtime=wsl");
+                tracing::info!(runtime = "wsl", "mabox-daemon ready");
                 ManagedRuntime::Wsl(Box::new(WslRuntime::new(cfg)))
             }
             RuntimeBackendKind::Container => {
@@ -463,27 +491,38 @@ impl Daemon {
                 let mut config = ContainerRuntimeConfig::new(engine_bin, &state_dir)
                     .with_node_id(node_id.to_string());
                 config.profiles = profiles;
-                eprintln!(
-                    "mabox-daemon ready runtime=container engine={} default_image={}",
-                    config.engine_bin.display(),
-                    config.default_image
+                tracing::info!(
+                    runtime = "container",
+                    engine = %config.engine_bin.display(),
+                    default_image = %config.default_image,
+                    "mabox-daemon ready"
                 );
                 ManagedRuntime::Container(Box::new(ContainerRuntime::new(config)))
             }
             RuntimeBackendKind::InMemory => {
-                eprintln!("mabox-daemon ready runtime=in-memory");
+                tracing::info!(runtime = "in-memory", "mabox-daemon ready");
                 ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
                     InMemoryRuntimeConfig::default(),
                 )))
             }
         };
-        eprintln!("mabox-daemon control store={:?}", store.kind());
-        let _ = runtime.cleanup_orphans()?;
+        tracing::info!(store = ?store.kind(), "mabox-daemon control store opened");
+        let reattach_report = runtime
+            .reattach_sandboxes()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let preserved = reattach_report.reattached_ids();
+        let _ = runtime
+            .cleanup_orphans_skipping(&preserved)
+            .map_err(|err| io::Error::other(err.to_string()))?;
         let mut control = ControlPlane::new(store);
-        let _ = control.reconcile_node_restart(&node_id)?;
+        let _ = control.reconcile_node_restart_preserving(&node_id, &preserved)?;
+        let mut agent = NodeAgent::new(runtime);
+        for info in reattach_report.reattached {
+            agent.register_reattached_sandbox(info.sandbox_id, info.state, info.last_checkpoint);
+        }
         Ok(Self {
             control,
-            node: LoopbackNode::new(NodeAgent::new(runtime)),
+            node: LoopbackNode::new(agent),
             node_id,
         })
     }
@@ -786,7 +825,7 @@ fn serve_unix(
     }
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    eprintln!("mabox-daemon listening on {}", path.display());
+    tracing::info!(socket = %path.display(), "mabox-daemon listening");
     for stream in listener.incoming() {
         let stream = stream?;
         handle_stream(&mut daemon, stream)?;
@@ -878,6 +917,7 @@ fn record_json(record: &mabox_control::SandboxRecord) -> Value {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    mabox_control::observability::init_tracing("mabox-daemon");
     mabox_node::install_default_crypto_provider();
     let mode = env::args().nth(1).unwrap_or_else(|| "stdio".to_owned());
     match mode.as_str() {

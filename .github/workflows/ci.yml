@@ -159,25 +159,31 @@ jobs:
       - name: Install OpenSSL for Windows MSVC
         shell: pwsh
         run: |
-          choco install openssl --no-progress -y
           $candidates = @(
             "C:\Program Files\OpenSSL-Win64",
             "C:\Program Files\OpenSSL"
           )
-          $dir = $candidates | Where-Object { Test-Path (Join-Path $_ "include\openssl\ssl.h") } | Select-Object -First 1
-          if (-not $dir) {
-            Write-Error "OpenSSL installation directory with headers not found"
+          $findOpenSsl = {
+            foreach ($cand in $candidates) {
+              if (-not (Test-Path (Join-Path $cand "include\openssl\ssl.h"))) { continue }
+              $lib = Get-ChildItem -Path (Join-Path $cand "lib") -Recurse -Filter "libssl.lib" -ErrorAction SilentlyContinue |
+                Sort-Object { if ($_.FullName -match 'VC\\x64\\MD') { 0 } elseif ($_.FullName -match 'VC\\x64') { 1 } else { 2 } } |
+                Select-Object -First 1
+              if ($lib) { return @{ Dir = $cand; LibDir = $lib.DirectoryName } }
+            }
+            return $null
+          }
+          $found = & $findOpenSsl
+          if (-not $found) {
+            choco install openssl --no-progress -y
+            $found = & $findOpenSsl
+          }
+          if (-not $found) {
+            Write-Error "OpenSSL installation directory with headers and libssl.lib not found"
             exit 1
           }
-          $libFile = Get-ChildItem -Path (Join-Path $dir "lib") -Recurse -Filter "libssl.lib" -ErrorAction SilentlyContinue |
-            Sort-Object { if ($_.FullName -match 'VC\\x64\\MD') { 0 } elseif ($_.FullName -match 'VC\\x64') { 1 } else { 2 } } |
-            Select-Object -First 1
-          if (-not $libFile) {
-            Get-ChildItem -Path (Join-Path $dir "lib") -Recurse
-            Write-Error "libssl.lib not found under $dir\lib"
-            exit 1
-          }
-          $libDir = $libFile.DirectoryName
+          $dir = $found.Dir
+          $libDir = $found.LibDir
           "OPENSSL_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "OPENSSL_INCLUDE_DIR=$(Join-Path $dir 'include')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "OPENSSL_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append

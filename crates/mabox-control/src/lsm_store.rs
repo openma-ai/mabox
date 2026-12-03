@@ -33,22 +33,23 @@ use crate::sqlite_store::{
     make_put_exec_result_op, make_put_node_op, make_put_operation_op, make_put_sandbox_op,
 };
 use crate::{
-    AuditEvent, CheckpointDeleteEvent, CheckpointRecord, CheckpointRef, CheckpointStatus,
-    ControlError, ControlState, ControlStore, CreateRequest, DEFRAG_MIGRATION_PLANNED_ACTION,
-    DefragConfig, DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest,
-    IdempotencyKey, LeaseRecord, METERING_STATE_TRANSITION_ACTION, NodeApplyRequest,
-    NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
-    NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec,
-    NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, OperationKind, OperationPhase,
-    OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
-    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceConfig,
-    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord,
-    SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord,
-    TemplateStatus, VolumeAttachment, VolumeRecord, VolumeStatus, VolumeSyncEvent,
-    apply_template_build_event, check_volume_attach_allowed, command_is_valid_for_state,
-    is_default_pool_id, metering_state_transition_details, normalize_pool_id,
-    requested_audit_action, transitioned_audit_action, unix_now_ms, validate_checkpoint_id,
-    validate_disk_size_mib, validate_pool_name, validate_template_id, validate_volume_id,
+    ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointRecord, CheckpointRef,
+    CheckpointStatus, ControlError, ControlState, ControlStore, CreateRequest,
+    DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
+    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord,
+    METERING_STATE_TRANSITION_ACTION, NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand,
+    NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult,
+    NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch,
+    OperationKind, OperationPhase, OperationRef, PersistedExecRequest, PersistedExecResult,
+    PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec,
+    PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey,
+    SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
+    TemplateBuildEvent, TemplateRecord, TemplateStatus, VolumeAttachment, VolumeRecord,
+    VolumeStatus, VolumeSyncEvent, apply_template_build_event, check_volume_attach_allowed,
+    command_is_valid_for_state, is_default_pool_id, metering_state_transition_details,
+    normalize_pool_id, requested_audit_action, transitioned_audit_action, unix_now_ms,
+    validate_api_key_id, validate_api_key_record, validate_checkpoint_id, validate_disk_size_mib,
+    validate_pool_name, validate_template_id, validate_volume_id,
 };
 
 const IDEM_PENDING: u8 = 0;
@@ -208,6 +209,7 @@ struct FjallDriver {
     ks_templates: Keyspace,
     ks_checkpoints: Keyspace,
     ks_volumes: Keyspace,
+    ks_api_keys: Keyspace,
     sync_tx: Option<UnboundedSender<Arc<SyncWaiter>>>,
     sync_thread: Option<JoinHandle<()>>,
 }
@@ -602,6 +604,42 @@ impl PersistenceBatch<'_> {
             }
         }
     }
+
+    fn put_api_key(&mut self, record: &ApiKeyRecord) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.insert(
+                    &driver.ks_api_keys,
+                    record.key_id.as_bytes(),
+                    encode_lsm_record(record)?,
+                );
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                let payload_json =
+                    serde_json::to_string(record).map_err(StoreError::Serialization)?;
+                ops.push(SqliteOp::PutApiKey {
+                    key_id: record.key_id.clone(),
+                    tenant: record.tenant.clone(),
+                    payload_json,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_api_key(&mut self, key_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(&driver.ks_api_keys, key_id.as_bytes());
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteApiKey {
+                    key_id: key_id.to_owned(),
+                });
+            }
+        }
+    }
 }
 
 struct LsmBackend {
@@ -626,6 +664,7 @@ struct LsmBackend {
     templates: LockFreeMap<(String, String), Arc<TemplateRecord>>,
     checkpoints: LockFreeMap<(String, String, String), Arc<CheckpointRecord>>,
     volumes: LockFreeMap<(String, String), Arc<VolumeRecord>>,
+    api_keys: LockFreeMap<String, Arc<ApiKeyRecord>>,
 }
 
 impl Drop for LsmBackend {
@@ -865,6 +904,9 @@ impl LsmStore {
         let ks_volumes = db
             .keyspace("volumes", KeyspaceCreateOptions::default)
             .map_err(lsm_err)?;
+        let ks_api_keys = db
+            .keyspace("api_keys", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
 
         let meta: LsmMeta = match ks_meta.get(META_KEY).map_err(lsm_err)? {
             Some(bytes) => decode_lsm_record(&bytes)?,
@@ -1068,6 +1110,16 @@ impl LsmStore {
             }
         }
 
+        let api_keys: LockFreeMap<String, Arc<ApiKeyRecord>> = LockFreeMap::new();
+        {
+            let key_g = api_keys.pin();
+            for entry in ks_api_keys.iter() {
+                let (_key, val) = entry.into_inner().map_err(lsm_err)?;
+                let record: ApiKeyRecord = decode_lsm_record(&val)?;
+                key_g.insert(record.key_id.clone(), Arc::new(record));
+            }
+        }
+
         Ok(Self {
             inner: Arc::new(LsmBackend {
                 path,
@@ -1085,6 +1137,7 @@ impl LsmStore {
                     ks_templates,
                     ks_checkpoints,
                     ks_volumes,
+                    ks_api_keys,
                     sync_tx,
                     sync_thread,
                 })),
@@ -1106,6 +1159,7 @@ impl LsmStore {
                 templates,
                 checkpoints,
                 volumes,
+                api_keys,
             }),
         })
     }
@@ -1165,6 +1219,13 @@ impl LsmStore {
                     (record.tenant.clone(), record.volume_id.clone()),
                     Arc::new(record),
                 );
+            }
+        }
+        let api_keys: LockFreeMap<String, Arc<ApiKeyRecord>> = LockFreeMap::new();
+        {
+            let key_g = api_keys.pin();
+            for record in loaded.api_keys {
+                key_g.insert(record.key_id.clone(), Arc::new(record));
             }
         }
 
@@ -1273,6 +1334,7 @@ impl LsmStore {
                 templates,
                 checkpoints,
                 volumes,
+                api_keys,
             }),
         })
     }
@@ -1425,6 +1487,19 @@ impl LsmStore {
                 .then_with(|| (&a.tenant, &a.volume_id).cmp(&(&b.tenant, &b.volume_id)))
         });
 
+        let mut api_keys: Vec<ApiKeyRecord> = self
+            .inner
+            .api_keys
+            .pin()
+            .values()
+            .map(|entry| entry.as_ref().clone())
+            .collect();
+        api_keys.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.key_id.cmp(&b.key_id))
+        });
+
         Ok(ControlState {
             version: if version == 0 { STATE_VERSION } else { version },
             store_revision: self.inner.store_revision.load(Ordering::Acquire),
@@ -1439,6 +1514,7 @@ impl LsmStore {
             templates,
             checkpoints,
             volumes,
+            api_keys,
             next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
         })
     }
@@ -1724,6 +1800,7 @@ impl LsmStore {
             .get(&node.0)
             .map_or_else(|| self.inner.alloc_order(), |existing| existing.order);
         let pool = crate::normalize_pool_id(&metrics.pool).to_owned();
+        let cached_artifacts = crate::normalize_cached_artifacts(metrics.cached_artifacts);
         let persisted = Arc::new(Ordered {
             order,
             item: PersistedNode {
@@ -1737,6 +1814,7 @@ impl LsmStore {
                 preempting: metrics.preempting,
                 pool,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
+                cached_artifacts,
             },
         });
         let _ = self.inner.bump_store_revision();
@@ -3798,7 +3876,7 @@ impl LsmStore {
         max_heartbeat_age_ms: u64,
     ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
         let mut assigned = Vec::new();
-        let mut pending: Vec<(String, String, u8, u32, u64, String)> = self
+        let mut pending: Vec<crate::PendingAssignmentCandidate> = self
             .load_state()?
             .sandboxes
             .into_iter()
@@ -3810,38 +3888,48 @@ impl LsmStore {
             })
             .map(|sb| {
                 let pool = sb.pool_id().to_owned();
-                (
-                    sb.tenant,
-                    sb.sandbox,
-                    sb.spec.vcpu_count,
-                    sb.spec.memory_mib,
-                    sb.revision,
+                let preferred_artifacts = crate::sandbox_preferred_artifacts(&sb, None, None);
+                crate::PendingAssignmentCandidate {
+                    tenant: sb.tenant,
+                    sandbox: sb.sandbox,
+                    vcpu_count: sb.spec.vcpu_count,
+                    memory_mib: sb.spec.memory_mib,
+                    revision: sb.revision,
                     pool,
-                )
+                    preferred_artifacts,
+                }
             })
             .collect();
-        pending.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        pending.sort_by(|left, right| {
+            left.tenant
+                .cmp(&right.tenant)
+                .then_with(|| left.sandbox.cmp(&right.sandbox))
+        });
 
-        for (tenant, sandbox, vcpu_count, memory_mib, revision, pool) in pending {
+        for candidate in pending {
             let state = self.load_state()?;
-            let Some(target) = state.select_node_for_spec_with_strategy_in_pool(
-                u32::from(vcpu_count),
-                u64::from(memory_mib),
+            let Some(target) = state.select_node_for_spec_with_affinity_in_pool(
+                u32::from(candidate.vcpu_count),
+                u64::from(candidate.memory_mib),
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
-                Some(pool.as_str()),
+                Some(candidate.pool.as_str()),
+                &candidate.preferred_artifacts,
             ) else {
                 continue;
             };
             let key = SandboxKey::new(
-                tenant,
-                mabox_core::SandboxId::new(sandbox.clone())
+                candidate.tenant,
+                mabox_core::SandboxId::new(candidate.sandbox.clone())
                     .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
             )?;
             let node_id = NodeId::new(target.id)?;
-            let idem = IdempotencyKey::new(format!("auto-claim-{sandbox}-r{revision}"))?;
-            match self.assign_node(&key, &node_id, revision, &idem) {
+            let idem = IdempotencyKey::new(format!(
+                "auto-claim-{}-r{}",
+                candidate.sandbox, candidate.revision
+            ))?;
+            match self.assign_node(&key, &node_id, candidate.revision, &idem) {
                 Ok(cmd) => assigned.push((node_id, cmd)),
                 Err(ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_)) => {}
                 Err(error) => return Err(error),
@@ -4638,6 +4726,21 @@ impl LsmStore {
             if !next_vols.contains(&stale) {
                 batch.remove_volume(&stale.0, &stale.1);
                 vol_g.remove(&stale);
+            }
+        }
+
+        let key_g = self.inner.api_keys.pin();
+        let existing_keys: Vec<String> = key_g.keys().cloned().collect();
+        let mut next_keys = HashSet::with_capacity(state.api_keys.len());
+        for api_key in &state.api_keys {
+            next_keys.insert(api_key.key_id.clone());
+            batch.put_api_key(api_key)?;
+            key_g.insert(api_key.key_id.clone(), Arc::new(api_key.clone()));
+        }
+        for stale in existing_keys {
+            if !next_keys.contains(&stale) {
+                batch.remove_api_key(&stale);
+                key_g.remove(&stale);
             }
         }
 
@@ -5488,6 +5591,124 @@ impl LsmStore {
                 _ => Ok(None),
             }
         }
+    }
+
+    /// Creates a new scoped API key record (hash-only) in LSM/SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, duplicate `key_id`, or store failure.
+    pub fn create_api_key(&self, record: &ApiKeyRecord) -> Result<ApiKeyRecord, ControlError> {
+        validate_api_key_record(record)?;
+        let key_g = self.inner.api_keys.pin();
+        let inserted = key_g.compute(record.key_id.clone(), |entry| match entry {
+            Some(_) => Operation::Abort(()),
+            None => Operation::Insert(Arc::new(record.clone())),
+        });
+        if !matches!(inserted, Compute::Inserted(_, _)) {
+            return Err(ControlError::InvalidNodeState(format!(
+                "api key {} already exists",
+                record.key_id
+            )));
+        }
+        let seq = self.inner.alloc_seq();
+        let order = self.inner.alloc_order();
+        let audit = AuditEvent {
+            event_id: format!("audit-{seq}"),
+            at_unix_ms: record.created_unix_ms,
+            tenant: record.tenant.clone(),
+            sandbox: record.key_id.clone(),
+            action: "api_key.created".to_owned(),
+            actor: "control-plane".to_owned(),
+            operation_id: None,
+            details: json!({
+                "key_id": record.key_id,
+                "role": record.role.as_str(),
+                "tenant": record.tenant,
+            }),
+        };
+        let mut batch = self.inner.new_batch();
+        if let Err(err) = (|| -> Result<(), StoreError> {
+            batch.put_api_key(record)?;
+            batch.put_audit_event(order, &audit)?;
+            self.inner.commit_batch_with_meta(batch)
+        })() {
+            key_g.remove(&record.key_id);
+            return Err(ControlError::Store(err));
+        }
+        self.inner.audit_events.pin().insert(order, Arc::new(audit));
+        Ok(record.clone())
+    }
+
+    /// Looks up one API key record by `key_id`.
+    #[must_use]
+    pub fn get_api_key(&self, key_id: &str) -> Option<ApiKeyRecord> {
+        self.inner
+            .api_keys
+            .pin()
+            .get(key_id)
+            .map(|r| r.as_ref().clone())
+    }
+
+    /// Lists API key records, optionally filtered by `tenant`.
+    #[must_use]
+    pub fn list_api_keys(&self, tenant: Option<&str>) -> Vec<ApiKeyRecord> {
+        let mut out: Vec<ApiKeyRecord> = self
+            .inner
+            .api_keys
+            .pin()
+            .values()
+            .filter(|k| tenant.is_none_or(|t| k.tenant == t))
+            .map(|k| k.as_ref().clone())
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.key_id.cmp(&b.key_id))
+        });
+        out
+    }
+
+    /// Revokes and removes a persisted API key record by `key_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or store failure.
+    pub fn revoke_api_key(
+        &self,
+        key_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<Option<ApiKeyRecord>, ControlError> {
+        validate_api_key_id(key_id)?;
+        let key_g = self.inner.api_keys.pin();
+        let Some(existing) = key_g.get(key_id).cloned() else {
+            return Ok(None);
+        };
+        let mut removed = existing.as_ref().clone();
+        removed.revoked = true;
+        let seq = self.inner.alloc_seq();
+        let order = self.inner.alloc_order();
+        let audit = AuditEvent {
+            event_id: format!("audit-{seq}"),
+            at_unix_ms: now_unix_ms,
+            tenant: removed.tenant.clone(),
+            sandbox: removed.key_id.clone(),
+            action: "api_key.revoked".to_owned(),
+            actor: "control-plane".to_owned(),
+            operation_id: None,
+            details: json!({
+                "key_id": removed.key_id,
+                "role": removed.role.as_str(),
+                "tenant": removed.tenant,
+            }),
+        };
+        let mut batch = self.inner.new_batch();
+        batch.remove_api_key(key_id);
+        batch.put_audit_event(order, &audit)?;
+        self.inner.commit_batch_with_meta(batch)?;
+        key_g.remove(key_id);
+        self.inner.audit_events.pin().insert(order, Arc::new(audit));
+        Ok(Some(removed))
     }
 }
 

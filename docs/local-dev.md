@@ -238,4 +238,25 @@ mabox run --volume shared-cache:/data:ro -- cat /data/state.txt
 mabox volume rm shared-cache
 ```
 
+## Multi-Tenant API Keys, Quotas & Native TLS/mTLS (`mabox key`, `mabox quotas`)
+
+Admin tokens can mint tenant-scoped RBAC API keys (`admin`, `tenant`, `builder`,
+`readonly`), inspect live tenant quotas, and connect over custom-CA HTTPS or
+mutual TLS:
+
+```bash
+# Mint a tenant-scoped builder key and inspect tenant quota consumption
+mabox key create --tenant acme --role builder --id acme-ci --expires-in-secs 86400
+mabox key ls --tenant acme
+mabox quotas --tenant acme
+mabox key rm acme-ci
+
+# Connect to a native rustls TLS/mTLS control server
+export MABOX_ENDPOINT=https://mabox-control.example.com:8443
+export MABOX_TLS_CA_FILE=/etc/mabox/ca.pem
+export MABOX_TLS_CLIENT_CERT_FILE=/etc/mabox/client.pem
+export MABOX_TLS_CLIENT_KEY_FILE=/etc/mabox/client.key
+mabox quotas
+```
+
 

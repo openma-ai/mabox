@@ -23,19 +23,20 @@ use tokio_postgres::{Config, IsolationLevel, Row};
 
 use crate::normalized_ops;
 use crate::{
-    AuditEvent, CheckpointDeleteEvent, CheckpointRecord, CheckpointRef, CheckpointStatus,
-    ControlError, ControlState, ControlStore, CreateRequest, DEFRAG_MIGRATION_PLANNED_ACTION,
-    DefragConfig, DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest,
-    IdempotencyKey, LeaseRecord, NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand,
-    NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult,
-    NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch,
-    OperationKind, OperationPhase, OperationRef, PersistedExecRequest, PersistedExecResult,
-    PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec,
-    PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey,
-    SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
-    TemplateBuildEvent, TemplateRecord, VolumeAttachment, VolumeRecord, VolumeStatus,
-    VolumeSyncEvent, apply_template_build_event, build_postgres_tls, check_volume_attach_allowed,
-    normalize_pool_id, unix_now_ms, validate_checkpoint_id, validate_disk_size_mib,
+    ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointRecord, CheckpointRef,
+    CheckpointStatus, ControlError, ControlState, ControlStore, CreateRequest,
+    DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
+    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord, NodeApplyRequest,
+    NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
+    NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec,
+    NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, OperationKind, OperationPhase,
+    OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
+    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceConfig,
+    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxPolicy, SandboxRecord,
+    SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord,
+    VolumeAttachment, VolumeRecord, VolumeStatus, VolumeSyncEvent, apply_template_build_event,
+    build_postgres_tls, check_volume_attach_allowed, normalize_pool_id, unix_now_ms,
+    validate_api_key_id, validate_api_key_record, validate_checkpoint_id, validate_disk_size_mib,
     validate_pool_name, validate_template_id, validate_volume_id,
 };
 
@@ -122,6 +123,7 @@ CREATE UNLOGGED TABLE IF NOT EXISTS mabox_nodes (\
     preempting BOOLEAN NOT NULL DEFAULT FALSE,\
     pool TEXT NOT NULL DEFAULT 'default',\
     active_ingress_sandboxes JSONB NOT NULL DEFAULT '[]'::jsonb,\
+    cached_artifacts JSONB NOT NULL DEFAULT '[]'::jsonb,\
     insert_order BIGINT NOT NULL\
 ) WITH (fillfactor = 50);\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS physical_cpu BIGINT NOT NULL DEFAULT 0;\
@@ -130,6 +132,7 @@ ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS host_memory_used_pct SMALLINT N
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS preempting BOOLEAN NOT NULL DEFAULT FALSE;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS pool TEXT NOT NULL DEFAULT 'default';\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS active_ingress_sandboxes JSONB NOT NULL DEFAULT '[]'::jsonb;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS cached_artifacts JSONB NOT NULL DEFAULT '[]'::jsonb;\
 CREATE TABLE IF NOT EXISTS mabox_exec_requests (\
     operation_id TEXT PRIMARY KEY,\
     tenant_id TEXT NOT NULL,\
@@ -211,7 +214,16 @@ CREATE TABLE IF NOT EXISTS mabox_volumes (\
     PRIMARY KEY (tenant_id, volume_id)\
 );\
 CREATE INDEX IF NOT EXISTS idx_mabox_volumes_pool_status \
-    ON mabox_volumes (pool, status);";
+    ON mabox_volumes (pool, status);\
+CREATE TABLE IF NOT EXISTS mabox_api_keys (\
+    key_id TEXT PRIMARY KEY,\
+    tenant_id TEXT NOT NULL,\
+    role TEXT NOT NULL,\
+    created_unix_ms BIGINT NOT NULL,\
+    payload JSONB COMPRESSION lz4 NOT NULL\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_api_keys_tenant \
+    ON mabox_api_keys (tenant_id);";
 
 /// Registered pool-local `mabox-edge-proxy` instance stored in `mabox_edges`
 /// (or in-memory lock-free registry on non-PostgreSQL backends).
@@ -1381,7 +1393,7 @@ impl NormalizedPostgresStore {
         max_heartbeat_age_ms: u64,
     ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
         let mut assigned = Vec::new();
-        let mut pending: Vec<(String, String, u8, u32, u64, String)> = self
+        let mut pending: Vec<crate::PendingAssignmentCandidate> = self
             .load_async()
             .await?
             .sandboxes
@@ -1394,39 +1406,49 @@ impl NormalizedPostgresStore {
             })
             .map(|sb| {
                 let pool = sb.pool_id().to_owned();
-                (
-                    sb.tenant,
-                    sb.sandbox,
-                    sb.spec.vcpu_count,
-                    sb.spec.memory_mib,
-                    sb.revision,
+                let preferred_artifacts = crate::sandbox_preferred_artifacts(&sb, None, None);
+                crate::PendingAssignmentCandidate {
+                    tenant: sb.tenant,
+                    sandbox: sb.sandbox,
+                    vcpu_count: sb.spec.vcpu_count,
+                    memory_mib: sb.spec.memory_mib,
+                    revision: sb.revision,
                     pool,
-                )
+                    preferred_artifacts,
+                }
             })
             .collect();
-        pending.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        pending.sort_by(|left, right| {
+            left.tenant
+                .cmp(&right.tenant)
+                .then_with(|| left.sandbox.cmp(&right.sandbox))
+        });
 
-        for (tenant, sandbox, vcpu_count, memory_mib, revision, pool) in pending {
+        for candidate in pending {
             let state = self.load_async().await?;
-            let Some(target) = state.select_node_for_spec_with_strategy_in_pool(
-                u32::from(vcpu_count),
-                u64::from(memory_mib),
+            let Some(target) = state.select_node_for_spec_with_affinity_in_pool(
+                u32::from(candidate.vcpu_count),
+                u64::from(candidate.memory_mib),
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
-                Some(pool.as_str()),
+                Some(candidate.pool.as_str()),
+                &candidate.preferred_artifacts,
             ) else {
                 continue;
             };
             let key = SandboxKey::new(
-                tenant,
-                mabox_core::SandboxId::new(sandbox.clone())
+                candidate.tenant,
+                mabox_core::SandboxId::new(candidate.sandbox.clone())
                     .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
             )?;
             let node_id = NodeId::new(target.id)?;
-            let idem = IdempotencyKey::new(format!("auto-claim-{sandbox}-r{revision}"))?;
+            let idem = IdempotencyKey::new(format!(
+                "auto-claim-{}-r{}",
+                candidate.sandbox, candidate.revision
+            ))?;
             match self
-                .assign_node_async(&key, &node_id, revision, &idem)
+                .assign_node_async(&key, &node_id, candidate.revision, &idem)
                 .await
             {
                 Ok(cmd) => assigned.push((node_id, cmd)),
@@ -2891,6 +2913,185 @@ impl NormalizedPostgresStore {
         }
     }
 
+    /// Creates a new scoped API key record (hash-only) in `mabox_api_keys`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation, duplicate `key_id`, or PostgreSQL failure.
+    pub async fn create_api_key_async(
+        &self,
+        record: &ApiKeyRecord,
+    ) -> Result<ApiKeyRecord, ControlError> {
+        validate_api_key_record(record)?;
+        let client = self.get_client().await?;
+        let created_i64 = u64_to_i64(record.created_unix_ms, "api_key.created_unix_ms")?;
+        let stmt = client
+            .prepare_cached(
+                "INSERT INTO mabox_api_keys (key_id, tenant_id, role, created_unix_ms, payload) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT (key_id) DO NOTHING \
+                 RETURNING key_id",
+            )
+            .await
+            .map_err(backend_err)?;
+        let row = client
+            .query_opt(
+                &stmt,
+                &[
+                    &record.key_id,
+                    &record.tenant,
+                    &record.role.as_str(),
+                    &created_i64,
+                    &Json(record),
+                ],
+            )
+            .await
+            .map_err(backend_err)?;
+        if row.is_none() {
+            return Err(ControlError::InvalidNodeState(format!(
+                "api key {} already exists",
+                record.key_id
+            )));
+        }
+        let audit_stmt = client
+            .prepare_cached(
+                "INSERT INTO mabox_audit_events \
+                 (order_seq, event_id, at_unix_ms, tenant_id, sandbox_id, action, actor, operation_id, details) \
+                 VALUES (nextval('mabox_order_seq'), 'audit-' || nextval('mabox_control_seq'), $1, $2, $3, 'api_key.created', 'control-plane', NULL, $4)",
+            )
+            .await
+            .map_err(backend_err)?;
+        let details = json!({
+            "key_id": record.key_id,
+            "role": record.role.as_str(),
+            "tenant": record.tenant,
+        });
+        client
+            .execute(
+                &audit_stmt,
+                &[
+                    &created_i64,
+                    &record.tenant,
+                    &record.key_id,
+                    &Json(&details),
+                ],
+            )
+            .await
+            .map_err(backend_err)?;
+        Ok(record.clone())
+    }
+
+    /// Looks up one API key record by `key_id` from `mabox_api_keys`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on PostgreSQL failure.
+    pub async fn get_api_key_async(
+        &self,
+        key_id: &str,
+    ) -> Result<Option<ApiKeyRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached("SELECT payload FROM mabox_api_keys WHERE key_id = $1")
+            .await
+            .map_err(backend_err)?;
+        let row = client
+            .query_opt(&stmt, &[&key_id])
+            .await
+            .map_err(backend_err)?;
+        row.map(|r| {
+            let payload: Json<ApiKeyRecord> = r.try_get(0).map_err(backend_err)?;
+            Ok(payload.0)
+        })
+        .transpose()
+    }
+
+    /// Lists API key records from `mabox_api_keys`, optionally filtered by `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on PostgreSQL failure.
+    pub async fn list_api_keys_async(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<ApiKeyRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let rows = if let Some(t) = tenant {
+            let stmt = client
+                .prepare_cached(
+                    "SELECT payload FROM mabox_api_keys WHERE tenant_id = $1 \
+                     ORDER BY created_unix_ms DESC, key_id ASC",
+                )
+                .await
+                .map_err(backend_err)?;
+            client.query(&stmt, &[&t]).await.map_err(backend_err)?
+        } else {
+            let stmt = client
+                .prepare_cached(
+                    "SELECT payload FROM mabox_api_keys ORDER BY created_unix_ms DESC, key_id ASC",
+                )
+                .await
+                .map_err(backend_err)?;
+            client.query(&stmt, &[]).await.map_err(backend_err)?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let payload: Json<ApiKeyRecord> = row.try_get(0).map_err(backend_err)?;
+            out.push(payload.0);
+        }
+        Ok(out)
+    }
+
+    /// Revokes and removes a persisted API key from `mabox_api_keys`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or PostgreSQL failure.
+    pub async fn revoke_api_key_async(
+        &self,
+        key_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<Option<ApiKeyRecord>, ControlError> {
+        validate_api_key_id(key_id)?;
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached("DELETE FROM mabox_api_keys WHERE key_id = $1 RETURNING payload")
+            .await
+            .map_err(backend_err)?;
+        let Some(row) = client
+            .query_opt(&stmt, &[&key_id])
+            .await
+            .map_err(backend_err)?
+        else {
+            return Ok(None);
+        };
+        let payload: Json<ApiKeyRecord> = row.try_get(0).map_err(backend_err)?;
+        let mut removed = payload.0;
+        removed.revoked = true;
+        let now_i64 = u64_to_i64(now_unix_ms, "api_key.revoked_at")?;
+        let audit_stmt = client
+            .prepare_cached(
+                "INSERT INTO mabox_audit_events \
+                 (order_seq, event_id, at_unix_ms, tenant_id, sandbox_id, action, actor, operation_id, details) \
+                 VALUES (nextval('mabox_order_seq'), 'audit-' || nextval('mabox_control_seq'), $1, $2, $3, 'api_key.revoked', 'control-plane', NULL, $4)",
+            )
+            .await
+            .map_err(backend_err)?;
+        let details = json!({
+            "key_id": removed.key_id,
+            "role": removed.role.as_str(),
+            "tenant": removed.tenant,
+        });
+        client
+            .execute(
+                &audit_stmt,
+                &[&now_i64, &removed.tenant, &removed.key_id, &Json(&details)],
+            )
+            .await
+            .map_err(backend_err)?;
+        Ok(Some(removed))
+    }
+
     /// Async lock-free `reconcile_autopause`.
     ///
     /// # Errors
@@ -3515,7 +3716,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         tx,
         "SELECT node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib, \
                 physical_cpu, physical_memory_mib, host_memory_used_pct, preempting, \
-                pool, active_ingress_sandboxes \
+                pool, active_ingress_sandboxes, cached_artifacts \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -3596,6 +3797,16 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     )
     .await?;
 
+    let api_keys = query_all(
+        tx,
+        "SELECT payload FROM mabox_api_keys ORDER BY created_unix_ms DESC, key_id ASC",
+        |row| {
+            let payload: Json<ApiKeyRecord> = row.try_get(0).map_err(backend_err)?;
+            Ok(payload.0)
+        },
+    )
+    .await?;
+
     Ok(ControlState {
         version,
         store_revision: meta_rev.max(rev_seq),
@@ -3610,6 +3821,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         templates,
         checkpoints,
         volumes,
+        api_keys,
         next_sequence: meta_seq.max(ctrl_seq),
     })
 }
@@ -3990,14 +4202,16 @@ async fn apply_node_delta(
         let preempting = node.preempting;
         let pool = node.pool_id();
         let active_ingress = Json(&node.active_ingress_sandboxes);
+        let cached_artifacts = Json(&node.cached_artifacts);
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
             .prepare_cached(
                 "INSERT INTO mabox_nodes (\
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
-                     host_memory_used_pct, preempting, pool, active_ingress_sandboxes, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+                     host_memory_used_pct, preempting, pool, active_ingress_sandboxes, \
+                     cached_artifacts, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -4008,6 +4222,7 @@ async fn apply_node_delta(
                      preempting = EXCLUDED.preempting, \
                      pool = EXCLUDED.pool, \
                      active_ingress_sandboxes = EXCLUDED.active_ingress_sandboxes, \
+                     cached_artifacts = EXCLUDED.cached_artifacts, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -4025,6 +4240,7 @@ async fn apply_node_delta(
                 &preempting,
                 &pool,
                 &active_ingress,
+                &cached_artifacts,
                 &insert_order,
             ],
         )
@@ -4315,6 +4531,10 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
         pool: row.try_get(8).map_err(backend_err)?,
         active_ingress_sandboxes: row
             .try_get::<_, Json<Vec<String>>>(9)
+            .map_err(backend_err)?
+            .0,
+        cached_artifacts: row
+            .try_get::<_, Json<Vec<String>>>(10)
             .map_err(backend_err)?
             .0,
     })

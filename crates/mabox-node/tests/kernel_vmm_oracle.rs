@@ -3461,6 +3461,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 preempting: false,
                 pool: "gcp-us".to_owned(),
                 active_ingress_sandboxes: Vec::new(),
+                ..NodeHeartbeatMetrics::default()
             },
             1_000,
         )
@@ -3477,6 +3478,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 preempting: false,
                 pool: "gcp-us".to_owned(),
                 active_ingress_sandboxes: Vec::new(),
+                ..NodeHeartbeatMetrics::default()
             },
             1_000,
         )
@@ -3493,6 +3495,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 preempting: false,
                 pool: "hetzner-eu".to_owned(),
                 active_ingress_sandboxes: Vec::new(),
+                ..NodeHeartbeatMetrics::default()
             },
             1_000,
         )
@@ -3999,6 +4002,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                     preempting: false,
                     pool: "gcp-us".to_owned(),
                     active_ingress_sandboxes: active_live,
+                    ..NodeHeartbeatMetrics::default()
                 },
                 10_000,
             )
@@ -4056,6 +4060,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                     preempting: false,
                     pool: "gcp-us".to_owned(),
                     active_ingress_sandboxes: Vec::new(),
+                    ..NodeHeartbeatMetrics::default()
                 },
                 21_000,
             )

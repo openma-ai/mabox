@@ -205,8 +205,22 @@ fn serve_framed_stdio() -> Result<(), Box<dyn std::error::Error>> {
 fn serve_tcp() -> Result<(), Box<dyn std::error::Error>> {
     let capabilities = require_firecracker_host()?;
     let address = env::var("MABOX_NODE_ADDR").unwrap_or_else(|_| "0.0.0.0:9090".to_owned());
+    let tls_options = mabox_control::TlsServerOptions::from_env()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let tls_config = match &tls_options {
+        Some(opts) => Some(
+            mabox_control::build_rustls_server_config(opts)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
+        ),
+        None => None,
+    };
+    let transport_mode = match &tls_options {
+        Some(opts) if opts.client_ca_file.is_some() => "mTLS",
+        Some(_) => "TLS",
+        None => "TCP",
+    };
     eprintln!(
-        "mabox-node-agent TCP transport listening on {address} kvm={} vsock={} tun={}",
+        "mabox-node-agent {transport_mode} transport listening on {address} kvm={} vsock={} tun={}",
         capabilities.kvm, capabilities.vsock, capabilities.tun
     );
     let firecracker_bin = required_path("MABOX_FIRECRACKER_BIN")?;
@@ -220,14 +234,39 @@ fn serve_tcp() -> Result<(), Box<dyn std::error::Error>> {
     let mut node = LoopbackNode::new(mabox_node::NodeAgent::new(runtime));
     let listener = TcpListener::bind(&address)?;
     for stream in listener.incoming() {
-        let stream = stream?;
+        let mut stream = stream?;
         let peer = stream.peer_addr().ok();
-        eprintln!("mabox-node-agent accepted node connection from {peer:?}");
-        let mut reader = stream.try_clone()?;
-        let mut writer = stream;
-        if let Err(error) = serve_framed_connection(&mut reader, &mut writer, &mut node, &profiles)
-        {
-            eprintln!("mabox-node-agent connection ended with error: {error}");
+        if let Some(cfg) = &tls_config {
+            let conn = match rustls::ServerConnection::new(Arc::clone(cfg)) {
+                Ok(conn) => conn,
+                Err(error) => {
+                    eprintln!("mabox-node-agent TLS init failed for {peer:?}: {error}");
+                    continue;
+                }
+            };
+            let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+            while tls_stream.conn.is_handshaking() {
+                if let Err(error) = tls_stream.conn.complete_io(&mut tls_stream.sock) {
+                    eprintln!("mabox-node-agent TLS/mTLS handshake rejected {peer:?}: {error}");
+                    break;
+                }
+            }
+            if tls_stream.conn.is_handshaking() {
+                continue;
+            }
+            let peer_id = mabox_control::extract_peer_identity(tls_stream.conn.peer_certificates())
+                .map(|id| id.subject_label());
+            eprintln!(
+                "mabox-node-agent accepted {transport_mode} node connection from {peer:?} (peer={peer_id:?})"
+            );
+            if let Err(error) = serve_framed_duplex(&mut tls_stream, &mut node, &profiles) {
+                eprintln!("mabox-node-agent {transport_mode} connection ended with error: {error}");
+            }
+        } else {
+            eprintln!("mabox-node-agent accepted node connection from {peer:?}");
+            if let Err(error) = serve_framed_duplex(&mut stream, &mut node, &profiles) {
+                eprintln!("mabox-node-agent connection ended with error: {error}");
+            }
         }
     }
     Ok(())
@@ -298,6 +337,7 @@ impl ControlTransport for HttpControlTransport {
             host_memory_used_pct: request.host_memory_used_pct,
             preempting: request.preempting,
             active_ingress_sandboxes: request.active_ingress_sandboxes,
+            cached_artifacts: request.cached_artifacts,
         };
         let mut guard = self.poll_client.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -793,28 +833,47 @@ fn serve_framed_connection<R: Read, W: Write>(
     profiles: &ProfileCatalog,
 ) -> Result<(), Box<dyn std::error::Error>> {
     while let Some(message) = read_node_frame(reader)? {
-        let response = match message {
-            NodeWireMessage::Apply(request) => match validated_spec(&request, profiles) {
-                Ok(spec) => {
-                    match node.apply_with_policy(&request.command, &spec, &request.spec.policy) {
-                        Ok(event) => NodeWireMessage::Event(event),
-                        Err(error) => NodeWireMessage::Error {
-                            message: error.to_string(),
-                        },
-                    }
-                }
-                Err(error) => NodeWireMessage::Error {
-                    message: error.clone(),
-                },
-            },
-            other => NodeWireMessage::Error {
-                message: format!("unexpected node message: {other:?}"),
-            },
-        };
+        let response = apply_framed_message(message, node, profiles);
         write_node_frame(writer, &response)?;
         writer.flush()?;
     }
     Ok(())
+}
+
+fn serve_framed_duplex<S: Read + Write>(
+    stream: &mut S,
+    node: &mut LoopbackNode<mabox_node::FirecrackerRuntime>,
+    profiles: &ProfileCatalog,
+) -> Result<(), Box<dyn std::error::Error>> {
+    while let Some(message) = read_node_frame(stream)? {
+        let response = apply_framed_message(message, node, profiles);
+        write_node_frame(stream, &response)?;
+        stream.flush()?;
+    }
+    Ok(())
+}
+
+fn apply_framed_message(
+    message: NodeWireMessage,
+    node: &mut LoopbackNode<mabox_node::FirecrackerRuntime>,
+    profiles: &ProfileCatalog,
+) -> NodeWireMessage {
+    match message {
+        NodeWireMessage::Apply(request) => match validated_spec(&request, profiles) {
+            Ok(spec) => {
+                match node.apply_with_policy(&request.command, &spec, &request.spec.policy) {
+                    Ok(event) => NodeWireMessage::Event(event),
+                    Err(error) => NodeWireMessage::Error {
+                        message: error.to_string(),
+                    },
+                }
+            }
+            Err(error) => NodeWireMessage::Error { message: error },
+        },
+        other => NodeWireMessage::Error {
+            message: format!("unexpected node message: {other:?}"),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1113,6 +1172,8 @@ struct NodePollRequest {
     preempting: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     active_ingress_sandboxes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cached_artifacts: Vec<String>,
 }
 
 fn parse_edge_tunnel_addrs(addrs_csv: Option<&str>, single_addr: Option<&str>) -> Vec<String> {
@@ -1989,6 +2050,7 @@ fn runtime_config(
             .as_deref(),
     );
     config.profiles = ProfileCatalog::from_env()?;
+    config.storage_config = mabox_node::layer_store_config_from_env();
     config.balloon = parse_balloon_config(
         env::var("MABOX_BALLOON_MIB").ok().as_deref(),
         env::var("MABOX_FREE_PAGE_REPORTING").ok().as_deref(),
@@ -2556,7 +2618,7 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_help() {
     println!(
-        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  probe                Report Firecracker and local container capabilities as JSON\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_RUNTIME (default firecracker; local non-cloud serve-control also accepts auto, container, in-memory)\n  MABOX_CONTAINER_ENGINE (optional docker or podman executable for container runtime)\n  MABOX_LOCAL_DEFAULT_IMAGE (default alpine:3.20 when mapping /rootfs.ext4 in container runtime)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_REMOTE_PREFETCH_CHUNKS (adjacent chunks coalesced per cold-node Range-GET miss, default 2)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)"
+        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  probe                Report Firecracker and local container capabilities as JSON\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_RUNTIME (default firecracker; local non-cloud serve-control also accepts auto, container, in-memory)\n  MABOX_CONTAINER_ENGINE (optional docker or podman executable for container runtime)\n  MABOX_LOCAL_DEFAULT_IMAGE (default alpine:3.20 when mapping /rootfs.ext4 in container runtime)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_HOT_CACHE_MIB (node-local hot CAS cache capacity in MiB, default 512)\n  MABOX_WARM_CACHE_MIB (node-local warm CAS cache capacity in MiB, default 8192)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_REMOTE_PREFETCH_CHUNKS (adjacent chunks coalesced per cold-node Range-GET miss, default 2)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)\n  MABOX_TLS_CERT_FILE / MABOX_TLS_KEY_FILE / MABOX_TLS_CLIENT_CA_FILE (native rustls TLS/mTLS for serve-tcp)\n  MABOX_TLS_CA_FILE / MABOX_TLS_CLIENT_CERT_FILE / MABOX_TLS_CLIENT_KEY_FILE (native rustls TLS/mTLS client for serve-control)"
     );
 }
 
@@ -2919,6 +2981,7 @@ MemAvailable:   12000000 kB
             host_memory_used_pct: 0,
             preempting: false,
             active_ingress_sandboxes: Vec::new(),
+            cached_artifacts: Vec::new(),
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
@@ -3145,9 +3208,11 @@ MemAvailable:   12000000 kB
             host_memory_used_pct: 30,
             preempting: false,
             active_ingress_sandboxes: vec!["sb-vnc".to_owned()],
+            cached_artifacts: vec!["cp:tmpl-py-v1/golden-v1".to_owned()],
         };
         let encoded = serde_json::to_value(&req).expect("serialize poll");
         assert_eq!(encoded["pool"], "gcp-us");
         assert_eq!(encoded["active_ingress_sandboxes"][0], "sb-vnc");
+        assert_eq!(encoded["cached_artifacts"][0], "cp:tmpl-py-v1/golden-v1");
     }
 }

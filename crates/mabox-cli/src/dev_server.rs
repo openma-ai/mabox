@@ -200,6 +200,7 @@ impl ControlTransport for DirectControlTransport {
                 preempting: request.preempting,
                 pool: request.pool,
                 active_ingress_sandboxes: request.active_ingress_sandboxes,
+                cached_artifacts: request.cached_artifacts,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -603,6 +604,7 @@ fn build_managed_runtime(
             cfg.chunked_lazy_memory = true;
             cfg.overcommit = options.overcommit_config();
             cfg.profiles = profiles;
+            cfg.storage_config = mabox_node::layer_store_config_from_env();
             Ok((
                 ManagedRuntime::Firecracker(Box::new(FirecrackerRuntime::new(cfg))),
                 None,

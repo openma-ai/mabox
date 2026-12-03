@@ -642,6 +642,36 @@ impl ManagedRuntime {
         }
     }
 
+    /// Returns the backing `LayerStore` root directory for lock-free
+    /// cache-affinity scanning when the backend uses CAS storage.
+    #[must_use]
+    pub fn storage_root(&self) -> Option<PathBuf> {
+        match self {
+            Self::Firecracker(runtime) => Some(runtime.storage().root().to_path_buf()),
+            Self::AppleVz(runtime) => Some(runtime.storage().root().to_path_buf()),
+            Self::LinuxNamespace(runtime) => Some(runtime.storage().root().to_path_buf()),
+            Self::Wsl(runtime) => Some(runtime.storage().root().to_path_buf()),
+            Self::Container(_) | Self::InMemory(_) => None,
+        }
+    }
+
+    /// Returns the local hardware checkpoint directory when running on `AppleVz`.
+    #[must_use]
+    pub fn vz_checkpoints_root(&self) -> Option<PathBuf> {
+        match self {
+            Self::AppleVz(runtime) => runtime
+                .storage()
+                .root()
+                .parent()
+                .map(|work_dir| work_dir.join("checkpoints")),
+            Self::Firecracker(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
     /// Runs local storage GC when backed by a CAS layer store.
     ///
     /// # Errors

@@ -136,17 +136,19 @@ and `MABOX_MOUNT_HOOK`. `autopause` is a controller decision. The
 runtime only receives the resulting pause command.
 
 The cloud node path polls `/v1/node/poll`, applies returned lifecycle commands
-and guest commands,
-and posts the resulting event to `/v1/event`. The current HTTP and node TCP
-listeners are plain transport vertical slices. They must stay on a private
-network or behind an mTLS gateway before production exposure. The chart's
-cloud profile keeps node execution and control metadata as separate workloads.
-The first successful poll after a node-agent restart asks the control plane to
-fail closed for runtimes that have no reattach protocol.
+and guest commands, and posts the resulting event to `/v1/event`. Native `rustls`
+TLS 1.2/1.3 and mutual-TLS (mTLS) are built directly into `mabox-control-server`,
+`mabox-node-agent` (`serve-control` and `serve-tcp`), and the `mabox` CLI via
+`MABOX_TLS_*` environment variables (see below). The chart's cloud profile keeps
+node execution and control metadata as separate workloads. The first successful
+poll after a node-agent restart asks the control plane to fail closed for
+runtimes that have no reattach protocol.
 
 When `MABOX_NODE_REGISTRATION_TOKEN` is configured, node poll and event
-requests must include the same token. This is a lightweight bootstrap check
-and does not replace TLS or workload identity.
+requests without a verified mTLS client certificate must include the same token
+(compared in constant time). For zero-trust worker identity, configure
+`MABOX_TLS_CLIENT_CA_FILE`, `MABOX_NODE_REQUIRE_MTLS=true`, and
+`MABOX_NODE_BIND_CERT_CN=true`.
 
 `PostgresStore` (`MABOX_DATABASE_SCHEMA=jsonb`) persists the
 complete control state as one JSONB document with an optimistic BIGINT
@@ -260,6 +262,57 @@ aggregate tenant storage quotas:
   `MABOX_MOUNT_HOOK` or `MABOX_VAULT_HOOK` scripts (`MountKind::HostPath` and
   external vault URIs such as `vault://` continue to fail closed unless their
   respective hooks are configured).
+
+## Multi-Tenant Auth, RBAC, Quotas & Native TLS/mTLS (`/v1/keys`, `/v1/quotas`)
+
+`mabox-control-server` supports multi-tenant scoped API keys, stateless HS256
+JWT authentication, fail-closed RBAC roles, lock-free per-tenant rate limiting,
+multi-resource tenant quotas, and native `rustls` TLS/mTLS:
+
+- **API keys (`/v1/keys`, admin-only)**:
+  - `POST /v1/keys` mints a CSPRNG token (`mbx_<key_id>.<secret>`) and stores
+    only its SHA-256 hash across all `ControlRepository` backends (PostgreSQL
+    `mabox_api_keys`, SQLite `mabox_api_keys`, LSM `api_keys`, File/Memory).
+  - `GET /v1/keys[?tenant=...]` lists non-secret key metadata (never exposing
+    `key_hash` or plaintext tokens).
+  - `DELETE /v1/keys/{key_id}` revokes a key immediately and appends an
+    `api_key.revoked` audit event.
+  - `MABOX_API_KEYS_JSON` optionally bootstraps static/GitOps keys on startup.
+- **Stateless HS256 JWTs**: configure `MABOX_JWT_SECRET` (plus optional
+  `MABOX_JWT_ISSUER` and `MABOX_JWT_AUDIENCE`). Verification enforces
+  `alg == "HS256"`, constant-time HMAC validation, `exp`/`nbf`, and a mandatory
+  non-empty `tenant` claim for every non-`admin` role.
+- **RBAC roles & strict server-side tenant binding**:
+  - `admin`: full cluster, node, edge, autoscaler, and `/v1/keys` access.
+  - `tenant`: sandbox, template, checkpoint, volume, metering, audit, and quota
+    operations strictly bound to the credential's tenant (`403 Forbidden` on
+    cross-tenant requests or foreign operation/route lookups).
+  - `builder`: template CRUD (`/v1/templates*`) plus `/v1/profiles` and
+    `/v1/quotas` within its bound tenant.
+  - `read_only`: read-only `GET` endpoints and `POST /v1/command` (`op: "get"`)
+    within its bound tenant.
+- **Per-tenant rate limiting & multi-resource quotas (`GET /v1/quotas`)**:
+  - `MABOX_TENANT_RATE_LIMIT_RPS` / `MABOX_TENANT_RATE_LIMIT_BURST`: lock-free
+    per-tenant token-bucket rate limiter returning `429 Too Many Requests` with
+    `Retry-After`.
+  - `MABOX_MAX_CONCURRENT_BUILDS_PER_TENANT`: caps concurrent `Pending` +
+    `Building` template builds per tenant (`429`).
+  - `MABOX_MAX_STORAGE_BYTES_PER_TENANT`: caps aggregate checkpoint + persistent
+    volume storage bytes per tenant (`429`).
+  - `MABOX_MAX_EGRESS_BYTES_PER_TENANT` & `MABOX_EGRESS_QUOTA_WINDOW_MS`
+    (default 24h): caps rolling proxy egress bytes per tenant (`429`).
+  - `GET /v1/quotas[?tenant=...]` returns configured ceilings alongside live
+    per-tenant resource consumption.
+- **Native `rustls` TLS / mTLS**:
+  - Server (`mabox-control-server`, `mabox-node-agent serve-tcp`):
+    `MABOX_TLS_CERT_FILE`, `MABOX_TLS_KEY_FILE`, optional
+    `MABOX_TLS_CLIENT_CA_FILE` (strict mTLS by default, or mixed mode with
+    `MABOX_TLS_ALLOW_OPTIONAL_CLIENT_CERT=true`), `MABOX_NODE_REQUIRE_MTLS=true`,
+    and `MABOX_NODE_BIND_CERT_CN=true` (binds worker `node_id` / `edge_id` to
+    verified client cert CN/DNS SAN).
+  - Clients (`mabox-node-agent serve-control`, `mabox` CLI):
+    `MABOX_TLS_CA_FILE`, `MABOX_TLS_CLIENT_CERT_FILE`, and
+    `MABOX_TLS_CLIENT_KEY_FILE`.
 
 
 

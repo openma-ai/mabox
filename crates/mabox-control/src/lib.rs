@@ -19,6 +19,7 @@ use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+pub mod auth;
 pub mod autoscaler;
 pub mod checkpoints;
 pub mod http_client;
@@ -26,16 +27,29 @@ pub mod http_server;
 mod lsm_store;
 mod normalized_ops;
 mod normalized_postgres;
+pub mod quotas;
 pub mod repository;
 mod sqlite_store;
 pub mod templates;
+pub mod tls;
 pub mod volumes;
+pub use auth::{
+    API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuthError, AuthPrincipal,
+    BootstrapApiKeySpec, CreatedApiKey, JwtClaims, JwtConfig, Role, authorize_route,
+    constant_time_eq, generate_api_key, hash_api_key_token, parse_bootstrap_api_keys,
+    sign_jwt_hs256, validate_api_key_id, validate_api_key_record, verify_api_key_against_records,
+    verify_jwt_hs256,
+};
 pub use checkpoints::{
     CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, NodeCheckpointDeleteDispatch,
     check_checkpoint_delete_safety, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
 };
 pub use lsm_store::{LsmDurability, LsmStore};
 pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
+pub use quotas::{
+    DEFAULT_EGRESS_QUOTA_WINDOW_MS, RateLimitExceeded, TenantQuotaLimits, TenantQuotaUsage,
+    TenantQuotaView, TenantRateLimiter, compute_tenant_quota_usage,
+};
 pub use repository::{
     ControlRepository, ControlStoreRepository, OperationLookup, PendingNodeDispatches, RepoFuture,
 };
@@ -43,6 +57,10 @@ pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{
     NodeTemplateBuildDispatch, TemplateBuildEvent, TemplateBuildStep, TemplateOciMetadata,
     TemplateRecord, TemplateSpec, TemplateStatus, apply_template_build_event, validate_template_id,
+};
+pub use tls::{
+    PeerTlsIdentity, TlsClientOptions, TlsServerOptions, build_rustls_client_config,
+    build_rustls_server_config, extract_peer_identity, install_rustls_crypto_provider,
 };
 pub use volumes::{
     MAX_DISK_SIZE_MIB, MIN_DISK_SIZE_MIB, NodeVolumeDeleteDispatch, VolumeAttachment, VolumeRecord,
@@ -1841,6 +1859,7 @@ pub trait ControlStore {
             && !metrics.preempting
             && is_default_pool_id(&metrics.pool)
             && metrics.active_ingress_sandboxes.is_empty()
+            && metrics.cached_artifacts.is_empty()
         {
             return self.try_heartbeat(
                 node,
@@ -2605,6 +2624,7 @@ impl ControlStore for MemoryStore {
     ) -> Result<Option<()>, ControlError> {
         self.ensure_indexes();
         let pool = normalize_pool_id(&metrics.pool).to_owned();
+        let cached_artifacts = normalize_cached_artifacts(metrics.cached_artifacts);
         if let Some(&index) = self.indexes.node_by_id.get(&node.0) {
             let existing = &mut self.state.nodes[index];
             existing.last_heartbeat_unix_ms = now_unix_ms;
@@ -2616,6 +2636,7 @@ impl ControlStore for MemoryStore {
             existing.preempting = metrics.preempting;
             existing.pool = pool;
             existing.active_ingress_sandboxes = metrics.active_ingress_sandboxes;
+            existing.cached_artifacts = cached_artifacts;
         } else {
             let index = self.state.nodes.len();
             self.state.nodes.push(PersistedNode {
@@ -2629,6 +2650,7 @@ impl ControlStore for MemoryStore {
                 preempting: metrics.preempting,
                 pool,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
+                cached_artifacts,
             });
             self.indexes.node_by_id.insert(node.0.clone(), index);
         }
@@ -2753,6 +2775,8 @@ pub struct ControlState {
     pub checkpoints: Vec<CheckpointRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<VolumeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_keys: Vec<ApiKeyRecord>,
     next_sequence: u64,
 }
 
@@ -2820,6 +2844,137 @@ pub struct PersistedIdempotency {
     pub operation_id: String,
 }
 
+/// Maximum number of locally cached artifact affinity keys persisted per node.
+pub const MAX_NODE_CACHED_ARTIFACTS: usize = 256;
+const MAX_AFFINITY_KEY_BYTES: usize = 256;
+
+/// Formats a canonical checkpoint/Golden Snapshot cache-affinity key.
+#[must_use]
+pub fn format_checkpoint_affinity_key(source_sandbox: &str, checkpoint_id: &str) -> String {
+    format!("cp:{source_sandbox}/{checkpoint_id}")
+}
+
+/// Formats a canonical CAS blob cache-affinity key (`cas:<64-lower-hex>`) from
+/// a raw digest, `sha256:<hex>`, or `cas://<hex>` image reference.
+#[must_use]
+pub fn format_cas_affinity_key(image_or_digest: &str) -> Option<String> {
+    let trimmed = image_or_digest.trim();
+    let rest = trimmed
+        .strip_prefix("cas://")
+        .or_else(|| trimmed.strip_prefix("cas:"))
+        .unwrap_or(trimmed);
+    let hex = rest.strip_prefix("sha256:").unwrap_or(rest);
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("cas:{}", hex.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
+/// Sanitizes, sorts, deduplicates, and bounds a node's reported cached artifact
+/// affinity keys for deterministic heartbeat equality and bounded storage.
+#[must_use]
+pub fn normalize_cached_artifacts(keys: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = keys
+        .into_iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_AFFINITY_KEY_BYTES
+                || trimmed.bytes().any(|b| b.is_ascii_control())
+            {
+                return None;
+            }
+            Some(trimmed.to_owned())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(MAX_NODE_CACHED_ARTIFACTS);
+    out
+}
+
+/// Derives priority-ordered cache-affinity keys for placing `sandbox`.
+///
+/// Earlier keys carry higher preference:
+/// 1. Exact target checkpoint (explicit restore `checkpoint_id` or persisted
+///    `sandbox.checkpoint`)
+/// 2. Template or profile Golden Snapshot (`cp:<source>/<checkpoint>`)
+/// 3. Content-addressed base rootfs (`cas:<sha256>`)
+#[must_use]
+pub fn sandbox_preferred_artifacts(
+    sandbox: &PersistedSandbox,
+    override_checkpoint_id: Option<&str>,
+    profiles: Option<&ProfileCatalog>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut push_unique = |key: String| {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    };
+
+    if let Some(cp_id) = override_checkpoint_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let source = sandbox
+            .checkpoint
+            .as_ref()
+            .filter(|cp| cp.checkpoint_id == cp_id)
+            .map_or(sandbox.sandbox.as_str(), |cp| cp.source_sandbox.as_str());
+        push_unique(format_checkpoint_affinity_key(source, cp_id));
+    } else if let Some(cp) = &sandbox.checkpoint {
+        push_unique(format_checkpoint_affinity_key(
+            &cp.source_sandbox,
+            &cp.checkpoint_id,
+        ));
+    } else if let Some(golden) = &sandbox.policy.template_snapshot {
+        push_unique(format_checkpoint_affinity_key(
+            &golden.source_sandbox,
+            &golden.checkpoint_id,
+        ));
+    } else if let Some(catalog) = profiles {
+        if let Some(profile_name) = sandbox.policy.profile.as_deref() {
+            if let Some(golden) = catalog
+                .get(profile_name)
+                .and_then(|profile| profile.golden_snapshot.as_ref())
+            {
+                push_unique(format_checkpoint_affinity_key(
+                    &golden.source_sandbox,
+                    &golden.checkpoint_id,
+                ));
+            }
+        } else if sandbox.policy.template.is_none()
+            && let Some(default_profile) = catalog.get("default")
+            && let Some(golden) = &default_profile.golden_snapshot
+            && sandbox.spec.vcpu_count == default_profile.default_vcpu_count
+            && sandbox.spec.memory_mib == default_profile.default_memory_mib
+        {
+            push_unique(format_checkpoint_affinity_key(
+                &golden.source_sandbox,
+                &golden.checkpoint_id,
+            ));
+        }
+    }
+
+    if let Some(cas_key) = format_cas_affinity_key(&sandbox.spec.image_ref) {
+        push_unique(cas_key);
+    }
+
+    keys
+}
+
+pub(crate) struct PendingAssignmentCandidate {
+    pub(crate) tenant: String,
+    pub(crate) sandbox: String,
+    pub(crate) vcpu_count: u8,
+    pub(crate) memory_mib: u32,
+    pub(crate) revision: u64,
+    pub(crate) pool: String,
+    pub(crate) preferred_artifacts: Vec<String>,
+}
+
 /// Extended worker-node capacity, pool membership, pressure, preemption, and live
 /// ingress telemetry sent on heartbeats.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2846,6 +3001,10 @@ pub struct NodeHeartbeatMetrics {
     /// Sandbox IDs currently serving active ingress streams (HTTP/WS/VNC/PTY) on this host.
     #[serde(default)]
     pub active_ingress_sandboxes: Vec<String>,
+    /// Sorted, deduplicated local cache-affinity keys (`cp:<sandbox>/<id>`, `cas:<sha256>`)
+    /// ready on this host for zero-download template launches and checkpoint restores.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_artifacts: Vec<String>,
 }
 
 impl Default for NodeHeartbeatMetrics {
@@ -2859,6 +3018,7 @@ impl Default for NodeHeartbeatMetrics {
             preempting: false,
             pool: default_pool_id(),
             active_ingress_sandboxes: Vec::new(),
+            cached_artifacts: Vec::new(),
         }
     }
 }
@@ -2881,6 +3041,8 @@ pub struct PersistedNode {
     pub pool: String,
     #[serde(default)]
     pub active_ingress_sandboxes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_artifacts: Vec<String>,
 }
 
 impl PersistedNode {
@@ -2951,6 +3113,9 @@ pub struct NodeCapacityView {
     pub overcommitted: bool,
     /// Whether the node is accepting new placements (`capacity > 0 && !preempting`).
     pub schedulable: bool,
+    /// Locally cached template/checkpoint artifact keys reported by this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_artifacts: Vec<String>,
 }
 
 impl ControlState {
@@ -3048,6 +3213,7 @@ impl ControlState {
                     schedulable: node.capacity_cpu > 0
                         && node.capacity_memory_mib > 0
                         && !node.preempting,
+                    cached_artifacts: node.cached_artifacts.clone(),
                 }
             })
             .collect()
@@ -3064,6 +3230,41 @@ impl ControlState {
         max_heartbeat_age_ms: u64,
         strategy: SchedulerStrategy,
         pool: Option<&str>,
+    ) -> Option<NodeCapacityView> {
+        self.select_node_for_spec_with_affinity_in_pool(
+            vcpu_count,
+            memory_mib,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            pool,
+            &[],
+        )
+    }
+
+    /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
+    /// the requested [`SchedulerStrategy`], optionally restricted to `pool`, with
+    /// **soft cache affinity** toward nodes already holding `preferred_artifacts`.
+    ///
+    /// Soft affinity never overrides physical capacity health:
+    /// 1. Nodes that fit inside the 1:1 physical comfort zone always beat
+    ///    overcommitted sponge nodes.
+    /// 2. Inside the 1:1 comfort zone, nodes matching an earlier (higher-priority)
+    ///    key in `preferred_artifacts` beat colder nodes, then tie-break via
+    ///    `strategy` (`MostLoaded` / `LeastLoaded`).
+    /// 3. Inside the overcommit sponge zone, lower `host_memory_used_pct` comes
+    ///    first to protect against host OOM, followed by `preferred_artifacts`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_node_for_spec_with_affinity_in_pool(
+        &self,
+        vcpu_count: u32,
+        memory_mib: u64,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        pool: Option<&str>,
+        preferred_artifacts: &[String],
     ) -> Option<NodeCapacityView> {
         let target_pool = pool.map(normalize_pool_id);
         let candidates = self.node_capacities().into_iter().filter(|node| {
@@ -3086,13 +3287,37 @@ impl ControlState {
             node.allocated_cpu.saturating_add(vcpu_count) <= node.physical_cpu
                 && node.allocated_memory_mib.saturating_add(memory_mib) <= node.physical_memory_mib
         };
+        let affinity_rank = |node: &NodeCapacityView| -> usize {
+            if preferred_artifacts.is_empty() || node.cached_artifacts.is_empty() {
+                return 0;
+            }
+            for (idx, wanted) in preferred_artifacts.iter().enumerate() {
+                if node.cached_artifacts.iter().any(|cached| cached == wanted) {
+                    return preferred_artifacts.len().saturating_sub(idx);
+                }
+            }
+            0
+        };
         match strategy {
             SchedulerStrategy::LeastLoaded => candidates.max_by(|left, right| {
                 let left_comfort = fits_comfort(left);
                 let right_comfort = fits_comfort(right);
+                let left_affinity = affinity_rank(left);
+                let right_affinity = affinity_rank(right);
                 left_comfort
                     .cmp(&right_comfort)
-                    .then_with(|| right.host_memory_used_pct.cmp(&left.host_memory_used_pct))
+                    .then_with(|| {
+                        if left_comfort {
+                            left_affinity.cmp(&right_affinity).then_with(|| {
+                                right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
+                            })
+                        } else {
+                            right
+                                .host_memory_used_pct
+                                .cmp(&left.host_memory_used_pct)
+                                .then_with(|| left_affinity.cmp(&right_affinity))
+                        }
+                    })
                     .then_with(|| left.available_memory_mib.cmp(&right.available_memory_mib))
                     .then_with(|| left.available_cpu.cmp(&right.available_cpu))
                     .then_with(|| right.id.cmp(&left.id))
@@ -3100,26 +3325,30 @@ impl ControlState {
             SchedulerStrategy::MostLoaded => candidates.max_by(|left, right| {
                 let left_comfort = fits_comfort(left);
                 let right_comfort = fits_comfort(right);
+                let left_affinity = affinity_rank(left);
+                let right_affinity = affinity_rank(right);
                 let left_active = left.active_sandboxes > 0;
                 let right_active = right.active_sandboxes > 0;
                 left_comfort
                     .cmp(&right_comfort)
                     .then_with(|| {
                         if left_comfort {
-                            // Inside 1:1 comfort zone: bin-pack onto active nodes with tightest
-                            // remaining physical/effective headroom.
-                            left_active
-                                .cmp(&right_active)
+                            // Inside 1:1 comfort zone: prefer warm cache hits first, then
+                            // bin-pack onto active nodes with tightest physical headroom.
+                            left_affinity
+                                .cmp(&right_affinity)
+                                .then_with(|| left_active.cmp(&right_active))
                                 .then_with(|| {
                                     right.available_memory_mib.cmp(&left.available_memory_mib)
                                 })
                                 .then_with(|| right.available_cpu.cmp(&left.available_cpu))
                         } else {
                             // Inside mild overcommit sponge zone: prefer lower host RAM pressure
-                            // and more remaining sponge headroom so bursts spread safely.
+                            // first so bursts spread safely, then warm cache hits and headroom.
                             right
                                 .host_memory_used_pct
                                 .cmp(&left.host_memory_used_pct)
+                                .then_with(|| left_affinity.cmp(&right_affinity))
                                 .then_with(|| {
                                     left.available_memory_mib.cmp(&right.available_memory_mib)
                                 })
@@ -4674,6 +4903,7 @@ impl<S: ControlStore> ControlPlane<S> {
             return Ok(());
         }
         let pool = normalize_pool_id(&metrics.pool).to_owned();
+        let cached_artifacts = normalize_cached_artifacts(metrics.cached_artifacts);
         self.mutate(|state| {
             if let Some(existing) = state.nodes.iter_mut().find(|entry| entry.id == node.0) {
                 existing.last_heartbeat_unix_ms = now_unix_ms;
@@ -4687,6 +4917,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 existing
                     .active_ingress_sandboxes
                     .clone_from(&metrics.active_ingress_sandboxes);
+                existing.cached_artifacts.clone_from(&cached_artifacts);
             } else {
                 state.nodes.push(PersistedNode {
                     id: node.0.clone(),
@@ -4699,6 +4930,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     preempting: metrics.preempting,
                     pool: pool.clone(),
                     active_ingress_sandboxes: metrics.active_ingress_sandboxes.clone(),
+                    cached_artifacts: cached_artifacts.clone(),
                 });
             }
             Ok(())
@@ -6639,6 +6871,106 @@ impl<S: ControlStore> ControlPlane<S> {
         })
     }
 
+    /// Creates a new scoped API key record (hash-only) and appends an audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation failure, duplicate `key_id`, or store error.
+    pub fn create_api_key(&mut self, record: ApiKeyRecord) -> Result<ApiKeyRecord, ControlError> {
+        validate_api_key_record(&record)?;
+        self.mutate(|state| {
+            if state.api_keys.iter().any(|k| k.key_id == record.key_id) {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "api key {} already exists",
+                    record.key_id
+                )));
+            }
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: record.created_unix_ms,
+                tenant: record.tenant.clone(),
+                sandbox: record.key_id.clone(),
+                action: "api_key.created".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "key_id": record.key_id,
+                    "role": record.role.as_str(),
+                    "tenant": record.tenant,
+                }),
+            });
+            state.api_keys.push(record.clone());
+            Ok(record)
+        })
+    }
+
+    /// Looks up one persisted API key record by `key_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if loading state fails.
+    pub fn get_api_key(&self, key_id: &str) -> Result<Option<ApiKeyRecord>, ControlError> {
+        let state = self.store.load()?;
+        Ok(state.api_keys.into_iter().find(|k| k.key_id == key_id))
+    }
+
+    /// Lists persisted API keys, optionally filtered by `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] if loading state fails.
+    pub fn list_api_keys(&self, tenant: Option<&str>) -> Result<Vec<ApiKeyRecord>, ControlError> {
+        let state = self.store.load()?;
+        let mut list: Vec<ApiKeyRecord> = state
+            .api_keys
+            .into_iter()
+            .filter(|k| tenant.is_none_or(|t| k.tenant == t))
+            .collect();
+        list.sort_by(|a, b| {
+            b.created_unix_ms
+                .cmp(&a.created_unix_ms)
+                .then_with(|| a.key_id.cmp(&b.key_id))
+        });
+        Ok(list)
+    }
+
+    /// Revokes and removes a persisted API key by `key_id` and appends an audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation or store error.
+    pub fn revoke_api_key(
+        &mut self,
+        key_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<Option<ApiKeyRecord>, ControlError> {
+        validate_api_key_id(key_id)?;
+        self.mutate(|state| {
+            let Some(pos) = state.api_keys.iter().position(|k| k.key_id == key_id) else {
+                return Ok(None);
+            };
+            let mut removed = state.api_keys.remove(pos);
+            removed.revoked = true;
+            state.next_sequence = state.next_sequence.saturating_add(1);
+            state.audit_events.push(AuditEvent {
+                event_id: format!("audit-{}", state.next_sequence),
+                at_unix_ms: now_unix_ms,
+                tenant: removed.tenant.clone(),
+                sandbox: removed.key_id.clone(),
+                action: "api_key.revoked".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details: json!({
+                    "key_id": removed.key_id,
+                    "role": removed.role.as_str(),
+                    "tenant": removed.tenant,
+                }),
+            });
+            Ok(Some(removed))
+        })
+    }
+
     /// Returns a public sandbox record after a restart or a remote read.
     ///
     /// # Errors
@@ -7065,7 +7397,7 @@ impl<S: ControlStore> ControlPlane<S> {
         max_heartbeat_age_ms: u64,
     ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
         let mut assigned = Vec::new();
-        let mut pending: Vec<(String, String, u8, u32, u64, String)> = self
+        let mut pending: Vec<PendingAssignmentCandidate> = self
             .state()?
             .sandboxes
             .into_iter()
@@ -7077,38 +7409,48 @@ impl<S: ControlStore> ControlPlane<S> {
             })
             .map(|sb| {
                 let pool = sb.pool_id().to_owned();
-                (
-                    sb.tenant,
-                    sb.sandbox,
-                    sb.spec.vcpu_count,
-                    sb.spec.memory_mib,
-                    sb.revision,
+                let preferred_artifacts = sandbox_preferred_artifacts(&sb, None, None);
+                PendingAssignmentCandidate {
+                    tenant: sb.tenant,
+                    sandbox: sb.sandbox,
+                    vcpu_count: sb.spec.vcpu_count,
+                    memory_mib: sb.spec.memory_mib,
+                    revision: sb.revision,
                     pool,
-                )
+                    preferred_artifacts,
+                }
             })
             .collect();
-        pending.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        pending.sort_by(|left, right| {
+            left.tenant
+                .cmp(&right.tenant)
+                .then_with(|| left.sandbox.cmp(&right.sandbox))
+        });
 
-        for (tenant, sandbox, vcpu_count, memory_mib, revision, pool) in pending {
+        for candidate in pending {
             let state = self.state()?;
-            let Some(target) = state.select_node_for_spec_with_strategy_in_pool(
-                u32::from(vcpu_count),
-                u64::from(memory_mib),
+            let Some(target) = state.select_node_for_spec_with_affinity_in_pool(
+                u32::from(candidate.vcpu_count),
+                u64::from(candidate.memory_mib),
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
-                Some(pool.as_str()),
+                Some(candidate.pool.as_str()),
+                &candidate.preferred_artifacts,
             ) else {
                 continue;
             };
             let key = SandboxKey::new(
-                tenant,
-                SandboxId::new(sandbox.clone())
+                candidate.tenant,
+                SandboxId::new(candidate.sandbox.clone())
                     .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
             )?;
             let node_id = NodeId::new(target.id)?;
-            let idem = IdempotencyKey::new(format!("auto-claim-{sandbox}-r{revision}"))?;
-            match self.assign_node(&key, &node_id, revision, idem) {
+            let idem = IdempotencyKey::new(format!(
+                "auto-claim-{}-r{}",
+                candidate.sandbox, candidate.revision
+            ))?;
+            match self.assign_node(&key, &node_id, candidate.revision, idem) {
                 Ok(cmd) => assigned.push((node_id, cmd)),
                 Err(ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_)) => {}
                 Err(error) => return Err(error),
@@ -9376,5 +9718,171 @@ mod tests {
         let empty = state.compute_metering(None, 10_000, 10_000);
         assert_eq!(empty.tenants.len(), 0);
         assert_eq!(empty.total_proxy_egress_bytes, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn soft_cache_affinity_prefers_warm_nodes_within_comfort_and_spills_safely() {
+        let mut control = ControlPlane::new(MemoryStore::default());
+        let cp_key = format_checkpoint_affinity_key("tmpl-py-v1", "golden-v1");
+        let cas_digest = "a".repeat(64);
+        let cas_key = format_cas_affinity_key(&format!("cas://{cas_digest}")).expect("cas key");
+
+        // node-cold: emptiest (8C/16G, 10% RAM), no cached template
+        // node-cas: 4C/8G, 30% RAM, caches base CAS rootfs only
+        // node-golden: 4C/8G (6C/12G sponge), 40% RAM, caches exact Golden Snapshot
+        // node-wrong-pool: caches exact Golden Snapshot in a different pool
+        control
+            .heartbeat_with_metrics(
+                NodeId::new("node-cold").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    host_memory_used_pct: 10,
+                    pool: "gcp-us".to_owned(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb cold");
+        control
+            .heartbeat_with_metrics(
+                NodeId::new("node-cas").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8_192,
+                    physical_cpu: 4,
+                    physical_memory_mib: 8_192,
+                    host_memory_used_pct: 30,
+                    pool: "gcp-us".to_owned(),
+                    cached_artifacts: vec![cas_key.clone()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb cas");
+        control
+            .heartbeat_with_metrics(
+                NodeId::new("node-golden").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 6,
+                    capacity_memory_mib: 12_288,
+                    physical_cpu: 4,
+                    physical_memory_mib: 8_192,
+                    host_memory_used_pct: 40,
+                    pool: "gcp-us".to_owned(),
+                    cached_artifacts: vec![cp_key.clone(), cas_key.clone()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb golden");
+        control
+            .heartbeat_with_metrics(
+                NodeId::new("node-wrong-pool").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    host_memory_used_pct: 5,
+                    pool: "eu-west".to_owned(),
+                    cached_artifacts: vec![cp_key.clone(), cas_key.clone()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb wrong pool");
+
+        let state = control.state().expect("state");
+        let preferred = vec![cp_key.clone(), cas_key.clone()];
+
+        // 1) Inside 1:1 comfort zone, exact checkpoint affinity beats cas-only and cold
+        //    under BOTH LeastLoaded and MostLoaded, while strictly honoring pool isolation.
+        for strategy in [
+            SchedulerStrategy::LeastLoaded,
+            SchedulerStrategy::MostLoaded,
+        ] {
+            let picked = state
+                .select_node_for_spec_with_affinity_in_pool(
+                    2,
+                    2_048,
+                    1_500,
+                    60_000,
+                    strategy,
+                    Some("gcp-us"),
+                    &preferred,
+                )
+                .expect("picked");
+            assert_eq!(picked.id, "node-golden", "strategy={strategy:?}");
+        }
+
+        // 2) Fill node-golden's 1:1 physical comfort zone (4 vCPU allocated -> 0 physical left,
+        //    only 2 vCPU sponge left). Next 2-vCPU placement MUST spill to comfort-zone node-cas
+        //    instead of pushing node-golden into overcommit!
+        let fill_key = SandboxKey::new("t1", SandboxId::new("sb-fill").expect("id")).expect("key");
+        let fill_policy = SandboxPolicy {
+            pool: "gcp-us".to_owned(),
+            ..SandboxPolicy::default()
+        };
+        let created = control
+            .create_with_policy(
+                CreateRequest {
+                    key: fill_key.clone(),
+                    spec: SandboxSpec {
+                        image_ref: format!("cas://{cas_digest}"),
+                        vcpu_count: 4,
+                        memory_mib: 4_096,
+                        hard_ttl: None,
+                        lease_ttl: Some(Duration::from_secs(60)),
+                        renewal_window: Duration::from_secs(10),
+                    },
+                    idempotency_key: IdempotencyKey::new("fill-create").expect("idem"),
+                    now_unix_ms: 1_500,
+                },
+                fill_policy,
+            )
+            .expect("create fill");
+        control
+            .assign_node(
+                &fill_key,
+                &NodeId::new("node-golden").expect("node"),
+                created.sandbox.revision,
+                IdempotencyKey::new("fill-assign").expect("idem"),
+            )
+            .expect("assign fill");
+
+        let state_after_fill = control.state().expect("state after fill");
+        let spilled = state_after_fill
+            .select_node_for_spec_with_affinity_in_pool(
+                2,
+                2_048,
+                1_600,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                Some("gcp-us"),
+                &preferred,
+            )
+            .expect("spilled");
+        assert_eq!(
+            spilled.id, "node-cas",
+            "soft affinity must never push warm node into overcommit while a comfort-zone node fits"
+        );
+
+        // 3) Requesting 6 vCPU (fits only node-cold in comfort zone) cleanly picks node-cold.
+        let big = state_after_fill
+            .select_node_for_spec_with_affinity_in_pool(
+                6,
+                4_096,
+                1_600,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                Some("gcp-us"),
+                &preferred,
+            )
+            .expect("big");
+        assert_eq!(big.id, "node-cold");
     }
 }

@@ -15,6 +15,15 @@ import {
   type SandboxPolicyWire,
   type SecretConfig,
 } from "./policy.ts";
+import type {
+  ControlVersionView,
+  NodeCapacityView,
+  ReleaseManifest,
+  RolloutPromoteResult,
+  RolloutRecord,
+  RolloutRollbackResult,
+  StartRolloutOptions,
+} from "./release.ts";
 
 export interface RuntimeProfileView {
   name: string;
@@ -852,6 +861,137 @@ export class MaboxClient {
     const qs = pool ? `?pool=${encodeURIComponent(pool)}` : "";
     const res = await this.request<{ edges: EdgeInstanceView[] }>("GET", `/v1/edges${qs}`);
     return res.edges;
+  }
+
+  /** Fetches control-plane release, schema, protocol range, and drain status (`GET /v1/version`). */
+  async getVersion(): Promise<ControlVersionView> {
+    return this.request<ControlVersionView>("GET", "/v1/version");
+  }
+
+  /** Lists all worker nodes with lifecycle state, release, compat classes, and capacity. */
+  async listNodes(): Promise<NodeCapacityView[]> {
+    const res = await this.request<{ nodes: NodeCapacityView[] }>("GET", "/v1/nodes");
+    return res.nodes;
+  }
+
+  /** Cordons a worker node so no new sandboxes schedule onto it. */
+  async cordonNode(nodeId: string, reason?: string): Promise<NodeCapacityView> {
+    return this.request<NodeCapacityView>(
+      "POST",
+      `/v1/nodes/${encodeURIComponent(nodeId)}/cordon`,
+      reason !== undefined ? { reason } : {},
+    );
+  }
+
+  /** Returns a cordoned or draining worker node to active scheduling. */
+  async uncordonNode(nodeId: string): Promise<NodeCapacityView> {
+    return this.request<NodeCapacityView>(
+      "POST",
+      `/v1/nodes/${encodeURIComponent(nodeId)}/uncordon`,
+      {},
+    );
+  }
+
+  /** Transitions a worker node to `Draining` and plans disruption-aware migrations. */
+  async drainNode(
+    nodeId: string,
+    options?: { reason?: string; deadlineMs?: number; maxMigrations?: number; dryRun?: boolean },
+  ): Promise<{ node: NodeCapacityView; drain_report: RebalanceExecutionReport }> {
+    return this.request<{ node: NodeCapacityView; drain_report: RebalanceExecutionReport }>(
+      "POST",
+      `/v1/nodes/${encodeURIComponent(nodeId)}/drain`,
+      {
+        ...(options?.reason !== undefined ? { reason: options.reason } : {}),
+        ...(options?.deadlineMs !== undefined ? { deadline_ms: options.deadlineMs } : {}),
+        ...(options?.maxMigrations !== undefined ? { max_migrations: options.maxMigrations } : {}),
+        ...(options?.dryRun !== undefined ? { dry_run: options.dryRun } : {}),
+      },
+    );
+  }
+
+  /** Registers an immutable `ReleaseManifest` bundle (`POST /v1/releases`). */
+  async registerRelease(manifest: ReleaseManifest): Promise<ReleaseManifest> {
+    return this.request<ReleaseManifest>("POST", "/v1/releases", manifest);
+  }
+
+  /** Lists registered releases newest first (`GET /v1/releases`). */
+  async listReleases(): Promise<ReleaseManifest[]> {
+    const res = await this.request<{ releases: ReleaseManifest[] }>("GET", "/v1/releases");
+    return res.releases;
+  }
+
+  /** Inspects a single release manifest (`GET /v1/releases/{release_id}`). */
+  async getRelease(releaseId: string): Promise<ReleaseManifest> {
+    return this.request<ReleaseManifest>("GET", `/v1/releases/${encodeURIComponent(releaseId)}`);
+  }
+
+  /** Starts a progressive multi-plane rollout (`POST /v1/rollouts`). */
+  async startRollout(options: StartRolloutOptions): Promise<RolloutRecord> {
+    return this.request<RolloutRecord>("POST", "/v1/rollouts", {
+      ...(options.rolloutId !== undefined ? { rollout_id: options.rolloutId } : {}),
+      pool: options.pool ?? "default",
+      ...(options.fromReleaseId !== undefined ? { from_release_id: options.fromReleaseId } : {}),
+      target_release_id: options.targetReleaseId,
+      ...(options.strategy !== undefined ? { strategy: options.strategy } : {}),
+      ...(options.waves !== undefined ? { waves: options.waves } : {}),
+      ...(options.bakeWindowSecs !== undefined ? { bake_window_secs: options.bakeWindowSecs } : {}),
+      ...(options.sloGuardrails !== undefined ? { slo_guardrails: options.sloGuardrails } : {}),
+      ...(options.autoPromote !== undefined ? { auto_promote: options.autoPromote } : {}),
+      ...(options.autoRollback !== undefined ? { auto_rollback: options.autoRollback } : {}),
+      ...(options.maxSurge !== undefined ? { max_surge: options.maxSurge } : {}),
+      ...(options.drainDeadlineMs !== undefined ? { drain_deadline_ms: options.drainDeadlineMs } : {}),
+    });
+  }
+
+  /** Lists rollouts, optionally filtered by pool (`GET /v1/rollouts`). */
+  async listRollouts(pool?: string): Promise<RolloutRecord[]> {
+    const qs = pool ? `?pool=${encodeURIComponent(pool)}` : "";
+    const res = await this.request<{ rollouts: RolloutRecord[] }>("GET", `/v1/rollouts${qs}`);
+    return res.rollouts;
+  }
+
+  /** Fetches live rollout state including freshly evaluated cohort SLO metrics. */
+  async getRollout(rolloutId: string): Promise<RolloutRecord> {
+    return this.request<RolloutRecord>("GET", `/v1/rollouts/${encodeURIComponent(rolloutId)}`);
+  }
+
+  /** Evaluates SLO & Golden Snapshot gates and advances to the next rollout phase/wave. */
+  async promoteRollout(
+    rolloutId: string,
+    options?: { force?: boolean },
+  ): Promise<RolloutPromoteResult> {
+    return this.request<RolloutPromoteResult>(
+      "POST",
+      `/v1/rollouts/${encodeURIComponent(rolloutId)}/promote`,
+      { force: Boolean(options?.force) },
+    );
+  }
+
+  /** Pauses a running rollout (`POST /v1/rollouts/{rollout_id}/pause`). */
+  async pauseRollout(rolloutId: string): Promise<RolloutRecord> {
+    return this.request<RolloutRecord>(
+      "POST",
+      `/v1/rollouts/${encodeURIComponent(rolloutId)}/pause`,
+      {},
+    );
+  }
+
+  /** Resumes a paused rollout (`POST /v1/rollouts/{rollout_id}/resume`). */
+  async resumeRollout(rolloutId: string): Promise<RolloutRecord> {
+    return this.request<RolloutRecord>(
+      "POST",
+      `/v1/rollouts/${encodeURIComponent(rolloutId)}/resume`,
+      {},
+    );
+  }
+
+  /** Triggers `<10s` instant rollback (`POST /v1/rollouts/{rollout_id}/rollback`). */
+  async rollbackRollout(rolloutId: string, reason?: string): Promise<RolloutRollbackResult> {
+    return this.request<RolloutRollbackResult>(
+      "POST",
+      `/v1/rollouts/${encodeURIComponent(rolloutId)}/rollback`,
+      reason !== undefined ? { reason } : {},
+    );
   }
 
   /**

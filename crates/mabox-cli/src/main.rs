@@ -186,6 +186,7 @@ async fn main() -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
     let (mut globals, rest) = parse_global_prefix(raw_args)?;
     let Some((command, args)) = rest.split_first() else {
@@ -257,8 +258,16 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_ps(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
-        "nodes" => {
+        "node" | "nodes" => {
             cmd_nodes(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "release" | "releases" => {
+            cmd_release(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "rollout" | "rollouts" => {
+            cmd_rollout(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "profiles" => {
@@ -1699,6 +1708,30 @@ async fn cmd_ps(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String>
 }
 
 async fn cmd_nodes(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    if let Some((subcmd, rest)) = args.split_first() {
+        match subcmd.as_str() {
+            "ls" | "list" => return cmd_nodes_list(globals, rest).await,
+            "cordon" => return cmd_node_cordon(globals, rest).await,
+            "uncordon" => return cmd_node_uncordon(globals, rest).await,
+            "drain" => return cmd_node_drain(globals, rest).await,
+            "-h" | "--help" | "help" => {
+                println!(
+                    "USAGE\n  mabox node [ls|cordon|uncordon|drain] [ARGS]\n\nSUBCOMMANDS\n  ls                                   List worker nodes, lifecycle state, release, and capacity\n  cordon <NODE_ID> [--reason TEXT]     Stop scheduling new sandboxes on a node\n  uncordon <NODE_ID>                   Return a cordoned/draining node to active scheduling\n  drain <NODE_ID> [--reason TEXT] [--deadline-ms MS] [--max-migrations N] [--dry-run]\n                                       Cordon a node and drain sandboxes respecting disruption policy"
+                );
+                return Ok(());
+            }
+            other if !other.starts_with('-') => {
+                return Err(format!(
+                    "unknown `node` subcommand {other:?}; expected ls|cordon|uncordon|drain"
+                ));
+            }
+            _ => {}
+        }
+    }
+    cmd_nodes_list(globals, args).await
+}
+
+async fn cmd_nodes_list(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     consume_common_flags(globals, args)?;
     let client = globals.client()?;
     let nodes: Value = client
@@ -1713,8 +1746,8 @@ async fn cmd_nodes(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Stri
         return Ok(());
     }
     println!(
-        "{:<20} {:<12} {:<14} {:<16} SANDBOXES",
-        "NODE", "SCHEDULABLE", "CPU (AVAIL/TOT)", "MEM MiB (AVAIL/TOT)"
+        "{:<20} {:<10} {:<16} {:<11} {:<14} {:<16} SANDBOXES",
+        "NODE", "LIFECYCLE", "RELEASE", "SCHEDULABLE", "CPU (AVAIL/TOT)", "MEM MiB (AVAIL/TOT)"
     );
     if let Some(list) = nodes["nodes"].as_array() {
         for node in list {
@@ -1722,15 +1755,709 @@ async fn cmd_nodes(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Stri
             let cap_cpu = node["capacity_cpu"].as_u64().unwrap_or(0);
             let avail_mem = node["available_memory_mib"].as_u64().unwrap_or(0);
             let cap_mem = node["capacity_memory_mib"].as_u64().unwrap_or(0);
+            let lifecycle = node["lifecycle_state"].as_str().unwrap_or("active");
+            let release = node["release_id"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .unwrap_or("-");
             println!(
-                "{:<20} {:<12} {:<14} {:<16} {}",
+                "{:<20} {:<10} {:<16} {:<11} {:<14} {:<16} {}",
                 node["id"].as_str().unwrap_or("-"),
+                lifecycle,
+                release,
                 node["schedulable"].as_bool().unwrap_or(false),
                 format!("{avail_cpu}/{cap_cpu}"),
                 format!("{avail_mem}/{cap_mem}"),
                 node["active_sandboxes"].as_u64().unwrap_or(0),
             );
         }
+    }
+    Ok(())
+}
+
+async fn cmd_node_cordon(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut node_id: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            "--reason" => reason = Some(take_value(args, &mut index, "--reason")?),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `node cordon`: {other}"));
+            }
+            positional => {
+                if node_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                node_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let node_id =
+        node_id.ok_or_else(|| "usage: mabox node cordon <NODE_ID> [--reason TEXT]".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/nodes/{node_id}/cordon"),
+            &serde_json::json!({ "reason": reason }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "node={} lifecycle_state={} active_sandboxes={}",
+            resp["id"].as_str().unwrap_or(&node_id),
+            resp["lifecycle_state"].as_str().unwrap_or("cordoned"),
+            resp["active_sandboxes"].as_u64().unwrap_or(0),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_node_uncordon(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut node_id: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `node uncordon`: {other}"));
+            }
+            positional => {
+                if node_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                node_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let node_id = node_id.ok_or_else(|| "usage: mabox node uncordon <NODE_ID>".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/nodes/{node_id}/uncordon"),
+            &serde_json::json!({}),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "node={} lifecycle_state={} active_sandboxes={}",
+            resp["id"].as_str().unwrap_or(&node_id),
+            resp["lifecycle_state"].as_str().unwrap_or("active"),
+            resp["active_sandboxes"].as_u64().unwrap_or(0),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_node_drain(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut node_id: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut deadline_ms: Option<u64> = None;
+    let mut max_migrations: Option<usize> = None;
+    let mut dry_run = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            "--reason" => reason = Some(take_value(args, &mut index, "--reason")?),
+            "--deadline-ms" => {
+                let raw = take_value(args, &mut index, "--deadline-ms")?;
+                deadline_ms = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --deadline-ms {raw:?}: {e}"))?,
+                );
+            }
+            "--max-migrations" => {
+                let raw = take_value(args, &mut index, "--max-migrations")?;
+                max_migrations = Some(
+                    raw.parse::<usize>()
+                        .map_err(|e| format!("invalid --max-migrations {raw:?}: {e}"))?,
+                );
+            }
+            "--dry-run" => {
+                dry_run = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `node drain`: {other}"));
+            }
+            positional => {
+                if node_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                node_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let node_id = node_id.ok_or_else(|| {
+        "usage: mabox node drain <NODE_ID> [--reason TEXT] [--deadline-ms MS] [--max-migrations N] [--dry-run]".to_owned()
+    })?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/nodes/{node_id}/drain"),
+            &serde_json::json!({
+                "reason": reason,
+                "deadline_ms": deadline_ms,
+                "max_migrations": max_migrations,
+                "dry_run": dry_run,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        let node = &resp["node"];
+        let planned = resp["drain_report"]["planned"]
+            .as_array()
+            .map_or(0, Vec::len);
+        println!(
+            "node={} lifecycle_state={} active_sandboxes={} planned_migrations={} dry_run={}",
+            node["id"].as_str().unwrap_or(&node_id),
+            node["lifecycle_state"].as_str().unwrap_or("draining"),
+            node["active_sandboxes"].as_u64().unwrap_or(0),
+            planned,
+            dry_run,
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_release(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, rest)) = args.split_first() else {
+        return cmd_release_list(globals, &[]).await;
+    };
+    match subcmd.as_str() {
+        "ls" | "list" => cmd_release_list(globals, rest).await,
+        "register" => cmd_release_register(globals, rest).await,
+        "inspect" | "get" => cmd_release_inspect(globals, rest).await,
+        "-h" | "--help" | "help" => {
+            println!(
+                "USAGE\n  mabox release <register|ls|inspect> [ARGS]\n\nSUBCOMMANDS\n  register <MANIFEST.json>   Register an immutable ReleaseManifest bundle\n  ls                         List registered releases newest first\n  inspect <RELEASE_ID>       Print full JSON manifest for one release"
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `release` subcommand {other:?}; expected register|ls|inspect"
+        )),
+    }
+}
+
+async fn cmd_release_register(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut file_path: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `release register`: {other}"));
+            }
+            positional => {
+                if file_path.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                file_path = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let path =
+        file_path.ok_or_else(|| "usage: mabox release register <MANIFEST.json>".to_owned())?;
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read release manifest {path:?}: {e}"))?;
+    let manifest: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid JSON in {path:?}: {e}"))?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json("/v1/releases", &manifest)
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "registered release={} git_sha={} compat_class={}",
+            resp["release_id"].as_str().unwrap_or("-"),
+            resp["git_sha"].as_str().unwrap_or("-"),
+            resp["runtime_compat"]["compat_class_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-"),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_release_list(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    consume_common_flags(globals, args)?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .get_json("/v1/releases")
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<24} {:<12} {:<24} SCHEMA",
+        "RELEASE", "GIT SHA", "COMPAT CLASS"
+    );
+    if let Some(list) = resp["releases"].as_array() {
+        for rel in list {
+            println!(
+                "{:<24} {:<12} {:<24} v{}",
+                rel["release_id"].as_str().unwrap_or("-"),
+                rel["git_sha"].as_str().map_or("-", |s| if s.len() > 10 {
+                    &s[..10]
+                } else if s.is_empty() {
+                    "-"
+                } else {
+                    s
+                }),
+                rel["runtime_compat"]["compat_class_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-"),
+                rel["schema_version"].as_u64().unwrap_or(0),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_release_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut release_id: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `release inspect`: {other}"));
+            }
+            positional => {
+                if release_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                release_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let release_id =
+        release_id.ok_or_else(|| "usage: mabox release inspect <RELEASE_ID>".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .get_json(&format!("/v1/releases/{release_id}"))
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_rollout(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, rest)) = args.split_first() else {
+        return cmd_rollout_list(globals, &[]).await;
+    };
+    match subcmd.as_str() {
+        "ls" | "list" => cmd_rollout_list(globals, rest).await,
+        "start" => cmd_rollout_start(globals, rest).await,
+        "status" | "inspect" => cmd_rollout_status(globals, rest).await,
+        "promote" => cmd_rollout_promote(globals, rest).await,
+        "pause" => cmd_rollout_simple_action(globals, rest, "pause").await,
+        "resume" => cmd_rollout_simple_action(globals, rest, "resume").await,
+        "rollback" => cmd_rollout_rollback(globals, rest).await,
+        "-h" | "--help" | "help" => {
+            println!(
+                "USAGE\n  mabox rollout <start|ls|status|promote|pause|resume|rollback> [ARGS]\n\nSUBCOMMANDS\n  start --target <RELEASE_ID> [--pool POOL] [--from RELEASE_ID] [--strategy auto|in_place_reattach|surge_and_drain] [--max-surge N]\n  ls [--pool POOL]                     List rollouts\n  status <ROLLOUT_ID>                  Inspect live rollout phase, waves, and SLO evaluation\n  promote <ROLLOUT_ID> [--force]       Evaluate SLO gates and advance to the next phase/wave\n  pause <ROLLOUT_ID>                   Pause an active rollout\n  resume <ROLLOUT_ID>                  Resume a paused rollout\n  rollback <ROLLOUT_ID> [--reason TXT] Instant rollback: cordon v_new and uncordon v_old"
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `rollout` subcommand {other:?}; expected start|ls|status|promote|pause|resume|rollback"
+        )),
+    }
+}
+
+async fn cmd_rollout_start(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut pool = "default".to_owned();
+    let mut target: Option<String> = None;
+    let mut from: Option<String> = None;
+    let mut strategy = "auto".to_owned();
+    let mut max_surge: usize = 1;
+    let mut auto_rollback = true;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            "--pool" => pool = take_value(args, &mut index, "--pool")?,
+            "--target" => target = Some(take_value(args, &mut index, "--target")?),
+            "--from" => from = Some(take_value(args, &mut index, "--from")?),
+            "--strategy" => strategy = take_value(args, &mut index, "--strategy")?,
+            "--max-surge" => {
+                let raw = take_value(args, &mut index, "--max-surge")?;
+                max_surge = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-surge {raw:?}: {e}"))?;
+            }
+            "--no-auto-rollback" => {
+                auto_rollback = false;
+                index += 1;
+            }
+            other => return Err(format!("unknown flag for `rollout start`: {other}")),
+        }
+    }
+    let target_release_id = target.ok_or_else(|| {
+        "usage: mabox rollout start --target <RELEASE_ID> [--pool POOL] [--strategy auto|in_place_reattach|surge_and_drain]".to_owned()
+    })?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            "/v1/rollouts",
+            &serde_json::json!({
+                "pool": pool,
+                "from_release_id": from,
+                "target_release_id": target_release_id,
+                "strategy": strategy,
+                "max_surge": max_surge,
+                "auto_rollback": auto_rollback,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "rollout={} pool={} strategy={} phase={} status={}",
+            resp["rollout_id"].as_str().unwrap_or("-"),
+            resp["pool"].as_str().unwrap_or("-"),
+            resp["effective_strategy"].as_str().unwrap_or("-"),
+            resp["phase"].as_str().unwrap_or("-"),
+            resp["status"].as_str().unwrap_or("-"),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_rollout_list(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut pool: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            "--pool" => pool = Some(take_value(args, &mut index, "--pool")?),
+            other => return Err(format!("unknown flag for `rollout ls`: {other}")),
+        }
+    }
+    let path = match pool {
+        Some(p) => format!("/v1/rollouts?pool={p}"),
+        None => "/v1/rollouts".to_owned(),
+    };
+    let client = globals.client()?;
+    let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<28} {:<12} {:<18} {:<14} {:<12} STRATEGY",
+        "ROLLOUT", "POOL", "TARGET", "PHASE", "STATUS"
+    );
+    if let Some(list) = resp["rollouts"].as_array() {
+        for ro in list {
+            println!(
+                "{:<28} {:<12} {:<18} {:<14} {:<12} {}",
+                ro["rollout_id"].as_str().unwrap_or("-"),
+                ro["pool"].as_str().unwrap_or("-"),
+                ro["target_release_id"].as_str().unwrap_or("-"),
+                ro["phase"].as_str().unwrap_or("-"),
+                ro["status"].as_str().unwrap_or("-"),
+                ro["effective_strategy"].as_str().unwrap_or("-"),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_rollout_status(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut rollout_id: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `rollout status`: {other}"));
+            }
+            positional => {
+                if rollout_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                rollout_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let rollout_id =
+        rollout_id.ok_or_else(|| "usage: mabox rollout status <ROLLOUT_ID>".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .get_json(&format!("/v1/rollouts/{rollout_id}"))
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_rollout_promote(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut rollout_id: Option<String> = None;
+    let mut force = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            "--force" => {
+                force = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `rollout promote`: {other}"));
+            }
+            positional => {
+                if rollout_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                rollout_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let rollout_id = rollout_id
+        .ok_or_else(|| "usage: mabox rollout promote <ROLLOUT_ID> [--force]".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/rollouts/{rollout_id}/promote"),
+            &serde_json::json!({ "force": force }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "rollout={} phase={} status={} auto_rolled_back={}",
+            resp["rollout"]["rollout_id"]
+                .as_str()
+                .unwrap_or(&rollout_id),
+            resp["rollout"]["phase"].as_str().unwrap_or("-"),
+            resp["rollout"]["status"].as_str().unwrap_or("-"),
+            resp["auto_rolled_back"].as_bool().unwrap_or(false),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_rollout_simple_action(
+    globals: &mut GlobalOpts,
+    args: &[String],
+    action: &str,
+) -> Result<(), String> {
+    let mut rollout_id: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `rollout {action}`: {other}"));
+            }
+            positional => {
+                if rollout_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                rollout_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let rollout_id =
+        rollout_id.ok_or_else(|| format!("usage: mabox rollout {action} <ROLLOUT_ID>"))?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/rollouts/{rollout_id}/{action}"),
+            &serde_json::json!({}),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "rollout={} phase={} status={}",
+            resp["rollout_id"].as_str().unwrap_or(&rollout_id),
+            resp["phase"].as_str().unwrap_or("-"),
+            resp["status"].as_str().unwrap_or("-"),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_rollout_rollback(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut rollout_id: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut index, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut index, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut index, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                index += 1;
+            }
+            "--reason" => reason = Some(take_value(args, &mut index, "--reason")?),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for `rollout rollback`: {other}"));
+            }
+            positional => {
+                if rollout_id.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                rollout_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let rollout_id = rollout_id
+        .ok_or_else(|| "usage: mabox rollout rollback <ROLLOUT_ID> [--reason TEXT]".to_owned())?;
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(
+            &format!("/v1/rollouts/{rollout_id}/rollback"),
+            &serde_json::json!({ "reason": reason }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "rollout={} status={} uncordoned_old={} cordoned_new={}",
+            resp["rollout"]["rollout_id"]
+                .as_str()
+                .unwrap_or(&rollout_id),
+            resp["rollout"]["status"].as_str().unwrap_or("rolled_back"),
+            resp["uncordoned_old_nodes"].as_array().map_or(0, Vec::len),
+            resp["cordoned_new_nodes"].as_array().map_or(0, Vec::len),
+        );
     }
     Ok(())
 }
@@ -3223,7 +3950,9 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   quotas            Inspect live tenant quota usage and configured ceilings
   rm | destroy      Destroy a sandbox
   ps | ls           List sandboxes
-  nodes             List worker nodes and available capacity
+  node | nodes      List, cordon, uncordon, and drain worker nodes (`node ls|cordon|uncordon|drain`)
+  release           Register, list, and inspect immutable release manifests (`release register|ls|inspect`)
+  rollout           Orchestrate progressive rollouts with SLO gates & rollback (`rollout start|ls|status|promote|pause|resume|rollback`)
   profiles          List workload trimming profiles
   template          Build, list, inspect, and remove dynamic OCI templates (`template build|ls|inspect|rm`)
   inspect           Print full JSON record for one sandbox

@@ -1670,3 +1670,114 @@ test("Issue #8 multi-tenant API keys CRUD and tenant quotas via MaboxClient", as
     await mock.close();
   }
 });
+
+test("ADR-012 native release, rollout, and node lifecycle client API", async () => {
+  const recorded: Array<{ method: string; url: string; body: unknown }> = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? JSON.parse(raw) : undefined;
+      recorded.push({ method: req.method ?? "GET", url: req.url ?? "", body });
+      res.setHeader("content-type", "application/json");
+      if (req.method === "GET" && req.url === "/v1/version") {
+        res.end(
+          JSON.stringify({
+            release_id: "2026.12.03-v2",
+            version: "0.1.0",
+            git_sha: "abc1234",
+            schema_version: 2,
+            min_protocol_version: 1,
+            max_protocol_version: 2,
+            draining: false,
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/nodes/node-1/cordon") {
+        res.end(JSON.stringify({ id: "node-1", pool: "default", lifecycle_state: "cordoned", schedulable: false }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/releases") {
+        res.end(JSON.stringify(body));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/rollouts") {
+        res.end(
+          JSON.stringify({
+            rollout_id: "ro-sdk-1",
+            pool: "default",
+            from_release_id: "v1",
+            target_release_id: "2026.12.03-v2",
+            requested_strategy: "auto",
+            effective_strategy: "surge_and_drain",
+            phase: "schema_expand",
+            status: "running",
+            waves: [],
+            current_wave_index: 0,
+            slo_guardrails: {},
+            auto_promote: true,
+            auto_rollback: true,
+            max_surge: 1,
+            drain_deadline_ms: 60_000,
+            created_unix_ms: 1000,
+            updated_unix_ms: 1000,
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/rollouts/ro-sdk-1/rollback") {
+        res.end(
+          JSON.stringify({
+            rollout: { rollout_id: "ro-sdk-1", status: "rolled_back" },
+            uncordoned_old_nodes: ["node-1"],
+            cordoned_new_nodes: ["node-2"],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const client = new MaboxClient({
+    endpoint: `http://127.0.0.1:${address.port}`,
+    token: "admin-tok",
+    tenant: "acme",
+  });
+  try {
+    const version = await client.getVersion();
+    assert.equal(version.schema_version, 2);
+    assert.equal(version.release_id, "2026.12.03-v2");
+
+    const cordoned = await client.cordonNode("node-1", "upgrade");
+    assert.equal(cordoned.lifecycle_state, "cordoned");
+
+    const rel = await client.registerRelease({
+      release_id: "2026.12.03-v2",
+      git_sha: "abc1234",
+      runtime_compat: { compat_class_id: "compat-v2" },
+    });
+    assert.equal(rel.release_id, "2026.12.03-v2");
+
+    const ro = await client.startRollout({
+      pool: "default",
+      targetReleaseId: "2026.12.03-v2",
+      strategy: "auto",
+    });
+    assert.equal(ro.rollout_id, "ro-sdk-1");
+    assert.equal(ro.effective_strategy, "surge_and_drain");
+
+    const rb = await client.rollbackRollout("ro-sdk-1", "canary alert");
+    assert.equal(rb.rollout.status, "rolled_back");
+    assert.deepEqual(rb.uncordoned_old_nodes, ["node-1"]);
+    assert.deepEqual(rb.cordoned_new_nodes, ["node-2"]);
+    assert.equal(recorded.length, 5);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

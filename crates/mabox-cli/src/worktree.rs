@@ -461,33 +461,80 @@ impl WorkspaceControlClient for CliWorkspaceClient {
         bytes: &'a [u8],
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let encoded = base64_encode(bytes);
-            let mut env_vars = BTreeMap::new();
-            env_vars.insert("MABOX_CP_B64".to_owned(), encoded);
-            let cmd = vec![
-                "/bin/sh".to_owned(),
-                "-c".to_owned(),
-                r#"set -eu; mkdir -p "$(dirname "$1")"; printf "%s" "$MABOX_CP_B64" | base64 -d > "$1""#
-                    .to_owned(),
-                "--".to_owned(),
-                guest_path.to_owned(),
-            ];
-            let (exit_code, _, stderr) = run_exec_capture(
-                &self.api,
-                tenant,
-                sandbox_id,
-                &cmd,
-                None,
-                env_vars,
-                Some(30_000),
-            )
-            .await
-            .map_err(map_err)?;
-            if exit_code != 0 {
-                return Err(WorkspaceError::ExecFailed(format!(
-                    "write_guest_file `{guest_path}` failed (exit={exit_code}): {}",
-                    String::from_utf8_lossy(&stderr).trim()
-                )));
+            // Keep each base64 env payload well below Linux MAX_ARG_STRLEN
+            // (128 KiB): 48 KiB raw encodes to 64 KiB base64.
+            const CHUNK_RAW_BYTES: usize = 48 * 1024;
+
+            if bytes.len() <= CHUNK_RAW_BYTES {
+                let encoded = base64_encode(bytes);
+                let mut env_vars = BTreeMap::new();
+                env_vars.insert("MABOX_CP_B64".to_owned(), encoded);
+                let cmd = vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    r#"set -eu; mkdir -p "$(dirname "$1")"; printf "%s" "$MABOX_CP_B64" | base64 -d > "$1""#
+                        .to_owned(),
+                    "--".to_owned(),
+                    guest_path.to_owned(),
+                ];
+                let (exit_code, _, stderr) = run_exec_capture(
+                    &self.api,
+                    tenant,
+                    sandbox_id,
+                    &cmd,
+                    None,
+                    env_vars,
+                    Some(30_000),
+                )
+                .await
+                .map_err(map_err)?;
+                if exit_code != 0 {
+                    return Err(WorkspaceError::ExecFailed(format!(
+                        "write_guest_file `{guest_path}` failed (exit={exit_code}): {}",
+                        String::from_utf8_lossy(&stderr).trim()
+                    )));
+                }
+                return Ok(());
+            }
+
+            let tmp_path = format!("{guest_path}.mabox-tmp-{}", next_id("cp"));
+            let total_chunks = bytes.chunks(CHUNK_RAW_BYTES).len();
+            for (idx, chunk) in bytes.chunks(CHUNK_RAW_BYTES).enumerate() {
+                let encoded = base64_encode(chunk);
+                let mut env_vars = BTreeMap::new();
+                env_vars.insert("MABOX_CP_B64".to_owned(), encoded);
+                let script = if idx == 0 {
+                    r#"set -eu; mkdir -p "$(dirname "$1")"; printf "%s" "$MABOX_CP_B64" | base64 -d > "$2""#
+                } else if idx + 1 == total_chunks {
+                    r#"set -eu; printf "%s" "$MABOX_CP_B64" | base64 -d >> "$2"; mv -f "$2" "$1""#
+                } else {
+                    r#"set -eu; printf "%s" "$MABOX_CP_B64" | base64 -d >> "$2""#
+                };
+                let cmd = vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    script.to_owned(),
+                    "--".to_owned(),
+                    guest_path.to_owned(),
+                    tmp_path.clone(),
+                ];
+                let (exit_code, _, stderr) = run_exec_capture(
+                    &self.api,
+                    tenant,
+                    sandbox_id,
+                    &cmd,
+                    None,
+                    env_vars,
+                    Some(30_000),
+                )
+                .await
+                .map_err(map_err)?;
+                if exit_code != 0 {
+                    return Err(WorkspaceError::ExecFailed(format!(
+                        "write_guest_file `{guest_path}` chunk {idx}/{total_chunks} failed (exit={exit_code}): {}",
+                        String::from_utf8_lossy(&stderr).trim()
+                    )));
+                }
             }
             Ok(())
         })

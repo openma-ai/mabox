@@ -2107,7 +2107,7 @@ impl RuntimeControl for AppleVzRuntime {
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         if let Some(evicted) = self.evicted.remove(id) {
-            let _ = fs::remove_dir_all(&evicted.sandbox_dir);
+            remove_dir_async(&self.config.work_dir, &evicted.sandbox_dir);
             return Ok(());
         }
         let Some(mut sandbox) = self.sandboxes.remove(id) else {
@@ -2125,7 +2125,7 @@ impl RuntimeControl for AppleVzRuntime {
         }
         let sandbox_dir = sandbox.sandbox_dir.clone();
         stop_managed_vm(&mut sandbox);
-        let _ = fs::remove_dir_all(&sandbox_dir);
+        remove_dir_async(&self.config.work_dir, &sandbox_dir);
         Ok(())
     }
 }
@@ -2439,6 +2439,32 @@ fn shell_single_quote(raw: &str) -> String {
     out
 }
 
+fn remove_dir_async(work_dir: &Path, target: &Path) {
+    if !target.exists() {
+        return;
+    }
+    let trash_root = work_dir.join(".trash");
+    if fs::create_dir_all(&trash_root).is_ok() {
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sandbox");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let trashed = trash_root.join(format!("{name}-{}-{stamp}", std::process::id()));
+        if fs::rename(target, &trashed).is_ok() {
+            let _ = thread::Builder::new()
+                .name("mabox-vz-trash".to_owned())
+                .spawn(move || {
+                    let _ = fs::remove_dir_all(&trashed);
+                });
+            return;
+        }
+    }
+    let _ = fs::remove_dir_all(target);
+}
+
 fn copy_dir_cow_with_hides(
     src: &Path,
     dst: &Path,
@@ -2448,7 +2474,48 @@ fn copy_dir_cow_with_hides(
         .iter()
         .map(|raw| normalize_relative_hide_path(raw))
         .collect::<Result<_, _>>()?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if dst.exists() {
+        let _ = fs::remove_dir_all(dst);
+    }
+    // Fast path: O(1) directory-level APFS clonefile(2), then strip the
+    // normalized hidden paths directly without traversing unchanged subtrees.
+    if mabox_storage::try_clone_dir_cow(src, dst).is_ok() {
+        for hide in &normalized_hides {
+            if !all_parents_are_real_dirs(dst, hide) {
+                continue;
+            }
+            let target = dst.join(hide);
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                if meta.is_dir() {
+                    let _ = fs::remove_dir_all(&target);
+                } else {
+                    let _ = fs::remove_file(&target);
+                }
+            }
+        }
+        return Ok(());
+    }
     copy_dir_recursive(src, dst, Path::new(""), &normalized_hides)
+}
+
+fn all_parents_are_real_dirs(root: &Path, rel: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    let Some(parent) = rel.parent() else {
+        return true;
+    };
+    for comp in parent.components() {
+        cur.push(comp);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
 }
 
 fn normalize_relative_hide_path(raw: &str) -> Result<PathBuf, AppleVzRuntimeError> {
@@ -2517,10 +2584,10 @@ fn copy_dir_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     fn temp_dir(prefix: &str) -> PathBuf {
-        let stamp = SystemTime::now()
+        let stamp = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let dir = env::temp_dir().join(format!(

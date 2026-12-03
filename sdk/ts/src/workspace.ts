@@ -993,15 +993,12 @@ export class WorkspaceProject {
       "if ! command -v git >/dev/null 2>&1; then echo MABOX_GUEST_MISSING_GIT >&2; exit 127; fi",
       "git config --global --add safe.directory '*' 2>/dev/null || true",
       'if [ ! -d .git ]; then printf "%s" "$MABOX_FALLBACK"; exit 0; fi',
+      "git -c safe.directory='*' config core.checkStat minimal 2>/dev/null || true",
+      "git -c safe.directory='*' config core.trustctime false 2>/dev/null || true",
       "git -c safe.directory='*' config core.untrackedCache true 2>/dev/null || true",
       "git -c safe.directory='*' -c core.hooksPath=/dev/null update-index -q --refresh >/dev/null 2>&1 || true",
-      "tmp_idx=/tmp/mabox-base-$$.idx",
-      'cp .git/index "$tmp_idx" 2>/dev/null || true',
-      'GIT_INDEX_FILE="$tmp_idx" git -c safe.directory=\'*\' -c core.hooksPath=/dev/null add -A',
-      'tree=$(GIT_INDEX_FILE="$tmp_idx" git -c safe.directory=\'*\' -c core.hooksPath=/dev/null write-tree)',
-      'rm -f "$tmp_idx"',
-      "head_tree=$(git -c safe.directory='*' rev-parse 'HEAD^{tree}')",
-      'if [ "$tree" = "$head_tree" ]; then base=$(git -c safe.directory=\'*\' rev-parse HEAD); else base=$(git -c safe.directory=\'*\' -c core.hooksPath=/dev/null -c user.name=mabox -c user.email=mabox@local commit-tree "$tree" -p HEAD -m "mabox base snapshot"); fi',
+      "dirty=$(git -c safe.directory='*' -c core.hooksPath=/dev/null status --porcelain)",
+      'if [ -z "$dirty" ]; then base=$(git -c safe.directory=\'*\' rev-parse HEAD); else tmp_idx=/tmp/mabox-base-$$.idx; cp .git/index "$tmp_idx" 2>/dev/null || true; GIT_INDEX_FILE="$tmp_idx" git -c safe.directory=\'*\' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A; tree=$(GIT_INDEX_FILE="$tmp_idx" git -c safe.directory=\'*\' -c core.hooksPath=/dev/null write-tree); rm -f "$tmp_idx"; head_tree=$(git -c safe.directory=\'*\' rev-parse \'HEAD^{tree}\'); if [ "$tree" = "$head_tree" ]; then base=$(git -c safe.directory=\'*\' rev-parse HEAD); else base=$(git -c safe.directory=\'*\' -c core.hooksPath=/dev/null -c user.name=mabox -c user.email=mabox@local commit-tree "$tree" -p HEAD -m "mabox base snapshot"); fi; fi',
       'git -c safe.directory=\'*\' update-ref refs/mabox/base "$base"',
       'printf "%s" "$base"',
     ].join("; ");
@@ -1107,8 +1104,8 @@ export class Workspace {
   ): Promise<WorkspaceStepView> {
     const script = [
       "set -e",
-      "git -c safe.directory='*' -c core.hooksPath=/dev/null add -A",
-      'git -c safe.directory=\'*\' -c core.hooksPath=/dev/null -c user.name=mabox-worktree -c user.email=worktree@mabox.local commit -q --allow-empty -m "$MABOX_STEP_MSG"',
+      "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A",
+      'git -c safe.directory=\'*\' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c gc.auto=0 -c maintenance.auto=false -c user.name=mabox-worktree -c user.email=worktree@mabox.local commit -q --allow-empty -m "$MABOX_STEP_MSG"',
       "sha=$(git -c safe.directory='*' rev-parse HEAD)",
       'git -c safe.directory=\'*\' update-ref "$MABOX_WT_REF" "$sha"',
       'printf "%s" "$sha"',
@@ -1179,7 +1176,7 @@ export class Workspace {
       "tmp_idx=/tmp/mabox-export-$$.idx",
       'trap \'rm -f "$tmp_idx"\' EXIT',
       'cp .git/index "$tmp_idx" 2>/dev/null || GIT_INDEX_FILE="$tmp_idx" git -c safe.directory=\'*\' -c core.hooksPath=/dev/null read-tree "$MABOX_DIFF_BASE"',
-      'GIT_INDEX_FILE="$tmp_idx" git -c safe.directory=\'*\' -c core.hooksPath=/dev/null add -A',
+      'GIT_INDEX_FILE="$tmp_idx" git -c safe.directory=\'*\' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A',
       'GIT_INDEX_FILE="$tmp_idx" git -c safe.directory=\'*\' -c core.hooksPath=/dev/null diff --cached --binary "$MABOX_DIFF_BASE"',
     ].join("; ");
     const out = await this.exec(script, {

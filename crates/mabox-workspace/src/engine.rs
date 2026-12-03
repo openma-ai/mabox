@@ -1,7 +1,6 @@
 //! Core orchestration engine for Isolated Agent Worktrees (`mabox-workspace`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,7 +19,8 @@ use crate::daemon::{ensure_local_dev, is_local_endpoint};
 use crate::git::{
     HostBranchPublishResult, StageStore, StagedEntry, discover_repo_root, export_commit_delta,
     export_host_working_tree_delta, fetch_remote_ref, freeze_cow_directory,
-    publish_patch_to_host_branch, publish_patch_to_host_working_tree, resolve_commit,
+    publish_patch_to_host_branch, publish_patch_to_host_working_tree, remove_dir_fast,
+    resolve_commit,
 };
 use crate::patch::{PatchSummary, validate_patch};
 use crate::registry::{
@@ -29,6 +29,10 @@ use crate::registry::{
 };
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Minimum interval between `state.json` `last_activity_unix_ms` flushes on the
+/// hot `exec` path so back-to-back commands avoid redundant disk rewrites.
+const ACTIVITY_TOUCH_INTERVAL_MS: u64 = 5_000;
 
 /// Options for [`WorkspaceEngine::init`].
 #[derive(Clone, Debug, Default)]
@@ -824,6 +828,34 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 "exec command cannot be empty".to_owned(),
             ));
         }
+
+        // Optimistic fast path: when the local registry already records a
+        // running sandbox, invoke `exec` directly without paying for preflight
+        // `/healthz` + `get_sandbox` HTTP roundtrips. Only on transport or
+        // lifecycle failure (stopped daemon, paused/evicted VM) do we fall back
+        // to full materialization/resume and retry once.
+        let cached = self.get_worktree(name, false).await?;
+        if cached.state == WorktreeState::Running
+            && let Some(sb_id) = cached.sandbox_id
+        {
+            let effective_cwd = Some(cwd.clone().unwrap_or(cached.mount_path));
+            if let Ok(output) = self
+                .client
+                .exec(ExecRequest {
+                    tenant: self.settings.tenant.clone(),
+                    sandbox_id: sb_id,
+                    command: command.to_vec(),
+                    cwd: effective_cwd,
+                    env: env.clone(),
+                    timeout_ms,
+                })
+                .await
+            {
+                self.touch_activity(name)?;
+                return Ok(output);
+            }
+        }
+
         let record = self.get_worktree(name, true).await?;
         let sandbox_id = record.sandbox_id.ok_or_else(|| {
             WorkspaceError::InvalidState(format!("worktree `{name}` has no running sandbox"))
@@ -959,36 +991,26 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         message: &str,
         vm_checkpoint: bool,
     ) -> Result<StepRecord, WorkspaceError> {
-        let record = self.get_worktree(name, true).await?;
-        let sandbox_id = record.sandbox_id.as_deref().ok_or_else(|| {
-            WorkspaceError::InvalidState(format!("worktree `{name}` has no running sandbox"))
-        })?;
-
         let mut env = BTreeMap::new();
         env.insert("MABOX_STEP_MSG".to_owned(), message.to_owned());
-        env.insert(
-            "MABOX_WT_REF".to_owned(),
-            format!("refs/mabox/wt/{}", record.name),
-        );
+        env.insert("MABOX_WT_REF".to_owned(), format!("refs/mabox/wt/{name}"));
         let script = concat!(
             "set -e; ",
-            "git -c safe.directory='*' -c core.hooksPath=/dev/null add -A; ",
-            "git -c safe.directory='*' -c core.hooksPath=/dev/null -c user.name=mabox-worktree -c user.email=worktree@mabox.local ",
+            "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A; ",
+            "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c gc.auto=0 -c maintenance.auto=false -c user.name=mabox-worktree -c user.email=worktree@mabox.local ",
             "commit -q --allow-empty -m \"$MABOX_STEP_MSG\"; ",
             "sha=$(git -c safe.directory='*' rev-parse HEAD); ",
             "git -c safe.directory='*' update-ref \"$MABOX_WT_REF\" \"$sha\"; ",
             "printf '%s' \"$sha\""
         );
         let out = self
-            .client
-            .exec(ExecRequest {
-                tenant: self.settings.tenant.clone(),
-                sandbox_id: sandbox_id.to_owned(),
-                command: vec!["/bin/sh".to_owned(), "-lc".to_owned(), script.to_owned()],
-                cwd: Some(record.mount_path.clone()),
+            .exec(
+                name,
+                &["/bin/sh".to_owned(), "-lc".to_owned(), script.to_owned()],
+                None,
                 env,
-                timeout_ms: Some(30_000),
-            })
+                Some(30_000),
+            )
             .await?;
         if out.exit_code != 0 {
             return Err(WorkspaceError::Git(format!(
@@ -999,6 +1021,10 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let commit_sha = out.stdout_lossy().trim().to_owned();
 
         let vm_cp_id = if vm_checkpoint {
+            let record = self.get_worktree(name, false).await?;
+            let sandbox_id = record.sandbox_id.as_deref().ok_or_else(|| {
+                WorkspaceError::InvalidState(format!("worktree `{name}` has no running sandbox"))
+            })?;
             let cp_id = next_unique_id("wt-step-cp");
             let _ = self
                 .client
@@ -1175,6 +1201,25 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             });
         }
 
+        if record.state == WorktreeState::Running && record.sandbox_id.is_some() {
+            let base_ref = match opts.base.as_deref() {
+                Some(explicit) => explicit.to_owned(),
+                None => record
+                    .guest_base_commit
+                    .clone()
+                    .unwrap_or_else(|| "refs/mabox/base".to_owned()),
+            };
+            if let Ok(raw_patch) = self.extract_guest_patch(&record, &base_ref).await {
+                let summary = validate_patch(&raw_patch, &record.hide_paths, max_bytes)?;
+                return Ok(DiffResult {
+                    worktree: record.name,
+                    base: base_ref,
+                    patch: String::from_utf8_lossy(&raw_patch).into_owned(),
+                    summary,
+                });
+            }
+        }
+
         let running = self.get_worktree(name, true).await?;
         let base_ref = match opts.base.as_deref() {
             Some(explicit) => explicit.to_owned(),
@@ -1241,16 +1286,37 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             )
             .await?;
 
+        let merge_msg = format!("merge worktree `{source}`");
+        let mut apply_env = BTreeMap::new();
+        let apply_script = if verify {
+            "trap 'rm -f /tmp/mabox-merge.patch' EXIT; git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A && git -c safe.directory='*' -c core.hooksPath=/dev/null apply --3way --whitespace=nowarn /tmp/mabox-merge.patch"
+        } else {
+            apply_env.insert("MABOX_MERGE_MSG".to_owned(), merge_msg.clone());
+            apply_env.insert("MABOX_WT_REF".to_owned(), format!("refs/mabox/wt/{target}"));
+            // Single-exec apply + step commit avoids a redundant full-tree
+            // `git add -A` pass and extra HTTP roundtrip on large repos.
+            concat!(
+                "trap 'rm -f /tmp/mabox-merge.patch' EXIT; ",
+                "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A && ",
+                "git -c safe.directory='*' -c core.hooksPath=/dev/null apply --3way --whitespace=nowarn /tmp/mabox-merge.patch || exit $?; ",
+                "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A && ",
+                "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c gc.auto=0 -c maintenance.auto=false -c user.name=mabox-worktree -c user.email=worktree@mabox.local commit -q --allow-empty -m \"$MABOX_MERGE_MSG\" && ",
+                "sha=$(git -c safe.directory='*' rev-parse HEAD) && ",
+                "git -c safe.directory='*' update-ref \"$MABOX_WT_REF\" \"$sha\" && ",
+                "printf '%s' \"$sha\""
+            )
+        };
+
         let apply_out = self
             .exec(
                 target,
                 &[
                     "/bin/sh".to_owned(),
                     "-lc".to_owned(),
-                    "git -c safe.directory='*' -c core.hooksPath=/dev/null add -A && git -c safe.directory='*' -c core.hooksPath=/dev/null apply --3way --whitespace=nowarn /tmp/mabox-merge.patch; rc=$?; rm -f /tmp/mabox-merge.patch; exit $rc".to_owned(),
+                    apply_script.to_owned(),
                 ],
                 None,
-                BTreeMap::new(),
+                apply_env,
                 Some(60_000),
             )
             .await?;
@@ -1288,7 +1354,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             });
         }
 
-        if verify {
+        let step_commit = if verify {
             let config = self.load_config()?;
             if let Some(test_cmd) = config.test_cmd {
                 let test_out = self
@@ -1314,17 +1380,30 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     });
                 }
             }
-        }
-
-        let step = self
-            .step(target, &format!("merge worktree `{source}`"), false)
-            .await?;
+            self.step(target, &merge_msg, false).await?.commit_sha
+        } else {
+            let sha = apply_out.stdout_lossy().trim().to_owned();
+            let mut registry = self.load_registry()?;
+            if let Some(entry) = registry.worktrees.get_mut(target) {
+                let step_index = u64::try_from(entry.steps.len() + 1).unwrap_or(u64::MAX);
+                entry.steps.push(StepRecord {
+                    step_index,
+                    commit_sha: sha.clone(),
+                    message: merge_msg,
+                    created_at_unix_ms: unix_now_ms(),
+                    vm_checkpoint_id: None,
+                });
+                entry.last_activity_unix_ms = unix_now_ms();
+                self.save_registry(&registry)?;
+            }
+            sha
+        };
 
         Ok(MergeResult {
             status: MergeStatus::Clean,
             target: target.to_owned(),
             source: source.to_owned(),
-            step_commit: Some(step.commit_sha),
+            step_commit: Some(step_commit),
             conflicts: Vec::new(),
             verify_exit_code: verify.then_some(0),
             verify_output: None,
@@ -1584,19 +1663,18 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             }
         }
 
-        if let Some(sb_id) = &record.sandbox_id
-            && self.client.healthz().await.unwrap_or(false)
-        {
+        if let Some(sb_id) = &record.sandbox_id {
             let _ = self
                 .client
                 .destroy_sandbox(&self.settings.tenant, sb_id)
                 .await;
         }
 
+        let project_dir = self.project_dir();
         if let Some(stage_dir) = &record.stage_dir
             && stage_dir.exists()
         {
-            let _ = fs::remove_dir_all(stage_dir);
+            remove_dir_fast(&project_dir, stage_dir);
         }
 
         // Remove frozen lowerdir only if no other remaining worktree shares it.
@@ -1607,7 +1685,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 .values()
                 .any(|other| other.frozen_lowerdir.as_ref() == Some(lower));
             if !still_referenced && lower.exists() {
-                let _ = fs::remove_dir_all(lower);
+                remove_dir_fast(&project_dir, lower);
             }
         }
 
@@ -1831,18 +1909,28 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             "fi; ",
             "git config --global --add safe.directory '*' 2>/dev/null || true; ",
             "if [ ! -d .git ]; then printf '%s' \"$MABOX_FALLBACK\"; exit 0; fi; ",
+            // Cross-OS VirtioFS changes dev/ino/ctime while preserving (mtime, size):
+            // `core.checkStat=minimal` + `core.trustctime=false` avoids re-hashing
+            // every unchanged file on boot while keeping Racy-Git protection intact.
+            "git -c safe.directory='*' config core.checkStat minimal 2>/dev/null || true; ",
+            "git -c safe.directory='*' config core.trustctime false 2>/dev/null || true; ",
             "git -c safe.directory='*' config core.untrackedCache true 2>/dev/null || true; ",
             "git -c safe.directory='*' -c core.hooksPath=/dev/null update-index -q --refresh >/dev/null 2>&1 || true; ",
-            "tmp_idx=/tmp/mabox-base-$$.idx; ",
-            "cp .git/index \"$tmp_idx\" 2>/dev/null || true; ",
-            "GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null add -A; ",
-            "tree=$(GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null write-tree); ",
-            "rm -f \"$tmp_idx\"; ",
-            "head_tree=$(git -c safe.directory='*' rev-parse 'HEAD^{tree}'); ",
-            "if [ \"$tree\" = \"$head_tree\" ]; then ",
+            "dirty=$(git -c safe.directory='*' -c core.hooksPath=/dev/null status --porcelain); ",
+            "if [ -z \"$dirty\" ]; then ",
             "  base=$(git -c safe.directory='*' rev-parse HEAD); ",
             "else ",
-            "  base=$(git -c safe.directory='*' -c core.hooksPath=/dev/null -c user.name=mabox -c user.email=mabox@local commit-tree \"$tree\" -p HEAD -m 'mabox base snapshot'); ",
+            "  tmp_idx=/tmp/mabox-base-$$.idx; ",
+            "  cp .git/index \"$tmp_idx\" 2>/dev/null || true; ",
+            "  GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A; ",
+            "  tree=$(GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null write-tree); ",
+            "  rm -f \"$tmp_idx\"; ",
+            "  head_tree=$(git -c safe.directory='*' rev-parse 'HEAD^{tree}'); ",
+            "  if [ \"$tree\" = \"$head_tree\" ]; then ",
+            "    base=$(git -c safe.directory='*' rev-parse HEAD); ",
+            "  else ",
+            "    base=$(git -c safe.directory='*' -c core.hooksPath=/dev/null -c user.name=mabox -c user.email=mabox@local commit-tree \"$tree\" -p HEAD -m 'mabox base snapshot'); ",
+            "  fi; ",
             "fi; ",
             "git -c safe.directory='*' update-ref refs/mabox/base \"$base\"; ",
             "printf '%s' \"$base\""
@@ -1905,7 +1993,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             "tmp_idx=/tmp/mabox-export-$$.idx; ",
             "trap 'rm -f \"$tmp_idx\"' EXIT; ",
             "cp .git/index \"$tmp_idx\" 2>/dev/null || GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null read-tree \"$MABOX_DIFF_BASE\"; ",
-            "GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null add -A; ",
+            "GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 add -A; ",
             "GIT_INDEX_FILE=\"$tmp_idx\" git -c safe.directory='*' -c core.hooksPath=/dev/null diff --cached --binary \"$MABOX_DIFF_BASE\""
         );
         let out = self
@@ -1930,8 +2018,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
 
     fn touch_activity(&self, name: &str) -> Result<(), WorkspaceError> {
         let mut registry = self.load_registry()?;
-        if let Some(entry) = registry.worktrees.get_mut(name) {
-            entry.last_activity_unix_ms = unix_now_ms();
+        let now = unix_now_ms();
+        if let Some(entry) = registry.worktrees.get_mut(name)
+            && now.saturating_sub(entry.last_activity_unix_ms) >= ACTIVITY_TOUCH_INTERVAL_MS
+        {
+            entry.last_activity_unix_ms = now;
             self.save_registry(&registry)?;
         }
         Ok(())

@@ -440,9 +440,51 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Freezes `src_dir` into an immutable `CoW` directory `dst_dir` using
-/// `reflink_copy::reflink_or_copy` (O(1) on APFS/XFS/Btrfs, copy fallback on
-/// ext4), skipping any path matching `hide_paths`.
+/// Atomically moves `target` into `<trash_parent>/.trash/<unique>` and reaps it
+/// asynchronously so worktree teardown returns in sub-millisecond time even for
+/// repositories with 10,000+ files.
+pub fn remove_dir_fast(trash_parent: &Path, target: &Path) {
+    if !target.exists() {
+        return;
+    }
+    let trash_root = trash_parent.join(".trash");
+    if fs::create_dir_all(&trash_root).is_ok() {
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("worktree");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let trashed = trash_root.join(format!("{name}-{}-{seq}", std::process::id()));
+        if fs::rename(target, &trashed).is_ok() {
+            #[cfg(unix)]
+            {
+                if Command::new("/bin/rm")
+                    .args(["-rf", "--"])
+                    .arg(&trashed)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            let _ = fs::remove_dir_all(&trashed);
+            return;
+        }
+    }
+    let _ = fs::remove_dir_all(target);
+}
+
+/// Freezes `src_dir` into an immutable `CoW` directory `dst_dir`.
+///
+/// On macOS APFS, attempts a single `O(1)` directory-level `clonefile(2)` via
+/// `reflink_copy::reflink` into a private sibling staging path, scrubs all
+/// `hide_paths` before publication, and atomically renames into `dst_dir`.
+/// Falls back transparently to the concurrent-`git-gc`-safe recursive file
+/// `reflink_or_copy` walk on filesystems without directory-level reflinks (such
+/// as Linux `ext4` or Windows `NTFS`).
 ///
 /// # Errors
 ///
@@ -452,11 +494,149 @@ pub fn freeze_cow_directory(
     dst_dir: &Path,
     hide_paths: &[String],
 ) -> Result<(), WorkspaceError> {
-    if dst_dir.exists() {
+    if let Some(parent) = dst_dir.parent() {
+        fs::create_dir_all(parent)?;
+        if dst_dir.exists() {
+            remove_dir_fast(parent, dst_dir);
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dst_name = dst_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("base");
+        let staging = parent.join(format!(".staging-{dst_name}-{}-{seq}", std::process::id()));
+        if staging.exists() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        if reflink_copy::reflink(src_dir, &staging).is_ok() {
+            if let Err(err) = scrub_hidden_paths(&staging, hide_paths) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(err);
+            }
+            fs::rename(&staging, dst_dir)?;
+            return Ok(());
+        }
+        let _ = fs::remove_dir_all(&staging);
+    } else if dst_dir.exists() {
         fs::remove_dir_all(dst_dir)?;
     }
+
     fs::create_dir_all(dst_dir)?;
     clone_tree_recursive(src_dir, src_dir, dst_dir, hide_paths)
+}
+
+fn scrub_hidden_paths(root: &Path, hide_paths: &[String]) -> Result<(), WorkspaceError> {
+    if hide_paths.is_empty() {
+        return Ok(());
+    }
+
+    let mut exact_anchored = Vec::new();
+    let mut scan_patterns = Vec::new();
+    for raw in hide_paths {
+        let pat = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        if pat.is_empty() {
+            continue;
+        }
+        // Only slash-containing literal paths (e.g. `.git/hooks`) are strictly
+        // rooted; basename rules (e.g. `.env`, `.env.*`, `*.pem`) match at any
+        // nesting depth and therefore require a directory scan.
+        if pat.contains('/') && !pat.contains('*') && !pat.contains('?') {
+            exact_anchored.push(pat.to_owned());
+        } else {
+            scan_patterns.push(pat.to_owned());
+        }
+    }
+
+    // 1. O(1) direct removal for rooted literal rules (e.g. `.git/hooks`).
+    for rel in &exact_anchored {
+        if !all_parents_are_real_dirs(root, Path::new(rel)) {
+            continue;
+        }
+        let target = root.join(rel);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(&target)?,
+            Ok(_) => fs::remove_file(&target)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        }
+    }
+
+    // 2. Fast directory scan for basename/glob patterns (e.g. `.env`, `.env.*`,
+    //    `*.pem`, `*.key`), skipping `.git/objects` unless a rule targets it.
+    if !scan_patterns.is_empty() {
+        let skip_git_objects = !scan_patterns
+            .iter()
+            .any(|p| p.contains(".git") || p.contains("objects"));
+        scrub_globs_recursive(root, root, &scan_patterns, skip_git_objects)?;
+    }
+    Ok(())
+}
+
+fn all_parents_are_real_dirs(root: &Path, rel: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    let Some(parent) = rel.parent() else {
+        return true;
+    };
+    for comp in parent.components() {
+        cur.push(comp);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+fn scrub_globs_recursive(
+    root: &Path,
+    cur: &Path,
+    glob_patterns: &[String],
+    skip_git_objects: bool,
+) -> Result<(), WorkspaceError> {
+    let dir_iter = match fs::read_dir(cur) {
+        Ok(iter) => iter,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(WorkspaceError::Io(err)),
+    };
+
+    for entry in dir_iter {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        };
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        if is_path_hidden(&rel, glob_patterns) {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(&path)?,
+                Ok(_) => fs::remove_file(&path)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(WorkspaceError::Io(err)),
+            }
+            continue;
+        }
+
+        if skip_git_objects && rel == ".git/objects" {
+            continue;
+        }
+
+        // Only descend into real directories (never follow symlinks).
+        let is_real_dir = entry
+            .file_type()
+            .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink());
+        if is_real_dir {
+            scrub_globs_recursive(root, &path, glob_patterns, skip_git_objects)?;
+        }
+    }
+    Ok(())
 }
 
 fn clone_tree_recursive(

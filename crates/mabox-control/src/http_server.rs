@@ -14,7 +14,7 @@
 //! - Legacy `FileStore` and JSONB `PostgresStore` run behind a lock-free
 //!   bounded `tokio::sync::mpsc` actor channel without mutexes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::env;
 use std::fmt;
@@ -24,7 +24,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::autoscaler::{
     AutoscalerPolicy, AutoscalerReconcileReport, AutoscalerState, CloudWorkerDriver,
@@ -35,6 +35,10 @@ use crate::live_relay::{
     ExecSignalHub, LiveExecStreamHub, NodeDataRpcDispatch, NodeExecSignalDispatch,
     SandboxDataRpcKind,
 };
+use crate::observability::{
+    ControlMetrics, ControlStateMetricsSnapshot, PROMETHEUS_CONTENT_TYPE, generate_trace_id,
+    normalize_http_route, parse_traceparent,
+};
 use crate::{
     API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuthError, AuthPrincipal,
     CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, ControlError, ControlRepository,
@@ -43,16 +47,17 @@ use crate::{
     FileStore, GoldenSnapshotRef, IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION,
     MountKind, NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent,
     NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch,
-    NodeVolumeDeleteDispatch, NormalizedPostgresStore, OperationKind, OperationLookup,
-    OperationPhase, OutputStream, PeerTlsIdentity, PersistedEdge, PostgresStore, ProfileCatalog,
-    RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey, SandboxPolicy,
-    SandboxStateWire, SchedulerStrategy, SqliteStore, TemplateBuildEvent, TemplateOciMetadata,
-    TemplateRecord, TemplateSpec, TemplateStatus, TenantQuotaLimits, TenantQuotaView,
-    TenantRateLimiter, TlsServerOptions, VolumeAttachment, VolumeRecord, VolumeStatus,
-    VolumeSyncEvent, authorize_route, build_rustls_server_config, compute_tenant_quota_usage,
-    constant_time_eq, extract_peer_identity, generate_api_key, is_default_pool_id,
-    normalize_pool_id, parse_bootstrap_api_keys, tenant_allocated_disk_mib, validate_checkpoint_id,
-    validate_disk_size_mib, validate_template_id, validate_volume_id,
+    NodeVolumeDeleteDispatch, NormalizedPostgresStore, OperationKind, OperationListFilter,
+    OperationLookup, OperationPhase, OutputStream, PeerTlsIdentity, PersistedEdge, PostgresStore,
+    ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey,
+    SandboxListFilter, SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteStore,
+    TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
+    TenantQuotaLimits, TenantQuotaView, TenantRateLimiter, TlsServerOptions, VolumeAttachment,
+    VolumeRecord, VolumeStatus, VolumeSyncEvent, authorize_route, build_rustls_server_config,
+    compute_tenant_quota_usage, constant_time_eq, extract_peer_identity, generate_api_key,
+    is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys, parse_operation_kind,
+    parse_operation_phase, parse_sandbox_state_wire, tenant_allocated_disk_mib,
+    validate_checkpoint_id, validate_disk_size_mib, validate_template_id, validate_volume_id,
     verify_api_key_against_records, verify_jwt_hs256,
 };
 use bytes::Bytes;
@@ -70,6 +75,7 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
+use tracing::Instrument;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -576,6 +582,8 @@ enum CommandRequest {
         template: Option<String>,
         #[serde(default)]
         pool: Option<String>,
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
         idempotency_key: String,
         now_unix_ms: u64,
     },
@@ -856,6 +864,13 @@ struct ExecEventRequest {
     registration_token: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum ReattachedSandboxWire {
+    Verified(crate::ReattachedSandbox),
+    SandboxId(String),
+}
+
 #[derive(Debug, Deserialize)]
 struct NodePollRequest {
     node_id: String,
@@ -892,7 +907,9 @@ struct NodePollRequest {
     #[serde(default)]
     reattach_mode: Option<String>,
     #[serde(default)]
-    reattached_sandboxes: Vec<crate::ReattachedSandbox>,
+    reattached_sandboxes: Vec<ReattachedSandboxWire>,
+    #[serde(default)]
+    preserved_sandboxes: Vec<String>,
 }
 
 impl NodePollRequest {
@@ -1170,6 +1187,7 @@ struct ServerRuntime {
     exec_streams: LiveExecStreamHub,
     exec_signals: ExecSignalHub,
     data_rpcs: DataRpcHub,
+    metrics: Arc<ControlMetrics>,
 }
 
 impl Default for ServerRuntime {
@@ -1189,6 +1207,7 @@ impl Default for ServerRuntime {
             exec_streams: LiveExecStreamHub::default(),
             exec_signals: ExecSignalHub::default(),
             data_rpcs: DataRpcHub::default(),
+            metrics: Arc::new(ControlMetrics::new()),
         }
     }
 }
@@ -1535,6 +1554,7 @@ struct ServerConfig {
     release_id: String,
     drain_pre_stop_ms: u64,
     drain_timeout_ms: u64,
+    metrics_require_auth: bool,
 }
 
 #[derive(Serialize)]
@@ -1636,6 +1656,7 @@ impl ServerConfig {
             drain_pre_stop_ms: env_u64("MABOX_CONTROL_DRAIN_PRE_STOP_MS").unwrap_or(0),
             drain_timeout_ms: env_u64("MABOX_CONTROL_DRAIN_TIMEOUT_MS")
                 .unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS),
+            metrics_require_auth: false,
         }
     }
 
@@ -1666,6 +1687,7 @@ impl ServerConfig {
         if env_bool("MABOX_REQUIRE_AUTH") {
             self.require_api_token = true;
         }
+        self.metrics_require_auth = env_bool("MABOX_METRICS_REQUIRE_AUTH");
         self.jwt = env::var("MABOX_JWT_SECRET")
             .ok()
             .map(|v| v.trim().to_owned())
@@ -2047,6 +2069,7 @@ pub struct TypedNodePoll {
     pub reattach_capable: bool,
     pub reattach_mode: Option<String>,
     pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
+    pub preserved_sandboxes: Vec<String>,
 }
 
 /// Shared lock-free native HTTP control-plane server.
@@ -2291,7 +2314,12 @@ impl ControlServer {
             supported_compat_classes: req.supported_compat_classes,
             reattach_capable: req.reattach_capable,
             reattach_mode: req.reattach_mode,
-            reattached_sandboxes: req.reattached_sandboxes,
+            reattached_sandboxes: req
+                .reattached_sandboxes
+                .into_iter()
+                .map(ReattachedSandboxWire::Verified)
+                .collect(),
+            preserved_sandboxes: req.preserved_sandboxes,
         };
         poll_repository_async(self.repo.as_ref(), &self.config, &self.runtime, poll).await
     }
@@ -2675,13 +2703,13 @@ impl ControlServer {
         match self.repo.reconcile_autopause(now_unix_ms).await {
             Ok(ops) => notify_operations(&self.runtime, &ops),
             Err(error) => {
-                eprintln!("mabox-control-server autopause reaper error: {error}");
+                tracing::error!(error = %error, "autopause reaper failed");
             }
         }
         match self.repo.reconcile_expired_leases(now_unix_ms).await {
             Ok(ops) => notify_operations(&self.runtime, &ops),
             Err(error) => {
-                eprintln!("mabox-control-server lease reaper error: {error}");
+                tracing::error!(error = %error, "lease reaper failed");
             }
         }
         if (audit_cutoff.is_some() || ops_cutoff.is_some())
@@ -2690,7 +2718,7 @@ impl ControlServer {
                 .prune_history(audit_cutoff, ops_cutoff, DEFAULT_PRUNE_BATCH_ROWS)
                 .await
         {
-            eprintln!("mabox-control-server retention pruner error: {error}");
+            tracing::error!(error = %error, "retention pruner failed");
         }
     }
 
@@ -2895,6 +2923,7 @@ impl ControlServer {
         if req.operation_id.trim().is_empty() {
             return HttpResponse::error(400, "operation_id must not be empty");
         }
+        self.runtime.metrics.inc_exec_stream_chunk();
         self.runtime
             .exec_streams
             .push_chunk(&req.operation_id, req.stream, req.data);
@@ -2991,6 +3020,7 @@ impl ControlServer {
             return HttpResponse::error(409, "sandbox is not assigned to a running node");
         };
 
+        self.runtime.metrics.inc_exec_signal();
         let (signal_id, rx) = self.runtime.exec_signals.enqueue(
             node_id,
             op.tenant.clone(),
@@ -3143,6 +3173,7 @@ impl ControlServer {
             }
         };
 
+        self.runtime.metrics.inc_data_rpc();
         let pending = self.runtime.data_rpcs.enqueue(
             &node_id,
             tenant,
@@ -3501,6 +3532,7 @@ impl ControlServer {
             .clamp(1_000, 120_000);
         let max_bytes = parse_query_u64(query, "max_bytes");
 
+        self.runtime.metrics.inc_data_rpc();
         let mut pending = self.runtime.data_rpcs.enqueue(
             &node_id,
             tenant,
@@ -3682,7 +3714,40 @@ impl ControlServer {
     }
 
     #[allow(clippy::too_many_lines)]
+    async fn handle_get_metrics_async(&self) -> HttpResponse {
+        let state_snapshot = self
+            .repo
+            .load_state()
+            .await
+            .ok()
+            .map(|state| ControlStateMetricsSnapshot::from_control_state(&state));
+        let body = self
+            .runtime
+            .metrics
+            .render_prometheus(state_snapshot.as_ref());
+        HttpResponse::text(200, PROMETHEUS_CONTENT_TYPE, body)
+    }
+
     async fn dispatch_async_with_peer(
+        &self,
+        method: &str,
+        path: &str,
+        authorization: Option<&str>,
+        peer_tls: Option<&PeerTlsIdentity>,
+        body: &[u8],
+    ) -> HttpResponse {
+        let started = Instant::now();
+        let response = self
+            .dispatch_async_with_peer_inner(method, path, authorization, peer_tls, body)
+            .await;
+        self.runtime
+            .metrics
+            .record_http_request(method, path, response.status, started.elapsed());
+        response
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn dispatch_async_with_peer_inner(
         &self,
         method: &str,
         path: &str,
@@ -3707,6 +3772,9 @@ impl ControlServer {
         if method == "GET" && route_path == "/v1/version" {
             return HttpResponse::json(200, self.version_view());
         }
+        if method == "GET" && route_path == "/metrics" && !self.config.metrics_require_auth {
+            return self.handle_get_metrics_async().await;
+        }
         let principal = match self
             .authenticate_request(method, route_path, authorization, peer_tls)
             .await
@@ -3723,6 +3791,9 @@ impl ControlServer {
         };
         if let Err(err) = authorize_route(&principal, method, route_path, command_op.as_deref()) {
             return HttpResponse::error(err.status_code(), err.message());
+        }
+        if method == "GET" && route_path == "/metrics" {
+            return self.handle_get_metrics_async().await;
         }
         if self.runtime.rate_limiter.is_enabled() && is_rate_limited_route(method, route_path) {
             let rl_tenant = extract_rate_limit_tenant(&principal, query, body);
@@ -3759,6 +3830,16 @@ impl ControlServer {
                     profiles: self.config.profiles.list(),
                 },
             );
+        }
+        if method == "GET" && route_path == "/v1/sandboxes" {
+            return self
+                .handle_list_sandboxes_page_async(query, &principal)
+                .await;
+        }
+        if method == "GET" && route_path == "/v1/operations" {
+            return self
+                .handle_list_operations_page_async(query, &principal)
+                .await;
         }
         if method == "GET" && route_path == "/v1/templates" {
             let tenant = match principal
@@ -4156,6 +4237,122 @@ impl ControlServer {
                 },
             ),
             Ok(None) => HttpResponse::error(404, "API key not found"),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_list_sandboxes_page_async(
+        &self,
+        query: Option<&str>,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let tenant =
+            match principal.resolve_list_tenant(parse_query_string(query, "tenant").as_deref()) {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+        let mut statuses = Vec::new();
+        for raw_status in parse_query_strings(query, "status") {
+            for part in raw_status.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match parse_sandbox_state_wire(trimmed) {
+                    Ok(state) => statuses.push(state),
+                    Err(msg) => return HttpResponse::error(400, msg),
+                }
+            }
+        }
+        let mut labels = BTreeMap::new();
+        for raw_label in parse_query_strings(query, "label") {
+            let decoded = crate::live_relay::percent_decode_query_value(&raw_label);
+            let Some((k, v)) = decoded.split_once('=') else {
+                return HttpResponse::error(
+                    400,
+                    format!("invalid `label` query parameter {decoded:?}; expected key=value"),
+                );
+            };
+            if k.is_empty() {
+                return HttpResponse::error(400, "label filter key must not be empty");
+            }
+            labels.insert(k.to_owned(), v.to_owned());
+        }
+        let node_id = parse_query_string(query, "node")
+            .or_else(|| parse_query_string(query, "node_id"))
+            .map(|v| crate::live_relay::percent_decode_query_value(&v));
+        let cursor = parse_query_string(query, "cursor")
+            .map(|v| crate::live_relay::percent_decode_query_value(&v));
+        let limit = match parse_query_string(query, "limit") {
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    return HttpResponse::error(400, format!("invalid `limit` parameter: {raw:?}"));
+                }
+            },
+            None => 0,
+        };
+        let filter = SandboxListFilter {
+            tenant,
+            statuses,
+            node_id,
+            labels,
+            cursor,
+            limit,
+        };
+        match self.repo.list_sandboxes_page(&filter).await {
+            Ok(page) => HttpResponse::json(200, page),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_list_operations_page_async(
+        &self,
+        query: Option<&str>,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let tenant =
+            match principal.resolve_list_tenant(parse_query_string(query, "tenant").as_deref()) {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+        let sandbox = parse_query_string(query, "sandbox")
+            .map(|v| crate::live_relay::percent_decode_query_value(&v));
+        let kind = match parse_query_string(query, "kind") {
+            Some(raw) => match parse_operation_kind(&raw) {
+                Ok(k) => Some(k),
+                Err(msg) => return HttpResponse::error(400, msg),
+            },
+            None => None,
+        };
+        let phase = match parse_query_string(query, "phase") {
+            Some(raw) => match parse_operation_phase(&raw) {
+                Ok(p) => Some(p),
+                Err(msg) => return HttpResponse::error(400, msg),
+            },
+            None => None,
+        };
+        let cursor = parse_query_string(query, "cursor")
+            .map(|v| crate::live_relay::percent_decode_query_value(&v));
+        let limit = match parse_query_string(query, "limit") {
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    return HttpResponse::error(400, format!("invalid `limit` parameter: {raw:?}"));
+                }
+            },
+            None => 0,
+        };
+        let filter = OperationListFilter {
+            tenant,
+            sandbox,
+            kind,
+            phase,
+            cursor,
+            limit,
+        };
+        match self.repo.list_operations_page(&filter).await {
+            Ok(page) => HttpResponse::json(200, page),
             Err(error) => error_response(error),
         }
     }
@@ -5924,6 +6121,20 @@ fn parse_query_string(query: Option<&str>, name: &str) -> Option<String> {
     })
 }
 
+fn parse_query_strings(query: Option<&str>, name: &str) -> Vec<String> {
+    let Some(query) = query else {
+        return Vec::new();
+    };
+    query
+        .split('&')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            let trimmed = value.trim();
+            (key == name && !trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .collect()
+}
+
 fn parse_query_u64(query: Option<&str>, name: &str) -> Option<u64> {
     parse_query_string(query, name).and_then(|v| v.parse::<u64>().ok())
 }
@@ -6750,6 +6961,7 @@ async fn command_repository_async(
             profile,
             template,
             pool,
+            labels,
             idempotency_key,
             now_unix_ms,
         } => {
@@ -6765,6 +6977,9 @@ async fn command_repository_async(
             } else {
                 *policy
             };
+            for (k, v) in labels {
+                policy.labels.insert(k, v);
+            }
             merge_create_profile(profile, &mut policy)?;
             merge_create_pool(pool, &mut policy)?;
             if let Some(template_name) = template
@@ -7411,12 +7626,51 @@ async fn poll_repository_async(
     }
     if req.restarted {
         let changed = if req.reattach_mode.as_deref() == Some("verified_shims") {
+            let verified: Vec<crate::ReattachedSandbox> = req
+                .reattached_sandboxes
+                .iter()
+                .filter_map(|entry| match entry {
+                    ReattachedSandboxWire::Verified(v) => Some(v.clone()),
+                    ReattachedSandboxWire::SandboxId(_) => None,
+                })
+                .collect();
             let report = repo
-                .reconcile_node_reattach(&node, &req.reattached_sandboxes, req.now_unix_ms)
+                .reconcile_node_reattach(&node, &verified, req.now_unix_ms)
                 .await?;
+            runtime.metrics.record_node_restart_reconcile(
+                usize::try_from(report.preserved_count).unwrap_or(usize::MAX),
+                report.failed_closed_count,
+            );
+            tracing::info!(
+                node_id = %node.as_str(),
+                mode = "verified_shims",
+                preserved = report.preserved_count,
+                failed = report.failed_closed_count,
+                "reconciled worker restart"
+            );
             report.failed_closed_count > 0
         } else {
-            repo.reconcile_node_restart(&node).await? > 0
+            let mut preserved: HashSet<String> = req.preserved_sandboxes.iter().cloned().collect();
+            for entry in &req.reattached_sandboxes {
+                if let ReattachedSandboxWire::SandboxId(id) = entry {
+                    preserved.insert(id.clone());
+                }
+            }
+            let report = repo
+                .reconcile_node_restart_preserving(&node, &preserved)
+                .await?;
+            runtime.metrics.record_node_restart_reconcile(
+                report.preserved_sandboxes.len(),
+                report.failed_sandboxes,
+            );
+            tracing::info!(
+                node_id = %node.as_str(),
+                mode = "runtime_reattach",
+                preserved = report.preserved_sandboxes.len(),
+                failed = report.failed_sandboxes,
+                "reconciled worker restart"
+            );
+            report.failed_sandboxes > 0
         };
         if changed {
             runtime.notify_all_operations();
@@ -7625,6 +7879,16 @@ impl HttpResponse {
         }
     }
 
+    fn text(status: u16, content_type: &'static str, body: String) -> Self {
+        Self {
+            status,
+            content_type,
+            body: Bytes::from(body.into_bytes()),
+            retry_after_secs: None,
+            truncated_header: None,
+        }
+    }
+
     fn binary(
         status: u16,
         content_type: &'static str,
@@ -7725,142 +7989,225 @@ async fn handle_hyper_request_with_peer(
     request: Request<Incoming>,
     peer_tls: Option<Arc<PeerTlsIdentity>>,
 ) -> Result<Response<ControlResponseBody>, Infallible> {
+    let started = Instant::now();
     let method = request.method().as_str().to_owned();
     let path_and_query = request.uri().path_and_query().map_or_else(
         || request.uri().path().to_owned(),
         |pq| pq.as_str().to_owned(),
     );
-    let (route_path, query) = split_path_and_query(&path_and_query);
-    let release_id = server.config.release_id.as_str();
-
-    if method == "GET" && route_path == "/healthz" {
-        return Ok(HttpResponse::static_json(200, HEALTHZ_OK_JSON)
-            .into_hyper(release_id, server.runtime.is_draining()));
-    }
-
-    let _in_flight = if route_path == "/readyz" || route_path == "/v1/version" {
-        None
-    } else {
-        Some(InFlightGuard::enter(&server.runtime))
-    };
-
-    let authorization = request
+    let trace_ctx = request
         .headers()
-        .get(AUTHORIZATION)
+        .get("traceparent")
         .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let node_token_header = request
-        .headers()
-        .get("x-mabox-node-token")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+        .and_then(parse_traceparent);
+    let trace_id = trace_ctx
+        .as_ref()
+        .map_or_else(generate_trace_id, |ctx| ctx.trace_id.clone());
+    let parent_span_id = trace_ctx
+        .as_ref()
+        .and_then(|ctx| ctx.parent_span_id.clone())
+        .unwrap_or_default();
+    let normalized_route = normalize_http_route(&path_and_query);
+    let span = tracing::info_span!(
+        "http.request",
+        trace_id = %trace_id,
+        parent_span_id = %parent_span_id,
+        http.method = %method,
+        http.route = %normalized_route
+    );
 
-    // Live HTTP/1.1 chunked NDJSON streaming for `GET /v1/exec/{id}/stream`.
-    if method == "GET"
-        && let Some(rest) = route_path.strip_prefix("/v1/exec/")
-        && let Some(op_id) = rest.strip_suffix("/stream")
-        && !op_id.is_empty()
-        && !op_id.contains('/')
-    {
-        let wait_ms = parse_wait_ms(query);
-        return Ok(server
-            .handle_live_exec_stream_hyper(
-                op_id,
-                wait_ms,
-                authorization.as_deref(),
-                peer_tls.as_deref(),
-            )
-            .await);
-    }
+    async move {
+        let (route_path, query) = split_path_and_query(&path_and_query);
+        let release_id = server.config.release_id.as_str();
 
-    // Live HTTP/1.1 chunked tar streaming for `GET /v1/sandboxes/{id}/archive`.
-    if method == "GET"
-        && let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
-        && let Some(sandbox_id) = rest.strip_suffix("/archive")
-        && !sandbox_id.is_empty()
-        && !sandbox_id.contains('/')
-    {
-        return Ok(server
-            .handle_live_archive_download_hyper(
-                sandbox_id,
-                query,
-                authorization.as_deref(),
-                peer_tls.as_deref(),
-            )
-            .await);
-    }
-
-    let is_large_binary_route = route_path.starts_with("/v1/node/data-rpc/")
-        || (method == "PUT"
-            && route_path.starts_with("/v1/sandboxes/")
-            && (route_path.ends_with("/archive") || route_path.ends_with("/fs")));
-    let body_limit = if is_large_binary_route {
-        MAX_ARCHIVE_BODY_BYTES
-    } else {
-        MAX_BODY_BYTES
-    };
-    let read_timeout = if is_large_binary_route {
-        Duration::from_secs(60)
-    } else {
-        Duration::from_secs(10)
-    };
-    let body = match tokio::time::timeout(
-        read_timeout,
-        Limited::new(request.into_body(), body_limit).collect(),
-    )
-    .await
-    {
-        Ok(Ok(collected)) => collected.to_bytes(),
-        Ok(Err(error)) => {
-            return Ok(
-                HttpResponse::error(400, format!("invalid HTTP request body: {error}"))
-                    .into_hyper(release_id, server.runtime.is_draining()),
-            );
-        }
-        Err(_) => {
-            return Ok(HttpResponse::error(408, "request body read timed out")
+        if method == "GET" && route_path == "/healthz" {
+            server
+                .runtime
+                .metrics
+                .record_http_request(&method, route_path, 200, started.elapsed());
+            return Ok(HttpResponse::static_json(200, HEALTHZ_OK_JSON)
                 .into_hyper(release_id, server.runtime.is_draining()));
         }
-    };
 
-    // Pass worker X-Mabox-Node-Token header directly for raw binary worker data-rpc routes.
-    if let Some(rest) = route_path.strip_prefix("/v1/node/data-rpc/") {
-        if let Err(err) = server
-            .authenticate_request(
+        let _in_flight = if route_path == "/readyz" || route_path == "/v1/version" {
+            None
+        } else {
+            Some(InFlightGuard::enter(&server.runtime))
+        };
+
+        let authorization = request
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let node_token_header = request
+            .headers()
+            .get("x-mabox-node-token")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+
+        // Live HTTP/1.1 chunked NDJSON streaming for `GET /v1/exec/{id}/stream`.
+        if method == "GET"
+            && let Some(rest) = route_path.strip_prefix("/v1/exec/")
+            && let Some(op_id) = rest.strip_suffix("/stream")
+            && !op_id.is_empty()
+            && !op_id.contains('/')
+        {
+            let wait_ms = parse_wait_ms(query);
+            let metrics = Arc::clone(&server.runtime.metrics);
+            let resp = server
+                .handle_live_exec_stream_hyper(
+                    op_id,
+                    wait_ms,
+                    authorization.as_deref(),
+                    peer_tls.as_deref(),
+                )
+                .await;
+            metrics.record_http_request(
                 &method,
                 route_path,
-                authorization.as_deref(),
-                peer_tls.as_deref(),
-            )
-            .await
-            .and_then(|p| authorize_route(&p, &method, route_path, None))
-        {
-            return Ok(HttpResponse::error(err.status_code(), err.message())
-                .into_hyper(release_id, server.runtime.is_draining()));
+                resp.status().as_u16(),
+                started.elapsed(),
+            );
+            return Ok(resp);
         }
-        let resp = server
-            .handle_worker_data_rpc_route_async(
+
+        // Live HTTP/1.1 chunked tar streaming for `GET /v1/sandboxes/{id}/archive`.
+        if method == "GET"
+            && let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
+            && let Some(sandbox_id) = rest.strip_suffix("/archive")
+            && !sandbox_id.is_empty()
+            && !sandbox_id.contains('/')
+        {
+            let metrics = Arc::clone(&server.runtime.metrics);
+            let resp = server
+                .handle_live_archive_download_hyper(
+                    sandbox_id,
+                    query,
+                    authorization.as_deref(),
+                    peer_tls.as_deref(),
+                )
+                .await;
+            metrics.record_http_request(
                 &method,
-                rest,
-                query,
-                node_token_header.as_deref(),
+                route_path,
+                resp.status().as_u16(),
+                started.elapsed(),
+            );
+            return Ok(resp);
+        }
+
+        let is_large_binary_route = route_path.starts_with("/v1/node/data-rpc/")
+            || (method == "PUT"
+                && route_path.starts_with("/v1/sandboxes/")
+                && (route_path.ends_with("/archive") || route_path.ends_with("/fs")));
+        let body_limit = if is_large_binary_route {
+            MAX_ARCHIVE_BODY_BYTES
+        } else {
+            MAX_BODY_BYTES
+        };
+        let read_timeout = if is_large_binary_route {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(10)
+        };
+
+        let body = match tokio::time::timeout(
+            read_timeout,
+            Limited::new(request.into_body(), body_limit).collect(),
+        )
+        .await
+        {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(error)) => {
+                server.runtime.metrics.record_http_request(
+                    &method,
+                    route_path,
+                    400,
+                    started.elapsed(),
+                );
+                return Ok(
+                    HttpResponse::error(400, format!("invalid HTTP request body: {error}"))
+                        .into_hyper(release_id, server.runtime.is_draining()),
+                );
+            }
+            Err(_) => {
+                server.runtime.metrics.record_http_request(
+                    &method,
+                    route_path,
+                    408,
+                    started.elapsed(),
+                );
+                return Ok(HttpResponse::error(408, "request body read timed out")
+                    .into_hyper(release_id, server.runtime.is_draining()));
+            }
+        };
+
+        // Pass worker X-Mabox-Node-Token header directly for raw binary worker data-rpc routes.
+        if let Some(rest) = route_path.strip_prefix("/v1/node/data-rpc/") {
+            if let Err(err) = server
+                .authenticate_request(
+                    &method,
+                    route_path,
+                    authorization.as_deref(),
+                    peer_tls.as_deref(),
+                )
+                .await
+                .and_then(|p| authorize_route(&p, &method, route_path, None))
+            {
+                let status = err.status_code();
+                server.runtime.metrics.record_http_request(
+                    &method,
+                    route_path,
+                    status,
+                    started.elapsed(),
+                );
+                return Ok(HttpResponse::error(status, err.message())
+                    .into_hyper(release_id, server.runtime.is_draining()));
+            }
+            let resp = server
+                .handle_worker_data_rpc_route_async(
+                    &method,
+                    rest,
+                    query,
+                    node_token_header.as_deref(),
+                    peer_tls.as_deref(),
+                    &body,
+                )
+                .await;
+            server.runtime.metrics.record_http_request(
+                &method,
+                route_path,
+                resp.status,
+                started.elapsed(),
+            );
+            return Ok(resp.into_hyper(release_id, server.runtime.is_draining()));
+        }
+
+        let response = server
+            .dispatch_async_with_peer(
+                &method,
+                &path_and_query,
+                authorization.as_deref(),
                 peer_tls.as_deref(),
                 &body,
             )
             .await;
-        return Ok(resp.into_hyper(release_id, server.runtime.is_draining()));
-    }
-
-    let response = server
-        .dispatch_async_with_peer(
+        server.runtime.metrics.record_http_request(
             &method,
-            &path_and_query,
-            authorization.as_deref(),
-            peer_tls.as_deref(),
-            &body,
-        )
-        .await;
-    Ok(response.into_hyper(release_id, server.runtime.is_draining()))
+            route_path,
+            response.status,
+            started.elapsed(),
+        );
+        tracing::debug!(
+            status = response.status,
+            latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "http request completed"
+        );
+        Ok(response.into_hyper(release_id, server.runtime.is_draining()))
+    }
+    .instrument(span)
+    .await
 }
 
 impl ControlServer {
@@ -8034,7 +8381,7 @@ pub async fn serve_on_listener_with_tls(
                 let tls_stream = match acceptor.accept(stream).await {
                     Ok(s) => s,
                     Err(error) => {
-                        eprintln!("mabox-control-server TLS handshake error: {error}");
+                        tracing::warn!(error = %error, "TLS handshake failed");
                         return;
                     }
                 };
@@ -8061,7 +8408,7 @@ pub async fn serve_on_listener_with_tls(
                 if let Err(error) = res
                     && !error.is_incomplete_message()
                 {
-                    eprintln!("mabox-control-server HTTPS connection error: {error}");
+                    tracing::warn!(error = %error, "HTTPS connection error");
                 }
             });
         } else {
@@ -8086,7 +8433,7 @@ pub async fn serve_on_listener_with_tls(
                 if let Err(error) = res
                     && !error.is_incomplete_message()
                 {
-                    eprintln!("mabox-control-server HTTP connection error: {error}");
+                    tracing::warn!(error = %error, "HTTP connection error");
                 }
             });
         }
@@ -8128,14 +8475,16 @@ pub async fn bind_and_serve(server: ControlServer, address: &str) -> Result<Sock
         Some(_) => "https (TLS)",
         None => "http",
     };
-    eprintln!(
-        "mabox-control-server listening on {local_addr} ({scheme}) release={}",
-        server.config.release_id
+    tracing::info!(
+        address = %local_addr,
+        scheme = scheme,
+        release_id = %server.config.release_id,
+        "mabox-control-server listening"
     );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
         wait_for_control_shutdown_signal().await;
-        eprintln!("mabox-control-server received shutdown signal; draining");
+        tracing::info!("mabox-control-server received shutdown signal; draining");
         let _ = shutdown_tx.send(true);
     });
     serve_on_listener_with_shutdown(Arc::new(server), listener, shutdown_rx).await?;
@@ -12427,6 +12776,7 @@ mod tests {
                 reattach_capable: false,
                 reattach_mode: None,
                 reattached_sandboxes: Vec::new(),
+                preserved_sandboxes: Vec::new(),
             })
             .await
             .expect("register node");
@@ -12612,6 +12962,7 @@ mod tests {
                         reattach_capable: false,
                         reattach_mode: None,
                         reattached_sandboxes: Vec::new(),
+                        preserved_sandboxes: Vec::new(),
                     })
                     .await
                     .expect("worker poll");
@@ -12672,6 +13023,7 @@ mod tests {
                         reattach_capable: false,
                         reattach_mode: None,
                         reattached_sandboxes: Vec::new(),
+                        preserved_sandboxes: Vec::new(),
                     })
                     .await
                     .expect("fs poll");
@@ -12778,6 +13130,324 @@ mod tests {
         fs_worker_task.await.expect("fs worker task");
         let _ = shutdown_tx.send(true);
         let _ = srv_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn paginated_sandboxes_operations_labels_and_selective_restart_reattach() {
+        use std::sync::Arc;
+
+        use serde_json::{Value, json};
+
+        use super::{ServerConfig, ServerRuntime, unix_now_ms};
+        use crate::SqliteStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-issue11-control-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("control.sqlite");
+        let mut cfg = ServerConfig::from_mode(false, None);
+        cfg.api_token = Some("admin-secret".to_owned());
+        let repo = Arc::new(SqliteStore::open(&state_path).expect("open sqlite"));
+        let runtime = Arc::new(ServerRuntime::from_config(&cfg));
+        let server = Arc::new(ControlServer {
+            repo,
+            config: cfg,
+            runtime,
+        });
+        let admin_auth = Some("Bearer admin-secret");
+
+        // Create a tenant-scoped API key for `tenant-a` to verify strict RBAC isolation.
+        let key_req = serde_json::to_vec(&json!({
+            "key_id": "key-ta",
+            "tenant": "tenant-a",
+            "role": "tenant",
+            "description": "tenant-a key"
+        }))
+        .expect("json");
+        let key_resp = server
+            .dispatch_async("POST", "/v1/keys", admin_auth, &key_req)
+            .await;
+        assert_eq!(key_resp.status, 201);
+        let key_json: Value = serde_json::from_slice(&key_resp.body).expect("key json");
+        let tenant_a_header = format!(
+            "Bearer {}",
+            key_json["plaintext_token"].as_str().expect("token")
+        );
+
+        let now = unix_now_ms();
+        // Register worker node-1.
+        let _ = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-1".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 8192,
+                now_unix_ms: now,
+                restarted: true,
+                wait_ms: Some(0),
+                physical_cpu: 8,
+                physical_memory_mib: 8192,
+                host_memory_used_pct: 10,
+                preempting: false,
+                pool: "default".to_owned(),
+                ..super::TypedNodePoll::default()
+            })
+            .await
+            .expect("register node-1");
+
+        // Create 4 sandboxes across two tenants with metadata labels.
+        let specs = [
+            ("tenant-a", "sb-a1", json!({"env": "prod", "team": "ml"})),
+            ("tenant-a", "sb-a2", json!({"env": "prod", "team": "web"})),
+            ("tenant-a", "sb-a3", json!({"env": "dev", "team": "ml"})),
+            ("tenant-b", "sb-b1", json!({"env": "prod", "team": "ml"})),
+        ];
+        for (idx, (tenant, sb_id, labels)) in specs.iter().enumerate() {
+            let body = serde_json::to_vec(&json!({
+                "op": "create",
+                "tenant": tenant,
+                "sandbox": sb_id,
+                "labels": labels,
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 1,
+                    "memory_mib": 256,
+                    "lease_ttl_ms": 60_000,
+                    "renewal_window_ms": 30_000
+                },
+                "idempotency_key": format!("idem-create-{idx}"),
+                "now_unix_ms": now + (idx as u64) + 1
+            }))
+            .expect("json");
+            let created = server
+                .dispatch_async("POST", "/v1/command", admin_auth, &body)
+                .await;
+            assert_eq!(created.status, 200);
+            let created_json: Value = serde_json::from_slice(&created.body).expect("created");
+            let rev = created_json["sandbox"]["revision"].as_u64().expect("rev");
+
+            // Assign sb-a1 and sb-a2 to node-1 and transition them to Running!
+            if *sb_id == "sb-a1" || *sb_id == "sb-a2" {
+                let assign = serde_json::to_vec(&json!({
+                    "op": "assign",
+                    "tenant": tenant,
+                    "sandbox": sb_id,
+                    "node_id": "node-1",
+                    "expected_revision": rev,
+                    "idempotency_key": format!("idem-assign-{idx}")
+                }))
+                .expect("json");
+                let assign_resp = server
+                    .dispatch_async("POST", "/v1/command", admin_auth, &assign)
+                    .await;
+                assert_eq!(assign_resp.status, 200);
+                let assign_json: Value = serde_json::from_slice(&assign_resp.body).expect("assign");
+                let op_id = assign_json["operation_id"]
+                    .as_str()
+                    .expect("op_id")
+                    .to_owned();
+                let runtime_gen = assign_json["generation"].as_u64().expect("gen");
+                let fence = assign_json["fence_token"].as_u64().expect("fence");
+                let ev = crate::NodeEvent {
+                    operation_id: op_id,
+                    sandbox: (*sb_id).to_owned(),
+                    observed: crate::SandboxStateWire::Running,
+                    generation: runtime_gen,
+                    fence_token: fence,
+                    checkpoint: None,
+                    error: None,
+                };
+                server
+                    .apply_node_event_typed(tenant, sb_id, &ev, None, None)
+                    .await
+                    .expect("apply running");
+            }
+        }
+
+        // Invalid label key must be rejected with 400.
+        let bad_label_body = serde_json::to_vec(&json!({
+            "op": "create",
+            "tenant": "tenant-a",
+            "sandbox": "sb-bad-lbl",
+            "labels": {"bad key with spaces": "v"},
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "lease_ttl_ms": 60_000,
+                "renewal_window_ms": 30_000
+            },
+            "idempotency_key": "idem-bad-lbl",
+            "now_unix_ms": now + 100
+        }))
+        .expect("json");
+        let bad_resp = server
+            .dispatch_async("POST", "/v1/command", admin_auth, &bad_label_body)
+            .await;
+        assert_eq!(bad_resp.status, 400);
+
+        // Paginated GET /v1/sandboxes with limit=2 across ALL tenants (admin).
+        let page1_resp = server
+            .dispatch_async("GET", "/v1/sandboxes?limit=2", admin_auth, b"")
+            .await;
+        assert_eq!(page1_resp.status, 200);
+        let page1: Value = serde_json::from_slice(&page1_resp.body).expect("p1");
+        assert_eq!(page1["sandboxes"].as_array().expect("arr").len(), 2);
+        assert_eq!(page1["sandboxes"][0]["sandbox"], "sb-a1");
+        assert_eq!(page1["sandboxes"][1]["sandbox"], "sb-a2");
+        let cursor1 = page1["next_cursor"].as_str().expect("next_cursor");
+
+        let page2_resp = server
+            .dispatch_async(
+                "GET",
+                &format!("/v1/sandboxes?limit=2&cursor={cursor1}"),
+                admin_auth,
+                b"",
+            )
+            .await;
+        assert_eq!(page2_resp.status, 200);
+        let page2: Value = serde_json::from_slice(&page2_resp.body).expect("p2");
+        assert_eq!(page2["sandboxes"].as_array().expect("arr").len(), 2);
+        assert_eq!(page2["sandboxes"][0]["sandbox"], "sb-a3");
+        assert_eq!(page2["sandboxes"][1]["sandbox"], "sb-b1");
+        assert!(page2.get("next_cursor").is_none() || page2["next_cursor"].is_null());
+
+        // Tenant-a credential sees ONLY tenant-a sandboxes and gets 403 for tenant-b!
+        let ta_resp = server
+            .dispatch_async(
+                "GET",
+                "/v1/sandboxes?label=env=prod",
+                Some(&tenant_a_header),
+                b"",
+            )
+            .await;
+        assert_eq!(ta_resp.status, 200);
+        let ta_json: Value = serde_json::from_slice(&ta_resp.body).expect("ta json");
+        let ta_ids: Vec<&str> = ta_json["sandboxes"]
+            .as_array()
+            .expect("arr")
+            .iter()
+            .filter_map(|s| s["sandbox"].as_str())
+            .collect();
+        assert_eq!(ta_ids, vec!["sb-a1", "sb-a2"]);
+
+        let ta_ml_running = server
+            .dispatch_async(
+                "GET",
+                "/v1/sandboxes?status=running&label=env=prod&label=team=ml",
+                Some(&tenant_a_header),
+                b"",
+            )
+            .await;
+        assert_eq!(ta_ml_running.status, 200);
+        let ta_ml_json: Value = serde_json::from_slice(&ta_ml_running.body).expect("ml json");
+        assert_eq!(ta_ml_json["sandboxes"].as_array().expect("arr").len(), 1);
+        assert_eq!(ta_ml_json["sandboxes"][0]["sandbox"], "sb-a1");
+
+        let cross_tenant = server
+            .dispatch_async(
+                "GET",
+                "/v1/sandboxes?tenant=tenant-b",
+                Some(&tenant_a_header),
+                b"",
+            )
+            .await;
+        assert_eq!(cross_tenant.status, 403);
+
+        // Paginated GET /v1/operations (newest-first) scoped to tenant-a!
+        let ops_p1_resp = server
+            .dispatch_async("GET", "/v1/operations?limit=2", Some(&tenant_a_header), b"")
+            .await;
+        assert_eq!(ops_p1_resp.status, 200);
+        let ops_p1: Value = serde_json::from_slice(&ops_p1_resp.body).expect("ops p1");
+        assert_eq!(ops_p1["operations"].as_array().expect("ops").len(), 2);
+        assert!(
+            ops_p1["operations"]
+                .as_array()
+                .expect("ops")
+                .iter()
+                .all(|o| o["tenant"] == "tenant-a")
+        );
+        let ops_cursor = ops_p1["next_cursor"].as_str().expect("ops cursor");
+        let ops_p2_resp = server
+            .dispatch_async(
+                "GET",
+                &format!("/v1/operations?limit=10&cursor={ops_cursor}"),
+                Some(&tenant_a_header),
+                b"",
+            )
+            .await;
+        assert_eq!(ops_p2_resp.status, 200);
+        let ops_p2: Value = serde_json::from_slice(&ops_p2_resp.body).expect("ops p2");
+        assert_eq!(ops_p2["operations"].as_array().expect("ops2").len(), 3);
+
+        // Selective restart reattach: node-1 restarts, reattaches ONLY `sb-a1`, NOT `sb-a2`!
+        let _ = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-1".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 8192,
+                now_unix_ms: now + 500,
+                restarted: true,
+                wait_ms: Some(0),
+                physical_cpu: 8,
+                physical_memory_mib: 8192,
+                host_memory_used_pct: 10,
+                preempting: false,
+                pool: "default".to_owned(),
+                preserved_sandboxes: vec!["sb-a1".to_owned()],
+                ..super::TypedNodePoll::default()
+            })
+            .await
+            .expect("restart poll with reattach");
+
+        // `sb-a1` MUST remain Running on `node-1`! `sb-a2` MUST fail closed (`Failed`, unassigned)!
+        let after_resp = server
+            .dispatch_async("GET", "/v1/sandboxes?tenant=tenant-a", admin_auth, b"")
+            .await;
+        let after_json: Value = serde_json::from_slice(&after_resp.body).expect("after");
+        let sbs = after_json["sandboxes"].as_array().expect("arr");
+        let a1 = sbs.iter().find(|s| s["sandbox"] == "sb-a1").expect("sb-a1");
+        let a2 = sbs.iter().find(|s| s["sandbox"] == "sb-a2").expect("sb-a2");
+        assert_eq!(a1["observed"], "Running");
+        assert_eq!(a1["assigned_node"], "node-1");
+        assert_eq!(a2["observed"], "Failed");
+        assert!(a2["assigned_node"].is_null());
+
+        // Verify `node.reattached` audit event was emitted for `sb-a1`!
+        let audit_resp = server
+            .dispatch_async("GET", "/v1/audit", admin_auth, b"")
+            .await;
+        let audit_json: Value = serde_json::from_slice(&audit_resp.body).expect("audit");
+        assert!(
+            audit_json["events"]
+                .as_array()
+                .expect("events")
+                .iter()
+                .any(|e| e["action"] == "node.reattached" && e["sandbox"] == "sb-a1"),
+            "expected node.reattached audit event for sb-a1"
+        );
+
+        // Verify `GET /metrics` exposes Prometheus counters, histograms, live gauges,
+        // and the reattach counters recorded above.
+        let metrics_resp = server.dispatch_async("GET", "/metrics", None, b"").await;
+        assert_eq!(metrics_resp.status, 200);
+        assert_eq!(
+            metrics_resp.content_type,
+            crate::observability::PROMETHEUS_CONTENT_TYPE
+        );
+        let prom = String::from_utf8(metrics_resp.body.to_vec()).expect("utf8 prom");
+        assert!(prom.contains("mabox_control_http_requests_total"));
+        assert!(prom.contains("mabox_control_http_request_duration_seconds_bucket"));
+        assert!(prom.contains("mabox_control_reattached_sandboxes_total 1"));
+        assert!(prom.contains("mabox_control_node_restart_failed_sandboxes_total 1"));
+        assert!(prom.contains("mabox_control_sandboxes{state=\"running\"} 1"));
+        assert!(prom.contains("mabox_control_sandboxes{state=\"failed\"} 1"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

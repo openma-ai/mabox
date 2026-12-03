@@ -1841,6 +1841,8 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
  "webpki-roots",
 ]
 
@@ -1857,6 +1859,7 @@ dependencies = [
  "mabox-node",
  "serde",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -1902,6 +1905,7 @@ dependencies = [
  "serde_json",
  "tar",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1940,6 +1944,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
  "webpki-roots",
 ]
 

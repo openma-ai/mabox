@@ -39,15 +39,18 @@ use crate::{
     ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord,
     METERING_STATE_TRANSITION_ACTION, NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand,
     NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult,
-    NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch,
-    OperationKind, OperationPhase, OperationRef, PersistedExecRequest, PersistedExecResult,
-    PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec,
-    PruneStats, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey,
-    SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
+    NodeHeartbeatMetrics, NodeId, NodeRestartReconcileReport, NodeSpec, NodeTemplateBuildDispatch,
+    NodeVolumeDeleteDispatch, OperationKind, OperationListFilter, OperationListPage,
+    OperationPhase, OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency,
+    PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats,
+    RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxListFilter,
+    SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
     TemplateBuildEvent, TemplateRecord, TemplateStatus, VolumeAttachment, VolumeRecord,
     VolumeStatus, VolumeSyncEvent, apply_template_build_event, check_volume_attach_allowed,
-    command_is_valid_for_state, is_default_pool_id, metering_state_transition_details,
-    normalize_pool_id, requested_audit_action, transitioned_audit_action, unix_now_ms,
+    command_is_valid_for_state, decode_operation_cursor, decode_sandbox_cursor,
+    encode_operation_cursor, encode_sandbox_cursor, is_default_pool_id,
+    metering_state_transition_details, normalize_pool_id, operation_matches_filter,
+    requested_audit_action, sandbox_matches_filter, transitioned_audit_action, unix_now_ms,
     validate_api_key_id, validate_api_key_record, validate_checkpoint_id, validate_disk_size_mib,
     validate_pool_name, validate_template_id, validate_volume_id,
 };
@@ -3796,12 +3799,43 @@ impl LsmStore {
     /// # Errors
     ///
     /// Returns [`ControlError`] when LSM persistence fails.
-    #[allow(clippy::too_many_lines)]
     pub fn reconcile_node_restart_at(
         &self,
         node: &NodeId,
         at_unix_ms: u64,
     ) -> Result<u64, ControlError> {
+        let empty = HashSet::new();
+        Ok(self
+            .reconcile_node_restart_preserving_at(node, &empty, at_unix_ms)?
+            .failed_sandboxes)
+    }
+
+    /// Lock-free selective restart reconciliation preserving sandboxes the
+    /// restarted worker successfully reattached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when LSM persistence fails.
+    pub fn reconcile_node_restart_preserving(
+        &self,
+        node: &NodeId,
+        preserved_sandboxes: &HashSet<String>,
+    ) -> Result<NodeRestartReconcileReport, ControlError> {
+        self.reconcile_node_restart_preserving_at(node, preserved_sandboxes, unix_now_ms())
+    }
+
+    /// Lock-free selective restart reconciliation with an explicit audit timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when LSM persistence fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn reconcile_node_restart_preserving_at(
+        &self,
+        node: &NodeId,
+        preserved_sandboxes: &HashSet<String>,
+        at_unix_ms: u64,
+    ) -> Result<NodeRestartReconcileReport, ControlError> {
         let mut candidate_keys: Vec<(u64, SandboxKey)> = self
             .inner
             .sandboxes
@@ -3819,10 +3853,30 @@ impl LsmStore {
         candidate_keys.sort_by_key(|(order, _)| *order);
 
         let mut affected = HashSet::new();
+        let mut preserved = Vec::new();
+        let mut preserved_audits = Vec::new();
         let mut metering_transitions = Vec::new();
         let mut batch = self.inner.new_batch();
         let sb_g = self.inner.sandboxes.pin();
         for (_, key) in candidate_keys {
+            if let Some(current) = sb_g.get(&key)
+                && current.item.assigned_node.as_deref() == Some(node.0.as_str())
+                && preserved_sandboxes.contains(&current.item.sandbox)
+                && matches!(
+                    current.item.observed,
+                    SandboxStateWire::Running | SandboxStateWire::Paused
+                )
+            {
+                preserved.push(current.item.sandbox.clone());
+                preserved_audits.push((
+                    current.item.tenant.clone(),
+                    current.item.sandbox.clone(),
+                    current.item.observed,
+                    current.item.runtime_generation,
+                    current.item.fence_token,
+                ));
+                continue;
+            }
             let compute = sb_g.compute(key.clone(), |entry| match entry {
                 Some((_, current))
                     if current.item.assigned_node.as_deref() == Some(node.0.as_str())
@@ -3861,6 +3915,29 @@ impl LsmStore {
         }
         drop(sb_g);
 
+        let aud_g = self.inner.audit_events.pin();
+        for (tenant, sandbox, observed, generation, fence_token) in preserved_audits {
+            let audit_seq = self.inner.alloc_seq();
+            let audit_order = self.inner.alloc_order();
+            let audit = AuditEvent {
+                event_id: format!("audit-{audit_seq}"),
+                at_unix_ms,
+                tenant,
+                sandbox,
+                action: "node.reattached".into(),
+                actor: "control-plane".into(),
+                operation_id: None,
+                details: json!({
+                    "node_id": node.0,
+                    "observed": observed,
+                    "generation": generation,
+                    "fence_token": fence_token,
+                }),
+            };
+            batch.put_audit_event(audit_order, &audit)?;
+            aud_g.insert(audit_order, Arc::new(audit));
+        }
+
         if !affected.is_empty() {
             let mut matching_ops: Vec<(u64, String)> = self
                 .inner
@@ -3878,7 +3955,6 @@ impl LsmStore {
             matching_ops.sort_by_key(|(order, _)| *order);
 
             let op_g = self.inner.operations.pin();
-            let aud_g = self.inner.audit_events.pin();
             for (_, op_id) in matching_ops {
                 let compute = op_g.compute(op_id.clone(), |entry| match entry {
                     Some((_, current))
@@ -3928,10 +4004,106 @@ impl LsmStore {
                 aud_g.insert(audit_order, Arc::new(audit));
             }
         }
+        drop(aud_g);
 
         let _ = self.inner.bump_store_revision();
         self.inner.commit_batch(batch)?;
-        Ok(affected.len() as u64)
+        Ok(NodeRestartReconcileReport {
+            failed_sandboxes: affected.len() as u64,
+            preserved_sandboxes: preserved,
+        })
+    }
+
+    /// Lock-free paginated sandbox listing served directly from `papaya` memory tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when `filter.cursor` is malformed.
+    pub fn list_sandboxes_page(
+        &self,
+        filter: &SandboxListFilter,
+    ) -> Result<SandboxListPage, ControlError> {
+        let cursor_pair = match filter.cursor.as_deref() {
+            Some(raw) => Some(decode_sandbox_cursor(raw).ok_or_else(|| {
+                ControlError::InvalidSpec(format!("invalid sandbox list cursor: {raw:?}"))
+            })?),
+            None => None,
+        };
+        let limit = filter.effective_limit();
+        let mut matched: Vec<PersistedSandbox> = self
+            .inner
+            .sandboxes
+            .pin()
+            .values()
+            .filter(|entry| sandbox_matches_filter(&entry.item, filter))
+            .filter(|entry| {
+                cursor_pair.is_none_or(|(ct, cs)| {
+                    (entry.item.tenant.as_str(), entry.item.sandbox.as_str()) > (ct, cs)
+                })
+            })
+            .map(|entry| entry.item.clone())
+            .collect();
+        matched.sort_by(|a, b| {
+            a.tenant
+                .cmp(&b.tenant)
+                .then_with(|| a.sandbox.cmp(&b.sandbox))
+        });
+        let next_cursor = if matched.len() > limit {
+            matched.truncate(limit);
+            matched
+                .last()
+                .map(|sb| encode_sandbox_cursor(&sb.tenant, &sb.sandbox))
+        } else {
+            None
+        };
+        Ok(SandboxListPage {
+            sandboxes: matched,
+            next_cursor,
+        })
+    }
+
+    /// Lock-free newest-first paginated operation listing served directly from `papaya` memory tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when `filter.cursor` is malformed.
+    pub fn list_operations_page(
+        &self,
+        filter: &OperationListFilter,
+    ) -> Result<OperationListPage, ControlError> {
+        let cursor_pair = match filter.cursor.as_deref() {
+            Some(raw) => Some(decode_operation_cursor(raw).ok_or_else(|| {
+                ControlError::InvalidSpec(format!("invalid operation list cursor: {raw:?}"))
+            })?),
+            None => None,
+        };
+        let limit = filter.effective_limit();
+        let mut matched: Vec<(u64, PersistedOperation)> = self
+            .inner
+            .operations
+            .pin()
+            .values()
+            .filter(|entry| operation_matches_filter(&entry.item, filter))
+            .filter(|entry| {
+                cursor_pair.is_none_or(|(c_order, c_id)| {
+                    (entry.order, entry.item.id.as_str()) < (c_order, c_id)
+                })
+            })
+            .map(|entry| (entry.order, entry.item.clone()))
+            .collect();
+        matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
+        let next_cursor = if matched.len() > limit {
+            matched.truncate(limit);
+            matched
+                .last()
+                .map(|(order, op)| encode_operation_cursor(*order, &op.id))
+        } else {
+            None
+        };
+        Ok(OperationListPage {
+            operations: matched.into_iter().map(|(_, op)| op).collect(),
+            next_cursor,
+        })
     }
 
     /// Lock-free selective Track A reattach reconciliation (ADR-012): preserves
@@ -6685,6 +6857,34 @@ impl ControlStore for LsmStore {
         at_unix_ms: u64,
     ) -> Result<Option<u64>, ControlError> {
         Self::reconcile_node_restart_at(self, node, at_unix_ms).map(Some)
+    }
+
+    fn try_reconcile_node_restart_preserving_at(
+        &mut self,
+        node: &NodeId,
+        preserved_sandboxes: &HashSet<String>,
+        at_unix_ms: u64,
+    ) -> Result<Option<NodeRestartReconcileReport>, ControlError> {
+        Self::reconcile_node_restart_preserving_at(self, node, preserved_sandboxes, at_unix_ms)
+            .map(Some)
+    }
+
+    fn try_list_sandboxes_page(
+        &self,
+        filter: &SandboxListFilter,
+    ) -> Result<Option<SandboxListPage>, StoreError> {
+        Self::list_sandboxes_page(self, filter)
+            .map(Some)
+            .map_err(|err| StoreError::Backend(err.to_string()))
+    }
+
+    fn try_list_operations_page(
+        &self,
+        filter: &OperationListFilter,
+    ) -> Result<Option<OperationListPage>, StoreError> {
+        Self::list_operations_page(self, filter)
+            .map(Some)
+            .map_err(|err| StoreError::Backend(err.to_string()))
     }
 
     fn try_assign_node(

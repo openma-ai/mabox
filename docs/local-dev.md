@@ -313,5 +313,43 @@ await sb.fs.uploadArchive("/workspace", tarBytes, { createParents: true });
 const exportedTar = await sb.fs.downloadArchive("/workspace");
 ```
 
+## Labels, Paginated Listing & Observability (`ps`, `ops`, `/metrics`)
+
+Attach key-value metadata labels at creation time, query paginated sandboxes or
+operations with filters, and inspect Prometheus metrics directly from `mabox dev`
+or cloud deployments:
+
+```bash
+# Create a labeled sandbox
+mabox create --id worker-1 --label env=dev --label team=agents
+
+# Paginated, filtered sandbox & operation listings
+mabox ps --status running --label env=dev --limit 20
+mabox ps --all
+mabox ops --sandbox worker-1 --kind exec --phase succeeded --limit 20
+
+# Scrape Prometheus metrics locally
+curl -s http://127.0.0.1:8080/metrics | head -n 20
+```
+
+In `@mabox/sdk`:
+
+```ts
+await using sb = await Sandbox.create({
+  labels: { env: "dev", team: "agents" },
+});
+const page = await sb.client.listSandboxes({
+  status: "running",
+  labels: { env: "dev" },
+  limit: 25,
+});
+const ops = await sb.client.listOperations({
+  sandbox: sb.id,
+  kind: "exec",
+  limit: 25,
+});
+```
+
+
 
 

@@ -14,14 +14,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
     CheckpointRef as ControlCheckpointRef, GoldenSnapshotRef, NodeCommand, NodeCommandKind,
-    NodeEvent, NodeExecRequest, NodeExecResult, ProfileCatalog, RuntimeProfile, SandboxPolicy,
-    SandboxStateWire, TemplateOciMetadata, TemplateSpec,
+    NodeEvent, NodeExecRequest, NodeExecResult, ProfileCatalog, ProfileDriveCacheType,
+    ProfileDriveIoEngine, ProfileHugePages, RuntimeProfile, SandboxPolicy, SandboxStateWire,
+    TemplateOciMetadata, TemplateSpec,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
-    BootSource, CpuTemplate, Drive, FirecrackerClient, FirecrackerError, FirecrackerSession,
-    MachineConfig, MemoryBackend, MemoryBackendType, NetworkInterface, SnapshotCreate,
-    SnapshotLoad, SnapshotType, Vsock, VsockOverride,
+    BootSource, CpuTemplate, Drive, DriveCacheType, DriveIoEngine, FirecrackerClient,
+    FirecrackerError, FirecrackerSession, HugePagesConfig, MachineConfig, MemoryBackend,
+    MemoryBackendType, NetworkInterface, RateLimiter, SnapshotCreate, SnapshotLoad, SnapshotType,
+    Vsock, VsockOverride,
 };
 use mabox_protocol::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
 use mabox_proxy::{
@@ -49,6 +51,7 @@ use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
 
 mod container;
+pub mod cpu_pinning;
 mod gvisor;
 mod linux_ns;
 mod local;
@@ -61,6 +64,7 @@ mod vz;
 mod worker;
 mod wsl;
 
+pub use cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCore, PhysicalCoreAllocator};
 pub use metrics::{NodeMetrics, NodeMetricsServerHandle, start_node_metrics_server};
 pub use tap_network::{TapAttachment, TapBackendKind, TapNetworkConfig, TapSlotAllocator};
 pub use template_builder::TemplateBuildOutcome;
@@ -1155,6 +1159,16 @@ pub struct FirecrackerRuntimeConfig {
     /// configuration (`MABOX_TAP_*`). Disabled by default to preserve air-gapped
     /// zero-NIC mode unless explicitly opted into.
     pub tap_network: TapNetworkConfig,
+    /// When `true`, durable `ReadWrite` persistent volumes stage their local
+    /// `volumes/<id>.ext4` atomically via O(1) `CoW` clone + rename synchronously
+    /// on `pause`/`destroy`, while SHA-256 hashing and `CAS`/remote publish run
+    /// asynchronously against an immutable `CoW` snapshot. Individual profiles
+    /// (such as `ci-runner`) can also enable this per-profile.
+    pub async_volume_sync: bool,
+    /// When `true`, Firecracker sandboxes default to pinning each guest vCPU onto
+    /// a distinct physical host CPU core (`tpc=1`) and forcing guest `smt = false`.
+    /// Individual profiles can override this via `RuntimeProfile::pin_physical_cores`.
+    pub pin_physical_cores: bool,
 }
 
 /// Resolves [`LayerStoreConfig`] from optional `MABOX_HOT_CACHE_MIB` and
@@ -1224,6 +1238,8 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("has_cpu_config_json", &self.cpu_config_json.is_some())
             .field("runtime_slots_dir", &self.runtime_slots_dir)
             .field("tap_network", &self.tap_network)
+            .field("async_volume_sync", &self.async_volume_sync)
+            .field("pin_physical_cores", &self.pin_physical_cores)
             .finish()
     }
 }
@@ -1262,6 +1278,8 @@ impl FirecrackerRuntimeConfig {
             cpu_config_json: None,
             runtime_slots_dir: None,
             tap_network: TapNetworkConfig::default(),
+            async_volume_sync: false,
+            pin_physical_cores: false,
         }
     }
 }
@@ -1285,6 +1303,7 @@ impl PageSource for SnapshotPageSource {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 struct EffectiveVmSettings {
     kernel_image: PathBuf,
     boot_args: String,
@@ -1293,6 +1312,34 @@ struct EffectiveVmSettings {
     prefer_uffd: bool,
     balloon: Option<BalloonConfig>,
     golden_snapshot: Option<GoldenSnapshotRef>,
+    smt: Option<bool>,
+    drive_io_engine: Option<DriveIoEngine>,
+    rootfs_cache_type: Option<DriveCacheType>,
+    huge_pages: Option<HugePagesConfig>,
+    drive_rate_limiter: Option<RateLimiter>,
+    async_volume_sync: bool,
+    pin_physical_cores: bool,
+}
+
+fn host_allows_io_uring() -> bool {
+    let env_enabled = !matches!(
+        std::env::var("MABOX_DISABLE_IO_URING")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes")
+    );
+    #[cfg(target_os = "linux")]
+    {
+        env_enabled
+            && fs::read_to_string("/proc/sys/kernel/io_uring_disabled")
+                .ok()
+                .is_none_or(|raw| raw.trim() != "2")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        env_enabled
+    }
 }
 
 /// Per-sandbox metering telemetry captured during lifecycle transitions (`pause` / `destroy`).
@@ -1474,6 +1521,7 @@ struct FirecrackerRecord {
     policy: SandboxPolicy,
     attached_writable_volumes: Vec<storage_mounts::AttachedWritableVolume>,
     tap_attachment: Option<TapAttachment>,
+    cpu_pin_lease: Option<CpuPinLease>,
     state: SandboxStateWire,
 }
 
@@ -1564,8 +1612,12 @@ pub struct FirecrackerRuntime {
     evicted_paused: HashMap<SandboxId, EvictedPausedRecord>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     last_volume_syncs: HashMap<SandboxId, Vec<(String, String)>>,
+    completed_async_volume_syncs: Arc<Mutex<Vec<(String, String, String)>>>,
+    pending_volume_sync_threads: Vec<thread::JoinHandle<()>>,
     rootfs_cache: LockFreeMap<RootfsFingerprint, BlobRef>,
     tap_allocator: TapSlotAllocator,
+    cpu_allocator: PhysicalCoreAllocator,
+    apply_os_cpu_affinity: bool,
 }
 
 impl FirecrackerRuntime {
@@ -1579,6 +1631,7 @@ impl FirecrackerRuntime {
         .with_max_memory_layers(config.max_memory_layers)
         .with_chunked_lazy_memory(config.chunked_lazy_memory)
         .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
+        storage_mounts::cleanup_stale_volume_staging_files(&storage);
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         Self {
@@ -1588,8 +1641,12 @@ impl FirecrackerRuntime {
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
             last_volume_syncs: HashMap::new(),
+            completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
+            pending_volume_sync_threads: Vec::new(),
             rootfs_cache: LockFreeMap::new(),
             tap_allocator,
+            cpu_allocator: PhysicalCoreAllocator::detect_host(),
+            apply_os_cpu_affinity: true,
         }
     }
 
@@ -1607,6 +1664,7 @@ impl FirecrackerRuntime {
                 .with_max_memory_layers(config.max_memory_layers)
                 .with_chunked_lazy_memory(config.chunked_lazy_memory)
                 .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
+        storage_mounts::cleanup_stale_volume_staging_files(&storage);
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         Self {
@@ -1616,9 +1674,47 @@ impl FirecrackerRuntime {
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
             last_volume_syncs: HashMap::new(),
+            completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
+            pending_volume_sync_threads: Vec::new(),
             rootfs_cache: LockFreeMap::new(),
             tap_allocator,
+            cpu_allocator: PhysicalCoreAllocator::detect_host(),
+            apply_os_cpu_affinity: true,
         }
+    }
+
+    /// Overrides the host physical CPU topology used for `pin_physical_cores`
+    /// (`tpc=1`) allocation (primarily for custom node pinning subsets and tests).
+    #[must_use]
+    pub fn with_cpu_topology(mut self, topology: HostCpuTopology) -> Self {
+        self.cpu_allocator = PhysicalCoreAllocator::new(topology);
+        self
+    }
+
+    /// Controls whether `pin_physical_cores` invokes OS `sched_setaffinity(2)`
+    /// on the launched Firecracker child process (defaults to `true`; set to
+    /// `false` in tests using synthetic host topologies larger than the runner).
+    #[must_use]
+    pub fn with_os_cpu_affinity(mut self, apply: bool) -> Self {
+        self.apply_os_cpu_affinity = apply;
+        self
+    }
+
+    /// Returns the pinned host logical CPU IDs for `id` when launched with
+    /// physical-core CPU pinning (`tpc=1`).
+    #[must_use]
+    pub fn pinned_cpus(&self, id: &SandboxId) -> Option<&[usize]> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.cpu_pin_lease.as_ref())
+            .map(CpuPinLease::logical_cpus)
+    }
+
+    /// Returns the number of unreserved physical host CPU cores currently
+    /// available in the `tpc=1` pinning allocator.
+    #[must_use]
+    pub fn free_physical_cores(&self) -> usize {
+        self.cpu_allocator.free_core_count()
     }
 
     /// Returns the active built-in TAP attachment for `id`, when the sandbox
@@ -1792,6 +1888,14 @@ impl FirecrackerRuntime {
                 balloon_mib: None,
                 free_page_reporting: true,
                 default_network_egress: None,
+                smt: None,
+                drive_io_engine: None,
+                rootfs_cache_type: None,
+                huge_pages: None,
+                disk_bandwidth_mib_s: None,
+                disk_iops_limit: None,
+                async_volume_sync: None,
+                pin_physical_cores: None,
                 required_capabilities: Vec::new(),
             });
         profile.default_vcpu_count = request.spec.vcpu_count;
@@ -2106,36 +2210,194 @@ impl FirecrackerRuntime {
     /// `POST /v1/volumes/event`.
     #[must_use]
     pub fn take_last_volume_syncs(&mut self, id: &SandboxId) -> Vec<(String, String)> {
-        self.last_volume_syncs.remove(id).unwrap_or_default()
+        let mut syncs = self.last_volume_syncs.remove(id).unwrap_or_default();
+        self.reap_finished_volume_sync_threads();
+        if let Ok(mut guard) = self.completed_async_volume_syncs.lock() {
+            let mut remaining = Vec::with_capacity(guard.len());
+            for item in guard.drain(..) {
+                if item.0 == id.as_str() {
+                    syncs.push((item.1, item.2));
+                } else {
+                    remaining.push(item);
+                }
+            }
+            *guard = remaining;
+        }
+        syncs
+    }
+
+    /// Drains all completed background asynchronous volume `CAS` publish
+    /// results as `(sandbox_id, volume_id, storage_digest_hex)` tuples.
+    #[must_use]
+    pub fn drain_completed_async_volume_syncs(&mut self) -> Vec<(String, String, String)> {
+        self.reap_finished_volume_sync_threads();
+        self.completed_async_volume_syncs
+            .lock()
+            .map_or_default(|mut guard| std::mem::take(&mut *guard))
+    }
+
+    /// Blocks until every in-flight background asynchronous volume `CAS`
+    /// publish thread has finished.
+    pub fn wait_for_pending_volume_syncs(&mut self) {
+        for handle in self.pending_volume_sync_threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
+    fn reap_finished_volume_sync_threads(&mut self) {
+        let mut still_running = Vec::with_capacity(self.pending_volume_sync_threads.len());
+        for handle in self.pending_volume_sync_threads.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                still_running.push(handle);
+            }
+        }
+        self.pending_volume_sync_threads = still_running;
     }
 
     fn sync_and_record_volumes(
         &mut self,
         id: &SandboxId,
         volumes: &[storage_mounts::AttachedWritableVolume],
+        async_publish: bool,
     ) {
         if volumes.is_empty() {
             return;
         }
-        let mut synced = Vec::new();
-        for (volume_id, result) in storage_mounts::sync_writable_volumes(&self.storage, volumes) {
-            match result {
-                Ok(digest) => synced.push((volume_id, digest)),
+        if !async_publish {
+            let mut synced = Vec::new();
+            for (volume_id, result) in storage_mounts::sync_writable_volumes(&self.storage, volumes)
+            {
+                match result {
+                    Ok(digest) => synced.push((volume_id, digest)),
+                    Err(error) => {
+                        eprintln!(
+                            "mabox volume sync warning sandbox_id={} volume_id={} error={error}",
+                            id.as_str(),
+                            volume_id
+                        );
+                    }
+                }
+            }
+            if !synced.is_empty() {
+                self.last_volume_syncs
+                    .entry(id.clone())
+                    .or_default()
+                    .extend(synced);
+            }
+            return;
+        }
+
+        // Fast-path async publish: stage local `volumes/<id>.ext4` atomically
+        // via O(1) CoW clone + rename synchronously (~1ms), then hand off the
+        // immutable `.publish-*.ext4` snapshot to a background CAS publisher.
+        let mut staged_items = Vec::new();
+        for (volume_id, outcome) in
+            storage_mounts::stage_writable_volumes_locally(&self.storage, volumes)
+        {
+            match outcome {
+                Ok(staged) => staged_items.push(staged),
                 Err(error) => {
                     eprintln!(
-                        "mabox volume sync warning sandbox_id={} volume_id={} error={error}",
+                        "mabox volume local stage warning sandbox_id={} volume_id={} error={error}",
                         id.as_str(),
                         volume_id
                     );
                 }
             }
         }
-        if !synced.is_empty() {
-            self.last_volume_syncs
-                .entry(id.clone())
-                .or_default()
-                .extend(synced);
+        if staged_items.is_empty() {
+            return;
         }
+
+        self.reap_finished_volume_sync_threads();
+        let storage = self.storage.clone();
+        let sandbox_id = id.as_str().to_owned();
+        let completed = Arc::clone(&self.completed_async_volume_syncs);
+        let staged_fallback = staged_items.clone();
+        let spawn_result = thread::Builder::new()
+            .name("mabox-vol-sync".to_owned())
+            .spawn(move || {
+                for item in &staged_items {
+                    match storage_mounts::publish_staged_volume_to_cas(&storage, item) {
+                        Ok(digest) => {
+                            if let Ok(mut guard) = completed.lock() {
+                                guard.push((sandbox_id.clone(), item.volume_id.clone(), digest));
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "mabox async volume CAS publish warning sandbox_id={sandbox_id} volume_id={} error={error}",
+                                item.volume_id
+                            );
+                        }
+                    }
+                }
+            });
+        match spawn_result {
+            Ok(handle) => self.pending_volume_sync_threads.push(handle),
+            Err(error) => {
+                eprintln!(
+                    "mabox async volume sync thread spawn warning sandbox_id={} error={error}; publishing synchronously",
+                    id.as_str()
+                );
+                let mut synced = Vec::new();
+                for item in &staged_fallback {
+                    match storage_mounts::publish_staged_volume_to_cas(&self.storage, item) {
+                        Ok(digest) => synced.push((item.volume_id.clone(), digest)),
+                        Err(pub_err) => {
+                            eprintln!(
+                                "mabox volume sync warning sandbox_id={} volume_id={} error={pub_err}",
+                                id.as_str(),
+                                item.volume_id
+                            );
+                        }
+                    }
+                }
+                if !synced.is_empty() {
+                    self.last_volume_syncs
+                        .entry(id.clone())
+                        .or_default()
+                        .extend(synced);
+                }
+            }
+        }
+    }
+
+    fn pin_firecracker_child(
+        &self,
+        id: &SandboxId,
+        pid: u32,
+        vcpu_count: u8,
+        enabled: bool,
+    ) -> Option<CpuPinLease> {
+        if !enabled {
+            return None;
+        }
+        let requested = usize::from(vcpu_count);
+        let Some(lease) = self.cpu_allocator.allocate(requested) else {
+            eprintln!(
+                "mabox cpu pinning skipped sandbox_id={} requested_physical_cores={} free_physical_cores={}",
+                id.as_str(),
+                requested,
+                self.cpu_allocator.free_core_count()
+            );
+            return None;
+        };
+        if self.apply_os_cpu_affinity
+            && let Err(error) = cpu_pinning::apply_process_cpu_affinity(pid, lease.logical_cpus())
+        {
+            eprintln!(
+                "mabox cpu pinning warning sandbox_id={} pid={} cpus={:?} error={error}",
+                id.as_str(),
+                pid,
+                lease.logical_cpus()
+            );
+            drop(lease);
+            return None;
+        }
+        Some(lease)
     }
 
     /// Returns a point-in-time snapshot of `userfaultfd` lazy-memory counters
@@ -2411,6 +2673,7 @@ impl FirecrackerRuntime {
             .map_err(FirecrackerRuntimeError::Guest)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn resolve_vm_settings_for_spec(
         &self,
         policy: &SandboxPolicy,
@@ -2439,14 +2702,57 @@ impl FirecrackerRuntime {
             } else {
                 None
             };
+            let drive_io_engine = profile.drive_io_engine.map(|engine| match engine {
+                ProfileDriveIoEngine::Sync => DriveIoEngine::Sync,
+                ProfileDriveIoEngine::Async => {
+                    if host_allows_io_uring() {
+                        DriveIoEngine::Async
+                    } else {
+                        DriveIoEngine::Sync
+                    }
+                }
+            });
+            let rootfs_cache_type = profile.rootfs_cache_type.map(|cache| match cache {
+                ProfileDriveCacheType::Writeback => DriveCacheType::Writeback,
+                ProfileDriveCacheType::Unsafe => DriveCacheType::Unsafe,
+            });
+            let huge_pages = profile.huge_pages.map(|hp| match hp {
+                ProfileHugePages::None => HugePagesConfig::None,
+                ProfileHugePages::Size2M => HugePagesConfig::Hugetlbfs2M,
+            });
+            // 2 MiB hugetlbfs backing is incompatible with 4 KiB UFFD lazy restore.
+            let prefer_uffd = self.config.uffd_lazy_memory
+                && profile.prefer_uffd
+                && huge_pages != Some(HugePagesConfig::Hugetlbfs2M);
+            let drive_rate_limiter = RateLimiter::from_disk_limits(
+                profile.disk_bandwidth_mib_s,
+                profile.disk_iops_limit,
+            );
+            let async_volume_sync =
+                self.config.async_volume_sync || profile.async_volume_sync.unwrap_or(false);
+            let pin_physical_cores = profile
+                .pin_physical_cores
+                .unwrap_or(self.config.pin_physical_cores);
+            let smt = if pin_physical_cores {
+                Some(false)
+            } else {
+                profile.smt
+            };
             EffectiveVmSettings {
                 kernel_image,
                 boot_args,
                 track_dirty_pages: profile.track_dirty_pages,
                 evict_on_pause: profile.evict_on_pause,
-                prefer_uffd: self.config.uffd_lazy_memory && profile.prefer_uffd,
+                prefer_uffd,
                 balloon,
                 golden_snapshot: profile.golden_snapshot.clone(),
+                smt,
+                drive_io_engine,
+                rootfs_cache_type,
+                huge_pages,
+                drive_rate_limiter,
+                async_volume_sync,
+                pin_physical_cores,
             }
         } else {
             let default_golden = if policy.profile.is_none() && policy.template.is_none() {
@@ -2471,6 +2777,13 @@ impl FirecrackerRuntime {
                 prefer_uffd: self.config.uffd_lazy_memory,
                 balloon: self.config.balloon.clone(),
                 golden_snapshot: default_golden,
+                smt: self.config.pin_physical_cores.then_some(false),
+                drive_io_engine: None,
+                rootfs_cache_type: None,
+                huge_pages: None,
+                drive_rate_limiter: None,
+                async_volume_sync: self.config.async_volume_sync,
+                pin_physical_cores: self.config.pin_physical_cores,
             }
         };
         if let Some(tmpl_golden) = &policy.template_snapshot {
@@ -2768,6 +3081,7 @@ impl FirecrackerRuntime {
                 policy: normalized_policy,
                 attached_writable_volumes: manifest.attached_writable_volumes.clone(),
                 tap_attachment: manifest.tap_attachment.clone(),
+                cpu_pin_lease: None,
                 state: state_wire,
             };
             let _ = self.write_reattach_manifest(&id, &record);
@@ -3328,25 +3642,44 @@ impl FirecrackerRuntime {
                 path_on_host: "rootfs.ext4".to_owned(),
                 is_root_device: true,
                 is_read_only: false,
+                cache_type: settings.rootfs_cache_type,
+                io_engine: settings.drive_io_engine,
+                rate_limiter: settings.drive_rate_limiter.clone(),
             })
             .map_err(FirecrackerRuntimeError::Api)?;
         for drive in extra_drives {
+            // Only disposable ephemeral CoW/shadow drives inherit `Unsafe` cache;
+            // durable `ReadWrite` persistent volumes always remain `Writeback`.
+            let drive_cache_type = if drive.is_ephemeral {
+                settings.rootfs_cache_type
+            } else if settings.rootfs_cache_type.is_some() && !drive.is_read_only {
+                Some(DriveCacheType::Writeback)
+            } else {
+                None
+            };
             session
                 .put_drive(&Drive {
                     drive_id: drive.drive_id.clone(),
                     path_on_host: drive.relative_path.clone(),
                     is_root_device: false,
                     is_read_only: drive.is_read_only,
+                    cache_type: drive_cache_type,
+                    io_engine: settings.drive_io_engine,
+                    rate_limiter: settings.drive_rate_limiter.clone(),
                 })
                 .map_err(FirecrackerRuntimeError::Api)?;
         }
+        let effective_smt = settings.smt.is_some_and(|enabled| {
+            enabled && (spec.vcpu_count == 1 || spec.vcpu_count.is_multiple_of(2))
+        });
         session
             .put_machine_config(&MachineConfig {
                 vcpu_count: spec.vcpu_count,
                 mem_size_mib: spec.memory_mib,
-                smt: Some(false),
+                smt: Some(effective_smt),
                 track_dirty_pages: Some(settings.track_dirty_pages),
                 cpu_template: self.config.cpu_template,
+                huge_pages: settings.huge_pages,
             })
             .map_err(FirecrackerRuntimeError::Api)?;
         if let Some(cpu_cfg) = self.config.cpu_config_json.as_deref() {
@@ -3659,6 +3992,12 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
+        let cpu_pin_lease = self.pin_firecracker_child(
+            id,
+            child.id(),
+            spec.vcpu_count,
+            settings.pin_physical_cores,
+        );
         let fc_nic = tap_attachment
             .as_ref()
             .map(|att| att.to_firecracker_interface(&self.config.tap_network));
@@ -3724,6 +4063,7 @@ impl RuntimeControl for FirecrackerRuntime {
             policy: normalized_policy,
             attached_writable_volumes: prepared_mounts.writable_volumes,
             tap_attachment,
+            cpu_pin_lease,
             state: SandboxStateWire::Running,
         };
         let _ = self.write_reattach_manifest(id, &record);
@@ -3921,7 +4261,7 @@ impl RuntimeControl for FirecrackerRuntime {
             .sandboxes
             .get(id)
             .map_or_default(|r| r.attached_writable_volumes.clone());
-        self.sync_and_record_volumes(id, &writable_volumes);
+        self.sync_and_record_volumes(id, &writable_volumes, settings.async_volume_sync);
         if settings.evict_on_pause {
             self.evict_paused_sandbox(id, checkpoint)?;
         }
@@ -4308,6 +4648,20 @@ impl RuntimeControl for FirecrackerRuntime {
             self.cleanup_writable_rootfs(&writable_rootfs);
             return Err(FirecrackerRuntimeError::Io(error));
         }
+        let restore_vcpus = self
+            .evicted_paused
+            .get(id)
+            .and_then(|r| r.spec.as_ref().map(|s| s.vcpu_count))
+            .or_else(|| {
+                normalized_policy
+                    .profile
+                    .as_deref()
+                    .and_then(|name| self.config.profiles.get(name))
+                    .map(|p| p.default_vcpu_count)
+            })
+            .unwrap_or(1);
+        let cpu_pin_lease =
+            self.pin_firecracker_child(id, child.id(), restore_vcpus, settings.pin_physical_cores);
         let abs_snapshot_path =
             absolutize_path(&snapshot_path).map_err(FirecrackerRuntimeError::Io)?;
         let abs_memory_backend_path =
@@ -4408,6 +4762,7 @@ impl RuntimeControl for FirecrackerRuntime {
             policy: normalized_policy,
             attached_writable_volumes: Vec::new(),
             tap_attachment,
+            cpu_pin_lease,
             state: SandboxStateWire::Running,
         };
         let _ = self.write_reattach_manifest(id, &record);
@@ -4468,6 +4823,7 @@ impl RuntimeControl for FirecrackerRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         if self.evicted_paused.contains_key(id) {
             self.storage
@@ -4548,7 +4904,8 @@ impl RuntimeControl for FirecrackerRuntime {
                 &sandbox_dir,
             );
         }
-        self.sync_and_record_volumes(id, &record.attached_writable_volumes);
+        let async_volume_sync = self.resolve_vm_settings(&record.policy).async_volume_sync;
+        self.sync_and_record_volumes(id, &record.attached_writable_volumes, async_volume_sync);
         remove_file_if_exists(&record.socket_path).map_err(FirecrackerRuntimeError::Io)?;
         let _ = remove_file_if_exists(&sandbox_dir.join("guest.vsock"));
         let _ = remove_file_if_exists(
@@ -7010,6 +7367,7 @@ mod tests {
             }
         }
 
+        #[allow(clippy::too_many_lines)]
         fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
             self.events.push(format!("destroy:{id}"));
             Ok(())
@@ -7932,6 +8290,7 @@ mod tests {
                 policy: SandboxPolicy::default(),
                 attached_writable_volumes: Vec::new(),
                 tap_attachment: None,
+                cpu_pin_lease: None,
                 state: SandboxStateWire::Running,
             },
         );
@@ -8082,6 +8441,7 @@ mod tests {
                 policy: SandboxPolicy::default(),
                 attached_writable_volumes: Vec::new(),
                 tap_attachment: None,
+                cpu_pin_lease: None,
                 state: SandboxStateWire::Running,
             },
         );
@@ -8770,6 +9130,7 @@ mod tests {
                 policy: live_policy,
                 attached_writable_volumes: Vec::new(),
                 tap_attachment: Some(tap_att.clone()),
+                cpu_pin_lease: None,
                 state: SandboxStateWire::Running,
             },
         );

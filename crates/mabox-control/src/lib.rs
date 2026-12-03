@@ -88,8 +88,9 @@ pub use tls::{
 };
 pub use volumes::{
     MAX_DISK_SIZE_MIB, MIN_DISK_SIZE_MIB, NodeVolumeDeleteDispatch, VolumeAttachment, VolumeRecord,
-    VolumeStatus, VolumeSyncEvent, check_volume_attach_allowed, check_volume_delete_safety,
-    tenant_allocated_disk_mib, validate_disk_size_mib, validate_volume_id,
+    VolumeStatus, VolumeSyncEvent, check_volume_attach_allowed, check_volume_attachment_allowed,
+    check_volume_delete_safety, tenant_allocated_disk_mib, validate_disk_size_mib,
+    validate_volume_id,
 };
 
 pub const METERING_STATE_TRANSITION_ACTION: &str = "metering.state_transition";
@@ -1149,6 +1150,43 @@ const fn default_profile_true() -> bool {
     true
 }
 
+/// Firecracker `virtio-blk` host I/O engine selected by a [`RuntimeProfile`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileDriveIoEngine {
+    /// Synchronous blocking `pread`/`pwrite` backend (universal compatibility).
+    Sync,
+    /// Asynchronous Linux `io_uring` backend (higher 4K random IOPS for CI/build
+    /// workloads; falls back cleanly to `sync` when the host disables `io_uring`).
+    Async,
+}
+
+/// Firecracker `virtio-blk` host cache flushing policy for ephemeral rootfs and
+/// ephemeral `CoW` cache drives selected by a [`RuntimeProfile`].
+///
+/// Durable `ReadWrite` persistent volumes always remain `Writeback` regardless
+/// of this setting so host crashes cannot corrupt durable tenant state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileDriveCacheType {
+    /// Honors guest flush barriers via host `fsync` (safe default).
+    Writeback,
+    /// Skips host `fsync` on disposable rootfs/CoW scratch drives for peak CI throughput.
+    Unsafe,
+}
+
+/// Firecracker guest memory backing page size selected by a [`RuntimeProfile`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileHugePages {
+    /// Standard 4 KiB pages (supports 4 KiB UFFD lazy restore and ballooning).
+    None,
+    /// 2 MiB `hugetlbfs` pages (reduces EPT TLB misses during compilation;
+    /// incompatible with 4 KiB UFFD and `virtio-balloon`).
+    #[serde(rename = "2m")]
+    Size2M,
+}
+
 /// Workload-aware microVM trimming profile describing kernel/rootfs artifacts,
 /// optional Golden Snapshot template, VMM feature flags, resource guardrails,
 /// and required guest kernel capabilities for contract verification.
@@ -1204,6 +1242,36 @@ pub struct RuntimeProfile {
     /// Optional default egress action applied when caller leaves default policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_network_egress: Option<NetworkAction>,
+    /// Optional Firecracker guest SMT toggle (`None` defaults to `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smt: Option<bool>,
+    /// Optional Firecracker `virtio-blk` host I/O engine (`sync` or `async` / `io_uring`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_io_engine: Option<ProfileDriveIoEngine>,
+    /// Optional Firecracker `virtio-blk` cache mode for ephemeral rootfs & `CoW` cache drives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_cache_type: Option<ProfileDriveCacheType>,
+    /// Optional Firecracker guest memory backing page size (`none` or `2m`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub huge_pages: Option<ProfileHugePages>,
+    /// Optional per-drive disk bandwidth cap in MiB/s (noisy-neighbor `NVMe` guardrail).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bandwidth_mib_s: Option<u32>,
+    /// Optional per-drive disk IOPS cap (noisy-neighbor `NVMe` guardrail).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_iops_limit: Option<u32>,
+    /// Optional asynchronous `CAS` upload for durable `ReadWrite` persistent
+    /// volumes on `pause`/`destroy`. Local `volumes/<id>.ext4` is still
+    /// atomically replaced via O(1) `CoW` clone + rename synchronously before
+    /// returning; SHA-256 hashing and `CAS`/remote publish run in the
+    /// background against an immutable `CoW` snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_volume_sync: Option<bool>,
+    /// Optional host physical-core CPU pinning (`tpc=1`). When `true`, each
+    /// guest vCPU is pinned to a distinct physical host CPU core (eliminating
+    /// `SMT` sibling contention) and guest `smt` is forced to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_physical_cores: Option<bool>,
     /// Required guest kernel/runtime capabilities verified by profile probes.
     #[serde(default)]
     pub required_capabilities: Vec<String>,
@@ -1305,6 +1373,49 @@ impl RuntimeProfile {
                 self.name
             )));
         }
+        self.validate_vmm_tuning()
+    }
+
+    fn validate_vmm_tuning(&self) -> Result<(), ControlError> {
+        if let Some(bw) = self.disk_bandwidth_mib_s
+            && bw == 0
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} disk_bandwidth_mib_s must be > 0",
+                self.name
+            )));
+        }
+        if let Some(iops) = self.disk_iops_limit
+            && iops == 0
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} disk_iops_limit must be > 0",
+                self.name
+            )));
+        }
+        if self.smt == Some(true)
+            && self.default_vcpu_count > 1
+            && !self.default_vcpu_count.is_multiple_of(2)
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} with smt=true requires default_vcpu_count to be 1 or even (got {})",
+                self.name, self.default_vcpu_count
+            )));
+        }
+        if self.huge_pages == Some(ProfileHugePages::Size2M)
+            && (self.balloon_mib.is_some() || self.free_page_reporting)
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} cannot combine huge_pages=2m with virtio-balloon or free_page_reporting",
+                self.name
+            )));
+        }
+        if self.pin_physical_cores == Some(true) && self.smt == Some(true) {
+            return Err(ControlError::InvalidSpec(format!(
+                "profile {} cannot combine pin_physical_cores=true with smt=true",
+                self.name
+            )));
+        }
         Ok(())
     }
 }
@@ -1331,8 +1442,9 @@ impl Default for ProfileCatalog {
 }
 
 impl ProfileCatalog {
-    /// Returns the 5 built-in workload trimming presets (`default`,
-    /// `micro-tool`, `coding-agent`, `browser-agent`, `data-sandbox`).
+    /// Returns the 6 built-in workload trimming presets (`default`,
+    /// `micro-tool`, `coding-agent`, `browser-agent`, `data-sandbox`,
+    /// `ci-runner`).
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn builtin() -> Self {
@@ -1358,6 +1470,14 @@ impl ProfileCatalog {
                 balloon_mib: None,
                 free_page_reporting: false,
                 default_network_egress: None,
+                smt: None,
+                drive_io_engine: None,
+                rootfs_cache_type: None,
+                huge_pages: None,
+                disk_bandwidth_mib_s: None,
+                disk_iops_limit: None,
+                async_volume_sync: None,
+                pin_physical_cores: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
                     "urandom".to_owned(),
@@ -1386,6 +1506,14 @@ impl ProfileCatalog {
                 balloon_mib: None,
                 free_page_reporting: false,
                 default_network_egress: Some(NetworkAction::Deny),
+                smt: None,
+                drive_io_engine: None,
+                rootfs_cache_type: None,
+                huge_pages: None,
+                disk_bandwidth_mib_s: None,
+                disk_iops_limit: None,
+                async_volume_sync: None,
+                pin_physical_cores: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
                     "urandom".to_owned(),
@@ -1413,6 +1541,14 @@ impl ProfileCatalog {
                 balloon_mib: Some(512),
                 free_page_reporting: true,
                 default_network_egress: None,
+                smt: None,
+                drive_io_engine: None,
+                rootfs_cache_type: None,
+                huge_pages: None,
+                disk_bandwidth_mib_s: None,
+                disk_iops_limit: None,
+                async_volume_sync: None,
+                pin_physical_cores: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
                     "urandom".to_owned(),
@@ -1444,6 +1580,14 @@ impl ProfileCatalog {
                 balloon_mib: Some(512),
                 free_page_reporting: true,
                 default_network_egress: None,
+                smt: None,
+                drive_io_engine: None,
+                rootfs_cache_type: None,
+                huge_pages: None,
+                disk_bandwidth_mib_s: None,
+                disk_iops_limit: None,
+                async_volume_sync: None,
+                pin_physical_cores: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
                     "urandom".to_owned(),
@@ -1474,12 +1618,60 @@ impl ProfileCatalog {
                 balloon_mib: None,
                 free_page_reporting: false,
                 default_network_egress: None,
+                smt: None,
+                drive_io_engine: None,
+                rootfs_cache_type: None,
+                huge_pages: None,
+                disk_bandwidth_mib_s: None,
+                disk_iops_limit: None,
+                async_volume_sync: None,
+                pin_physical_cores: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
                     "urandom".to_owned(),
                     "fsync".to_owned(),
                     "posix_signals".to_owned(),
                     "mmap".to_owned(),
+                ],
+            },
+            RuntimeProfile {
+                name: "ci-runner".to_owned(),
+                description: "High-throughput ephemeral CI runner profile: async io_uring block I/O, unsafe cache for disposable rootfs/CoW cache drives, dirty-page tracking disabled, no idle autopause, 6-hour job TTL, up to 32 vCPU / 64 GiB RAM / 256 GiB disk.".to_owned(),
+                rootfs_ref: None,
+                kernel_ref: None,
+                golden_snapshot: None,
+                boot_args: None,
+                default_vcpu_count: 4,
+                default_memory_mib: 8192,
+                max_vcpu_count: Some(32),
+                max_memory_mib: Some(65_536),
+                default_disk_size_mib: None,
+                max_disk_size_mib: Some(262_144),
+                default_hard_ttl_ms: Some(21_600_000),
+                default_autopause_idle_ttl_ms: None,
+                track_dirty_pages: false,
+                evict_on_pause: true,
+                prefer_uffd: true,
+                balloon_mib: None,
+                free_page_reporting: false,
+                default_network_egress: None,
+                smt: None,
+                drive_io_engine: Some(ProfileDriveIoEngine::Async),
+                rootfs_cache_type: Some(ProfileDriveCacheType::Unsafe),
+                huge_pages: None,
+                disk_bandwidth_mib_s: None,
+                disk_iops_limit: None,
+                async_volume_sync: Some(true),
+                pin_physical_cores: None,
+                required_capabilities: vec![
+                    "vsock".to_owned(),
+                    "urandom".to_owned(),
+                    "fsync".to_owned(),
+                    "posix_signals".to_owned(),
+                    "mmap".to_owned(),
+                    "inotify".to_owned(),
+                    "loopback_tcp".to_owned(),
+                    "shm".to_owned(),
                 ],
             },
         ];
@@ -3541,6 +3733,15 @@ pub fn sandbox_preferred_artifacts(
 
     if let Some(cas_key) = format_cas_affinity_key(&sandbox.spec.image_ref) {
         push_unique(cas_key);
+    }
+
+    for mount in &sandbox.policy.mounts {
+        if mount.kind == MountKind::Volume
+            && let Some(digest) = mount.volume_digest.as_deref()
+            && let Some(cas_key) = format_cas_affinity_key(digest)
+        {
+            push_unique(cas_key);
+        }
     }
 
     keys
@@ -7808,12 +8009,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     "volume {volume_id} not found"
                 )));
             };
-            check_volume_attach_allowed(
-                vol,
-                &attachment.sandbox,
-                attachment.read_only,
-                sandbox_pool,
-            )?;
+            check_volume_attachment_allowed(vol, &attachment, sandbox_pool)?;
             if let Some(existing) = vol
                 .attachments
                 .iter_mut()
@@ -10290,12 +10486,15 @@ mod tests {
     #[test]
     fn runtime_profile_catalog_builtins_overlay_and_validation() {
         let catalog = ProfileCatalog::builtin();
-        assert_eq!(catalog.list().len(), 5);
+        assert_eq!(catalog.list().len(), 6);
         let micro = catalog.get("micro-tool").expect("micro-tool preset");
         assert!(!micro.track_dirty_pages);
         assert_eq!(micro.default_network_egress, Some(NetworkAction::Deny));
         assert_eq!(micro.max_vcpu_count, Some(2));
         assert_eq!(micro.max_memory_mib, Some(512));
+        assert_eq!(micro.drive_io_engine, None);
+        assert_eq!(micro.rootfs_cache_type, None);
+        assert_eq!(micro.huge_pages, None);
 
         let coding = catalog.get("coding-agent").expect("coding-agent preset");
         assert!(coding.track_dirty_pages);
@@ -10303,6 +10502,9 @@ mod tests {
         assert!(coding.prefer_uffd);
         assert_eq!(coding.balloon_mib, Some(512));
         assert!(coding.free_page_reporting);
+        assert_eq!(coding.drive_io_engine, None);
+        assert_eq!(coding.rootfs_cache_type, None);
+        assert_eq!(coding.huge_pages, None);
 
         let overlay = ProfileCatalog::from_json_overlay(
             r#"[{
@@ -11453,5 +11655,151 @@ mod tests {
             )
             .expect("big");
         assert_eq!(big.id, "node-cold");
+    }
+
+    #[test]
+    fn sandbox_preferred_artifacts_includes_hydrated_volume_digests_for_ci_cache_affinity() {
+        let vol_digest = "e".repeat(64);
+        let rootfs_digest = "f".repeat(64);
+        let sandbox = PersistedSandbox {
+            tenant: "ci-org".to_owned(),
+            sandbox: "ci-pr-42".to_owned(),
+            spec: PersistedSpec {
+                image_ref: format!("cas://{rootfs_digest}"),
+                vcpu_count: 8,
+                memory_mib: 16_384,
+                hard_ttl_ms: Some(21_600_000),
+                lease_ttl_ms: None,
+                renewal_window_ms: 30_000,
+            },
+            desired: DesiredState::Running,
+            observed: SandboxStateWire::Creating,
+            runtime_generation: 1,
+            fence_token: 1,
+            assigned_node: None,
+            checkpoint: None,
+            revision: 1,
+            last_activity_unix_ms: 1_000,
+            pending_assignment: false,
+            lease: LeaseRecord {
+                expires_at_unix_ms: Some(2_000),
+                hard_deadline_unix_ms: Some(21_601_000),
+                renewal_window_ms: 30_000,
+            },
+            policy: SandboxPolicy {
+                profile: Some("ci-runner".to_owned()),
+                mounts: vec![MountSpec {
+                    name: "cargo-cache".to_owned(),
+                    source: "repo-cargo-cache".to_owned(),
+                    mount_path: "/cache/cargo".to_owned(),
+                    read_only: false,
+                    kind: MountKind::Volume,
+                    write_mode: MountWriteMode::Ephemeral,
+                    hide_paths: Vec::new(),
+                    volume_size_mib: Some(20_480),
+                    volume_digest: Some(vol_digest.clone()),
+                }],
+                ..SandboxPolicy::default()
+            },
+        };
+        let keys = sandbox_preferred_artifacts(&sandbox, None, Some(&ProfileCatalog::builtin()));
+        assert_eq!(
+            keys,
+            vec![format!("cas:{rootfs_digest}"), format!("cas:{vol_digest}")]
+        );
+    }
+
+    #[test]
+    fn ci_runner_profile_vmm_tuning_and_validation() {
+        let catalog = ProfileCatalog::builtin();
+        let ci = catalog.get("ci-runner").expect("ci-runner preset");
+        assert_eq!(ci.default_vcpu_count, 4);
+        assert_eq!(ci.default_memory_mib, 8192);
+        assert_eq!(ci.max_vcpu_count, Some(32));
+        assert_eq!(ci.max_memory_mib, Some(65_536));
+        assert_eq!(ci.max_disk_size_mib, Some(262_144));
+        assert_eq!(ci.default_hard_ttl_ms, Some(21_600_000));
+        assert_eq!(ci.default_autopause_idle_ttl_ms, None);
+        assert!(!ci.track_dirty_pages);
+        assert_eq!(ci.balloon_mib, None);
+        assert!(!ci.free_page_reporting);
+        assert_eq!(ci.drive_io_engine, Some(ProfileDriveIoEngine::Async));
+        assert_eq!(ci.rootfs_cache_type, Some(ProfileDriveCacheType::Unsafe));
+        assert_eq!(ci.huge_pages, None);
+        assert_eq!(ci.async_volume_sync, Some(true));
+        assert_eq!(ci.pin_physical_cores, None);
+        ci.validate().expect("built-in ci-runner must be valid");
+        let agent = catalog.get("coding-agent").expect("coding-agent preset");
+        assert_eq!(agent.async_volume_sync, None);
+        assert_eq!(agent.pin_physical_cores, None);
+
+        let ci_overlay = ProfileCatalog::from_json_overlay(
+            r#"[{
+                "name": "ci-bare-metal",
+                "description": "Bare-metal CI runner with 2M hugepages and NVMe caps",
+                "default_vcpu_count": 8,
+                "default_memory_mib": 16384,
+                "track_dirty_pages": false,
+                "prefer_uffd": false,
+                "smt": true,
+                "drive_io_engine": "async",
+                "rootfs_cache_type": "unsafe",
+                "huge_pages": "2m",
+                "disk_bandwidth_mib_s": 1000,
+                "disk_iops_limit": 50000
+            },{
+                "name": "ci-c4-phys",
+                "description": "Physical-core pinned tpc=1 CI runner with async volume CAS publish",
+                "default_vcpu_count": 8,
+                "default_memory_mib": 16384,
+                "track_dirty_pages": false,
+                "prefer_uffd": false,
+                "drive_io_engine": "async",
+                "rootfs_cache_type": "unsafe",
+                "huge_pages": "2m",
+                "async_volume_sync": true,
+                "pin_physical_cores": true
+            }]"#,
+        )
+        .expect("valid bare-metal CI overlay");
+        let bm = ci_overlay.get("ci-bare-metal").expect("ci-bare-metal");
+        assert_eq!(bm.smt, Some(true));
+        assert_eq!(bm.huge_pages, Some(ProfileHugePages::Size2M));
+        assert_eq!(bm.disk_bandwidth_mib_s, Some(1000));
+        assert_eq!(bm.disk_iops_limit, Some(50_000));
+        let phys = ci_overlay.get("ci-c4-phys").expect("ci-c4-phys");
+        assert_eq!(phys.async_volume_sync, Some(true));
+        assert_eq!(phys.pin_physical_cores, Some(true));
+
+        assert!(
+            ProfileCatalog::from_json_overlay(
+                r#"[{"name":"bad-hp","default_vcpu_count":4,"default_memory_mib":2048,"huge_pages":"2m","balloon_mib":256}]"#
+            )
+            .is_err()
+        );
+        assert!(
+            ProfileCatalog::from_json_overlay(
+                r#"[{"name":"bad-smt","default_vcpu_count":3,"default_memory_mib":2048,"smt":true}]"#
+            )
+            .is_err()
+        );
+        assert!(
+            ProfileCatalog::from_json_overlay(
+                r#"[{"name":"bad-pin-smt","default_vcpu_count":4,"default_memory_mib":4096,"smt":true,"pin_physical_cores":true}]"#
+            )
+            .is_err()
+        );
+        assert!(
+            ProfileCatalog::from_json_overlay(
+                r#"[{"name":"bad-bw","default_vcpu_count":2,"default_memory_mib":1024,"disk_bandwidth_mib_s":0}]"#
+            )
+            .is_err()
+        );
+        assert!(
+            ProfileCatalog::from_json_overlay(
+                r#"[{"name":"bad-iops","default_vcpu_count":2,"default_memory_mib":1024,"disk_iops_limit":0}]"#
+            )
+            .is_err()
+        );
     }
 }

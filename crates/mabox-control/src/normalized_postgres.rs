@@ -37,11 +37,11 @@ use crate::{
     RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxListFilter, SandboxListPage,
     SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
     TemplateBuildEvent, TemplateRecord, VolumeAttachment, VolumeRecord, VolumeStatus,
-    VolumeSyncEvent, apply_template_build_event, build_postgres_tls, check_volume_attach_allowed,
-    decode_operation_cursor, decode_sandbox_cursor, encode_operation_cursor, encode_sandbox_cursor,
-    normalize_pool_id, unix_now_ms, validate_api_key_id, validate_api_key_record,
-    validate_checkpoint_id, validate_disk_size_mib, validate_pool_name, validate_template_id,
-    validate_volume_id,
+    VolumeSyncEvent, apply_template_build_event, build_postgres_tls,
+    check_volume_attachment_allowed, decode_operation_cursor, decode_sandbox_cursor,
+    encode_operation_cursor, encode_sandbox_cursor, normalize_pool_id, unix_now_ms,
+    validate_api_key_id, validate_api_key_record, validate_checkpoint_id, validate_disk_size_mib,
+    validate_pool_name, validate_template_id, validate_volume_id,
 };
 
 const DEFAULT_MAX_POOL_CONNECTIONS: usize = 32;
@@ -3427,12 +3427,7 @@ impl NormalizedPostgresStore {
             .try_get::<_, Json<VolumeRecord>>(0)
             .map_err(backend_err)?
             .0;
-        check_volume_attach_allowed(
-            &vol,
-            &attachment.sandbox,
-            attachment.read_only,
-            sandbox_pool,
-        )?;
+        check_volume_attachment_allowed(&vol, attachment, sandbox_pool)?;
         if let Some(existing) = vol
             .attachments
             .iter_mut()

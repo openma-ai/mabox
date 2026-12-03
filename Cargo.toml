@@ -14,6 +14,7 @@ members = [
     "crates/mabox-ublk",
     "crates/mabox-uffd",
     "crates/mabox-vm-shim",
+    "crates/mabox-workspace",
 ]
 resolver = "2"
 

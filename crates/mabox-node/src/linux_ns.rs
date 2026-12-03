@@ -589,6 +589,12 @@ impl LinuxNamespaceRuntime {
                     }
                 }
                 MountKind::HostPath => {}
+                MountKind::Block => {
+                    return Err(LinuxNamespaceError::Policy(format!(
+                        "block mount {} is only supported on microVM runtimes",
+                        mount.name
+                    )));
+                }
             }
         }
         Ok(())

@@ -30,12 +30,14 @@ use crate::autoscaler::{
 };
 use crate::{
     ControlError, ControlRepository, ControlStoreRepository, CreateRequest, DefragConfig,
-    DefragExecutionReport, DesiredState, ExecRequest, FileStore, IdempotencyKey, LsmStore,
-    METERING_TELEMETRY_ACTION, NetworkPolicy, NodeCommandKind, NodeEvent, NodeExecResult,
-    NodeHeartbeatMetrics, NodeId, NodeSpec, NormalizedPostgresStore, OperationKind,
-    OperationLookup, OperationPhase, PersistedEdge, PostgresStore, ProfileCatalog, RebalanceConfig,
-    RebalanceExecutionReport, RuntimeProfile, SandboxKey, SandboxPolicy, SandboxStateWire,
-    SchedulerStrategy, SqliteStore, normalize_pool_id,
+    DefragExecutionReport, DesiredState, ExecRequest, FileStore, GoldenSnapshotRef, IdempotencyKey,
+    LsmStore, METERING_TELEMETRY_ACTION, NetworkPolicy, NodeCommandKind, NodeEvent, NodeExecResult,
+    NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch, NormalizedPostgresStore,
+    OperationKind, OperationLookup, OperationPhase, PersistedEdge, PostgresStore, ProfileCatalog,
+    RebalanceConfig, RebalanceExecutionReport, RuntimeProfile, SandboxKey, SandboxPolicy,
+    SandboxStateWire, SchedulerStrategy, SqliteStore, TemplateBuildEvent, TemplateOciMetadata,
+    TemplateRecord, TemplateSpec, TemplateStatus, is_default_pool_id, normalize_pool_id,
+    validate_template_id,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -79,6 +81,56 @@ struct PollView<'a> {
     commands: &'a [crate::NodeDispatch],
     execs: &'a [crate::NodeExecDispatch],
     edge_tunnel_addrs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    template_builds: Vec<NodeTemplateBuildDispatch>,
+}
+
+#[derive(Serialize)]
+struct TemplatesView {
+    templates: Vec<TemplateRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTemplateRequest {
+    #[serde(default = "default_tenant_str")]
+    tenant: String,
+    template_id: String,
+    #[serde(default)]
+    alias: Option<String>,
+    spec: TemplateSpec,
+    /// When `true` (default), queues an OCI/VM build on a worker node (`Pending`).
+    /// When `false`, registers a pre-built `Ready` template directly (requires
+    /// `rootfs_digest` or `golden_snapshot`).
+    #[serde(default = "default_true")]
+    build: bool,
+    #[serde(default)]
+    resolved_oci_digest: Option<String>,
+    #[serde(default)]
+    rootfs_digest: Option<String>,
+    #[serde(default)]
+    golden_snapshot: Option<GoldenSnapshotRef>,
+    #[serde(default)]
+    init_path: Option<String>,
+    #[serde(default)]
+    oci_metadata: Option<TemplateOciMetadata>,
+    #[serde(default)]
+    cache_key: Option<String>,
+}
+
+fn default_tenant_str() -> String {
+    "default".to_owned()
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct TemplateEventEnvelope {
+    #[serde(flatten)]
+    event: TemplateBuildEvent,
+    #[serde(default)]
+    registration_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -296,6 +348,8 @@ enum CommandRequest {
         #[serde(default)]
         profile: Option<String>,
         #[serde(default)]
+        template: Option<String>,
+        #[serde(default)]
         pool: Option<String>,
         idempotency_key: String,
         now_unix_ms: u64,
@@ -374,6 +428,8 @@ enum CommandRequest {
         child_sandbox: String,
         idempotency_key: String,
         now_unix_ms: u64,
+        #[serde(default)]
+        policy_override: Option<Box<SandboxPolicy>>,
     },
     Get {
         tenant: String,
@@ -798,6 +854,7 @@ struct ServerRuntime {
     heartbeat_cache: LockFreeMap<String, (u64, NodeHeartbeatMetrics)>,
     node_notifiers: LockFreeMap<String, Arc<Notify>>,
     op_notifiers: LockFreeMap<String, Arc<Notify>>,
+    template_notifiers: LockFreeMap<(String, String), Arc<Notify>>,
     edges: LockFreeMap<String, PersistedEdge>,
 }
 
@@ -842,6 +899,29 @@ impl ServerRuntime {
     fn notify_all_nodes(&self) {
         let guard = self.node_notifiers.pin();
         for notify in guard.values() {
+            notify.notify_waiters();
+        }
+    }
+
+    fn template_notifier(&self, tenant: &str, template_id: &str) -> Arc<Notify> {
+        let key = (tenant.to_owned(), template_id.to_owned());
+        let guard = self.template_notifiers.pin();
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+        let fresh = Arc::new(Notify::new());
+        match guard.try_insert(key, Arc::clone(&fresh)) {
+            Ok(_) => fresh,
+            Err(occupied) => Arc::clone(occupied.current),
+        }
+    }
+
+    fn notify_template(&self, tenant: &str, template_id: &str) {
+        if let Some(notify) = self
+            .template_notifiers
+            .pin()
+            .get(&(tenant.to_owned(), template_id.to_owned()))
+        {
             notify.notify_waiters();
         }
     }
@@ -1169,11 +1249,17 @@ impl ServerConfig {
         if self.cloud_only {
             let default_rootfs = self.artifact_rootfs.to_string_lossy();
             let profile_rootfs = active_profile.and_then(|p| p.rootfs_ref.as_deref());
+            let allowed_template_cas = policy.template.is_some()
+                && spec.image_ref.strip_prefix("cas://").is_some_and(|hex| {
+                    let hex = hex.strip_prefix("sha256:").unwrap_or(hex);
+                    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                });
             let allowed = spec.image_ref == default_rootfs
-                || profile_rootfs.is_some_and(|allowed_rootfs| spec.image_ref == allowed_rootfs);
+                || profile_rootfs.is_some_and(|allowed_rootfs| spec.image_ref == allowed_rootfs)
+                || allowed_template_cas;
             if !allowed {
                 return Err(ControlError::InvalidSpec(format!(
-                    "cloud profile only accepts the controlled artifact rootfs {default_rootfs}"
+                    "cloud profile only accepts the controlled artifact rootfs {default_rootfs} or a Ready template CAS rootfs"
                 )));
             }
         }
@@ -1478,6 +1564,27 @@ impl ControlServer {
         &self,
         req: TypedNodePoll,
     ) -> Result<(Vec<crate::NodeDispatch>, Vec<crate::NodeExecDispatch>), ControlError> {
+        let (commands, execs, _builds) = self.poll_node_with_templates_typed(req).await?;
+        Ok((commands, execs))
+    }
+
+    /// Executes a typed in-process node poll returning pending lifecycle
+    /// commands, guest exec dispatches, and claimed template builds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the node id is invalid or persistence fails.
+    pub async fn poll_node_with_templates_typed(
+        &self,
+        req: TypedNodePoll,
+    ) -> Result<
+        (
+            Vec<crate::NodeDispatch>,
+            Vec<crate::NodeExecDispatch>,
+            Vec<NodeTemplateBuildDispatch>,
+        ),
+        ControlError,
+    > {
         let poll = NodePollRequest {
             node_id: req.node_id,
             capacity_cpu: req.capacity_cpu,
@@ -1494,6 +1601,22 @@ impl ControlServer {
             active_ingress_sandboxes: req.active_ingress_sandboxes,
         };
         poll_repository_async(self.repo.as_ref(), &self.config, &self.runtime, poll).await
+    }
+
+    /// Commits a worker [`TemplateBuildEvent`] directly in-process and wakes
+    /// any `?wait_ms=` waiters on `/v1/templates`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the template is missing or persistence fails.
+    pub async fn apply_template_build_event_typed(
+        &self,
+        event: &TemplateBuildEvent,
+    ) -> Result<TemplateRecord, ControlError> {
+        let updated = self.repo.apply_template_build_event(event).await?;
+        self.runtime
+            .notify_template(&updated.tenant, &updated.template_id);
+        Ok(updated)
     }
 
     /// Commits a node lifecycle event directly in-process with zero JSON
@@ -1966,6 +2089,40 @@ impl ControlServer {
                 },
             );
         }
+        if method == "GET" && route_path == "/v1/templates" {
+            let tenant = parse_query_string(query, "tenant");
+            return match self.repo.list_templates(tenant.as_deref()).await {
+                Ok(templates) => HttpResponse::json(200, TemplatesView { templates }),
+                Err(error) => error_response(error),
+            };
+        }
+        if method == "POST" && route_path == "/v1/templates" {
+            return self
+                .handle_post_template_async(body, parse_wait_ms(query))
+                .await;
+        }
+        if method == "POST" && route_path == "/v1/templates/event" {
+            return self.handle_template_event_async(body).await;
+        }
+        if let Some(template_id) = route_path.strip_prefix("/v1/templates/")
+            && !template_id.is_empty()
+            && !template_id.contains('/')
+        {
+            let tenant =
+                parse_query_string(query, "tenant").unwrap_or_else(|| "default".to_owned());
+            if method == "GET" {
+                return self
+                    .handle_get_template_async(&tenant, template_id, parse_wait_ms(query))
+                    .await;
+            }
+            if method == "DELETE" {
+                return match self.repo.delete_template(&tenant, template_id).await {
+                    Ok(Some(deleted)) => HttpResponse::json(200, &deleted),
+                    Ok(None) => HttpResponse::error(404, "template not found"),
+                    Err(error) => error_response(error),
+                };
+            }
+        }
         if method == "POST" && route_path == "/v1/exec" {
             return match serde_json::from_slice::<ExecRequestBody>(body) {
                 Ok(req) => {
@@ -2138,6 +2295,162 @@ impl ControlServer {
             Err(error) => return error_response(ControlError::Store(error)),
         };
         HttpResponse::json(200, EdgesView { edges })
+    }
+
+    async fn handle_post_template_async(&self, body: &[u8], wait_ms: u64) -> HttpResponse {
+        let req = match serde_json::from_slice::<CreateTemplateRequest>(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid template request: {error}"));
+            }
+        };
+        if req.tenant.trim().is_empty() {
+            return HttpResponse::error(400, "template tenant must not be empty");
+        }
+        if let Err(error) = validate_template_id(&req.template_id) {
+            return error_response(error);
+        }
+        if let Some(alias) = &req.alias
+            && let Err(error) = validate_template_id(alias)
+        {
+            return error_response(error);
+        }
+        if let Err(error) = req.spec.validate() {
+            return error_response(error);
+        }
+        let existing = match self.repo.get_template(&req.tenant, &req.template_id).await {
+            Ok(found) => found,
+            Err(error) => return error_response(error),
+        };
+        let now = unix_now_ms();
+        let next_version = existing.as_ref().map_or(1, |t| t.version.saturating_add(1));
+        let created_at = existing.as_ref().map_or(now, |t| t.created_unix_ms);
+        let status = if req.build {
+            TemplateStatus::Pending
+        } else {
+            if req.rootfs_digest.is_none()
+                && req.golden_snapshot.is_none()
+                && !req.spec.base_image.starts_with('/')
+                && !req.spec.base_image.starts_with("cas://")
+            {
+                return HttpResponse::error(
+                    400,
+                    "registering a Ready template without build=true requires rootfs_digest, golden_snapshot, or a cas:///local rootfs base_image",
+                );
+            }
+            TemplateStatus::Ready
+        };
+        let record = TemplateRecord {
+            tenant: req.tenant.clone(),
+            template_id: req.template_id.clone(),
+            alias: req.alias,
+            version: next_version,
+            status,
+            spec: req.spec,
+            resolved_oci_digest: req.resolved_oci_digest,
+            rootfs_digest: req.rootfs_digest,
+            golden_snapshot: req.golden_snapshot,
+            init_path: req.init_path,
+            oci_metadata: req.oci_metadata.unwrap_or_default(),
+            cache_key: req.cache_key,
+            assigned_builder_node: None,
+            build_logs: Vec::new(),
+            error: None,
+            created_unix_ms: created_at,
+            updated_unix_ms: now,
+        };
+        let saved = match self.repo.upsert_template(&record).await {
+            Ok(saved) => saved,
+            Err(error) => return error_response(error),
+        };
+        if status == TemplateStatus::Pending {
+            self.runtime.notify_all_nodes();
+            if wait_ms > 0 {
+                return self
+                    .handle_get_template_async(&saved.tenant, &saved.template_id, wait_ms)
+                    .await;
+            }
+            return HttpResponse::json(202, &saved);
+        }
+        self.runtime
+            .notify_template(&saved.tenant, &saved.template_id);
+        HttpResponse::json(200, &saved)
+    }
+
+    async fn handle_get_template_async(
+        &self,
+        tenant: &str,
+        id_or_alias: &str,
+        wait_ms: u64,
+    ) -> HttpResponse {
+        let initial = match self.repo.get_template(tenant, id_or_alias).await {
+            Ok(Some(tmpl)) => tmpl,
+            Ok(None) => return HttpResponse::error(404, "template not found"),
+            Err(error) => return error_response(error),
+        };
+        if wait_ms == 0 || initial.status.is_terminal_build() {
+            return HttpResponse::json(200, &initial);
+        }
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
+        let notify = self
+            .runtime
+            .template_notifier(&initial.tenant, &initial.template_id);
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self
+                .repo
+                .get_template(&initial.tenant, &initial.template_id)
+                .await
+            {
+                Ok(Some(current)) if current.status.is_terminal_build() => {
+                    return HttpResponse::json(200, &current);
+                }
+                Ok(Some(current)) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return HttpResponse::json(200, &current);
+                    }
+                    tokio::select! {
+                        () = notified => {}
+                        () = tokio::time::sleep_until(deadline) => {
+                            return match self.repo.get_template(&initial.tenant, &initial.template_id).await {
+                                Ok(Some(final_tmpl)) => HttpResponse::json(200, &final_tmpl),
+                                Ok(None) => HttpResponse::error(404, "template not found"),
+                                Err(error) => error_response(error),
+                            };
+                        }
+                    }
+                }
+                Ok(None) => return HttpResponse::error(404, "template not found"),
+                Err(error) => return error_response(error),
+            }
+        }
+    }
+
+    async fn handle_template_event_async(&self, body: &[u8]) -> HttpResponse {
+        let envelope = match serde_json::from_slice::<TemplateEventEnvelope>(body) {
+            Ok(env) => env,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid template build event: {error}"));
+            }
+        };
+        if !self
+            .config
+            .node_token_valid(envelope.registration_token.as_deref())
+        {
+            return HttpResponse::error(401, "invalid node registration token");
+        }
+        match self.repo.apply_template_build_event(&envelope.event).await {
+            Ok(updated) => {
+                self.runtime
+                    .notify_template(&updated.tenant, &updated.template_id);
+                HttpResponse::json(200, &updated)
+            }
+            Err(error) => error_response(error),
+        }
     }
 
     async fn handle_agent_token_async(&self, body: &[u8]) -> HttpResponse {
@@ -3159,9 +3472,10 @@ async fn dispatch_repository_async(
                     return HttpResponse::error(401, "invalid node registration token");
                 }
                 let pool = normalize_pool_id(&req.pool).to_owned();
+                let node_id = req.node_id.clone();
                 let poll_now_ms = req.now_unix_ms;
                 match poll_repository_async(repo, config, runtime, req).await {
-                    Ok((commands, execs)) => {
+                    Ok((commands, execs, template_builds)) => {
                         let cutoff = poll_now_ms.saturating_sub(EDGE_HEARTBEAT_TTL_MS);
                         let edge_tunnel_addrs =
                             match repo.list_healthy_edges(Some(&pool), cutoff).await {
@@ -3170,12 +3484,14 @@ async fn dispatch_repository_async(
                                     runtime.healthy_edge_tunnel_addrs(&pool, poll_now_ms)
                                 }
                             };
+                        let _ = &node_id;
                         HttpResponse::json(
                             200,
                             PollView {
                                 commands: &commands,
                                 execs: &execs,
                                 edge_tunnel_addrs,
+                                template_builds,
                             },
                         )
                     }
@@ -3241,6 +3557,7 @@ async fn command_repository_async(
             mut spec,
             policy,
             profile,
+            template,
             pool,
             idempotency_key,
             now_unix_ms,
@@ -3252,6 +3569,70 @@ async fn command_repository_async(
             };
             merge_create_profile(profile, &mut policy)?;
             merge_create_pool(pool, &mut policy)?;
+            if let Some(template_name) = template
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    policy
+                        .template
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+            {
+                let resolved = match repo.get_template(&tenant, template_name).await? {
+                    Some(t) => Some(t),
+                    None if tenant != "default" => {
+                        repo.get_template("default", template_name).await?
+                    }
+                    None => None,
+                };
+                let tmpl = resolved.ok_or_else(|| {
+                    ControlError::InvalidSpec(format!("unknown template: {template_name}"))
+                })?;
+                if tmpl.status != TemplateStatus::Ready {
+                    return Err(ControlError::InvalidSpec(format!(
+                        "template {template_name} is not ready (status={})",
+                        tmpl.status.as_str()
+                    )));
+                }
+                // Bind runtime artifact metadata from the template while keeping
+                // the caller's runtime network/secrets/mounts/autopause completely
+                // decoupled from build-time network allowlists.
+                policy.template = Some(tmpl.template_id.clone());
+                policy.template_snapshot.clone_from(&tmpl.golden_snapshot);
+                if policy.template_env.is_empty() {
+                    policy.template_env = tmpl.effective_env();
+                } else {
+                    let mut merged = tmpl.effective_env();
+                    merged.extend(policy.template_env.clone());
+                    policy.template_env = merged;
+                }
+                if policy.template_workdir.is_none() {
+                    policy.template_workdir = tmpl.effective_workdir();
+                }
+                if policy.template_init_path.is_none() {
+                    policy.template_init_path.clone_from(&tmpl.init_path);
+                }
+                if policy.profile.is_none() {
+                    policy.profile.clone_from(&tmpl.spec.profile);
+                }
+                if is_default_pool_id(&policy.pool) && !is_default_pool_id(&tmpl.spec.pool) {
+                    policy.pool.clone_from(&tmpl.spec.pool);
+                }
+                let default_rootfs = config.artifact_rootfs.to_string_lossy();
+                let is_default_image = spec.image_ref.trim().is_empty()
+                    || spec.image_ref == "/rootfs.ext4"
+                    || spec.image_ref == default_rootfs.as_ref();
+                if is_default_image {
+                    if let Some(cas_ref) = tmpl.cas_rootfs_ref() {
+                        spec.image_ref = cas_ref;
+                    } else {
+                        spec.image_ref.clone_from(&tmpl.spec.base_image);
+                    }
+                }
+            }
             config.apply_defaults_and_validate_create(&mut spec, &mut policy)?;
             if config.max_sandboxes_per_tenant.is_some() {
                 let active = repo.active_sandbox_count(&tenant).await?;
@@ -3464,16 +3845,18 @@ async fn command_repository_async(
             child_sandbox,
             idempotency_key,
             now_unix_ms,
+            policy_override,
         } => {
             if config.max_sandboxes_per_tenant.is_some() {
                 let active = repo.active_sandbox_count(&child_tenant).await?;
                 config.check_tenant_quota(&child_tenant, active)?;
             }
-            repo.fork(
+            repo.fork_with_policy(
                 &make_key(&source_tenant, &source_sandbox)?,
                 &make_key(&child_tenant, &child_sandbox)?,
                 &IdempotencyKey::new(idempotency_key)?,
                 now_unix_ms,
+                policy_override.as_deref(),
             )
             .await
             .map(|op| HttpResponse::json(200, OperationView::from_operation(&op)))
@@ -3525,7 +3908,14 @@ async fn poll_repository_async(
     config: &ServerConfig,
     runtime: &ServerRuntime,
     req: NodePollRequest,
-) -> Result<(Vec<crate::NodeDispatch>, Vec<crate::NodeExecDispatch>), ControlError> {
+) -> Result<
+    (
+        Vec<crate::NodeDispatch>,
+        Vec<crate::NodeExecDispatch>,
+        Vec<NodeTemplateBuildDispatch>,
+    ),
+    ControlError,
+> {
     let metrics = req.metrics();
     let should_claim =
         metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !metrics.preempting;
@@ -3551,23 +3941,35 @@ async fn poll_repository_async(
     if req.restarted && repo.reconcile_node_restart(&node).await? > 0 {
         runtime.notify_all_operations();
     }
+    let pool = normalize_pool_id(&req.pool).to_owned();
     let wait_ms = req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS);
     if wait_ms == 0 {
-        return repo.pending_dispatches(&node).await;
+        let (commands, execs) = repo.pending_dispatches(&node).await?;
+        let builds = repo
+            .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
+            .await?;
+        return Ok((commands, execs, builds));
     }
     let notify = runtime.node_notifier(node.as_str());
     let notified = notify.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
     let (commands, execs) = repo.pending_dispatches(&node).await?;
-    if !commands.is_empty() || !execs.is_empty() {
-        return Ok((commands, execs));
+    let builds = repo
+        .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
+        .await?;
+    if !commands.is_empty() || !execs.is_empty() || !builds.is_empty() {
+        return Ok((commands, execs, builds));
     }
     tokio::select! {
         () = notified => {}
         () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
     }
-    repo.pending_dispatches(&node).await
+    let (commands, execs) = repo.pending_dispatches(&node).await?;
+    let builds = repo
+        .claim_pending_template_builds(node.as_str(), &pool, 1, unix_now_ms())
+        .await?;
+    Ok((commands, execs, builds))
 }
 
 fn exec_body_to_command(request: ExecRequestBody) -> CommandRequest {
@@ -5966,5 +6368,322 @@ mod tests {
             let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
             let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn template_http_lifecycle_cloud_only_isolation_and_fork_policy_override() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-template-http-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let store_path = base.with_extension("db");
+        let mut config = super::ServerConfig::from_mode(true, Some(PathBuf::from("/rootfs.ext4")));
+        config.require_api_token = false;
+        config.require_node_registration_token = false;
+        let server = ControlServer::build_with_config(
+            base.with_extension("json"),
+            Some(store_path.clone()),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            config,
+        )
+        .expect("build cloud_only sqlite control server");
+
+        // 1. Plaintext registry credentials must fail closed with 400.
+        let bad_auth = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "bad-tmpl",
+            "spec": {
+                "base_image": "ghcr.io/acme/private:v1",
+                "registry_auth_ref": "user:plaintext-password"
+            }
+        }))
+        .expect("bad auth");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &bad_auth)
+                .await
+                .status,
+            400
+        );
+
+        // 2. Queue a valid OCI template build with build-only egress hosts.
+        let create_tmpl = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "py-ds",
+            "alias": "python-ds",
+            "spec": {
+                "base_image": "python:3.12-slim",
+                "build_network_allowed_hosts": ["pypi.org", "files.pythonhosted.org"],
+                "registry_auth_ref": "env://GHCR_AUTH",
+                "pool": "gcp-us",
+                "steps": [
+                    { "kind": "run", "cmd": "pip install numpy" },
+                    { "kind": "workdir", "path": "/workspace" }
+                ]
+            }
+        }))
+        .expect("create tmpl");
+        let post_resp = server
+            .dispatch_async("POST", "/v1/templates", None, &create_tmpl)
+            .await;
+        assert_eq!(post_resp.status, 202);
+        let post_json: serde_json::Value =
+            serde_json::from_slice(&post_resp.body).expect("post json");
+        assert_eq!(post_json["status"], "pending");
+
+        // 3. Worker in gcp-us polls and atomically claims the template build.
+        let poll_req = serde_json::to_vec(&serde_json::json!({
+            "node_id": "builder-us-1",
+            "pool": "gcp-us",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 16384,
+            "now_unix_ms": 50_000,
+            "restarted": false
+        }))
+        .expect("poll req");
+        let poll_resp = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_req)
+            .await;
+        assert_eq!(poll_resp.status, 200);
+        let poll_json: serde_json::Value =
+            serde_json::from_slice(&poll_resp.body).expect("poll json");
+        let builds = poll_json["template_builds"]
+            .as_array()
+            .expect("template_builds");
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0]["template_id"], "py-ds");
+
+        // Second poll sees no duplicate claim.
+        let poll_resp_2 = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_req)
+            .await;
+        let poll_json_2: serde_json::Value =
+            serde_json::from_slice(&poll_resp_2.body).expect("poll2");
+        assert!(poll_json_2.get("template_builds").is_none());
+
+        // 4. Worker posts Ready completion event with CAS rootfs digest & Golden Snapshot.
+        let digest = "c".repeat(64);
+        let event_req = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "py-ds",
+            "version": 1,
+            "node_id": "builder-us-1",
+            "status": "ready",
+            "resolved_oci_digest": "sha256:deadbeef",
+            "rootfs_digest": digest,
+            "golden_snapshot": {
+                "source_sandbox": "tmpl-build-py-ds",
+                "checkpoint_id": "tmpl-py-ds-v1"
+            },
+            "init_path": "/sbin/mabox-init",
+            "oci_metadata": {
+                "env": { "PYTHONUNBUFFERED": "1" },
+                "working_dir": "/workspace"
+            },
+            "logs": ["ext4 packed", "snapshot ready"],
+            "at_unix_ms": 55_000
+        }))
+        .expect("event req");
+        let event_resp = server
+            .dispatch_async("POST", "/v1/templates/event", None, &event_req)
+            .await;
+        assert_eq!(event_resp.status, 200);
+
+        // 5. Creating a sandbox from the template alias succeeds in cloud_only mode,
+        // resolves cas://<digest> + template_snapshot, and keeps runtime policy air-gapped.
+        let create_sb = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-from-py-ds",
+            "template": "python-ds",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 512,
+                "renewal_window_ms": 30000
+            },
+            "policy": {
+                "network": {
+                    "default_ingress": "Deny",
+                    "default_egress": "Deny",
+                    "allowed_hosts": []
+                }
+            },
+            "idempotency_key": "create-sb-tmpl-1",
+            "now_unix_ms": 56_000
+        }))
+        .expect("create sb");
+        let create_sb_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_sb)
+            .await;
+        assert_eq!(create_sb_resp.status, 200);
+        let created_json: serde_json::Value =
+            serde_json::from_slice(&create_sb_resp.body).expect("created");
+        assert_eq!(
+            created_json["sandbox"]["image_ref"],
+            format!("cas://{digest}")
+        );
+        assert_eq!(created_json["sandbox"]["policy"]["template"], "py-ds");
+        assert_eq!(
+            created_json["sandbox"]["policy"]["template_init_path"],
+            "/sbin/mabox-init"
+        );
+        assert_eq!(
+            created_json["sandbox"]["policy"]["template_workdir"],
+            "/workspace"
+        );
+        assert_eq!(
+            created_json["sandbox"]["policy"]["template_env"]["PYTHONUNBUFFERED"],
+            "1"
+        );
+        assert_eq!(
+            created_json["sandbox"]["policy"]["template_snapshot"]["checkpoint_id"],
+            "tmpl-py-ds-v1"
+        );
+        // Critical security invariant: build_network_allowed_hosts MUST NOT leak into runtime policy!
+        assert_eq!(
+            created_json["sandbox"]["policy"]["network"]["default_egress"],
+            "Deny"
+        );
+        assert!(
+            created_json["sandbox"]["policy"]["network"]
+                .get("allowed_hosts")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+        );
+
+        // 6. Assign, run, pause, and fork with a decoupled policy_override.
+        let assign_req = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-from-py-ds",
+            "node_id": "builder-us-1",
+            "expected_revision": 1,
+            "idempotency_key": "assign-sb-tmpl-1"
+        }))
+        .expect("assign");
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign_req)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+        let assign_json: serde_json::Value =
+            serde_json::from_slice(&assign_resp.body).expect("assign json");
+        let assign_op = assign_json["operation_id"].as_str().expect("op id");
+        let fence = assign_json["fence_token"]
+            .as_u64()
+            .or_else(|| assign_json["command"]["fence_token"].as_u64())
+            .expect("fence");
+
+        let run_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-from-py-ds",
+            "event": {
+                "operation_id": assign_op,
+                "sandbox": "sb-from-py-ds",
+                "observed": "Running",
+                "generation": 1,
+                "fence_token": fence
+            }
+        }))
+        .expect("run ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &run_ev)
+                .await
+                .status,
+            200
+        );
+
+        let pause_req = serde_json::to_vec(&serde_json::json!({
+            "op": "pause",
+            "tenant": "acme",
+            "sandbox": "sb-from-py-ds",
+            "expected_revision": 3,
+            "idempotency_key": "pause-sb-tmpl-1",
+            "checkpoint_id": "cp-parent-1"
+        }))
+        .expect("pause");
+        let pause_resp = server
+            .dispatch_async("POST", "/v1/command", None, &pause_req)
+            .await;
+        assert_eq!(pause_resp.status, 200);
+        let pause_json: serde_json::Value =
+            serde_json::from_slice(&pause_resp.body).expect("pause json");
+        let pause_op = pause_json["operation_id"].as_str().expect("pause op");
+
+        let paused_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": "sb-from-py-ds",
+            "event": {
+                "operation_id": pause_op,
+                "sandbox": "sb-from-py-ds",
+                "observed": "Paused",
+                "generation": 1,
+                "fence_token": fence,
+                "checkpoint": {
+                    "source_sandbox": "sb-from-py-ds",
+                    "checkpoint_id": "cp-parent-1"
+                }
+            }
+        }))
+        .expect("paused ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &paused_ev)
+                .await
+                .status,
+            200
+        );
+
+        let fork_req = serde_json::to_vec(&serde_json::json!({
+            "op": "fork",
+            "source_tenant": "acme",
+            "source_sandbox": "sb-from-py-ds",
+            "child_tenant": "acme",
+            "child_sandbox": "sb-fork-custom-policy",
+            "idempotency_key": "fork-override-1",
+            "now_unix_ms": 60_000,
+            "policy_override": {
+                "network": {
+                    "default_ingress": "Deny",
+                    "default_egress": "Deny",
+                    "allowed_hosts": ["api.openai.com"]
+                }
+            }
+        }))
+        .expect("fork req");
+        let fork_resp = server
+            .dispatch_async("POST", "/v1/command", None, &fork_req)
+            .await;
+        assert_eq!(fork_resp.status, 200);
+        let fork_json: serde_json::Value =
+            serde_json::from_slice(&fork_resp.body).expect("fork json");
+        assert_eq!(
+            fork_json["sandbox"]["policy"]["network"]["allowed_hosts"],
+            serde_json::json!(["api.openai.com"])
+        );
+
+        // 7. Delete template cleanly.
+        let del_resp = server
+            .dispatch_async("DELETE", "/v1/templates/py-ds?tenant=acme", None, b"")
+            .await;
+        assert_eq!(del_resp.status, 200);
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/templates/py-ds?tenant=acme", None, b"")
+                .await
+                .status,
+            404
+        );
+
+        drop(server);
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(format!("{}-wal", store_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", store_path.display()));
     }
 }

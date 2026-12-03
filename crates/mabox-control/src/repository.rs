@@ -28,10 +28,11 @@ use crate::{
     AuditEvent, ControlError, ControlPlane, ControlState, ControlStore, CreateRequest,
     DefragConfig, DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest,
     IdempotencyKey, LsmDurability, LsmStore, NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent,
-    NodeExecDispatch, NodeExecResult, NodeHeartbeatMetrics, NodeId, NormalizedPostgresStore,
-    OperationKind, OperationRef, PersistedEdge, PersistedExecResult, PersistedOperation,
-    PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport, SandboxKey,
-    SandboxPolicy, SandboxRecord, SchedulerStrategy, SqliteDurability, SqliteStore, StoreError,
+    NodeExecDispatch, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeTemplateBuildDispatch,
+    NormalizedPostgresStore, OperationKind, OperationRef, PersistedEdge, PersistedExecResult,
+    PersistedOperation, PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport,
+    SandboxKey, SandboxPolicy, SandboxRecord, SchedulerStrategy, SqliteDurability, SqliteStore,
+    StoreError, TemplateBuildEvent, TemplateRecord,
 };
 
 const LEGACY_REPO_CHANNEL_CAPACITY: usize = 1024;
@@ -173,6 +174,20 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<OperationRef, ControlError>>;
 
+    /// Forks a new child sandbox from `source`'s latest durable checkpoint,
+    /// optionally applying a clean runtime [`SandboxPolicy`] override.
+    fn fork_with_policy<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        let _ = policy_override;
+        self.fork(source, child, idempotency_key, now_unix_ms)
+    }
+
     /// Renews a sandbox's lease window.
     fn renew_lease<'a>(
         &'a self,
@@ -306,6 +321,49 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
     ) -> RepoFuture<'a, Result<Option<Vec<PersistedEdge>>, StoreError>> {
         Box::pin(std::future::ready(Ok(None)))
     }
+
+    /// Persists or updates a dynamic template record.
+    fn upsert_template<'a>(
+        &'a self,
+        record: &'a TemplateRecord,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>>;
+
+    /// Looks up a template by `(tenant, template_id_or_alias)`.
+    fn get_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>>;
+
+    /// Lists durable templates, optionally filtered by `tenant`.
+    fn list_templates<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<TemplateRecord>, ControlError>>;
+
+    /// Deletes a template by `(tenant, template_id_or_alias)` and returns the
+    /// removed record when present.
+    fn delete_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>>;
+
+    /// Atomically claims up to `max_claims` `Pending` template builds in `pool`
+    /// for builder worker `node_id`.
+    fn claim_pending_template_builds<'a>(
+        &'a self,
+        node_id: &'a str,
+        pool: &'a str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<NodeTemplateBuildDispatch>, ControlError>>;
+
+    /// Applies a worker [`TemplateBuildEvent`] onto the matching durable template.
+    fn apply_template_build_event<'a>(
+        &'a self,
+        event: &'a TemplateBuildEvent,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -610,6 +668,70 @@ impl ControlRepository for NormalizedPostgresStore {
                 .await
                 .map(Some)
         })
+    }
+
+    fn fork_with_policy<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        Box::pin(self.fork_with_policy_async(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+        ))
+    }
+
+    fn upsert_template<'a>(
+        &'a self,
+        record: &'a TemplateRecord,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        Box::pin(self.upsert_template_async(record))
+    }
+
+    fn get_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        Box::pin(self.get_template_async(tenant, id_or_alias))
+    }
+
+    fn list_templates<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<TemplateRecord>, ControlError>> {
+        Box::pin(self.list_templates_async(tenant))
+    }
+
+    fn delete_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        Box::pin(self.delete_template_async(tenant, id_or_alias))
+    }
+
+    fn claim_pending_template_builds<'a>(
+        &'a self,
+        node_id: &'a str,
+        pool: &'a str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<NodeTemplateBuildDispatch>, ControlError>> {
+        Box::pin(self.claim_pending_template_builds_async(node_id, pool, max_claims, now_unix_ms))
+    }
+
+    fn apply_template_build_event<'a>(
+        &'a self,
+        event: &'a TemplateBuildEvent,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        Box::pin(self.apply_template_build_event_async(event))
     }
 }
 
@@ -1128,6 +1250,121 @@ impl ControlRepository for LsmStore {
     ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
         Box::pin(std::future::ready(Ok(self.find_sandbox_by_id(sandbox_id))))
     }
+
+    fn fork_with_policy<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result =
+                self.fork_with_policy(source, child, idempotency_key, now_unix_ms, policy_override);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned();
+        Box::pin(run_embedded_write(false, move || {
+            store.fork_with_policy(
+                &source,
+                &child,
+                &idempotency_key,
+                now_unix_ms,
+                policy_override.as_ref(),
+            )
+        }))
+    }
+
+    fn upsert_template<'a>(
+        &'a self,
+        record: &'a TemplateRecord,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.upsert_template(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.upsert_template(&record)
+        }))
+    }
+
+    fn get_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.get_template(tenant, id_or_alias)
+        )))
+    }
+
+    fn list_templates<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<TemplateRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_templates(tenant))))
+    }
+
+    fn delete_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.delete_template(tenant, id_or_alias),
+            ));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let id_or_alias = id_or_alias.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.delete_template(&tenant, &id_or_alias)
+        }))
+    }
+
+    fn claim_pending_template_builds<'a>(
+        &'a self,
+        node_id: &'a str,
+        pool: &'a str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<NodeTemplateBuildDispatch>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.claim_pending_template_builds(
+                node_id,
+                pool,
+                max_claims,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let node_id = node_id.to_owned();
+        let pool = pool.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.claim_pending_template_builds(&node_id, &pool, max_claims, now_unix_ms)
+        }))
+    }
+
+    fn apply_template_build_event<'a>(
+        &'a self,
+        event: &'a TemplateBuildEvent,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.apply_template_build_event(event)));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_template_build_event(&event)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1617,6 +1854,121 @@ impl ControlRepository for SqliteStore {
     ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
         Box::pin(std::future::ready(Ok(self.find_sandbox_by_id(sandbox_id))))
     }
+
+    fn fork_with_policy<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result =
+                self.fork_with_policy(source, child, idempotency_key, now_unix_ms, policy_override);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned();
+        Box::pin(run_embedded_write(false, move || {
+            store.fork_with_policy(
+                &source,
+                &child,
+                &idempotency_key,
+                now_unix_ms,
+                policy_override.as_ref(),
+            )
+        }))
+    }
+
+    fn upsert_template<'a>(
+        &'a self,
+        record: &'a TemplateRecord,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.upsert_template(record)));
+        }
+        let store = self.clone();
+        let record = record.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.upsert_template(&record)
+        }))
+    }
+
+    fn get_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.get_template(tenant, id_or_alias)
+        )))
+    }
+
+    fn list_templates<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<TemplateRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_templates(tenant))))
+    }
+
+    fn delete_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.delete_template(tenant, id_or_alias),
+            ));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let id_or_alias = id_or_alias.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.delete_template(&tenant, &id_or_alias)
+        }))
+    }
+
+    fn claim_pending_template_builds<'a>(
+        &'a self,
+        node_id: &'a str,
+        pool: &'a str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<NodeTemplateBuildDispatch>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.claim_pending_template_builds(
+                node_id,
+                pool,
+                max_claims,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let node_id = node_id.to_owned();
+        let pool = pool.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.claim_pending_template_builds(&node_id, &pool, max_claims, now_unix_ms)
+        }))
+    }
+
+    fn apply_template_build_event<'a>(
+        &'a self,
+        event: &'a TemplateBuildEvent,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.apply_template_build_event(event)));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_template_build_event(&event)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1774,6 +2126,43 @@ enum ActorRequest {
     FindSandboxById(
         String,
         oneshot::Sender<Result<Option<PersistedSandbox>, StoreError>>,
+    ),
+    ForkWithPolicy(
+        SandboxKey,
+        SandboxKey,
+        IdempotencyKey,
+        u64,
+        Option<Box<SandboxPolicy>>,
+        oneshot::Sender<Result<OperationRef, ControlError>>,
+    ),
+    UpsertTemplate(
+        Box<TemplateRecord>,
+        oneshot::Sender<Result<TemplateRecord, ControlError>>,
+    ),
+    GetTemplate(
+        String,
+        String,
+        oneshot::Sender<Result<Option<TemplateRecord>, ControlError>>,
+    ),
+    ListTemplates(
+        Option<String>,
+        oneshot::Sender<Result<Vec<TemplateRecord>, ControlError>>,
+    ),
+    DeleteTemplate(
+        String,
+        String,
+        oneshot::Sender<Result<Option<TemplateRecord>, ControlError>>,
+    ),
+    ClaimPendingTemplateBuilds(
+        String,
+        String,
+        usize,
+        u64,
+        oneshot::Sender<Result<Vec<NodeTemplateBuildDispatch>, ControlError>>,
+    ),
+    ApplyTemplateBuildEvent(
+        Box<TemplateBuildEvent>,
+        oneshot::Sender<Result<TemplateRecord, ControlError>>,
     ),
 }
 
@@ -2011,6 +2400,45 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
                     .find(|sb| sb.sandbox == sandbox_id)
             });
             let _ = reply.send(res);
+        }
+        ActorRequest::ForkWithPolicy(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            reply,
+        ) => {
+            let _ = reply.send(plane.fork_with_policy(
+                &source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override.map(|p| *p),
+            ));
+        }
+        ActorRequest::UpsertTemplate(record, reply) => {
+            let _ = reply.send(plane.upsert_template(&record));
+        }
+        ActorRequest::GetTemplate(tenant, id_or_alias, reply) => {
+            let _ = reply.send(plane.get_template(&tenant, &id_or_alias));
+        }
+        ActorRequest::ListTemplates(tenant, reply) => {
+            let _ = reply.send(plane.list_templates(tenant.as_deref()));
+        }
+        ActorRequest::DeleteTemplate(tenant, id_or_alias, reply) => {
+            let _ = reply.send(plane.delete_template(&tenant, &id_or_alias));
+        }
+        ActorRequest::ClaimPendingTemplateBuilds(node_id, pool, max_claims, now_unix_ms, reply) => {
+            let _ = reply.send(plane.claim_pending_template_builds(
+                &node_id,
+                &pool,
+                max_claims,
+                now_unix_ms,
+            ));
+        }
+        ActorRequest::ApplyTemplateBuildEvent(event, reply) => {
+            let _ = reply.send(plane.apply_template_build_event(&event));
         }
     }
 }
@@ -2371,5 +2799,89 @@ impl ControlRepository for ControlStoreRepository {
     ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
         let sandbox_id = sandbox_id.to_owned();
         Box::pin(self.call_store(move |reply| ActorRequest::FindSandboxById(sandbox_id, reply)))
+    }
+
+    fn fork_with_policy<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned().map(Box::new);
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::ForkWithPolicy(
+                source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override,
+                reply,
+            )
+        }))
+    }
+
+    fn upsert_template<'a>(
+        &'a self,
+        record: &'a TemplateRecord,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        let record = Box::new(record.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::UpsertTemplate(record, reply)))
+    }
+
+    fn get_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let id_or_alias = id_or_alias.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetTemplate(tenant, id_or_alias, reply)))
+    }
+
+    fn list_templates<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<TemplateRecord>, ControlError>> {
+        let tenant = tenant.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListTemplates(tenant, reply)))
+    }
+
+    fn delete_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        id_or_alias: &'a str,
+    ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let id_or_alias = id_or_alias.to_owned();
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::DeleteTemplate(tenant, id_or_alias, reply)),
+        )
+    }
+
+    fn claim_pending_template_builds<'a>(
+        &'a self,
+        node_id: &'a str,
+        pool: &'a str,
+        max_claims: usize,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<NodeTemplateBuildDispatch>, ControlError>> {
+        let node_id = node_id.to_owned();
+        let pool = pool.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::ClaimPendingTemplateBuilds(node_id, pool, max_claims, now_unix_ms, reply)
+        }))
+    }
+
+    fn apply_template_build_event<'a>(
+        &'a self,
+        event: &'a TemplateBuildEvent,
+    ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
+        let event = Box::new(event.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ApplyTemplateBuildEvent(event, reply)))
     }
 }

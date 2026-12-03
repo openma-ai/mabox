@@ -188,3 +188,29 @@ console.log(out.text());
   Colima / remote Docker daemons without host bind-mount sharing and are
   captured automatically by `checkpoint()`, `fork()`, and `transaction()`
   rollbacks.
+
+## Dynamic OCI Templates (`mabox template`)
+
+`mabox dev` shares the exact same `/v1/templates` registry and sharded worker
+dispatch loop as cloud `mabox-control-server` + `mabox-node-agent` (via
+in-process `DirectControlTransport`):
+
+```bash
+# Build a template from any OCI image (public or private)
+mabox template build py-ds \
+  --from python:3.12-slim \
+  --allow-build-host pypi.org \
+  --allow-build-host files.pythonhosted.org \
+  --run "pip install --no-cache-dir numpy" \
+  --workdir /workspace
+
+# Inspect and list templates
+mabox template ls
+mabox template inspect py-ds
+
+# Launch a runtime sandbox with completely isolated (air-gapped) network policy
+mabox run --template py-ds --deny-network -- python3 -c "import numpy; print(numpy.__version__)"
+```
+
+See [ADR-011](adr/ADR-011-oci-template-builder.md) for the full design.
+

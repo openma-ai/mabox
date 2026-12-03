@@ -178,3 +178,24 @@ is intended for an inexpensive validation cluster. Production deployments should
 point `MABOX_DATABASE_DSN` at a managed PostgreSQL service or an independently
 operated HA database.
 
+## Dynamic OCI Templates (`/v1/templates`)
+
+See [ADR-011](adr/ADR-011-oci-template-builder.md). The control plane persists
+per-tenant dynamic templates across all `ControlRepository` backends and exposes:
+
+- `POST /v1/templates[?wait_ms=...]` to enqueue a pure-Rust OCI template build
+  (or register a pre-built `cas://<sha256>` / Golden Snapshot template).
+- `GET /v1/templates[?tenant=...]` and `GET /v1/templates/{id_or_alias}[?tenant=...&wait_ms=...]`.
+- `DELETE /v1/templates/{id_or_alias}[?tenant=...]`.
+- `POST /v1/templates/event` for authenticated worker build state updates.
+
+Worker nodes claim queued builds via `/v1/node/poll`, pull and convert OCI
+images to CAS `ext4` rootfs blobs with `/sbin/mabox-init` injected (zero Docker
+/ BuildKit), run declarative build steps inside an isolated build microVM using
+only `build_network_allowed_hosts`, and optionally bake a Golden Snapshot.
+`POST /v1/command` (`op: "create"`) accepts `"template": "<id_or_alias>"` to
+launch directly from `cas://<rootfs_digest>` and the template's Golden Snapshot
+while keeping runtime `policy` strictly decoupled, and `op: "fork"` accepts
+optional `policy_override`.
+
+

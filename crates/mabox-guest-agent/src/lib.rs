@@ -22,6 +22,43 @@ const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
 const EXIT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const INTERACTIVE_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const GUEST_IMAGE_CONFIG_FILE: &str = "/etc/mabox/image-config.json";
+
+#[derive(Default)]
+struct GuestImageDefaults {
+    env: BTreeMap<String, String>,
+    working_dir: Option<String>,
+}
+
+#[cfg(unix)]
+fn load_guest_image_defaults() -> GuestImageDefaults {
+    let Ok(bytes) = std::fs::read(GUEST_IMAGE_CONFIG_FILE) else {
+        return GuestImageDefaults::default();
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return GuestImageDefaults::default();
+    };
+    let mut defaults = GuestImageDefaults::default();
+    if let Some(obj) = val.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                defaults.env.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    if let Some(dir) = val.get("working_dir").and_then(|v| v.as_str())
+        && dir.starts_with('/')
+        && std::path::Path::new(dir).is_dir()
+    {
+        defaults.working_dir = Some(dir.to_owned());
+    }
+    defaults
+}
+
+#[cfg(not(unix))]
+fn load_guest_image_defaults() -> GuestImageDefaults {
+    GuestImageDefaults::default()
+}
 
 /// Guest agent implementation with bounded streaming command output and native
 /// filesystem operations.
@@ -248,7 +285,7 @@ impl GuestAgent {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn handle_interactive_stream<R: Read + Send + 'static, W: Write>(
         &self,
         request_id: u64,
@@ -261,8 +298,12 @@ impl GuestAgent {
     ) -> io::Result<()> {
         let mut command = Command::new(program);
         command.args(args);
-        if let Some(cwd) = cwd {
+        let oci_defaults = load_guest_image_defaults();
+        if let Some(cwd) = cwd.or(oci_defaults.working_dir.as_deref()) {
             command.current_dir(cwd);
+        }
+        if !oci_defaults.env.is_empty() {
+            command.envs(&oci_defaults.env);
         }
         command.envs(env);
         command
@@ -379,8 +420,12 @@ impl GuestAgent {
     ) -> io::Result<()> {
         let mut command = Command::new(program);
         command.args(args);
-        if let Some(cwd) = cwd {
+        let oci_defaults = load_guest_image_defaults();
+        if let Some(cwd) = cwd.or(oci_defaults.working_dir.as_deref()) {
             command.current_dir(cwd);
+        }
+        if !oci_defaults.env.is_empty() {
+            command.envs(&oci_defaults.env);
         }
         command.envs(env);
         command
@@ -464,16 +509,24 @@ impl GuestAgent {
 
         let mut command = Command::new(params.program);
         command.args(params.args);
-        if let Some(cwd) = params.cwd {
+        let oci_defaults = load_guest_image_defaults();
+        if let Some(cwd) = params
+            .cwd
+            .as_deref()
+            .or(oci_defaults.working_dir.as_deref())
+        {
             command.current_dir(cwd);
         }
-        if !params.env.contains_key("PATH") {
+        if !params.env.contains_key("PATH") && !oci_defaults.env.contains_key("PATH") {
             let needs_default_path = std::env::var("PATH").map_or(true, |val| {
                 val.trim().is_empty() || !val.contains("/usr/bin")
             });
             if needs_default_path {
                 command.env("PATH", DEFAULT_GUEST_PATH);
             }
+        }
+        if !oci_defaults.env.is_empty() {
+            command.envs(&oci_defaults.env);
         }
         command.envs(&params.env);
         command

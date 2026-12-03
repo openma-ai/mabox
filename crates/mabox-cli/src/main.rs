@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
     MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkPolicy, SandboxPolicy,
-    SecretBinding,
+    SecretBinding, TemplateBuildStep, TemplateSpec,
 };
 use mabox_core::SandboxId;
 use mabox_node::{
@@ -82,6 +82,7 @@ impl GlobalOpts {
 struct CreateFlags {
     sandbox_id: Option<String>,
     node_id: Option<String>,
+    template: Option<String>,
     image_ref: String,
     profile: Option<String>,
     vcpu_count: u8,
@@ -103,6 +104,7 @@ impl Default for CreateFlags {
         Self {
             sandbox_id: None,
             node_id: None,
+            template: None,
             image_ref: "/rootfs.ext4".to_owned(),
             profile: None,
             vcpu_count: 1,
@@ -161,6 +163,7 @@ impl CreateFlags {
             vaults: Vec::new(),
             mounts,
             secrets: self.secrets.clone(),
+            ..SandboxPolicy::default()
         };
         policy.ensure_secret_placeholders();
         policy
@@ -237,6 +240,10 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
         }
         "profiles" => {
             cmd_profiles(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "template" | "templates" => {
+            cmd_template(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "inspect" => {
@@ -1106,6 +1113,386 @@ async fn cmd_profiles(globals: &mut GlobalOpts, args: &[String]) -> Result<(), S
     Ok(())
 }
 
+async fn cmd_template(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, rest)) = args.split_first() else {
+        print_template_help();
+        return Ok(());
+    };
+    match subcmd.as_str() {
+        "-h" | "--help" | "help" => {
+            print_template_help();
+            Ok(())
+        }
+        "build" | "create" => cmd_template_build(globals, rest).await,
+        "ls" | "list" => cmd_template_ls(globals, rest).await,
+        "inspect" | "get" => cmd_template_inspect(globals, rest).await,
+        "rm" | "delete" => cmd_template_rm(globals, rest).await,
+        other => Err(format!(
+            "unknown `mabox template` subcommand {other:?}; use build, ls, inspect, or rm"
+        )),
+    }
+}
+
+fn print_template_help() {
+    println!(
+        "mabox template — build and manage dynamic OCI-backed sandbox templates
+
+USAGE
+  mabox template build <ID> --from <OCI_IMAGE> [OPTIONS]
+  mabox template ls [--tenant TENANT]
+  mabox template inspect <ID>
+  mabox template rm <ID>
+
+BUILD OPTIONS
+  --from IMAGE              OCI image (e.g. python:3.12-slim, ghcr.io/org/app:v1, oci-layout:///path)
+  --alias NAME              Optional human-friendly alias
+  --run CMD                 Run a shell step inside the isolated build VM (repeatable)
+  -e, --env KEY=VALUE       Persist default runtime env var on template (repeatable)
+  -w, --workdir PATH        Set default runtime working directory
+  --copy LOCAL:/GUEST/PATH  Copy local file into template rootfs during build (repeatable)
+  --start-cmd CMD           Start background process before Golden Snapshot (runs via /bin/sh -lc)
+  --ready-cmd CMD           Wait until shell command exits 0 before sealing snapshot
+  --ready-timeout-ms MS     Timeout for --ready-cmd (default 30000)
+  --allow-build-host HOST   Build-time-only egress allowlist host (repeatable; never inherited at runtime)
+  --registry-auth REF       Private registry auth ref (`env://VAR` or `file:///path`)
+  --vcpu N                  Build & default vCPU count (default 1)
+  --memory MIB              Build & default memory MiB (default 512)
+  --disk-mib MIB            Explicit ext4 rootfs size in MiB (auto-sized if omitted)
+  --arch ARCH               Target Linux arch (`amd64` or `arm64`, default host arch)
+  --pool POOL               Worker pool (default `default`)
+  --profile PROFILE         Optional workload trimming profile name
+  --no-snapshot             Build CAS ext4 rootfs only without baking Golden Snapshot
+  --timeout-ms MS           Max time to wait for template build (default 600000)
+  --no-wait                 Return immediately after queueing build (HTTP 202)"
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_template_build(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut template_id: Option<String> = None;
+    let mut base_image: Option<String> = None;
+    let mut alias: Option<String> = None;
+    let mut steps: Vec<TemplateBuildStep> = Vec::new();
+    let mut env_acc: BTreeMap<String, String> = BTreeMap::new();
+    let mut build_hosts: Vec<String> = Vec::new();
+    let mut registry_auth_ref: Option<String> = None;
+    let mut vcpu_count: u8 = 1;
+    let mut memory_mib: u32 = 512;
+    let mut disk_size_mib: Option<u32> = None;
+    let mut arch = if cfg!(target_arch = "aarch64") {
+        "arm64".to_owned()
+    } else {
+        "amd64".to_owned()
+    };
+    let mut pool = "default".to_owned();
+    let mut profile: Option<String> = None;
+    let mut bake_snapshot = true;
+    let mut ready_cmd: Option<String> = None;
+    let mut ready_timeout_ms: Option<u64> = None;
+    let mut timeout_ms: u64 = 600_000;
+    let mut wait_for_ready = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--from" | "--image" => {
+                base_image = Some(take_value(args, &mut i, "--from")?);
+            }
+            "--alias" => alias = Some(take_value(args, &mut i, "--alias")?),
+            "--run" => {
+                let cmd = take_value(args, &mut i, "--run")?;
+                steps.push(TemplateBuildStep::Run {
+                    cmd,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                });
+            }
+            "-e" | "--env" => {
+                let raw = take_value(args, &mut i, "--env")?;
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --env {raw:?}; expected KEY=VALUE"))?;
+                env_acc.insert(k.to_owned(), v.to_owned());
+            }
+            "-w" | "--workdir" => {
+                let path = take_value(args, &mut i, "--workdir")?;
+                steps.push(TemplateBuildStep::Workdir { path });
+            }
+            "--copy" => {
+                let raw = take_value(args, &mut i, "--copy")?;
+                let (local_path, dest) = parse_copy_flag(&raw)?;
+                let bytes = fs::read(&local_path)
+                    .map_err(|e| format!("failed to read --copy source {local_path}: {e}"))?;
+                steps.push(TemplateBuildStep::Copy {
+                    dest,
+                    content_base64: base64_encode(&bytes),
+                    mode: None,
+                });
+            }
+            "--start-cmd" => {
+                let cmd = take_value(args, &mut i, "--start-cmd")?;
+                steps.push(TemplateBuildStep::StartCmd {
+                    args: vec!["/bin/sh".to_owned(), "-lc".to_owned(), cmd],
+                    cwd: None,
+                });
+            }
+            "--ready-cmd" => {
+                ready_cmd = Some(take_value(args, &mut i, "--ready-cmd")?);
+            }
+            "--ready-timeout-ms" => {
+                let raw = take_value(args, &mut i, "--ready-timeout-ms")?;
+                ready_timeout_ms = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --ready-timeout-ms: {e}"))?,
+                );
+            }
+            "--allow-build-host" => {
+                build_hosts.push(take_value(args, &mut i, "--allow-build-host")?);
+            }
+            "--registry-auth" => {
+                registry_auth_ref = Some(take_value(args, &mut i, "--registry-auth")?);
+            }
+            "--vcpu" => {
+                let raw = take_value(args, &mut i, "--vcpu")?;
+                vcpu_count = raw
+                    .parse::<u8>()
+                    .map_err(|e| format!("invalid --vcpu: {e}"))?;
+            }
+            "--memory" => {
+                let raw = take_value(args, &mut i, "--memory")?;
+                memory_mib = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --memory: {e}"))?;
+            }
+            "--disk-mib" => {
+                let raw = take_value(args, &mut i, "--disk-mib")?;
+                disk_size_mib = Some(
+                    raw.parse::<u32>()
+                        .map_err(|e| format!("invalid --disk-mib: {e}"))?,
+                );
+            }
+            "--arch" => arch = take_value(args, &mut i, "--arch")?,
+            "--pool" => pool = take_value(args, &mut i, "--pool")?,
+            "--profile" => profile = Some(take_value(args, &mut i, "--profile")?),
+            "--no-snapshot" => {
+                bake_snapshot = false;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                let raw = take_value(args, &mut i, "--timeout-ms")?;
+                timeout_ms = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+            }
+            "--no-wait" => {
+                wait_for_ready = false;
+                i += 1;
+            }
+            other if !other.starts_with('-') && template_id.is_none() => {
+                template_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown option for `mabox template build`: {other}"
+                ));
+            }
+        }
+    }
+
+    let template_id = template_id.ok_or_else(|| {
+        "usage: mabox template build <ID> --from <OCI_IMAGE> [OPTIONS]".to_owned()
+    })?;
+    let base_image = base_image
+        .ok_or_else(|| "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim)".to_owned())?;
+
+    if !env_acc.is_empty() {
+        steps.insert(0, TemplateBuildStep::Env { vars: env_acc });
+    }
+    if let Some(cmd) = ready_cmd {
+        steps.push(TemplateBuildStep::ReadyCmd {
+            cmd,
+            timeout_ms: ready_timeout_ms,
+        });
+    }
+
+    let spec = TemplateSpec {
+        base_image,
+        steps,
+        vcpu_count,
+        memory_mib,
+        disk_size_mib,
+        arch,
+        pool,
+        build_network_allowed_hosts: build_hosts,
+        registry_auth_ref,
+        bake_snapshot,
+        profile,
+    };
+
+    let client = globals.client()?;
+    let mut payload = json!({
+        "tenant": globals.tenant,
+        "template_id": template_id,
+        "spec": spec,
+        "build": true,
+    });
+    if let Some(alias) = alias {
+        payload["alias"] = json!(alias);
+    }
+
+    let initial_wait = if wait_for_ready {
+        timeout_ms.min(DEFAULT_WAIT_MS)
+    } else {
+        0
+    };
+    let post_path = if initial_wait > 0 {
+        format!("/v1/templates?wait_ms={initial_wait}")
+    } else {
+        "/v1/templates".to_owned()
+    };
+    let mut record: Value = client
+        .post_json(&post_path, &payload)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if wait_for_ready {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        while matches!(record["status"].as_str(), Some("pending" | "building")) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "timed out waiting for template {template_id} build after {timeout_ms}ms (status={})",
+                    record["status"].as_str().unwrap_or("unknown")
+                ));
+            }
+            let remaining = u64::try_from(deadline.saturating_duration_since(now).as_millis())
+                .unwrap_or(DEFAULT_WAIT_MS)
+                .clamp(100, DEFAULT_WAIT_MS);
+            let get_path = format!(
+                "/v1/templates/{template_id}?tenant={}&wait_ms={remaining}",
+                globals.tenant
+            );
+            record = client
+                .get_json(&get_path)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?
+        );
+    } else {
+        let status = record["status"].as_str().unwrap_or("unknown");
+        let version = record["version"].as_u64().unwrap_or(1);
+        let digest = record["rootfs_digest"].as_str().unwrap_or("-");
+        println!("template {template_id} v{version} status={status} rootfs={digest}");
+    }
+
+    if record["status"].as_str() == Some("failed") {
+        let err = record["error"]
+            .as_str()
+            .unwrap_or("template build failed")
+            .to_owned();
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn cmd_template_ls(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    consume_common_flags(globals, args)?;
+    let client = globals.client()?;
+    let path = format!("/v1/templates?tenant={}", globals.tenant);
+    let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<20} {:<12} {:<10} {:<4} {:<28} {:<12} ROOTFS",
+        "TEMPLATE", "ALIAS", "STATUS", "VER", "BASE IMAGE", "SNAPSHOT"
+    );
+    if let Some(list) = resp["templates"].as_array() {
+        for tmpl in list {
+            let snap = tmpl["golden_snapshot"]["checkpoint_id"]
+                .as_str()
+                .unwrap_or("-");
+            let digest = tmpl["rootfs_digest"]
+                .as_str()
+                .map_or("-", |d| &d[..d.len().min(16)]);
+            println!(
+                "{:<20} {:<12} {:<10} {:<4} {:<28} {:<12} {}",
+                tmpl["template_id"].as_str().unwrap_or("-"),
+                tmpl["alias"].as_str().unwrap_or("-"),
+                tmpl["status"].as_str().unwrap_or("-"),
+                tmpl["version"].as_u64().unwrap_or(0),
+                tmpl["spec"]["base_image"].as_str().unwrap_or("-"),
+                snap,
+                digest,
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_template_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let template_id =
+        parse_single_sandbox_arg(globals, args, "mabox template inspect <template-id>")?;
+    let client = globals.client()?;
+    let path = format!("/v1/templates/{template_id}?tenant={}", globals.tenant);
+    let record: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_template_rm(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let template_id = parse_single_sandbox_arg(globals, args, "mabox template rm <template-id>")?;
+    let client = globals.client()?;
+    let path = format!("/v1/templates/{template_id}?tenant={}", globals.tenant);
+    let deleted: Value = client.delete_json(&path).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&deleted).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("deleted template {template_id}");
+    }
+    Ok(())
+}
+
+fn parse_copy_flag(raw: &str) -> Result<(String, String), String> {
+    let Some(split_pos) = raw.find(":/") else {
+        return Err(format!(
+            "invalid --copy {raw:?}; expected <local-file>:</guest/dest/path>"
+        ));
+    };
+    let local = raw[..split_pos].trim();
+    let guest = raw[split_pos + 1..].trim();
+    if local.is_empty() || !guest.starts_with('/') {
+        return Err(format!(
+            "invalid --copy {raw:?}; expected <local-file>:</guest/dest/path>"
+        ));
+    }
+    Ok((local.to_owned(), guest.to_owned()))
+}
+
 async fn cmd_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let sandbox_id = parse_single_sandbox_arg(globals, args, "mabox inspect <sandbox>")?;
     let client = globals.client()?;
@@ -1462,6 +1849,7 @@ fn parse_create_flags(
             }
             "--id" => flags.sandbox_id = Some(take_value(args, &mut i, "--id")?),
             "--node" => flags.node_id = Some(take_value(args, &mut i, "--node")?),
+            "--template" | "-t" => flags.template = Some(take_value(args, &mut i, "--template")?),
             "--image" => flags.image_ref = take_value(args, &mut i, "--image")?,
             "--profile" => flags.profile = Some(take_value(args, &mut i, "--profile")?),
             "--vcpu" => {
@@ -1737,6 +2125,9 @@ async fn create_and_start_sandbox(
     });
     if let Some(profile) = &flags.profile {
         create_body["profile"] = json!(profile);
+    }
+    if let Some(template) = &flags.template {
+        create_body["template"] = json!(template);
     }
 
     let created: Value = client
@@ -2151,6 +2542,7 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   ps | ls           List sandboxes
   nodes             List worker nodes and available capacity
   profiles          List workload trimming profiles
+  template          Build, list, inspect, and remove dynamic OCI templates (`template build|ls|inspect|rm`)
   inspect           Print full JSON record for one sandbox
   cp                Copy files between host and <sandbox>:/path
   shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, wsl, container)
@@ -2200,5 +2592,24 @@ mod tests {
             Some(("sb-1", "/etc/hosts"))
         );
         assert_eq!(parse_remote_spec("C:/Users/dev/a.txt"), None);
+    }
+
+    #[test]
+    fn parses_template_create_flag_and_copy_flag() {
+        let mut globals = GlobalOpts::from_env();
+        let args = vec![
+            "--template".to_owned(),
+            "py-data-science".to_owned(),
+            "--deny-network".to_owned(),
+        ];
+        let (flags, positional) = parse_create_flags(&mut globals, &args, false).expect("parse");
+        assert_eq!(flags.template.as_deref(), Some("py-data-science"));
+        assert!(flags.deny_network);
+        assert_eq!(positional.len(), 0);
+
+        let (local, dest) = parse_copy_flag("./app.py:/workspace/app.py").expect("copy");
+        assert_eq!(local, "./app.py");
+        assert_eq!(dest, "/workspace/app.py");
+        assert!(parse_copy_flag("bad-no-colon").is_err());
     }
 }

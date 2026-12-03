@@ -63,3 +63,12 @@ export {
   type SandboxUsage,
   type TenantUsage,
 } from "./sandbox.ts";
+export {
+  Template,
+  type TemplateBuildOptions,
+  type TemplateBuildStepWire,
+  type TemplateOciMetadataView,
+  type TemplateRecordView,
+  type TemplateSpecWire,
+  type TemplateStatus,
+} from "./template.ts";

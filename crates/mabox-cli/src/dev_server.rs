@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mabox_control::http_server::{ControlServer, TypedNodePoll, serve_on_listener_with_shutdown};
-use mabox_control::{NodeEvent, NodeExecResult, ProfileCatalog};
+use mabox_control::{NodeEvent, NodeExecResult, ProfileCatalog, TemplateBuildEvent};
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
     ControlTransport, DEFAULT_WORKER_SHARDS, FirecrackerRuntime, FirecrackerRuntimeConfig,
@@ -182,9 +182,9 @@ impl DirectControlTransport {
 
 impl ControlTransport for DirectControlTransport {
     async fn poll(&self, request: WorkerPollRequest) -> Result<WorkerPollResponse, String> {
-        let (commands, execs) = self
+        let (commands, execs, template_builds) = self
             .server
-            .poll_node_typed(TypedNodePoll {
+            .poll_node_with_templates_typed(TypedNodePoll {
                 node_id: request.node_id,
                 capacity_cpu: request.capacity_cpu,
                 capacity_memory_mib: request.capacity_memory_mib,
@@ -204,6 +204,7 @@ impl ControlTransport for DirectControlTransport {
             commands,
             execs,
             edge_tunnel_addrs: Vec::new(),
+            template_builds,
         })
     }
 
@@ -235,6 +236,14 @@ impl ControlTransport for DirectControlTransport {
     ) -> Result<(), String> {
         self.server
             .apply_exec_result_typed(&tenant, &sandbox, &result)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn post_template_event(&self, event: TemplateBuildEvent) -> Result<(), String> {
+        self.server
+            .apply_template_build_event_typed(&event)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())

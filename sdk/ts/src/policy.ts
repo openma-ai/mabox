@@ -55,6 +55,11 @@ export interface VaultRefWire {
 export interface SandboxPolicyWire {
   profile?: string;
   pool?: string;
+  template?: string;
+  template_snapshot?: { source_sandbox: string; checkpoint_id: string };
+  template_env?: Record<string, string>;
+  template_workdir?: string;
+  template_init_path?: string;
   autopause?: AutopausePolicyWire;
   network?: NetworkPolicyWire;
   secrets?: SecretBindingWire[];

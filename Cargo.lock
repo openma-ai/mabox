@@ -1879,6 +1879,7 @@ dependencies = [
  "mabox-core",
  "mabox-firecracker",
  "mabox-guest-agent",
+ "mabox-oci",
  "mabox-protocol",
  "mabox-proxy",
  "mabox-storage",
@@ -1891,6 +1892,20 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "mabox-oci"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tokio",
+ "zstd",
 ]
 
 [[package]]

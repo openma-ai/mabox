@@ -7,6 +7,7 @@ import {
   Mount,
   Sandbox,
   Secret,
+  Template,
   allowHosts,
   buildPolicyWire,
   denyAllNetwork,
@@ -68,6 +69,7 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
  */
 async function startMockControlServer() {
   const sandboxes = new Map<string, MockSandbox>();
+  const templates = new Map<string, Record<string, unknown>>();
   const ops = new Map<string, { phase: string; error: string | null }>();
   const execOps = new Map<string, MockExecOp>();
   const virtualFs = new Map<string, Buffer>();
@@ -109,6 +111,76 @@ async function startMockControlServer() {
         ],
       });
       return;
+    }
+
+    if (method === "GET" && pathname === "/v1/templates") {
+      const tenant = urlObj.searchParams.get("tenant");
+      const list = [...templates.values()].filter((t) => !tenant || t.tenant === tenant);
+      sendJson(res, 200, { templates: list });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/templates") {
+      const body = await readJson(req);
+      recordedRequests.push({ method, url: pathname, body });
+      const tenant = String(body.tenant ?? "default");
+      const templateId = String(body.template_id);
+      const key = `${tenant}/${templateId}`;
+      const prev = templates.get(key);
+      const version = prev ? Number(prev.version ?? 0) + 1 : 1;
+      const shouldBuild = body.build !== false;
+      const now = Date.now();
+      const record: Record<string, unknown> = {
+        tenant,
+        template_id: templateId,
+        alias: body.alias ?? null,
+        version,
+        status: shouldBuild ? "pending" : "ready",
+        spec: body.spec,
+        rootfs_digest:
+          (body.rootfs_digest as string | undefined) ??
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        golden_snapshot: (body.golden_snapshot as Record<string, unknown> | undefined) ?? {
+          source_sandbox: `tmpl-build-${templateId}`,
+          checkpoint_id: `tmpl-${templateId}-v${version}`,
+        },
+        init_path: "/sbin/mabox-init",
+        oci_metadata: { env: { PATH: "/usr/local/bin:/usr/bin:/bin" }, working_dir: "/app" },
+        build_logs: ["mock build started"],
+        error: null,
+        created_unix_ms: prev ? prev.created_unix_ms : now,
+        updated_unix_ms: now,
+      };
+      templates.set(key, record);
+      // Simulate worker finishing build on next poll.
+      sendJson(res, shouldBuild ? 202 : 200, record);
+      return;
+    }
+
+    if (pathname.startsWith("/v1/templates/")) {
+      const templateId = decodeURIComponent(pathname.slice("/v1/templates/".length));
+      const tenant = urlObj.searchParams.get("tenant") ?? "default";
+      const key = `${tenant}/${templateId}`;
+      const found =
+        templates.get(key) ??
+        [...templates.values()].find((t) => t.tenant === tenant && t.alias === templateId);
+      if (!found) {
+        sendJson(res, 404, { error: "template not found" });
+        return;
+      }
+      if (method === "GET") {
+        if (found.status === "pending") {
+          found.status = "ready";
+          found.updated_unix_ms = Date.now();
+        }
+        sendJson(res, 200, found);
+        return;
+      }
+      if (method === "DELETE") {
+        templates.delete(`${String(found.tenant)}/${String(found.template_id)}`);
+        sendJson(res, 200, found);
+        return;
+      }
     }
 
     if (method === "GET" && pathname === "/v1/audit") {
@@ -489,10 +561,25 @@ async function startMockControlServer() {
 
       if (op === "create") {
         const spec = (body.spec as Record<string, unknown>) ?? {};
+        const policy = structuredClone((body.policy as Record<string, unknown>) ?? {});
+        let imageRef = String(spec.image_ref ?? "/rootfs.ext4");
+        if (typeof body.template === "string") {
+          const tmpl =
+            templates.get(`${tenant}/${body.template}`) ??
+            [...templates.values()].find((t) => t.tenant === tenant && t.alias === body.template);
+          if (!tmpl) {
+            sendJson(res, 404, { error: "template not found" });
+            return;
+          }
+          imageRef = `cas://${String(tmpl.rootfs_digest)}`;
+          policy.template = tmpl.template_id;
+          policy.template_snapshot = tmpl.golden_snapshot;
+          policy.template_init_path = tmpl.init_path;
+        }
         const sb: MockSandbox = {
           tenant,
           sandbox,
-          image_ref: String(spec.image_ref ?? "/rootfs.ext4"),
+          image_ref: imageRef,
           desired: "Stopped",
           observed: "Creating",
           runtime_generation: 0,
@@ -506,7 +593,7 @@ async function startMockControlServer() {
             hard_deadline_unix_ms: Date.now() + 300_000,
             renewal_window_ms: 30_000,
           },
-          policy: (body.policy as Record<string, unknown>) ?? {},
+          policy,
         };
         sandboxes.set(key, sb);
         sendJson(res, 200, { operation_id: opId, replayed: false, sandbox: sb });
@@ -553,6 +640,9 @@ async function startMockControlServer() {
           desired: "Paused",
           assigned_node: null,
           revision: 1,
+          ...(body.policy_override
+            ? { policy: structuredClone(body.policy_override as Record<string, unknown>) }
+            : {}),
         };
         sandboxes.set(`${childTenant}/${childSandbox}`, child);
         sb.revision += 1;
@@ -992,5 +1082,99 @@ test("MaboxClient defaults to local mabox dev endpoint and respects MABOX_ENDPOI
     else process.env.MABOX_CONTROL_API_TOKEN = prevToken;
     if (prevTenant === undefined) delete process.env.MABOX_TENANT;
     else process.env.MABOX_TENANT = prevTenant;
+  }
+});
+
+test("Template builder, CRUD, Sandbox.create({ template }) isolation, and fork policyOverride", async () => {
+  const mock = await startMockControlServer();
+  try {
+    const built = await Template.fromImage("python:3.12-slim")
+      .runCmd("pip install pandas numpy")
+      .env({ PYTHONUNBUFFERED: "1" })
+      .workdir("/workspace")
+      .copy("/workspace/hello.py", "print('hi')\n", { mode: 0o644 })
+      .startCmd("python3 -m http.server 8000")
+      .readyCmd("curl -sf http://127.0.0.1:8000/")
+      .allowBuildHosts(["pypi.org", "files.pythonhosted.org"])
+      .registryAuth("env://GHCR_AUTH")
+      .resources({ vcpuCount: 2, memoryMib: 1024, diskSizeMib: 2048 })
+      .arch("amd64")
+      .pool("gcp-us")
+      .build("py-ds", {
+        endpoint: mock.endpoint,
+        token: "test-token",
+        tenant: "acme",
+        alias: "python-ds",
+      });
+
+    assert.equal(built.template_id, "py-ds");
+    assert.equal(built.status, "ready");
+    assert.equal(built.alias, "python-ds");
+
+    const postReq = mock.recordedRequests.find((r) => r.url === "/v1/templates");
+    assert.ok(postReq);
+    const spec = postReq.body.spec as Record<string, unknown>;
+    assert.equal(spec.base_image, "python:3.12-slim");
+    assert.equal(spec.registry_auth_ref, "env://GHCR_AUTH");
+    assert.deepEqual(spec.build_network_allowed_hosts, ["pypi.org", "files.pythonhosted.org"]);
+    assert.equal((spec.steps as unknown[]).length, 6);
+
+    const listed = await Template.list({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]?.template_id, "py-ds");
+
+    const fetched = await Template.get("python-ds", {
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+    assert.equal(fetched.template_id, "py-ds");
+
+    // Launch sandbox from template alias with completely air-gapped runtime policy.
+    await using sb = await Sandbox.create({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+      sandboxId: "sb-from-tmpl",
+      template: "python-ds",
+      network: denyAllNetwork(),
+    });
+    assert.equal(sb.record.image_ref, `cas://${"a".repeat(64)}`);
+    assert.equal(sb.policy.template, "py-ds");
+    assert.equal(sb.policy.network?.default_egress, "Deny");
+    assert.deepEqual(sb.policy.network?.allowed_hosts, []);
+
+    // Pause and fork with a decoupled policy override.
+    const cp = await sb.pause("cp-fork-override");
+    await using child = await cp.fork({
+      sandboxId: "sb-forked-override",
+      policyOverride: {
+        network: allowHosts(["api.github.com"]),
+      },
+    });
+    assert.deepEqual(child.policy.network?.allowed_hosts, ["api.github.com"]);
+    const forkReq = mock.recordedRequests.find(
+      (r) => r.url === "/v1/command" && r.body.op === "fork",
+    );
+    assert.ok(forkReq?.body.policy_override);
+
+    const deleted = await Template.delete("py-ds", {
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+    assert.equal(deleted.template_id, "py-ds");
+    const afterDelete = await Template.list({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+    assert.equal(afterDelete.length, 0);
+  } finally {
+    await mock.close();
   }
 });

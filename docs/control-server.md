@@ -49,8 +49,8 @@ The initial HTTP surface has the following routes.
 - `GET /healthz` for process liveness
 - `GET /readyz` for durable metadata backend readiness
 - `GET /v1/profiles` to list active workload trimming profiles (`default`,
-  `micro-tool`, `coding-agent`, `browser-agent`, `data-sandbox`, plus any
-  custom overlay from `MABOX_PROFILES_JSON`)
+  `micro-tool`, `coding-agent`, `browser-agent`, `data-sandbox`, `ci-runner`,
+  plus any custom overlay from `MABOX_PROFILES_JSON`)
 - `GET /v1/state`
 - `GET /v1/nodes` for oversubscription-aware node capacity views (`capacity_cpu`,
   `capacity_memory_mib`, `allocated_*`, `available_*`, `active_sandboxes`, and
@@ -116,13 +116,22 @@ path and rejects arbitrary host absolute paths.
 (including L7 `allowed_hosts`, `blocked_hosts`, `allow_private_ips`, and raw
 CIDR `rules`), `secrets` (placeholder bindings with host-side `secret_ref` and
 per-secret `allowed_hosts`), `vaults`, and `mounts` (with `kind` / `write_mode`
-/ `hide_paths`), or a top-level `profile` field as shorthand. Named
-profiles from `ProfileCatalog` (`MABOX_PROFILES_JSON` overlay over the 5
-built-in presets) apply per-workload CPU/memory ceilings and defaults, default
-TTL/autopause/egress rules, allowlisted `rootfs_ref` overrides, and node-side
-VMM trimming (`kernel_ref`, `boot_args`, `track_dirty_pages`, `evict_on_pause`,
-`prefer_uffd`, `balloon_mib`, `free_page_reporting`, and optional
-`golden_snapshot` fast-clone). The same policy is returned by `get` and by
+/ `hide_paths`), or a top-level `profile` field as shorthand. Named profiles from `ProfileCatalog` (`MABOX_PROFILES_JSON` overlay over the 6
+built-in presets, including `ci-runner` for ephemeral CI workloads) apply
+per-workload CPU/memory/disk ceilings and defaults, default TTL/autopause/egress
+rules, allowlisted `rootfs_ref` overrides, and node-side VMM trimming
+(`kernel_ref`, `boot_args`, `track_dirty_pages`, `evict_on_pause`,
+`prefer_uffd`, `balloon_mib`, `free_page_reporting`, optional `smt`,
+`drive_io_engine` (`sync`/`async` via `io_uring` with host fallback),
+`rootfs_cache_type` (`writeback`/`unsafe` for disposable rootfs & ephemeral CoW
+cache volumes while durable `ReadWrite` volumes stay `writeback`), `huge_pages`
+(`none`/`2m`), `disk_bandwidth_mib_s`/`disk_iops_limit`, `async_volume_sync`
+(O(1) local `CoW` clone + atomic rename synchronously on `pause`/`destroy` with
+background `CAS` publish against an immutable snapshot; enabled on `ci-runner`,
+or globally via `MABOX_ASYNC_VOLUME_SYNC`), `pin_physical_cores` (Linux
+`sched_setaffinity` pinning of each guest vCPU onto a distinct physical host CPU
+core `tpc=1` with `smt=false`, or globally via `MABOX_PIN_PHYSICAL_CORES`), and
+optional `golden_snapshot` fast-clone). The same policy is returned by `get` and by
 lifecycle operation responses (containing only deterministic `mabox_secret_*`
 placeholders, never plaintext secrets). Policy metadata is persisted with the
 sandbox and is carried in the node apply request. When `network.allowed_hosts`,

@@ -701,6 +701,36 @@ pub struct BootSource {
     pub initrd_path: Option<String>,
 }
 
+/// Firecracker `virtio-blk` host I/O engine (`PUT /drives/{drive_id}`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum DriveIoEngine {
+    /// Synchronous blocking `pread`/`pwrite` backend (universal Linux compatibility).
+    Sync,
+    /// Asynchronous Linux `io_uring` backend (higher 4K random IOPS for CI/build workloads;
+    /// requires host Linux >= 5.10.51 with `io_uring` enabled).
+    Async,
+}
+
+/// Firecracker `virtio-blk` host cache flushing strategy (`PUT /drives/{drive_id}`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum DriveCacheType {
+    /// Honors guest `VIRTIO_BLK_T_FLUSH` barriers via host `fsync` (safe default for durable disks).
+    Writeback,
+    /// Ignores guest flush requests for maximum ephemeral scratch/CI throughput.
+    Unsafe,
+}
+
+/// Firecracker guest memory backing page size (`PUT /machine-config`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum HugePagesConfig {
+    /// Standard 4 KiB pages (required for fine-grained 4 KiB UFFD lazy restore & ballooning).
+    #[serde(rename = "None")]
+    None,
+    /// 2 MiB `hugetlbfs` pages (reduces EPT TLB misses for compiler/CI workloads).
+    #[serde(rename = "2M")]
+    Hugetlbfs2M,
+}
+
 /// Firecracker block drive configuration.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Drive {
@@ -708,6 +738,12 @@ pub struct Drive {
     pub path_on_host: String,
     pub is_root_device: bool,
     pub is_read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_type: Option<DriveCacheType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io_engine: Option<DriveIoEngine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limiter: Option<RateLimiter>,
 }
 
 /// Firecracker machine configuration.
@@ -721,6 +757,8 @@ pub struct MachineConfig {
     pub track_dirty_pages: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_template: Option<CpuTemplate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub huge_pages: Option<HugePagesConfig>,
 }
 
 /// Firecracker token-bucket rate limiter settings (bandwidth in bytes/refill or ops/refill).
@@ -732,13 +770,37 @@ pub struct TokenBucket {
     pub refill_time: u64,
 }
 
-/// Optional Firecracker device rate limiter applied to `virtio-net` RX or TX queues.
+/// Optional Firecracker device rate limiter applied to `virtio-blk` drives or
+/// `virtio-net` RX/TX queues.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RateLimiter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bandwidth: Option<TokenBucket>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ops: Option<TokenBucket>,
+}
+
+impl RateLimiter {
+    /// Builds a per-second token-bucket rate limiter from optional MiB/s bandwidth
+    /// and IOPS caps. Returns `None` when both limits are unset or zero.
+    #[must_use]
+    pub fn from_disk_limits(bandwidth_mib_s: Option<u32>, iops_limit: Option<u32>) -> Option<Self> {
+        let bandwidth = bandwidth_mib_s.filter(|&v| v > 0).map(|mib_s| TokenBucket {
+            size: u64::from(mib_s).saturating_mul(1024 * 1024),
+            one_time_burst: None,
+            refill_time: 1000,
+        });
+        let ops = iops_limit.filter(|&v| v > 0).map(|iops| TokenBucket {
+            size: u64::from(iops),
+            one_time_burst: None,
+            refill_time: 1000,
+        });
+        if bandwidth.is_none() && ops.is_none() {
+            None
+        } else {
+            Some(Self { bandwidth, ops })
+        }
+    }
 }
 
 /// Firecracker `virtio-net` interface configuration (`PUT /network-interfaces/{iface_id}`).
@@ -1315,14 +1377,12 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::{
-        BalloonConfig, BalloonUpdate, FirecrackerError, MemoryBackend, MemoryBackendType,
+        BalloonConfig, BalloonUpdate, Drive, DriveCacheType, DriveIoEngine, FirecrackerError,
+        HugePagesConfig, MachineConfig, MemoryBackend, MemoryBackendType, RateLimiter,
         SnapshotLoad, VsockOverride, parse_response, render_json_request,
     };
     #[cfg(unix)]
-    use super::{
-        BootSource, Drive, FirecrackerClient, MachineConfig, NetworkInterface, RateLimiter,
-        TokenBucket, Vsock,
-    };
+    use super::{BootSource, FirecrackerClient, NetworkInterface, TokenBucket, Vsock};
 
     #[cfg(unix)]
     fn read_test_http_request(reader: &mut BufReader<UnixStream>) -> Option<(String, Vec<u8>)> {
@@ -1473,6 +1533,9 @@ mod tests {
                 path_on_host: "/rootfs.ext4".to_owned(),
                 is_root_device: true,
                 is_read_only: false,
+                cache_type: None,
+                io_engine: None,
+                rate_limiter: None,
             })
             .expect("drive should succeed");
         session
@@ -1482,6 +1545,7 @@ mod tests {
                 smt: Some(false),
                 track_dirty_pages: Some(true),
                 cpu_template: None,
+                huge_pages: None,
             })
             .expect("machine config should succeed");
         session
@@ -1917,6 +1981,7 @@ mod tests {
                 smt: Some(false),
                 track_dirty_pages: Some(true),
                 cpu_template: Some(CpuTemplate::T2S),
+                huge_pages: None,
             })
             .expect("put_machine_config with cpu_template should succeed");
         drop(session);
@@ -1993,5 +2058,98 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn drive_and_machine_config_serialize_ci_performance_knobs_cleanly() {
+        let minimal_drive = Drive {
+            drive_id: "rootfs".to_owned(),
+            path_on_host: "rootfs.ext4".to_owned(),
+            is_root_device: true,
+            is_read_only: false,
+            cache_type: None,
+            io_engine: None,
+            rate_limiter: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&minimal_drive).expect("serialize minimal drive"),
+            serde_json::json!({
+                "drive_id": "rootfs",
+                "path_on_host": "rootfs.ext4",
+                "is_root_device": true,
+                "is_read_only": false
+            })
+        );
+
+        let ci_drive = Drive {
+            drive_id: "rootfs".to_owned(),
+            path_on_host: "rootfs.ext4".to_owned(),
+            is_root_device: true,
+            is_read_only: false,
+            cache_type: Some(DriveCacheType::Unsafe),
+            io_engine: Some(DriveIoEngine::Async),
+            rate_limiter: RateLimiter::from_disk_limits(Some(500), Some(40_000)),
+        };
+        assert_eq!(
+            serde_json::to_value(&ci_drive).expect("serialize ci drive"),
+            serde_json::json!({
+                "drive_id": "rootfs",
+                "path_on_host": "rootfs.ext4",
+                "is_root_device": true,
+                "is_read_only": false,
+                "cache_type": "Unsafe",
+                "io_engine": "Async",
+                "rate_limiter": {
+                    "bandwidth": {
+                        "size": 500_u64 * 1024 * 1024,
+                        "refill_time": 1000
+                    },
+                    "ops": {
+                        "size": 40_000,
+                        "refill_time": 1000
+                    }
+                }
+            })
+        );
+
+        let minimal_machine = MachineConfig {
+            vcpu_count: 2,
+            mem_size_mib: 512,
+            smt: Some(false),
+            track_dirty_pages: Some(true),
+            cpu_template: None,
+            huge_pages: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&minimal_machine).expect("serialize minimal machine"),
+            serde_json::json!({
+                "vcpu_count": 2,
+                "mem_size_mib": 512,
+                "smt": false,
+                "track_dirty_pages": true
+            })
+        );
+
+        let ci_machine = MachineConfig {
+            vcpu_count: 8,
+            mem_size_mib: 16_384,
+            smt: Some(true),
+            track_dirty_pages: Some(false),
+            cpu_template: None,
+            huge_pages: Some(HugePagesConfig::Hugetlbfs2M),
+        };
+        assert_eq!(
+            serde_json::to_value(&ci_machine).expect("serialize ci machine"),
+            serde_json::json!({
+                "vcpu_count": 8,
+                "mem_size_mib": 16_384,
+                "smt": true,
+                "track_dirty_pages": false,
+                "huge_pages": "2M"
+            })
+        );
+
+        assert_eq!(RateLimiter::from_disk_limits(None, None), None);
+        assert_eq!(RateLimiter::from_disk_limits(Some(0), Some(0)), None);
     }
 }

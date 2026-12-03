@@ -18,6 +18,7 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
@@ -93,6 +94,11 @@ pub struct PreparedDrive {
     pub relative_path: String,
     pub host_path: PathBuf,
     pub is_read_only: bool,
+    /// `true` when this drive is a disposable sandbox-private `CoW`/ephemeral
+    /// clone that is never synced back to durable storage (safe for
+    /// `cache_type = "Unsafe"` on CI profiles). Durable `ReadWrite` persistent
+    /// volumes always have `is_ephemeral = false`.
+    pub is_ephemeral: bool,
 }
 
 /// Writable persistent volume attached to a running sandbox that must be synced
@@ -701,6 +707,7 @@ pub fn prepare_firecracker_mounts(
                     relative_path,
                     host_path,
                     is_read_only: drive_ro,
+                    is_ephemeral: mount.write_mode == MountWriteMode::Ephemeral,
                 });
                 out.directives.push(GuestMountDirective::Blk {
                     device: dev,
@@ -727,12 +734,14 @@ pub fn prepare_firecracker_mounts(
                     options,
                 )?;
                 let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+                let ephemeral = !read_only && mount.write_mode == MountWriteMode::Ephemeral;
                 let dev = virtio_blk_device_name(out.drives.len())?;
                 out.drives.push(PreparedDrive {
                     drive_id: format!("vol_{idx}"),
                     relative_path,
                     host_path: host_path.clone(),
                     is_read_only: read_only,
+                    is_ephemeral: ephemeral,
                 });
                 out.directives.push(GuestMountDirective::Blk {
                     device: dev,
@@ -743,7 +752,7 @@ pub fn prepare_firecracker_mounts(
                         BlkGuestMountMode::ReadWrite
                     },
                 });
-                if !read_only {
+                if !read_only && !ephemeral {
                     out.writable_volumes.push(AttachedWritableVolume {
                         volume_id: mount.source.clone(),
                         host_path,
@@ -804,6 +813,7 @@ pub fn prepare_firecracker_mounts(
             relative_path: "mounts/vaults.ext4".to_owned(),
             host_path,
             is_read_only: true,
+            is_ephemeral: false,
         });
         out.directives.push(GuestMountDirective::Blk {
             device: dev,
@@ -832,25 +842,44 @@ fn write_secret_file_0400(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Persists modified writable volume images back into the local `volumes/`
-/// cache and `LayerStore` CAS (including any configured remote artifact
-/// backend), returning `(volume_id, Result<digest_hex, error>)` for each volume.
+/// Locally committed writable volume plus an immutable `CoW` snapshot file
+/// safe to hash and publish into `LayerStore` CAS asynchronously.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedVolumePublish {
+    pub volume_id: String,
+    pub backing_path: PathBuf,
+    pub publish_snapshot_path: PathBuf,
+}
+
+static PUBLISH_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Atomically updates each node-local `volumes/<volume_id>.ext4` via O(1)
+/// `CoW` clone + rename and takes an immutable `CoW` publish snapshot
+/// (`volumes/.publish-<volume_id>-<pid>-<seq>.ext4`) so subsequent CAS hashing
+/// can run either synchronously or on a background thread without racing newer
+/// sandbox launches on the same node.
 #[must_use]
-pub fn sync_writable_volumes(
+pub fn stage_writable_volumes_locally(
     storage: &LayerStore,
     volumes: &[AttachedWritableVolume],
-) -> Vec<(String, Result<String, String>)> {
+) -> Vec<(String, Result<StagedVolumePublish, String>)> {
     let mut results = Vec::with_capacity(volumes.len());
     for vol in volumes {
         if !vol.host_path.is_file() {
             continue;
         }
-        let outcome = (|| -> Result<String, String> {
+        let outcome = (|| -> Result<StagedVolumePublish, String> {
             let backing = volume_backing_path(storage, &vol.volume_id);
-            if let Some(parent) = backing.parent() {
-                fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-            }
-            let tmp_backing = backing.with_extension("ext4.sync");
+            let parent = backing
+                .parent()
+                .ok_or_else(|| format!("volume {} backing path has no parent", vol.volume_id))?;
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            let seq = PUBLISH_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_backing = parent.join(format!(
+                ".sync-{}-{}-{seq}.ext4",
+                vol.volume_id,
+                std::process::id()
+            ));
             let _ = fs::remove_file(&tmp_backing);
             clone_file_cow(&vol.host_path, &tmp_backing).map_err(|err| {
                 format!(
@@ -867,17 +896,88 @@ pub fn sync_writable_volumes(
                     backing.display()
                 )
             })?;
-            let blob = storage.put_file(&backing).map_err(|err| {
+            let publish_snapshot_path = parent.join(format!(
+                ".publish-{}-{}-{seq}.ext4",
+                vol.volume_id,
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&publish_snapshot_path);
+            clone_file_cow(&backing, &publish_snapshot_path).map_err(|err| {
                 format!(
-                    "failed to publish volume {} to CAS storage: {err}",
+                    "failed to create immutable publish snapshot for volume {}: {err}",
                     vol.volume_id
                 )
             })?;
-            Ok(blob.digest.as_str().to_owned())
+            Ok(StagedVolumePublish {
+                volume_id: vol.volume_id.clone(),
+                backing_path: backing,
+                publish_snapshot_path,
+            })
         })();
         results.push((vol.volume_id.clone(), outcome));
     }
     results
+}
+
+/// Publishes one locally staged immutable volume snapshot to `LayerStore` CAS
+/// (and any configured remote artifact backend) and removes the temporary
+/// snapshot file regardless of outcome.
+///
+/// # Errors
+///
+/// Returns a descriptive error string when CAS hashing or remote upload fails.
+pub fn publish_staged_volume_to_cas(
+    storage: &LayerStore,
+    staged: &StagedVolumePublish,
+) -> Result<String, String> {
+    let result = storage
+        .put_file(&staged.publish_snapshot_path)
+        .map_err(|err| {
+            format!(
+                "failed to publish volume {} to CAS storage: {err}",
+                staged.volume_id
+            )
+        });
+    let _ = fs::remove_file(&staged.publish_snapshot_path);
+    result.map(|blob| blob.digest.as_str().to_owned())
+}
+
+/// Best-effort cleanup of orphaned `.publish-*.ext4` or `.sync-*.ext4` staging
+/// files left behind under `<storage>/volumes/` after an abrupt crash.
+pub fn cleanup_stale_volume_staging_files(storage: &LayerStore) {
+    let volumes_dir = storage.root().join("volumes");
+    let Ok(entries) = fs::read_dir(&volumes_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if (name_str.starts_with(".publish-") || name_str.starts_with(".sync-"))
+            && name_str.ends_with(".ext4")
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Persists modified writable volume images back into the local `volumes/`
+/// cache and `LayerStore` CAS (including any configured remote artifact
+/// backend), returning `(volume_id, Result<digest_hex, error>)` for each volume.
+#[must_use]
+pub fn sync_writable_volumes(
+    storage: &LayerStore,
+    volumes: &[AttachedWritableVolume],
+) -> Vec<(String, Result<String, String>)> {
+    stage_writable_volumes_locally(storage, volumes)
+        .into_iter()
+        .map(|(volume_id, staged)| match staged {
+            Ok(item) => {
+                let res = publish_staged_volume_to_cas(storage, &item);
+                (volume_id, res)
+            }
+            Err(err) => (volume_id, Err(err)),
+        })
+        .collect()
 }
 
 /// Deletes the local persistent volume image from `LayerStore` and runs a
@@ -1175,8 +1275,65 @@ done
         .expect("prepare mounts sb-2");
         assert_eq!(prepared_2.writable_volumes, Vec::new());
         assert!(prepared_2.drives[0].is_read_only);
+        assert!(!prepared_2.drives[0].is_ephemeral);
         assert_eq!(
             fs::read(&prepared_2.drives[0].host_path).expect("read persisted vol"),
+            b"VOLUME_PERSISTED_DATA"
+        );
+
+        // Third sandbox mounting the SAME volume with `MountWriteMode::Ephemeral`
+        // (branch-aware CI CoW cache clone) gets a private writable ext4 copy
+        // seeded with the committed digest, marked `is_ephemeral = true`, and
+        // omitted from `writable_volumes` so PR mutations never pollute `main`.
+        let sandbox_dir_pr = dir.join("sb-pr-cow");
+        fs::create_dir_all(&sandbox_dir_pr).expect("sandbox dir pr");
+        let policy_pr = SandboxPolicy {
+            mounts: vec![MountSpec {
+                name: "ci-cache".into(),
+                kind: MountKind::Volume,
+                source: "vol-cache".into(),
+                mount_path: "/cache".into(),
+                read_only: false,
+                write_mode: MountWriteMode::Ephemeral,
+                volume_size_mib: Some(128),
+                volume_digest: Some(
+                    policy_2.mounts[0]
+                        .volume_digest
+                        .clone()
+                        .expect("digest present"),
+                ),
+                ..MountSpec::default()
+            }],
+            ..SandboxPolicy::default()
+        };
+        let prepared_pr = prepare_firecracker_mounts(
+            &storage,
+            &sandbox_dir_pr,
+            &policy_pr,
+            &BTreeMap::new(),
+            &opts,
+        )
+        .expect("prepare mounts sb-pr-cow");
+        assert_eq!(prepared_pr.writable_volumes, Vec::new());
+        assert!(!prepared_pr.drives[0].is_read_only);
+        assert!(prepared_pr.drives[0].is_ephemeral);
+        assert_eq!(
+            prepared_pr.directives,
+            vec![GuestMountDirective::Blk {
+                device: "/dev/vdb".into(),
+                mount_path: "/cache".into(),
+                mode: BlkGuestMountMode::ReadWrite,
+            }]
+        );
+        assert_eq!(
+            fs::read(&prepared_pr.drives[0].host_path).expect("read pr cow vol"),
+            b"VOLUME_PERSISTED_DATA"
+        );
+        fs::write(&prepared_pr.drives[0].host_path, b"PR_EPHEMERAL_MUTATION")
+            .expect("mutate pr cow vol");
+        // Durable backing volume remains completely untouched.
+        assert_eq!(
+            fs::read(volume_backing_path(&storage, "vol-cache")).expect("read durable backing"),
             b"VOLUME_PERSISTED_DATA"
         );
 
@@ -1212,6 +1369,66 @@ done
         .expect("external policy flags hooks");
         assert!(prepared_ext.needs_external_mount_hook);
         assert!(prepared_ext.needs_external_vault_hook);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_writable_volumes_locally_isolates_publish_snapshot_from_concurrent_overwrite() {
+        let dir = temp_test_dir("async-vol-stage");
+        let storage = LayerStore::new(dir.join("storage"));
+        let sb_vol = dir.join("sb-main/mounts/vol_ci-cache.ext4");
+        fs::create_dir_all(sb_vol.parent().expect("parent")).expect("mkdir");
+        fs::write(&sb_vol, b"MAIN_CACHE_V1_BYTES").expect("write v1");
+
+        let staged = stage_writable_volumes_locally(
+            &storage,
+            &[AttachedWritableVolume {
+                volume_id: "ci-cache".to_owned(),
+                host_path: sb_vol.clone(),
+            }],
+        );
+        assert_eq!(staged.len(), 1);
+        let item = staged[0]
+            .1
+            .as_ref()
+            .expect("local CoW stage should succeed")
+            .clone();
+        assert_eq!(
+            fs::read(&item.backing_path).expect("read live backing"),
+            b"MAIN_CACHE_V1_BYTES"
+        );
+        assert!(item.publish_snapshot_path.is_file());
+
+        // Simulate a newer `main` run overwriting the live local backing before
+        // the background CAS publisher finishes hashing V1.
+        fs::write(&item.backing_path, b"MAIN_CACHE_V2_CONCURRENT").expect("overwrite backing");
+
+        let digest_v1 =
+            publish_staged_volume_to_cas(&storage, &item).expect("publish isolated V1 snapshot");
+        assert!(
+            !item.publish_snapshot_path.exists(),
+            "temporary publish snapshot must be removed after publish"
+        );
+
+        let parsed = Digest::parse(&digest_v1).expect("valid sha256 digest");
+        let (_blob, cas_path) = storage.ensure_blob_local(&parsed).expect("fetch V1 blob");
+        assert_eq!(
+            fs::read(&cas_path).expect("read CAS blob"),
+            b"MAIN_CACHE_V1_BYTES",
+            "async CAS publish must hash the immutable V1 snapshot, never concurrent V2"
+        );
+        // Live local backing keeps V2 intact.
+        assert_eq!(
+            fs::read(&item.backing_path).expect("read live backing"),
+            b"MAIN_CACHE_V2_CONCURRENT"
+        );
+
+        // Stale staging cleanup removes orphaned `.publish-*.ext4` files.
+        let orphan = storage.root().join("volumes/.publish-stale-1-1.ext4");
+        fs::write(&orphan, b"stale").expect("write orphan");
+        cleanup_stale_volume_staging_files(&storage);
+        assert!(!orphan.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

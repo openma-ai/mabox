@@ -34,15 +34,15 @@ use crate::{
     CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, ControlError, ControlRepository,
     ControlStoreRepository, CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
     DefragConfig, DefragExecutionReport, DesiredState, ExecRequest, FileStore, GoldenSnapshotRef,
-    IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, MountKind, NetworkPolicy,
-    NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
-    NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, NormalizedPostgresStore,
-    OperationKind, OperationLookup, OperationPhase, PeerTlsIdentity, PersistedEdge, PostgresStore,
-    ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey,
-    SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteStore, TemplateBuildEvent,
-    TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus, TenantQuotaLimits,
-    TenantQuotaView, TenantRateLimiter, TlsServerOptions, VolumeAttachment, VolumeRecord,
-    VolumeStatus, VolumeSyncEvent, authorize_route, build_rustls_server_config,
+    IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, MountKind, MountWriteMode,
+    NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult,
+    NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch,
+    NormalizedPostgresStore, OperationKind, OperationLookup, OperationPhase, PeerTlsIdentity,
+    PersistedEdge, PostgresStore, ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role,
+    RuntimeProfile, SandboxKey, SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteStore,
+    TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
+    TenantQuotaLimits, TenantQuotaView, TenantRateLimiter, TlsServerOptions, VolumeAttachment,
+    VolumeRecord, VolumeStatus, VolumeSyncEvent, authorize_route, build_rustls_server_config,
     compute_tenant_quota_usage, constant_time_eq, extract_peer_identity, generate_api_key,
     is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys, tenant_allocated_disk_mib,
     validate_checkpoint_id, validate_disk_size_mib, validate_template_id, validate_volume_id,
@@ -181,6 +181,8 @@ struct VolumeAttachRequest {
     mount_path: String,
     #[serde(default)]
     read_only: bool,
+    #[serde(default)]
+    ephemeral: bool,
     #[serde(default = "crate::default_pool_id")]
     pool: String,
 }
@@ -3971,6 +3973,7 @@ impl ControlServer {
             sandbox: req.sandbox,
             mount_path: req.mount_path,
             read_only: req.read_only,
+            ephemeral: req.ephemeral,
             attached_unix_ms: now_unix_ms,
         };
         match self
@@ -5940,7 +5943,8 @@ async fn command_repository_async(
                 let attachment = VolumeAttachment {
                     sandbox: sandbox.clone(),
                     mount_path: mount.mount_path.clone(),
-                    read_only: mount.read_only,
+                    read_only: mount.read_only || mount.write_mode == MountWriteMode::ReadOnly,
+                    ephemeral: !mount.read_only && mount.write_mode == MountWriteMode::Ephemeral,
                     attached_unix_ms: now_unix_ms,
                 };
                 if let Err(error) = repo

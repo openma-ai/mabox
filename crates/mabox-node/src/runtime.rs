@@ -779,6 +779,28 @@ impl ManagedRuntime {
         }
     }
 
+    /// Drains any completed asynchronous background volume `CAS` publish
+    /// results as `(sandbox_id, volume_id, storage_digest_hex)` tuples.
+    #[must_use]
+    pub fn drain_completed_async_volume_syncs(&mut self) -> Vec<(String, String, String)> {
+        match self {
+            Self::Firecracker(runtime) => runtime.drain_completed_async_volume_syncs(),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => Vec::new(),
+        }
+    }
+
+    /// Waits for any in-flight background asynchronous volume `CAS` publish
+    /// threads to finish (used during graceful worker drain).
+    pub fn wait_for_pending_volume_syncs(&mut self) {
+        if let Self::Firecracker(runtime) = self {
+            runtime.wait_for_pending_volume_syncs();
+        }
+    }
+
     /// Returns the container name for `id` when running on [`ContainerRuntime`].
     #[must_use]
     pub fn container_name(&self, id: &SandboxId) -> Option<String> {

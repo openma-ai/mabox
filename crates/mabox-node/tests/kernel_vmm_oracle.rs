@@ -648,6 +648,14 @@ fn profile_trimming_dispatches_per_workload_vmm_and_golden_snapshot() {
         balloon_mib: None,
         free_page_reporting: false,
         default_network_egress: None,
+        smt: None,
+        drive_io_engine: None,
+        rootfs_cache_type: None,
+        huge_pages: None,
+        disk_bandwidth_mib_s: None,
+        disk_iops_limit: None,
+        async_volume_sync: None,
+        pin_physical_cores: None,
         required_capabilities: Vec::new(),
     };
     catalog.upsert(golden_profile).expect("upsert fast-golden");
@@ -969,6 +977,14 @@ fn chaos_corrupted_blob_and_missing_golden_fail_closed() {
         balloon_mib: None,
         free_page_reporting: false,
         default_network_egress: None,
+        smt: None,
+        drive_io_engine: None,
+        rootfs_cache_type: None,
+        huge_pages: None,
+        disk_bandwidth_mib_s: None,
+        disk_iops_limit: None,
+        async_volume_sync: None,
+        pin_physical_cores: None,
         required_capabilities: Vec::new(),
     };
     let corrupt_golden = RuntimeProfile {
@@ -4852,4 +4868,416 @@ fn wave9_zero_db_edge_dataplane_dynamic_edge_discovery_and_bulk_insert_oracle() 
     });
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn oracle_15_ci_runner_vmm_knobs_and_agent_zero_regression() {
+    use mabox_control::{MountKind, MountSpec, MountWriteMode};
+
+    let root = unique_temp_dir("oracle15-ci-runner");
+    let fake_fc = write_fake_firecracker(&root);
+    let kernel = root.join("vmlinux-ci");
+    let rootfs = root.join("rootfs.ext4");
+    fs::write(&kernel, b"fake-ci-kernel").expect("write kernel");
+    fs::write(&rootfs, b"fake-ci-rootfs").expect("write rootfs");
+
+    let catalog = ProfileCatalog::from_json_overlay(
+        r#"[{
+            "name": "ci-bare-metal",
+            "description": "Bare-metal CI runner with 2M hugepages, SMT, and NVMe rate limits",
+            "default_vcpu_count": 8,
+            "default_memory_mib": 16384,
+            "max_vcpu_count": 32,
+            "max_memory_mib": 65536,
+            "track_dirty_pages": false,
+            "evict_on_pause": true,
+            "prefer_uffd": true,
+            "smt": true,
+            "drive_io_engine": "async",
+            "rootfs_cache_type": "unsafe",
+            "huge_pages": "2m",
+            "disk_bandwidth_mib_s": 500,
+            "disk_iops_limit": 25000
+        }]"#,
+    )
+    .expect("valid ci-bare-metal overlay");
+
+    let mut config = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, root.join("state"));
+    config.uffd_lazy_memory = false;
+    config.profiles = catalog;
+    let mut runtime = FirecrackerRuntime::new(config);
+
+    // Pre-populate two local volume backing images so `prepare_firecracker_mounts`
+    // clones them via CoW without needing host `mke2fs`.
+    let vol_dir = root.join("state/storage/volumes");
+    fs::create_dir_all(&vol_dir).expect("create volumes dir");
+    fs::write(vol_dir.join("repo-cache.ext4"), b"fake-cow-cache-ext4").expect("write cache vol");
+    fs::write(vol_dir.join("durable-db.ext4"), b"fake-durable-ext4").expect("write durable vol");
+
+    let ci_spec = SandboxSpec {
+        image_ref: rootfs.display().to_string(),
+        vcpu_count: 8,
+        memory_mib: 16_384,
+        hard_ttl: Some(Duration::from_secs(3600)),
+        lease_ttl: None,
+        renewal_window: Duration::from_secs(30),
+    };
+
+    // Case 1: Built-in `ci-runner` mounts an ephemeral CoW cache volume (`Unsafe`)
+    // alongside a durable ReadWrite volume (MUST stay `Writeback`!), disables
+    // dirty-page tracking, enables `io_engine = Async`, and trims virtio-balloon.
+    let ci_id = SandboxId::new("ci-job-1").expect("valid id");
+    let ci_dir = root.join("state/sandboxes/ci-job-1");
+    let (srv, rx) = spawn_mock_fc_server(
+        ci_dir.join("firecracker.sock"),
+        ci_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let ci_policy = SandboxPolicy {
+        profile: Some("ci-runner".to_owned()),
+        mounts: vec![
+            MountSpec {
+                name: "cargo-cache".to_owned(),
+                source: "repo-cache".to_owned(),
+                mount_path: "/cache/cargo".to_owned(),
+                read_only: false,
+                kind: MountKind::Volume,
+                write_mode: MountWriteMode::Ephemeral,
+                volume_size_mib: Some(128),
+                ..MountSpec::default()
+            },
+            MountSpec {
+                name: "durable-state".to_owned(),
+                source: "durable-db".to_owned(),
+                mount_path: "/var/lib/durable".to_owned(),
+                read_only: false,
+                kind: MountKind::Volume,
+                write_mode: MountWriteMode::ReadWrite,
+                volume_size_mib: Some(128),
+                ..MountSpec::default()
+            },
+        ],
+        ..SandboxPolicy::default()
+    };
+    runtime
+        .launch_with_policy(&ci_id, &ci_spec, &ci_policy)
+        .expect("launch ci-runner");
+    srv.join().expect("ci-runner mock fc exit");
+    let ci_reqs: HashMap<String, serde_json::Value> =
+        rx.recv().expect("ci-runner requests").into_iter().collect();
+
+    let rootfs_req = &ci_reqs["PUT /drives/rootfs HTTP/1.1"];
+    assert_eq!(rootfs_req["io_engine"], "Async");
+    assert_eq!(rootfs_req["cache_type"], "Unsafe");
+
+    let cow_vol_req = &ci_reqs["PUT /drives/vol_0 HTTP/1.1"];
+    assert_eq!(cow_vol_req["is_read_only"], false);
+    assert_eq!(cow_vol_req["io_engine"], "Async");
+    assert_eq!(
+        cow_vol_req["cache_type"], "Unsafe",
+        "ephemeral CoW cache volume should use Unsafe cache on ci-runner"
+    );
+
+    let durable_vol_req = &ci_reqs["PUT /drives/vol_1 HTTP/1.1"];
+    assert_eq!(durable_vol_req["is_read_only"], false);
+    assert_eq!(durable_vol_req["io_engine"], "Async");
+    assert_eq!(
+        durable_vol_req["cache_type"], "Writeback",
+        "durable ReadWrite volume must NEVER use Unsafe cache even on ci-runner"
+    );
+
+    let ci_mc = &ci_reqs["PUT /machine-config HTTP/1.1"];
+    assert_eq!(ci_mc["track_dirty_pages"], false);
+    assert_eq!(ci_mc["smt"], false);
+    assert!(ci_mc.get("huge_pages").is_none());
+    assert!(
+        !ci_reqs.contains_key("PUT /balloon HTTP/1.1"),
+        "ci-runner must omit virtio-balloon"
+    );
+    runtime.destroy(&ci_id).expect("destroy ci-job-1");
+
+    // Case 2: Bare-metal CI overlay emits `huge_pages: "2M"`, `smt: true`, and
+    // disk `rate_limiter` token buckets.
+    let bm_id = SandboxId::new("ci-bm-1").expect("valid id");
+    let bm_dir = root.join("state/sandboxes/ci-bm-1");
+    let (srv2, rx2) = spawn_mock_fc_server(
+        bm_dir.join("firecracker.sock"),
+        bm_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let bm_policy = SandboxPolicy {
+        profile: Some("ci-bare-metal".to_owned()),
+        ..SandboxPolicy::default()
+    };
+    runtime
+        .launch_with_policy(&bm_id, &ci_spec, &bm_policy)
+        .expect("launch ci-bare-metal");
+    srv2.join().expect("ci-bare-metal mock fc exit");
+    let bm_reqs: HashMap<String, serde_json::Value> = rx2
+        .recv()
+        .expect("ci-bare-metal requests")
+        .into_iter()
+        .collect();
+
+    let bm_drive = &bm_reqs["PUT /drives/rootfs HTTP/1.1"];
+    assert_eq!(bm_drive["io_engine"], "Async");
+    assert_eq!(bm_drive["cache_type"], "Unsafe");
+    assert_eq!(
+        bm_drive["rate_limiter"]["bandwidth"]["size"],
+        500 * 1024 * 1024
+    );
+    assert_eq!(bm_drive["rate_limiter"]["ops"]["size"], 25_000);
+
+    let bm_mc = &bm_reqs["PUT /machine-config HTTP/1.1"];
+    assert_eq!(bm_mc["smt"], true);
+    assert_eq!(bm_mc["huge_pages"], "2M");
+    assert_eq!(bm_mc["track_dirty_pages"], false);
+    runtime.destroy(&bm_id).expect("destroy ci-bm-1");
+
+    // Case 3: Zero-regression check — `coding-agent` profile emits NONE of the
+    // CI-only fields and retains dirty-page tracking + virtio-balloon.
+    let agent_id = SandboxId::new("agent-zero-reg").expect("valid id");
+    let agent_dir = root.join("state/sandboxes/agent-zero-reg");
+    let (srv3, rx3) = spawn_mock_fc_server(
+        agent_dir.join("firecracker.sock"),
+        agent_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let agent_spec = SandboxSpec {
+        image_ref: rootfs.display().to_string(),
+        vcpu_count: 2,
+        memory_mib: 2048,
+        hard_ttl: None,
+        lease_ttl: None,
+        renewal_window: Duration::from_secs(30),
+    };
+    let agent_policy = SandboxPolicy {
+        profile: Some("coding-agent".to_owned()),
+        ..SandboxPolicy::default()
+    };
+    runtime
+        .launch_with_policy(&agent_id, &agent_spec, &agent_policy)
+        .expect("launch coding-agent");
+    srv3.join().expect("coding-agent mock fc exit");
+    let agent_reqs: HashMap<String, serde_json::Value> = rx3
+        .recv()
+        .expect("coding-agent requests")
+        .into_iter()
+        .collect();
+
+    let agent_drive = &agent_reqs["PUT /drives/rootfs HTTP/1.1"];
+    assert!(agent_drive.get("io_engine").is_none());
+    assert!(agent_drive.get("cache_type").is_none());
+    assert!(agent_drive.get("rate_limiter").is_none());
+
+    let agent_mc = &agent_reqs["PUT /machine-config HTTP/1.1"];
+    assert_eq!(agent_mc["track_dirty_pages"], true);
+    assert_eq!(agent_mc["smt"], false);
+    assert!(agent_mc.get("huge_pages").is_none());
+    assert!(
+        agent_reqs.contains_key("PUT /balloon HTTP/1.1"),
+        "coding-agent must keep virtio-balloon intact"
+    );
+    runtime.destroy(&agent_id).expect("destroy agent-zero-reg");
+    runtime.wait_for_pending_volume_syncs();
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn oracle_16_async_volume_sync_and_physical_core_pinning() {
+    use mabox_control::{MountKind, MountSpec, MountWriteMode};
+    use mabox_node::HostCpuTopology;
+
+    let root = unique_temp_dir("oracle16-pin-async-vol");
+    let fake_fc = write_fake_firecracker(&root);
+    let kernel = root.join("vmlinux-c4");
+    let rootfs = root.join("rootfs.ext4");
+    fs::write(&kernel, b"fake-c4-kernel").expect("write kernel");
+    fs::write(&rootfs, b"fake-c4-rootfs").expect("write rootfs");
+
+    let catalog = ProfileCatalog::from_json_overlay(
+        r#"[{
+            "name": "ci-c4-phys",
+            "description": "GCP c4-lssd tpc=1 pinned CI runner with async CAS volume sync",
+            "default_vcpu_count": 4,
+            "default_memory_mib": 8192,
+            "max_vcpu_count": 32,
+            "max_memory_mib": 65536,
+            "track_dirty_pages": false,
+            "evict_on_pause": true,
+            "prefer_uffd": false,
+            "drive_io_engine": "async",
+            "rootfs_cache_type": "unsafe",
+            "huge_pages": "2m",
+            "async_volume_sync": true,
+            "pin_physical_cores": true
+        }]"#,
+    )
+    .expect("valid ci-c4-phys overlay");
+
+    // Synthetic 8 physical core / 16 logical thread host matching GCP c4-standard-16-lssd.
+    let mut entries = Vec::new();
+    for core in 0..8_u32 {
+        entries.push((core as usize, 0, core));
+        entries.push((core as usize + 8, 0, core));
+    }
+    let topology = HostCpuTopology::from_entries(&entries);
+
+    let mut config = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, root.join("state"));
+    config.uffd_lazy_memory = false;
+    config.profiles = catalog;
+    let mut runtime = FirecrackerRuntime::new(config).with_cpu_topology(topology);
+    assert_eq!(runtime.free_physical_cores(), 8);
+
+    let vol_dir = root.join("state/storage/volumes");
+    fs::create_dir_all(&vol_dir).expect("create volumes dir");
+    fs::write(vol_dir.join("main-cache.ext4"), b"INITIAL_MAIN_CACHE").expect("seed main vol");
+    fs::write(vol_dir.join("sync-vol.ext4"), b"INITIAL_SYNC_VOL").expect("seed sync vol");
+
+    let spec4 = SandboxSpec {
+        image_ref: rootfs.display().to_string(),
+        vcpu_count: 4,
+        memory_mib: 8192,
+        hard_ttl: Some(Duration::from_secs(3600)),
+        lease_ttl: None,
+        renewal_window: Duration::from_secs(30),
+    };
+
+    // 1. Launch first pinned `ci-c4-phys` sandbox with a ReadWrite cache volume.
+    let sb1 = SandboxId::new("c4-phys-1").expect("sb1");
+    let sb1_dir = root.join("state/sandboxes/c4-phys-1");
+    let (srv1, rx1) = spawn_mock_fc_server(
+        sb1_dir.join("firecracker.sock"),
+        sb1_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let phys_policy_1 = SandboxPolicy {
+        profile: Some("ci-c4-phys".to_owned()),
+        mounts: vec![MountSpec {
+            name: "main-cache".to_owned(),
+            source: "main-cache".to_owned(),
+            mount_path: "/cache".to_owned(),
+            kind: MountKind::Volume,
+            write_mode: MountWriteMode::ReadWrite,
+            volume_size_mib: Some(128),
+            ..MountSpec::default()
+        }],
+        ..SandboxPolicy::default()
+    };
+    runtime
+        .launch_with_policy(&sb1, &spec4, &phys_policy_1)
+        .expect("launch c4-phys-1");
+    srv1.join().expect("srv1 exit");
+    let reqs1: HashMap<String, serde_json::Value> =
+        rx1.recv().expect("reqs1").into_iter().collect();
+    assert_eq!(
+        reqs1["PUT /machine-config HTTP/1.1"]["smt"], false,
+        "pin_physical_cores=true must force guest smt=false (tpc=1)"
+    );
+    assert_eq!(reqs1["PUT /machine-config HTTP/1.1"]["huge_pages"], "2M");
+    assert_eq!(runtime.pinned_cpus(&sb1), Some(&[0, 1, 2, 3][..]));
+    assert_eq!(runtime.free_physical_cores(), 4);
+
+    // 2. Launch second concurrent pinned `ci-c4-phys` sandbox; must receive disjoint cores [4..7].
+    let sb2 = SandboxId::new("c4-phys-2").expect("sb2");
+    let sb2_dir = root.join("state/sandboxes/c4-phys-2");
+    let (srv2, _rx2) = spawn_mock_fc_server(
+        sb2_dir.join("firecracker.sock"),
+        sb2_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let phys_policy_2 = SandboxPolicy {
+        profile: Some("ci-c4-phys".to_owned()),
+        ..SandboxPolicy::default()
+    };
+    runtime
+        .launch_with_policy(&sb2, &spec4, &phys_policy_2)
+        .expect("launch c4-phys-2");
+    srv2.join().expect("srv2 exit");
+    assert_eq!(runtime.pinned_cpus(&sb2), Some(&[4, 5, 6, 7][..]));
+    assert_eq!(runtime.free_physical_cores(), 0);
+
+    // Mutate sb1's mounted RW volume image as the guest would during `main` build.
+    fs::write(
+        sb1_dir.join("mounts/vol_main-cache.ext4"),
+        b"UPDATED_MAIN_CACHE_FROM_CI",
+    )
+    .expect("mutate sb1 volume");
+
+    // 3. Destroy sb1: local volume is atomically updated synchronously, cores [0..3]
+    // are immediately returned via RAII Drop, and CAS upload completes asynchronously.
+    runtime.destroy(&sb1).expect("destroy c4-phys-1");
+    assert_eq!(runtime.free_physical_cores(), 4);
+    assert_eq!(
+        fs::read(vol_dir.join("main-cache.ext4")).expect("read updated local backing"),
+        b"UPDATED_MAIN_CACHE_FROM_CI"
+    );
+
+    runtime.wait_for_pending_volume_syncs();
+    let async_syncs = runtime.drain_completed_async_volume_syncs();
+    assert_eq!(async_syncs.len(), 1);
+    assert_eq!(async_syncs[0].0, "c4-phys-1");
+    assert_eq!(async_syncs[0].1, "main-cache");
+    let parsed_digest =
+        mabox_storage::Digest::parse(&async_syncs[0].2).expect("valid published digest");
+    let (_blob, cas_path) = runtime
+        .storage()
+        .ensure_blob_local(&parsed_digest)
+        .expect("async CAS blob present");
+    assert_eq!(
+        fs::read(&cas_path).expect("read published CAS blob"),
+        b"UPDATED_MAIN_CACHE_FROM_CI"
+    );
+    for entry in fs::read_dir(&vol_dir).expect("read vol dir").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".publish-"),
+            "unexpected leftover publish snapshot: {name}"
+        );
+    }
+
+    runtime.destroy(&sb2).expect("destroy c4-phys-2");
+    assert_eq!(runtime.free_physical_cores(), 8);
+
+    // 4. Zero-regression check: `default` profile stays unpinned and uses strict synchronous sync.
+    let sb_def = SandboxId::new("default-sync-1").expect("sb_def");
+    let sb_def_dir = root.join("state/sandboxes/default-sync-1");
+    let (srv3, _rx3) = spawn_mock_fc_server(
+        sb_def_dir.join("firecracker.sock"),
+        sb_def_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let def_policy = SandboxPolicy {
+        profile: Some("default".to_owned()),
+        mounts: vec![MountSpec {
+            name: "sync-vol".to_owned(),
+            source: "sync-vol".to_owned(),
+            mount_path: "/data".to_owned(),
+            kind: MountKind::Volume,
+            write_mode: MountWriteMode::ReadWrite,
+            volume_size_mib: Some(128),
+            ..MountSpec::default()
+        }],
+        ..SandboxPolicy::default()
+    };
+    runtime
+        .launch_with_policy(&sb_def, &spec4, &def_policy)
+        .expect("launch default");
+    srv3.join().expect("srv3 exit");
+    assert_eq!(runtime.pinned_cpus(&sb_def), None);
+    assert_eq!(runtime.free_physical_cores(), 8);
+    fs::write(
+        sb_def_dir.join("mounts/vol_sync-vol.ext4"),
+        b"STRICT_SYNC_BYTES",
+    )
+    .expect("mutate sync-vol");
+    runtime.destroy(&sb_def).expect("destroy default");
+    let sync_results = runtime.take_last_volume_syncs(&sb_def);
+    assert_eq!(sync_results.len(), 1);
+    assert_eq!(sync_results[0].0, "sync-vol");
+
+    let _ = fs::remove_dir_all(&root);
 }

@@ -10,6 +10,12 @@ metadata:
     {{- include "mabox.labels" . | nindent 4 }}
     app.kubernetes.io/component: node
 spec:
+  updateStrategy:
+    # ADR-012: OnDelete prevents Kubernetes from SIGKILLing live Firecracker
+    # microVMs via Pod cgroup teardown during helm upgrade. Native
+    # k8s-rollout-sync cordons/drains nodes and deletes ONLY empty Drained Pods
+    # (Track B), or triggers in-Pod mabox-node-supervisor handover (Track A).
+    type: {{ .Values.node.updateStrategy.type | default "OnDelete" }}
   selector:
     matchLabels:
       {{- include "mabox.selectorLabels" . | nindent 6 }}
@@ -19,6 +25,7 @@ spec:
       labels:
         {{- include "mabox.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: node
+        mabox.dev/release: {{ default .Chart.AppVersion .Values.releaseId | quote }}
       {{- with .Values.node.podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
@@ -116,6 +123,11 @@ spec:
         - name: node
           image: {{ include "mabox.image" (dict "image" .Values.node.image) | quote }}
           imagePullPolicy: {{ .Values.node.image.pullPolicy }}
+          {{- if .Values.node.supervisor.enabled }}
+          command: ["mabox-node-supervisor"]
+          args:
+            {{- toYaml .Values.node.args | nindent 12 }}
+          {{- else }}
           {{- with .Values.node.command }}
           command:
             {{- toYaml . | nindent 12 }}
@@ -124,9 +136,20 @@ spec:
           args:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- end }}
           env:
             - name: MABOX_STATE_DIR
               value: {{ .Values.node.stateDir | quote }}
+            - name: MABOX_RELEASE_ID
+              value: {{ default .Chart.AppVersion .Values.releaseId | quote }}
+            - name: MABOX_CPU_TEMPLATE
+              value: {{ .Values.node.cpuTemplate | default "C3" | quote }}
+            - name: MABOX_REATTACH_ENABLED
+              value: {{ .Values.node.reattachEnabled | default true | quote }}
+            - name: MABOX_RUNTIME_SLOTS_DIR
+              value: {{ .Values.node.runtimeSlotsDir | default "/opt/mabox/slots" | quote }}
+            - name: MABOX_AGENT_STREAM_DRAIN_TIMEOUT_SECS
+              value: {{ .Values.node.streamDrainTimeoutSecs | default 300 | quote }}
             - name: MABOX_CLOUD_ONLY
               value: {{ .Values.node.cloudOnly | quote }}
             {{- if .Values.profilesJson }}

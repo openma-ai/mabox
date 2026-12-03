@@ -1,0 +1,126 @@
+{{- if .Values.edge.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mabox.edgeName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: edge
+spec:
+  replicas: {{ .Values.edge.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "mabox.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: edge
+  template:
+    metadata:
+      labels:
+        {{- include "mabox.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: edge
+        mabox.dev/release: {{ default .Chart.AppVersion .Values.releaseId | quote }}
+      {{- with .Values.edge.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "mabox.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.edge.terminationGracePeriodSeconds | default 180 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.edge.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: edge
+          image: {{ include "mabox.image" (dict "image" .Values.edge.image) | quote }}
+          imagePullPolicy: {{ .Values.edge.image.pullPolicy }}
+          {{- with .Values.edge.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.edge.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: MABOX_RELEASE_ID
+              value: {{ default .Chart.AppVersion .Values.releaseId | quote }}
+            - name: MABOX_EDGE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: MABOX_EDGE_POOL
+              value: {{ .Values.edge.pool | default "default" | quote }}
+            - name: MABOX_EDGE_LISTEN_ADDR
+              value: {{ printf "0.0.0.0:%v" (.Values.edge.httpPort | default 8443) | quote }}
+            - name: MABOX_EDGE_TUNNEL_ADDR
+              value: {{ printf "0.0.0.0:%v" (.Values.edge.tunnelPort | default 9443) | quote }}
+            - name: MABOX_EDGE_LB_DRAIN_DELAY_SECS
+              value: {{ .Values.edge.lbDrainDelaySecs | default 10 | quote }}
+            - name: MABOX_EDGE_DRAIN_TIMEOUT_SECS
+              value: {{ .Values.edge.drainTimeoutSecs | default 120 | quote }}
+            - name: MABOX_CONTROL_ENDPOINT
+              value: {{ default (printf "http://%s.%s.svc:%v" (include "mabox.controlName" .) .Release.Namespace .Values.control.port) .Values.edge.controlEndpoint | quote }}
+            - name: MABOX_CONTROL_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mabox.controlSecretName" . }}
+                  key: control-api-token
+            - name: MABOX_EDGE_TUNNEL_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mabox.controlSecretName" . }}
+                  key: node-registration-token
+            {{- with .Values.edge.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.edge.httpPort | default 8443 }}
+              protocol: TCP
+            - name: tunnel
+              containerPort: {{ .Values.edge.tunnelPort | default 9443 }}
+              protocol: TCP
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          {{- with .Values.edge.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.edge.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- with .Values.edge.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.edge.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.edge.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

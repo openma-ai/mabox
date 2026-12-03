@@ -215,6 +215,10 @@ pub(crate) async fn op_heartbeat(
     let active_ingress = Json(&metrics.active_ingress_sandboxes);
     let normalized_cached = crate::normalize_cached_artifacts(metrics.cached_artifacts);
     let cached_artifacts = Json(&normalized_cached);
+    let release_id = metrics.release_id.as_str();
+    let agent_version = metrics.agent_version.as_str();
+    let supported_compat = Json(&metrics.supported_compat_classes);
+    let reattach_capable = metrics.reattach_capable;
     let node_id = node.0.as_str();
     let stmt = client
         .prepare_cached(
@@ -223,8 +227,8 @@ pub(crate) async fn op_heartbeat(
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
                      host_memory_used_pct, preempting, pool, active_ingress_sandboxes, \
-                     cached_artifacts, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nextval('mabox_order_seq')) \
+                     cached_artifacts, release_id, agent_version, supported_compat_classes, reattach_capable, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -235,7 +239,11 @@ pub(crate) async fn op_heartbeat(
                      preempting = EXCLUDED.preempting, \
                      pool = EXCLUDED.pool, \
                      active_ingress_sandboxes = EXCLUDED.active_ingress_sandboxes, \
-                     cached_artifacts = EXCLUDED.cached_artifacts \
+                     cached_artifacts = EXCLUDED.cached_artifacts, \
+                     release_id = CASE WHEN EXCLUDED.release_id <> '' THEN EXCLUDED.release_id ELSE mabox_nodes.release_id END, \
+                     agent_version = CASE WHEN EXCLUDED.agent_version <> '' THEN EXCLUDED.agent_version ELSE mabox_nodes.agent_version END, \
+                     supported_compat_classes = CASE WHEN jsonb_array_length(EXCLUDED.supported_compat_classes) > 0 THEN EXCLUDED.supported_compat_classes ELSE mabox_nodes.supported_compat_classes END, \
+                     reattach_capable = EXCLUDED.reattach_capable \
                  RETURNING 1\
              ) \
              SELECT nextval('mabox_revision_seq') FROM upserted",
@@ -257,6 +265,10 @@ pub(crate) async fn op_heartbeat(
                 &pool,
                 &active_ingress,
                 &cached_artifacts,
+                &release_id,
+                &agent_version,
+                &supported_compat,
+                &reattach_capable,
             ],
         )
         .await
@@ -1108,6 +1120,7 @@ pub(crate) async fn op_apply_node_event_at(
                     pool: persisted.pool_id().to_owned(),
                     node_id: persisted.assigned_node.clone(),
                     storage_bytes: None,
+                    compat_class_id: persisted.policy.required_compat_class.clone(),
                     created_unix_ms: at_unix_ms,
                     deleted_unix_ms: None,
                     error: None,
@@ -2040,6 +2053,159 @@ pub(crate) async fn op_reconcile_node_restart_at(
     let affected = row.try_get::<_, i64>(0).map_err(backend_err)?;
     u64::try_from(affected)
         .map_err(|_| ControlError::Store(StoreError::Backend("negative reconcile count".into())))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn op_reconcile_node_reattach_at(
+    client: &Client,
+    node: &NodeId,
+    reattached: &[crate::ReattachedSandbox],
+    at_unix_ms: u64,
+) -> Result<crate::ReattachReconciliationReport, ControlError> {
+    let node_id = node.0.as_str();
+    let err_msg = "node restarted without verified shim reattach";
+    let audit_at = u64_to_i64(at_unix_ms, "audit_event.at_unix_ms")?;
+    let audit_details = json!({"phase": OperationPhase::Failed, "error": err_msg});
+    let verified_rows: Vec<serde_json::Value> = reattached
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.observed,
+                SandboxStateWire::Running | SandboxStateWire::Paused
+            )
+        })
+        .map(|r| {
+            json!({
+                "tenant_id": r.tenant,
+                "sandbox_id": r.sandbox,
+                "generation": i64::try_from(r.generation).unwrap_or(i64::MAX),
+                "fence_token": i64::try_from(r.fence_token).unwrap_or(i64::MAX),
+            })
+        })
+        .collect();
+    let verified_json = serde_json::Value::Array(verified_rows);
+
+    let stmt = client
+        .prepare_cached(
+            "WITH verified AS MATERIALIZED (\
+                 SELECT tenant_id, sandbox_id, generation, fence_token \
+                 FROM jsonb_to_recordset($5) AS x(tenant_id text, sandbox_id text, generation bigint, fence_token bigint)\
+             ), preserved AS MATERIALIZED (\
+                 SELECT s.tenant_id, s.sandbox_id \
+                 FROM mabox_sandboxes s \
+                 JOIN verified v \
+                   ON s.tenant_id = v.tenant_id \
+                  AND s.sandbox_id = v.sandbox_id \
+                  AND s.runtime_generation = v.generation \
+                  AND s.fence_token = v.fence_token \
+                 WHERE s.assigned_node = $1 \
+                   AND s.observed NOT IN ('Stopped', 'Failed')\
+             ), updated_sb AS (\
+                 UPDATE mabox_sandboxes s \
+                 SET observed = 'Failed', \
+                     desired = 'Stopped', \
+                     assigned_node = NULL, \
+                     runtime_generation = s.runtime_generation + 1, \
+                     fence_token = s.fence_token + 1, \
+                     revision = s.revision + 1, \
+                     autopause_due_at_unix_ms = NULL \
+                 WHERE s.assigned_node = $1 \
+                   AND s.observed NOT IN ('Stopped', 'Failed') \
+                   AND NOT EXISTS (\
+                       SELECT 1 FROM preserved p \
+                       WHERE p.tenant_id = s.tenant_id AND p.sandbox_id = s.sandbox_id\
+                   ) \
+                 RETURNING s.tenant_id, s.sandbox_id, s.spec, s.runtime_generation, s.fence_token, s.insert_order\
+             ), ordered_sb AS MATERIALIZED (\
+                 SELECT tenant_id, sandbox_id, spec, runtime_generation, fence_token \
+                 FROM updated_sb \
+                 ORDER BY insert_order ASC\
+             ), updated_ops AS (\
+                 UPDATE mabox_operations o \
+                 SET phase = 'Failed', error = $2 \
+                 FROM updated_sb s \
+                 WHERE o.tenant_id = s.tenant_id \
+                   AND o.sandbox_id = s.sandbox_id \
+                   AND o.phase IN ('Pending', 'Running') \
+                 RETURNING o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.insert_order\
+             ), ordered_ops AS MATERIALIZED (\
+                 SELECT operation_id, kind, tenant_id, sandbox_id \
+                 FROM updated_ops \
+                 ORDER BY insert_order ASC\
+             ), ins_audits AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                        $3, o.tenant_id, o.sandbox_id, \
+                        'operation.' || lower(o.kind) || '.transitioned', \
+                        'control-plane', o.operation_id, $4, nextval('mabox_order_seq') \
+                 FROM ordered_ops o \
+                 RETURNING event_id\
+             ), ins_metering_audits AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                        $3, s.tenant_id, s.sandbox_id, \
+                        'metering.state_transition', \
+                        'control-plane', NULL, \
+                        jsonb_build_object(\
+                            'observed', 'Failed', \
+                            'vcpu_count', s.spec->'vcpu_count', \
+                            'memory_mib', s.spec->'memory_mib', \
+                            'generation', s.runtime_generation, \
+                            'fence_token', s.fence_token\
+                        ), \
+                        nextval('mabox_order_seq') \
+                 FROM ordered_sb s \
+                 CROSS JOIN (SELECT count(*) FROM ins_audits) AS _after_ops\
+                 RETURNING event_id\
+             ), counts AS (\
+                 SELECT (SELECT count(*)::bigint FROM preserved) AS p_cnt, \
+                        (SELECT count(*)::bigint FROM updated_sb) AS f_cnt\
+             ), ins_reattach_audit AS (\
+                 INSERT INTO mabox_audit_events (\
+                     event_id, at_unix_ms, tenant_id, sandbox_id, \
+                     action, actor, operation_id, details, insert_order\
+                 ) \
+                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                        $3, '_system', $1, 'node.reattach_reconciled', $1, NULL, \
+                        jsonb_build_object('node_id', $1, 'preserved_count', c.p_cnt, 'failed_closed_count', c.f_cnt), \
+                        nextval('mabox_order_seq') \
+                 FROM counts c \
+                 CROSS JOIN (SELECT count(*) FROM ins_metering_audits) AS _after_m \
+                 WHERE c.p_cnt > 0 OR c.f_cnt > 0\
+             ) \
+             SELECT c.p_cnt, c.f_cnt, nextval('mabox_revision_seq') FROM counts c",
+        )
+        .await
+        .map_err(backend_err)?;
+    let row = client
+        .query_one(
+            &stmt,
+            &[
+                &node_id,
+                &err_msg,
+                &audit_at,
+                &audit_details,
+                &verified_json,
+            ],
+        )
+        .await
+        .map_err(backend_err)?;
+    let preserved = u64::try_from(row.try_get::<_, i64>(0).map_err(backend_err)?)
+        .map_err(|_| ControlError::Store(StoreError::Backend("negative preserved count".into())))?;
+    let failed_closed =
+        u64::try_from(row.try_get::<_, i64>(1).map_err(backend_err)?).map_err(|_| {
+            ControlError::Store(StoreError::Backend("negative failed_closed count".into()))
+        })?;
+    Ok(crate::ReattachReconciliationReport {
+        preserved_count: preserved,
+        failed_closed_count: failed_closed,
+    })
 }
 
 #[allow(clippy::too_many_lines)]

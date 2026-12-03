@@ -5,6 +5,12 @@
 //! service, so a fresh node can restore a checkpoint without sharing a local
 //! filesystem with the previous node.
 
+pub mod compat;
+pub use compat::{
+    DEFAULT_RETAINED_RUNTIME_SLOTS, RuntimeArtifactSlot, RuntimeCompatFingerprint,
+    RuntimeSlotRegistry, compute_file_sha256, stage_verified_artifact, verify_file_sha256,
+};
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -323,6 +329,10 @@ pub struct CheckpointManifest {
     /// before incremental snapshots remain readable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_layers: Vec<MemoryLayerRef>,
+    /// Optional runtime compatibility fingerprint (hypervisor/ABI/CPU template/
+    /// kernel digest/guest protocol) for safe cross-release scheduling (ADR-012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_compat: Option<RuntimeCompatFingerprint>,
     pub created_at_unix_ms: u64,
 }
 
@@ -3344,6 +3354,7 @@ pub struct LayerStore {
     layout_ready: Arc<AtomicBool>,
     gc_active: Arc<AtomicBool>,
     verified_cache: Arc<LockFreeMap<Digest, VerifiedFingerprint>>,
+    default_runtime_compat: Option<RuntimeCompatFingerprint>,
 }
 
 #[derive(Debug)]
@@ -3413,6 +3424,7 @@ impl LayerStore {
             layout_ready: Arc::new(AtomicBool::new(false)),
             gc_active: Arc::new(AtomicBool::new(false)),
             verified_cache: Arc::new(LockFreeMap::new()),
+            default_runtime_compat: None,
         }
     }
 
@@ -3463,6 +3475,7 @@ impl LayerStore {
             layout_ready: Arc::new(AtomicBool::new(false)),
             gc_active: Arc::new(AtomicBool::new(false)),
             verified_cache: Arc::new(LockFreeMap::new()),
+            default_runtime_compat: None,
         }
     }
 
@@ -3524,6 +3537,14 @@ impl LayerStore {
     #[must_use]
     pub fn with_max_memory_layers(mut self, max: Option<usize>) -> Self {
         self.max_memory_layers = max;
+        self
+    }
+
+    /// Configures the default [`RuntimeCompatFingerprint`] stamped on every
+    /// newly committed [`CheckpointManifest`] (ADR-012).
+    #[must_use]
+    pub fn with_runtime_compat(mut self, compat: Option<RuntimeCompatFingerprint>) -> Self {
+        self.default_runtime_compat = compat;
         self
     }
 
@@ -4574,6 +4595,7 @@ impl LayerStore {
             memory: memory.blob.clone(),
             memory_chunk_index,
             memory_layers: Vec::new(),
+            runtime_compat: self.default_runtime_compat.clone(),
             created_at_unix_ms: unix_now_ms(),
         };
         if let Some(remote) = &self.remote {
@@ -4777,6 +4799,10 @@ impl LayerStore {
             memory_started_at.elapsed(),
         );
 
+        let inherited_compat = parent
+            .runtime_compat
+            .clone()
+            .or_else(|| self.default_runtime_compat.clone());
         let mut memory_layers = parent.memory_layers;
         memory_layers.push(imported_layer.layer);
         let (
@@ -4800,6 +4826,7 @@ impl LayerStore {
                 memory: parent.memory,
                 memory_chunk_index: parent.memory_chunk_index,
                 memory_layers,
+                runtime_compat: inherited_compat.clone(),
                 created_at_unix_ms: unix_now_ms(),
             };
             let view = self.open_memory_snapshot_view(&candidate)?;
@@ -4856,6 +4883,7 @@ impl LayerStore {
             memory: manifest_memory,
             memory_chunk_index: manifest_memory_chunk_index,
             memory_layers: manifest_memory_layers,
+            runtime_compat: inherited_compat,
             created_at_unix_ms: unix_now_ms(),
         };
 
@@ -7916,6 +7944,7 @@ mod tests {
             memory: first,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            runtime_compat: None,
             created_at_unix_ms: 1,
         };
         remote.puts.store(0, AtomicOrdering::Relaxed);
@@ -7960,6 +7989,7 @@ mod tests {
             memory: second_blob,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            runtime_compat: None,
             created_at_unix_ms: 2,
         };
         remote.puts.store(0, AtomicOrdering::Relaxed);
@@ -8374,6 +8404,7 @@ mod tests {
             memory: blob,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            runtime_compat: None,
             created_at_unix_ms: 1,
         };
         backend

@@ -314,6 +314,85 @@ multi-resource tenant quotas, and native `rustls` TLS/mTLS:
     `MABOX_TLS_CA_FILE`, `MABOX_TLS_CLIENT_CERT_FILE`, and
     `MABOX_TLS_CLIENT_KEY_FILE`.
 
+## Native Release Management, Live Upgrades & Expand-Contract Migrations
+
+See [ADR-012](adr/ADR-012-native-release-and-sla-architecture.md). `mabox-control-server`
+embeds native release coordination, node draining, compatibility-aware scheduling,
+and zero-downtime Expand-Contract schema migrations across all four persistence
+backends (PostgreSQL 17, SQLite, Fjall LSM, and File/Memory):
+
+- **Expand-Contract Schema Migrations (`mabox-control-server migrate`)**:
+  Run `mabox-control-server migrate --check` or `mabox-control-server migrate --apply`
+  before deploying a new control-plane revision. Migrations are tracked in
+  `mabox_schema_migrations` with SHA-256 verification and PostgreSQL advisory
+  locking so `N` and `N+1` replicas coexist safely during rolling/canary upgrades.
+  Set `MABOX_AUTO_MIGRATE=false` in production when a dedicated migration Job runs
+  ahead of rollout.
+- **Version Discovery & Two-Phase Graceful Drain**:
+  `GET /v1/version` reports `release_id`, supported schema & protocol ranges, and
+  `draining` status; all HTTP responses emit `X-Mabox-Release` and
+  `X-Mabox-Protocol` headers. On `SIGTERM`/`SIGINT`, `mabox-control-server` flips
+  `/readyz` to `503` (keeping `/healthz` `200`), releases its autoscaler CAS lease
+  immediately, wakes all `/v1/node/poll` long-polls with `X-Mabox-Draining: 1`
+  and `Connection: close`, honors `MABOX_CONTROL_DRAIN_PRE_STOP_MS` (default `5000`,
+  set `1500` on Cloud Run), and drains in-flight requests within
+  `MABOX_CONTROL_DRAIN_TIMEOUT_MS` (default `25000`, set `7000` on Cloud Run).
+- **Node Lifecycle FSM, Compatibility Scheduling & Emergency Preemption Checkpointing**:
+  - `POST /v1/nodes/{node_id}/cordon`, `/uncordon`, and `/drain` drive
+    `Active -> Cordoned -> Draining -> Drained -> Retired`, respecting per-sandbox
+    `policy.disruption` (`migrate_when_idle` default, `wait_until_expiry`, or
+    `immediate_checkpoint`) and protecting active `Exec` / ingress streams until
+    drain deadline.
+  - `POST /v1/node/emergency-checkpoint` commits fenced Spot-preemption
+    checkpoints (`(generation, fence_token)` verified) durably during node shutdown.
+  - `POST /v1/node/poll` supports `reattach_mode: "verified_shims"` for Track A
+    `mabox-vm-shim` zero-pause agent handover, preserving live sandboxes with exact
+    `(generation, fence_token)` while failing closed on any unverified sandbox.
+  - `POST /v1/schedule` and `assign` enforce `required_compat_class` matching
+    against each worker's `supported_compat_classes` multi-slot inventory.
+- **Native Releases & Progressive Rollouts**:
+  - `POST /v1/releases`, `GET /v1/releases`, `GET /v1/releases/{release_id}`
+    persist immutable, SHA-256 validated `ReleaseManifest` bundles.
+  - `POST /v1/rollouts`, `GET /v1/rollouts[?pool=...]`, `GET /v1/rollouts/{id}`,
+    and `POST /v1/rollouts/{id}/promote|pause|resume|rollback` execute the strict
+    multi-plane DAG (`schema_expand -> control_plane -> edge_plane -> canary_worker -> worker_waves -> finalize`),
+    automatically selecting Track A (`in_place_reattach`) vs Track B
+    (`surge_and_drain`), gating Canary exit on multi-compat Golden Snapshot re-bake
+    (`golden_snapshots_by_compat`), and auto-rolling back in `<10s` on cohort SLO
+    guardrail breaches (`max_start_restore_error_bps`, `max_unexpected_restarts`).
+
+## Built-In `virtio-net`/TAP Networking & Native L3 CIDR Firewalling
+
+By default, cloud `FirecrackerRuntime` microVMs run in **air-gapped zero-NIC
+mode** (`network.mode = "airgapped"`, empty `network.rules`), routing HTTP/HTTPS
+egress exclusively through `mabox-proxy` over `virtio-vsock`.
+
+For workloads that require raw TCP/UDP protocols (`git` over SSH, database
+drivers, custom runtimes) or explicit L3 CIDR rules (`network.rules`):
+
+- Enable built-in host TAP + `nftables` networking on Linux workers via
+  `MABOX_TAP_NETWORKING=true` (optional overrides: `MABOX_TAP_SUBNET` default
+  `172.16.0.0/16`, `MABOX_TAP_DNS` default `1.1.1.1,8.8.8.8`,
+  `MABOX_TAP_UPSTREAM_IFACE`, `MABOX_TAP_MTU` default `1500`, `MABOX_TAP_NAT`
+  default `true`, `MABOX_TAP_RX_RATE_MIB_S`, `MABOX_TAP_TX_RATE_MIB_S`).
+- Each TAP-enabled sandbox receives a disjoint `/30` point-to-point subnet,
+  deterministic locally-administered MAC, Firecracker `PUT /network-interfaces/eth0`
+  (with optional token-bucket rate limiters), guest PID 1 `mabox.net=...`
+  autoconfiguration (`eth0`, default route, `/etc/resolv.conf`), and an atomic
+  per-sandbox `nftables` table (`mbx_fw_<slot>`) enforcing:
+  - source-IP anti-spoofing (`ip saddr != <guest_ip> drop`),
+  - host input isolation (`iifname "<tap>" drop`),
+  - anti-SSRF & sibling-sandbox private/metadata IP blocking (RFC1918,
+    `169.254.0.0/16` cloud IMDS, loopback, CGNAT, multicast, IPv6 ULA/link-local)
+    whenever `allow_private_ips == false` (default),
+  - ordered L3 CIDR/protocol/port `Allow`/`Deny` rules for both `Egress` and
+    `Ingress`, plus default verdicts and NAT masquerade.
+- L7 `mabox-proxy` TLS MITM secret injection (`policy.secrets`, `allowed_hosts`,
+  `blocked_hosts`) runs concurrently alongside `virtio-net`/TAP whenever
+  configured, keeping real credentials strictly in host memory.
+- Air-gapped sandboxes (`mode = "airgapped"`, empty `rules`) continue to attach
+  zero guest NICs even when `MABOX_TAP_NETWORKING=true` is enabled on the node.
+
 
 
 

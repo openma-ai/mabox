@@ -1,5 +1,9 @@
 profile: singleNode
 
+# Immutable release identifier advertised across control, edge, and node planes
+# (ADR-012). Defaults to Chart.AppVersion when left empty.
+releaseId: ""
+
 # Optional JSON array of custom RuntimeProfile overlays injected as
 # MABOX_PROFILES_JSON into both control and node pods (merged onto built-ins:
 # default, micro-tool, coding-agent, browser-agent, data-sandbox).
@@ -18,6 +22,10 @@ serviceAccount:
 control:
   enabled: true
   replicas: 1
+  terminationGracePeriodSeconds: 45
+  drainPreStopMs: 5000
+  drainTimeoutMs: 25000
+  autoMigrate: true
   autoscaling:
     # Opt-in HPA for the stateless lock-free mabox-control-server. Requires
     # control.resources.requests.cpu (set by default below) and PostgreSQL
@@ -66,6 +74,17 @@ control:
 
 node:
   enabled: true
+  # ADR-012: OnDelete prevents Kubernetes from SIGKILLing live microVMs during
+  # helm upgrade. Native k8s-rollout-sync cordons/drains and deletes only empty
+  # Drained Pods (Track B) or triggers in-Pod mabox-node-supervisor (Track A).
+  updateStrategy:
+    type: OnDelete
+  cpuTemplate: "C3"
+  reattachEnabled: true
+  runtimeSlotsDir: /opt/mabox/slots
+  streamDrainTimeoutSecs: 300
+  supervisor:
+    enabled: false
   # Cloud profiles set this to true. A cloud worker refuses the local storage
   # backend so a missing remote artifact configuration cannot silently degrade
   # durability.
@@ -124,7 +143,7 @@ node:
     timeoutMs: 1000
   privileged: true
   allowPrivilegeEscalation: true
-  terminationGracePeriodSeconds: 60
+  terminationGracePeriodSeconds: 120
   # Optional Spot/Preemptible node preset. When enabled, adds standard GKE Spot
   # and AWS Spot/Karpenter tolerations and preferred nodeAffinity on the node
   # DaemonSet.
@@ -267,6 +286,59 @@ networkPolicy:
 pdb:
   enabled: true
   minAvailable: 1
+
+# Optional Helm pre-install / pre-upgrade Job that runs
+# `mabox-control-server migrate --apply` under a PG session advisory lock.
+migrations:
+  enabled: false
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+# Optional Active-Active mabox-edge-proxy deployment (ADR-012 zero-drop stream drain).
+edge:
+  enabled: false
+  replicas: 2
+  pool: default
+  image:
+    repository: ghcr.io/mabox-project/mabox-edge-proxy
+    tag: 0.1.0
+    digest: ""
+    pullPolicy: IfNotPresent
+  command: ["mabox-edge-proxy"]
+  args: []
+  controlEndpoint: ""
+  httpPort: 8443
+  tunnelPort: 9443
+  terminationGracePeriodSeconds: 180
+  lbDrainDelaySecs: 10
+  drainTimeoutSecs: 120
+  service:
+    type: ClusterIP
+    annotations: {}
+  pdb:
+    enabled: true
+    minAvailable: 1
+  env: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+  podAnnotations: {}
+  podSecurityContext: {}
+  securityContext: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 localStorage:
   enabled: true

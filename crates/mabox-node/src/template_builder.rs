@@ -109,6 +109,7 @@ pub fn build_isolated_build_policy(
         allowed_hosts: spec.build_network_allowed_hosts.clone(),
         blocked_hosts: Vec::new(),
         allow_private_ips: false,
+        ..NetworkPolicy::default()
     };
     SandboxPolicy {
         profile: None,

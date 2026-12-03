@@ -205,6 +205,12 @@ impl ControlTransport for DirectControlTransport {
                 pool: request.pool,
                 active_ingress_sandboxes: request.active_ingress_sandboxes,
                 cached_artifacts: request.cached_artifacts,
+                release_id: request.release_id,
+                agent_version: request.agent_version,
+                supported_compat_classes: request.supported_compat_classes,
+                reattach_capable: request.reattach_capable,
+                reattach_mode: request.reattach_mode,
+                reattached_sandboxes: request.reattached_sandboxes,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -273,6 +279,17 @@ impl ControlTransport for DirectControlTransport {
     async fn post_volume_event(&self, event: VolumeSyncEvent) -> Result<(), String> {
         self.server
             .apply_volume_event_typed(&event)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn post_emergency_checkpoint(
+        &self,
+        report: mabox_control::EmergencyCheckpointReport,
+    ) -> Result<(), String> {
+        self.server
+            .apply_emergency_checkpoint_typed(&report)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -438,6 +455,12 @@ pub async fn start_dev_server(
         preemption_checker: None,
         ingress_registry: None,
         on_edge_tunnel_addrs: None,
+        release_id: env!("CARGO_PKG_VERSION").to_owned(),
+        agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+        supported_compat_classes: Vec::new(),
+        reattach_capable: false,
+        initial_reattached_sandboxes: Vec::new(),
+        handover_flag: None,
     };
     let (advertised_cpu, advertised_memory_mib) =
         compute_worker_advertised_capacity(&worker_config, detect_local_host_memory_info());

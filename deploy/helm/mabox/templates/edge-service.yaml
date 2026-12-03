@@ -1,0 +1,27 @@
+{{- if .Values.edge.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "mabox.edgeName" . }}
+  labels:
+    {{- include "mabox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: edge
+  {{- with .Values.edge.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.edge.service.type | default "ClusterIP" }}
+  selector:
+    {{- include "mabox.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: edge
+  ports:
+    - name: http
+      port: {{ .Values.edge.httpPort | default 8443 }}
+      targetPort: http
+      protocol: TCP
+    - name: tunnel
+      port: {{ .Values.edge.tunnelPort | default 9443 }}
+      targetPort: tunnel
+      protocol: TCP
+{{- end }}

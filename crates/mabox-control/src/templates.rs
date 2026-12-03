@@ -284,6 +284,11 @@ pub struct TemplateRecord {
     /// Optional Golden Snapshot reference for sub-50ms clone launches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub golden_snapshot: Option<GoldenSnapshotRef>,
+    /// Multi-compatibility Golden Snapshots keyed by `compat_class_id` (ADR-012)
+    /// so `v_old` and `v_new` worker cohorts both achieve sub-50ms clone boots
+    /// simultaneously during progressive releases without invalidating `v_old`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub golden_snapshots_by_compat: BTreeMap<String, GoldenSnapshotRef>,
     /// Guest init binary path inside rootfs (e.g. `"/sbin/mabox-init"` for OCI-built images).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_path: Option<String>,
@@ -319,6 +324,19 @@ impl TemplateRecord {
             .as_deref()
             .filter(|d| !d.is_empty())
             .map(|d| format!("cas://{d}"))
+    }
+
+    /// Resolves the best Golden Snapshot matching `compat_class_id`, falling
+    /// back to the legacy `golden_snapshot` when `compat_class_id` is omitted.
+    #[must_use]
+    pub fn golden_snapshot_for_compat(
+        &self,
+        compat_class_id: Option<&str>,
+    ) -> Option<&GoldenSnapshotRef> {
+        if let Some(cid) = compat_class_id.filter(|s| !s.is_empty()) {
+            return self.golden_snapshots_by_compat.get(cid);
+        }
+        self.golden_snapshot.as_ref()
     }
 
     /// Computes merged default environment variables (OCI image `Env` overlaid
@@ -373,6 +391,8 @@ pub struct TemplateBuildEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub golden_snapshot: Option<GoldenSnapshotRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat_class_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oci_metadata: Option<TemplateOciMetadata>,
@@ -424,6 +444,11 @@ pub fn apply_template_build_event(record: &mut TemplateRecord, event: &TemplateB
     }
     if let Some(golden) = &event.golden_snapshot {
         record.golden_snapshot = Some(golden.clone());
+        if let Some(compat) = event.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
+            record
+                .golden_snapshots_by_compat
+                .insert(compat.to_owned(), golden.clone());
+        }
     }
     if let Some(init_path) = &event.init_path {
         record.init_path = Some(init_path.clone());

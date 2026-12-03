@@ -338,6 +338,12 @@ impl ControlTransport for HttpControlTransport {
             preempting: request.preempting,
             active_ingress_sandboxes: request.active_ingress_sandboxes,
             cached_artifacts: request.cached_artifacts,
+            release_id: request.release_id,
+            agent_version: request.agent_version,
+            supported_compat_classes: request.supported_compat_classes,
+            reattach_capable: request.reattach_capable,
+            reattach_mode: request.reattach_mode,
+            reattached_sandboxes: request.reattached_sandboxes,
         };
         let mut guard = self.poll_client.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -418,6 +424,18 @@ impl ControlTransport for HttpControlTransport {
             registration_token: self.registration_token.clone(),
         };
         self.post_event_json("/v1/volumes/event", body).await
+    }
+
+    async fn post_emergency_checkpoint(
+        &self,
+        report: mabox_control::EmergencyCheckpointReport,
+    ) -> Result<(), String> {
+        let body = EmergencyCheckpointRequest {
+            report,
+            registration_token: self.registration_token.clone(),
+        };
+        self.post_event_json("/v1/node/emergency-checkpoint", body)
+            .await
     }
 }
 
@@ -771,6 +789,66 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
 
+    let release_id = env::var("MABOX_RELEASE_ID")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let supported_compat_classes = env::var_os("MABOX_RUNTIME_SLOTS_DIR")
+        .map(PathBuf::from)
+        .and_then(|dir| {
+            mabox_storage::RuntimeSlotRegistry::open(
+                dir,
+                mabox_storage::DEFAULT_RETAINED_RUNTIME_SLOTS,
+            )
+            .ok()
+        })
+        .map_or_default(|reg| reg.supported_compat_classes());
+    let reattach_capable = env::var("MABOX_REATTACH_ENABLED")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let state_dir_for_reattach = env::var_os("MABOX_STATE_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from("/var/lib/mabox/state"), PathBuf::from);
+    let mut initial_reattached_sandboxes = Vec::new();
+    if reattach_capable {
+        let verified = mabox_vm_shim::discover_verified_shims(&state_dir_for_reattach);
+        for item in verified {
+            let observed = match item.descriptor.state {
+                mabox_vm_shim::ShimSandboxState::Running => {
+                    mabox_control::SandboxStateWire::Running
+                }
+                mabox_vm_shim::ShimSandboxState::Paused => mabox_control::SandboxStateWire::Paused,
+                mabox_vm_shim::ShimSandboxState::Stopped => continue,
+            };
+            if observed == mabox_control::SandboxStateWire::Running {
+                ingress_registry.register(
+                    item.descriptor.sandbox_id.clone(),
+                    mabox_proxy::ingress_tunnel::SandboxIngressTarget::firecracker_vsock(
+                        item.descriptor.vsock_uds_path.clone(),
+                    ),
+                );
+            }
+            initial_reattached_sandboxes.push(mabox_control::ReattachedSandbox {
+                tenant: item.descriptor.tenant,
+                sandbox: item.descriptor.sandbox_id,
+                generation: item.descriptor.generation,
+                fence_token: item.descriptor.fence_token,
+                observed,
+            });
+        }
+        if !initial_reattached_sandboxes.is_empty() {
+            eprintln!(
+                "mabox-node-agent verified {} live shim(s) for zero-pause Track A reattach",
+                initial_reattached_sandboxes.len()
+            );
+        }
+    }
+    let handover_flag = Arc::new(AtomicBool::new(false));
+    let stream_drain_timeout = env::var("MABOX_AGENT_STREAM_DRAIN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .map_or(Duration::from_secs(300), Duration::from_secs);
     let worker_config = ShardedWorkerConfig {
         node_id,
         pool: node_pool,
@@ -794,6 +872,12 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         preemption_checker: Some(preemption_checker),
         ingress_registry: Some(ingress_registry),
         on_edge_tunnel_addrs: Some(on_edge_tunnel_addrs),
+        release_id,
+        agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+        supported_compat_classes,
+        reattach_capable,
+        initial_reattached_sandboxes,
+        handover_flag: Some(Arc::clone(&handover_flag)),
     };
 
     install_shutdown_signal_handler();
@@ -801,13 +885,29 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let handover_watcher_flag = Arc::clone(&handover_flag);
     let report = rt.block_on(async move {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(is_shutting_down());
         let watcher = tokio::spawn(async move {
+            #[cfg(unix)]
+            let mut sigusr2 =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2()).ok();
             loop {
                 if is_shutting_down() {
                     let _ = shutdown_tx.send(true);
                     break;
+                }
+                #[cfg(unix)]
+                if let Some(sig) = sigusr2.as_mut() {
+                    tokio::select! {
+                        Some(()) = sig.recv() => {
+                            handover_watcher_flag.store(true, Ordering::Release);
+                            let _ = shutdown_tx.send(true);
+                            break;
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                    continue;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -817,7 +917,14 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         report
     });
     if let Ok(mut pool) = tunnel_pool.lock() {
-        pool.shutdown();
+        if handover_flag.load(Ordering::Acquire) {
+            let drained = pool.drain_and_shutdown(stream_drain_timeout);
+            eprintln!(
+                "mabox-node-agent Track A side-by-side stream drain completed drained_all={drained}"
+            );
+        } else {
+            pool.shutdown();
+        }
     }
     eprintln!(
         "mabox-node-agent shutdown drain completed checkpointed={} destroyed={} failed={}",
@@ -1174,6 +1281,26 @@ struct NodePollRequest {
     active_ingress_sandboxes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cached_artifacts: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    release_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    agent_version: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    supported_compat_classes: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reattach_capable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reattach_mode: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reattached_sandboxes: Vec<mabox_control::ReattachedSandbox>,
+}
+
+#[derive(Serialize)]
+struct EmergencyCheckpointRequest {
+    #[serde(flatten)]
+    report: mabox_control::EmergencyCheckpointReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_token: Option<String>,
 }
 
 fn parse_edge_tunnel_addrs(addrs_csv: Option<&str>, single_addr: Option<&str>) -> Vec<String> {
@@ -2051,6 +2178,8 @@ fn runtime_config(
     );
     config.profiles = ProfileCatalog::from_env()?;
     config.storage_config = mabox_node::layer_store_config_from_env();
+    config.tap_network = mabox_node::TapNetworkConfig::from_env()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     config.balloon = parse_balloon_config(
         env::var("MABOX_BALLOON_MIB").ok().as_deref(),
         env::var("MABOX_FREE_PAGE_REPORTING").ok().as_deref(),
@@ -2063,6 +2192,19 @@ fn runtime_config(
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0)
         .map_or(config.lazy_memory_timeout, Duration::from_millis);
+    if let Ok(raw_template) = env::var("MABOX_CPU_TEMPLATE")
+        && !raw_template.trim().is_empty()
+    {
+        config.cpu_template = mabox_node::FirecrackerCpuTemplate::parse(&raw_template);
+    }
+    if let Some(path) = env::var_os("MABOX_CPU_CONFIG_FILE").filter(|v| !v.is_empty()) {
+        let raw = std::fs::read_to_string(&path)?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+        config.cpu_config_json = Some(parsed.to_string());
+    }
+    config.runtime_slots_dir = env::var_os("MABOX_RUNTIME_SLOTS_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
     Ok(config)
 }
 
@@ -2618,7 +2760,7 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_help() {
     println!(
-        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  probe                Report Firecracker and local container capabilities as JSON\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_RUNTIME (default firecracker; local non-cloud serve-control also accepts auto, container, in-memory)\n  MABOX_CONTAINER_ENGINE (optional docker or podman executable for container runtime)\n  MABOX_LOCAL_DEFAULT_IMAGE (default alpine:3.20 when mapping /rootfs.ext4 in container runtime)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_HOT_CACHE_MIB (node-local hot CAS cache capacity in MiB, default 512)\n  MABOX_WARM_CACHE_MIB (node-local warm CAS cache capacity in MiB, default 8192)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_REMOTE_PREFETCH_CHUNKS (adjacent chunks coalesced per cold-node Range-GET miss, default 2)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)\n  MABOX_TLS_CERT_FILE / MABOX_TLS_KEY_FILE / MABOX_TLS_CLIENT_CA_FILE (native rustls TLS/mTLS for serve-tcp)\n  MABOX_TLS_CA_FILE / MABOX_TLS_CLIENT_CERT_FILE / MABOX_TLS_CLIENT_KEY_FILE (native rustls TLS/mTLS client for serve-control)"
+        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  probe                Report Firecracker and local container capabilities as JSON\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_RUNTIME (default firecracker; local non-cloud serve-control also accepts auto, container, in-memory)\n  MABOX_CONTAINER_ENGINE (optional docker or podman executable for container runtime)\n  MABOX_LOCAL_DEFAULT_IMAGE (default alpine:3.20 when mapping /rootfs.ext4 in container runtime)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_HOT_CACHE_MIB (node-local hot CAS cache capacity in MiB, default 512)\n  MABOX_WARM_CACHE_MIB (node-local warm CAS cache capacity in MiB, default 8192)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_REMOTE_PREFETCH_CHUNKS (adjacent chunks coalesced per cold-node Range-GET miss, default 2)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)\n  MABOX_TLS_CERT_FILE / MABOX_TLS_KEY_FILE / MABOX_TLS_CLIENT_CA_FILE (native rustls TLS/mTLS for serve-tcp)\n  MABOX_TLS_CA_FILE / MABOX_TLS_CLIENT_CERT_FILE / MABOX_TLS_CLIENT_KEY_FILE (native rustls TLS/mTLS client for serve-control)\n  MABOX_TAP_NETWORKING (enable built-in virtio-net/TAP + nftables L3 CIDR firewalling when true; default false/air-gapped)\n  MABOX_TAP_SUBNET / MABOX_TAP_DNS / MABOX_TAP_UPSTREAM_IFACE / MABOX_TAP_MTU / MABOX_TAP_NAT / MABOX_TAP_RX_RATE_MIB_S / MABOX_TAP_TX_RATE_MIB_S"
     );
 }
 
@@ -2982,6 +3124,12 @@ MemAvailable:   12000000 kB
             preempting: false,
             active_ingress_sandboxes: Vec::new(),
             cached_artifacts: Vec::new(),
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            reattach_mode: None,
+            reattached_sandboxes: Vec::new(),
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
@@ -3209,6 +3357,12 @@ MemAvailable:   12000000 kB
             preempting: false,
             active_ingress_sandboxes: vec!["sb-vnc".to_owned()],
             cached_artifacts: vec!["cp:tmpl-py-v1/golden-v1".to_owned()],
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            reattach_mode: None,
+            reattached_sandboxes: Vec::new(),
         };
         let encoded = serde_json::to_value(&req).expect("serialize poll");
         assert_eq!(encoded["pool"], "gcp-us");

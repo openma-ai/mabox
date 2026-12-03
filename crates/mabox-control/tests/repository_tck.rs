@@ -16,12 +16,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
     CheckpointDeleteEvent, CheckpointRef, CheckpointStatus, ControlError, ControlRepository,
-    ControlStoreRepository, CreateRequest, DesiredState, ExecRequest, FileStore, GoldenSnapshotRef,
-    IdempotencyKey, LsmStore, MemoryStore, MountKind, MountSpec, NetworkAction, NetworkPolicy,
-    NodeCommandKind, NodeEvent, NodeExecResult, NodeId, OperationKind, OperationPhase, Role,
-    SandboxKey, SandboxPolicy, SandboxStateWire, SqliteStore, TemplateBuildEvent,
-    TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus, VolumeAttachment,
-    VolumeRecord, VolumeStatus, VolumeSyncEvent, generate_api_key,
+    ControlStoreRepository, CreateRequest, DesiredState, DisruptionPolicy,
+    EmergencyCheckpointReport, ExecRequest, FileStore, GoldenSnapshotRef, IdempotencyKey, LsmStore,
+    MemoryStore, MountKind, MountSpec, NetworkAction, NetworkPolicy, NodeCommandKind, NodeEvent,
+    NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeLifecycleState, OperationKind,
+    OperationPhase, ReattachedSandbox, RebalanceConfig, RebalanceReason, ReleaseArtifacts,
+    ReleaseCompatSpec, ReleaseImages, ReleaseManifest, Role, RolloutPhase, RolloutStatus,
+    RolloutStrategy, SandboxKey, SandboxPolicy, SandboxStateWire, SchedulerStrategy, SloGuardrails,
+    SqliteStore, StartRolloutRequest, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord,
+    TemplateSpec, TemplateStatus, VerifiedArtifactRef, VolumeAttachment, VolumeRecord,
+    VolumeStatus, VolumeSyncEvent, generate_api_key, pause_rollout, promote_rollout,
+    resume_rollout, start_rollout,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde_json::json;
@@ -470,6 +475,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         resolved_oci_digest: None,
         rootfs_digest: None,
         golden_snapshot: None,
+        golden_snapshots_by_compat: BTreeMap::new(),
         init_path: None,
         oci_metadata: TemplateOciMetadata::default(),
         cache_key: None,
@@ -533,6 +539,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 source_sandbox: "tmpl-build-py-tck".to_owned(),
                 checkpoint_id: "tmpl-py-tck-v1".to_owned(),
             }),
+            compat_class_id: Some("compat-fc110-c3-v1".to_owned()),
             init_path: Some("/sbin/mabox-init".to_owned()),
             oci_metadata: Some(TemplateOciMetadata {
                 env: oci_env,
@@ -1217,6 +1224,832 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
     assert!(
         key_audits.iter().any(|e| e.action == "api_key.revoked"),
         "[{backend}] revoke_api_key must append api_key.revoked audit event"
+    );
+
+    // 12. Native Node Lifecycle FSM, compatibility-class scheduling, coordinated
+    // drain respecting DisruptionPolicy + deadline, and fenced emergency checkpoints (ADR-012).
+    let drain_src = NodeId::new("node-drain-src").expect("drain src");
+    let drain_dst = NodeId::new("node-drain-dst").expect("drain dst");
+    let compat_v1 = "compat-fc110-c3-v1".to_owned();
+    let compat_v2 = "compat-fc111-c3-v2".to_owned();
+
+    repo.heartbeat_with_metrics(
+        &drain_src,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 8,
+            capacity_memory_mib: 16_384,
+            physical_cpu: 8,
+            physical_memory_mib: 16_384,
+            host_memory_used_pct: 20,
+            preempting: false,
+            pool: "release-pool".to_owned(),
+            active_ingress_sandboxes: vec!["sb-drain-live".to_owned()],
+            cached_artifacts: Vec::new(),
+            release_id: "rel-v1".to_owned(),
+            agent_version: "0.1.0-v1".to_owned(),
+            supported_compat_classes: vec![compat_v1.clone()],
+            reattach_capable: true,
+        },
+        10_000,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("[{backend}] hb drain_src: {e}"));
+
+    repo.heartbeat_with_metrics(
+        &drain_dst,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 8,
+            capacity_memory_mib: 16_384,
+            physical_cpu: 8,
+            physical_memory_mib: 16_384,
+            host_memory_used_pct: 10,
+            preempting: false,
+            pool: "release-pool".to_owned(),
+            active_ingress_sandboxes: Vec::new(),
+            cached_artifacts: Vec::new(),
+            release_id: "rel-v2".to_owned(),
+            agent_version: "0.1.0-v2".to_owned(),
+            supported_compat_classes: vec![compat_v1.clone(), compat_v2.clone()],
+            reattach_capable: true,
+        },
+        10_000,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("[{backend}] hb drain_dst: {e}"));
+
+    // Compatibility-class scheduler picks only nodes supporting compat_v2 (drain_dst),
+    // and fails closed (None) for an unsupported compatibility class.
+    let state_compat = repo.load_state().await.expect("load state compat");
+    let picked_v2 = state_compat
+        .select_node_for_spec_with_strategy_in_pool_and_compat(
+            1,
+            256,
+            10_000,
+            60_000,
+            SchedulerStrategy::LeastLoaded,
+            Some("release-pool"),
+            Some(&compat_v2),
+        )
+        .expect("v2 compat node must be selected");
+    assert_eq!(
+        picked_v2.id.as_str(),
+        drain_dst.as_str(),
+        "[{backend}] must schedule compat_v2 onto drain_dst"
+    );
+    assert!(
+        state_compat
+            .select_node_for_spec_with_strategy_in_pool_and_compat(
+                1,
+                256,
+                10_000,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                Some("release-pool"),
+                Some("compat-nonexistent"),
+            )
+            .is_none(),
+        "[{backend}] unsupported compat class must fail closed"
+    );
+
+    // Cordon drain_src -> unschedulable; Uncordon -> Active again.
+    let cordoned = repo
+        .set_node_lifecycle_state(
+            &drain_src,
+            NodeLifecycleState::Cordoned,
+            Some("upgrade-prep".to_owned()),
+            None,
+            10_050,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] cordon drain_src: {e}"));
+    assert_eq!(cordoned.lifecycle_state, NodeLifecycleState::Cordoned);
+    assert!(!cordoned.schedulable);
+    assert_eq!(cordoned.release_id, "rel-v1");
+    assert!(cordoned.reattach_capable);
+
+    let uncordoned = repo
+        .set_node_lifecycle_state(&drain_src, NodeLifecycleState::Active, None, None, 10_060)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] uncordon drain_src: {e}"));
+    assert_eq!(uncordoned.lifecycle_state, NodeLifecycleState::Active);
+    assert!(uncordoned.schedulable);
+
+    // Place 2 running sandboxes on drain_src:
+    //  - sb-drain-idle (MigrateWhenIdle, no active ingress)
+    //  - sb-drain-live (MigrateWhenIdle, HAS active ingress -> deferred until deadline!)
+    let sb_drain_idle = key("tenant-tck", "sb-drain-idle");
+    let sb_drain_live = key("tenant-tck", "sb-drain-live");
+    for (sb_key, idem_prefix) in [
+        (&sb_drain_idle, "tck-drain-idle"),
+        (&sb_drain_live, "tck-drain-live"),
+    ] {
+        let mut policy = SandboxPolicy {
+            pool: "release-pool".to_owned(),
+            disruption: DisruptionPolicy::MigrateWhenIdle,
+            required_compat_class: Some(compat_v1.clone()),
+            ..SandboxPolicy::default()
+        };
+        policy.ensure_secret_placeholders();
+        let created = repo
+            .create_with_policy(
+                &CreateRequest {
+                    key: sb_key.clone(),
+                    spec: sample_spec(None, None),
+                    idempotency_key: idem(&format!("{idem_prefix}-create")),
+                    now_unix_ms: 10_100,
+                },
+                &policy,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("[{backend}] create {idem_prefix}: {e}"));
+        let assigned = repo
+            .assign_node(
+                sb_key,
+                &drain_src,
+                created.sandbox.revision,
+                &idem(&format!("{idem_prefix}-assign")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("[{backend}] assign {idem_prefix}: {e}"));
+        let _ = repo
+            .apply_node_event(
+                sb_key,
+                &NodeEvent {
+                    operation_id: assigned.operation_id,
+                    sandbox: sb_key.sandbox.as_str().to_owned(),
+                    observed: SandboxStateWire::Running,
+                    generation: assigned.generation,
+                    fence_token: assigned.fence_token,
+                    checkpoint: None,
+                    error: None,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("[{backend}] running {idem_prefix}: {e}"));
+    }
+
+    // Mark drain_src Draining with deadline = 20_000.
+    let draining = repo
+        .set_node_lifecycle_state(
+            &drain_src,
+            NodeLifecycleState::Draining,
+            Some("rollout-rel-v2".to_owned()),
+            Some(20_000),
+            10_200,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] drain drain_src: {e}"));
+    assert_eq!(draining.lifecycle_state, NodeLifecycleState::Draining);
+    assert_eq!(draining.drain_deadline_unix_ms, Some(20_000));
+
+    // Before deadline (t = 11_000): ONLY idle sandbox is planned; live ingress sandbox is spared!
+    let state_before_deadline = repo.load_state().await.expect("state before deadline");
+    let plans_before = state_before_deadline.plan_rebalance(&RebalanceConfig {
+        now_unix_ms: 11_000,
+        max_migrations: 8,
+        ..RebalanceConfig::default()
+    });
+    assert_eq!(
+        plans_before.len(),
+        1,
+        "[{backend}] before drain deadline, only idle sandbox should be planned"
+    );
+    assert_eq!(plans_before[0].migration.sandbox, "sb-drain-idle");
+    assert_eq!(plans_before[0].migration.target_node, drain_dst.as_str());
+    assert_eq!(plans_before[0].reason, RebalanceReason::Draining);
+
+    // Past deadline (t = 25_000): both idle AND active-ingress sandboxes are planned!
+    let plans_after = state_before_deadline.plan_rebalance(&RebalanceConfig {
+        now_unix_ms: 25_000,
+        max_migrations: 8,
+        ..RebalanceConfig::default()
+    });
+    assert_eq!(
+        plans_after.len(),
+        2,
+        "[{backend}] past drain deadline, active-ingress MigrateWhenIdle sandbox must also migrate"
+    );
+
+    // Emergency preemption checkpoint: stale fence fails closed, valid fence commits!
+    let live_before = repo
+        .get_public_sandbox(&sb_drain_live)
+        .await
+        .expect("get live");
+    let stale_err = repo
+        .apply_emergency_checkpoint(&EmergencyCheckpointReport {
+            tenant: "tenant-tck".to_owned(),
+            sandbox: "sb-drain-live".to_owned(),
+            node_id: drain_src.as_str().to_owned(),
+            generation: live_before.runtime_generation,
+            fence_token: live_before.fence_token.saturating_add(99),
+            checkpoint: CheckpointRef {
+                source_sandbox: "sb-drain-live".to_owned(),
+                checkpoint_id: "emergency-stale".to_owned(),
+            },
+            compat_class_id: Some(compat_v1.clone()),
+            at_unix_ms: 11_500,
+        })
+        .await;
+    assert!(
+        matches!(stale_err, Err(ControlError::StaleFence { .. })),
+        "[{backend}] emergency checkpoint with stale fence must fail closed, got {stale_err:?}"
+    );
+
+    let emergency_committed = repo
+        .apply_emergency_checkpoint(&EmergencyCheckpointReport {
+            tenant: "tenant-tck".to_owned(),
+            sandbox: "sb-drain-live".to_owned(),
+            node_id: drain_src.as_str().to_owned(),
+            generation: live_before.runtime_generation,
+            fence_token: live_before.fence_token,
+            checkpoint: CheckpointRef {
+                source_sandbox: "sb-drain-live".to_owned(),
+                checkpoint_id: "emergency-11600".to_owned(),
+            },
+            compat_class_id: Some(compat_v1.clone()),
+            at_unix_ms: 11_600,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] apply_emergency_checkpoint: {e}"));
+    assert_eq!(emergency_committed.desired, DesiredState::Paused);
+    assert_eq!(emergency_committed.observed, SandboxState::Paused);
+    assert_eq!(emergency_committed.assigned_node, None);
+    assert_eq!(
+        emergency_committed
+            .checkpoint
+            .as_ref()
+            .map(|c| c.checkpoint_id.as_str()),
+        Some("emergency-11600")
+    );
+    let saved_emergency_cp = repo
+        .get_checkpoint("tenant-tck", "sb-drain-live", "emergency-11600")
+        .await
+        .expect("get emergency cp")
+        .expect("emergency checkpoint must be cataloged");
+    assert_eq!(
+        saved_emergency_cp.compat_class_id.as_deref(),
+        Some(compat_v1.as_str())
+    );
+
+    // Also evacuate sb_drain_idle via emergency checkpoint, then verify Draining -> Drained transition!
+    let idle_before = repo
+        .get_public_sandbox(&sb_drain_idle)
+        .await
+        .expect("get idle");
+    let _ = repo
+        .apply_emergency_checkpoint(&EmergencyCheckpointReport {
+            tenant: "tenant-tck".to_owned(),
+            sandbox: "sb-drain-idle".to_owned(),
+            node_id: drain_src.as_str().to_owned(),
+            generation: idle_before.runtime_generation,
+            fence_token: idle_before.fence_token,
+            checkpoint: CheckpointRef {
+                source_sandbox: "sb-drain-idle".to_owned(),
+                checkpoint_id: "emergency-11700".to_owned(),
+            },
+            compat_class_id: Some(compat_v1),
+            at_unix_ms: 11_700,
+        })
+        .await
+        .expect("emergency checkpoint idle");
+
+    let drained = repo
+        .set_node_lifecycle_state(
+            &drain_src,
+            NodeLifecycleState::Draining,
+            Some("rollout-rel-v2".to_owned()),
+            Some(20_000),
+            11_800,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] auto-drained drain_src: {e}"));
+    assert_eq!(
+        drained.lifecycle_state,
+        NodeLifecycleState::Drained,
+        "[{backend}] Draining node with 0 active sandboxes must transition to Drained"
+    );
+
+    // 12. Track A selective reattach reconciliation (ADR-012): preserves verified
+    // surviving sandboxes with zero generation bump while failing closed unverified ones!
+    let reattach_node = NodeId::new("node-track-a-reattach").expect("reattach node");
+    repo.heartbeat_with_metrics(
+        &reattach_node,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 8,
+            capacity_memory_mib: 16_384,
+            physical_cpu: 8,
+            physical_memory_mib: 16_384,
+            host_memory_used_pct: 15,
+            preempting: false,
+            pool: "release-pool".to_owned(),
+            release_id: "rel-v1".to_owned(),
+            reattach_capable: true,
+            ..NodeHeartbeatMetrics::default()
+        },
+        12_000,
+    )
+    .await
+    .expect("hb reattach node");
+
+    let sb_survive = key("tenant-tck", "sb-reattach-survive");
+    let sb_crashed = key("tenant-tck", "sb-reattach-crashed");
+    for (sb_key, prefix) in [
+        (&sb_survive, "tck-ra-survive"),
+        (&sb_crashed, "tck-ra-crashed"),
+    ] {
+        let created = repo
+            .create_with_policy(
+                &CreateRequest {
+                    key: sb_key.clone(),
+                    spec: sample_spec(None, None),
+                    idempotency_key: idem(&format!("{prefix}-create")),
+                    now_unix_ms: 12_100,
+                },
+                &SandboxPolicy {
+                    pool: "release-pool".to_owned(),
+                    ..SandboxPolicy::default()
+                },
+            )
+            .await
+            .expect("create reattach sb");
+        let assigned = repo
+            .assign_node(
+                sb_key,
+                &reattach_node,
+                created.sandbox.revision,
+                &idem(&format!("{prefix}-assign")),
+            )
+            .await
+            .expect("assign reattach sb");
+        let _ = repo
+            .apply_node_event(
+                sb_key,
+                &NodeEvent {
+                    operation_id: assigned.operation_id,
+                    sandbox: sb_key.sandbox.as_str().to_owned(),
+                    observed: SandboxStateWire::Running,
+                    generation: assigned.generation,
+                    fence_token: assigned.fence_token,
+                    checkpoint: None,
+                    error: None,
+                },
+            )
+            .await
+            .expect("running reattach sb");
+    }
+
+    let survive_before = repo
+        .get_public_sandbox(&sb_survive)
+        .await
+        .expect("get survive before");
+    let reattach_report = repo
+        .reconcile_node_reattach(
+            &reattach_node,
+            &[ReattachedSandbox {
+                tenant: "tenant-tck".to_owned(),
+                sandbox: "sb-reattach-survive".to_owned(),
+                generation: survive_before.runtime_generation,
+                fence_token: survive_before.fence_token,
+                observed: SandboxStateWire::Running,
+            }],
+            12_200,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] reconcile_node_reattach: {e}"));
+    assert_eq!(
+        reattach_report.preserved_count, 1,
+        "[{backend}] surviving verified shim must be preserved"
+    );
+    assert_eq!(
+        reattach_report.failed_closed_count, 1,
+        "[{backend}] unverified sandbox must fail closed"
+    );
+
+    let survive_after = repo
+        .get_public_sandbox(&sb_survive)
+        .await
+        .expect("get survive after");
+    assert_eq!(survive_after.observed, SandboxState::Running);
+    assert_eq!(
+        survive_after.runtime_generation, survive_before.runtime_generation,
+        "[{backend}] preserved sandbox must keep exact generation with 0 disruption"
+    );
+    assert_eq!(survive_after.fence_token, survive_before.fence_token);
+    assert_eq!(
+        survive_after.assigned_node.as_ref().map(NodeId::as_str),
+        Some(reattach_node.as_str())
+    );
+
+    let crashed_after = repo
+        .get_public_sandbox(&sb_crashed)
+        .await
+        .expect("get crashed after");
+    assert_eq!(
+        crashed_after.observed,
+        SandboxState::Failed,
+        "[{backend}] unverified sandbox must be Failed"
+    );
+    assert_eq!(crashed_after.assigned_node, None);
+
+    // 13. Native ReleaseManifest immutability, multi-compat Golden Snapshot re-bake
+    // gate, progressive multi-plane rollout, and SLO auto-rollback (ADR-012).
+    let sha_a = "a".repeat(64);
+    let sha_b = "b".repeat(64);
+    let rel_v1 = ReleaseManifest {
+        release_id: "2026.12.03-v1".to_owned(),
+        created_unix_ms: 13_000,
+        git_sha: "abc1111".to_owned(),
+        schema_version: 2,
+        min_protocol_version: 1,
+        max_protocol_version: 2,
+        artifacts: ReleaseArtifacts {
+            node_agent: Some(VerifiedArtifactRef {
+                url: "https://artifacts.example/v1/mabox-node-agent".to_owned(),
+                sha256: sha_a.clone(),
+            }),
+            firecracker: Some(VerifiedArtifactRef {
+                url: "https://artifacts.example/v1/firecracker".to_owned(),
+                sha256: sha_a.clone(),
+            }),
+            ..ReleaseArtifacts::default()
+        },
+        images: ReleaseImages::default(),
+        runtime_compat: ReleaseCompatSpec {
+            compat_class_id: "compat-fc110-v1".to_owned(),
+            arch: "x86_64".to_owned(),
+            hypervisor: "firecracker".to_owned(),
+            hypervisor_version: "1.10.0".to_owned(),
+            snapshot_abi_version: "1.10".to_owned(),
+            cpu_template: "C3".to_owned(),
+            kernel_digest: sha_a.clone(),
+            guest_protocol_version: 1,
+        },
+        notes: Some("baseline release".to_owned()),
+    };
+    let rel_v2 = ReleaseManifest {
+        release_id: "2026.12.03-v2".to_owned(),
+        created_unix_ms: 13_100,
+        git_sha: "def2222".to_owned(),
+        schema_version: 2,
+        min_protocol_version: 1,
+        max_protocol_version: 2,
+        artifacts: ReleaseArtifacts {
+            node_agent: Some(VerifiedArtifactRef {
+                url: "https://artifacts.example/v2/mabox-node-agent".to_owned(),
+                sha256: sha_b.clone(),
+            }),
+            firecracker: Some(VerifiedArtifactRef {
+                url: "https://artifacts.example/v2/firecracker".to_owned(),
+                sha256: sha_b.clone(),
+            }),
+            ..ReleaseArtifacts::default()
+        },
+        images: ReleaseImages::default(),
+        runtime_compat: ReleaseCompatSpec {
+            compat_class_id: "compat-fc111-v2".to_owned(),
+            arch: "x86_64".to_owned(),
+            hypervisor: "firecracker".to_owned(),
+            hypervisor_version: "1.11.0".to_owned(),
+            snapshot_abi_version: "1.11".to_owned(),
+            cpu_template: "C3".to_owned(),
+            kernel_digest: sha_b.clone(),
+            guest_protocol_version: 2,
+        },
+        notes: Some("firecracker 1.11 surge-and-drain release".to_owned()),
+    };
+
+    // Register idempotently and fail-closed on mutating an existing immutable release_id.
+    let saved_v1 = repo
+        .register_release(&rel_v1)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] register rel_v1: {e}"));
+    assert_eq!(saved_v1.release_id, "2026.12.03-v1");
+    assert_eq!(
+        repo.register_release(&rel_v1).await.expect("idempotent"),
+        rel_v1
+    );
+    let mut tampered_v1 = rel_v1.clone();
+    "evil999".clone_into(&mut tampered_v1.git_sha);
+    assert!(
+        repo.register_release(&tampered_v1).await.is_err(),
+        "[{backend}] mutating an existing immutable release_id must fail closed"
+    );
+    let _ = repo
+        .register_release(&rel_v2)
+        .await
+        .expect("register rel_v2");
+    assert_eq!(repo.list_releases().await.expect("list releases").len(), 2);
+
+    // Prepare rollout pool with 1 v1 node + 1 surged v2 canary node + 1 Ready template
+    // initially baked ONLY for v1 compat class.
+    let ro_old = NodeId::new("ro-pool-v1-a").expect("ro old");
+    let ro_new = NodeId::new("ro-pool-v2-canary").expect("ro new");
+    repo.heartbeat_with_metrics(
+        &ro_old,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 8,
+            capacity_memory_mib: 16_384,
+            physical_cpu: 8,
+            physical_memory_mib: 16_384,
+            pool: "rollout-pool".to_owned(),
+            release_id: "2026.12.03-v1".to_owned(),
+            supported_compat_classes: vec!["compat-fc110-v1".to_owned()],
+            reattach_capable: true,
+            ..NodeHeartbeatMetrics::default()
+        },
+        13_200,
+    )
+    .await
+    .expect("hb ro_old");
+    repo.heartbeat_with_metrics(
+        &ro_new,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 8,
+            capacity_memory_mib: 16_384,
+            physical_cpu: 8,
+            physical_memory_mib: 16_384,
+            pool: "rollout-pool".to_owned(),
+            release_id: "2026.12.03-v2".to_owned(),
+            supported_compat_classes: vec![
+                "compat-fc110-v1".to_owned(),
+                "compat-fc111-v2".to_owned(),
+            ],
+            reattach_capable: true,
+            ..NodeHeartbeatMetrics::default()
+        },
+        13_200,
+    )
+    .await
+    .expect("hb ro_new");
+
+    let mut ro_tpl_map = BTreeMap::new();
+    ro_tpl_map.insert(
+        "compat-fc110-v1".to_owned(),
+        GoldenSnapshotRef {
+            source_sandbox: "tpl-ro-build".to_owned(),
+            checkpoint_id: "golden-v1".to_owned(),
+        },
+    );
+    let ro_tpl = TemplateRecord {
+        tenant: "tenant-tck".to_owned(),
+        template_id: "ro-py".to_owned(),
+        alias: None,
+        version: 1,
+        status: TemplateStatus::Ready,
+        spec: TemplateSpec {
+            base_image: "python:3.12-slim".to_owned(),
+            steps: Vec::new(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            disk_size_mib: None,
+            arch: "amd64".to_owned(),
+            pool: "rollout-pool".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: true,
+            profile: None,
+        },
+        resolved_oci_digest: Some("sha256:ro".to_owned()),
+        rootfs_digest: Some(sha_a.clone()),
+        golden_snapshot: Some(GoldenSnapshotRef {
+            source_sandbox: "tpl-ro-build".to_owned(),
+            checkpoint_id: "golden-v1".to_owned(),
+        }),
+        golden_snapshots_by_compat: ro_tpl_map,
+        init_path: Some("/sbin/mabox-init".to_owned()),
+        oci_metadata: TemplateOciMetadata::default(),
+        cache_key: Some("ro-cache-1".to_owned()),
+        assigned_builder_node: Some(ro_old.as_str().to_owned()),
+        build_logs: Vec::new(),
+        error: None,
+        created_unix_ms: 13_200,
+        updated_unix_ms: 13_200,
+    };
+    let _ = repo.upsert_template(&ro_tpl).await.expect("upsert ro_tpl");
+
+    // Start rollout with Auto strategy -> selects SurgeAndDrain because Firecracker ABI changed!
+    let rollout = start_rollout(
+        repo,
+        StartRolloutRequest {
+            rollout_id: Some("ro-happy-1".to_owned()),
+            pool: "rollout-pool".to_owned(),
+            from_release_id: Some("2026.12.03-v1".to_owned()),
+            target_release_id: "2026.12.03-v2".to_owned(),
+            strategy: RolloutStrategy::Auto,
+            waves: Vec::new(),
+            bake_window_secs: 30,
+            slo_guardrails: SloGuardrails::default(),
+            auto_promote: true,
+            auto_rollback: true,
+            max_surge: 1,
+            drain_deadline_ms: 60_000,
+        },
+        13_300,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("[{backend}] start_rollout: {e}"));
+    assert_eq!(rollout.effective_strategy, RolloutStrategy::SurgeAndDrain);
+    assert_eq!(rollout.phase, RolloutPhase::SchemaExpand);
+
+    // Pause / resume works cleanly.
+    let paused_ro = pause_rollout(repo, "ro-happy-1", 13_310)
+        .await
+        .expect("pause rollout");
+    assert_eq!(paused_ro.status, RolloutStatus::Paused);
+    let resumed_ro = resume_rollout(repo, "ro-happy-1", 13_320)
+        .await
+        .expect("resume rollout");
+    assert_eq!(resumed_ro.status, RolloutStatus::Running);
+
+    // Promote SchemaExpand -> ControlPlane -> EdgePlane -> CanaryWorker.
+    let p1 = promote_rollout(repo, "ro-happy-1", false, 13_330)
+        .await
+        .expect("p1");
+    assert_eq!(p1.rollout.phase, RolloutPhase::ControlPlane);
+    let p2 = promote_rollout(repo, "ro-happy-1", false, 13_340)
+        .await
+        .expect("p2");
+    assert_eq!(p2.rollout.phase, RolloutPhase::EdgePlane);
+    let p3 = promote_rollout(repo, "ro-happy-1", false, 13_350)
+        .await
+        .expect("p3");
+    assert_eq!(p3.rollout.phase, RolloutPhase::CanaryWorker);
+
+    // CanaryWorker -> WorkerWaves MUST be blocked until ro-py Golden Snapshot is re-baked for v2!
+    assert!(
+        promote_rollout(repo, "ro-happy-1", false, 13_360)
+            .await
+            .is_err(),
+        "[{backend}] CanaryWorker promotion must block until v2 Golden Snapshot is re-baked"
+    );
+
+    // Canary worker finishes Golden Snapshot re-bake for compat-fc111-v2 without erasing v1!
+    let rebaked = repo
+        .apply_template_build_event(&TemplateBuildEvent {
+            tenant: "tenant-tck".to_owned(),
+            template_id: "ro-py".to_owned(),
+            version: 1,
+            node_id: ro_new.as_str().to_owned(),
+            status: TemplateStatus::Ready,
+            resolved_oci_digest: None,
+            rootfs_digest: None,
+            golden_snapshot: Some(GoldenSnapshotRef {
+                source_sandbox: "tpl-ro-build-v2".to_owned(),
+                checkpoint_id: "golden-v2".to_owned(),
+            }),
+            compat_class_id: Some("compat-fc111-v2".to_owned()),
+            init_path: None,
+            oci_metadata: None,
+            cache_key: None,
+            logs: vec!["rebaked v2 golden snapshot".to_owned()],
+            error: None,
+            at_unix_ms: 13_370,
+        })
+        .await
+        .expect("rebake golden v2");
+    assert_eq!(rebaked.golden_snapshots_by_compat.len(), 2);
+    assert!(
+        rebaked
+            .golden_snapshot_for_compat(Some("compat-fc110-v1"))
+            .is_some()
+    );
+    assert!(
+        rebaked
+            .golden_snapshot_for_compat(Some("compat-fc111-v2"))
+            .is_some()
+    );
+
+    // Now CanaryWorker -> WorkerWaves succeeds and marks v1 node Draining (or Drained when empty)!
+    let p4 = promote_rollout(repo, "ro-happy-1", false, 13_380)
+        .await
+        .expect("p4");
+    assert_eq!(p4.rollout.phase, RolloutPhase::WorkerWaves);
+    assert_eq!(p4.drained_nodes, vec!["ro-pool-v1-a".to_owned()]);
+
+    // Advance remaining waves -> Finalize -> Succeeded!
+    let _ = promote_rollout(repo, "ro-happy-1", false, 13_390)
+        .await
+        .expect("wave2");
+    let _ = promote_rollout(repo, "ro-happy-1", false, 13_400)
+        .await
+        .expect("wave3");
+    let p_fin = promote_rollout(repo, "ro-happy-1", false, 13_410)
+        .await
+        .expect("finalize");
+    assert_eq!(p_fin.rollout.phase, RolloutPhase::Finalize);
+    let completed_rollout = promote_rollout(repo, "ro-happy-1", false, 13_420)
+        .await
+        .expect("succeed");
+    assert_eq!(completed_rollout.rollout.status, RolloutStatus::Succeeded);
+
+    // Fault-injected SLO breach triggers automatic <10s rollback:
+    // Start rollout on a fresh pool, inject unexpected v_new restart breach, call promote ->
+    // rollout automatically rolls back, cordoning v_new and uncordoning v_old!
+    let rollback_prev_node = NodeId::new("rb-pool-v1").expect("rb old");
+    let rollback_cand_node = NodeId::new("rb-pool-v2").expect("rb new");
+    repo.heartbeat_with_metrics(
+        &rollback_prev_node,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 4,
+            capacity_memory_mib: 8_192,
+            pool: "rollback-pool".to_owned(),
+            release_id: "2026.12.03-v1".to_owned(),
+            ..NodeHeartbeatMetrics::default()
+        },
+        14_000,
+    )
+    .await
+    .expect("hb rollback_prev_node");
+    repo.heartbeat_with_metrics(
+        &rollback_cand_node,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 4,
+            capacity_memory_mib: 8_192,
+            pool: "rollback-pool".to_owned(),
+            release_id: "2026.12.03-v2".to_owned(),
+            ..NodeHeartbeatMetrics::default()
+        },
+        14_000,
+    )
+    .await
+    .expect("hb rollback_cand_node");
+    let _ = repo
+        .set_node_lifecycle_state(
+            &rollback_prev_node,
+            NodeLifecycleState::Cordoned,
+            Some("pre-rollback".to_owned()),
+            None,
+            14_010,
+        )
+        .await
+        .expect("cordon rollback_prev_node");
+
+    let _ro_bad = start_rollout(
+        repo,
+        StartRolloutRequest {
+            rollout_id: Some("ro-auto-rb".to_owned()),
+            pool: "rollback-pool".to_owned(),
+            from_release_id: Some("2026.12.03-v1".to_owned()),
+            target_release_id: "2026.12.03-v2".to_owned(),
+            strategy: RolloutStrategy::SurgeAndDrain,
+            waves: Vec::new(),
+            bake_window_secs: 30,
+            slo_guardrails: SloGuardrails {
+                require_golden_rebake: false,
+                ..SloGuardrails::default()
+            },
+            auto_promote: true,
+            auto_rollback: true,
+            max_surge: 1,
+            drain_deadline_ms: 60_000,
+        },
+        14_020,
+    )
+    .await
+    .expect("start ro-auto-rb");
+
+    // Inject unexpected v_new restart audit event -> triggers guardrail breach!
+    let _ = repo
+        .record_audit(
+            "_system",
+            rollback_cand_node.as_str(),
+            "node.restarted",
+            rollback_cand_node.as_str(),
+            14_030,
+            None,
+            &json!({"reason": "simulated canary crashloop"}),
+        )
+        .await
+        .expect("inject crash audit");
+
+    let auto_rb = promote_rollout(repo, "ro-auto-rb", false, 14_040)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] auto rollback promote: {e}"));
+    assert!(
+        auto_rb.auto_rolled_back,
+        "[{backend}] SLO guardrail breach must trigger automatic rollback"
+    );
+    assert_eq!(auto_rb.rollout.status, RolloutStatus::RolledBack);
+
+    let after_rb_state = repo.load_state().await.expect("state after rb");
+    let caps = after_rb_state.node_capacities();
+    let rb_old_cap = caps
+        .iter()
+        .find(|n| n.id == rollback_prev_node.as_str())
+        .expect("rollback_prev_node");
+    let rb_new_cap = caps
+        .iter()
+        .find(|n| n.id == rollback_cand_node.as_str())
+        .expect("rollback_cand_node");
+    assert_eq!(
+        rb_old_cap.lifecycle_state,
+        NodeLifecycleState::Active,
+        "[{backend}] rollback must immediately uncordon v_old"
+    );
+    assert_eq!(
+        rb_new_cap.lifecycle_state,
+        NodeLifecycleState::Cordoned,
+        "[{backend}] rollback must immediately cordon v_new"
     );
 }
 

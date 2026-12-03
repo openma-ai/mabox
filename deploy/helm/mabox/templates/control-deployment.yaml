@@ -12,6 +12,16 @@ spec:
   {{- if not .Values.control.autoscaling.enabled }}
   replicas: {{ .Values.control.replicas }}
   {{- end }}
+  {{- if .Values.control.persistence.enabled }}
+  strategy:
+    type: Recreate
+  {{- else }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  {{- end }}
   selector:
     matchLabels:
       {{- include "mabox.selectorLabels" . | nindent 6 }}
@@ -27,6 +37,7 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "mabox.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.control.terminationGracePeriodSeconds | default 45 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -117,6 +128,14 @@ spec:
                   key: database-dsn
             - name: MABOX_DATABASE_SCHEMA
               value: {{ .Values.storage.databaseSchema | quote }}
+            - name: MABOX_RELEASE_ID
+              value: {{ default .Chart.AppVersion .Values.releaseId | quote }}
+            - name: MABOX_AUTO_MIGRATE
+              value: {{ .Values.control.autoMigrate | default true | quote }}
+            - name: MABOX_CONTROL_DRAIN_PRE_STOP_MS
+              value: {{ .Values.control.drainPreStopMs | default 5000 | quote }}
+            - name: MABOX_CONTROL_DRAIN_TIMEOUT_MS
+              value: {{ .Values.control.drainTimeoutMs | default 25000 | quote }}
             {{- if .Values.storage.databaseCaSecret }}
             - name: MABOX_DATABASE_CA_FILE
               value: /etc/mabox/database-ca/ca.crt
@@ -169,6 +188,10 @@ spec:
               containerPort: {{ .Values.control.port }}
               protocol: TCP
           {{- if ne .Values.profile "singleNode" }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
           readinessProbe:
             httpGet:
               path: {{ if eq .Values.profile "cloud" }}/readyz{{ else }}/healthz{{ end }}

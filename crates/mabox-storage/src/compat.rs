@@ -1,0 +1,544 @@
+//! Runtime compatibility fingerprinting and multi-slot verified artifact
+//! staging for zero-downtime microVM releases (ADR-012).
+//!
+//! Firecracker snapshot state (`vm_state`) is tightly coupled to the host
+//! architecture, hypervisor snapshot ABI, CPU template (CPUID/MSR baseline),
+//! and guest kernel. Recording a deterministic [`RuntimeCompatFingerprint`] on
+//! every committed [`crate::CheckpointManifest`] and staging retained
+//! `[current, previous]` runtime slots under [`RuntimeSlotRegistry`] lets
+//! newer workers transparently restore older paused sandboxes without forcing
+//! cold reboots, while letting the scheduler fail closed when no compatible
+//! worker slot exists.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as ShaDigest, Sha256};
+
+use crate::{Digest, StorageError};
+
+/// Default number of retained runtime compatibility slots (`[current, previous]`).
+pub const DEFAULT_RETAINED_RUNTIME_SLOTS: usize = 2;
+
+const SLOT_METADATA_FILE: &str = "slot.json";
+const SLOT_FIRECRACKER_FILE: &str = "firecracker";
+const SLOT_KERNEL_FILE: &str = "vmlinux";
+
+/// Deterministic compatibility fingerprint recorded on checkpoints, templates,
+/// and runtime artifact slots (ADR-012).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuntimeCompatFingerprint {
+    /// Target CPU architecture (`"x86_64"` or `"aarch64"`).
+    pub arch: String,
+    /// Hypervisor/runtime kind (`"firecracker"`, `"apple-vz"`, etc.).
+    pub hypervisor: String,
+    /// Reported hypervisor version (e.g. `"1.18.0"`).
+    pub hypervisor_version: String,
+    /// Snapshot binary ABI version (typically major.minor or full Firecracker version).
+    pub snapshot_abi_version: String,
+    /// Portable Firecracker CPU template (`"T2S"`, `"T2CL"`, `"custom:<sha256>"`, or `"host"`).
+    pub cpu_template: String,
+    /// SHA-256 hex digest of the guest kernel image (`vmlinux`), or empty for non-VM runtimes.
+    #[serde(default)]
+    pub kernel_digest: String,
+    /// Guest-agent vsock wire protocol version baked into the guest image.
+    #[serde(default = "default_guest_protocol_version")]
+    pub guest_protocol_version: u16,
+    /// Deterministic short compatibility class identifier derived from
+    /// `(arch, hypervisor, snapshot_abi_version, cpu_template, kernel_digest)`.
+    pub compat_class_id: String,
+}
+
+const fn default_guest_protocol_version() -> u16 {
+    1
+}
+
+impl RuntimeCompatFingerprint {
+    /// Constructs a [`RuntimeCompatFingerprint`] and computes its canonical
+    /// `compat_class_id`.
+    #[must_use]
+    pub fn new(
+        arch: impl Into<String>,
+        hypervisor: impl Into<String>,
+        hypervisor_version: impl Into<String>,
+        snapshot_abi_version: impl Into<String>,
+        cpu_template: impl Into<String>,
+        kernel_digest: impl Into<String>,
+        guest_protocol_version: u16,
+    ) -> Self {
+        let arch = arch.into().trim().to_ascii_lowercase();
+        let hypervisor = hypervisor.into().trim().to_ascii_lowercase();
+        let hypervisor_version = hypervisor_version.into().trim().to_owned();
+        let snapshot_abi_version = snapshot_abi_version.into().trim().to_owned();
+        let cpu_template = cpu_template.into().trim().to_owned();
+        let kernel_digest = kernel_digest.into().trim().to_ascii_lowercase();
+        let compat_class_id = Self::compute_compat_class_id(
+            &arch,
+            &hypervisor,
+            &snapshot_abi_version,
+            &cpu_template,
+            &kernel_digest,
+        );
+        Self {
+            arch,
+            hypervisor,
+            hypervisor_version,
+            snapshot_abi_version,
+            cpu_template,
+            kernel_digest,
+            guest_protocol_version,
+            compat_class_id,
+        }
+    }
+
+    /// Computes a deterministic 16-hex compatibility class identifier for O(1)
+    /// scheduler matching across control plane and workers.
+    #[must_use]
+    pub fn compute_compat_class_id(
+        arch: &str,
+        hypervisor: &str,
+        snapshot_abi_version: &str,
+        cpu_template: &str,
+        kernel_digest: &str,
+    ) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"mabox-compat-v1\0");
+        hasher.update(arch.trim().to_ascii_lowercase().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(hypervisor.trim().to_ascii_lowercase().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(snapshot_abi_version.trim().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(cpu_template.trim().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(kernel_digest.trim().to_ascii_lowercase().as_bytes());
+        let full = hex_lower(&hasher.finalize());
+        format!(
+            "{}-{}-{}",
+            hypervisor.trim().to_ascii_lowercase(),
+            arch.trim().to_ascii_lowercase(),
+            &full[..16]
+        )
+    }
+
+    /// Returns whether this fingerprint is satisfied by a worker advertising
+    /// `supported_compat_classes`.
+    ///
+    /// Empty `supported_compat_classes` is treated as legacy unversioned
+    /// compatibility only when `self.compat_class_id` is empty.
+    #[must_use]
+    pub fn is_compatible_with(&self, supported_compat_classes: &[String]) -> bool {
+        if self.compat_class_id.is_empty() {
+            return true;
+        }
+        supported_compat_classes
+            .iter()
+            .any(|candidate| candidate == &self.compat_class_id)
+    }
+}
+
+/// Computes the lowercase SHA-256 [`Digest`] of a file on disk using streaming I/O.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Io`] when the file cannot be opened or read.
+pub fn compute_file_sha256(path: &Path) -> Result<Digest, StorageError> {
+    let mut file = File::open(path).map_err(StorageError::Io)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 64 * 1024].into_boxed_slice();
+    loop {
+        let n = file.read(&mut buf).map_err(StorageError::Io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Digest::parse(hex_lower(&hasher.finalize()))
+}
+
+/// Verifies that `path` matches `expected_digest` (fail-closed).
+///
+/// # Errors
+///
+/// Returns [`StorageError::CorruptBlob`] if the computed SHA-256 differs, or
+/// [`StorageError::Io`] if reading fails.
+pub fn verify_file_sha256(path: &Path, expected_digest: &Digest) -> Result<(), StorageError> {
+    let actual = compute_file_sha256(path)?;
+    if &actual != expected_digest {
+        return Err(StorageError::CorruptBlob {
+            expected: expected_digest.clone(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Atomically stages a runtime artifact from `source` to `destination`,
+/// verifying its SHA-256 digest before renaming into place.
+///
+/// # Errors
+///
+/// Returns [`StorageError`] if reading, hashing, digest verification, or atomic
+/// rename fails.
+pub fn stage_verified_artifact(
+    source: &Path,
+    destination: &Path,
+    expected_digest: &Digest,
+    executable: bool,
+) -> Result<(), StorageError> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(StorageError::Io)?;
+    }
+    let tmp = destination.with_extension(format!("tmp.{}.{}", std::process::id(), now_unix_ms()));
+    let copy_result = (|| -> Result<(), StorageError> {
+        fs::copy(source, &tmp).map_err(StorageError::Io)?;
+        verify_file_sha256(&tmp, expected_digest)?;
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+                .map_err(StorageError::Io)?;
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+        fs::rename(&tmp, destination).map_err(StorageError::Io)?;
+        Ok(())
+    })();
+    if copy_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    copy_result
+}
+
+/// Persisted metadata describing one staged runtime compatibility slot on a
+/// worker host (`<slots_root>/<compat_class_id>/slot.json`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuntimeArtifactSlot {
+    pub release_id: String,
+    pub compat: RuntimeCompatFingerprint,
+    pub firecracker_bin: PathBuf,
+    pub firecracker_digest: Digest,
+    pub kernel_image: PathBuf,
+    pub kernel_digest: Digest,
+    pub staged_unix_ms: u64,
+}
+
+/// Multi-slot worker runtime artifact manager retaining `[current, previous]`
+/// Firecracker and guest kernel binaries indexed by `compat_class_id` (ADR-012).
+#[derive(Clone, Debug)]
+pub struct RuntimeSlotRegistry {
+    root: PathBuf,
+    retained_slots: usize,
+    slots: BTreeMap<String, RuntimeArtifactSlot>,
+}
+
+impl RuntimeSlotRegistry {
+    /// Opens or discovers existing verified slots under `root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] when `root` cannot be read or contains corrupt
+    /// slot metadata.
+    pub fn open(root: impl Into<PathBuf>, retained_slots: usize) -> Result<Self, StorageError> {
+        let root = root.into();
+        let mut registry = Self {
+            root,
+            retained_slots: retained_slots.max(1),
+            slots: BTreeMap::new(),
+        };
+        registry.reload()?;
+        Ok(registry)
+    }
+
+    /// Re-scans `root` and loads every valid slot whose `firecracker` and
+    /// `vmlinux` binaries exist on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if reading the directory fails.
+    pub fn reload(&mut self) -> Result<(), StorageError> {
+        self.slots.clear();
+        if !self.root.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&self.root).map_err(StorageError::Io)? {
+            let entry = entry.map_err(StorageError::Io)?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let meta_path = path.join(SLOT_METADATA_FILE);
+            if !meta_path.is_file() {
+                continue;
+            }
+            let bytes = fs::read(&meta_path).map_err(StorageError::Io)?;
+            let slot: RuntimeArtifactSlot =
+                serde_json::from_slice(&bytes).map_err(StorageError::Json)?;
+            if slot.firecracker_bin.is_file() && slot.kernel_image.is_file() {
+                self.slots.insert(slot.compat.compat_class_id.clone(), slot);
+            }
+        }
+        Ok(())
+    }
+
+    /// Stages and SHA-256 verifies a new runtime compatibility slot, then prunes
+    /// oldest excess slots beyond `retained_slots`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if verification or disk staging fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_slot(
+        &mut self,
+        release_id: impl Into<String>,
+        compat: RuntimeCompatFingerprint,
+        firecracker_source: &Path,
+        expected_firecracker_digest: &Digest,
+        kernel_source: &Path,
+        expected_kernel_digest: &Digest,
+    ) -> Result<RuntimeArtifactSlot, StorageError> {
+        if compat.compat_class_id.is_empty()
+            || compat.compat_class_id.contains('/')
+            || compat.compat_class_id.contains("..")
+        {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid compat_class_id {:?}", compat.compat_class_id),
+            )));
+        }
+        let slot_dir = self.root.join(&compat.compat_class_id);
+        fs::create_dir_all(&slot_dir).map_err(StorageError::Io)?;
+        let firecracker_dst = slot_dir.join(SLOT_FIRECRACKER_FILE);
+        let kernel_dst = slot_dir.join(SLOT_KERNEL_FILE);
+        stage_verified_artifact(
+            firecracker_source,
+            &firecracker_dst,
+            expected_firecracker_digest,
+            true,
+        )?;
+        stage_verified_artifact(kernel_source, &kernel_dst, expected_kernel_digest, false)?;
+
+        let slot = RuntimeArtifactSlot {
+            release_id: release_id.into(),
+            compat: compat.clone(),
+            firecracker_bin: firecracker_dst,
+            firecracker_digest: expected_firecracker_digest.clone(),
+            kernel_image: kernel_dst,
+            kernel_digest: expected_kernel_digest.clone(),
+            staged_unix_ms: now_unix_ms(),
+        };
+        let meta_tmp = slot_dir.join(format!("{SLOT_METADATA_FILE}.tmp"));
+        let meta_dst = slot_dir.join(SLOT_METADATA_FILE);
+        let encoded = serde_json::to_vec_pretty(&slot).map_err(StorageError::Json)?;
+        fs::write(&meta_tmp, encoded).map_err(StorageError::Io)?;
+        fs::rename(&meta_tmp, &meta_dst).map_err(StorageError::Io)?;
+
+        self.slots.insert(compat.compat_class_id, slot.clone());
+        self.prune_excess_slots(&slot.compat.compat_class_id)?;
+        Ok(slot)
+    }
+
+    /// Resolves the staged slot matching `compat_class_id`.
+    #[must_use]
+    pub fn resolve(&self, compat_class_id: &str) -> Option<&RuntimeArtifactSlot> {
+        self.slots.get(compat_class_id)
+    }
+
+    /// Returns all currently available compatibility class IDs sorted
+    /// deterministically for worker heartbeat advertisement.
+    #[must_use]
+    pub fn supported_compat_classes(&self) -> Vec<String> {
+        self.slots.keys().cloned().collect()
+    }
+
+    /// Returns all staged slots.
+    #[must_use]
+    pub fn slots(&self) -> Vec<&RuntimeArtifactSlot> {
+        self.slots.values().collect()
+    }
+
+    fn prune_excess_slots(&mut self, keep_class_id: &str) -> Result<(), StorageError> {
+        while self.slots.len() > self.retained_slots {
+            let oldest_key = self
+                .slots
+                .iter()
+                .filter(|(k, _)| k.as_str() != keep_class_id)
+                .min_by_key(|(_, slot)| slot.staged_unix_ms)
+                .map(|(k, _)| k.clone());
+            let Some(evict) = oldest_key else {
+                break;
+            };
+            self.slots.remove(&evict);
+            let dir = self.root.join(&evict);
+            if dir.exists() {
+                fs::remove_dir_all(&dir).map_err(StorageError::Io)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-compat-{label}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn compat_fingerprint_is_deterministic_and_matches_supported_classes() {
+        let a = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "1.18.0",
+            "1.18",
+            "T2S",
+            "aaaa",
+            1,
+        );
+        let b = RuntimeCompatFingerprint::new(
+            "X86_64",
+            "Firecracker",
+            "1.18.0",
+            "1.18",
+            "T2S",
+            "AAAA",
+            2,
+        );
+        let c = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "1.19.0",
+            "1.19",
+            "T2S",
+            "aaaa",
+            1,
+        );
+        assert_eq!(a.compat_class_id, b.compat_class_id);
+        assert_ne!(a.compat_class_id, c.compat_class_id);
+        assert!(a.is_compatible_with(std::slice::from_ref(&a.compat_class_id)));
+        assert!(!a.is_compatible_with(&[c.compat_class_id]));
+    }
+
+    #[test]
+    fn slot_registry_verifies_sha256_stages_multiple_slots_and_prunes_oldest() {
+        let root = temp_dir("slots");
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).expect("src dir");
+
+        let fc1 = src_dir.join("fc1");
+        let k1 = src_dir.join("k1");
+        fs::write(&fc1, b"firecracker-v1.17").expect("fc1");
+        fs::write(&k1, b"kernel-6.6").expect("k1");
+        let fc1_sha = compute_file_sha256(&fc1).expect("sha fc1");
+        let k1_sha = compute_file_sha256(&k1).expect("sha k1");
+
+        let fc2 = src_dir.join("fc2");
+        let k2 = src_dir.join("k2");
+        fs::write(&fc2, b"firecracker-v1.18").expect("fc2");
+        fs::write(&k2, b"kernel-6.12").expect("k2");
+        let fc2_sha = compute_file_sha256(&fc2).expect("sha fc2");
+        let k2_sha = compute_file_sha256(&k2).expect("sha k2");
+
+        let fc3 = src_dir.join("fc3");
+        let k3 = src_dir.join("k3");
+        fs::write(&fc3, b"firecracker-v1.19").expect("fc3");
+        fs::write(&k3, b"kernel-6.14").expect("k3");
+        let fc3_sha = compute_file_sha256(&fc3).expect("sha fc3");
+        let k3_sha = compute_file_sha256(&k3).expect("sha k3");
+
+        let mut reg = RuntimeSlotRegistry::open(root.join("slots"), 2).expect("open registry");
+
+        // Fail closed on wrong digest
+        let c1 = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "1.17.0",
+            "1.17",
+            "T2S",
+            k1_sha.as_str(),
+            1,
+        );
+        let wrong_digest = Digest::from_bytes(b"corrupted");
+        assert!(matches!(
+            reg.stage_slot("r1", c1.clone(), &fc1, &wrong_digest, &k1, &k1_sha),
+            Err(StorageError::CorruptBlob { .. })
+        ));
+
+        // Stage 3 slots with retention=2 -> slot 1 evicted, slots 2 & 3 kept
+        let s1 = reg
+            .stage_slot("r1", c1.clone(), &fc1, &fc1_sha, &k1, &k1_sha)
+            .expect("stage s1");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let c2 = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "1.18.0",
+            "1.18",
+            "T2S",
+            k2_sha.as_str(),
+            1,
+        );
+        let s2 = reg
+            .stage_slot("r2", c2.clone(), &fc2, &fc2_sha, &k2, &k2_sha)
+            .expect("stage s2");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let c3 = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "1.19.0",
+            "1.19",
+            "T2S",
+            k3_sha.as_str(),
+            1,
+        );
+        let s3 = reg
+            .stage_slot("r3", c3.clone(), &fc3, &fc3_sha, &k3, &k3_sha)
+            .expect("stage s3");
+
+        assert!(reg.resolve(&s1.compat.compat_class_id).is_none());
+        assert_eq!(
+            reg.resolve(&s2.compat.compat_class_id)
+                .map(|s| s.release_id.as_str()),
+            Some("r2")
+        );
+        assert_eq!(
+            reg.resolve(&s3.compat.compat_class_id)
+                .map(|s| s.release_id.as_str()),
+            Some("r3")
+        );
+
+        // Reload from disk preserves surviving slots
+        let reloaded = RuntimeSlotRegistry::open(root.join("slots"), 2).expect("reload");
+        assert_eq!(reloaded.supported_compat_classes().len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

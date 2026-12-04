@@ -52,6 +52,8 @@ pub const MAX_DRAIN_CONCURRENCY: usize = 64;
 
 const PRESSURE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const DRAIN_IN_FLIGHT_WAIT: Duration = Duration::from_secs(5);
+const DIRECT_EXEC_CHUNK_COALESCE_DELAY: Duration = Duration::from_millis(40);
+const DIRECT_EXEC_CHUNK_COALESCE_MAX_BYTES: usize = 256 * 1024;
 
 /// One consistent-hash shard owning a disjoint subset of sandboxes.
 pub type NodeShard = Arc<AsyncMutex<LoopbackNode<ManagedRuntime>>>;
@@ -1385,6 +1387,82 @@ fn resolve_adaptive_poll_wait_ms(
     }
 }
 
+/// Buffers live `stdout`/`stderr` chunks for a brief `coalesce_delay` before
+/// posting `POST /v1/exec/chunk` to the control plane.
+///
+/// Fast synchronous commands (`< 40 ms`) complete before the coalesce timer
+/// fires, eliminating an extra HTTP RTT (`POST /v1/exec/chunk`) because
+/// `complete_data_rpc` already carries the full `stdout`/`stderr` payload.
+/// Long-running commands flush coalesced chunks once `coalesce_delay` or
+/// [`DIRECT_EXEC_CHUNK_COALESCE_MAX_BYTES`] is reached and stream live thereafter.
+async fn forward_direct_exec_chunks<T: ControlTransport>(
+    transport: T,
+    operation_id: String,
+    mut chunk_rx: mpsc::Receiver<(OutputStream, Vec<u8>)>,
+    mut done_rx: oneshot::Receiver<()>,
+    coalesce_delay: Duration,
+) {
+    let mut buffered: Vec<(OutputStream, Vec<u8>)> = Vec::new();
+    let mut buffered_bytes: usize = 0;
+
+    let first = tokio::select! {
+        biased;
+        _ = &mut done_rx => return,
+        item = chunk_rx.recv() => item,
+    };
+    let Some((stream, data)) = first else {
+        return;
+    };
+    buffered_bytes = buffered_bytes.saturating_add(data.len());
+    buffered.push((stream, data));
+
+    if !coalesce_delay.is_zero() && buffered_bytes < DIRECT_EXEC_CHUNK_COALESCE_MAX_BYTES {
+        let deadline = tokio::time::Instant::now() + coalesce_delay;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut done_rx => return,
+                item = chunk_rx.recv() => match item {
+                    Some((s, d)) => {
+                        buffered_bytes = buffered_bytes.saturating_add(d.len());
+                        if let Some((last_stream, last_buf)) = buffered.last_mut()
+                            && *last_stream == s
+                        {
+                            last_buf.extend_from_slice(&d);
+                        } else {
+                            buffered.push((s, d));
+                        }
+                        if buffered_bytes >= DIRECT_EXEC_CHUNK_COALESCE_MAX_BYTES {
+                            break;
+                        }
+                    }
+                    None => return,
+                },
+                () = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+    }
+
+    for (s, d) in buffered {
+        if transport
+            .post_exec_chunk(operation_id.clone(), s, d)
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    while let Some((s, d)) = chunk_rx.recv().await {
+        if transport
+            .post_exec_chunk(operation_id.clone(), s, d)
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn execute_direct_exec_rpc<T: ControlTransport>(
     ctx: WorkerShared<T>,
@@ -1417,22 +1495,29 @@ async fn execute_direct_exec_rpc<T: ControlTransport>(
                     }) {
                     Ok(Some(handle)) => {
                         drop(owned_guard);
-                        let (chunk_tx, mut chunk_rx) = mpsc::channel::<(OutputStream, Vec<u8>)>(64);
+                        let (chunk_tx, chunk_rx) = mpsc::channel::<(OutputStream, Vec<u8>)>(64);
+                        let (done_tx, done_rx) = oneshot::channel::<()>();
                         let fwd_transport = ctx.transport.clone();
                         let fwd_op_id = operation_id.clone();
-                        let chunk_forwarder = tokio::spawn(async move {
-                            while let Some((stream, data)) = chunk_rx.recv().await {
-                                let _ = fwd_transport
-                                    .post_exec_chunk(fwd_op_id.clone(), stream, data)
-                                    .await;
-                            }
-                        });
+                        let chunk_forwarder = tokio::spawn(forward_direct_exec_chunks(
+                            fwd_transport,
+                            fwd_op_id,
+                            chunk_rx,
+                            done_rx,
+                            DIRECT_EXEC_CHUNK_COALESCE_DELAY,
+                        ));
                         let exec_op_id = operation_id.clone();
                         let exec_res = tokio::task::spawn_blocking(move || {
                             let mut on_chunk = |stream: OutputStream, bytes: &[u8]| {
                                 let _ = chunk_tx.blocking_send((stream, bytes.to_vec()));
                             };
-                            handle.exec_streaming(&guest_request, Some(&exec_op_id), &mut on_chunk)
+                            let out = handle.exec_streaming(
+                                &guest_request,
+                                Some(&exec_op_id),
+                                &mut on_chunk,
+                            );
+                            let _ = done_tx.send(());
+                            out
                         })
                         .await;
                         let _ = chunk_forwarder.await;
@@ -2614,6 +2699,8 @@ mod tests {
         OvercommitConfig, SandboxTelemetrySnapshot,
     };
 
+    type RecordedExecChunk = (String, mabox_control::OutputStream, Vec<u8>);
+
     #[derive(Clone, Default)]
     struct MockTransport {
         pending: Arc<StdMutex<WorkerPollResponse>>,
@@ -2625,6 +2712,7 @@ mod tests {
         volume_events: Arc<StdMutex<Vec<VolumeSyncEvent>>>,
         emergency_checkpoints: Arc<StdMutex<Vec<EmergencyCheckpointReport>>>,
         data_rpc_results: Arc<StdMutex<Vec<(String, DataRpcResultPayload)>>>,
+        exec_chunks: Arc<StdMutex<Vec<RecordedExecChunk>>>,
         last_poll_supports_direct_exec: Arc<StdMutex<bool>>,
         notify: Arc<Notify>,
         done_notify: Arc<Notify>,
@@ -2714,6 +2802,19 @@ mod tests {
                 .expect("lock emergency checkpoints")
                 .push(report);
             self.done_notify.notify_waiters();
+            std::future::ready(Ok(()))
+        }
+
+        fn post_exec_chunk(
+            &self,
+            operation_id: String,
+            stream: mabox_control::OutputStream,
+            data: Vec<u8>,
+        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            self.exec_chunks
+                .lock()
+                .expect("lock exec chunks")
+                .push((operation_id, stream, data));
             std::future::ready(Ok(()))
         }
 
@@ -3860,5 +3961,72 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&flag_path);
+    }
+
+    #[tokio::test]
+    async fn direct_exec_chunk_forwarder_skips_http_for_fast_commands_and_streams_long_ones() {
+        let transport = MockTransport::default();
+
+        // 1. Fast command (< 40ms): finishes inside coalesce window -> ZERO chunk POSTs!
+        let (tx_fast, rx_fast) = tokio::sync::mpsc::channel(8);
+        let (finish_fast, fast_done) = oneshot::channel();
+        let fast_task = tokio::spawn(super::forward_direct_exec_chunks(
+            transport.clone(),
+            "dexec-fast".to_owned(),
+            rx_fast,
+            fast_done,
+            Duration::from_millis(60),
+        ));
+        tx_fast
+            .send((mabox_control::OutputStream::Stdout, b"fast-out\n".to_vec()))
+            .await
+            .expect("send chunk");
+        let _ = finish_fast.send(());
+        drop(tx_fast);
+        fast_task.await.expect("fast forwarder");
+        assert_eq!(
+            transport.exec_chunks.lock().expect("chunks").len(),
+            0,
+            "fast direct exec must skip redundant POST /v1/exec/chunk HTTP round-trip"
+        );
+
+        // 2. Long-running command (> 40ms): coalesces initial burst, then streams live chunks!
+        let (tx_slow, rx_slow) = tokio::sync::mpsc::channel(8);
+        let (finish_slow, slow_done) = oneshot::channel();
+        let slow_task = tokio::spawn(super::forward_direct_exec_chunks(
+            transport.clone(),
+            "dexec-slow".to_owned(),
+            rx_slow,
+            slow_done,
+            Duration::from_millis(30),
+        ));
+        tx_slow
+            .send((mabox_control::OutputStream::Stdout, b"part1-".to_vec()))
+            .await
+            .expect("send 1");
+        tx_slow
+            .send((mabox_control::OutputStream::Stdout, b"part2\n".to_vec()))
+            .await
+            .expect("send 2");
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        // Initial same-stream burst should already be flushed as 1 coalesced chunk!
+        assert_eq!(transport.exec_chunks.lock().expect("chunks").len(), 1);
+        assert_eq!(
+            transport.exec_chunks.lock().expect("chunks")[0].2,
+            b"part1-part2\n"
+        );
+        // Subsequent chunk streams live immediately.
+        tx_slow
+            .send((mabox_control::OutputStream::Stderr, b"live-err\n".to_vec()))
+            .await
+            .expect("send 3");
+        let _ = finish_slow.send(());
+        drop(tx_slow);
+        slow_task.await.expect("slow forwarder");
+
+        let chunks = transport.exec_chunks.lock().expect("chunks");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[1].1, mabox_control::OutputStream::Stderr);
+        assert_eq!(chunks[1].2, b"live-err\n");
     }
 }

@@ -21,9 +21,9 @@ use mabox_control::{
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
     BootSource, CpuTemplate, Drive, DriveCacheType, DriveIoEngine, FirecrackerClient,
-    FirecrackerError, FirecrackerSession, HugePagesConfig, MachineConfig, MemoryBackend,
-    MemoryBackendType, NetworkInterface, NetworkOverride, RateLimiter, SnapshotCreate,
-    SnapshotLoad, SnapshotType, Vsock, VsockOverride,
+    FirecrackerError, FirecrackerSession, MachineConfig, MemoryBackend, MemoryBackendType,
+    NetworkInterface, NetworkOverride, RateLimiter, SnapshotCreate, SnapshotLoad, SnapshotType,
+    Vsock, VsockOverride,
 };
 use mabox_protocol::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
 use mabox_proxy::{
@@ -93,6 +93,7 @@ pub use mabox_control::{
     GoldenSnapshotRef as RuntimeGoldenSnapshotRef, ProfileCatalog as RuntimeProfileCatalog,
     RuntimeProfile as WorkloadRuntimeProfile,
 };
+pub use mabox_firecracker::HugePagesConfig;
 pub use mabox_firecracker::{BalloonConfig, BalloonUpdate, CpuTemplate as FirecrackerCpuTemplate};
 pub use mabox_protocol::{
     ActiveExecProcess, DirEntry as GuestDirEntry, ExecSignal, OutputStream as GuestOutputStream,
@@ -123,9 +124,10 @@ pub use vz::{
 pub use worker::{
     ControlTransport, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_WORKER_SHARDS, MAX_DRAIN_CONCURRENCY,
     NodeShard, ShardedWorkerConfig, WorkerDrainReport, WorkerPollRequest, WorkerPollResponse,
-    compute_worker_advertised_capacity, compute_worker_physical_capacity, drain_all_shards,
-    drain_all_shards_bounded, prepare_for_upgrade_all_shards, reattach_sharded_sandboxes,
-    reclaim_across_shards, run_sharded_worker, worker_shard_index,
+    auto_worker_concurrency, auto_worker_shards, compute_worker_advertised_capacity,
+    compute_worker_physical_capacity, drain_all_shards, drain_all_shards_bounded,
+    prepare_for_upgrade_all_shards, reattach_sharded_sandboxes, reclaim_across_shards,
+    run_sharded_worker, worker_shard_index,
 };
 pub use wsl::{
     WslCapabilities, WslRuntime, WslRuntimeConfig, WslRuntimeError, probe_wsl_capabilities,
@@ -1289,6 +1291,175 @@ pub struct FirecrackerRuntimeConfig {
     /// a distinct physical host CPU core (`tpc=1`) and forcing guest `smt = false`.
     /// Individual profiles can override this via `RuntimeProfile::pin_physical_cores`.
     pub pin_physical_cores: bool,
+    /// Optional host-level default hugetlbfs setting (e.g. `Some(HugePagesConfig::Hugetlbfs2M)`
+    /// under `MABOX_HOST_PRESET=ci-dedicated`). Individual profiles can override
+    /// this via `RuntimeProfile::huge_pages`.
+    pub default_huge_pages: Option<HugePagesConfig>,
+}
+
+/// Semantic host preset (`MABOX_HOST_PRESET`) selecting genuine Pareto frontier
+/// trade-offs (density vs dedicated single-core isolation) while keeping explicit
+/// environment variables authoritative as overrides.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HostPreset {
+    /// General-purpose production default (`overcommit_cpu=1.5`, `overcommit_mem=1.25`,
+    /// `max_host_mem_pct=85`, `balloon_reclaim_pct=75`, `pin_physical_cores=false`).
+    #[default]
+    Balanced,
+    /// High-density coding-agent / RL host (`overcommit_cpu=2.0`, `overcommit_mem=2.0`,
+    /// `max_host_mem_pct=85`, `balloon_reclaim_pct=75`, `uffd_lazy_memory=true`).
+    AgentDensity,
+    /// Dedicated CI / HPC host (`overcommit_cpu=1.0`, `overcommit_mem=1.0`,
+    /// `pin_physical_cores=true`, `huge_pages=2M`).
+    CiDedicated,
+}
+
+/// Resolved default runtime knobs produced by a [`HostPreset`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostPresetDefaults {
+    pub cpu_overcommit_ratio: f64,
+    pub memory_overcommit_ratio: f64,
+    pub max_host_memory_utilization_pct: u8,
+    pub balloon_reclaim_threshold_pct: u8,
+    pub pin_physical_cores: bool,
+    pub uffd_lazy_memory: bool,
+    pub default_huge_pages: Option<HugePagesConfig>,
+}
+
+impl HostPreset {
+    /// Parses a `MABOX_HOST_PRESET` value (`balanced`, `agent-density`, `ci-dedicated`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error for unknown preset names.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "balanced" => Ok(Self::Balanced),
+            "agent-density" | "agent_density" | "density" => Ok(Self::AgentDensity),
+            "ci-dedicated" | "ci_dedicated" | "ci" | "dedicated" => Ok(Self::CiDedicated),
+            other => Err(format!(
+                "unknown MABOX_HOST_PRESET `{other}` (expected balanced, agent-density, or ci-dedicated)"
+            )),
+        }
+    }
+
+    /// Reads `MABOX_HOST_PRESET` from the process environment (defaulting to
+    /// [`HostPreset::Balanced`] when unset or empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `MABOX_HOST_PRESET` is set to an unknown value.
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var("MABOX_HOST_PRESET") {
+            Ok(raw) => Self::parse(&raw),
+            Err(_) => Ok(Self::Balanced),
+        }
+    }
+
+    /// Returns the canonical lowercase preset identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::AgentDensity => "agent-density",
+            Self::CiDedicated => "ci-dedicated",
+        }
+    }
+
+    /// Returns the default runtime knobs associated with this preset.
+    #[must_use]
+    pub const fn defaults(self) -> HostPresetDefaults {
+        match self {
+            Self::Balanced => HostPresetDefaults {
+                cpu_overcommit_ratio: 1.5,
+                memory_overcommit_ratio: 1.25,
+                max_host_memory_utilization_pct: 85,
+                balloon_reclaim_threshold_pct: 75,
+                pin_physical_cores: false,
+                uffd_lazy_memory: true,
+                default_huge_pages: None,
+            },
+            Self::AgentDensity => HostPresetDefaults {
+                cpu_overcommit_ratio: 2.0,
+                memory_overcommit_ratio: 2.0,
+                max_host_memory_utilization_pct: 85,
+                balloon_reclaim_threshold_pct: 75,
+                pin_physical_cores: false,
+                uffd_lazy_memory: true,
+                default_huge_pages: None,
+            },
+            Self::CiDedicated => HostPresetDefaults {
+                cpu_overcommit_ratio: 1.0,
+                memory_overcommit_ratio: 1.0,
+                max_host_memory_utilization_pct: 0,
+                balloon_reclaim_threshold_pct: 0,
+                pin_physical_cores: true,
+                uffd_lazy_memory: true,
+                default_huge_pages: Some(HugePagesConfig::Hugetlbfs2M),
+            },
+        }
+    }
+}
+
+/// Probes free disk bytes available on the mount backing `path` (walking up to
+/// the nearest existing ancestor directory when `path` does not yet exist).
+#[must_use]
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        #[allow(clippy::useless_conversion)]
+        fn into_u64(v: impl Into<u64>) -> u64 {
+            v.into()
+        }
+
+        let mut probe = path;
+        while !probe.exists() {
+            match probe.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+                _ => {
+                    probe = Path::new(".");
+                    break;
+                }
+            }
+        }
+        let stat = nix::sys::statvfs::statvfs(probe).ok()?;
+        let avail_blocks = into_u64(stat.blocks_available());
+        let frag_size = into_u64(stat.fragment_size());
+        Some(avail_blocks.saturating_mul(frag_size))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Auto-derives hot and warm CAS cache capacities from available disk bytes on
+/// the storage mount:
+/// - hot = `min(25% avail, 32 GiB)` (with a `64 MiB` floor when space allows)
+/// - warm = `min(50% avail, 96 GiB)` (always `>= hot`)
+///
+/// Falls back to [`LayerStoreConfig::default`] when available disk space cannot
+/// be queried.
+#[must_use]
+pub fn auto_layer_store_config(available_bytes: Option<u64>) -> LayerStoreConfig {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    const MIN_AUTO_CACHE_BYTES: u64 = 64 * MIB;
+    const MAX_AUTO_HOT_BYTES: u64 = 32 * GIB;
+    const MAX_AUTO_WARM_BYTES: u64 = 96 * GIB;
+
+    let Some(avail) = available_bytes.filter(|&bytes| bytes > 0) else {
+        return LayerStoreConfig::default();
+    };
+    let floor = MIN_AUTO_CACHE_BYTES.min(avail);
+    let hot = (avail / 4).min(MAX_AUTO_HOT_BYTES).max(floor);
+    let warm = (avail / 2).min(MAX_AUTO_WARM_BYTES).max(hot);
+    LayerStoreConfig {
+        hot_cache_capacity_bytes: hot,
+        warm_cache_capacity_bytes: warm,
+        ..LayerStoreConfig::default()
+    }
 }
 
 /// Resolves [`LayerStoreConfig`] from optional `MABOX_HOT_CACHE_MIB` and
@@ -1302,25 +1473,47 @@ pub fn layer_store_config_from_env() -> LayerStoreConfig {
     )
 }
 
+/// Resolves [`LayerStoreConfig`] by auto-sizing defaults from the available
+/// storage capacity of `state_dir` and overlaying explicit `MABOX_HOT_CACHE_MIB`
+/// and `MABOX_WARM_CACHE_MIB` environment overrides when set.
+#[must_use]
+pub fn layer_store_config_from_env_for_path(state_dir: &Path) -> LayerStoreConfig {
+    let base = auto_layer_store_config(available_disk_bytes(state_dir));
+    parse_layer_store_config_with_base(
+        base,
+        std::env::var("MABOX_HOT_CACHE_MIB").ok().as_deref(),
+        std::env::var("MABOX_WARM_CACHE_MIB").ok().as_deref(),
+    )
+}
+
 /// Parses optional hot/warm cache capacity overrides in MiB into a
-/// [`LayerStoreConfig`].
+/// [`LayerStoreConfig`] starting from [`LayerStoreConfig::default`].
 #[must_use]
 pub fn parse_layer_store_config(hot_mib: Option<&str>, warm_mib: Option<&str>) -> LayerStoreConfig {
+    parse_layer_store_config_with_base(LayerStoreConfig::default(), hot_mib, warm_mib)
+}
+
+/// Parses optional hot/warm cache capacity overrides in MiB on top of `base`.
+#[must_use]
+pub fn parse_layer_store_config_with_base(
+    mut base: LayerStoreConfig,
+    hot_mib: Option<&str>,
+    warm_mib: Option<&str>,
+) -> LayerStoreConfig {
     const MIB: u64 = 1024 * 1024;
-    let mut cfg = LayerStoreConfig::default();
     if let Some(mib) = hot_mib
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
     {
-        cfg.hot_cache_capacity_bytes = mib.saturating_mul(MIB);
+        base.hot_cache_capacity_bytes = mib.saturating_mul(MIB);
     }
     if let Some(mib) = warm_mib
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
     {
-        cfg.warm_cache_capacity_bytes = mib.saturating_mul(MIB);
+        base.warm_cache_capacity_bytes = mib.saturating_mul(MIB);
     }
-    cfg
+    base
 }
 
 impl fmt::Debug for FirecrackerRuntimeConfig {
@@ -1365,6 +1558,7 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("tap_network", &self.tap_network)
             .field("async_volume_sync", &self.async_volume_sync)
             .field("pin_physical_cores", &self.pin_physical_cores)
+            .field("default_huge_pages", &self.default_huge_pages)
             .finish()
     }
 }
@@ -1408,6 +1602,7 @@ impl FirecrackerRuntimeConfig {
             tap_network: TapNetworkConfig::default(),
             async_volume_sync: false,
             pin_physical_cores: false,
+            default_huge_pages: None,
         }
     }
 }
@@ -2869,10 +3064,13 @@ impl FirecrackerRuntime {
                 ProfileDriveCacheType::Writeback => DriveCacheType::Writeback,
                 ProfileDriveCacheType::Unsafe => DriveCacheType::Unsafe,
             });
-            let huge_pages = profile.huge_pages.map(|hp| match hp {
-                ProfileHugePages::None => HugePagesConfig::None,
-                ProfileHugePages::Size2M => HugePagesConfig::Hugetlbfs2M,
-            });
+            let huge_pages = profile
+                .huge_pages
+                .map(|hp| match hp {
+                    ProfileHugePages::None => HugePagesConfig::None,
+                    ProfileHugePages::Size2M => HugePagesConfig::Hugetlbfs2M,
+                })
+                .or(self.config.default_huge_pages);
             // 2 MiB hugetlbfs backing is incompatible with 4 KiB UFFD lazy restore.
             let prefer_uffd = self.config.uffd_lazy_memory
                 && profile.prefer_uffd
@@ -2927,13 +3125,14 @@ impl FirecrackerRuntime {
                 boot_args: self.config.boot_args.clone(),
                 track_dirty_pages: self.config.incremental_snapshots,
                 evict_on_pause: self.config.evict_on_pause,
-                prefer_uffd: self.config.uffd_lazy_memory,
+                prefer_uffd: self.config.uffd_lazy_memory
+                    && self.config.default_huge_pages != Some(HugePagesConfig::Hugetlbfs2M),
                 balloon: self.config.balloon.clone(),
                 golden_snapshot: default_golden,
                 smt: self.config.pin_physical_cores.then_some(false),
                 drive_io_engine: None,
                 rootfs_cache_type: None,
-                huge_pages: None,
+                huge_pages: self.config.default_huge_pages,
                 drive_rate_limiter: None,
                 async_volume_sync: self.config.async_volume_sync,
                 pin_physical_cores: self.config.pin_physical_cores,
@@ -9687,5 +9886,111 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         // killing it still turns it into a zombie until waited, so check with `nix` or clean up.
         let _ = exited;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zero_config_auto_defaults_and_host_presets_follow_adr013() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        // Worker shards & concurrency auto-sizing from host nproc.
+        assert_eq!(super::auto_worker_shards(1), 4);
+        assert_eq!(super::auto_worker_shards(16), 4);
+        assert_eq!(super::auto_worker_shards(48), 8);
+        assert_eq!(super::auto_worker_shards(96), 16);
+        assert_eq!(super::auto_worker_shards(192), 32);
+        assert_eq!(super::auto_worker_shards(512), 32);
+
+        assert_eq!(super::auto_worker_concurrency(1), 8);
+        assert_eq!(super::auto_worker_concurrency(16), 8);
+        assert_eq!(super::auto_worker_concurrency(48), 24);
+        assert_eq!(super::auto_worker_concurrency(96), 48);
+        assert_eq!(super::auto_worker_concurrency(192), 64);
+
+        // Disk-backed CAS hot/warm auto-sizing with overrides.
+        assert_eq!(
+            super::auto_layer_store_config(None),
+            mabox_storage::LayerStoreConfig::default()
+        );
+        let nvme_4tb = super::auto_layer_store_config(Some(4096 * GIB));
+        assert_eq!(nvme_4tb.hot_cache_capacity_bytes, 32 * GIB);
+        assert_eq!(nvme_4tb.warm_cache_capacity_bytes, 96 * GIB);
+
+        let disk_100g = super::auto_layer_store_config(Some(100 * GIB));
+        assert_eq!(disk_100g.hot_cache_capacity_bytes, 25 * GIB);
+        assert_eq!(disk_100g.warm_cache_capacity_bytes, 50 * GIB);
+
+        let tiny_disk = super::auto_layer_store_config(Some(128 * MIB));
+        assert_eq!(tiny_disk.hot_cache_capacity_bytes, 64 * MIB);
+        assert_eq!(tiny_disk.warm_cache_capacity_bytes, 64 * MIB);
+
+        let overridden = super::parse_layer_store_config_with_base(nvme_4tb, Some("4096"), None);
+        assert_eq!(overridden.hot_cache_capacity_bytes, 4096 * MIB);
+        assert_eq!(overridden.warm_cache_capacity_bytes, 96 * GIB);
+
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir();
+            assert!(super::available_disk_bytes(&tmp).is_some_and(|b| b > 0));
+            let non_existent = tmp.join("mabox-statvfs-nonexistent-subdir-check");
+            assert!(super::available_disk_bytes(&non_existent).is_some_and(|b| b > 0));
+        }
+
+        // Semantic HostPreset parsing and defaults.
+        assert_eq!(
+            super::HostPreset::parse("").expect("empty"),
+            super::HostPreset::Balanced
+        );
+        assert_eq!(
+            super::HostPreset::parse("balanced").expect("balanced"),
+            super::HostPreset::Balanced
+        );
+        assert_eq!(
+            super::HostPreset::parse("agent-density").expect("agent-density"),
+            super::HostPreset::AgentDensity
+        );
+        assert_eq!(
+            super::HostPreset::parse("ci-dedicated").expect("ci-dedicated"),
+            super::HostPreset::CiDedicated
+        );
+        assert!(super::HostPreset::parse("invalid-preset").is_err());
+
+        let balanced = super::HostPreset::Balanced.defaults();
+        assert!((balanced.cpu_overcommit_ratio - 1.5).abs() < f64::EPSILON);
+        assert!((balanced.memory_overcommit_ratio - 1.25).abs() < f64::EPSILON);
+        assert_eq!(balanced.max_host_memory_utilization_pct, 85);
+        assert_eq!(balanced.balloon_reclaim_threshold_pct, 75);
+        assert!(!balanced.pin_physical_cores);
+        assert_eq!(balanced.default_huge_pages, None);
+
+        let density = super::HostPreset::AgentDensity.defaults();
+        assert!((density.cpu_overcommit_ratio - 2.0).abs() < f64::EPSILON);
+        assert!((density.memory_overcommit_ratio - 2.0).abs() < f64::EPSILON);
+        assert!(density.uffd_lazy_memory);
+
+        let ci = super::HostPreset::CiDedicated.defaults();
+        assert!((ci.cpu_overcommit_ratio - 1.0).abs() < f64::EPSILON);
+        assert!((ci.memory_overcommit_ratio - 1.0).abs() < f64::EPSILON);
+        assert!(ci.pin_physical_cores);
+        assert_eq!(
+            ci.default_huge_pages,
+            Some(super::HugePagesConfig::Hugetlbfs2M)
+        );
+
+        // Verify host default_huge_pages flows into resolve_profile_settings and disables incompatible UFFD.
+        let mut cfg =
+            super::FirecrackerRuntimeConfig::new("/bin/true", "/vmlinux", std::env::temp_dir());
+        cfg.uffd_lazy_memory = true;
+        cfg.pin_physical_cores = true;
+        cfg.default_huge_pages = Some(super::HugePagesConfig::Hugetlbfs2M);
+        let rt = FirecrackerRuntime::new(cfg);
+        let settings = rt.resolve_vm_settings(&SandboxPolicy::default());
+        assert_eq!(
+            settings.huge_pages,
+            Some(super::HugePagesConfig::Hugetlbfs2M)
+        );
+        assert!(!settings.prefer_uffd);
+        assert!(settings.pin_physical_cores);
+        assert_eq!(settings.smt, Some(false));
     }
 }

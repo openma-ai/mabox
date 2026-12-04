@@ -41,8 +41,24 @@ use super::{
 };
 
 /// Default consistent-hash shard count for OS-backed runtimes (`Firecracker`,
-/// `AppleVz`, `LinuxNamespace`, `Wsl`, `Container`).
+/// `AppleVz`, `LinuxNamespace`, `Wsl`, `Container`) when host parallelism is not
+/// explicitly auto-sized.
 pub const DEFAULT_WORKER_SHARDS: usize = 64;
+
+/// Auto-derives consistent-hash shard count from host logical CPU count
+/// (`(nproc / 6).clamp(4, 32)`), matching ADR-013 zero-config Pareto defaults.
+#[must_use]
+pub fn auto_worker_shards(nproc: usize) -> usize {
+    (nproc / 6).clamp(4, 32)
+}
+
+/// Auto-derives concurrent lifecycle operation budget from host logical CPU
+/// count (`(nproc / 2).clamp(8, 64)`), matching ADR-013 zero-config Pareto
+/// defaults.
+#[must_use]
+pub fn auto_worker_concurrency(nproc: usize) -> usize {
+    (nproc / 2).clamp(8, 64)
+}
 
 /// Default bounded parallelism for graceful / Spot preemption shard draining.
 pub const DEFAULT_DRAIN_CONCURRENCY: usize = 8;

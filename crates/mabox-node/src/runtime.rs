@@ -127,13 +127,58 @@ impl RuntimeSelection {
         report: &HostRuntimeReport,
         cloud_only: bool,
     ) -> Result<RuntimeBackendKind, String> {
+        self.resolve_for_node(report, cloud_only, false)
+    }
+
+    /// Resolves the concrete backend kind for a node agent, optionally allowing
+    /// hardware-virtualized bare-metal macOS (`AppleVz` / Apple
+    /// `Virtualization.framework`) alongside Linux KVM (`Firecracker`) in cloud
+    /// mode while still strictly forbidding non-VM fallbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable error when cloud mode requests an unpermitted
+    /// backend or when no usable isolated runtime is available on the host.
+    #[allow(clippy::too_many_lines)]
+    pub fn resolve_for_node(
+        self,
+        report: &HostRuntimeReport,
+        cloud_only: bool,
+        allow_cloud_apple_vz: bool,
+    ) -> Result<RuntimeBackendKind, String> {
         if cloud_only {
             return match self {
-                Self::Auto | Self::Firecracker => {
+                Self::Auto => {
+                    if report.firecracker.kvm {
+                        Ok(RuntimeBackendKind::Firecracker)
+                    } else if allow_cloud_apple_vz
+                        && report.os == "macos"
+                        && report.apple_vz.available
+                    {
+                        Ok(RuntimeBackendKind::AppleVz)
+                    } else {
+                        Err("cloud mode requires Linux KVM (/dev/kvm) and Firecracker; weaker fallbacks are forbidden".to_owned())
+                    }
+                }
+                Self::Firecracker => {
                     if report.firecracker.kvm {
                         Ok(RuntimeBackendKind::Firecracker)
                     } else {
                         Err("cloud mode requires Linux KVM (/dev/kvm) and Firecracker; weaker fallbacks are forbidden".to_owned())
+                    }
+                }
+                Self::AppleVz if allow_cloud_apple_vz => {
+                    if report.os == "macos" && report.apple_vz.available {
+                        Ok(RuntimeBackendKind::AppleVz)
+                    } else {
+                        let detail = report
+                            .apple_vz
+                            .detail
+                            .as_deref()
+                            .unwrap_or("Apple Virtualization.framework is unavailable");
+                        Err(format!(
+                            "cloud bare-metal macOS runtime (apple-vz) requested but unavailable ({detail})"
+                        ))
                     }
                 }
                 Self::AppleVz
@@ -873,6 +918,27 @@ impl ManagedRuntime {
         }
     }
 
+    /// Ensures any LRU-evicted macOS guest sandbox is transparently swapped
+    /// back into one of the physical Mac's 2 active VM slots before executing
+    /// guest RPCs. No-op on non-`AppleVz` backends and Linux microVMs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError::AppleVz`] if swapping the macOS VM back
+    /// into a physical slot fails.
+    pub fn ensure_slot_resident(&mut self, id: &SandboxId) -> Result<bool, ManagedRuntimeError> {
+        match self {
+            Self::AppleVz(runtime) => runtime
+                .ensure_slot_resident(id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::Firecracker(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => Ok(false),
+        }
+    }
+
     /// Returns a lock-free [`ConcurrentExecHandle`] when the active backend
     /// supports lock-free concurrent `exec` against the same sandbox.
     ///
@@ -1509,6 +1575,11 @@ mod tests {
                 available: apple_vz,
                 kernel_path: apple_vz.then(|| PathBuf::from("/tmp/vmlinux")),
                 rootfs_path: apple_vz.then(|| PathBuf::from("/tmp/rootfs.ext4")),
+                macos_guest_supported: apple_vz,
+                max_concurrent_macos_vms: if apple_vz { 2 } else { 0 },
+                macos_image_dir: None,
+                macos_guest_available: false,
+                xcode_versions: Vec::new(),
                 detail: None,
             },
             linux_ns: LinuxNamespaceCapabilities {
@@ -1572,6 +1643,36 @@ mod tests {
         assert!(
             RuntimeSelection::AppleVz
                 .resolve(&kvm_report, true)
+                .is_err()
+        );
+
+        // Bare-metal Mac cloud nodes explicitly permitting hardware AppleVz
+        // accept AppleVz while continuing to forbid non-VM fallbacks.
+        assert_eq!(
+            RuntimeSelection::AppleVz
+                .resolve_for_node(&report, true, true)
+                .expect("bare-metal macOS cloud mode permits hardware apple-vz"),
+            RuntimeBackendKind::AppleVz
+        );
+        assert_eq!(
+            RuntimeSelection::Auto
+                .resolve_for_node(&report, true, true)
+                .expect("auto selects hardware apple-vz when permitted on macOS"),
+            RuntimeBackendKind::AppleVz
+        );
+        assert!(
+            RuntimeSelection::Container
+                .resolve_for_node(&report, true, true)
+                .is_err()
+        );
+        assert!(
+            RuntimeSelection::LinuxNamespace
+                .resolve_for_node(&report, true, true)
+                .is_err()
+        );
+        assert!(
+            RuntimeSelection::InMemory
+                .resolve_for_node(&report, true, true)
                 .is_err()
         );
     }

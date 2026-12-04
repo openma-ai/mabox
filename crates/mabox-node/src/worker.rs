@@ -1243,10 +1243,15 @@ async fn execute_exec_signal_dispatch<T: ControlTransport>(
     let signal = dispatch.signal;
 
     let handle_res = {
-        let guard = shard.lock().await;
+        let mut guard = shard.lock().await;
         SandboxId::new(sandbox_name)
             .map_err(|e| e.to_string())
             .and_then(|id| {
+                let _ = guard
+                    .agent_mut()
+                    .runtime_mut()
+                    .ensure_slot_resident(&id)
+                    .map_err(|e| e.to_string())?;
                 guard
                     .agent()
                     .runtime()
@@ -1321,10 +1326,15 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
     let rpc_id = dispatch.rpc_id.clone();
     let shard = Arc::clone(&ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())]);
     let handle_res = {
-        let guard = shard.lock().await;
+        let mut guard = shard.lock().await;
         SandboxId::new(dispatch.sandbox.clone())
             .map_err(|e| e.to_string())
             .and_then(|id| {
+                let _ = guard
+                    .agent_mut()
+                    .runtime_mut()
+                    .ensure_slot_resident(&id)
+                    .map_err(|e| e.to_string())?;
                 guard
                     .agent()
                     .runtime()
@@ -1778,9 +1788,14 @@ fn validate_apply_spec(
         .and_then(|profile| profile.rootfs_ref.as_deref());
     let allowed_template_cas = request.spec.policy.template.is_some()
         && mabox_storage::parse_cas_ref(&spec.image_ref).is_some_and(|r| r.is_ok());
+    let allowed_controlled_macos = matches!(
+        spec.image_ref.trim().to_ascii_lowercase().as_str(),
+        "macos" | "macos://default"
+    );
     if spec.image_ref == cloud_artifact_rootfs
         || profile_rootfs.is_some_and(|allowed| spec.image_ref == allowed)
         || allowed_template_cas
+        || allowed_controlled_macos
     {
         return Ok(spec);
     }
@@ -1955,6 +1970,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     ctx.op_done_notify.notify_one();
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_exec_dispatch<T: ControlTransport>(
     ctx: WorkerShared<T>,
     dispatch: NodeExecDispatch,
@@ -1974,10 +1990,15 @@ async fn execute_exec_dispatch<T: ControlTransport>(
                 sandbox_id,
                 guest_request,
             }) => match owned_guard
-                .agent()
-                .runtime()
-                .concurrent_exec_handle(&sandbox_id)
-            {
+                .agent_mut()
+                .runtime_mut()
+                .ensure_slot_resident(&sandbox_id)
+                .and_then(|_| {
+                    owned_guard
+                        .agent()
+                        .runtime()
+                        .concurrent_exec_handle(&sandbox_id)
+                }) {
                 Ok(Some(handle)) => {
                     // Release shard mutex BEFORE guest VSOCK I/O so concurrent
                     // execs against the exact same sandbox run in parallel, and

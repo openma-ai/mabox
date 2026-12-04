@@ -21,8 +21,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -75,6 +75,495 @@ const POLL_BACKOFF_MAX: Duration = Duration::from_millis(8);
 /// Snapshot's device geometry while occupying zero bytes until written.
 pub const DEFAULT_DATA_DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
+/// Hard Apple Silicon `Virtualization.framework` & macOS SLA concurrency limit
+/// for simultaneously running macOS guest VMs on one physical Mac host.
+///
+/// Linux microVMs on the same Mac host are NOT subject to this limit.
+pub const APPLE_MAX_CONCURRENT_MACOS_VMS: usize = 2;
+
+const DEFAULT_MACOS_SLOT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const WARM_CACHE_MOUNT_TAG: &str = "mabox_cache";
+
+/// Guest operating system booted inside `mabox-vz-helper`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VzGuestOs {
+    #[default]
+    Linux,
+    MacOs,
+}
+
+/// Discovered local macOS guest image bundle (compatible with Apple Silicon
+/// `VZMacOSBootLoader` + `VZMacPlatformConfiguration` + APFS `CoW` cloning).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MacosGuestImageBundle {
+    pub dir: PathBuf,
+    pub disk_image: PathBuf,
+    pub auxiliary_storage: PathBuf,
+    pub hardware_model: PathBuf,
+    pub machine_identifier: Option<PathBuf>,
+    pub golden_vmstate: Option<PathBuf>,
+}
+
+/// Validates and loads a macOS guest image bundle directory containing
+/// `disk.img`, `aux.img`, and `hardware-model.bin`.
+#[must_use]
+pub fn load_macos_image_bundle(dir: &Path) -> Option<MacosGuestImageBundle> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let disk_image = dir.join("disk.img");
+    let auxiliary_storage = dir.join("aux.img");
+    let hardware_model = dir.join("hardware-model.bin");
+    if !disk_image.is_file() || !auxiliary_storage.is_file() || !hardware_model.is_file() {
+        return None;
+    }
+    let machine_identifier = dir.join("machine-id.bin");
+    let golden_vmstate = dir.join("vmstate.vz");
+    Some(MacosGuestImageBundle {
+        dir: dir.to_path_buf(),
+        disk_image,
+        auxiliary_storage,
+        hardware_model,
+        machine_identifier: machine_identifier.is_file().then_some(machine_identifier),
+        golden_vmstate: golden_vmstate.is_file().then_some(golden_vmstate),
+    })
+}
+
+/// Discovers a local macOS guest image bundle from `MABOX_MACOS_IMAGE_DIR` or
+/// `~/.mabox/artifacts/macos`.
+#[must_use]
+pub fn discover_local_macos_image_bundle() -> Option<MacosGuestImageBundle> {
+    if let Some(raw) = env::var_os("MABOX_MACOS_IMAGE_DIR")
+        && !raw.is_empty()
+        && let Some(bundle) = load_macos_image_bundle(Path::new(&raw))
+    {
+        return Some(bundle);
+    }
+    load_macos_image_bundle(&default_local_artifacts_dir().join("macos"))
+}
+
+/// Detects installed Xcode versions on a bare-metal macOS host for pool
+/// capability reporting (returns an empty list on non-macOS hosts or when only
+/// Command Line Tools are installed).
+#[must_use]
+#[allow(clippy::missing_const_for_fn)]
+pub fn detect_host_xcode_versions() -> Vec<String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut versions = std::collections::BTreeSet::new();
+        if let Ok(output) = Command::new("xcodebuild")
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(first_line) = text.lines().next()
+                && let Some(ver) = first_line.trim().strip_prefix("Xcode ")
+                && !ver.trim().is_empty()
+            {
+                versions.insert(ver.trim().to_owned());
+            }
+        }
+        if let Ok(entries) = fs::read_dir("/Applications") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if !name_str.starts_with("Xcode") || !name_str.ends_with(".app") {
+                    continue;
+                }
+                let plist = entry.path().join("Contents").join("Info.plist");
+                if !plist.is_file() {
+                    continue;
+                }
+                if let Ok(out) = Command::new("defaults")
+                    .args(["read"])
+                    .arg(&plist)
+                    .arg("CFBundleShortVersionString")
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    && out.status.success()
+                {
+                    let ver = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    if !ver.is_empty() {
+                        versions.insert(ver);
+                    }
+                }
+            }
+        }
+        versions.into_iter().collect()
+    }
+}
+
+/// Observational telemetry for the physical host's 2-slot active macOS VM pool.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MacosSlotStats {
+    pub max_active_slots: usize,
+    pub active_slots: usize,
+    pub evictions_total: u64,
+    pub swap_ins_total: u64,
+    pub active_sandboxes: Vec<String>,
+}
+
+#[derive(Debug)]
+struct ActiveMacosSlot {
+    sandbox_id: SandboxId,
+    last_used_seq: u64,
+    in_flight_execs: usize,
+    starting: bool,
+    evicting: bool,
+    ctl_socket: Option<PathBuf>,
+    eviction_vmstate_path: Option<PathBuf>,
+    evicted_flag: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Debug)]
+struct MacosSlotCoordinatorState {
+    active: HashMap<SandboxId, ActiveMacosSlot>,
+    next_seq: u64,
+    evictions_total: u64,
+    swap_ins_total: u64,
+}
+
+/// Cross-shard coordinator enforcing Apple's physical 2-VM concurrent macOS
+/// guest limit while enabling logical N-sandbox oversubscription via automatic
+/// LRU `pause -> saveMachineStateTo -> stop` slot eviction and demand swap-in.
+///
+/// One [`Arc<MacosVmSlotCoordinator>`] is shared across all 64 worker shards in
+/// `mabox-node-agent` so no shard combination can ever exceed 2 simultaneously
+/// running macOS VMs on a single physical Mac.
+#[derive(Debug)]
+pub struct MacosVmSlotCoordinator {
+    max_active_slots: usize,
+    slot_wait_timeout: Duration,
+    state: Mutex<MacosSlotCoordinatorState>,
+    changed: Condvar,
+}
+
+impl MacosVmSlotCoordinator {
+    /// Creates a new coordinator clamped strictly to `1..=2` active macOS VM slots.
+    #[must_use]
+    pub fn new(max_active_slots: usize) -> Self {
+        Self {
+            max_active_slots: max_active_slots.clamp(1, APPLE_MAX_CONCURRENT_MACOS_VMS),
+            slot_wait_timeout: DEFAULT_MACOS_SLOT_WAIT_TIMEOUT,
+            state: Mutex::new(MacosSlotCoordinatorState {
+                active: HashMap::new(),
+                next_seq: 1,
+                evictions_total: 0,
+                swap_ins_total: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Configures how long slot acquisition waits when all active macOS VM
+    /// slots are simultaneously executing guest commands.
+    #[must_use]
+    pub const fn with_slot_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.slot_wait_timeout = timeout;
+        self
+    }
+
+    /// Returns the hard-capped physical concurrency ceiling (`1` or `2`).
+    #[must_use]
+    pub const fn max_active_slots(&self) -> usize {
+        self.max_active_slots
+    }
+
+    /// Returns a point-in-time snapshot of active slots and swap counters.
+    #[must_use]
+    pub fn stats(&self) -> MacosSlotStats {
+        let Ok(guard) = self.state.lock() else {
+            return MacosSlotStats {
+                max_active_slots: self.max_active_slots,
+                ..MacosSlotStats::default()
+            };
+        };
+        let mut active_sandboxes: Vec<String> = guard
+            .active
+            .keys()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        active_sandboxes.sort();
+        MacosSlotStats {
+            max_active_slots: self.max_active_slots,
+            active_slots: guard.active.len(),
+            evictions_total: guard.evictions_total,
+            swap_ins_total: guard.swap_ins_total,
+            active_sandboxes,
+        }
+    }
+
+    /// Reserves one physical macOS VM slot for `sandbox_id`.
+    ///
+    /// When all `max_active_slots` (<= 2) are occupied, atomically picks the
+    /// least-recently-used idle macOS VM (`in_flight_execs == 0`), freezes its
+    /// full hardware state via `pause -> saveMachineStateTo -> stop` over its
+    /// control socket, marks it slot-evicted for transparent demand swap-in,
+    /// and transfers the freed physical slot to `sandbox_id`.
+    ///
+    /// Returns the evicted victim [`SandboxId`] if an LRU eviction occurred.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::Control`] if all active macOS VM slots
+    /// remain busy executing commands past `slot_wait_timeout`, or if freezing
+    /// the victim VM fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn reserve_slot(
+        &self,
+        sandbox_id: &SandboxId,
+    ) -> Result<Option<SandboxId>, AppleVzRuntimeError> {
+        let deadline = Instant::now() + self.slot_wait_timeout;
+        let mut evicted_victim: Option<SandboxId> = None;
+
+        loop {
+            let victim_to_evict = {
+                let mut guard = self.state.lock().map_err(|_| {
+                    AppleVzRuntimeError::Control("macOS VM slot coordinator mutex poisoned".into())
+                })?;
+
+                // If sandbox already owns a slot, mark starting and reuse it.
+                if guard.active.contains_key(sandbox_id) {
+                    guard.next_seq = guard.next_seq.saturating_add(1);
+                    let seq = guard.next_seq;
+                    if let Some(existing) = guard.active.get_mut(sandbox_id) {
+                        existing.last_used_seq = seq;
+                        existing.starting = true;
+                    }
+                    return Ok(evicted_victim);
+                }
+
+                if guard.active.len() < self.max_active_slots {
+                    guard.next_seq = guard.next_seq.saturating_add(1);
+                    let seq = guard.next_seq;
+                    guard.active.insert(
+                        sandbox_id.clone(),
+                        ActiveMacosSlot {
+                            sandbox_id: sandbox_id.clone(),
+                            last_used_seq: seq,
+                            in_flight_execs: 0,
+                            starting: true,
+                            evicting: false,
+                            ctl_socket: None,
+                            eviction_vmstate_path: None,
+                            evicted_flag: None,
+                        },
+                    );
+                    return Ok(evicted_victim);
+                }
+
+                // Pick the least-recently-used idle macOS VM slot.
+                let victim_id = guard
+                    .active
+                    .values()
+                    .filter(|slot| !slot.starting && !slot.evicting && slot.in_flight_execs == 0)
+                    .min_by_key(|slot| slot.last_used_seq)
+                    .map(|slot| slot.sandbox_id.clone());
+
+                if let Some(vid) = victim_id
+                    && let Some(slot) = guard.active.get_mut(&vid)
+                {
+                    slot.evicting = true;
+                    Some((
+                        vid,
+                        slot.ctl_socket.clone(),
+                        slot.eviction_vmstate_path.clone(),
+                        slot.evicted_flag.clone(),
+                    ))
+                } else {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(AppleVzRuntimeError::Control(format!(
+                            "all {} physical macOS VM slot(s) are actively busy; retry once an exec finishes or scale out to another Mac node",
+                            self.max_active_slots
+                        )));
+                    }
+                    let wait_for = (deadline - now).min(Duration::from_millis(250));
+                    let _ = self.changed.wait_timeout(guard, wait_for);
+                    None
+                }
+            };
+
+            let Some((victim_id, ctl_socket, vmstate_path, evicted_flag)) = victim_to_evict else {
+                continue;
+            };
+
+            let evict_res = (|| -> Result<(), AppleVzRuntimeError> {
+                if let Some(ctl) = &ctl_socket
+                    && ctl.exists()
+                {
+                    let _ = send_ctl_command(ctl, r#"{"cmd":"pause"}"#);
+                    if let Some(state_path) = &vmstate_path {
+                        if let Some(parent) = state_path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let save_cmd = serde_json::json!({
+                            "cmd": "save",
+                            "state_path": state_path.display().to_string(),
+                        })
+                        .to_string();
+                        send_ctl_command(ctl, &save_cmd)?;
+                    }
+                    let _ = send_ctl_command(ctl, r#"{"cmd":"stop"}"#);
+                }
+                if let Some(flag) = &evicted_flag {
+                    flag.store(true, Ordering::Release);
+                }
+                Ok(())
+            })();
+
+            let mut guard = self.state.lock().map_err(|_| {
+                AppleVzRuntimeError::Control("macOS VM slot coordinator mutex poisoned".into())
+            })?;
+            match evict_res {
+                Ok(()) => {
+                    guard.active.remove(&victim_id);
+                    guard.evictions_total = guard.evictions_total.saturating_add(1);
+                    evicted_victim = Some(victim_id);
+                    self.changed.notify_all();
+                }
+                Err(error) => {
+                    if let Some(slot) = guard.active.get_mut(&victim_id) {
+                        slot.evicting = false;
+                    }
+                    self.changed.notify_all();
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Commits live control socket & eviction metadata once `mabox-vz-helper`
+    /// has finished booting a reserved macOS VM slot.
+    pub fn commit_slot(
+        &self,
+        sandbox_id: &SandboxId,
+        ctl_socket: PathBuf,
+        eviction_vmstate_path: PathBuf,
+        evicted_flag: Arc<AtomicBool>,
+        is_swap_in: bool,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.next_seq = guard.next_seq.saturating_add(1);
+            let seq = guard.next_seq;
+            if is_swap_in {
+                guard.swap_ins_total = guard.swap_ins_total.saturating_add(1);
+            }
+            if let Some(slot) = guard.active.get_mut(sandbox_id) {
+                slot.last_used_seq = seq;
+                slot.starting = false;
+                slot.evicting = false;
+                slot.ctl_socket = Some(ctl_socket);
+                slot.eviction_vmstate_path = Some(eviction_vmstate_path);
+                slot.evicted_flag = Some(evicted_flag);
+            } else {
+                guard.active.insert(
+                    sandbox_id.clone(),
+                    ActiveMacosSlot {
+                        sandbox_id: sandbox_id.clone(),
+                        last_used_seq: seq,
+                        in_flight_execs: 0,
+                        starting: false,
+                        evicting: false,
+                        ctl_socket: Some(ctl_socket),
+                        eviction_vmstate_path: Some(eviction_vmstate_path),
+                        evicted_flag: Some(evicted_flag),
+                    },
+                );
+            }
+            self.changed.notify_all();
+        }
+    }
+
+    /// Releases a physical macOS VM slot (called on `destroy`, explicit
+    /// pause-eviction, or boot failure rollback).
+    pub fn release_slot(&self, sandbox_id: &SandboxId) {
+        if let Ok(mut guard) = self.state.lock()
+            && guard.active.remove(sandbox_id).is_some()
+        {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Pins an active macOS VM slot against LRU eviction for the duration of
+    /// one guest VSOCK `exec` / `fs` / `archive` call and refreshes its LRU timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::Control`] if the sandbox is currently
+    /// evicted or being evicted from its physical macOS VM slot.
+    pub fn acquire_exec_lease(
+        self: &Arc<Self>,
+        sandbox_id: &SandboxId,
+    ) -> Result<MacosExecLease, AppleVzRuntimeError> {
+        let mut guard = self.state.lock().map_err(|_| {
+            AppleVzRuntimeError::Control("macOS VM slot coordinator mutex poisoned".into())
+        })?;
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        let seq = guard.next_seq;
+        let slot = guard.active.get_mut(sandbox_id).ok_or_else(|| {
+            AppleVzRuntimeError::Control(format!(
+                "macOS sandbox {sandbox_id} is currently slot-evicted and must swap in before exec"
+            ))
+        })?;
+        if slot.evicting {
+            return Err(AppleVzRuntimeError::Control(format!(
+                "macOS sandbox {sandbox_id} is being evicted from its physical slot; retry exec"
+            )));
+        }
+        slot.in_flight_execs = slot.in_flight_execs.saturating_add(1);
+        slot.last_used_seq = seq;
+        Ok(MacosExecLease {
+            coordinator: Arc::clone(self),
+            sandbox_id: sandbox_id.clone(),
+        })
+    }
+}
+
+/// RAII pin held inside [`VzExecHandle`] while a guest command runs against an
+/// active macOS VM slot so another shard cannot evict it mid-command.
+#[derive(Debug)]
+pub struct MacosExecLease {
+    coordinator: Arc<MacosVmSlotCoordinator>,
+    sandbox_id: SandboxId,
+}
+
+impl Clone for MacosExecLease {
+    fn clone(&self) -> Self {
+        if let Ok(mut guard) = self.coordinator.state.lock()
+            && let Some(slot) = guard.active.get_mut(&self.sandbox_id)
+        {
+            slot.in_flight_execs = slot.in_flight_execs.saturating_add(1);
+        }
+        Self {
+            coordinator: Arc::clone(&self.coordinator),
+            sandbox_id: self.sandbox_id.clone(),
+        }
+    }
+}
+
+impl Drop for MacosExecLease {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.coordinator.state.lock()
+            && let Some(slot) = guard.active.get_mut(&self.sandbox_id)
+        {
+            slot.in_flight_execs = slot.in_flight_execs.saturating_sub(1);
+            if slot.in_flight_execs == 0 {
+                self.coordinator.changed.notify_all();
+            }
+        }
+    }
+}
+
 /// Observational macOS `Virtualization.framework` capability report.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -87,12 +576,27 @@ pub struct AppleVzCapabilities {
     pub helper_ready: bool,
     /// Whether both Linux kernel and rootfs artifacts exist for local VZ boot.
     pub artifacts_ready: bool,
-    /// True when `AppleVzRuntime` can launch microVMs immediately.
+    /// True when `AppleVzRuntime` can launch Linux or macOS VMs immediately.
     pub available: bool,
     /// Resolved kernel image path, if discovered.
     pub kernel_path: Option<PathBuf>,
     /// Resolved default rootfs ext4 path, if discovered.
     pub rootfs_path: Option<PathBuf>,
+    /// Whether this Apple Silicon host supports native macOS Guest VMs (`VZMacOSBootLoader`).
+    #[serde(default)]
+    pub macos_guest_supported: bool,
+    /// Hard Apple Silicon concurrent macOS Guest VM limit (`2` on Apple Silicon macOS).
+    #[serde(default)]
+    pub max_concurrent_macos_vms: u8,
+    /// Discovered local macOS guest image bundle directory (`disk.img`, `aux.img`, `hardware-model.bin`).
+    #[serde(default)]
+    pub macos_image_dir: Option<PathBuf>,
+    /// True when macOS Guest VMs can launch immediately on this host.
+    #[serde(default)]
+    pub macos_guest_available: bool,
+    /// Detected Xcode versions installed on this bare-metal macOS host.
+    #[serde(default)]
+    pub xcode_versions: Vec<String>,
     /// Human-readable status or setup guidance.
     pub detail: Option<String>,
 }
@@ -166,6 +670,11 @@ pub fn probe_apple_vz_capabilities() -> AppleVzCapabilities {
             available: false,
             kernel_path: None,
             rootfs_path: None,
+            macos_guest_supported: false,
+            max_concurrent_macos_vms: 0,
+            macos_image_dir: None,
+            macos_guest_available: false,
+            xcode_versions: Vec::new(),
             detail: Some("Apple Virtualization.framework is only available on macOS".to_owned()),
         }
     }
@@ -188,6 +697,12 @@ pub fn probe_apple_vz_capabilities() -> AppleVzCapabilities {
             == Some(1);
 
         let save_restore_supported = hv_supported && cfg!(target_arch = "aarch64");
+        let macos_guest_supported = hv_supported && cfg!(target_arch = "aarch64");
+        let max_concurrent_macos_vms = if macos_guest_supported {
+            u8::try_from(APPLE_MAX_CONCURRENT_MACOS_VMS).unwrap_or(2)
+        } else {
+            0
+        };
         let helper_override = env::var_os("MABOX_VZ_HELPER_BIN")
             .map(PathBuf::from)
             .filter(|path| path.is_file());
@@ -198,7 +713,11 @@ pub fn probe_apple_vz_capabilities() -> AppleVzCapabilities {
         let kernel_path = discover_local_kernel_image();
         let rootfs_path = discover_local_rootfs_image();
         let artifacts_ready = kernel_path.is_some() && rootfs_path.is_some();
-        let available = hv_supported && helper_ready && artifacts_ready;
+        let macos_bundle = discover_local_macos_image_bundle();
+        let macos_image_dir = macos_bundle.as_ref().map(|b| b.dir.clone());
+        let macos_guest_available = macos_guest_supported && helper_ready && macos_bundle.is_some();
+        let xcode_versions = detect_host_xcode_versions();
+        let available = hv_supported && helper_ready && (artifacts_ready || macos_guest_available);
 
         let detail = if !hv_supported {
             Some("macOS Hypervisor support (kern.hv_support=1) is unavailable".to_owned())
@@ -207,14 +726,14 @@ pub fn probe_apple_vz_capabilities() -> AppleVzCapabilities {
                 "install Xcode Command Line Tools (swiftc + codesign) or set MABOX_VZ_HELPER_BIN"
                     .to_owned(),
             )
-        } else if !artifacts_ready {
+        } else if !artifacts_ready && !macos_guest_available {
             Some(format!(
                 "Virtualization.framework ready; run `mabox init` (or scripts/build-local-vm-artifacts.sh) to install kernel & rootfs under {}",
                 default_local_artifacts_dir().display()
             ))
         } else {
             Some(format!(
-                "Apple Virtualization.framework ready (save/restore={save_restore_supported})"
+                "Apple Virtualization.framework ready (save/restore={save_restore_supported}, macos_guest={macos_guest_available}, max_macos_vms={max_concurrent_macos_vms})"
             ))
         };
 
@@ -226,6 +745,11 @@ pub fn probe_apple_vz_capabilities() -> AppleVzCapabilities {
             available,
             kernel_path,
             rootfs_path,
+            macos_guest_supported,
+            max_concurrent_macos_vms,
+            macos_image_dir,
+            macos_guest_available,
+            xcode_versions,
             detail,
         }
     }
@@ -271,6 +795,17 @@ pub struct AppleVzRuntimeConfig {
     /// hosts where Rosetta is installed so Linux `x86_64` binaries run inside
     /// ARM64 microVMs (`MABOX_VZ_ROSETTA=1`).
     pub enable_rosetta: bool,
+    /// Optional default macOS guest image bundle directory (`disk.img`,
+    /// `aux.img`, `hardware-model.bin`) used when launching `macos://` sandboxes.
+    pub macos_image_dir: Option<PathBuf>,
+    /// Shared cross-shard 2-slot active macOS VM coordinator enforcing Apple's
+    /// physical concurrency ceiling with automatic LRU `saveMachineStateTo`
+    /// eviction and demand swap-in.
+    pub macos_slot_coordinator: Arc<MacosVmSlotCoordinator>,
+    /// Optional persistent host warm-cache directory (`MABOX_VZ_WARM_CACHE_DIR`)
+    /// exposed to VMs as a read-write `VirtioFS` share (`tag = "mabox_cache"`)
+    /// for shared `DerivedData` / `SourcePackages` / Cargo build caches.
+    pub warm_cache_dir: Option<PathBuf>,
     /// Optional secret values resolved locally by secret name (tests / local dev).
     pub secret_overrides: BTreeMap<String, String>,
     /// Extra upstream CA PEM trusted by `mabox-proxy` (tests).
@@ -310,6 +845,15 @@ impl AppleVzRuntimeConfig {
         let evict_on_pause = parse_env_bool("MABOX_EVICT_ON_PAUSE", arm64_macos);
         let enable_rosetta = parse_env_bool("MABOX_VZ_ROSETTA", false);
         let profiles = ProfileCatalog::from_env().unwrap_or_else(|_| ProfileCatalog::builtin());
+        let macos_image_dir = discover_local_macos_image_bundle().map(|b| b.dir);
+        let max_macos_slots = env::var("MABOX_MACOS_MAX_ACTIVE_VMS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(APPLE_MAX_CONCURRENT_MACOS_VMS);
+        let macos_slot_coordinator = Arc::new(MacosVmSlotCoordinator::new(max_macos_slots));
+        let warm_cache_dir = env::var_os("MABOX_VZ_WARM_CACHE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         Self {
             work_dir,
             helper_bin,
@@ -325,6 +869,9 @@ impl AppleVzRuntimeConfig {
             balloon_step_mib: 64,
             profiles,
             enable_rosetta,
+            macos_image_dir,
+            macos_slot_coordinator,
+            warm_cache_dir,
             secret_overrides: BTreeMap::new(),
             proxy_extra_upstream_ca_pem: None,
             proxy_dns_overrides: BTreeMap::new(),
@@ -420,13 +967,29 @@ struct VzExtraDiskConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct VzHelperConfig {
-    kernel_path: String,
+    #[serde(default)]
+    guest_os: VzGuestOs,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kernel_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     initrd_path: Option<String>,
-    boot_args: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot_args: Option<String>,
     rootfs_path: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     extra_disks: Vec<VzExtraDiskConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hardware_model_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auxiliary_storage_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_ppi: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_keyboard_mouse: Option<bool>,
     console_log_path: String,
     ctl_socket_path: String,
     vsock_socket_path: String,
@@ -441,19 +1004,36 @@ struct VzHelperConfig {
     enable_rosetta: bool,
 }
 
+#[derive(Clone, Debug)]
+enum VzGuestBootMode {
+    Linux,
+    MacOs {
+        hardware_model_path: PathBuf,
+        auxiliary_storage_path: PathBuf,
+        eviction_vmstate_path: PathBuf,
+    },
+}
+
 fn default_host_arch() -> String {
     env::consts::ARCH.to_owned()
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct VzCheckpointMetadata {
     spec: PersistedVzSpec,
     policy: SandboxPolicy,
+    #[serde(default)]
+    guest_os: VzGuestOs,
     has_vmstate: bool,
     #[serde(default)]
     has_data_disk: bool,
     #[serde(default)]
     has_placeholder_vdb: bool,
+    #[serde(default)]
+    has_auxiliary_storage: bool,
+    #[serde(default)]
+    hardware_model_path: Option<String>,
     host_shares: Vec<VzShareConfig>,
     #[serde(default = "default_host_arch")]
     arch: String,
@@ -495,6 +1075,8 @@ pub struct VzExecHandle {
     proxy_env: BTreeMap<String, String>,
     template_env: BTreeMap<String, String>,
     template_workdir: Option<String>,
+    #[allow(dead_code)]
+    _macos_lease: Option<MacosExecLease>,
 }
 
 impl VzExecHandle {
@@ -684,6 +1266,7 @@ impl VzExecHandle {
 #[derive(Debug)]
 struct ManagedVzSandbox {
     child: Child,
+    guest_os: VzGuestOs,
     sandbox_dir: PathBuf,
     sock_dir: PathBuf,
     ctl_socket: PathBuf,
@@ -692,6 +1275,10 @@ struct ManagedVzSandbox {
     data_disk_path: Option<PathBuf>,
     has_placeholder_vdb: bool,
     machine_id_path: PathBuf,
+    hardware_model_path: Option<PathBuf>,
+    auxiliary_storage_path: Option<PathBuf>,
+    eviction_vmstate_path: Option<PathBuf>,
+    slot_evicted: Arc<AtomicBool>,
     spec: SandboxSpec,
     policy: SandboxPolicy,
     host_shares: Vec<VzShareConfig>,
@@ -743,6 +1330,125 @@ impl AppleVzRuntime {
         self.last_telemetry.remove(id)
     }
 
+    /// Returns live stats for this bare-metal host's shared 2-slot active
+    /// macOS VM pool (active slots, total LRU evictions, and demand swap-ins).
+    #[must_use]
+    pub fn macos_slot_stats(&self) -> MacosSlotStats {
+        self.config.macos_slot_coordinator.stats()
+    }
+
+    /// Ensures a macOS guest sandbox that was transparently LRU-evicted from
+    /// its physical 2-VM slot is swapped back into a physical slot via
+    /// `restoreMachineStateFrom` before executing guest RPCs.
+    ///
+    /// Returns `Ok(true)` if a demand swap-in occurred, `Ok(false)` if the
+    /// sandbox was already resident (or is a Linux microVM).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError`] if acquiring a physical macOS slot or
+    /// restoring the VM fails.
+    pub fn ensure_slot_resident(&mut self, id: &SandboxId) -> Result<bool, AppleVzRuntimeError> {
+        let needs_swap_in = self.sandboxes.get(id).is_some_and(|sandbox| {
+            sandbox.guest_os == VzGuestOs::MacOs
+                && !sandbox.paused
+                && sandbox.slot_evicted.load(Ordering::Acquire)
+        });
+        if !needs_swap_in {
+            return Ok(false);
+        }
+
+        let mut old = self
+            .sandboxes
+            .remove(id)
+            .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
+        stop_managed_vm(&mut old);
+
+        let hardware_model_path = old.hardware_model_path.clone().ok_or_else(|| {
+            AppleVzRuntimeError::Control(format!(
+                "macOS sandbox {id} missing hardware_model_path for slot swap-in"
+            ))
+        })?;
+        let auxiliary_storage_path = old.auxiliary_storage_path.clone().ok_or_else(|| {
+            AppleVzRuntimeError::Control(format!(
+                "macOS sandbox {id} missing auxiliary_storage_path for slot swap-in"
+            ))
+        })?;
+        let eviction_vmstate_path = old
+            .eviction_vmstate_path
+            .clone()
+            .unwrap_or_else(|| old.sandbox_dir.join("slot-evict.vz"));
+        let settings = self.resolve_vz_settings(&old.policy, &old.spec);
+        let restore_state = eviction_vmstate_path
+            .is_file()
+            .then_some(eviction_vmstate_path.as_path());
+
+        self.config.macos_slot_coordinator.reserve_slot(id)?;
+        let guest_boot = VzGuestBootMode::MacOs {
+            hardware_model_path,
+            auxiliary_storage_path,
+            eviction_vmstate_path: eviction_vmstate_path.clone(),
+        };
+        let booted = match self.boot_vm_instance_with_guest(
+            id,
+            &old.spec,
+            &old.policy,
+            &settings,
+            old.sandbox_dir.clone(),
+            old.rootfs_path.clone(),
+            old.machine_id_path.clone(),
+            restore_state,
+            Some(old.host_shares.clone()),
+            old.data_disk_path.clone(),
+            true,
+            false,
+            &guest_boot,
+        ) {
+            Ok(managed) => Ok(managed),
+            Err(_) if restore_state.is_some() => {
+                // Fall back to clean cold boot of the preserved APFS macOS disk
+                // if hardware state restore is rejected after a host macOS update.
+                let _ = fs::remove_file(&eviction_vmstate_path);
+                self.boot_vm_instance_with_guest(
+                    id,
+                    &old.spec,
+                    &old.policy,
+                    &settings,
+                    old.sandbox_dir.clone(),
+                    old.rootfs_path.clone(),
+                    old.machine_id_path.clone(),
+                    None,
+                    Some(old.host_shares.clone()),
+                    old.data_disk_path.clone(),
+                    false,
+                    false,
+                    &guest_boot,
+                )
+            }
+            Err(error) => Err(error),
+        };
+
+        match booted {
+            Ok(managed) => {
+                self.config.macos_slot_coordinator.commit_slot(
+                    id,
+                    managed.ctl_socket.clone(),
+                    eviction_vmstate_path,
+                    Arc::clone(&managed.slot_evicted),
+                    true,
+                );
+                self.sandboxes.insert(id.clone(), managed);
+                Ok(true)
+            }
+            Err(error) => {
+                self.config.macos_slot_coordinator.release_slot(id);
+                old.slot_evicted.store(true, Ordering::Release);
+                self.sandboxes.insert(id.clone(), old);
+                Err(error)
+            }
+        }
+    }
+
     /// Returns a cloneable, lock-free [`VzExecHandle`] for a running sandbox so
     /// multiple callers can execute commands in parallel over Virtio-VSOCK.
     ///
@@ -765,11 +1471,22 @@ impl AppleVzRuntime {
                 "cannot exec in paused sandbox {id}"
             )));
         }
+        if sandbox.slot_evicted.load(Ordering::Acquire) {
+            return Err(AppleVzRuntimeError::Control(format!(
+                "macOS sandbox {id} was LRU-evicted from its physical slot; call ensure_slot_resident before exec"
+            )));
+        }
+        let macos_lease = if sandbox.guest_os == VzGuestOs::MacOs {
+            Some(self.config.macos_slot_coordinator.acquire_exec_lease(id)?)
+        } else {
+            None
+        };
         Ok(VzExecHandle {
             guest_agent: sandbox.guest_agent.clone(),
             proxy_env: sandbox.proxy_env.clone(),
             template_env: sandbox.policy.template_env.clone(),
             template_workdir: sandbox.policy.template_workdir.clone(),
+            _macos_lease: macos_lease,
         })
     }
 
@@ -780,7 +1497,10 @@ impl AppleVzRuntime {
         let step_mib = self.config.balloon_step_mib.max(16);
         let mut reclaimed = 0_usize;
         for sandbox in self.sandboxes.values_mut() {
-            if sandbox.paused || sandbox.balloon_target_mib <= floor_mib {
+            if sandbox.paused
+                || sandbox.slot_evicted.load(Ordering::Acquire)
+                || sandbox.balloon_target_mib <= floor_mib
+            {
                 continue;
             }
             let next_mib = sandbox
@@ -1172,6 +1892,55 @@ impl AppleVzRuntime {
                     .to_owned(),
             ))
         }
+    }
+
+    fn is_macos_guest_request(spec: &SandboxSpec, policy: &SandboxPolicy) -> bool {
+        let image = spec.image_ref.trim();
+        let lower = image.to_ascii_lowercase();
+        if lower == "macos"
+            || lower.starts_with("macos://")
+            || lower.starts_with("macos:")
+            || lower.starts_with("apple-macos:")
+        {
+            return true;
+        }
+        if policy
+            .profile
+            .as_deref()
+            .is_some_and(|p| p.to_ascii_lowercase().starts_with("macos"))
+        {
+            return true;
+        }
+        load_macos_image_bundle(Path::new(image)).is_some()
+    }
+
+    fn resolve_macos_image_bundle(
+        &self,
+        spec: &SandboxSpec,
+    ) -> Result<MacosGuestImageBundle, AppleVzRuntimeError> {
+        let raw = spec.image_ref.trim();
+        let trimmed = raw
+            .strip_prefix("macos://")
+            .or_else(|| raw.strip_prefix("macos:"))
+            .unwrap_or(raw);
+        if !trimmed.is_empty()
+            && let Some(bundle) = load_macos_image_bundle(Path::new(trimmed))
+        {
+            return Ok(bundle);
+        }
+        if let Some(dir) = &self.config.macos_image_dir
+            && let Some(bundle) = load_macos_image_bundle(dir)
+        {
+            return Ok(bundle);
+        }
+        if let Some(bundle) = discover_local_macos_image_bundle() {
+            return Ok(bundle);
+        }
+        Err(AppleVzRuntimeError::Control(format!(
+            "macOS guest image bundle not found for '{}' (set MABOX_MACOS_IMAGE_DIR or place disk.img, aux.img, and hardware-model.bin under {})",
+            spec.image_ref,
+            default_local_artifacts_dir().join("macos").display()
+        )))
     }
 
     fn resolve_base_rootfs(
@@ -1671,6 +2440,40 @@ impl AppleVzRuntime {
         skip_mounts: bool,
         attach_golden_placeholder_vdb: bool,
     ) -> Result<ManagedVzSandbox, AppleVzRuntimeError> {
+        self.boot_vm_instance_with_guest(
+            id,
+            spec,
+            policy,
+            settings,
+            sandbox_dir,
+            rootfs_path,
+            machine_id_path,
+            restore_state_path,
+            override_shares,
+            override_data_disk,
+            skip_mounts,
+            attach_golden_placeholder_vdb,
+            &VzGuestBootMode::Linux,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn boot_vm_instance_with_guest(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+        settings: &EffectiveVzSettings,
+        sandbox_dir: PathBuf,
+        rootfs_path: PathBuf,
+        machine_id_path: PathBuf,
+        restore_state_path: Option<&Path>,
+        override_shares: Option<Vec<VzShareConfig>>,
+        override_data_disk: Option<PathBuf>,
+        skip_mounts: bool,
+        attach_golden_placeholder_vdb: bool,
+        guest_boot: &VzGuestBootMode,
+    ) -> Result<ManagedVzSandbox, AppleVzRuntimeError> {
         let helper_bin = self.ensure_helper_binary()?;
         let sock_dir = short_socket_dir(id);
         fs::create_dir_all(&sock_dir)?;
@@ -1755,17 +2558,65 @@ impl AppleVzRuntime {
             });
         }
 
-        let effective_memory_mib = spec.memory_mib.max(128);
+        if let Some(cache_dir) = &self.config.warm_cache_dir
+            && !prepared
+                .shares
+                .iter()
+                .any(|share| share.tag == WARM_CACHE_MOUNT_TAG)
+        {
+            fs::create_dir_all(cache_dir)?;
+            prepared.shares.push(VzShareConfig {
+                tag: WARM_CACHE_MOUNT_TAG.to_owned(),
+                host_path: cache_dir.display().to_string(),
+                read_only: false,
+            });
+        }
+
+        let (guest_os, hardware_model_path, auxiliary_storage_path, eviction_vmstate_path) =
+            match guest_boot {
+                VzGuestBootMode::Linux => (VzGuestOs::Linux, None, None, None),
+                VzGuestBootMode::MacOs {
+                    hardware_model_path,
+                    auxiliary_storage_path,
+                    eviction_vmstate_path,
+                } => (
+                    VzGuestOs::MacOs,
+                    Some(hardware_model_path.clone()),
+                    Some(auxiliary_storage_path.clone()),
+                    Some(eviction_vmstate_path.clone()),
+                ),
+            };
+        let effective_memory_mib = if guest_os == VzGuestOs::MacOs {
+            spec.memory_mib.max(2048)
+        } else {
+            spec.memory_mib.max(128)
+        };
         let console_log_path = sandbox_dir.join("console.log");
         let helper_cfg = VzHelperConfig {
-            kernel_path: settings.kernel_image.display().to_string(),
-            initrd_path: settings
-                .initrd_image
-                .as_ref()
-                .map(|p| p.display().to_string()),
-            boot_args: settings.boot_args.clone(),
+            guest_os,
+            kernel_path: (guest_os == VzGuestOs::Linux)
+                .then(|| settings.kernel_image.display().to_string()),
+            initrd_path: (guest_os == VzGuestOs::Linux)
+                .then(|| {
+                    settings
+                        .initrd_image
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                })
+                .flatten(),
+            boot_args: (guest_os == VzGuestOs::Linux).then(|| settings.boot_args.clone()),
             rootfs_path: rootfs_path.display().to_string(),
             extra_disks: prepared.extra_disks.clone(),
+            hardware_model_path: hardware_model_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            auxiliary_storage_path: auxiliary_storage_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            display_width: (guest_os == VzGuestOs::MacOs).then_some(1920),
+            display_height: (guest_os == VzGuestOs::MacOs).then_some(1080),
+            display_ppi: (guest_os == VzGuestOs::MacOs).then_some(144),
+            enable_keyboard_mouse: (guest_os == VzGuestOs::MacOs).then_some(true),
             console_log_path: console_log_path.display().to_string(),
             ctl_socket_path: ctl_socket.display().to_string(),
             vsock_socket_path: vsock_socket.display().to_string(),
@@ -1776,7 +2627,7 @@ impl AppleVzRuntime {
             restore_state_path: restore_state_path.as_ref().map(|p| p.display().to_string()),
             shares: prepared.shares.clone(),
             enable_nat: false,
-            enable_rosetta: self.config.enable_rosetta,
+            enable_rosetta: guest_os == VzGuestOs::Linux && self.config.enable_rosetta,
         };
         let cfg_path = sandbox_dir.join("vm-config.json");
         fs::write(
@@ -1814,14 +2665,16 @@ impl AppleVzRuntime {
                 &sandbox_dir,
                 self.config.startup_timeout,
             )?;
-            Self::setup_guest_environment(
-                &guest_agent,
-                ca_path.as_deref(),
-                policy,
-                &prepared,
-                self.config.enable_rosetta,
-                skip_mounts,
-            )?;
+            if guest_os == VzGuestOs::Linux {
+                Self::setup_guest_environment(
+                    &guest_agent,
+                    ca_path.as_deref(),
+                    policy,
+                    &prepared,
+                    self.config.enable_rosetta,
+                    skip_mounts,
+                )?;
+            }
             if let Some(target_mib) = settings.initial_balloon_target_mib {
                 let target_bytes = target_mib.saturating_mul(1024 * 1024);
                 let cmd = serde_json::json!({
@@ -1848,6 +2701,7 @@ impl AppleVzRuntime {
 
         Ok(ManagedVzSandbox {
             child,
+            guest_os,
             sandbox_dir,
             sock_dir,
             ctl_socket,
@@ -1856,6 +2710,10 @@ impl AppleVzRuntime {
             data_disk_path: prepared.data_disk_path,
             has_placeholder_vdb: attached_placeholder_vdb,
             machine_id_path,
+            hardware_model_path,
+            auxiliary_storage_path,
+            eviction_vmstate_path,
+            slot_evicted: Arc::new(AtomicBool::new(false)),
             spec: spec.clone(),
             policy: policy.clone(),
             host_shares: prepared.shares,
@@ -1956,14 +2814,55 @@ impl AppleVzRuntime {
             .join(sanitize_component(id.as_str()));
         fs::create_dir_all(&sandbox_dir)?;
 
-        let rootfs_path = sandbox_dir.join("rootfs.ext4");
-        let clone_outcome = clone_file_cow(&cp_dir.join("rootfs.ext4"), &rootfs_path)?;
+        let rootfs_filename = if meta.guest_os == VzGuestOs::MacOs {
+            "rootfs.img"
+        } else {
+            "rootfs.ext4"
+        };
+        let rootfs_path = sandbox_dir.join(rootfs_filename);
+        let cp_rootfs = if cp_dir.join(rootfs_filename).is_file() {
+            cp_dir.join(rootfs_filename)
+        } else {
+            cp_dir.join("rootfs.ext4")
+        };
+        let clone_outcome = clone_file_cow(&cp_rootfs, &rootfs_path)?;
 
         let machine_id_path = sandbox_dir.join("machine-id.bin");
         let cp_machine_id = cp_dir.join("machine-id.bin");
         if cp_machine_id.is_file() {
             fs::copy(&cp_machine_id, &machine_id_path)?;
         }
+
+        let guest_boot = if meta.guest_os == VzGuestOs::MacOs {
+            let aux_dst = sandbox_dir.join("aux.img");
+            if meta.has_auxiliary_storage && cp_dir.join("aux.img").is_file() {
+                let _ = clone_file_cow(&cp_dir.join("aux.img"), &aux_dst)?;
+            }
+            let hw_model = meta
+                .hardware_model_path
+                .clone()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    self.config
+                        .macos_image_dir
+                        .as_ref()
+                        .and_then(|d| load_macos_image_bundle(d))
+                        .map(|b| b.hardware_model)
+                })
+                .ok_or_else(|| {
+                    AppleVzRuntimeError::Control(
+                        "macOS checkpoint restore requires hardware-model.bin".to_owned(),
+                    )
+                })?;
+            VzGuestBootMode::MacOs {
+                hardware_model_path: hw_model,
+                auxiliary_storage_path: aux_dst,
+                eviction_vmstate_path: sandbox_dir.join("slot-evict.vz"),
+            }
+        } else {
+            VzGuestBootMode::Linux
+        };
 
         // Preserve staged zero-copy overlayfs shadow lowerdirs across
         // pause/evict, resume, and fork via O(1) APFS CoW clones.
@@ -2018,7 +2917,11 @@ impl AppleVzRuntime {
         let skip_mounts = restore_state_path.is_some() && !use_policy_mounts;
         let attach_placeholder_vdb = restore_state_path.is_some() && meta.has_placeholder_vdb;
 
-        let managed = match self.boot_vm_instance(
+        let is_macos_guest = meta.guest_os == VzGuestOs::MacOs;
+        if is_macos_guest {
+            self.config.macos_slot_coordinator.reserve_slot(id)?;
+        }
+        let managed = match self.boot_vm_instance_with_guest(
             id,
             &spec,
             &policy,
@@ -2031,6 +2934,7 @@ impl AppleVzRuntime {
             restored_data_disk.clone(),
             skip_mounts,
             attach_placeholder_vdb,
+            &guest_boot,
         ) {
             Ok(managed) => managed,
             Err(_) if restore_state_path.is_some() => {
@@ -2043,7 +2947,7 @@ impl AppleVzRuntime {
                 } else {
                     Some(meta.host_shares)
                 };
-                self.boot_vm_instance(
+                match self.boot_vm_instance_with_guest(
                     id,
                     &spec,
                     &policy,
@@ -2056,11 +2960,154 @@ impl AppleVzRuntime {
                     restored_data_disk,
                     false,
                     false,
-                )?
+                    &guest_boot,
+                ) {
+                    Ok(managed) => managed,
+                    Err(error) => {
+                        if is_macos_guest {
+                            self.config.macos_slot_coordinator.release_slot(id);
+                        }
+                        return Err(error);
+                    }
+                }
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                if is_macos_guest {
+                    self.config.macos_slot_coordinator.release_slot(id);
+                }
+                return Err(error);
+            }
         };
 
+        if is_macos_guest {
+            let evict_path = managed
+                .eviction_vmstate_path
+                .clone()
+                .unwrap_or_else(|| managed.sandbox_dir.join("slot-evict.vz"));
+            self.config.macos_slot_coordinator.commit_slot(
+                id,
+                managed.ctl_socket.clone(),
+                evict_path,
+                Arc::clone(&managed.slot_evicted),
+                false,
+            );
+        }
+
+        self.last_telemetry.insert(
+            id.clone(),
+            SandboxTelemetrySnapshot {
+                proxy_egress_bytes: None,
+                paused_storage_bytes: Some(clone_outcome.bytes),
+            },
+        );
+        self.sandboxes.insert(id.clone(), managed);
+        Ok(())
+    }
+
+    fn launch_macos_guest_sandbox(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+        settings: &EffectiveVzSettings,
+    ) -> Result<(), AppleVzRuntimeError> {
+        let bundle = self.resolve_macos_image_bundle(spec)?;
+        let sandbox_dir = self
+            .config
+            .work_dir
+            .join("sandboxes")
+            .join(sanitize_component(id.as_str()));
+        fs::create_dir_all(&sandbox_dir)?;
+
+        let rootfs_path = sandbox_dir.join("rootfs.img");
+        let aux_path = sandbox_dir.join("aux.img");
+        let machine_id_path = sandbox_dir.join("machine-id.bin");
+        let eviction_vmstate_path = sandbox_dir.join("slot-evict.vz");
+
+        let clone_outcome = clone_file_cow(&bundle.disk_image, &rootfs_path)?;
+        let _ = clone_file_cow(&bundle.auxiliary_storage, &aux_path)?;
+
+        let staged_golden = if self.config.golden_snapshots
+            && let Some(golden_vmstate) = &bundle.golden_vmstate
+            && let Some(golden_machine_id) = &bundle.machine_identifier
+        {
+            fs::copy(golden_machine_id, &machine_id_path)?;
+            let staged = sandbox_dir.join("restore.vz");
+            let _ = clone_file_cow(golden_vmstate, &staged)?;
+            Some(staged)
+        } else {
+            None
+        };
+
+        // Reserve one of the 2 physical macOS VM slots across all worker shards,
+        // automatically LRU-evicting an idle macOS sandbox via saveMachineStateTo
+        // if both physical slots are currently occupied.
+        self.config.macos_slot_coordinator.reserve_slot(id)?;
+        let guest_boot = VzGuestBootMode::MacOs {
+            hardware_model_path: bundle.hardware_model,
+            auxiliary_storage_path: aux_path,
+            eviction_vmstate_path: eviction_vmstate_path.clone(),
+        };
+        let booted = match self.boot_vm_instance_with_guest(
+            id,
+            spec,
+            policy,
+            settings,
+            sandbox_dir.clone(),
+            rootfs_path.clone(),
+            machine_id_path.clone(),
+            staged_golden.as_deref(),
+            None,
+            None,
+            staged_golden.is_some(),
+            false,
+            &guest_boot,
+        ) {
+            Ok(managed) => {
+                if let Some(staged) = staged_golden {
+                    let _ = fs::remove_file(staged);
+                }
+                Ok(managed)
+            }
+            Err(_) if staged_golden.is_some() => {
+                if let Some(staged) = staged_golden {
+                    let _ = fs::remove_file(staged);
+                }
+                let _ = fs::remove_file(&machine_id_path);
+                self.boot_vm_instance_with_guest(
+                    id,
+                    spec,
+                    policy,
+                    settings,
+                    sandbox_dir,
+                    rootfs_path,
+                    machine_id_path,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    &guest_boot,
+                )
+            }
+            Err(error) => Err(error),
+        };
+
+        let managed = match booted {
+            Ok(managed) => managed,
+            Err(error) => {
+                self.config.macos_slot_coordinator.release_slot(id);
+                return Err(error);
+            }
+        };
+
+        self.config.macos_slot_coordinator.commit_slot(
+            id,
+            managed.ctl_socket.clone(),
+            eviction_vmstate_path,
+            Arc::clone(&managed.slot_evicted),
+            false,
+        );
         self.last_telemetry.insert(
             id.clone(),
             SandboxTelemetrySnapshot {
@@ -2084,6 +3131,10 @@ impl AppleVzRuntime {
             return Err(AppleVzRuntimeError::AlreadyExists(id.clone()));
         }
         let mut settings = self.resolve_vz_settings(policy, spec);
+
+        if Self::is_macos_guest_request(spec, policy) {
+            return self.launch_macos_guest_sandbox(id, spec, policy, &settings);
+        }
 
         let mounts_ok = !policy
             .mounts
@@ -2282,6 +3333,7 @@ impl RuntimeControl for AppleVzRuntime {
         id: &SandboxId,
         request: &ExecRequest,
     ) -> Result<GuestExecResult, Self::Error> {
+        let _ = self.ensure_slot_resident(id)?;
         let exec_handle = self.exec_handle(id)?;
         let result = exec_handle.exec(request)?;
 
@@ -2312,11 +3364,14 @@ impl RuntimeControl for AppleVzRuntime {
             return Ok(());
         }
         sandbox.guest_agent.clear_pool();
-        send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"pause"}"#)?;
+        if !sandbox.slot_evicted.load(Ordering::Acquire) {
+            send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"pause"}"#)?;
+        }
         sandbox.paused = true;
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
         let sandbox = self
             .sandboxes
@@ -2331,19 +3386,42 @@ impl RuntimeControl for AppleVzRuntime {
         fs::create_dir_all(&cp_dir)?;
 
         let vmstate_path = cp_dir.join("vmstate.vz");
-        let save_cmd = serde_json::json!({
-            "cmd": "save",
-            "state_path": vmstate_path.display().to_string(),
-        })
-        .to_string();
-        let has_vmstate =
-            send_ctl_command(&sandbox.ctl_socket, &save_cmd).is_ok() && vmstate_path.is_file();
+        let has_vmstate = if sandbox.slot_evicted.load(Ordering::Acquire) {
+            if let Some(evict_state) = &sandbox.eviction_vmstate_path
+                && evict_state.is_file()
+            {
+                let _ = clone_file_cow(evict_state, &vmstate_path)?;
+                true
+            } else {
+                false
+            }
+        } else {
+            let save_cmd = serde_json::json!({
+                "cmd": "save",
+                "state_path": vmstate_path.display().to_string(),
+            })
+            .to_string();
+            send_ctl_command(&sandbox.ctl_socket, &save_cmd).is_ok() && vmstate_path.is_file()
+        };
 
-        // Snapshot writable ext4 rootfs via O(1) APFS clonefile CoW (zero block copy).
-        let rootfs_clone = clone_file_cow(&sandbox.rootfs_path, &cp_dir.join("rootfs.ext4"))?;
+        // Snapshot writable rootfs via O(1) APFS clonefile CoW (zero block copy).
+        let rootfs_dst_name = if sandbox.guest_os == VzGuestOs::MacOs {
+            "rootfs.img"
+        } else {
+            "rootfs.ext4"
+        };
+        let rootfs_clone = clone_file_cow(&sandbox.rootfs_path, &cp_dir.join(rootfs_dst_name))?;
         if sandbox.machine_id_path.is_file() {
             fs::copy(&sandbox.machine_id_path, cp_dir.join("machine-id.bin"))?;
         }
+        let has_auxiliary_storage = if let Some(aux) = &sandbox.auxiliary_storage_path
+            && aux.is_file()
+        {
+            let _ = clone_file_cow(aux, &cp_dir.join("aux.img"))?;
+            true
+        } else {
+            false
+        };
 
         // Snapshot attached `/dev/vdb` block disk via O(1) APFS clonefile CoW.
         let has_data_disk = if let Some(data_disk) = &sandbox.data_disk_path
@@ -2379,12 +3457,22 @@ impl RuntimeControl for AppleVzRuntime {
                 memory_mib: sandbox.spec.memory_mib,
             },
             policy: sanitized_policy,
+            guest_os: sandbox.guest_os,
             has_vmstate,
             has_data_disk,
             has_placeholder_vdb: !has_data_disk && sandbox.has_placeholder_vdb,
+            has_auxiliary_storage,
+            hardware_model_path: sandbox
+                .hardware_model_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
             host_shares: sandbox.host_shares.clone(),
             arch: env::consts::ARCH.to_owned(),
-            kernel_fingerprint: file_fingerprint(&settings.kernel_image),
+            kernel_fingerprint: if sandbox.guest_os == VzGuestOs::MacOs {
+                String::new()
+            } else {
+                file_fingerprint(&settings.kernel_image)
+            },
         };
         let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|error| {
             AppleVzRuntimeError::Control(format!(
@@ -2405,6 +3493,9 @@ impl RuntimeControl for AppleVzRuntime {
             }
             let sandbox_dir = evicted_vm.sandbox_dir.clone();
             let policy = evicted_vm.policy.clone();
+            if evicted_vm.guest_os == VzGuestOs::MacOs {
+                self.config.macos_slot_coordinator.release_slot(id);
+            }
             stop_managed_vm(&mut evicted_vm);
             let _ = fs::remove_dir_all(&sandbox_dir);
             self.evicted.insert(
@@ -2478,19 +3569,35 @@ impl RuntimeControl for AppleVzRuntime {
             }
             return Ok(());
         }
+        let was_slot_evicted = {
+            let sandbox = self
+                .sandboxes
+                .get_mut(id)
+                .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
+            if !sandbox.paused && !sandbox.slot_evicted.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let evicted = sandbox.slot_evicted.load(Ordering::Acquire);
+            if evicted {
+                sandbox.paused = false;
+            }
+            evicted
+        };
+        if was_slot_evicted {
+            let _ = self.ensure_slot_resident(id)?;
+            return Ok(());
+        }
         let sandbox = self
             .sandboxes
             .get_mut(id)
             .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
-        if !sandbox.paused {
-            return Ok(());
-        }
         send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"resume"}"#)?;
         sandbox.paused = false;
         Ok(())
     }
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        self.config.macos_slot_coordinator.release_slot(id);
         if let Some(evicted) = self.evicted.remove(id) {
             remove_dir_async(&self.config.work_dir, &evicted.sandbox_dir);
             return Ok(());
@@ -3183,9 +4290,12 @@ mod tests {
                 memory_mib: 256,
             },
             policy: SandboxPolicy::default(),
+            guest_os: VzGuestOs::Linux,
             has_vmstate: true,
             has_data_disk: false,
             has_placeholder_vdb: false,
+            has_auxiliary_storage: false,
+            hardware_model_path: None,
             host_shares: Vec::new(),
             arch: foreign_arch.to_owned(),
             kernel_fingerprint: "deadbeef".to_owned(),
@@ -3300,5 +4410,177 @@ mod tests {
         assert!(decoded.has_placeholder_vdb);
         assert_eq!(decoded.spec.vcpu_count, 2);
         assert_eq!(decoded.spec.memory_mib, 1024);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    fn macos_slot_coordinator_enforces_apple_2_vm_cap_with_lru_eviction_and_exec_pinning() {
+        use std::os::unix::net::UnixListener;
+
+        fn spawn_mock_ctl(sock_path: &Path) -> Arc<Mutex<Vec<String>>> {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_clone = Arc::clone(&log);
+            let listener = UnixListener::bind(sock_path).expect("bind mock ctl socket");
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        continue;
+                    }
+                    let cmd_json: serde_json::Value =
+                        serde_json::from_str(line.trim()).expect("valid ctl json");
+                    let cmd = cmd_json["cmd"].as_str().unwrap_or("").to_owned();
+                    log_clone.lock().expect("lock log").push(cmd.clone());
+                    if cmd == "save"
+                        && let Some(path) = cmd_json["state_path"].as_str()
+                    {
+                        fs::write(path, b"mock-vmstate-v1").expect("write mock vmstate");
+                    }
+                    let mut writer = &stream;
+                    let _ = writer.write_all(b"{\"ok\":true}\n");
+                    if cmd == "stop" {
+                        break;
+                    }
+                }
+            });
+            log
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros());
+        let root = PathBuf::from(format!("/tmp/mb2s-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&root).expect("create short sock root");
+        // Strictly clamps to Apple's physical ceiling (<= 2) even if caller asks for 10.
+        let coordinator = Arc::new(
+            MacosVmSlotCoordinator::new(10).with_slot_wait_timeout(Duration::from_millis(120)),
+        );
+        assert_eq!(
+            coordinator.max_active_slots(),
+            APPLE_MAX_CONCURRENT_MACOS_VMS
+        );
+
+        let sb_a = SandboxId::new("mac-a").expect("id a");
+        let sb_b = SandboxId::new("mac-b").expect("id b");
+        let sb_c = SandboxId::new("mac-c").expect("id c");
+
+        let ctl_a = root.join("a.ctl");
+        let ctl_b = root.join("b.ctl");
+        let ctl_c = root.join("c.ctl");
+        let state_a = root.join("a-evict.vz");
+        let state_b = root.join("b-evict.vz");
+        let state_c = root.join("c-evict.vz");
+        let evicted_a = Arc::new(AtomicBool::new(false));
+        let evicted_b = Arc::new(AtomicBool::new(false));
+        let evicted_c = Arc::new(AtomicBool::new(false));
+
+        let log_a = spawn_mock_ctl(&ctl_a);
+        let log_b = spawn_mock_ctl(&ctl_b);
+        let _log_c = spawn_mock_ctl(&ctl_c);
+
+        // 1. Acquire both physical slots for mac-a and mac-b.
+        assert_eq!(coordinator.reserve_slot(&sb_a).expect("slot a"), None);
+        coordinator.commit_slot(&sb_a, ctl_a, state_a.clone(), Arc::clone(&evicted_a), false);
+        assert_eq!(coordinator.reserve_slot(&sb_b).expect("slot b"), None);
+        coordinator.commit_slot(&sb_b, ctl_b, state_b.clone(), Arc::clone(&evicted_b), false);
+        assert_eq!(coordinator.stats().active_slots, 2);
+
+        // 2. Pin BOTH slots with active exec leases -> 3rd sandbox must NOT evict mid-exec.
+        let lease_a = coordinator.acquire_exec_lease(&sb_a).expect("lease a");
+        let lease_b = coordinator.acquire_exec_lease(&sb_b).expect("lease b");
+        let busy_err = coordinator
+            .reserve_slot(&sb_c)
+            .expect_err("cannot evict while both slots are mid-exec");
+        assert!(busy_err.to_string().contains("actively busy"));
+
+        // 3. Drop lease_a (mac-a becomes idle while mac-b is still mid-exec) -> mac-c
+        //    must deterministically evict idle mac-a via pause -> save -> stop!
+        drop(lease_a);
+        let evicted = coordinator
+            .reserve_slot(&sb_c)
+            .expect("slot c evicts idle mac-a");
+        assert_eq!(evicted, Some(sb_a.clone()));
+        assert!(evicted_a.load(Ordering::Acquire));
+        assert!(
+            state_a.is_file(),
+            "victim hardware state must be saved to disk"
+        );
+        assert_eq!(
+            *log_a.lock().expect("log a"),
+            vec!["pause".to_owned(), "save".to_owned(), "stop".to_owned()]
+        );
+        assert!(log_b.lock().expect("log b").is_empty());
+        coordinator.commit_slot(&sb_c, ctl_c, state_c, Arc::clone(&evicted_c), false);
+
+        // 4. Release mac-b lease; mac-b is now LRU idle -> mac-a demand swap-in evicts mac-b!
+        drop(lease_b);
+        let evicted_second = coordinator
+            .reserve_slot(&sb_a)
+            .expect("mac-a swap-in evicts LRU mac-b");
+        assert_eq!(evicted_second, Some(sb_b.clone()));
+        assert!(evicted_b.load(Ordering::Acquire));
+        assert!(state_b.is_file());
+        let ctl_a2 = root.join("a2.ctl");
+        let _log_a2 = spawn_mock_ctl(&ctl_a2);
+        let evicted_a2 = Arc::new(AtomicBool::new(false));
+        coordinator.commit_slot(&sb_a, ctl_a2, state_a, evicted_a2, true);
+
+        let stats = coordinator.stats();
+        assert_eq!(stats.active_slots, 2);
+        assert_eq!(stats.evictions_total, 2);
+        assert_eq!(stats.swap_ins_total, 1);
+        assert_eq!(
+            stats.active_sandboxes,
+            vec!["mac-a".to_owned(), "mac-c".to_owned()]
+        );
+
+        coordinator.release_slot(&sb_a);
+        coordinator.release_slot(&sb_c);
+        assert_eq!(coordinator.stats().active_slots, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_image_bundle_discovery_and_guest_detection() {
+        let root = temp_dir("macos-bundle");
+        let bundle_dir = root.join("sonoma-xcode");
+        fs::create_dir_all(&bundle_dir).expect("mkdir bundle");
+        assert!(load_macos_image_bundle(&bundle_dir).is_none());
+
+        fs::write(bundle_dir.join("disk.img"), b"apfs-disk").expect("disk");
+        fs::write(bundle_dir.join("aux.img"), b"nvram").expect("aux");
+        fs::write(bundle_dir.join("hardware-model.bin"), b"hw").expect("hw");
+        fs::write(bundle_dir.join("vmstate.vz"), b"golden-state").expect("vmstate");
+
+        let bundle = load_macos_image_bundle(&bundle_dir).expect("valid macos bundle");
+        assert_eq!(bundle.disk_image, bundle_dir.join("disk.img"));
+        assert!(bundle.golden_vmstate.is_some());
+
+        let make_spec = |image: &str, vcpu: u8, mem: u32| SandboxSpec {
+            image_ref: image.to_owned(),
+            vcpu_count: vcpu,
+            memory_mib: mem,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let mac_spec = make_spec("macos://sonoma-xcode", 4, 4096);
+        assert!(AppleVzRuntime::is_macos_guest_request(
+            &mac_spec,
+            &SandboxPolicy::default()
+        ));
+        let dir_spec = make_spec(&bundle_dir.display().to_string(), 4, 4096);
+        assert!(AppleVzRuntime::is_macos_guest_request(
+            &dir_spec,
+            &SandboxPolicy::default()
+        ));
+        let linux_spec = make_spec("/rootfs.ext4", 2, 512);
+        assert!(!AppleVzRuntime::is_macos_guest_request(
+            &linux_spec,
+            &SandboxPolicy::default()
+        ));
+        let _ = fs::remove_dir_all(&root);
     }
 }

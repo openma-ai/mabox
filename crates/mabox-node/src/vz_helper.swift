@@ -17,11 +17,18 @@ struct ExtraDiskConfig: Decodable {
 }
 
 struct VmConfig: Decodable {
-    let kernel_path: String
+    let guest_os: String?
+    let kernel_path: String?
     let initrd_path: String?
-    let boot_args: String
+    let boot_args: String?
     let rootfs_path: String
     let extra_disks: [ExtraDiskConfig]?
+    let hardware_model_path: String?
+    let auxiliary_storage_path: String?
+    let display_width: Int?
+    let display_height: Int?
+    let display_ppi: Int?
+    let enable_keyboard_mouse: Bool?
     let console_log_path: String
     let ctl_socket_path: String
     let vsock_socket_path: String
@@ -321,15 +328,19 @@ func parseConfigPath() -> String? {
         let supported = VZVirtualMachine.isSupported
         var saveRestore = false
         var rosetta = false
+        var macosGuest = false
+        var maxMacosVms = 0
         #if arch(arm64)
         if #available(macOS 14.0, *) {
             saveRestore = supported
         }
         if #available(macOS 13.0, *) {
             rosetta = VZLinuxRosettaDirectoryShare.availability == .installed
+            macosGuest = supported
+            maxMacosVms = supported ? 2 : 0
         }
         #endif
-        print("{\"supported\":\(supported ? "true" : "false"),\"save_restore\":\(saveRestore ? "true" : "false"),\"rosetta\":\(rosetta ? "true" : "false")}")
+        print("{\"supported\":\(supported ? "true" : "false"),\"save_restore\":\(saveRestore ? "true" : "false"),\"rosetta\":\(rosetta ? "true" : "false"),\"macos_guest\":\(macosGuest ? "true" : "false"),\"max_macos_vms\":\(maxMacosVms)}")
         exit(0)
     }
     for i in 1..<args.count {
@@ -371,26 +382,89 @@ func main() {
     )
     vzConfig.memorySize = memBytes
 
-    // Generic platform with persisted machine identifier (required for save/restore parity).
-    let platform = VZGenericPlatformConfiguration()
+    let isMacosGuest = (config.guest_os ?? "linux").lowercased() == "macos"
     let idURL = URL(fileURLWithPath: config.machine_identifier_path)
-    if let existingData = try? Data(contentsOf: idURL),
-       let existingId = VZGenericMachineIdentifier(dataRepresentation: existingData) {
-        platform.machineIdentifier = existingId
-    } else {
-        let freshId = VZGenericMachineIdentifier()
-        try? freshId.dataRepresentation.write(to: idURL, options: .atomic)
-        platform.machineIdentifier = freshId
-    }
-    vzConfig.platform = platform
 
-    // Linux direct kernel boot
-    let bootLoader = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: config.kernel_path))
-    bootLoader.commandLine = config.boot_args
-    if let initrd = config.initrd_path, !initrd.isEmpty {
-        bootLoader.initialRamdiskURL = URL(fileURLWithPath: initrd)
+    if isMacosGuest {
+        #if arch(arm64)
+        if #available(macOS 13.0, *) {
+            guard let hwModelPath = config.hardware_model_path, !hwModelPath.isEmpty else {
+                fputs("mabox-vz-helper: macOS guest requires hardware_model_path\n", stderr)
+                exit(1)
+            }
+            guard let auxPath = config.auxiliary_storage_path, !auxPath.isEmpty else {
+                fputs("mabox-vz-helper: macOS guest requires auxiliary_storage_path\n", stderr)
+                exit(1)
+            }
+            guard let hwData = try? Data(contentsOf: URL(fileURLWithPath: hwModelPath)),
+                  let hwModel = VZMacHardwareModel(dataRepresentation: hwData) else {
+                fputs("mabox-vz-helper: failed to decode VZMacHardwareModel from \(hwModelPath)\n", stderr)
+                exit(1)
+            }
+            guard hwModel.isSupported else {
+                fputs("mabox-vz-helper: VZMacHardwareModel is not supported on this Apple Silicon host\n", stderr)
+                exit(1)
+            }
+            let macPlatform = VZMacPlatformConfiguration()
+            macPlatform.hardwareModel = hwModel
+            macPlatform.auxiliaryStorage = VZMacAuxiliaryStorage(contentsOf: URL(fileURLWithPath: auxPath))
+            if let existingData = try? Data(contentsOf: idURL),
+               let existingId = VZMacMachineIdentifier(dataRepresentation: existingData) {
+                macPlatform.machineIdentifier = existingId
+            } else {
+                let freshId = VZMacMachineIdentifier()
+                try? freshId.dataRepresentation.write(to: idURL, options: .atomic)
+                macPlatform.machineIdentifier = freshId
+            }
+            vzConfig.platform = macPlatform
+            vzConfig.bootLoader = VZMacOSBootLoader()
+
+            let graphics = VZMacGraphicsDeviceConfiguration()
+            let display = VZMacGraphicsDisplayConfiguration(
+                widthInPixels: config.display_width ?? 1920,
+                heightInPixels: config.display_height ?? 1080,
+                pixelsPerInch: config.display_ppi ?? 144
+            )
+            graphics.displays = [display]
+            vzConfig.graphicsDevices = [graphics]
+
+            if config.enable_keyboard_mouse ?? true {
+                vzConfig.keyboards = [VZUSBKeyboardConfiguration()]
+                vzConfig.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
+            }
+        } else {
+            fputs("mabox-vz-helper: macOS guest VMs require macOS 13+ on Apple Silicon\n", stderr)
+            exit(1)
+        }
+        #else
+        fputs("mabox-vz-helper: macOS guest VMs require Apple Silicon (arm64)\n", stderr)
+        exit(1)
+        #endif
+    } else {
+        // Generic platform with persisted machine identifier (required for save/restore parity).
+        let platform = VZGenericPlatformConfiguration()
+        if let existingData = try? Data(contentsOf: idURL),
+           let existingId = VZGenericMachineIdentifier(dataRepresentation: existingData) {
+            platform.machineIdentifier = existingId
+        } else {
+            let freshId = VZGenericMachineIdentifier()
+            try? freshId.dataRepresentation.write(to: idURL, options: .atomic)
+            platform.machineIdentifier = freshId
+        }
+        vzConfig.platform = platform
+
+        // Linux direct kernel boot
+        guard let kernelPath = config.kernel_path, !kernelPath.isEmpty else {
+            fputs("mabox-vz-helper: Linux guest requires kernel_path\n", stderr)
+            exit(1)
+        }
+        let bootLoader = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: kernelPath))
+        bootLoader.commandLine = config.boot_args ?? ""
+        if let initrd = config.initrd_path, !initrd.isEmpty {
+            bootLoader.initialRamdiskURL = URL(fileURLWithPath: initrd)
+        }
+        vzConfig.bootLoader = bootLoader
     }
-    vzConfig.bootLoader = bootLoader
 
     // Rootfs + optional extra Virtio block devices (/dev/vda, /dev/vdb, ...)
     do {
@@ -419,17 +493,19 @@ func main() {
         exit(1)
     }
 
-    // Virtio serial console to log file
-    do {
-        let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
-        serial.attachment = try VZFileSerialPortAttachment(
-            url: URL(fileURLWithPath: config.console_log_path),
-            append: true
-        )
-        vzConfig.serialPorts = [serial]
-    } catch {
-        fputs("mabox-vz-helper: failed to configure serial log: \(error.localizedDescription)\n", stderr)
-        exit(1)
+    // Virtio serial console to log file (Linux guests only; macOS guests boot headless via VZMacGraphicsDevice)
+    if !isMacosGuest {
+        do {
+            let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
+            serial.attachment = try VZFileSerialPortAttachment(
+                url: URL(fileURLWithPath: config.console_log_path),
+                append: true
+            )
+            vzConfig.serialPorts = [serial]
+        } catch {
+            fputs("mabox-vz-helper: failed to configure serial log: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
     }
 
     // Virtio-VSOCK + Entropy + Memory Balloon
@@ -447,7 +523,7 @@ func main() {
             directoryDevices.append(fsDev)
         }
     }
-    if config.enable_rosetta == true {
+    if !isMacosGuest && config.enable_rosetta == true {
         #if arch(arm64)
         if #available(macOS 13.0, *) {
             if VZLinuxRosettaDirectoryShare.availability == .installed,

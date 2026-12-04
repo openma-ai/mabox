@@ -5,10 +5,12 @@
 //! `CONNECT` TCP forwarding over [`crate::ingress_tunnel::EdgeTunnelRegistry`].
 
 use std::collections::HashSet;
+use std::env;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io::Write as _;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,7 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::BytesMut;
 use papaya::HashMap as ConcurrentHashMap;
 use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::ServerName;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -153,6 +156,115 @@ pub trait EdgeRouteResolver: Send + Sync {
     }
 }
 
+/// Client-side TLS / mTLS options for `mabox-edge-proxy` talking to an HTTPS
+/// `mabox-control-server` (`MABOX_TLS_CA_FILE`, `MABOX_TLS_CLIENT_CERT_FILE`,
+/// `MABOX_TLS_CLIENT_KEY_FILE`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EdgeControlTlsOptions {
+    pub ca_file: Option<PathBuf>,
+    pub client_cert_file: Option<PathBuf>,
+    pub client_key_file: Option<PathBuf>,
+}
+
+impl EdgeControlTlsOptions {
+    /// Loads optional control-plane TLS/mTLS paths from `MABOX_TLS_*` env vars.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if only one of `MABOX_TLS_CLIENT_CERT_FILE` or
+    /// `MABOX_TLS_CLIENT_KEY_FILE` is set.
+    pub fn from_env() -> Result<Self, String> {
+        let env_path = |name: &str| {
+            env::var(name)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let opts = Self {
+            ca_file: env_path("MABOX_TLS_CA_FILE"),
+            client_cert_file: env_path("MABOX_TLS_CLIENT_CERT_FILE"),
+            client_key_file: env_path("MABOX_TLS_CLIENT_KEY_FILE"),
+        };
+        opts.validate()?;
+        Ok(opts)
+    }
+
+    /// Validates that client certificate and key files are provided as a pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if only one of `client_cert_file` or `client_key_file` is set.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.client_cert_file.is_some() ^ self.client_key_file.is_some() {
+            return Err(
+                "both MABOX_TLS_CLIENT_CERT_FILE and MABOX_TLS_CLIENT_KEY_FILE must be set together"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn load_pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let iter = CertificateDer::pem_file_iter(path).map_err(|err| {
+        format!(
+            "failed to read PEM certificate file {}: {err}",
+            path.display()
+        )
+    })?;
+    let mut certs = Vec::new();
+    for item in iter {
+        certs.push(item.map_err(|err| {
+            format!("invalid PEM certificate entry in {}: {err}", path.display())
+        })?);
+    }
+    if certs.is_empty() {
+        return Err(format!(
+            "PEM certificate file {} contains no certificates",
+            path.display()
+        ));
+    }
+    Ok(certs)
+}
+
+fn build_control_tls_config(opts: &EdgeControlTlsOptions) -> Result<Arc<ClientConfig>, String> {
+    opts.validate()?;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let mut roots = RootCertStore::empty();
+    if let Some(ca_path) = &opts.ca_file {
+        for cert in load_pem_certs(ca_path)? {
+            roots.add(cert).map_err(|err| {
+                format!(
+                    "failed to add CA certificate from {}: {err}",
+                    ca_path.display()
+                )
+            })?;
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+
+    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let cfg = match (&opts.client_cert_file, &opts.client_key_file) {
+        (Some(cert_path), Some(key_path)) => {
+            let certs = load_pem_certs(cert_path)?;
+            let key = PrivateKeyDer::from_pem_file(key_path).map_err(|err| {
+                format!(
+                    "failed to load client private key {}: {err}",
+                    key_path.display()
+                )
+            })?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|err| format!("invalid mTLS client certificate/key: {err}"))?
+        }
+        _ => builder.with_no_client_auth(),
+    };
+    Ok(Arc::new(cfg))
+}
+
 /// HTTP/HTTPS route resolver talking directly to `mabox-control-server`.
 #[derive(Clone, Debug)]
 pub struct HttpControlRouteResolver {
@@ -162,15 +274,32 @@ pub struct HttpControlRouteResolver {
     host_header: String,
     base_path: String,
     api_token: Option<String>,
+    tls_config: Option<Arc<ClientConfig>>,
 }
 
 impl HttpControlRouteResolver {
-    /// Parses a control-plane endpoint URL (`http://...` or `https://...`).
+    /// Parses a control-plane endpoint URL (`http://...` or `https://...`)
+    /// using default public roots and no client certificate.
     ///
     /// # Errors
     ///
     /// Returns a descriptive error when the URL scheme or authority is invalid.
     pub fn parse(endpoint: &str, api_token: Option<String>) -> Result<Self, String> {
+        Self::parse_with_tls(endpoint, api_token, &EdgeControlTlsOptions::default())
+    }
+
+    /// Parses a control-plane endpoint URL (`http://...` or `https://...`)
+    /// with optional custom CA and mTLS client certificate configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error when the URL scheme, authority, or TLS PEM
+    /// files are invalid.
+    pub fn parse_with_tls(
+        endpoint: &str,
+        api_token: Option<String>,
+        tls_opts: &EdgeControlTlsOptions,
+    ) -> Result<Self, String> {
         let trimmed = endpoint.trim().trim_end_matches('/');
         let (use_tls, rest) = if let Some(s) = trimmed.strip_prefix("https://") {
             (true, s)
@@ -218,6 +347,11 @@ impl HttpControlRouteResolver {
         } else {
             format!("{bracketed_host}:{port}")
         };
+        let tls_config = if use_tls {
+            Some(build_control_tls_config(tls_opts)?)
+        } else {
+            None
+        };
         Ok(Self {
             use_tls,
             host,
@@ -225,6 +359,7 @@ impl HttpControlRouteResolver {
             host_header,
             base_path,
             api_token,
+            tls_config,
         })
     }
 
@@ -264,12 +399,11 @@ impl HttpControlRouteResolver {
         req.push_str("\r\n");
 
         if self.use_tls {
-            let mut roots = RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let tls_cfg = ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let tls_cfg = self
+                .tls_config
+                .clone()
+                .ok_or_else(|| "missing cached TLS config for HTTPS control endpoint".to_owned())?;
+            let connector = TlsConnector::from(tls_cfg);
             let sni = ServerName::try_from(self.host.clone())
                 .map_err(|err| format!("invalid SNI {}: {err}", self.host))?;
             let mut tls = timeout(CONTROL_HTTP_TIMEOUT, connector.connect(sni, tcp))
@@ -2666,5 +2800,65 @@ mod tests {
             assert!(text.contains("mabox_edge_requests_total{pool=\"us-east-1\"}"));
             assert!(text.contains("mabox_edge_connected_workers{pool=\"us-east-1\"} 0"));
         }
+    }
+
+    #[test]
+    fn edge_control_tls_options_validate_pair_and_load_private_ca_mtls() {
+        let missing_key = EdgeControlTlsOptions {
+            ca_file: None,
+            client_cert_file: Some(PathBuf::from("/tmp/client.crt")),
+            client_key_file: None,
+        };
+        assert!(missing_key.validate().is_err());
+
+        // Generate ephemeral self-signed PEM cert + key using openssl (already a dep of mabox-proxy).
+        let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1)
+            .expect("ec group");
+        let ec_key = openssl::ec::EcKey::generate(&group).expect("ec key");
+        let pkey = openssl::pkey::PKey::from_ec_key(ec_key).expect("pkey");
+        let mut name = openssl::x509::X509NameBuilder::new().expect("name builder");
+        name.append_entry_by_text("CN", "mabox-edge-test")
+            .expect("cn");
+        let name = name.build();
+        let mut builder = openssl::x509::X509::builder().expect("x509 builder");
+        builder.set_version(2).expect("v3");
+        builder.set_subject_name(&name).expect("subject");
+        builder.set_issuer_name(&name).expect("issuer");
+        builder.set_pubkey(&pkey).expect("pubkey");
+        let not_before = openssl::asn1::Asn1Time::days_from_now(0).expect("nb");
+        let not_after = openssl::asn1::Asn1Time::days_from_now(1).expect("na");
+        builder.set_not_before(&not_before).expect("set nb");
+        builder.set_not_after(&not_after).expect("set na");
+        builder
+            .sign(&pkey, openssl::hash::MessageDigest::sha256())
+            .expect("sign");
+        let cert_pem = builder.build().to_pem().expect("cert pem");
+        let key_pem = pkey.private_key_to_pem_pkcs8().expect("key pem");
+
+        let dir = std::env::temp_dir().join(format!("mabox-edge-tls-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ca_path = dir.join("ca.crt");
+        let cert_path = dir.join("client.crt");
+        let key_path = dir.join("client.key");
+        std::fs::write(&ca_path, &cert_pem).expect("write ca");
+        std::fs::write(&cert_path, &cert_pem).expect("write cert");
+        std::fs::write(&key_path, &key_pem).expect("write key");
+
+        let opts = EdgeControlTlsOptions {
+            ca_file: Some(ca_path),
+            client_cert_file: Some(cert_path),
+            client_key_file: Some(key_path),
+        };
+        let resolver = HttpControlRouteResolver::parse_with_tls(
+            "https://127.0.0.1:8443",
+            Some("tok".to_owned()),
+            &opts,
+        )
+        .expect("resolver with private CA + mTLS");
+        assert!(resolver.use_tls);
+        assert!(resolver.tls_config.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

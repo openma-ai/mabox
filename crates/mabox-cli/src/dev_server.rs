@@ -35,12 +35,13 @@ use mabox_control::{
 };
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
-    ControlTransport, DEFAULT_WORKER_SHARDS, FirecrackerRuntime, FirecrackerRuntimeConfig,
-    InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime,
-    LoopbackNode, ManagedRuntime, NodeAgent, NodeShard, OvercommitConfig, RuntimeBackendKind,
-    RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest,
-    WorkerPollResponse, WslRuntime, WslRuntimeConfig, compute_worker_advertised_capacity,
-    detect_local_host_memory_info, probe_host_runtime_report, run_sharded_worker,
+    ControlTransport, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_WORKER_SHARDS, FirecrackerRuntime,
+    FirecrackerRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
+    LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent, NodeShard, OvercommitConfig,
+    RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
+    WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
+    compute_worker_advertised_capacity, detect_local_host_memory_info, probe_host_runtime_report,
+    run_sharded_worker,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -545,6 +546,7 @@ pub async fn start_dev_server(
         scale_explicit_with_overcommit: false,
         lifecycle_concurrency: concurrency,
         exec_concurrency: concurrency.saturating_mul(4).max(32),
+        drain_concurrency: DEFAULT_DRAIN_CONCURRENCY,
         long_poll_ms: Some(LOCAL_LONG_POLL_WAIT_MS),
         active_long_poll_ms: None,
         active_long_poll_grace: Duration::ZERO,

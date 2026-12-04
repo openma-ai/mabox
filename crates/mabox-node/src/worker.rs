@@ -44,6 +44,12 @@ use super::{
 /// `AppleVz`, `LinuxNamespace`, `Wsl`, `Container`).
 pub const DEFAULT_WORKER_SHARDS: usize = 64;
 
+/// Default bounded parallelism for graceful / Spot preemption shard draining.
+pub const DEFAULT_DRAIN_CONCURRENCY: usize = 8;
+
+/// Maximum bounded parallelism allowed for shard draining.
+pub const MAX_DRAIN_CONCURRENCY: usize = 64;
+
 const PRESSURE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const DRAIN_IN_FLIGHT_WAIT: Duration = Duration::from_secs(5);
 
@@ -232,6 +238,10 @@ pub struct ShardedWorkerConfig {
     pub scale_explicit_with_overcommit: bool,
     pub lifecycle_concurrency: usize,
     pub exec_concurrency: usize,
+    /// Bounded parallel shard drain concurrency during graceful shutdown or
+    /// Spot preemption evacuation (`0` defaults to [`DEFAULT_DRAIN_CONCURRENCY`],
+    /// clamped to `1..=MAX_DRAIN_CONCURRENCY`).
+    pub drain_concurrency: usize,
     pub long_poll_ms: Option<u64>,
     /// Adaptive long-poll wait used automatically while the worker has at least
     /// one active `Running` sandbox (or is within [`Self::active_long_poll_grace`])
@@ -298,6 +308,7 @@ impl fmt::Debug for ShardedWorkerConfig {
             .field("overcommit", &self.overcommit)
             .field("lifecycle_concurrency", &self.lifecycle_concurrency)
             .field("exec_concurrency", &self.exec_concurrency)
+            .field("drain_concurrency", &self.drain_concurrency)
             .field("long_poll_ms", &self.long_poll_ms)
             .field("active_long_poll_ms", &self.active_long_poll_ms)
             .field("active_long_poll_grace", &self.active_long_poll_grace)
@@ -1011,6 +1022,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         &shared.transport,
         &shared.node_id,
         &shared.active_fences,
+        effective_drain_concurrency(config.drain_concurrency),
         config.log_prefix,
     )
     .await;
@@ -2322,80 +2334,137 @@ pub async fn reclaim_across_shards(shards: &Arc<Vec<NodeShard>>, log_prefix: &st
     total_reclaimed
 }
 
-/// Checkpoints running sandboxes, reports committed emergency checkpoints to
-/// `transport` so the control plane preserves resumable state (ADR-012), and
-/// destroys all active sandboxes across all shards in parallel during graceful
-/// shutdown.
+const fn effective_drain_concurrency(requested: usize) -> usize {
+    if requested == 0 {
+        DEFAULT_DRAIN_CONCURRENCY
+    } else if requested > MAX_DRAIN_CONCURRENCY {
+        MAX_DRAIN_CONCURRENCY
+    } else {
+        requested
+    }
+}
+
+/// Checkpoints running sandboxes, streams committed emergency checkpoints to
+/// `transport` immediately as each sandbox finishes (so already-uploaded
+/// checkpoints survive hard Spot termination cutoffs, ADR-012), and destroys
+/// all active sandboxes across shards with bounded concurrency.
 async fn drain_all_shards_with_reporting<T: ControlTransport>(
     shards: &Arc<Vec<NodeShard>>,
     transport: &T,
     node_id: &str,
     active_fences: &Arc<StdMutex<HashMap<String, ActiveSandboxFence>>>,
+    drain_concurrency: usize,
     log_prefix: &'static str,
 ) -> WorkerDrainReport {
     let fence_snapshot: HashMap<String, ActiveSandboxFence> =
         active_fences.lock().map_or_default(|g| g.clone());
-    let mut handles = Vec::with_capacity(shards.len());
-    for shard in shards.iter() {
-        let owned = shard.clone().lock_owned().await;
-        if owned.agent().active_sandbox_ids().is_empty() {
-            continue;
+    let concurrency = effective_drain_concurrency(drain_concurrency);
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+    let (checkpoint_tx, mut checkpoint_rx) = mpsc::unbounded_channel::<(String, String, u64)>();
+
+    let drain_fut = async move {
+        let mut handles = Vec::with_capacity(shards.len());
+        for shard in shards.iter() {
+            let shard = Arc::clone(shard);
+            let sem = Arc::clone(&semaphore);
+            let tx = checkpoint_tx.clone();
+            handles.push(tokio::spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return WorkerDrainReport::default();
+                };
+                let owned = shard.lock_owned().await;
+                if owned.agent().active_sandbox_ids().is_empty() {
+                    return WorkerDrainReport::default();
+                }
+                tokio::task::spawn_blocking(move || {
+                    let mut node = owned;
+                    drain_single_node_with_checkpoints(&mut node, log_prefix, Some(&tx))
+                })
+                .await
+                .unwrap_or_default()
+            }));
         }
-        handles.push(tokio::task::spawn_blocking(move || {
-            let mut node = owned;
-            drain_single_node_with_checkpoints(&mut node, log_prefix)
-        }));
-    }
-    let mut total = WorkerDrainReport::default();
-    let mut committed_checkpoints: Vec<(String, String, u64)> = Vec::new();
-    for handle in handles {
-        if let Ok((part, checkpoints)) = handle.await {
-            total.checkpointed += part.checkpointed;
-            total.destroyed += part.destroyed;
-            total.failed += part.failed;
-            committed_checkpoints.extend(checkpoints);
-        }
-    }
-    for (sandbox_id, checkpoint_id, at_unix_ms) in committed_checkpoints {
-        if let Some(fence) = fence_snapshot.get(&sandbox_id) {
-            let report = EmergencyCheckpointReport {
-                tenant: fence.tenant.clone(),
-                sandbox: sandbox_id.clone(),
-                node_id: node_id.to_owned(),
-                generation: fence.generation,
-                fence_token: fence.fence_token,
-                checkpoint: ControlCheckpointRef {
-                    source_sandbox: sandbox_id.clone(),
-                    checkpoint_id,
-                },
-                compat_class_id: fence.compat_class_id.clone(),
-                at_unix_ms,
-            };
-            if let Err(error) = transport.post_emergency_checkpoint(report).await {
-                eprintln!(
-                    "{log_prefix} failed to report emergency checkpoint sandbox_id={sandbox_id} error={error}"
-                );
+        // Drop the local sender so `checkpoint_rx` closes once every bounded
+        // shard drain task finishes.
+        drop(checkpoint_tx);
+
+        let mut total = WorkerDrainReport::default();
+        for handle in handles {
+            if let Ok(part) = handle.await {
+                total.checkpointed += part.checkpointed;
+                total.destroyed += part.destroyed;
+                total.failed += part.failed;
             }
         }
-    }
+        total
+    };
+
+    let report_fut = async move {
+        while let Some((sandbox_id, checkpoint_id, at_unix_ms)) = checkpoint_rx.recv().await {
+            if let Some(fence) = fence_snapshot.get(&sandbox_id) {
+                let report = EmergencyCheckpointReport {
+                    tenant: fence.tenant.clone(),
+                    sandbox: sandbox_id.clone(),
+                    node_id: node_id.to_owned(),
+                    generation: fence.generation,
+                    fence_token: fence.fence_token,
+                    checkpoint: ControlCheckpointRef {
+                        source_sandbox: sandbox_id.clone(),
+                        checkpoint_id,
+                    },
+                    compat_class_id: fence.compat_class_id.clone(),
+                    at_unix_ms,
+                };
+                if let Err(error) = transport.post_emergency_checkpoint(report).await {
+                    eprintln!(
+                        "{log_prefix} failed to report emergency checkpoint sandbox_id={sandbox_id} error={error}"
+                    );
+                }
+            }
+        }
+    };
+
+    let (total, ()) = tokio::join!(drain_fut, report_fut);
     total
 }
 
 /// Checkpoints running sandboxes and destroys all active sandboxes across all
-/// shards in parallel during graceful shutdown.
+/// shards in parallel during graceful shutdown using [`DEFAULT_DRAIN_CONCURRENCY`].
 pub async fn drain_all_shards(
     shards: &Arc<Vec<NodeShard>>,
     log_prefix: &'static str,
 ) -> WorkerDrainReport {
+    drain_all_shards_bounded(shards, DEFAULT_DRAIN_CONCURRENCY, log_prefix).await
+}
+
+/// Checkpoints running sandboxes and destroys all active sandboxes across all
+/// shards with bounded parallelism (`drain_concurrency` clamped to
+/// `1..=MAX_DRAIN_CONCURRENCY`).
+pub async fn drain_all_shards_bounded(
+    shards: &Arc<Vec<NodeShard>>,
+    drain_concurrency: usize,
+    log_prefix: &'static str,
+) -> WorkerDrainReport {
+    let concurrency = effective_drain_concurrency(drain_concurrency);
+    let semaphore = Arc::new(Semaphore::new(concurrency));
     let mut handles = Vec::with_capacity(shards.len());
     for shard in shards.iter() {
-        let owned = shard.clone().lock_owned().await;
-        if owned.agent().active_sandbox_ids().is_empty() {
-            continue;
-        }
-        handles.push(tokio::task::spawn_blocking(move || {
-            let mut node = owned;
-            drain_single_node_with_checkpoints(&mut node, log_prefix).0
+        let shard = Arc::clone(shard);
+        let sem = Arc::clone(&semaphore);
+        handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return WorkerDrainReport::default();
+            };
+            let owned = shard.lock_owned().await;
+            if owned.agent().active_sandbox_ids().is_empty() {
+                return WorkerDrainReport::default();
+            }
+            tokio::task::spawn_blocking(move || {
+                let mut node = owned;
+                drain_single_node_with_checkpoints(&mut node, log_prefix, None)
+            })
+            .await
+            .unwrap_or_default()
         }));
     }
     let mut total = WorkerDrainReport::default();
@@ -2412,14 +2481,24 @@ pub async fn drain_all_shards(
 fn drain_single_node_with_checkpoints<R>(
     node: &mut LoopbackNode<R>,
     log_prefix: &str,
-) -> (WorkerDrainReport, Vec<(String, String, u64)>)
+    checkpoint_tx: Option<&mpsc::UnboundedSender<(String, String, u64)>>,
+) -> WorkerDrainReport
 where
     R: RuntimeControl,
     R::Error: fmt::Display,
 {
     let mut report = WorkerDrainReport::default();
-    let mut committed = Vec::new();
-    let active_ids = node.agent().active_sandbox_ids();
+    let mut active_ids = node.agent().active_sandbox_ids();
+    // Checkpoint live `Running` sandboxes strictly ahead of already-`Paused`
+    // ones so dirty guest state lands in remote object storage first.
+    active_ids.sort_by_key(|id| {
+        let is_running = node
+            .agent()
+            .status(id)
+            .is_some_and(|status| status.state == SandboxState::Running);
+        (!is_running, id.as_str().to_owned())
+    });
+
     let timestamp = unix_now_ms();
     for (index, id) in active_ids.into_iter().enumerate() {
         let Some(status) = node.agent().status(&id) else {
@@ -2431,7 +2510,9 @@ where
             match node.agent_mut().pause(&id, checkpoint) {
                 Ok(_) => {
                     report.checkpointed += 1;
-                    committed.push((id.as_str().to_owned(), cp_id, timestamp));
+                    if let Some(tx) = checkpoint_tx {
+                        let _ = tx.send((id.as_str().to_owned(), cp_id, timestamp));
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -2463,7 +2544,7 @@ where
             }
         }
     }
-    (report, committed)
+    report
 }
 
 fn failed_event(command: &NodeCommand, message: String) -> NodeEvent {
@@ -2536,6 +2617,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct MockTransport {
         pending: Arc<StdMutex<WorkerPollResponse>>,
+        polls: Arc<StdMutex<Vec<WorkerPollRequest>>>,
         events: Arc<StdMutex<Vec<NodeEvent>>>,
         exec_results: Arc<StdMutex<Vec<NodeExecResult>>>,
         template_events: Arc<StdMutex<Vec<TemplateBuildEvent>>>,
@@ -2556,6 +2638,7 @@ mod tests {
             if let Ok(mut flag) = self.last_poll_supports_direct_exec.lock() {
                 *flag = request.supports_direct_exec;
             }
+            self.polls.lock().expect("lock polls").push(request);
             let mut guard = self.pending.lock().expect("lock pending");
             std::future::ready(Ok(std::mem::take(&mut *guard)))
         }
@@ -2683,6 +2766,7 @@ mod tests {
             scale_explicit_with_overcommit: false,
             lifecycle_concurrency: 4,
             exec_concurrency: 8,
+            drain_concurrency: 4,
             long_poll_ms: Some(100),
             active_long_poll_ms: None,
             active_long_poll_grace: Duration::ZERO,
@@ -2852,6 +2936,7 @@ mod tests {
             scale_explicit_with_overcommit: false,
             lifecycle_concurrency: 2,
             exec_concurrency: 4,
+            drain_concurrency: 4,
             long_poll_ms: Some(100),
             active_long_poll_ms: None,
             active_long_poll_grace: Duration::ZERO,
@@ -2971,6 +3056,7 @@ mod tests {
             scale_explicit_with_overcommit: false,
             lifecycle_concurrency: 2,
             exec_concurrency: 4,
+            drain_concurrency: 4,
             long_poll_ms: Some(100),
             active_long_poll_ms: None,
             active_long_poll_grace: Duration::ZERO,
@@ -3075,6 +3161,7 @@ mod tests {
             scale_explicit_with_overcommit: false,
             lifecycle_concurrency: 2,
             exec_concurrency: 4,
+            drain_concurrency: 4,
             long_poll_ms: Some(100),
             active_long_poll_ms: None,
             active_long_poll_grace: Duration::ZERO,
@@ -3206,6 +3293,7 @@ mod tests {
             scale_explicit_with_overcommit: false,
             lifecycle_concurrency: 2,
             exec_concurrency: 4,
+            drain_concurrency: 4,
             long_poll_ms: Some(100),
             active_long_poll_ms: None,
             active_long_poll_grace: Duration::ZERO,
@@ -3440,6 +3528,7 @@ mod tests {
             scale_explicit_with_overcommit: false,
             lifecycle_concurrency: 2,
             exec_concurrency: 8,
+            drain_concurrency: super::DEFAULT_DRAIN_CONCURRENCY,
             long_poll_ms: Some(100),
             active_long_poll_ms: None,
             active_long_poll_grace: Duration::ZERO,
@@ -3596,5 +3685,180 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = worker_handle.await.expect("worker stopped");
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn preemption_triggers_cordon_and_bounded_parallel_streaming_drain() {
+        use crate::preemption::{FilePreemptionProbe, PreemptionProbeChain};
+
+        let flag_path = std::env::temp_dir().join(format!(
+            "mabox-worker-preempt-{}-{}.flag",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        let _ = std::fs::remove_file(&flag_path);
+
+        let transport = MockTransport::default();
+        let shards: Arc<Vec<NodeShard>> = Arc::new(
+            (0..8)
+                .map(|_| {
+                    Arc::new(AsyncMutex::new(LoopbackNode::new(NodeAgent::new(
+                        ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+                            InMemoryRuntimeConfig::default(),
+                        ))),
+                    ))))
+                })
+                .collect(),
+        );
+        let probe_chain = Arc::new(StdMutex::new(PreemptionProbeChain::new(
+            vec![Box::new(FilePreemptionProbe::new(&flag_path))],
+            Duration::from_millis(50),
+        )));
+        let preemption_checker: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            probe_chain
+                .lock()
+                .is_ok_and(|mut chain| chain.is_preempting())
+        });
+
+        let config = ShardedWorkerConfig {
+            node_id: "spot-drain-node".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            physical_cpu: 16,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(32),
+            explicit_memory_mib: Some(32_768),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 8,
+            exec_concurrency: 16,
+            drain_concurrency: 3,
+            long_poll_ms: Some(200),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
+            idle_poll_initial: Duration::from_millis(20),
+            idle_poll_max: Duration::from_millis(100),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-spot-drain",
+            on_sandbox_started: None,
+            preemption_checker: Some(preemption_checker),
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: "rel-spot".to_owned(),
+            agent_version: "0.1.0".to_owned(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: true,
+            metrics: None,
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker registered");
+
+        // Launch 12 sandboxes distributed across all 8 shards.
+        let total_sandboxes = 12_u64;
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            for idx in 1..=total_sandboxes {
+                pending.commands.push(NodeDispatch {
+                    tenant: "tenant-spot".to_owned(),
+                    request: NodeApplyRequest {
+                        command: NodeCommand {
+                            operation_id: format!("op-spot-start-{idx}"),
+                            sandbox: format!("sb-spot-{idx:02}"),
+                            kind: NodeCommandKind::Start,
+                            generation: 1,
+                            fence_token: idx * 10,
+                        },
+                        spec: NodeSpec {
+                            image_ref: "alpine:latest".to_owned(),
+                            vcpu_count: 1,
+                            memory_mib: 256,
+                            disk_size_mib: None,
+                            hard_ttl_ms: None,
+                            lease_ttl_ms: None,
+                            renewal_window_ms: 30_000,
+                            policy: SandboxPolicy::default(),
+                        },
+                    },
+                });
+            }
+        }
+        transport.notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if transport.events.lock().expect("events").len()
+                    >= usize::try_from(total_sandboxes).unwrap_or(0)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("all 12 start events delivered");
+
+        // Trigger Spot preemption notice via file probe -> worker must advertise
+        // `preempting=true` and soft-cordon capacity to `(0, 0)`.
+        std::fs::write(&flag_path, "imminent\n").expect("write preemption flag");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let observed = transport
+                    .polls
+                    .lock()
+                    .expect("polls")
+                    .iter()
+                    .any(|p| p.preempting && p.capacity_cpu == 0 && p.capacity_memory_mib == 0);
+                if observed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("worker observed preemption notice and cordoned capacity");
+
+        // Shutdown must evacuate ALL 12 sandboxes (even with preserve_on_shutdown=true)
+        // using bounded parallel streaming drain and report every fenced checkpoint.
+        let _ = shutdown_tx.send(true);
+        let drain = worker_handle.await.expect("worker drained cleanly");
+        assert_eq!(drain.checkpointed, 12);
+        assert_eq!(drain.destroyed, 12);
+        assert_eq!(drain.failed, 0);
+
+        let reports = transport
+            .emergency_checkpoints
+            .lock()
+            .expect("emergency checkpoints")
+            .clone();
+        assert_eq!(reports.len(), 12);
+        for idx in 1..=total_sandboxes {
+            let expected_id = format!("sb-spot-{idx:02}");
+            let found = reports
+                .iter()
+                .find(|r| r.sandbox == expected_id)
+                .unwrap_or_else(|| panic!("missing emergency checkpoint for {expected_id}"));
+            assert_eq!(found.tenant, "tenant-spot");
+            assert_eq!(found.generation, 1);
+            assert_eq!(found.fence_token, idx * 10);
+            assert!(found.checkpoint.checkpoint_id.starts_with("preempt-"));
+        }
+
+        let _ = std::fs::remove_file(&flag_path);
     }
 }

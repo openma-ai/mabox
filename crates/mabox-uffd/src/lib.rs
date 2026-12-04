@@ -13,6 +13,8 @@
 //!   receives Firecracker's `SCM_RIGHTS` descriptor and region JSON, and resolves
 //!   page faults in a non-blocking `poll(2)` loop with zero locks.
 
+#[cfg(any(target_os = "linux", test))]
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::mem::size_of;
@@ -39,11 +41,24 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default `poll(2)` interval while checking for shutdown.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Maximum consecutive `EAGAIN` (`mmap_changing > 0`) retries with no new
+/// `uffd` control event readable before recording a fault error.
+#[cfg(any(target_os = "linux", test))]
+const MAX_EAGAIN_IDLE_RETRIES: u16 = 250;
+
+/// Hard safety cap on total defer/retry cycles for a single page fault even
+/// under continuous `UFFD_EVENT_REMOVE` bursts.
+#[cfg(any(target_os = "linux", test))]
+const MAX_EAGAIN_TOTAL_RETRIES: u16 = 512;
+
 /// Linux `UFFD_EVENT_PAGEFAULT` event tag.
+#[cfg(any(target_os = "linux", test))]
 const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
 /// Linux `UFFD_EVENT_REMOVE` event tag (`MADV_DONTNEED` / balloon discard).
+#[cfg(any(target_os = "linux", test))]
 const UFFD_EVENT_REMOVE: u8 = 0x15;
 /// Linux `UFFD_EVENT_UNMAP` event tag.
+#[cfg(any(target_os = "linux", test))]
 const UFFD_EVENT_UNMAP: u8 = 0x16;
 
 /// Raw Linux `UFFDIO_WAKE` ioctl request number (`_IOR(0xAA, 0x02, struct uffdio_range)`).
@@ -690,8 +705,15 @@ pub fn plan_fault_batch(
 /// Errors returned by low-level `userfaultfd` page-resolution operations.
 #[derive(Debug)]
 pub enum UffdOpError {
-    /// Target page range was already mapped (`EEXIST` or partial copy collision).
+    /// Target page range was already mapped (`EEXIST`).
     AlreadyMapped,
+    /// Kernel resolved a non-empty prefix (`bytes > 0`) of the requested batch
+    /// before stopping early due to an existing page or concurrent `mmap_changing`.
+    Partial { bytes: usize },
+    /// Kernel returned `EAGAIN` with zero bytes transferred because a concurrent
+    /// `UFFD_EVENT_REMOVE` / `UFFD_EVENT_UNMAP` is pending (`mmap_changing > 0`).
+    /// The event loop must drain `uffd` control events before retrying.
+    RetryPendingEvents,
     /// Guest address space or process exited (`ENOENT` / `ESRCH`).
     ProcessExited,
     /// Underlying OS or I/O error.
@@ -702,6 +724,12 @@ impl fmt::Display for UffdOpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AlreadyMapped => f.write_str("target page range already mapped"),
+            Self::Partial { bytes } => {
+                write!(f, "uffd operation partially completed ({bytes} bytes)")
+            }
+            Self::RetryPendingEvents => {
+                f.write_str("uffd operation deferred while kernel mmap_changing events are pending")
+            }
             Self::ProcessExited => f.write_str("guest process exited"),
             Self::Io(err) => write!(f, "uffd operation I/O error: {err}"),
         }
@@ -712,7 +740,10 @@ impl std::error::Error for UffdOpError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::AlreadyMapped | Self::ProcessExited => None,
+            Self::AlreadyMapped
+            | Self::Partial { .. }
+            | Self::RetryPendingEvents
+            | Self::ProcessExited => None,
         }
     }
 }
@@ -904,8 +935,18 @@ fn resolve_fault_in_context<O: UffdOps>(
     ops: &mut O,
     fault_addr: u64,
 ) -> Result<FaultResolution, UffdError> {
-    ctx.stats.faults_total.fetch_add(1, Ordering::Relaxed);
+    let result = resolve_fault_attempt(ctx, ops, fault_addr);
+    if !matches!(result, Err(UffdError::RetryPendingEvents)) {
+        ctx.stats.faults_total.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
 
+fn resolve_fault_attempt<O: UffdOps>(
+    ctx: &mut FaultContext<'_>,
+    ops: &mut O,
+    fault_addr: u64,
+) -> Result<FaultResolution, UffdError> {
     let mut plan = match plan_fault_batch(
         ctx.region_map,
         ctx.bitmaps,
@@ -1010,6 +1051,20 @@ fn apply_zero_batch<O: UffdOps>(
                 page_size: fault.page_size,
             })
         }
+        Err(UffdOpError::Partial { bytes }) => {
+            let zeroed_pages = (bytes / fault.page_size).min(plan.page_count);
+            if zeroed_pages > 0 {
+                record_zero_success(bitmap, stats, fault, zeroed_pages);
+                Ok(FaultResolution::Zeroed {
+                    addr: fault.aligned_host_addr,
+                    pages: zeroed_pages,
+                    page_size: fault.page_size,
+                })
+            } else {
+                Err(UffdError::RetryPendingEvents)
+            }
+        }
+        Err(UffdOpError::RetryPendingEvents) => Err(UffdError::RetryPendingEvents),
         Err(UffdOpError::AlreadyMapped) => {
             if plan.page_count > 1 {
                 match ops.zero_pages(fault.aligned_host_addr, fault.page_size) {
@@ -1020,6 +1075,17 @@ fn apply_zero_batch<O: UffdOps>(
                             pages: 1,
                             page_size: fault.page_size,
                         });
+                    }
+                    Err(UffdOpError::Partial { bytes }) if bytes >= fault.page_size => {
+                        record_zero_success(bitmap, stats, fault, 1);
+                        return Ok(FaultResolution::Zeroed {
+                            addr: fault.aligned_host_addr,
+                            pages: 1,
+                            page_size: fault.page_size,
+                        });
+                    }
+                    Err(UffdOpError::RetryPendingEvents | UffdOpError::Partial { .. }) => {
+                        return Err(UffdError::RetryPendingEvents);
                     }
                     Err(UffdOpError::AlreadyMapped) => {}
                     Err(UffdOpError::ProcessExited) => return Err(UffdError::ProcessExited),
@@ -1056,6 +1122,20 @@ fn apply_copy_batch<O: UffdOps>(
                 page_size: fault.page_size,
             })
         }
+        Err(UffdOpError::Partial { bytes }) => {
+            let copied_pages = (bytes / fault.page_size).min(plan.page_count);
+            if copied_pages > 0 {
+                record_copy_success(bitmap, stats, fault, copied_pages);
+                Ok(FaultResolution::Copied {
+                    addr: fault.aligned_host_addr,
+                    pages: copied_pages,
+                    page_size: fault.page_size,
+                })
+            } else {
+                Err(UffdError::RetryPendingEvents)
+            }
+        }
+        Err(UffdOpError::RetryPendingEvents) => Err(UffdError::RetryPendingEvents),
         Err(UffdOpError::AlreadyMapped) => {
             if plan.page_count > 1 {
                 match ops.copy_pages(fault.aligned_host_addr, &data[..fault.page_size]) {
@@ -1066,6 +1146,17 @@ fn apply_copy_batch<O: UffdOps>(
                             pages: 1,
                             page_size: fault.page_size,
                         });
+                    }
+                    Err(UffdOpError::Partial { bytes }) if bytes >= fault.page_size => {
+                        record_copy_success(bitmap, stats, fault, 1);
+                        return Ok(FaultResolution::Copied {
+                            addr: fault.aligned_host_addr,
+                            pages: 1,
+                            page_size: fault.page_size,
+                        });
+                    }
+                    Err(UffdOpError::RetryPendingEvents | UffdOpError::Partial { .. }) => {
+                        return Err(UffdError::RetryPendingEvents);
                     }
                     Err(UffdOpError::AlreadyMapped) => {}
                     Err(UffdOpError::ProcessExited) => return Err(UffdError::ProcessExited),
@@ -1127,15 +1218,16 @@ fn wake_already_mapped<O: UffdOps>(
     stats: &UffdStats,
     fault: ResolvedFault,
 ) -> Result<FaultResolution, UffdError> {
-    bitmap.set_range(fault.page_index, 1);
     match ops.wake_pages(fault.aligned_host_addr, fault.page_size) {
-        Ok(()) | Err(UffdOpError::AlreadyMapped) => {
+        Ok(()) | Err(UffdOpError::AlreadyMapped | UffdOpError::Partial { .. }) => {
+            bitmap.set_range(fault.page_index, 1);
             stats.already_mapped.fetch_add(1, Ordering::Relaxed);
             Ok(FaultResolution::AlreadyMapped {
                 addr: fault.aligned_host_addr,
                 page_size: fault.page_size,
             })
         }
+        Err(UffdOpError::RetryPendingEvents) => Err(UffdError::RetryPendingEvents),
         Err(UffdOpError::ProcessExited) => Err(UffdError::ProcessExited),
         Err(UffdOpError::Io(err)) => {
             stats.errors.fetch_add(1, Ordering::Relaxed);
@@ -1144,25 +1236,45 @@ fn wake_already_mapped<O: UffdOps>(
     }
 }
 
-/// Dispatches one decoded `UffdMsg` against the cross-platform fault state.
-///
-/// Returns `true` to keep serving events, or `false` when the guest exited or
-/// all guest regions were unmapped.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn dispatch_uffd_msg<O: UffdOps>(
-    msg: UffdMsg,
-    ctx: &mut FaultContext<'_>,
-    ops: &mut O,
-    region_unmapped: &mut [bool],
-) -> bool {
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UffdReadStatus {
+    Message(UffdMsg),
+    WouldBlock,
+    Eof,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingFault {
+    addr: u64,
+    idle_retries: u16,
+    total_retries: u16,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DispatchStep {
+    /// All currently queued events and pending faults were drained and resolved.
+    Continue,
+    /// At least one deferred fault hit `EAGAIN` (`mmap_changing > 0`) with no
+    /// control event readable yet; caller should yield or briefly `poll` `uffd`
+    /// and invoke [`UffdEventDispatcher::step`] again.
+    WaitForEvents,
+    /// Guest exited, all guest regions were unmapped, or `uffd` hit EOF/error.
+    Exit,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DrainOutcome {
+    Drained { control_events: usize },
+    Exit,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_control_event(msg: UffdMsg, ctx: &FaultContext<'_>, region_unmapped: &mut [bool]) -> bool {
     match msg.event {
-        UFFD_EVENT_PAGEFAULT => {
-            let fault_addr = msg.arg[1];
-            !matches!(
-                resolve_fault_in_context(ctx, ops, fault_addr),
-                Err(UffdError::ProcessExited)
-            )
-        }
         UFFD_EVENT_REMOVE => {
             let start = msg.arg[0];
             let end = msg.arg[1];
@@ -1188,6 +1300,165 @@ fn dispatch_uffd_msg<O: UffdOps>(
             !region_unmapped.iter().all(|&unmapped| unmapped)
         }
         _ => true,
+    }
+}
+
+/// Event-loop dispatcher that drains `UFFD_EVENT_REMOVE` / `UFFD_EVENT_UNMAP`
+/// ahead of pending page faults and defers/retries faults that hit kernel
+/// `EAGAIN` (`mmap_changing > 0`).
+#[cfg(any(target_os = "linux", test))]
+struct UffdEventDispatcher {
+    region_unmapped: Vec<bool>,
+    pending_faults: VecDeque<PendingFault>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl UffdEventDispatcher {
+    fn new(region_count: usize) -> Self {
+        Self {
+            region_unmapped: vec![false; region_count],
+            pending_faults: VecDeque::new(),
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn has_pending_faults(&self) -> bool {
+        !self.pending_faults.is_empty()
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn front_idle_retries(&self) -> u16 {
+        self.pending_faults
+            .front()
+            .map_or(0, |fault| fault.idle_retries)
+    }
+
+    fn drain_available<R>(
+        &mut self,
+        read_msg: &mut R,
+        ctx: &FaultContext<'_>,
+        shutdown: &AtomicBool,
+    ) -> DrainOutcome
+    where
+        R: FnMut() -> io::Result<UffdReadStatus>,
+    {
+        let mut control_events = 0_usize;
+        while !shutdown.load(Ordering::Acquire) {
+            match read_msg() {
+                Ok(UffdReadStatus::Message(msg)) => {
+                    if msg.event == UFFD_EVENT_PAGEFAULT {
+                        self.pending_faults.push_back(PendingFault {
+                            addr: msg.arg[1],
+                            idle_retries: 0,
+                            total_retries: 0,
+                        });
+                    } else {
+                        if matches!(msg.event, UFFD_EVENT_REMOVE | UFFD_EVENT_UNMAP) {
+                            control_events += 1;
+                        }
+                        if !apply_control_event(msg, ctx, &mut self.region_unmapped) {
+                            return DrainOutcome::Exit;
+                        }
+                    }
+                }
+                Ok(UffdReadStatus::WouldBlock) => break,
+                Ok(UffdReadStatus::Eof) => return DrainOutcome::Exit,
+                Err(_) => {
+                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    return DrainOutcome::Exit;
+                }
+            }
+        }
+        DrainOutcome::Drained { control_events }
+    }
+
+    fn step<R, O>(
+        &mut self,
+        mut read_msg: R,
+        ctx: &mut FaultContext<'_>,
+        ops: &mut O,
+        shutdown: &AtomicBool,
+    ) -> DispatchStep
+    where
+        R: FnMut() -> io::Result<UffdReadStatus>,
+        O: UffdOps,
+    {
+        if matches!(
+            self.drain_available(&mut read_msg, ctx, shutdown),
+            DrainOutcome::Exit
+        ) {
+            return DispatchStep::Exit;
+        }
+
+        while !shutdown.load(Ordering::Acquire) {
+            let Some(mut fault) = self.pending_faults.pop_front() else {
+                match self.drain_available(&mut read_msg, ctx, shutdown) {
+                    DrainOutcome::Exit => return DispatchStep::Exit,
+                    DrainOutcome::Drained { .. } if !self.pending_faults.is_empty() => continue,
+                    DrainOutcome::Drained { .. } => return DispatchStep::Continue,
+                }
+            };
+
+            match resolve_fault_in_context(ctx, ops, fault.addr) {
+                Err(UffdError::ProcessExited) => return DispatchStep::Exit,
+                Err(UffdError::RetryPendingEvents) => {
+                    let control_events = match self.drain_available(&mut read_msg, ctx, shutdown) {
+                        DrainOutcome::Exit => return DispatchStep::Exit,
+                        DrainOutcome::Drained { control_events } => control_events,
+                    };
+
+                    fault.total_retries = fault.total_retries.saturating_add(1);
+                    if control_events > 0 {
+                        // A blocking UFFD_EVENT_REMOVE / UFFD_EVENT_UNMAP was
+                        // consumed and applied to bitmaps/removed_bitmaps; reset
+                        // idle retries and immediately re-resolve against the
+                        // updated state.
+                        fault.idle_retries = 0;
+                        if fault.total_retries <= MAX_EAGAIN_TOTAL_RETRIES {
+                            self.pending_faults.push_front(fault);
+                            continue;
+                        }
+                    } else {
+                        fault.idle_retries = fault.idle_retries.saturating_add(1);
+                        if fault.idle_retries <= MAX_EAGAIN_IDLE_RETRIES
+                            && fault.total_retries <= MAX_EAGAIN_TOTAL_RETRIES
+                        {
+                            self.pending_faults.push_front(fault);
+                            return DispatchStep::WaitForEvents;
+                        }
+                    }
+
+                    ctx.stats.faults_total.fetch_add(1, Ordering::Relaxed);
+                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+
+        DispatchStep::Continue
+    }
+}
+
+/// Dispatches one decoded `UffdMsg` against the cross-platform fault state.
+///
+/// Returns `true` to keep serving events, or `false` when the guest exited or
+/// all guest regions were unmapped.
+#[cfg(test)]
+fn dispatch_uffd_msg<O: UffdOps>(
+    msg: UffdMsg,
+    ctx: &mut FaultContext<'_>,
+    ops: &mut O,
+    region_unmapped: &mut [bool],
+) -> bool {
+    match msg.event {
+        UFFD_EVENT_PAGEFAULT => {
+            let fault_addr = msg.arg[1];
+            !matches!(
+                resolve_fault_in_context(ctx, ops, fault_addr),
+                Err(UffdError::ProcessExited)
+            )
+        }
+        _ => apply_control_event(msg, ctx, region_unmapped),
     }
 }
 
@@ -1343,6 +1614,10 @@ pub enum UffdError {
     },
     /// Faulting address did not fall within any registered guest memory region.
     UnmappedFault { addr: u64 },
+    /// Fault resolution was deferred because `UFFD_EVENT_REMOVE` /
+    /// `UFFD_EVENT_UNMAP` is pending (`mmap_changing > 0`); caller must drain
+    /// control events and retry.
+    RetryPendingEvents,
     /// Target guest process exited while serving a fault.
     ProcessExited,
     /// Underlying OS or storage I/O error.
@@ -1395,6 +1670,9 @@ impl fmt::Display for UffdError {
             Self::UnmappedFault { addr } => {
                 write!(f, "page fault at unmapped host virtual address 0x{addr:x}")
             }
+            Self::RetryPendingEvents => {
+                f.write_str("page fault deferred pending UFFD control events")
+            }
             Self::ProcessExited => f.write_str("guest process exited"),
             Self::Io(err) => write!(f, "uffd I/O error: {err}"),
         }
@@ -1428,14 +1706,15 @@ mod linux {
     use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
 
     use super::{
-        FaultContext, PageSource, RegionBitmap, UFFDIO_COPY_RAW, UFFDIO_WAKE_RAW,
-        UFFDIO_ZEROPAGE_RAW, UffdError, UffdMsg, UffdOpError, UffdOps, UffdRegionMap,
-        UffdServerConfig, UffdServerHandle, UffdStats, UffdioCopy, UffdioRange, UffdioZeropage,
-        dispatch_uffd_msg,
+        DispatchStep, FaultContext, PageSource, RegionBitmap, UFFDIO_COPY_RAW, UFFDIO_WAKE_RAW,
+        UFFDIO_ZEROPAGE_RAW, UffdError, UffdEventDispatcher, UffdMsg, UffdOpError, UffdOps,
+        UffdReadStatus, UffdRegionMap, UffdServerConfig, UffdServerHandle, UffdStats, UffdioCopy,
+        UffdioRange, UffdioZeropage,
     };
 
     const HANDSHAKE_BUFFER_BYTES: usize = 64 * 1024;
-    const MAX_EAGAIN_RETRIES: u8 = 8;
+    const FAST_EAGAIN_YIELD_RETRIES: u16 = 8;
+    const EAGAIN_RETRY_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
     #[allow(
         clippy::cast_lossless,
@@ -1449,13 +1728,6 @@ mod linux {
     const UFFDIO_WAKE: libc::Ioctl = ioctl_request(UFFDIO_WAKE_RAW);
     const UFFDIO_COPY: libc::Ioctl = ioctl_request(UFFDIO_COPY_RAW);
     const UFFDIO_ZEROPAGE: libc::Ioctl = ioctl_request(UFFDIO_ZEROPAGE_RAW);
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum UffdReadStatus {
-        Message(UffdMsg),
-        WouldBlock,
-        Eof,
-    }
 
     enum HandshakeStep<T> {
         Ready(T),
@@ -1597,8 +1869,8 @@ mod linux {
             mode: 0,
             copy: 0,
         };
-        let mut eagain_retries = 0_u8;
         loop {
+            arg.copy = 0;
             // SAFETY: `fd` is a valid open `userfaultfd` descriptor, `arg` is a
             // properly aligned `#[repr(C)]` `uffdio_copy` struct whose `src`
             // points to valid readable memory of `len` bytes for the duration of
@@ -1607,6 +1879,11 @@ mod linux {
             if rc == 0 {
                 if u64::try_from(arg.copy).ok() == Some(len) {
                     return Ok(());
+                }
+                if arg.copy > 0
+                    && let Ok(bytes) = usize::try_from(arg.copy)
+                {
+                    return Err(UffdOpError::Partial { bytes });
                 }
                 return Err(UffdOpError::AlreadyMapped);
             }
@@ -1618,15 +1895,16 @@ mod linux {
                 Some(libc::EEXIST) => return Err(UffdOpError::AlreadyMapped),
                 Some(libc::ENOENT | libc::ESRCH) => return Err(UffdOpError::ProcessExited),
                 Some(libc::EAGAIN) => {
-                    if arg.copy > 0 {
-                        return Err(UffdOpError::AlreadyMapped);
+                    if arg.copy > 0
+                        && let Ok(bytes) = usize::try_from(arg.copy)
+                    {
+                        return Err(UffdOpError::Partial { bytes });
                     }
-                    if eagain_retries < MAX_EAGAIN_RETRIES {
-                        eagain_retries += 1;
-                        thread::yield_now();
-                        continue;
-                    }
-                    return Err(UffdOpError::Io(err));
+                    // `mmap_changing > 0` blocks `UFFDIO_COPY` until our own
+                    // event loop drains pending `UFFD_EVENT_REMOVE`/`UNMAP`
+                    // messages from `fd`. Return immediately so the loop drains
+                    // and re-plans the fault instead of spinning here.
+                    return Err(UffdOpError::RetryPendingEvents);
                 }
                 _ => return Err(UffdOpError::Io(err)),
             }
@@ -1649,8 +1927,8 @@ mod linux {
             mode: 0,
             zeropage: 0,
         };
-        let mut eagain_retries = 0_u8;
         loop {
+            arg.zeropage = 0;
             // SAFETY: `fd` is a valid open `userfaultfd` descriptor and `arg` is
             // a valid `#[repr(C)]` `uffdio_zeropage` struct passed to
             // `UFFDIO_ZEROPAGE`.
@@ -1658,6 +1936,11 @@ mod linux {
             if rc == 0 {
                 if u64::try_from(arg.zeropage).ok() == Some(len_u64) {
                     return Ok(());
+                }
+                if arg.zeropage > 0
+                    && let Ok(bytes) = usize::try_from(arg.zeropage)
+                {
+                    return Err(UffdOpError::Partial { bytes });
                 }
                 return Err(UffdOpError::AlreadyMapped);
             }
@@ -1669,15 +1952,12 @@ mod linux {
                 Some(libc::EEXIST) => return Err(UffdOpError::AlreadyMapped),
                 Some(libc::ENOENT | libc::ESRCH) => return Err(UffdOpError::ProcessExited),
                 Some(libc::EAGAIN) => {
-                    if arg.zeropage > 0 {
-                        return Err(UffdOpError::AlreadyMapped);
+                    if arg.zeropage > 0
+                        && let Ok(bytes) = usize::try_from(arg.zeropage)
+                    {
+                        return Err(UffdOpError::Partial { bytes });
                     }
-                    if eagain_retries < MAX_EAGAIN_RETRIES {
-                        eagain_retries += 1;
-                        thread::yield_now();
-                        continue;
-                    }
-                    return Err(UffdOpError::Io(err));
+                    return Err(UffdOpError::RetryPendingEvents);
                 }
                 _ => return Err(UffdOpError::Io(err)),
             }
@@ -1825,10 +2105,39 @@ mod linux {
         poll_timeout: PollTimeout,
         shutdown: &AtomicBool,
     ) {
-        let mut region_unmapped = vec![false; ctx.region_map.len()];
+        let mut dispatcher = UffdEventDispatcher::new(ctx.region_map.len());
         let mut ops = LinuxUffdOps { fd: uffd_fd };
+        let retry_poll_timeout =
+            PollTimeout::try_from(EAGAIN_RETRY_POLL_INTERVAL).unwrap_or(PollTimeout::MAX);
 
         while !shutdown.load(Ordering::Acquire) {
+            if dispatcher.has_pending_faults() {
+                if dispatcher.front_idle_retries() <= FAST_EAGAIN_YIELD_RETRIES {
+                    thread::yield_now();
+                } else {
+                    let mut pollfds = [PollFd::new(uffd_fd, PollFlags::POLLIN)];
+                    match poll(&mut pollfds, retry_poll_timeout) {
+                        Ok(_) | Err(Errno::EINTR) => {}
+                        Err(_) => {
+                            ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                    let revents = pollfds[0].revents().unwrap_or(PollFlags::empty());
+                    if !revents.contains(PollFlags::POLLIN)
+                        && revents.intersects(
+                            PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL,
+                        )
+                    {
+                        break;
+                    }
+                }
+                match dispatcher.step(|| read_uffd_msg(uffd_fd), ctx, &mut ops, shutdown) {
+                    DispatchStep::Continue | DispatchStep::WaitForEvents => continue,
+                    DispatchStep::Exit => break,
+                }
+            }
+
             let mut pollfds = [PollFd::new(uffd_fd, PollFlags::POLLIN)];
             let ready = match poll(&mut pollfds, poll_timeout) {
                 Ok(n) => n,
@@ -1843,31 +2152,13 @@ mod linux {
             }
 
             let revents = pollfds[0].revents().unwrap_or(PollFlags::empty());
-            if revents.contains(PollFlags::POLLIN) {
-                let mut should_exit = false;
-                while !shutdown.load(Ordering::Acquire) {
-                    match read_uffd_msg(uffd_fd) {
-                        Ok(UffdReadStatus::Message(msg)) => {
-                            if !dispatch_uffd_msg(msg, ctx, &mut ops, &mut region_unmapped) {
-                                should_exit = true;
-                                break;
-                            }
-                        }
-                        Ok(UffdReadStatus::WouldBlock) => break,
-                        Ok(UffdReadStatus::Eof) => {
-                            should_exit = true;
-                            break;
-                        }
-                        Err(_) => {
-                            ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                            should_exit = true;
-                            break;
-                        }
-                    }
-                }
-                if should_exit {
-                    break;
-                }
+            if revents.contains(PollFlags::POLLIN)
+                && matches!(
+                    dispatcher.step(|| read_uffd_msg(uffd_fd), ctx, &mut ops, shutdown),
+                    DispatchStep::Exit
+                )
+            {
+                break;
             }
 
             if revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL) {
@@ -2005,21 +2296,26 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::io;
     use std::mem::size_of;
+    use std::rc::Rc;
     #[cfg(not(target_os = "linux"))]
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     #[cfg(not(target_os = "linux"))]
     use super::UffdMemoryServer;
     use super::{
-        DEFAULT_PAGE_SIZE, FaultContext, FaultResolution, GuestRegionUffdMapping,
-        MAX_PREFETCH_PAGES, PageContent, PageSource, RegionBitmap, ResolvedFault,
-        UFFD_EVENT_PAGEFAULT, UFFD_EVENT_REMOVE, UFFD_EVENT_UNMAP, UFFDIO_COPY_RAW,
-        UFFDIO_WAKE_RAW, UFFDIO_ZEROPAGE_RAW, UffdError, UffdMsg, UffdOpError, UffdOps,
-        UffdRegionMap, UffdServerConfig, UffdStats, UffdioCopy, UffdioRange, UffdioZeropage,
-        clear_range, dispatch_uffd_msg, is_supported, plan_fault_batch, resolve_fault_with_ops,
+        DEFAULT_PAGE_SIZE, DispatchStep, FaultContext, FaultResolution, GuestRegionUffdMapping,
+        MAX_EAGAIN_IDLE_RETRIES, MAX_PREFETCH_PAGES, PageContent, PageSource, RegionBitmap,
+        ResolvedFault, UFFD_EVENT_PAGEFAULT, UFFD_EVENT_REMOVE, UFFD_EVENT_UNMAP, UFFDIO_COPY_RAW,
+        UFFDIO_WAKE_RAW, UFFDIO_ZEROPAGE_RAW, UffdError, UffdEventDispatcher, UffdMsg, UffdOpError,
+        UffdOps, UffdReadStatus, UffdRegionMap, UffdServerConfig, UffdStats, UffdioCopy,
+        UffdioRange, UffdioZeropage, clear_range, dispatch_uffd_msg, is_supported,
+        plan_fault_batch, resolve_fault_with_ops,
     };
 
     const BASE_A: u64 = 0x7000_0000_0000;
@@ -3144,5 +3440,467 @@ mod tests {
             &mut region_unmapped
         ));
         assert_eq!(stats.snapshot().errors, 0);
+    }
+
+    type EventQueue = Rc<RefCell<VecDeque<UffdReadStatus>>>;
+
+    #[derive(Default)]
+    struct ScriptedRaceOps {
+        copies: Vec<(u64, Vec<u8>)>,
+        zeros: Vec<(u64, usize)>,
+        wakes: Vec<(u64, usize)>,
+        copy_outcomes: VecDeque<Result<(), UffdOpError>>,
+        zero_outcomes: VecDeque<Result<(), UffdOpError>>,
+        inject_on_copy_retry: Option<(EventQueue, Vec<UffdMsg>)>,
+    }
+
+    impl UffdOps for ScriptedRaceOps {
+        fn copy_pages(&mut self, dst: u64, data: &[u8]) -> Result<(), UffdOpError> {
+            if let Some(outcome) = self.copy_outcomes.pop_front() {
+                if matches!(outcome, Err(UffdOpError::RetryPendingEvents))
+                    && let Some((queue, msgs)) = self.inject_on_copy_retry.take()
+                {
+                    let mut q = queue.borrow_mut();
+                    for msg in msgs {
+                        q.push_back(UffdReadStatus::Message(msg));
+                    }
+                }
+                return outcome;
+            }
+            self.copies.push((dst, data.to_vec()));
+            Ok(())
+        }
+
+        fn zero_pages(&mut self, dst: u64, len: usize) -> Result<(), UffdOpError> {
+            if let Some(outcome) = self.zero_outcomes.pop_front() {
+                return outcome;
+            }
+            self.zeros.push((dst, len));
+            Ok(())
+        }
+
+        fn wake_pages(&mut self, dst: u64, len: usize) -> Result<(), UffdOpError> {
+            self.wakes.push((dst, len));
+            Ok(())
+        }
+    }
+
+    fn pop_event(queue: &EventQueue) -> UffdReadStatus {
+        queue
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(UffdReadStatus::WouldBlock)
+    }
+
+    #[test]
+    fn dispatcher_drains_queued_remove_before_resolving_queued_pagefault() {
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE_A,
+            size: 8 * DEFAULT_PAGE_SIZE,
+            offset: 0,
+            page_size: Some(DEFAULT_PAGE_SIZE),
+        }])
+        .expect("valid mapping");
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let removed_bitmaps = RegionBitmap::for_regions(&map);
+        let source = PrngPageSource {
+            seed: 0x1111_2222,
+            logical_bytes: 8 * 4096,
+            page_size: DEFAULT_PAGE_SIZE,
+            zero_pages: Vec::new(),
+        };
+        let stats = UffdStats::new();
+        let mut ops = ScriptedRaceOps::default();
+        let mut scratch = Vec::new();
+        let mut ctx = FaultContext {
+            region_map: &map,
+            bitmaps: &bitmaps,
+            removed_bitmaps: Some(&removed_bitmaps),
+            source: &source,
+            stats: &stats,
+            max_batch_pages: 8,
+            scratch: &mut scratch,
+        };
+
+        // PAGEFAULT arrives ahead of REMOVE in the same kernel read burst.
+        let queue = Rc::new(RefCell::new(VecDeque::from([
+            UffdReadStatus::Message(UffdMsg {
+                event: UFFD_EVENT_PAGEFAULT,
+                arg: [0, BASE_A + 3 * 4096, 0],
+                ..UffdMsg::default()
+            }),
+            UffdReadStatus::Message(UffdMsg {
+                event: UFFD_EVENT_REMOVE,
+                arg: [BASE_A + 3 * 4096, BASE_A + 5 * 4096, 0],
+                ..UffdMsg::default()
+            }),
+        ])));
+        let shutdown = AtomicBool::new(false);
+        let mut dispatcher = UffdEventDispatcher::new(map.len());
+
+        let step = dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown);
+        assert_eq!(step, DispatchStep::Continue);
+        assert_eq!(
+            ops.copies,
+            Vec::new(),
+            "REMOVE drained first must prevent copying stale snapshot bytes"
+        );
+        assert_eq!(ops.zeros, vec![(BASE_A + 3 * 4096, 2 * DEFAULT_PAGE_SIZE)]);
+        let snap = stats.snapshot();
+        assert_eq!(snap.errors, 0);
+        assert_eq!(snap.remove_events, 1);
+        assert_eq!(snap.faults_total, 1);
+        assert_eq!(snap.pages_zeroed, 2);
+    }
+
+    #[test]
+    fn eagain_during_pending_remove_drains_remove_and_zeroes_removed_page() {
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE_A,
+            size: 8 * DEFAULT_PAGE_SIZE,
+            offset: 0,
+            page_size: Some(DEFAULT_PAGE_SIZE),
+        }])
+        .expect("valid mapping");
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let removed_bitmaps = RegionBitmap::for_regions(&map);
+        let source = PrngPageSource {
+            seed: 0x3333_4444,
+            logical_bytes: 8 * 4096,
+            page_size: DEFAULT_PAGE_SIZE,
+            zero_pages: Vec::new(),
+        };
+        let stats = UffdStats::new();
+        let queue = Rc::new(RefCell::new(VecDeque::from([UffdReadStatus::Message(
+            UffdMsg {
+                event: UFFD_EVENT_PAGEFAULT,
+                arg: [0, BASE_A + 4096, 0],
+                ..UffdMsg::default()
+            },
+        )])));
+        let mut ops = ScriptedRaceOps {
+            copy_outcomes: VecDeque::from([Err(UffdOpError::RetryPendingEvents)]),
+            inject_on_copy_retry: Some((
+                Rc::clone(&queue),
+                vec![UffdMsg {
+                    event: UFFD_EVENT_REMOVE,
+                    arg: [BASE_A + 4096, BASE_A + 3 * 4096, 0],
+                    ..UffdMsg::default()
+                }],
+            )),
+            ..ScriptedRaceOps::default()
+        };
+        let mut scratch = Vec::new();
+        let mut ctx = FaultContext {
+            region_map: &map,
+            bitmaps: &bitmaps,
+            removed_bitmaps: Some(&removed_bitmaps),
+            source: &source,
+            stats: &stats,
+            max_batch_pages: 8,
+            scratch: &mut scratch,
+        };
+        let shutdown = AtomicBool::new(false);
+        let mut dispatcher = UffdEventDispatcher::new(map.len());
+
+        let step = dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown);
+        assert_eq!(step, DispatchStep::Continue);
+        assert_eq!(ops.copies, Vec::new());
+        assert_eq!(ops.zeros, vec![(BASE_A + 4096, 2 * DEFAULT_PAGE_SIZE)]);
+        assert!(bitmaps[0].is_set(1));
+        assert!(bitmaps[0].is_set(2));
+        assert!(removed_bitmaps[0].is_set(1));
+        assert!(removed_bitmaps[0].is_set(2));
+        let snap = stats.snapshot();
+        assert_eq!(snap.errors, 0);
+        assert_eq!(snap.remove_events, 1);
+        assert_eq!(snap.faults_total, 1);
+        assert_eq!(snap.pages_zeroed, 2);
+    }
+
+    #[test]
+    fn eagain_during_partial_overlap_remove_truncates_prefetch_and_copies_clean_prefix() {
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE_A,
+            size: 8 * DEFAULT_PAGE_SIZE,
+            offset: 0,
+            page_size: Some(DEFAULT_PAGE_SIZE),
+        }])
+        .expect("valid mapping");
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let removed_bitmaps = RegionBitmap::for_regions(&map);
+        let source = PrngPageSource {
+            seed: 0x5555_6666,
+            logical_bytes: 8 * 4096,
+            page_size: DEFAULT_PAGE_SIZE,
+            zero_pages: Vec::new(),
+        };
+        let stats = UffdStats::new();
+        let queue = Rc::new(RefCell::new(VecDeque::from([UffdReadStatus::Message(
+            UffdMsg {
+                event: UFFD_EVENT_PAGEFAULT,
+                arg: [0, BASE_A + 4096, 0],
+                ..UffdMsg::default()
+            },
+        )])));
+        // While resolving fault at page 1 (initial batch 1..8), balloon removes pages [3, 5).
+        let mut ops = ScriptedRaceOps {
+            copy_outcomes: VecDeque::from([Err(UffdOpError::RetryPendingEvents)]),
+            inject_on_copy_retry: Some((
+                Rc::clone(&queue),
+                vec![UffdMsg {
+                    event: UFFD_EVENT_REMOVE,
+                    arg: [BASE_A + 3 * 4096, BASE_A + 5 * 4096, 0],
+                    ..UffdMsg::default()
+                }],
+            )),
+            ..ScriptedRaceOps::default()
+        };
+        let mut scratch = Vec::new();
+        let mut ctx = FaultContext {
+            region_map: &map,
+            bitmaps: &bitmaps,
+            removed_bitmaps: Some(&removed_bitmaps),
+            source: &source,
+            stats: &stats,
+            max_batch_pages: 8,
+            scratch: &mut scratch,
+        };
+        let shutdown = AtomicBool::new(false);
+        let mut dispatcher = UffdEventDispatcher::new(map.len());
+
+        let step = dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown);
+        assert_eq!(step, DispatchStep::Continue);
+        assert_eq!(ops.copies.len(), 1);
+        assert_eq!(ops.copies[0].0, BASE_A + 4096);
+        assert_eq!(
+            ops.copies[0].1.len(),
+            2 * DEFAULT_PAGE_SIZE,
+            "re-planned prefetch must stop before newly removed page 3"
+        );
+        assert!(bitmaps[0].is_set(1));
+        assert!(bitmaps[0].is_set(2));
+        assert!(!bitmaps[0].is_set(3));
+        assert!(removed_bitmaps[0].is_set(3));
+        assert!(removed_bitmaps[0].is_set(4));
+        let snap = stats.snapshot();
+        assert_eq!(snap.errors, 0);
+        assert_eq!(snap.remove_events, 1);
+        assert_eq!(snap.faults_total, 1);
+        assert_eq!(snap.pages_copied, 2);
+    }
+
+    #[test]
+    fn eagain_with_delayed_mmap_changing_waits_and_retries_cleanly() {
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE_A,
+            size: 4 * DEFAULT_PAGE_SIZE,
+            offset: 0,
+            page_size: Some(DEFAULT_PAGE_SIZE),
+        }])
+        .expect("valid mapping");
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let removed_bitmaps = RegionBitmap::for_regions(&map);
+        let source = PrngPageSource {
+            seed: 0x7777_8888,
+            logical_bytes: 4 * 4096,
+            page_size: DEFAULT_PAGE_SIZE,
+            zero_pages: Vec::new(),
+        };
+        let stats = UffdStats::new();
+        let queue = Rc::new(RefCell::new(VecDeque::from([UffdReadStatus::Message(
+            UffdMsg {
+                event: UFFD_EVENT_PAGEFAULT,
+                arg: [0, BASE_A, 0],
+                ..UffdMsg::default()
+            },
+        )])));
+        // Two consecutive EAGAINs while mmap_changing is transiently > 0 with WouldBlock reads,
+        // followed by a clean copy on the third attempt.
+        let mut ops = ScriptedRaceOps {
+            copy_outcomes: VecDeque::from([
+                Err(UffdOpError::RetryPendingEvents),
+                Err(UffdOpError::RetryPendingEvents),
+            ]),
+            ..ScriptedRaceOps::default()
+        };
+        let mut scratch = Vec::new();
+        let mut ctx = FaultContext {
+            region_map: &map,
+            bitmaps: &bitmaps,
+            removed_bitmaps: Some(&removed_bitmaps),
+            source: &source,
+            stats: &stats,
+            max_batch_pages: 4,
+            scratch: &mut scratch,
+        };
+        let shutdown = AtomicBool::new(false);
+        let mut dispatcher = UffdEventDispatcher::new(map.len());
+
+        assert_eq!(
+            dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown),
+            DispatchStep::WaitForEvents
+        );
+        assert!(dispatcher.has_pending_faults());
+        assert_eq!(dispatcher.front_idle_retries(), 1);
+        assert_eq!(stats.snapshot().errors, 0);
+
+        assert_eq!(
+            dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown),
+            DispatchStep::WaitForEvents
+        );
+        assert_eq!(dispatcher.front_idle_retries(), 2);
+        assert_eq!(stats.snapshot().errors, 0);
+
+        assert_eq!(
+            dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown),
+            DispatchStep::Continue
+        );
+        assert!(!dispatcher.has_pending_faults());
+        assert_eq!(ops.copies.len(), 1);
+        assert_eq!(ops.copies[0].0, BASE_A);
+        assert_eq!(ops.copies[0].1.len(), 4 * DEFAULT_PAGE_SIZE);
+        let snap = stats.snapshot();
+        assert_eq!(snap.errors, 0);
+        assert_eq!(snap.faults_total, 1);
+        assert_eq!(snap.pages_copied, 4);
+    }
+
+    #[test]
+    fn partial_copy_and_zero_record_only_mapped_prefix_without_error() {
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE_A,
+            size: 16 * DEFAULT_PAGE_SIZE,
+            offset: 0,
+            page_size: Some(DEFAULT_PAGE_SIZE),
+        }])
+        .expect("valid mapping");
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let prng = PrngPageSource {
+            seed: 0xABCD_EF01,
+            logical_bytes: 16 * 4096,
+            page_size: DEFAULT_PAGE_SIZE,
+            zero_pages: Vec::new(),
+        };
+        let stats = UffdStats::new();
+        let mut ops = ScriptedRaceOps {
+            copy_outcomes: VecDeque::from([Err(UffdOpError::Partial {
+                bytes: 3 * DEFAULT_PAGE_SIZE,
+            })]),
+            zero_outcomes: VecDeque::from([Err(UffdOpError::Partial {
+                bytes: 2 * DEFAULT_PAGE_SIZE,
+            })]),
+            ..ScriptedRaceOps::default()
+        };
+
+        let copy_res = resolve_fault_with_ops(&map, &bitmaps, &prng, &mut ops, &stats, BASE_A, 16)
+            .expect("partial copy covering faulting page should succeed cleanly");
+        assert_eq!(
+            copy_res,
+            FaultResolution::Copied {
+                addr: BASE_A,
+                pages: 3,
+                page_size: DEFAULT_PAGE_SIZE,
+            }
+        );
+        assert!(bitmaps[0].is_set(0));
+        assert!(bitmaps[0].is_set(2));
+        assert!(!bitmaps[0].is_set(3));
+
+        let zero_src = ZeroPageSource {
+            logical_bytes: 16 * 4096,
+        };
+        let zero_res = resolve_fault_with_ops(
+            &map,
+            &bitmaps,
+            &zero_src,
+            &mut ops,
+            &stats,
+            BASE_A + 8 * 4096,
+            8,
+        )
+        .expect("partial zeropage covering faulting page should succeed cleanly");
+        assert_eq!(
+            zero_res,
+            FaultResolution::Zeroed {
+                addr: BASE_A + 8 * 4096,
+                pages: 2,
+                page_size: DEFAULT_PAGE_SIZE,
+            }
+        );
+        assert!(bitmaps[0].is_set(8));
+        assert!(bitmaps[0].is_set(9));
+        assert!(!bitmaps[0].is_set(10));
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.errors, 0);
+        assert_eq!(snap.faults_total, 2);
+        assert_eq!(snap.pages_copied, 3);
+        assert_eq!(snap.pages_zeroed, 2);
+        assert_eq!(snap.prefetch_pages, 3);
+    }
+
+    #[test]
+    fn exhausted_eagain_retry_budget_counts_error_without_livelock() {
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE_A,
+            size: 4 * DEFAULT_PAGE_SIZE,
+            offset: 0,
+            page_size: Some(DEFAULT_PAGE_SIZE),
+        }])
+        .expect("valid mapping");
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let removed_bitmaps = RegionBitmap::for_regions(&map);
+        let source = ZeroPageSource {
+            logical_bytes: 4 * 4096,
+        };
+        let stats = UffdStats::new();
+        let queue = Rc::new(RefCell::new(VecDeque::from([UffdReadStatus::Message(
+            UffdMsg {
+                event: UFFD_EVENT_PAGEFAULT,
+                arg: [0, BASE_A, 0],
+                ..UffdMsg::default()
+            },
+        )])));
+        let mut ops = ScriptedRaceOps {
+            zero_outcomes: (0..=MAX_EAGAIN_IDLE_RETRIES)
+                .map(|_| Err(UffdOpError::RetryPendingEvents))
+                .collect(),
+            ..ScriptedRaceOps::default()
+        };
+        let mut scratch = Vec::new();
+        let mut ctx = FaultContext {
+            region_map: &map,
+            bitmaps: &bitmaps,
+            removed_bitmaps: Some(&removed_bitmaps),
+            source: &source,
+            stats: &stats,
+            max_batch_pages: 4,
+            scratch: &mut scratch,
+        };
+        let shutdown = AtomicBool::new(false);
+        let mut dispatcher = UffdEventDispatcher::new(map.len());
+
+        for expected_idle in 1..=MAX_EAGAIN_IDLE_RETRIES {
+            let step = dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown);
+            assert_eq!(step, DispatchStep::WaitForEvents);
+            assert_eq!(dispatcher.front_idle_retries(), expected_idle);
+        }
+
+        // Next idle EAGAIN exceeds budget -> records one fault error and moves on cleanly.
+        let final_step = dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown);
+        assert_eq!(final_step, DispatchStep::Continue);
+        assert!(!dispatcher.has_pending_faults());
+        let snap = stats.snapshot();
+        assert_eq!(snap.errors, 1);
+        assert_eq!(snap.faults_total, 1);
+
+        // EOF terminates the dispatcher cleanly without counting an extra error.
+        queue.borrow_mut().push_back(UffdReadStatus::Eof);
+        assert_eq!(
+            dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown),
+            DispatchStep::Exit
+        );
+        assert_eq!(stats.snapshot().errors, 1);
     }
 }

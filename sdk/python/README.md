@@ -13,6 +13,32 @@ Mabox Firecracker microVM sandboxes, with full parity to `@mabox/sdk`.
 - **Checkpoints, CoW Forks & Transactions**: `sb.checkpoint()`, `cp.fork()`, `with sb.transaction():` / `async with sb.transaction():`.
 - **AI Agent & MCP Tool Helpers**: `sb.as_tools()`, `to_mcp_tools`, `to_openai_tools`, `to_anthropic_tools`.
 - **Paginated list & multi-tenant APIs**: `list_sandboxes`, `list_operations`, `Volume`, API keys, quotas, and zero-DB `edge_endpoint` routing.
+- **Automatic Linux-primary / macOS-offload Apple Routing**: `AppleRouter` & `AsyncAppleRouter` keep normal agent/CI work on `pool="default"` Linux microVMs and transparently offload direct or nested Apple tool calls (`xcodebuild`, `xcrun`, `simctl`, `codesign`, `notarytool`, `productbuild`, `pod`, etc.) to `pool="macos-arm64"` with workspace tar sync and 2-slot LRU pause/resume lifecycle control.
+
+## Automatic Linux / macOS Apple Routing
+
+```python
+from mabox import AppleRouter, AppleRoutingConfig
+
+with AppleRouter.open(
+    config=AppleRoutingConfig(
+        linux_pool="default",
+        macos_pool="macos-arm64",
+        macos_lifecycle="pause",  # frees physical Mac 2-VM slot between runs
+        workspace_dir="/workspace",
+    )
+) as router:
+    # Runs 100% on Linux (0 macOS sandboxes created)
+    router.run("pnpm lint && pnpm test", cwd="/workspace").throw_if_failed()
+
+    # Runs prep on Linux, transparently offloads nested `xcodebuild` / `simctl`
+    # to `pool=macos-arm64` with workspace archive sync, and returns artifacts to Linux
+    res = router.run(
+        "pnpm build && xcodebuild -scheme MyApp build && simctl list devices",
+        cwd="/workspace",
+    ).throw_if_failed()
+    print(res.target, len(res.offloaded_calls))
+```
 
 ## Quickstart (Sync)
 

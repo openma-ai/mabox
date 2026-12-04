@@ -6424,6 +6424,10 @@ fn is_retryable_pooled_error(error: &GuestAgentError) -> bool {
                 | io::ErrorKind::ConnectionReset
                 | io::ErrorKind::ConnectionAborted
                 | io::ErrorKind::NotConnected
+                // On macOS (XNU), `setsockopt(SO_RCVTIMEO)` on a Unix domain
+                // socket whose peer already closed returns `EINVAL`
+                // (`InvalidInput`) instead of `EPIPE`/`ECONNRESET`.
+                | io::ErrorKind::InvalidInput
         ),
         _ => false,
     }
@@ -8051,6 +8055,83 @@ mod tests {
         single_client.clear_pool();
         single_server.join().expect("single-shot server exit");
         let _ = std::fs::remove_file(&single_sock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_agent_client_retries_when_idle_pooled_connection_closed_by_peer() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        use mabox_guest_agent::GuestAgent;
+
+        // Deterministic regression test for macOS XNU `EINVAL` on
+        // `setsockopt(SO_RCVTIMEO)` when a pooled Unix socket is closed by its
+        // peer AFTER being checked back into the idle pool.
+        let sock = short_unix_temp_dir().join(format!(
+            "mabox-pool-stale-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&sock).expect("bind stale pool sock");
+        let (close_first_tx, close_first_rx) = mpsc::channel::<()>();
+        let (first_closed_tx, first_closed_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let agent = GuestAgent::default();
+
+            // Connection 1 stays open until the client has definitely checked it
+            // back into the idle pool, then closes so the next checkout hits a
+            // peer-closed socket (EINVAL on macOS `set_read_timeout`, EPIPE/EOF on Linux).
+            let (stream1, _) = listener.accept().expect("accept conn 1");
+            let mut writer1 = stream1.try_clone().expect("clone stream 1");
+            let mut reader1 = BufReader::new(stream1);
+            let mut handshake = String::new();
+            reader1.read_line(&mut handshake).expect("handshake 1");
+            writeln!(writer1, "OK 1024").expect("write OK 1");
+            agent
+                .serve_one(&mut reader1, &mut writer1)
+                .expect("serve req 1");
+            close_first_rx.recv().expect("wait to close conn 1");
+            drop(reader1);
+            drop(writer1);
+            first_closed_tx.send(()).expect("signal conn 1 closed");
+
+            // Connection 2 serves the transparent reconnect retry.
+            let (stream2, _) = listener.accept().expect("accept conn 2");
+            let mut writer2 = stream2.try_clone().expect("clone stream 2");
+            let mut reader2 = BufReader::new(stream2);
+            handshake.clear();
+            reader2.read_line(&mut handshake).expect("handshake 2");
+            writeln!(writer2, "OK 1024").expect("write OK 2");
+            agent
+                .serve_one(&mut reader2, &mut writer2)
+                .expect("serve req 2");
+        });
+
+        let client = GuestAgentClient::new(&sock, 1024);
+        let first = client
+            .exec(1, "/bin/echo", vec!["first".to_owned()], None)
+            .expect("first pooled exec");
+        assert_eq!(first.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&first.stdout), "first\n");
+
+        // Conn 1 is now guaranteed idle inside `client.pool`; close peer end and wait.
+        close_first_tx.send(()).expect("request conn 1 close");
+        first_closed_rx.recv().expect("wait for conn 1 close");
+
+        let second = client
+            .exec(2, "/bin/echo", vec!["second".to_owned()], None)
+            .expect("must transparently reconnect after peer closed idle pooled socket");
+        assert_eq!(second.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&second.stdout), "second\n");
+
+        client.clear_pool();
+        server.join().expect("server exit");
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[test]

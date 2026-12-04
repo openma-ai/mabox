@@ -1,5 +1,7 @@
 //! Stable domain types shared by the mabox control plane and node agent.
 
+pub mod cache;
+
 use std::fmt;
 use std::time::Duration;
 

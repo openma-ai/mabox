@@ -8,6 +8,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+mabox-core = { path = "../mabox-core", version = "0.1.0" }
 mabox-control = { path = "../mabox-control", version = "0.1.0" }
 mabox-storage = { path = "../mabox-storage", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }

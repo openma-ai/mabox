@@ -30,6 +30,7 @@ use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_storage::client::{Storage, StorageControl};
 use google_cloud_storage::model_ext::ReadRange;
 use google_cloud_storage::streaming_source::StreamingSource;
+use mabox_core::cache::FrequencySketch;
 #[cfg(unix)]
 use nix::errno::Errno;
 #[cfg(unix)]
@@ -4075,6 +4076,13 @@ pub struct LayerStore {
     /// coalescing remote Range-GETs across sandboxes and keeping chunks warm across
     /// individual sandbox drops until [`Self::gc`] evicts unreferenced entries.
     lazy_memory_cache: Arc<LockFreeMap<Digest, Arc<LazyChunkedMemory>>>,
+    /// `TinyLFU` frequency sketch for immutable cache objects. The sketch is
+    /// deliberately process-local because cache files can outlive a worker
+    /// restart and their on-disk mtime is not a reliable access signal.
+    cache_frequency: Arc<Mutex<FrequencySketch>>,
+    /// Access frequencies for lazy chunked memories. Keeping this separate
+    /// from the file cache avoids changing the lock-free restore fast path.
+    lazy_cache_frequency: Arc<Mutex<FrequencySketch>>,
     default_runtime_compat: Option<RuntimeCompatFingerprint>,
 }
 
@@ -4151,6 +4159,8 @@ impl LayerStore {
             source_import_cache: Arc::new(source_import_cache),
             verified_persist_lock: Arc::new(Mutex::new(())),
             lazy_memory_cache: Arc::new(LockFreeMap::new()),
+            cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(4096))),
+            lazy_cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(1024))),
             default_runtime_compat: None,
         }
     }
@@ -4208,6 +4218,8 @@ impl LayerStore {
             source_import_cache: Arc::new(source_import_cache),
             verified_persist_lock: Arc::new(Mutex::new(())),
             lazy_memory_cache: Arc::new(LockFreeMap::new()),
+            cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(4096))),
+            lazy_cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(1024))),
             default_runtime_compat: None,
         }
     }
@@ -5234,17 +5246,20 @@ impl LayerStore {
         self.ensure_layout()?;
         let hot = self.cache_path(CacheTier::Hot, digest);
         if hot.is_file() {
+            self.record_cache_access(digest);
             return Ok(hot);
         }
         let warm = self.cache_path(CacheTier::Warm, digest);
         if warm.is_file() {
             self.promote_hot(digest)?;
             let hot = self.cache_path(CacheTier::Hot, digest);
+            self.record_cache_access(digest);
             return if hot.is_file() { Ok(hot) } else { Ok(warm) };
         }
         if self.object_path(digest).is_file() {
             self.promote_hot(digest)?;
             let hot = self.cache_path(CacheTier::Hot, digest);
+            self.record_cache_access(digest);
             return if hot.is_file() {
                 Ok(hot)
             } else if warm.is_file() {
@@ -5266,6 +5281,7 @@ impl LayerStore {
             self.promote_hot(digest)?;
             self.record_verified(digest, &object, fetched_bytes);
             let hot = self.cache_path(CacheTier::Hot, digest);
+            self.record_cache_access(digest);
             if hot.is_file() {
                 return Ok(hot);
             }
@@ -6335,6 +6351,7 @@ impl LayerStore {
         if let Some(existing) = guard.get(key)
             && existing.matches(logical_bytes, chunk_index)
         {
+            self.record_lazy_cache_access(key);
             return Ok(Arc::clone(existing));
         }
 
@@ -6348,6 +6365,7 @@ impl LayerStore {
         )?);
         let selected = match guard.try_insert(key.clone(), Arc::clone(&candidate)) {
             Ok(_) => {
+                self.record_lazy_cache_access(key);
                 if self.remote_eager_prefetch_mib > 0 {
                     let budget_bytes =
                         (self.remote_eager_prefetch_mib as u64).saturating_mul(1024 * 1024);
@@ -6357,6 +6375,7 @@ impl LayerStore {
             }
             Err(err) => {
                 if err.current.matches(logical_bytes, chunk_index) {
+                    self.record_lazy_cache_access(key);
                     Arc::clone(err.current)
                 } else {
                     if let Some(prev) = guard.insert(key.clone(), Arc::clone(&candidate)) {
@@ -6367,6 +6386,7 @@ impl LayerStore {
                             (self.remote_eager_prefetch_mib as u64).saturating_mul(1024 * 1024);
                         candidate.spawn_eager_prefetch(budget_bytes);
                     }
+                    self.record_lazy_cache_access(key);
                     candidate
                 }
             }
@@ -7411,6 +7431,30 @@ impl LayerStore {
             .join(digest.as_str())
     }
 
+    fn record_cache_access(&self, digest: &Digest) {
+        if let Ok(mut sketch) = self.cache_frequency.lock() {
+            sketch.record(digest);
+        }
+    }
+
+    fn cache_frequency(&self, digest: &Digest) -> u8 {
+        self.cache_frequency
+            .lock()
+            .map_or(0, |sketch| sketch.estimate(digest))
+    }
+
+    fn record_lazy_cache_access(&self, digest: &Digest) {
+        if let Ok(mut sketch) = self.lazy_cache_frequency.lock() {
+            sketch.record(digest);
+        }
+    }
+
+    fn lazy_cache_frequency(&self, digest: &Digest) -> u8 {
+        self.lazy_cache_frequency
+            .lock()
+            .map_or(0, |sketch| sketch.estimate(digest))
+    }
+
     fn writable_path(&self, owner: &str) -> PathBuf {
         self.root.join("writable").join(owner).join("rootfs.ext4")
     }
@@ -7507,6 +7551,9 @@ impl LayerStore {
     ) -> Result<(), StorageError> {
         let directory = self.root.join("cache").join(tier.directory());
         let mut entries = cache_entries(&directory)?;
+        for entry in &mut entries {
+            entry.frequency = self.cache_frequency(&entry.digest);
+        }
         let mut total = entries.iter().map(|entry| entry.bytes).sum::<u64>();
         if total > capacity {
             let pinned = self.load_pinned_digests()?;
@@ -7514,12 +7561,23 @@ impl LayerStore {
                 .checked_sub(Duration::from_secs(5))
                 .unwrap_or(UNIX_EPOCH);
             let is_protected = |digest: &Digest| protected.contains(&digest);
-            entries.sort_by_key(|entry| {
-                (
-                    is_protected(&entry.digest),
-                    pinned.contains(&entry.digest),
-                    entry.modified,
-                )
+            // Evict the least useful bytes first. Protected and pinned blobs
+            // retain absolute priority. Among the remaining objects, GDSF's
+            // frequency-per-physical-byte score keeps small, hot snapshots
+            // ahead of large one-shot checkpoint images. Creation time only
+            // breaks exact score ties.
+            entries.sort_by(|left, right| {
+                let left_class = (is_protected(&left.digest), pinned.contains(&left.digest));
+                let right_class = (is_protected(&right.digest), pinned.contains(&right.digest));
+                let class_order = left_class.cmp(&right_class);
+                if class_order != std::cmp::Ordering::Equal {
+                    return class_order;
+                }
+                let left_score = u128::from(left.frequency) * u128::from(right.bytes.max(1));
+                let right_score = u128::from(right.frequency) * u128::from(left.bytes.max(1));
+                left_score
+                    .cmp(&right_score)
+                    .then_with(|| left.modified.cmp(&right.modified))
             });
             for entry in entries {
                 if total <= capacity {
@@ -7591,15 +7649,47 @@ impl LayerStore {
         let guard = self.lazy_memory_cache.pin();
         let mut live_paths = BTreeSet::new();
         let mut evict_keys = Vec::new();
+        let mut grace_candidates = Vec::new();
+        let mut retained_bytes = 0_u64;
         for (digest, entry) in &guard {
             let keep_by_ref = refs.blobs.contains_key(digest);
             let keep_by_grace = fs::metadata(&entry.cache_path)
                 .and_then(|meta| meta.modified())
                 .is_ok_and(|modified| modified > cutoff);
-            if keep_by_ref || keep_by_grace {
+            let physical_bytes = fs::metadata(&entry.cache_path)
+                .map_or_default(|metadata| physical_file_bytes(&metadata));
+            if keep_by_ref {
                 live_paths.insert(entry.cache_path.clone());
+                retained_bytes = retained_bytes.saturating_add(physical_bytes);
+            } else if keep_by_grace {
+                grace_candidates.push((
+                    digest.clone(),
+                    entry.cache_path.clone(),
+                    physical_bytes,
+                    self.lazy_cache_frequency(digest),
+                ));
             } else {
                 evict_keys.push(digest.clone());
+            }
+        }
+
+        // Recent lazy restores get a grace period, but an unusual burst of
+        // large sparse files must not consume the whole warm-cache budget.
+        // Keep the hottest bytes first, with the same frequency-per-physical-
+        // byte score used by the CAS tiers. Referenced manifests always win.
+        grace_candidates.sort_by(|left, right| {
+            let left_score = u128::from(left.3) * u128::from(right.2.max(1));
+            let right_score = u128::from(right.3) * u128::from(left.2.max(1));
+            right_score
+                .cmp(&left_score)
+                .then_with(|| left.2.cmp(&right.2))
+        });
+        for (digest, path, bytes, _) in grace_candidates {
+            if retained_bytes.saturating_add(bytes) <= self.config.warm_cache_capacity_bytes {
+                live_paths.insert(path);
+                retained_bytes = retained_bytes.saturating_add(bytes);
+            } else {
+                evict_keys.push(digest);
             }
         }
         for digest in evict_keys {
@@ -8056,6 +8146,7 @@ struct CacheEntry {
     path: PathBuf,
     bytes: u64,
     modified: SystemTime,
+    frequency: u8,
 }
 
 /// Copies `reader` into `output` while leaving all-zero 64 KiB chunks as sparse
@@ -8135,6 +8226,7 @@ fn cache_entries(directory: &Path) -> Result<Vec<CacheEntry>, StorageError> {
             path,
             bytes: physical_file_bytes(&metadata),
             modified: metadata.modified().map_err(StorageError::Io)?,
+            frequency: 0,
         });
     }
     Ok(entries)

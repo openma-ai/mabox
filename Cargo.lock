@@ -1946,6 +1946,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "httparse",
+ "mabox-core",
  "openssl",
  "papaya",
  "rustls",
@@ -1967,6 +1968,7 @@ dependencies = [
  "fiemap",
  "google-cloud-gax",
  "google-cloud-storage",
+ "mabox-core",
  "nix 0.31.4",
  "papaya",
  "reflink-copy",
@@ -1984,6 +1986,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "mabox-control",
+ "mabox-core",
  "mabox-node",
  "mabox-storage",
  "serde",

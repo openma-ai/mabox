@@ -2269,6 +2269,22 @@ impl SqliteStore {
         )
     }
 
+    /// Attaches (or clears) an external [`crate::AuditStore`] sink.
+    pub fn set_audit_sink(&self, sink: Option<std::sync::Arc<dyn crate::AuditStore>>) {
+        self.inner.set_audit_sink(sink);
+    }
+
+    /// Wait-free lookup of the sandbox ID already bound to `(tenant, idempotency_key)`.
+    #[must_use]
+    pub fn lookup_idempotency_sandbox(
+        &self,
+        tenant: &str,
+        idempotency_key: &str,
+    ) -> Option<String> {
+        self.inner
+            .lookup_idempotency_sandbox(tenant, idempotency_key)
+    }
+
     /// Lock-free `record_audit`.
     ///
     /// # Errors

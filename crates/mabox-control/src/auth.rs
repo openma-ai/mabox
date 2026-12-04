@@ -265,7 +265,7 @@ impl AuthPrincipal {
             }
             return Ok(bound.to_owned());
         }
-        Ok(requested_clean.unwrap_or("default").to_owned())
+        Ok(requested_clean.unwrap_or(crate::DEFAULT_TENANT).to_owned())
     }
 
     /// Resolves an optional list filter tenant: returns `Some(bound)` for scoped

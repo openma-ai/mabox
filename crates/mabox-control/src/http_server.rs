@@ -40,21 +40,24 @@ use crate::observability::{
     normalize_http_route, parse_traceparent,
 };
 use crate::{
-    API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuthError, AuthPrincipal,
-    CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, ControlError, ControlRepository,
+    API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuditEvent, AuditStore, AuditStoreMode,
+    AuthError, AuthPrincipal, CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus,
+    ControlError, ControlRepoAuditAdapter, ControlRepoTenantAdapter, ControlRepository,
     ControlStoreRepository, CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
-    DefragConfig, DefragExecutionReport, DesiredState, DirEntry, ExecRequest, ExecSignal,
-    FileStore, GoldenSnapshotRef, IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION,
-    MountKind, MountWriteMode, NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind,
-    NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch,
-    NodeVolumeDeleteDispatch, NormalizedPostgresStore, OperationKind, OperationListFilter,
-    OperationLookup, OperationPhase, OutputStream, PeerTlsIdentity, PersistedEdge, PostgresStore,
+    DefragConfig, DefragExecutionReport, DesiredState, DirEntry, DisabledAuditStore,
+    DisabledTenantStore, ExecRequest, ExecSignal, FileStore, GoldenSnapshotRef, IdempotencyKey,
+    JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, MountKind, MountWriteMode, NetworkPolicy,
+    NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
+    NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, NormalizedPostgresStore,
+    OperationKind, OperationListFilter, OperationLookup, OperationPhase, OutputStream,
+    PeerTlsIdentity, PersistedEdge, PostgresAuditStore, PostgresStore, PostgresTenantStore,
     ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey,
-    SandboxListFilter, SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteStore,
-    TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
-    TenantQuotaLimits, TenantQuotaView, TenantRateLimiter, TlsServerOptions, VolumeAttachment,
-    VolumeRecord, VolumeStatus, VolumeSyncEvent, authorize_route, build_rustls_server_config,
-    compute_tenant_quota_usage, constant_time_eq, extract_peer_identity, generate_api_key,
+    SandboxListFilter, SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteAuditStore,
+    SqliteStore, SqliteTenantStore, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord,
+    TemplateSpec, TemplateStatus, TenantQuotaLimits, TenantQuotaView, TenantRateLimiter,
+    TenantStore, TenantStoreMode, TlsServerOptions, VolumeAttachment, VolumeRecord, VolumeStatus,
+    VolumeSyncEvent, authorize_route, build_rustls_server_config, compute_tenant_quota_usage,
+    constant_time_eq, extract_peer_identity, generate_api_key, generate_sandbox_id,
     is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys, parse_operation_kind,
     parse_operation_phase, parse_sandbox_state_wire, tenant_allocated_disk_mib,
     validate_checkpoint_id, validate_disk_size_mib, validate_template_id, validate_volume_id,
@@ -102,6 +105,7 @@ const ACCEPTED_JSON: &[u8] = br#"{"accepted":true}"#;
 
 /// Version, schema, and protocol compatibility metadata returned by `GET /v1/version`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ControlVersionView {
     pub release_id: String,
     pub version: String,
@@ -113,6 +117,16 @@ pub struct ControlVersionView {
     pub guest_protocol_min: u16,
     pub guest_protocol_max: u16,
     pub draining: bool,
+    #[serde(default)]
+    pub tenant_store: String,
+    #[serde(default = "default_true")]
+    pub tenant_store_enabled: bool,
+    #[serde(default)]
+    pub audit_store: String,
+    #[serde(default = "default_true")]
+    pub audit_store_enabled: bool,
+    #[serde(default)]
+    pub require_generated_sandbox_id: bool,
 }
 
 #[derive(Serialize)]
@@ -233,7 +247,7 @@ struct CreateApiKeyRequest {
     #[serde(default)]
     key_id: Option<String>,
     #[serde(default)]
-    tenant: String,
+    tenant: Option<String>,
     role: String,
     #[serde(default)]
     description: String,
@@ -395,7 +409,8 @@ struct EdgeDeregisterRequest {
 
 #[derive(Debug, Deserialize)]
 struct AgentTokenRequest {
-    tenant: String,
+    #[serde(default)]
+    tenant: Option<String>,
     sandbox: String,
     #[serde(default)]
     ttl_secs: Option<u64>,
@@ -573,8 +588,10 @@ const fn sandbox_state_str(state: SandboxState) -> &'static str {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum CommandRequest {
     Create {
-        tenant: String,
-        sandbox: String,
+        #[serde(default)]
+        tenant: Option<String>,
+        #[serde(default)]
+        sandbox: Option<String>,
         spec: Box<NodeSpec>,
         #[serde(default)]
         policy: Box<SandboxPolicy>,
@@ -614,7 +631,8 @@ enum CommandRequest {
         cached_artifacts: Vec<String>,
     },
     Assign {
-        tenant: String,
+        #[serde(default)]
+        tenant: Option<String>,
         sandbox: String,
         node_id: String,
         expected_revision: u64,
@@ -623,21 +641,24 @@ enum CommandRequest {
         queue_if_unavailable: bool,
     },
     Pause {
-        tenant: String,
+        #[serde(default)]
+        tenant: Option<String>,
         sandbox: String,
         expected_revision: u64,
         idempotency_key: String,
         checkpoint_id: String,
     },
     Snapshot {
-        tenant: String,
+        #[serde(default)]
+        tenant: Option<String>,
         sandbox: String,
         expected_revision: u64,
         idempotency_key: String,
         checkpoint_id: String,
     },
     Restore {
-        tenant: String,
+        #[serde(default)]
+        tenant: Option<String>,
         sandbox: String,
         node_id: String,
         expected_revision: u64,
@@ -646,29 +667,35 @@ enum CommandRequest {
         checkpoint_id: Option<String>,
     },
     Resume {
-        tenant: String,
+        #[serde(default)]
+        tenant: Option<String>,
         sandbox: String,
         expected_revision: u64,
         idempotency_key: String,
     },
     Destroy {
-        tenant: String,
+        #[serde(default)]
+        tenant: Option<String>,
         sandbox: String,
         expected_revision: u64,
         idempotency_key: String,
     },
     RenewLease {
-        tenant: String,
+        #[serde(default)]
+        tenant: Option<String>,
         sandbox: String,
         expected_revision: u64,
         extension_ms: u64,
         now_unix_ms: u64,
     },
     Fork {
-        source_tenant: String,
+        #[serde(default)]
+        source_tenant: Option<String>,
         source_sandbox: String,
-        child_tenant: String,
-        child_sandbox: String,
+        #[serde(default)]
+        child_tenant: Option<String>,
+        #[serde(default)]
+        child_sandbox: Option<String>,
         idempotency_key: String,
         now_unix_ms: u64,
         #[serde(default)]
@@ -677,11 +704,13 @@ enum CommandRequest {
         checkpoint_id: Option<String>,
     },
     Get {
-        tenant: String,
+        #[serde(default)]
+        tenant: Option<String>,
         sandbox: String,
     },
     Exec {
-        tenant: String,
+        #[serde(default)]
+        tenant: Option<String>,
         sandbox: String,
         #[serde(default)]
         expected_revision: Option<u64>,
@@ -700,7 +729,8 @@ enum CommandRequest {
 
 #[derive(Debug, Deserialize)]
 struct ExecRequestBody {
-    tenant: String,
+    #[serde(default)]
+    tenant: Option<String>,
     sandbox: String,
     #[serde(default)]
     expected_revision: Option<u64>,
@@ -998,7 +1028,8 @@ impl IngressRouteResponse {
 
 #[derive(Debug, Deserialize)]
 struct PreviewUrlRequest {
-    tenant: String,
+    #[serde(default)]
+    tenant: Option<String>,
     sandbox: String,
     port: u16,
     #[serde(default)]
@@ -1159,7 +1190,8 @@ struct PruneRequest {
 
 #[derive(Debug, Deserialize)]
 struct AuditEventRequest {
-    tenant: String,
+    #[serde(default)]
+    tenant: Option<String>,
     sandbox: String,
     action: String,
     actor: String,
@@ -1601,6 +1633,8 @@ struct ServerConfig {
     drain_pre_stop_ms: u64,
     drain_timeout_ms: u64,
     metrics_require_auth: bool,
+    console_dir: Option<PathBuf>,
+    require_generated_sandbox_id: bool,
 }
 
 #[derive(Serialize)]
@@ -1703,6 +1737,10 @@ impl ServerConfig {
             drain_timeout_ms: env_u64("MABOX_CONTROL_DRAIN_TIMEOUT_MS")
                 .unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS),
             metrics_require_auth: false,
+            console_dir: env::var_os("MABOX_CONSOLE_DIR")
+                .map(PathBuf::from)
+                .filter(|dir| !dir.as_os_str().is_empty()),
+            require_generated_sandbox_id: env_bool("MABOX_REQUIRE_GENERATED_SANDBOX_ID"),
         }
     }
 
@@ -1779,6 +1817,9 @@ impl ServerConfig {
             env_u64("MABOX_CONTROL_DRAIN_PRE_STOP_MS").unwrap_or(DEFAULT_DRAIN_PRE_STOP_MS);
         self.drain_timeout_ms =
             env_u64("MABOX_CONTROL_DRAIN_TIMEOUT_MS").unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS);
+        if env_bool("MABOX_REQUIRE_GENERATED_SANDBOX_ID") {
+            self.require_generated_sandbox_id = true;
+        }
         let strategy_raw = env::var("MABOX_SCHEDULER_STRATEGY").ok();
         self.scheduler_strategy =
             SchedulerStrategy::parse(strategy_raw.as_deref()).map_err(ControlError::InvalidSpec)?;
@@ -2123,6 +2164,8 @@ pub struct TypedNodePoll {
 #[derive(Clone)]
 pub struct ControlServer {
     repo: Arc<dyn ControlRepository>,
+    tenant_store: Arc<dyn TenantStore>,
+    audit_store: Arc<dyn AuditStore>,
     config: ServerConfig,
     runtime: Arc<ServerRuntime>,
 }
@@ -2132,6 +2175,8 @@ impl fmt::Debug for ControlServer {
         formatter
             .debug_struct("ControlServer")
             .field("backend", &self.repo)
+            .field("tenant_store", &self.tenant_store)
+            .field("audit_store", &self.audit_store)
             .field(
                 "api_token",
                 &self.config.api_token.as_ref().map(|_| "[REDACTED]"),
@@ -2174,11 +2219,66 @@ impl ControlServer {
             .apply_env_cost_controls()
             .map_err(|error| error.to_string())?;
         let runtime = Arc::new(ServerRuntime::from_config(&config));
+        let tenant_store: Arc<dyn TenantStore> =
+            Arc::new(ControlRepoTenantAdapter::new(Arc::clone(&repo)));
+        let audit_store: Arc<dyn AuditStore> =
+            Arc::new(ControlRepoAuditAdapter::new(Arc::clone(&repo)));
         Ok(Self {
             repo,
+            tenant_store,
+            audit_store,
             config,
             runtime,
         })
+    }
+
+    /// Injects an isolated [`TenantStore`] (e.g. [`PostgresTenantStore`],
+    /// [`SqliteTenantStore`], [`DisabledTenantStore`], or a custom external
+    /// tenant/identity store), decoupling tenant credentials from the
+    /// control-plane orchestration store.
+    #[must_use]
+    pub fn with_tenant_store(mut self, tenant_store: Arc<dyn TenantStore>) -> Self {
+        self.tenant_store = tenant_store;
+        self
+    }
+
+    /// Injects an isolated [`AuditStore`] (e.g. [`PostgresAuditStore`],
+    /// [`SqliteAuditStore`], [`DisabledAuditStore`], or a custom external
+    /// audit/metering sink), keeping the control-plane database free of
+    /// unbounded audit rows.
+    #[must_use]
+    pub fn with_audit_store(mut self, audit_store: Arc<dyn AuditStore>) -> Self {
+        if audit_store.is_external() {
+            self.repo.set_audit_sink(Some(Arc::clone(&audit_store)));
+        } else {
+            self.repo.set_audit_sink(None);
+        }
+        self.audit_store = audit_store;
+        self
+    }
+
+    /// Returns the backend identifier of the configured [`TenantStore`].
+    #[must_use]
+    pub fn tenant_store_backend_name(&self) -> &'static str {
+        self.tenant_store.backend_name()
+    }
+
+    /// Returns `true` when the built-in tenant API key store is enabled.
+    #[must_use]
+    pub fn tenant_store_enabled(&self) -> bool {
+        self.tenant_store.is_enabled()
+    }
+
+    /// Returns the backend identifier of the configured [`AuditStore`].
+    #[must_use]
+    pub fn audit_store_backend_name(&self) -> &'static str {
+        self.audit_store.backend_name()
+    }
+
+    /// Returns `true` when audit/metering event persistence is enabled.
+    #[must_use]
+    pub fn audit_store_enabled(&self) -> bool {
+        self.audit_store.is_enabled()
     }
 
     /// Returns the name of the injected persistence repository backend
@@ -2192,10 +2292,18 @@ impl ControlServer {
     fn new(state_path: impl Into<PathBuf>) -> Self {
         let config = ServerConfig::from_mode(false, None);
         let runtime = Arc::new(ServerRuntime::default());
-        let repo = ControlStoreRepository::spawn("file", FileStore::new(state_path))
-            .expect("legacy file repository");
+        let repo: Arc<dyn ControlRepository> = Arc::new(
+            ControlStoreRepository::spawn("file", FileStore::new(state_path))
+                .expect("legacy file repository"),
+        );
+        let tenant_store: Arc<dyn TenantStore> =
+            Arc::new(ControlRepoTenantAdapter::new(Arc::clone(&repo)));
+        let audit_store: Arc<dyn AuditStore> =
+            Arc::new(ControlRepoAuditAdapter::new(Arc::clone(&repo)));
         Self {
-            repo: Arc::new(repo),
+            repo,
+            tenant_store,
+            audit_store,
             config,
             runtime,
         }
@@ -2447,6 +2555,7 @@ impl ControlServer {
     ) -> Result<crate::SandboxRecord, ControlError> {
         apply_node_event_inner(
             self.repo.as_ref(),
+            self.audit_store.as_ref(),
             &self.runtime,
             tenant,
             sandbox,
@@ -2574,14 +2683,22 @@ impl ControlServer {
         let lsm_dir = env::var_os("MABOX_LSM_DIR")
             .or_else(|| env::var_os("MABOX_SQLITE_PATH"))
             .map(PathBuf::from);
-        Self::build_with_config(
-            state_path,
+        let mut server = Self::build_with_config(
+            state_path.clone(),
             lsm_dir,
             database_dsn,
             database_schema,
             require_database,
             config,
-        )
+        )?;
+        server.tenant_store =
+            build_tenant_store_from_env(&server.repo, &state_path, require_database)?;
+        let audit_store = build_audit_store_from_env(&server.repo, &state_path, require_database)?;
+        if audit_store.is_external() {
+            server.repo.set_audit_sink(Some(Arc::clone(&audit_store)));
+        }
+        server.audit_store = audit_store;
+        Ok(server)
     }
 
     #[allow(dead_code)]
@@ -2727,8 +2844,14 @@ impl ControlServer {
                 )?)
             }
         };
+        let tenant_store: Arc<dyn TenantStore> =
+            Arc::new(ControlRepoTenantAdapter::new(Arc::clone(&repo)));
+        let audit_store: Arc<dyn AuditStore> =
+            Arc::new(ControlRepoAuditAdapter::new(Arc::clone(&repo)));
         Ok(Self {
             repo,
+            tenant_store,
+            audit_store,
             config,
             runtime,
         })
@@ -2762,6 +2885,19 @@ impl ControlServer {
                 .await
         {
             tracing::error!(error = %error, "retention pruner failed");
+        }
+        if self.audit_store.is_external()
+            && self.audit_store.is_enabled()
+            && let Some(cutoff) = audit_cutoff
+            && let Err(error) = self
+                .audit_store
+                .prune_before(
+                    cutoff,
+                    usize::try_from(DEFAULT_PRUNE_BATCH_ROWS).unwrap_or(1_000),
+                )
+                .await
+        {
+            eprintln!("mabox-control-server external audit pruner error: {error}");
         }
     }
 
@@ -2826,7 +2962,8 @@ impl ControlServer {
         &self,
         req: ExecRequestBody,
     ) -> Result<crate::ExecOperationRef, ControlError> {
-        let key = make_key(&req.tenant, &req.sandbox)?;
+        let tenant = req.tenant.as_deref().unwrap_or(crate::DEFAULT_TENANT);
+        let key = make_key(tenant, &req.sandbox)?;
         let idem = IdempotencyKey::new(req.idempotency_key)?;
         let exec_req = ExecRequest {
             request_id: req.request_id,
@@ -2856,13 +2993,16 @@ impl ControlServer {
         query_wait_ms: Option<u64>,
         principal: &AuthPrincipal,
     ) -> HttpResponse {
-        match resolve_request_tenant(principal, &req.tenant) {
-            Ok(tenant) => req.tenant = tenant,
+        let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+            Ok(tenant) => tenant,
             Err(err) => return HttpResponse::error(err.status_code(), err.message()),
-        }
-        if let Err(resp) = check_egress_quota(&*self.repo, &self.config, &req.tenant).await {
+        };
+        if let Err(resp) =
+            check_egress_quota(&*self.repo, &*self.audit_store, &self.config, &tenant).await
+        {
             return resp;
         }
+        req.tenant = Some(tenant);
         let wait_ms = req
             .wait_ms
             .or(query_wait_ms)
@@ -3715,17 +3855,21 @@ impl ControlServer {
             {
                 return Ok(principal);
             }
-            if let Some(rest) = bearer.strip_prefix(API_KEY_TOKEN_PREFIX)
-                && let Some((key_id, _)) = rest.rsplit_once('.')
-                && let Ok(Some(record)) = self.repo.get_api_key(key_id).await
-                && let Some(principal) = verify_api_key_against_records(bearer, &[record], now_ms)
-            {
-                return Ok(principal);
-            }
-            if let Ok(records) = self.repo.list_api_keys(None).await
-                && let Some(principal) = verify_api_key_against_records(bearer, &records, now_ms)
-            {
-                return Ok(principal);
+            if self.tenant_store.is_enabled() {
+                if let Some(rest) = bearer.strip_prefix(API_KEY_TOKEN_PREFIX)
+                    && let Some((key_id, _)) = rest.rsplit_once('.')
+                    && let Ok(Some(record)) = self.tenant_store.get_api_key(key_id).await
+                    && let Some(principal) =
+                        verify_api_key_against_records(bearer, &[record], now_ms)
+                {
+                    return Ok(principal);
+                }
+                if let Ok(records) = self.tenant_store.list_api_keys(None).await
+                    && let Some(principal) =
+                        verify_api_key_against_records(bearer, &records, now_ms)
+                {
+                    return Ok(principal);
+                }
             }
             return Err(AuthError::Unauthorized(
                 "invalid control API token".to_owned(),
@@ -3807,10 +3951,16 @@ impl ControlServer {
             if self.runtime.is_draining() {
                 return HttpResponse::static_json(503, READYZ_DRAINING_JSON);
             }
-            return match self.repo.check_ready().await {
-                Ok(()) => HttpResponse::static_json(200, READYZ_OK_JSON),
-                Err(error) => HttpResponse::error(503, error.to_string()),
-            };
+            if let Err(error) = self.repo.check_ready().await {
+                return HttpResponse::error(503, error.to_string());
+            }
+            if let Err(error) = self.tenant_store.check_ready().await {
+                return HttpResponse::error(503, error.to_string());
+            }
+            if let Err(error) = self.audit_store.check_ready().await {
+                return HttpResponse::error(503, error.to_string());
+            }
+            return HttpResponse::static_json(200, READYZ_OK_JSON);
         }
         if method == "GET" && route_path == "/v1/version" {
             return HttpResponse::json(200, self.version_view());
@@ -4183,6 +4333,7 @@ impl ControlServer {
         }
         let response = dispatch_repository_async(
             &*self.repo,
+            &*self.audit_store,
             &self.config,
             &self.runtime,
             method,
@@ -4208,6 +4359,12 @@ impl ControlServer {
     }
 
     async fn handle_create_api_key_async(&self, body: &[u8]) -> HttpResponse {
+        if !self.tenant_store.is_enabled() {
+            return HttpResponse::error(
+                501,
+                "tenant key store is disabled (MABOX_TENANT_STORE=disabled); use static token, external JWT/OIDC, or configure MABOX_TENANT_DATABASE_DSN / MABOX_TENANT_SQLITE_PATH",
+            );
+        }
         let req = match serde_json::from_slice::<CreateApiKeyRequest>(body) {
             Ok(req) => req,
             Err(error) => {
@@ -4226,9 +4383,14 @@ impl ControlServer {
             req.expires_in_secs
                 .map(|secs| now_unix_ms.saturating_add(secs.saturating_mul(1_000)))
         });
+        let effective_tenant = match req.tenant.as_deref() {
+            Some(t) => t,
+            None if role == Role::Admin => "*",
+            None => crate::DEFAULT_TENANT,
+        };
         let (record, plaintext_token) = match generate_api_key(
             req.key_id.as_deref().unwrap_or_default(),
-            &req.tenant,
+            effective_tenant,
             role,
             req.description,
             now_unix_ms,
@@ -4237,20 +4399,44 @@ impl ControlServer {
             Ok(pair) => pair,
             Err(error) => return error_response(error),
         };
-        match self.repo.create_api_key(&record).await {
-            Ok(saved) => HttpResponse::json(
-                201,
-                CreatedApiKey {
-                    key: saved.to_public_view(),
-                    plaintext_token,
-                },
-            ),
+        match self.tenant_store.create_api_key(&record).await {
+            Ok(saved) => {
+                if self.tenant_store.backend_name() != "embedded" && self.audit_store.is_enabled() {
+                    self.audit_store.emit_background(AuditEvent {
+                        event_id: String::new(),
+                        at_unix_ms: saved.created_unix_ms,
+                        tenant: saved.tenant.clone(),
+                        sandbox: saved.key_id.clone(),
+                        action: "api_key.created".to_owned(),
+                        actor: "control-plane".to_owned(),
+                        operation_id: None,
+                        details: serde_json::json!({
+                            "key_id": saved.key_id,
+                            "role": saved.role.as_str(),
+                            "tenant": saved.tenant,
+                        }),
+                    });
+                }
+                HttpResponse::json(
+                    201,
+                    CreatedApiKey {
+                        key: saved.to_public_view(),
+                        plaintext_token,
+                    },
+                )
+            }
             Err(error) => error_response(error),
         }
     }
 
     async fn handle_list_api_keys_async(&self, tenant: Option<&str>) -> HttpResponse {
-        let mut keys = match self.repo.list_api_keys(tenant).await {
+        if !self.tenant_store.is_enabled() {
+            return HttpResponse::error(
+                501,
+                "tenant key store is disabled (MABOX_TENANT_STORE=disabled); use static token, external JWT/OIDC, or configure MABOX_TENANT_DATABASE_DSN / MABOX_TENANT_SQLITE_PATH",
+            );
+        }
+        let mut keys = match self.tenant_store.list_api_keys(tenant).await {
             Ok(records) => records,
             Err(error) => return error_response(error),
         };
@@ -4271,14 +4457,39 @@ impl ControlServer {
     }
 
     async fn handle_revoke_api_key_async(&self, key_id: &str) -> HttpResponse {
-        match self.repo.revoke_api_key(key_id, unix_now_ms()).await {
-            Ok(Some(revoked)) => HttpResponse::json(
-                200,
-                RevokeApiKeyResponse {
-                    revoked: true,
-                    key: revoked.to_public_view(),
-                },
-            ),
+        if !self.tenant_store.is_enabled() {
+            return HttpResponse::error(
+                501,
+                "tenant key store is disabled (MABOX_TENANT_STORE=disabled); use static token, external JWT/OIDC, or configure MABOX_TENANT_DATABASE_DSN / MABOX_TENANT_SQLITE_PATH",
+            );
+        }
+        let revoked_at = unix_now_ms();
+        match self.tenant_store.revoke_api_key(key_id, revoked_at).await {
+            Ok(Some(revoked)) => {
+                if self.tenant_store.backend_name() != "embedded" && self.audit_store.is_enabled() {
+                    self.audit_store.emit_background(AuditEvent {
+                        event_id: String::new(),
+                        at_unix_ms: revoked_at,
+                        tenant: revoked.tenant.clone(),
+                        sandbox: revoked.key_id.clone(),
+                        action: "api_key.revoked".to_owned(),
+                        actor: "control-plane".to_owned(),
+                        operation_id: None,
+                        details: serde_json::json!({
+                            "key_id": revoked.key_id,
+                            "role": revoked.role.as_str(),
+                            "tenant": revoked.tenant,
+                        }),
+                    });
+                }
+                HttpResponse::json(
+                    200,
+                    RevokeApiKeyResponse {
+                        revoked: true,
+                        key: revoked.to_public_view(),
+                    },
+                )
+            }
             Ok(None) => HttpResponse::error(404, "API key not found"),
             Err(error) => error_response(error),
         }
@@ -4401,7 +4612,8 @@ impl ControlServer {
     }
 
     async fn handle_get_quotas_async(&self, tenant: &str) -> HttpResponse {
-        let state = match self.repo.load_state().await {
+        let state = match load_state_with_audit(&*self.repo, &*self.audit_store, Some(tenant)).await
+        {
             Ok(state) => state,
             Err(error) => return error_response(ControlError::Store(error)),
         };
@@ -5294,7 +5506,7 @@ impl ControlServer {
                 return HttpResponse::error(400, format!("invalid agent-token request: {error}"));
             }
         };
-        let requested_tenant = match resolve_request_tenant(principal, &req.tenant) {
+        let requested_tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
             Ok(t) => t,
             Err(err) => return HttpResponse::error(err.status_code(), err.message()),
         };
@@ -5888,12 +6100,15 @@ fn handle_metering_on_state(
     }
 }
 
-fn resolve_request_tenant(principal: &AuthPrincipal, raw: &str) -> Result<String, AuthError> {
+fn resolve_request_tenant(
+    principal: &AuthPrincipal,
+    raw: Option<&str>,
+) -> Result<String, AuthError> {
     if principal.bound_tenant().is_some() {
-        let requested = (!raw.trim().is_empty()).then_some(raw);
+        let requested = raw.map(str::trim).filter(|s| !s.is_empty());
         principal.resolve_tenant(requested)
     } else {
-        Ok(raw.to_owned())
+        Ok(raw.unwrap_or(crate::DEFAULT_TENANT).to_owned())
     }
 }
 
@@ -5966,8 +6181,21 @@ fn extract_rate_limit_tenant(
     "default".to_owned()
 }
 
+async fn load_state_with_audit(
+    repo: &dyn ControlRepository,
+    audit_store: &dyn AuditStore,
+    tenant: Option<&str>,
+) -> Result<crate::ControlState, crate::StoreError> {
+    let mut state = repo.load_state().await?;
+    if audit_store.is_external() && audit_store.is_enabled() {
+        state.audit_events = audit_store.list_events(tenant).await?;
+    }
+    Ok(state)
+}
+
 async fn check_storage_quota(
     repo: &dyn ControlRepository,
+    audit_store: &dyn AuditStore,
     config: &ServerConfig,
     tenant: &str,
     requested_bytes: u64,
@@ -5975,8 +6203,7 @@ async fn check_storage_quota(
     let Some(limit) = config.max_storage_bytes_per_tenant else {
         return Ok(());
     };
-    let state = repo
-        .load_state()
+    let state = load_state_with_audit(repo, audit_store, Some(tenant))
         .await
         .map_err(|err| error_response(ControlError::Store(err)))?;
     let usage =
@@ -6000,14 +6227,14 @@ async fn check_storage_quota(
 
 async fn check_egress_quota(
     repo: &dyn ControlRepository,
+    audit_store: &dyn AuditStore,
     config: &ServerConfig,
     tenant: &str,
 ) -> Result<(), HttpResponse> {
     let Some(limit) = config.max_egress_bytes_per_tenant else {
         return Ok(());
     };
-    let state = repo
-        .load_state()
+    let state = load_state_with_audit(repo, audit_store, Some(tenant))
         .await
         .map_err(|err| error_response(ControlError::Store(err)))?;
     let usage =
@@ -6113,8 +6340,10 @@ fn build_telemetry_details_fields(
     Some(Value::Object(map))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_node_event_inner(
     repo: &dyn ControlRepository,
+    audit_store: &dyn AuditStore,
     runtime: &ServerRuntime,
     tenant: &str,
     sandbox: &str,
@@ -6135,19 +6364,21 @@ async fn apply_node_event_inner(
         cp_rec.storage_bytes = Some(bytes);
         let _ = repo.upsert_checkpoint(&cp_rec).await;
     }
-    if let Some(telemetry_details) =
-        build_telemetry_details_fields(event, proxy_egress_bytes, paused_storage_bytes)
+    if audit_store.is_enabled()
+        && let Some(telemetry_details) =
+            build_telemetry_details_fields(event, proxy_egress_bytes, paused_storage_bytes)
     {
-        repo.record_audit(
-            tenant,
-            sandbox,
-            METERING_TELEMETRY_ACTION,
-            "node-agent",
-            unix_now_ms(),
-            Some(event.operation_id.as_str()),
-            &telemetry_details,
-        )
-        .await?;
+        audit_store
+            .record_audit(
+                tenant,
+                sandbox,
+                METERING_TELEMETRY_ACTION,
+                "node-agent",
+                unix_now_ms(),
+                Some(event.operation_id.as_str()),
+                &telemetry_details,
+            )
+            .await?;
     }
     runtime.notify_operation(&event.operation_id);
     Ok(record)
@@ -6333,9 +6564,158 @@ fn derive_lsm_dir(state_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn derive_tenant_sqlite_path(state_path: &Path) -> PathBuf {
+    let mut os = state_path.as_os_str().to_os_string();
+    os.push(".tenants.db");
+    PathBuf::from(os)
+}
+
+fn build_tenant_store_from_env(
+    repo: &Arc<dyn ControlRepository>,
+    state_path: &Path,
+    require_database: bool,
+) -> Result<Arc<dyn TenantStore>, String> {
+    let mode_raw = env::var("MABOX_TENANT_STORE").ok();
+    let mode = TenantStoreMode::parse(mode_raw.as_deref())?;
+    let tenant_dsn = env::var("MABOX_TENANT_DATABASE_DSN")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let tenant_sqlite = env::var_os("MABOX_TENANT_SQLITE_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let resolved = match mode {
+        TenantStoreMode::Auto => {
+            if tenant_dsn.is_some() {
+                TenantStoreMode::Postgres
+            } else if tenant_sqlite.is_some() {
+                TenantStoreMode::Sqlite
+            } else {
+                TenantStoreMode::Embedded
+            }
+        }
+        explicit => explicit,
+    };
+
+    match resolved {
+        TenantStoreMode::Disabled => {
+            if tenant_dsn.is_some() || tenant_sqlite.is_some() {
+                return Err(
+                    "MABOX_TENANT_STORE=disabled cannot be combined with MABOX_TENANT_DATABASE_DSN or MABOX_TENANT_SQLITE_PATH"
+                        .to_owned(),
+                );
+            }
+            Ok(Arc::new(DisabledTenantStore))
+        }
+        TenantStoreMode::Postgres => {
+            let Some(dsn) = tenant_dsn else {
+                return Err(
+                    "MABOX_TENANT_STORE=postgres requires MABOX_TENANT_DATABASE_DSN".to_owned(),
+                );
+            };
+            validate_database_dsn(&dsn, require_database)?;
+            Ok(Arc::new(PostgresTenantStore::new(dsn)))
+        }
+        TenantStoreMode::Sqlite => {
+            if require_database {
+                return Err(
+                    "MABOX_TENANT_STORE=sqlite cannot be used when MABOX_REQUIRE_DATABASE / MABOX_PROFILE=cloud requires PostgreSQL"
+                        .to_owned(),
+                );
+            }
+            let db_path = tenant_sqlite.unwrap_or_else(|| derive_tenant_sqlite_path(state_path));
+            let store = SqliteTenantStore::open(&db_path).map_err(|error| {
+                format!(
+                    "failed to open isolated tenant SQLite store at {}: {error}",
+                    db_path.display()
+                )
+            })?;
+            Ok(Arc::new(store))
+        }
+        TenantStoreMode::Embedded | TenantStoreMode::Auto => {
+            Ok(Arc::new(ControlRepoTenantAdapter::new(Arc::clone(repo))))
+        }
+    }
+}
+
+fn derive_audit_sqlite_path(state_path: &Path) -> PathBuf {
+    let mut os = state_path.as_os_str().to_os_string();
+    os.push(".audit.db");
+    PathBuf::from(os)
+}
+
+fn build_audit_store_from_env(
+    repo: &Arc<dyn ControlRepository>,
+    state_path: &Path,
+    require_database: bool,
+) -> Result<Arc<dyn AuditStore>, String> {
+    let mode_raw = env::var("MABOX_AUDIT_STORE").ok();
+    let mode = AuditStoreMode::parse(mode_raw.as_deref())?;
+    let audit_dsn = env::var("MABOX_AUDIT_DATABASE_DSN")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let audit_sqlite = env::var_os("MABOX_AUDIT_SQLITE_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let resolved = match mode {
+        AuditStoreMode::Auto => {
+            if audit_dsn.is_some() {
+                AuditStoreMode::Postgres
+            } else if audit_sqlite.is_some() {
+                AuditStoreMode::Sqlite
+            } else {
+                AuditStoreMode::Embedded
+            }
+        }
+        explicit => explicit,
+    };
+
+    match resolved {
+        AuditStoreMode::Disabled => {
+            if audit_dsn.is_some() || audit_sqlite.is_some() {
+                return Err(
+                    "MABOX_AUDIT_STORE=disabled cannot be combined with MABOX_AUDIT_DATABASE_DSN or MABOX_AUDIT_SQLITE_PATH"
+                        .to_owned(),
+                );
+            }
+            Ok(Arc::new(DisabledAuditStore))
+        }
+        AuditStoreMode::Postgres => {
+            let Some(dsn) = audit_dsn else {
+                return Err(
+                    "MABOX_AUDIT_STORE=postgres requires MABOX_AUDIT_DATABASE_DSN".to_owned(),
+                );
+            };
+            validate_database_dsn(&dsn, require_database)?;
+            Ok(Arc::new(PostgresAuditStore::new(dsn)))
+        }
+        AuditStoreMode::Sqlite => {
+            if require_database {
+                return Err(
+                    "MABOX_AUDIT_STORE=sqlite cannot be used when MABOX_REQUIRE_DATABASE / MABOX_PROFILE=cloud requires PostgreSQL"
+                        .to_owned(),
+                );
+            }
+            let db_path = audit_sqlite.unwrap_or_else(|| derive_audit_sqlite_path(state_path));
+            let store = SqliteAuditStore::open(&db_path).map_err(|error| {
+                format!(
+                    "failed to open isolated audit SQLite store at {}: {error}",
+                    db_path.display()
+                )
+            })?;
+            Ok(Arc::new(store))
+        }
+        AuditStoreMode::Embedded | AuditStoreMode::Auto => {
+            Ok(Arc::new(ControlRepoAuditAdapter::new(Arc::clone(repo))))
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn dispatch_repository_async(
     repo: &dyn ControlRepository,
+    audit_store: &dyn AuditStore,
     config: &ServerConfig,
     runtime: &ServerRuntime,
     method: &str,
@@ -6756,52 +7136,67 @@ async fn dispatch_repository_async(
                 Err(error) => error_response(error),
             }
         }
-        ("GET", "/v1/metering/usage") => match repo.load_state().await {
-            Ok(state) => handle_metering_on_state(&state, query, principal),
-            Err(error) => error_response(ControlError::Store(error)),
-        },
+        ("GET", "/v1/metering/usage") => {
+            let requested_tenant = parse_query_string(query, "tenant");
+            let tenant_filter = match principal.resolve_list_tenant(requested_tenant.as_deref()) {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            match load_state_with_audit(repo, audit_store, tenant_filter.as_deref()).await {
+                Ok(state) => handle_metering_on_state(&state, query, principal),
+                Err(error) => error_response(ControlError::Store(error)),
+            }
+        }
         ("GET", "/v1/audit") => {
+            if !audit_store.is_enabled() {
+                return HttpResponse::error(
+                    501,
+                    "audit store is disabled (MABOX_AUDIT_STORE=disabled); configure MABOX_AUDIT_DATABASE_DSN or MABOX_AUDIT_SQLITE_PATH to enable isolated audit storage",
+                );
+            }
             let tenant_filter = match principal
                 .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
             {
                 Ok(t) => t,
                 Err(err) => return HttpResponse::error(err.status_code(), err.message()),
             };
-            match repo.audit_events().await {
-                Ok(events) => {
-                    let filtered: Vec<crate::AuditEvent> = match tenant_filter.as_deref() {
-                        Some(t) => events.into_iter().filter(|ev| ev.tenant == t).collect(),
-                        None => events,
-                    };
-                    HttpResponse::json(200, AuditEventsView { events: &filtered })
-                }
+            match audit_store.list_events(tenant_filter.as_deref()).await {
+                Ok(events) => HttpResponse::json(200, AuditEventsView { events: &events }),
                 Err(error) => error_response(ControlError::Store(error)),
             }
         }
-        ("POST", "/v1/audit") => match serde_json::from_slice::<AuditEventRequest>(body) {
-            Ok(req) => {
-                let tenant = match resolve_request_tenant(principal, &req.tenant) {
-                    Ok(t) => t,
-                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
-                };
-                match repo
-                    .record_audit(
-                        &tenant,
-                        &req.sandbox,
-                        &req.action,
-                        &req.actor,
-                        req.at_unix_ms,
-                        req.operation_id.as_deref(),
-                        &req.details,
-                    )
-                    .await
-                {
-                    Ok(event) => HttpResponse::json(200, &event),
-                    Err(error) => error_response(error),
-                }
+        ("POST", "/v1/audit") => {
+            if !audit_store.is_enabled() {
+                return HttpResponse::error(
+                    501,
+                    "audit store is disabled (MABOX_AUDIT_STORE=disabled); configure MABOX_AUDIT_DATABASE_DSN or MABOX_AUDIT_SQLITE_PATH to enable isolated audit storage",
+                );
             }
-            Err(error) => HttpResponse::error(400, format!("invalid audit event: {error}")),
-        },
+            match serde_json::from_slice::<AuditEventRequest>(body) {
+                Ok(req) => {
+                    let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+                        Ok(t) => t,
+                        Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                    };
+                    match audit_store
+                        .record_audit(
+                            &tenant,
+                            &req.sandbox,
+                            &req.action,
+                            &req.actor,
+                            req.at_unix_ms,
+                            req.operation_id.as_deref(),
+                            &req.details,
+                        )
+                        .await
+                    {
+                        Ok(event) => HttpResponse::json(200, &event),
+                        Err(error) => error_response(error),
+                    }
+                }
+                Err(error) => HttpResponse::error(400, format!("invalid audit event: {error}")),
+            }
+        }
         ("POST", "/v1/autopause/due") => {
             match serde_json::from_slice::<AutopauseDueRequest>(body) {
                 Ok(req) => match repo.autopause_due_records(req.now_unix_ms).await {
@@ -6864,32 +7259,64 @@ async fn dispatch_repository_async(
             }
         }
         ("POST", "/v1/maintenance/prune") => match serde_json::from_slice::<PruneRequest>(body) {
-            Ok(req) => match repo
-                .prune_history(
-                    req.audit_before_unix_ms,
-                    req.ops_before_unix_ms,
-                    req.max_rows.unwrap_or(DEFAULT_PRUNE_BATCH_ROWS),
-                )
-                .await
-            {
-                Ok(stats) => HttpResponse::json(200, stats),
-                Err(error) => error_response(ControlError::Store(error)),
-            },
+            Ok(req) => {
+                let max_rows = req.max_rows.unwrap_or(DEFAULT_PRUNE_BATCH_ROWS);
+                match repo
+                    .prune_history(req.audit_before_unix_ms, req.ops_before_unix_ms, max_rows)
+                    .await
+                {
+                    Ok(mut stats) => {
+                        if audit_store.is_external()
+                            && audit_store.is_enabled()
+                            && let Some(cutoff) = req.audit_before_unix_ms
+                        {
+                            match audit_store
+                                .prune_before(cutoff, usize::try_from(max_rows).unwrap_or(1_000))
+                                .await
+                            {
+                                Ok(ext_deleted) => {
+                                    stats.audit_events_deleted =
+                                        stats.audit_events_deleted.saturating_add(ext_deleted);
+                                }
+                                Err(error) => return error_response(ControlError::Store(error)),
+                            }
+                        }
+                        HttpResponse::json(200, stats)
+                    }
+                    Err(error) => error_response(ControlError::Store(error)),
+                }
+            }
             Err(error) => HttpResponse::error(400, format!("invalid prune request: {error}")),
         },
         ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
-            Ok(command) => {
-                match command_repository_async(repo, config, runtime, command, principal).await {
-                    Ok(response) => response,
-                    Err(error) => error_response(error),
-                }
-            }
+            Ok(command) => match command_repository_async(
+                repo,
+                audit_store,
+                config,
+                runtime,
+                command,
+                principal,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(error) => error_response(error),
+            },
             Err(error) => HttpResponse::error(400, format!("invalid command: {error}")),
         },
         ("POST", "/v1/exec") => match serde_json::from_slice::<ExecRequestBody>(body) {
             Ok(req) => {
                 let command = exec_body_to_command(req);
-                match command_repository_async(repo, config, runtime, command, principal).await {
+                match command_repository_async(
+                    repo,
+                    audit_store,
+                    config,
+                    runtime,
+                    command,
+                    principal,
+                )
+                .await
+                {
                     Ok(response) => response,
                     Err(error) => error_response(error),
                 }
@@ -6905,6 +7332,7 @@ async fn dispatch_repository_async(
                 }
                 match apply_node_event_inner(
                     repo,
+                    audit_store,
                     runtime,
                     &req.tenant,
                     &req.sandbox,
@@ -7012,7 +7440,7 @@ async fn dispatch_repository_async(
         ("POST", "/v1/sandboxes/preview-url") => {
             match serde_json::from_slice::<PreviewUrlRequest>(body) {
                 Ok(req) => {
-                    let tenant = match resolve_request_tenant(principal, &req.tenant) {
+                    let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
                         Ok(t) => t,
                         Err(err) => return HttpResponse::error(err.status_code(), err.message()),
                     };
@@ -7048,9 +7476,42 @@ async fn dispatch_repository_async(
     }
 }
 
+async fn resolve_create_sandbox_id(
+    repo: &dyn ControlRepository,
+    config: &ServerConfig,
+    principal: &AuthPrincipal,
+    tenant: &str,
+    requested: Option<String>,
+    idempotency_key: &str,
+) -> Result<String, ControlError> {
+    if let Some(raw) = requested {
+        if raw.trim().is_empty() {
+            return Err(ControlError::InvalidIdentity(
+                "sandbox id must not be empty".into(),
+            ));
+        }
+        if config.require_generated_sandbox_id && principal.role != Role::Admin {
+            return Err(ControlError::InvalidSpec(
+                "custom sandbox IDs are disabled (MABOX_REQUIRE_GENERATED_SANDBOX_ID=true); omit `sandbox` to let the control plane generate an unpredictable ID"
+                    .to_owned(),
+            ));
+        }
+        return Ok(raw);
+    }
+    if let Some(existing) = repo
+        .lookup_idempotency_sandbox(tenant, idempotency_key)
+        .await
+        .map_err(ControlError::Store)?
+    {
+        return Ok(existing);
+    }
+    generate_sandbox_id()
+}
+
 #[allow(clippy::too_many_lines)]
 async fn command_repository_async(
     repo: &dyn ControlRepository,
+    audit_store: &dyn AuditStore,
     config: &ServerConfig,
     runtime: &ServerRuntime,
     command: CommandRequest,
@@ -7069,11 +7530,20 @@ async fn command_repository_async(
             idempotency_key,
             now_unix_ms,
         } => {
-            let tenant = match resolve_request_tenant(principal, &tenant) {
+            let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
-            if let Err(resp) = check_egress_quota(repo, config, &tenant).await {
+            let sandbox = resolve_create_sandbox_id(
+                repo,
+                config,
+                principal,
+                &tenant,
+                sandbox,
+                &idempotency_key,
+            )
+            .await?;
+            if let Err(resp) = check_egress_quota(repo, audit_store, config, &tenant).await {
                 return Ok(resp);
             }
             let mut policy = if *policy == SandboxPolicy::default() {
@@ -7280,7 +7750,7 @@ async fn command_repository_async(
             idempotency_key,
             queue_if_unavailable,
         } => {
-            let tenant = match resolve_request_tenant(principal, &tenant) {
+            let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
@@ -7363,11 +7833,11 @@ async fn command_repository_async(
             idempotency_key,
             checkpoint_id,
         } => {
-            let tenant = match resolve_request_tenant(principal, &tenant) {
+            let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
-            if let Err(resp) = check_storage_quota(repo, config, &tenant, 0).await {
+            if let Err(resp) = check_storage_quota(repo, audit_store, config, &tenant, 0).await {
                 return Ok(resp);
             }
             let op = repo
@@ -7393,7 +7863,7 @@ async fn command_repository_async(
             idempotency_key,
             checkpoint_id,
         } => {
-            let tenant = match resolve_request_tenant(principal, &tenant) {
+            let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
@@ -7464,11 +7934,11 @@ async fn command_repository_async(
             expected_revision,
             idempotency_key,
         } => {
-            let tenant = match resolve_request_tenant(principal, &tenant) {
+            let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
-            if let Err(resp) = check_egress_quota(repo, config, &tenant).await {
+            if let Err(resp) = check_egress_quota(repo, audit_store, config, &tenant).await {
                 return Ok(resp);
             }
             let key = make_key(&tenant, &sandbox)?;
@@ -7526,7 +7996,7 @@ async fn command_repository_async(
             expected_revision,
             idempotency_key,
         } => {
-            let tenant = match resolve_request_tenant(principal, &tenant) {
+            let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
@@ -7552,7 +8022,7 @@ async fn command_repository_async(
             extension_ms,
             now_unix_ms,
         } => {
-            let tenant = match resolve_request_tenant(principal, &tenant) {
+            let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
@@ -7575,15 +8045,27 @@ async fn command_repository_async(
             policy_override,
             checkpoint_id,
         } => {
-            let source_tenant = match resolve_request_tenant(principal, &source_tenant) {
+            let source_tenant = match resolve_request_tenant(principal, source_tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
-            let child_tenant = match resolve_request_tenant(principal, &child_tenant) {
+            let child_tenant = match resolve_request_tenant(
+                principal,
+                child_tenant.as_deref().or(Some(source_tenant.as_str())),
+            ) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
-            if let Err(resp) = check_egress_quota(repo, config, &child_tenant).await {
+            let child_sandbox = resolve_create_sandbox_id(
+                repo,
+                config,
+                principal,
+                &child_tenant,
+                child_sandbox,
+                &idempotency_key,
+            )
+            .await?;
+            if let Err(resp) = check_egress_quota(repo, audit_store, config, &child_tenant).await {
                 return Ok(resp);
             }
             if config.max_sandboxes_per_tenant.is_some() {
@@ -7602,7 +8084,7 @@ async fn command_repository_async(
             .map(|op| HttpResponse::json(200, OperationView::from_operation(&op)))
         }
         CommandRequest::Get { tenant, sandbox } => {
-            let tenant = match resolve_request_tenant(principal, &tenant) {
+            let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
@@ -7622,11 +8104,11 @@ async fn command_repository_async(
             env,
             timeout_ms,
         } => {
-            let tenant = match resolve_request_tenant(principal, &tenant) {
+            let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
-            if let Err(resp) = check_egress_quota(repo, config, &tenant).await {
+            if let Err(resp) = check_egress_quota(repo, audit_store, config, &tenant).await {
                 return Ok(resp);
             }
             let key = make_key(&tenant, &sandbox)?;
@@ -8128,6 +8610,153 @@ fn error_response(error: impl std::fmt::Display) -> HttpResponse {
     HttpResponse::error(status, message)
 }
 
+fn console_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("json" | "map") => "application/json; charset=utf-8",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn build_console_hyper_response(
+    status: StatusCode,
+    content_type: &'static str,
+    cache_control: &'static str,
+    body: Bytes,
+    release_id: &str,
+    draining: bool,
+) -> Response<ControlResponseBody> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, content_type)
+        .header("cache-control", cache_control)
+        .header("x-content-type-options", "nosniff")
+        .header("x-mabox-release", release_id)
+        .header(
+            "x-mabox-protocol",
+            format!("{CONTROL_PROTOCOL_MIN}-{CONTROL_PROTOCOL_MAX}"),
+        );
+    if draining {
+        builder = builder
+            .header("x-mabox-draining", "1")
+            .header(CONNECTION, "close");
+    }
+    builder
+        .body(Full::new(body).boxed())
+        .expect("valid HTTP response")
+}
+
+fn serve_console_asset(
+    root: &Path,
+    route_path: &str,
+    head_only: bool,
+    release_id: &str,
+    draining: bool,
+) -> Response<ControlResponseBody> {
+    if route_path.contains('\0')
+        || route_path.contains('\\')
+        || route_path.split('/').any(|seg| seg == "..")
+    {
+        return build_console_hyper_response(
+            StatusCode::BAD_REQUEST,
+            "text/plain; charset=utf-8",
+            "no-cache",
+            Bytes::from_static(b"invalid asset path"),
+            release_id,
+            draining,
+        );
+    }
+
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return build_console_hyper_response(
+            StatusCode::NOT_FOUND,
+            "text/plain; charset=utf-8",
+            "no-cache",
+            Bytes::from_static(b"console directory unavailable"),
+            release_id,
+            draining,
+        );
+    };
+
+    let rel = route_path.trim_start_matches('/');
+    let rel_target = if rel.is_empty() { "index.html" } else { rel };
+    let candidate = canon_root.join(rel_target);
+
+    let resolved = match fs::canonicalize(&candidate) {
+        Ok(canon) if canon.starts_with(&canon_root) && canon.is_file() => Some(canon),
+        _ => {
+            let has_extension = Path::new(rel_target).extension().is_some();
+            if has_extension {
+                None
+            } else {
+                fs::canonicalize(canon_root.join("index.html"))
+                    .ok()
+                    .filter(|canon| canon.starts_with(&canon_root) && canon.is_file())
+            }
+        }
+    };
+
+    let Some(file_path) = resolved else {
+        return build_console_hyper_response(
+            StatusCode::NOT_FOUND,
+            "text/plain; charset=utf-8",
+            "no-cache",
+            if head_only {
+                Bytes::new()
+            } else {
+                Bytes::from_static(b"not found")
+            },
+            release_id,
+            draining,
+        );
+    };
+
+    let Ok(bytes) = fs::read(&file_path) else {
+        return build_console_hyper_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "text/plain; charset=utf-8",
+            "no-cache",
+            Bytes::from_static(b"failed to read console asset"),
+            release_id,
+            draining,
+        );
+    };
+
+    let content_type = console_mime_type(&file_path);
+    let cache_control =
+        if rel_target.starts_with("assets/") && content_type != "text/html; charset=utf-8" {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+    let body = if head_only {
+        Bytes::new()
+    } else {
+        Bytes::from(bytes)
+    };
+    build_console_hyper_response(
+        StatusCode::OK,
+        content_type,
+        cache_control,
+        body,
+        release_id,
+        draining,
+    )
+}
+
 fn make_key(tenant: &str, sandbox: &str) -> Result<SandboxKey, ControlError> {
     SandboxKey::new(
         tenant.to_owned(),
@@ -8180,6 +8809,22 @@ async fn handle_hyper_request_with_peer(
                 .record_http_request(&method, route_path, 200, started.elapsed());
             return Ok(HttpResponse::static_json(200, HEALTHZ_OK_JSON)
                 .into_hyper(release_id, server.runtime.is_draining()));
+        }
+
+        if matches!(method.as_str(), "GET" | "HEAD")
+            && route_path != "/readyz"
+            && route_path != "/metrics"
+            && route_path != "/v1"
+            && !route_path.starts_with("/v1/")
+            && let Some(console_root) = server.config.console_dir.as_deref()
+        {
+            return Ok(serve_console_asset(
+                console_root,
+                route_path,
+                method == "HEAD",
+                release_id,
+                server.runtime.is_draining(),
+            ));
         }
 
         let _in_flight = if route_path == "/readyz" || route_path == "/v1/version" {
@@ -8364,6 +9009,20 @@ async fn handle_hyper_request_with_peer(
 }
 
 impl ControlServer {
+    /// Attaches an optional built console directory (containing `index.html` and
+    /// static assets) served on non-`/v1/*` `GET`/`HEAD` routes with SPA fallback.
+    #[must_use]
+    pub fn with_console_dir(mut self, console_dir: Option<PathBuf>) -> Self {
+        self.config.console_dir = console_dir;
+        self
+    }
+
+    /// Returns the configured static console directory, if any.
+    #[must_use]
+    pub fn console_dir(&self) -> Option<&Path> {
+        self.config.console_dir.as_deref()
+    }
+
     /// Returns build, release, schema, protocol range, and draining metadata
     /// served by `GET /v1/version` (ADR-012).
     #[must_use]
@@ -8379,6 +9038,11 @@ impl ControlServer {
             guest_protocol_min: 1,
             guest_protocol_max: 2,
             draining: self.runtime.is_draining(),
+            tenant_store: self.tenant_store.backend_name().to_owned(),
+            tenant_store_enabled: self.tenant_store.is_enabled(),
+            audit_store: self.audit_store.backend_name().to_owned(),
+            audit_store_enabled: self.audit_store.is_enabled(),
+            require_generated_sandbox_id: self.config.require_generated_sandbox_id,
         }
     }
 
@@ -13456,10 +14120,15 @@ mod tests {
         let state_path = dir.join("control.sqlite");
         let mut cfg = ServerConfig::from_mode(false, None);
         cfg.api_token = Some("admin-secret".to_owned());
-        let repo = Arc::new(SqliteStore::open(&state_path).expect("open sqlite"));
+        let repo: Arc<dyn crate::ControlRepository> =
+            Arc::new(SqliteStore::open(&state_path).expect("open sqlite"));
+        let tenant_store = Arc::new(crate::ControlRepoTenantAdapter::new(Arc::clone(&repo)));
+        let audit_store = Arc::new(crate::ControlRepoAuditAdapter::new(Arc::clone(&repo)));
         let runtime = Arc::new(ServerRuntime::from_config(&cfg));
         let server = Arc::new(ControlServer {
             repo,
+            tenant_store,
+            audit_store,
             config: cfg,
             runtime,
         });
@@ -13751,6 +14420,1115 @@ mod tests {
         assert!(prom.contains("mabox_control_node_restart_failed_sandboxes_total 1"));
         assert!(prom.contains("mabox_control_sandboxes{state=\"running\"} 1"));
         assert!(prom.contains("mabox_control_sandboxes{state=\"failed\"} 1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn serves_console_static_assets_and_spa_fallback_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-console-static-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets_dir = dir.join("assets");
+        std::fs::create_dir_all(&assets_dir).expect("create console assets dir");
+        std::fs::write(
+            dir.join("index.html"),
+            b"<!doctype html><div id=root></div>",
+        )
+        .expect("write index.html");
+        std::fs::write(assets_dir.join("app.js"), b"console.log('mabox');").expect("write app.js");
+
+        let state_path = dir.join("state.json");
+        let server = Arc::new(
+            ControlServer::from_configuration(state_path, None, false)
+                .expect("create server")
+                .with_console_dir(Some(dir.clone())),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let srv_handle = tokio::spawn(super::serve_on_listener_with_shutdown(
+            Arc::clone(&server),
+            listener,
+            shutdown_rx,
+        ));
+
+        let fetch = |path: &str| {
+            let path = path.to_owned();
+            async move {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+                let req =
+                    format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                stream.write_all(req.as_bytes()).await.expect("write");
+                let mut raw = Vec::new();
+                stream.read_to_end(&mut raw).await.expect("read");
+                crate::http_client::parse_http_response(&raw).expect("parse http")
+            }
+        };
+
+        let (status_root, body_root) = fetch("/").await;
+        assert_eq!(status_root, 200);
+        assert_eq!(body_root, b"<!doctype html><div id=root></div>");
+
+        let (status_spa, body_spa) = fetch("/sandboxes/default/sb-1").await;
+        assert_eq!(status_spa, 200);
+        assert_eq!(body_spa, b"<!doctype html><div id=root></div>");
+
+        let (status_js, body_js) = fetch("/assets/app.js").await;
+        assert_eq!(status_js, 200);
+        assert_eq!(body_js, b"console.log('mabox');");
+
+        let (status_missing, _) = fetch("/assets/missing.js").await;
+        assert_eq!(status_missing, 404);
+
+        let (status_trav, _) = fetch("/../../etc/passwd").await;
+        assert_eq!(status_trav, 400);
+
+        let (status_api, _) = fetch("/v1/version").await;
+        assert_eq!(status_api, 200);
+
+        let _ = shutdown_tx.send(true);
+        let _ = srv_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn optional_tenant_defaults_cleanly_for_single_and_multi_tenant() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-opt-tenant-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let mut server =
+            ControlServer::open_local_sqlite(dir.join("single.db")).expect("sqlite server");
+        server.config.preview_signing_secret = Some("test-signing-secret-1234567890".to_owned());
+        server.config.preview_domain = "preview.local".to_owned();
+
+        // Register a worker node.
+        let hb = serde_json::to_vec(&serde_json::json!({
+            "op": "heartbeat",
+            "node_id": "node-1",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 8192,
+            "now_unix_ms": 1_000_000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &hb)
+                .await
+                .status,
+            200
+        );
+
+        // 1. Single-tenant: omit `tenant` on create, assign, get, renew_lease, exec, audit,
+        //    preview-url, agent-token, and keys -> all default to "default".
+        let create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "sandbox": "sb-single-1",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "hard_ttl_ms": 600_000,
+                "lease_ttl_ms": 300_000,
+                "renewal_window_ms": 60_000
+            },
+            "idempotency_key": "create-single-1",
+            "now_unix_ms": 1_000_001
+        }))
+        .expect("json");
+        let create_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create)
+            .await;
+        assert_eq!(create_resp.status, 200);
+        let create_json: serde_json::Value =
+            serde_json::from_slice(&create_resp.body).expect("json");
+        assert_eq!(create_json["sandbox"]["tenant"], "default");
+        let rev = create_json["sandbox"]["revision"].as_u64().expect("rev");
+
+        let assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "sandbox": "sb-single-1",
+            "node_id": "node-1",
+            "expected_revision": rev,
+            "idempotency_key": "assign-single-1"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &assign)
+                .await
+                .status,
+            200
+        );
+
+        let get_body = serde_json::to_vec(&serde_json::json!({
+            "op": "get",
+            "sandbox": "sb-single-1"
+        }))
+        .expect("json");
+        let get_resp = server
+            .dispatch_async("POST", "/v1/command", None, &get_body)
+            .await;
+        assert_eq!(get_resp.status, 200);
+        let get_json: serde_json::Value = serde_json::from_slice(&get_resp.body).expect("json");
+        assert_eq!(get_json["tenant"], "default");
+
+        let preview_body = serde_json::to_vec(&serde_json::json!({
+            "sandbox": "sb-single-1",
+            "port": 3000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/sandboxes/preview-url", None, &preview_body)
+                .await
+                .status,
+            200
+        );
+
+        let agent_tok_body = serde_json::to_vec(&serde_json::json!({
+            "sandbox": "sb-single-1"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/sandboxes/agent-token", None, &agent_tok_body)
+                .await
+                .status,
+            200
+        );
+
+        let audit_body = serde_json::to_vec(&serde_json::json!({
+            "sandbox": "sb-single-1",
+            "action": "custom_check",
+            "actor": "tester",
+            "at_unix_ms": 1_000_002
+        }))
+        .expect("json");
+        let audit_resp = server
+            .dispatch_async("POST", "/v1/audit", None, &audit_body)
+            .await;
+        assert_eq!(audit_resp.status, 200);
+        let audit_json: serde_json::Value = serde_json::from_slice(&audit_resp.body).expect("json");
+        assert_eq!(audit_json["tenant"], "default");
+
+        let key_ro_body = serde_json::to_vec(&serde_json::json!({
+            "key_id": "k-default-ro",
+            "role": "read_only"
+        }))
+        .expect("json");
+        let key_ro_resp = server
+            .dispatch_async("POST", "/v1/keys", None, &key_ro_body)
+            .await;
+        assert_eq!(key_ro_resp.status, 201);
+        let key_ro_json: serde_json::Value =
+            serde_json::from_slice(&key_ro_resp.body).expect("json");
+        assert_eq!(key_ro_json["key"]["tenant"], "default");
+
+        // 2. Explicit empty tenant string still fails closed with 400.
+        let empty_create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "",
+            "sandbox": "sb-empty-tenant",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "hard_ttl_ms": 600_000,
+                "lease_ttl_ms": 300_000,
+                "renewal_window_ms": 60_000
+            },
+            "idempotency_key": "create-empty-1",
+            "now_unix_ms": 1_000_003
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &empty_create)
+                .await
+                .status,
+            400
+        );
+
+        let empty_key = serde_json::to_vec(&serde_json::json!({
+            "key_id": "k-empty",
+            "tenant": "",
+            "role": "tenant"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/keys", None, &empty_key)
+                .await
+                .status,
+            400
+        );
+
+        // 3. Multi-tenant scoped principal: omitted `tenant` auto-binds to principal's tenant,
+        //    and cross-tenant still fails closed with 403.
+        let mut auth_server =
+            ControlServer::open_local_sqlite(dir.join("auth.db")).expect("auth sqlite server");
+        auth_server.config.require_api_token = true;
+        auth_server.config.api_token = Some("admin-secret".to_owned());
+        let admin_auth = Some("Bearer admin-secret");
+        let acme_key_body = serde_json::to_vec(&serde_json::json!({
+            "key_id": "k-acme-t",
+            "tenant": "acme",
+            "role": "tenant"
+        }))
+        .expect("json");
+        let acme_key_resp = auth_server
+            .dispatch_async("POST", "/v1/keys", admin_auth, &acme_key_body)
+            .await;
+        assert_eq!(acme_key_resp.status, 201);
+        let acme_tok = format!(
+            "Bearer {}",
+            serde_json::from_slice::<serde_json::Value>(&acme_key_resp.body).expect("json")
+                ["plaintext_token"]
+                .as_str()
+                .expect("token")
+        );
+
+        let acme_create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "sandbox": "sb-acme-1",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "hard_ttl_ms": 600_000,
+                "lease_ttl_ms": 300_000,
+                "renewal_window_ms": 60_000
+            },
+            "idempotency_key": "create-acme-1",
+            "now_unix_ms": 1_000_004
+        }))
+        .expect("json");
+        let acme_resp = auth_server
+            .dispatch_async("POST", "/v1/command", Some(&acme_tok), &acme_create)
+            .await;
+        assert_eq!(acme_resp.status, 200);
+        let acme_json: serde_json::Value = serde_json::from_slice(&acme_resp.body).expect("json");
+        assert_eq!(acme_json["sandbox"]["tenant"], "acme");
+
+        let cross_get = serde_json::to_vec(&serde_json::json!({
+            "op": "get",
+            "tenant": "beta",
+            "sandbox": "sb-acme-1"
+        }))
+        .expect("json");
+        assert_eq!(
+            auth_server
+                .dispatch_async("POST", "/v1/command", Some(&acme_tok), &cross_get)
+                .await
+                .status,
+            403
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn separated_sqlite_tenant_store_isolates_api_keys_from_control_plane_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-tenant-store-iso-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let control_db = dir.join("control.db");
+        let tenant_db = dir.join("tenants.db");
+        let tenant_store =
+            std::sync::Arc::new(crate::SqliteTenantStore::open(&tenant_db).expect("tenant sqlite"));
+
+        let mut server = ControlServer::open_local_sqlite(&control_db)
+            .expect("control sqlite")
+            .with_tenant_store(tenant_store);
+        server.config.require_api_token = true;
+        server.config.api_token = Some("root-admin-secret".to_owned());
+        let admin_auth = Some("Bearer root-admin-secret");
+
+        // /v1/version advertises the isolated tenant store and /readyz checks both planes.
+        let ver_resp = server
+            .dispatch_async("GET", "/v1/version", admin_auth, b"")
+            .await;
+        assert_eq!(ver_resp.status, 200);
+        let ver_json: serde_json::Value = serde_json::from_slice(&ver_resp.body).expect("version");
+        assert_eq!(ver_json["tenant_store"], "tenant-sqlite");
+        assert_eq!(ver_json["tenant_store_enabled"], true);
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/readyz", None, b"")
+                .await
+                .status,
+            200
+        );
+
+        // Mint an API key for tenant "acme".
+        let create_key_body = serde_json::to_vec(&serde_json::json!({
+            "key_id": "k-acme-sep",
+            "tenant": "acme",
+            "role": "tenant",
+            "description": "isolated key"
+        }))
+        .expect("json");
+        let mint_resp = server
+            .dispatch_async("POST", "/v1/keys", admin_auth, &create_key_body)
+            .await;
+        assert_eq!(mint_resp.status, 201);
+        let mint_json: serde_json::Value = serde_json::from_slice(&mint_resp.body).expect("mint");
+        let acme_tok = format!(
+            "Bearer {}",
+            mint_json["plaintext_token"].as_str().expect("token")
+        );
+
+        // Physical isolation check: the control-plane DB must hold ZERO API keys!
+        let control_state = server.repo.load_state().await.expect("load control state");
+        assert!(
+            control_state.api_keys.is_empty(),
+            "expected control-plane store to contain no tenant API keys, found {:?}",
+            control_state.api_keys
+        );
+        assert!(tenant_db.exists());
+
+        // Listing keys reads from the isolated tenant store.
+        let list_resp = server
+            .dispatch_async("GET", "/v1/keys?tenant=acme", admin_auth, b"")
+            .await;
+        assert_eq!(list_resp.status, 200);
+        let list_json: serde_json::Value = serde_json::from_slice(&list_resp.body).expect("list");
+        assert_eq!(list_json["keys"].as_array().expect("keys").len(), 1);
+        assert_eq!(list_json["keys"][0]["key_id"], "k-acme-sep");
+
+        // Authenticate against control plane using the isolated tenant key.
+        let create_sb = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "sandbox": "sb-iso-1",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "iso-create-1",
+            "now_unix_ms": 1_000_000
+        }))
+        .expect("json");
+        let sb_resp = server
+            .dispatch_async("POST", "/v1/command", Some(&acme_tok), &create_sb)
+            .await;
+        assert_eq!(sb_resp.status, 200);
+        let sb_json: serde_json::Value = serde_json::from_slice(&sb_resp.body).expect("sb");
+        assert_eq!(sb_json["sandbox"]["tenant"], "acme");
+
+        // Cross-tenant fails closed with 403.
+        let cross_get = serde_json::to_vec(&serde_json::json!({
+            "op": "get",
+            "tenant": "beta",
+            "sandbox": "sb-iso-1"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", Some(&acme_tok), &cross_get)
+                .await
+                .status,
+            403
+        );
+
+        // Revoking removes the key from the tenant store and rejects subsequent requests with 401.
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/keys/k-acme-sep", admin_auth, b"")
+                .await
+                .status,
+            200
+        );
+        let get_own = serde_json::to_vec(&serde_json::json!({
+            "op": "get",
+            "sandbox": "sb-iso-1"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", Some(&acme_tok), &get_own)
+                .await
+                .status,
+            401
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn disabled_tenant_store_returns_501_for_keys_while_control_plane_and_jwt_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-tenant-store-dis-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let mut server = ControlServer::open_local_sqlite(dir.join("control.db"))
+            .expect("control sqlite")
+            .with_tenant_store(std::sync::Arc::new(crate::DisabledTenantStore));
+        server.config.require_api_token = true;
+        server.config.api_token = Some("root-admin-secret".to_owned());
+        server.config.jwt = Some(crate::JwtConfig {
+            secret: "external-idp-jwt-secret-123456".to_owned(),
+            issuer: Some("external-idp".to_owned()),
+            audience: Some("mabox-control".to_owned()),
+        });
+        let admin_auth = Some("Bearer root-admin-secret");
+
+        // /v1/version reports disabled tenant store and /readyz stays healthy.
+        let ver_resp = server
+            .dispatch_async("GET", "/v1/version", admin_auth, b"")
+            .await;
+        assert_eq!(ver_resp.status, 200);
+        let ver_json: serde_json::Value = serde_json::from_slice(&ver_resp.body).expect("version");
+        assert_eq!(ver_json["tenant_store"], "disabled");
+        assert_eq!(ver_json["tenant_store_enabled"], false);
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/readyz", None, b"")
+                .await
+                .status,
+            200
+        );
+
+        // Built-in /v1/keys management endpoints return 501 Not Implemented.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/keys", admin_auth, b"")
+                .await
+                .status,
+            501
+        );
+        let create_key_body = serde_json::to_vec(&serde_json::json!({
+            "key_id": "k-nope",
+            "role": "tenant"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/keys", admin_auth, &create_key_body)
+                .await
+                .status,
+            501
+        );
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/keys/k-nope", admin_auth, b"")
+                .await
+                .status,
+            501
+        );
+
+        // External-IdP HS256 JWT auth works without any tenant database.
+        let now_s = super::unix_now_ms() / 1_000;
+        let jwt = crate::sign_jwt_hs256(
+            "external-idp-jwt-secret-123456",
+            &crate::JwtClaims {
+                sub: "svc-runner".to_owned(),
+                role: crate::Role::Tenant,
+                tenant: Some("ext-team".to_owned()),
+                exp: now_s + 600,
+                nbf: None,
+                iss: Some("external-idp".to_owned()),
+                aud: Some("mabox-control".to_owned()),
+            },
+        )
+        .expect("sign jwt");
+        let jwt_auth = format!("Bearer {jwt}");
+
+        let create_sb = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "sandbox": "sb-jwt-1",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "jwt-create-1",
+            "now_unix_ms": 1_000_000
+        }))
+        .expect("json");
+        let sb_resp = server
+            .dispatch_async("POST", "/v1/command", Some(&jwt_auth), &create_sb)
+            .await;
+        assert_eq!(sb_resp.status, 200);
+        let sb_json: serde_json::Value = serde_json::from_slice(&sb_resp.body).expect("sb");
+        assert_eq!(sb_json["sandbox"]["tenant"], "ext-team");
+
+        let cross_get = serde_json::to_vec(&serde_json::json!({
+            "op": "get",
+            "tenant": "other-team",
+            "sandbox": "sb-jwt-1"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", Some(&jwt_auth), &cross_get)
+                .await
+                .status,
+            403
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn server_generated_sandbox_id_is_unpredictable_idempotent_and_enforced_when_configured()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-auto-sbid-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let mut server =
+            ControlServer::open_local_sqlite(dir.join("control.db")).expect("sqlite server");
+        server.config.require_api_token = true;
+        server.config.api_token = Some("root-admin".to_owned());
+        server.config.require_generated_sandbox_id = true;
+        let admin_auth = Some("Bearer root-admin");
+
+        // /v1/version advertises require_generated_sandbox_id.
+        let ver: serde_json::Value = serde_json::from_slice(
+            &server
+                .dispatch_async("GET", "/v1/version", admin_auth, b"")
+                .await
+                .body,
+        )
+        .expect("version");
+        assert_eq!(ver["require_generated_sandbox_id"], true);
+
+        // Register a worker node and mint a tenant-scoped key.
+        let hb = serde_json::to_vec(&serde_json::json!({
+            "op": "heartbeat",
+            "node_id": "node-auto",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 8192,
+            "now_unix_ms": 1_000_000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", admin_auth, &hb)
+                .await
+                .status,
+            200
+        );
+        let key_body = serde_json::to_vec(&serde_json::json!({
+            "key_id": "k-acme-auto",
+            "tenant": "acme",
+            "role": "tenant"
+        }))
+        .expect("json");
+        let key_resp = server
+            .dispatch_async("POST", "/v1/keys", admin_auth, &key_body)
+            .await;
+        assert_eq!(key_resp.status, 201);
+        let acme_tok = format!(
+            "Bearer {}",
+            serde_json::from_slice::<serde_json::Value>(&key_resp.body).expect("json")
+                ["plaintext_token"]
+                .as_str()
+                .expect("token")
+        );
+
+        // Non-admin caller supplying a custom sandbox ID is rejected when require_generated_sandbox_id=true.
+        let custom_req = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "sandbox": "my-custom-name",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "custom-reject-1",
+            "now_unix_ms": 1_000_001
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", Some(&acme_tok), &custom_req)
+                .await
+                .status,
+            400
+        );
+
+        // Explicit empty string is also rejected fail-closed with 400.
+        let empty_req = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "sandbox": "",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "empty-reject-1",
+            "now_unix_ms": 1_000_002
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", admin_auth, &empty_req)
+                .await
+                .status,
+            400
+        );
+
+        // Omitting `sandbox` generates a DNS-safe unpredictable `sb-<24 lowercase hex>` ID.
+        let auto_create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "auto-create-idem-1",
+            "now_unix_ms": 1_000_003
+        }))
+        .expect("json");
+        let r1 = server
+            .dispatch_async("POST", "/v1/command", Some(&acme_tok), &auto_create)
+            .await;
+        assert_eq!(r1.status, 200);
+        let j1: serde_json::Value = serde_json::from_slice(&r1.body).expect("json");
+        let generated_id = j1["sandbox"]["sandbox"].as_str().expect("generated id");
+        assert!(generated_id.starts_with("sb-"));
+        assert_eq!(generated_id.len(), 27);
+        assert!(
+            generated_id[3..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert_eq!(j1["replayed"], false);
+        assert_eq!(j1["sandbox"]["tenant"], "acme");
+
+        // Exact retry with same idempotency_key and omitted `sandbox` replays the SAME generated ID!
+        let r2 = server
+            .dispatch_async("POST", "/v1/command", Some(&acme_tok), &auto_create)
+            .await;
+        assert_eq!(r2.status, 200);
+        let j2: serde_json::Value = serde_json::from_slice(&r2.body).expect("json");
+        assert_eq!(j2["replayed"], true);
+        assert_eq!(j2["sandbox"]["sandbox"], generated_id);
+
+        // Conflicting spec on the same idempotency_key still fails with IdempotencyConflict (400).
+        let conflict_create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 512,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "auto-create-idem-1",
+            "now_unix_ms": 1_000_004
+        }))
+        .expect("json");
+        let conflict_resp = server
+            .dispatch_async("POST", "/v1/command", Some(&acme_tok), &conflict_create)
+            .await;
+        assert_eq!(conflict_resp.status, 400);
+        assert!(
+            String::from_utf8_lossy(&conflict_resp.body).contains("idempotency key was reused"),
+            "unexpected conflict body: {}",
+            String::from_utf8_lossy(&conflict_resp.body)
+        );
+
+        // Assign -> Running -> Pause(cp-1) -> Fork with omitted `child_sandbox` also auto-generates & replays!
+        let assign_body = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "sandbox": generated_id,
+            "node_id": "node-auto",
+            "expected_revision": j1["sandbox"]["revision"],
+            "idempotency_key": "assign-auto-1"
+        }))
+        .expect("json");
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", Some(&acme_tok), &assign_body)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+        let start_cmd: serde_json::Value = serde_json::from_slice(&assign_resp.body).expect("cmd");
+
+        let run_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": generated_id,
+            "event": {
+                "operation_id": start_cmd["operation_id"],
+                "sandbox": generated_id,
+                "generation": start_cmd["generation"],
+                "fence_token": start_cmd["fence_token"],
+                "observed": "Running"
+            }
+        }))
+        .expect("json");
+        let run_resp = server
+            .dispatch_async("POST", "/v1/event", admin_auth, &run_ev)
+            .await;
+        assert_eq!(run_resp.status, 200);
+        let run_rec: serde_json::Value = serde_json::from_slice(&run_resp.body).expect("rec");
+
+        let pause_body = serde_json::to_vec(&serde_json::json!({
+            "op": "pause",
+            "sandbox": generated_id,
+            "expected_revision": run_rec["revision"],
+            "idempotency_key": "pause-auto-1",
+            "checkpoint_id": "cp-auto-1"
+        }))
+        .expect("json");
+        let pause_resp = server
+            .dispatch_async("POST", "/v1/command", Some(&acme_tok), &pause_body)
+            .await;
+        assert_eq!(pause_resp.status, 200);
+        let pause_op: serde_json::Value = serde_json::from_slice(&pause_resp.body).expect("op");
+
+        let paused_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": generated_id,
+            "event": {
+                "operation_id": pause_op["operation_id"],
+                "sandbox": generated_id,
+                "generation": pause_op["sandbox"]["runtime_generation"],
+                "fence_token": pause_op["sandbox"]["fence_token"],
+                "observed": "Paused",
+                "checkpoint": { "source_sandbox": generated_id, "checkpoint_id": "cp-auto-1" }
+            }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", admin_auth, &paused_ev)
+                .await
+                .status,
+            200
+        );
+
+        let fork_body = serde_json::to_vec(&serde_json::json!({
+            "op": "fork",
+            "source_sandbox": generated_id,
+            "idempotency_key": "fork-auto-idem-1",
+            "now_unix_ms": 1_000_010
+        }))
+        .expect("json");
+        let f1 = server
+            .dispatch_async("POST", "/v1/command", Some(&acme_tok), &fork_body)
+            .await;
+        assert_eq!(f1.status, 200);
+        let fj1: serde_json::Value = serde_json::from_slice(&f1.body).expect("fork1");
+        let child_id = fj1["sandbox"]["sandbox"].as_str().expect("child id");
+        assert!(child_id.starts_with("sb-"));
+        assert_eq!(child_id.len(), 27);
+        assert_ne!(child_id, generated_id);
+        assert_eq!(fj1["replayed"], false);
+
+        let f2 = server
+            .dispatch_async("POST", "/v1/command", Some(&acme_tok), &fork_body)
+            .await;
+        assert_eq!(f2.status, 200);
+        let fj2: serde_json::Value = serde_json::from_slice(&f2.body).expect("fork2");
+        assert_eq!(fj2["replayed"], true);
+        assert_eq!(fj2["sandbox"]["sandbox"], child_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn separated_sqlite_audit_store_isolates_audit_and_metering_from_control_plane_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-audit-store-iso-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let control_db = dir.join("control.db");
+        let audit_db = dir.join("audit.db");
+        let audit_store =
+            std::sync::Arc::new(crate::SqliteAuditStore::open(&audit_db).expect("audit sqlite"));
+
+        let server = ControlServer::open_local_sqlite(&control_db)
+            .expect("control sqlite")
+            .with_audit_store(audit_store);
+
+        // /v1/version reports audit-sqlite and /readyz checks both planes.
+        let ver: serde_json::Value = serde_json::from_slice(
+            &server
+                .dispatch_async("GET", "/v1/version", None, b"")
+                .await
+                .body,
+        )
+        .expect("version");
+        assert_eq!(ver["audit_store"], "audit-sqlite");
+        assert_eq!(ver["audit_store_enabled"], true);
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/readyz", None, b"")
+                .await
+                .status,
+            200
+        );
+
+        // Run a full sandbox lifecycle + telemetry + custom POST /v1/audit.
+        let hb = serde_json::to_vec(&serde_json::json!({
+            "op": "heartbeat",
+            "node_id": "node-audit",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": 10_000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &hb)
+                .await
+                .status,
+            200
+        );
+
+        let create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 512,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "audit-iso-create",
+            "now_unix_ms": 10_001
+        }))
+        .expect("json");
+        let create_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create)
+            .await;
+        assert_eq!(create_resp.status, 200);
+        let created: serde_json::Value = serde_json::from_slice(&create_resp.body).expect("json");
+        let sb_id = created["sandbox"]["sandbox"].as_str().expect("sb_id");
+
+        let assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": sb_id,
+            "node_id": "node-audit",
+            "expected_revision": created["sandbox"]["revision"],
+            "idempotency_key": "audit-iso-assign"
+        }))
+        .expect("json");
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+        let cmd: serde_json::Value = serde_json::from_slice(&assign_resp.body).expect("cmd");
+
+        let run_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": sb_id,
+            "proxy_egress_bytes": 8192,
+            "paused_storage_bytes": 65536,
+            "event": {
+                "operation_id": cmd["operation_id"],
+                "sandbox": sb_id,
+                "generation": cmd["generation"],
+                "fence_token": cmd["fence_token"],
+                "observed": "Running"
+            }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &run_ev)
+                .await
+                .status,
+            200
+        );
+
+        let custom_audit = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "sandbox": sb_id,
+            "action": "custom.audit.check",
+            "actor": "tester",
+            "at_unix_ms": 5_000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/audit", None, &custom_audit)
+                .await
+                .status,
+            200
+        );
+
+        // Physical isolation check: control-plane DB has ZERO audit events!
+        let control_state = server.repo.load_state().await.expect("control state");
+        assert_eq!(
+            control_state.audit_events.len(),
+            0,
+            "expected control-plane store to contain zero audit events when isolated"
+        );
+        assert!(audit_db.exists());
+
+        // GET /v1/audit returns lifecycle, metering transition, telemetry, and custom events from audit.db.
+        let audit_resp = server
+            .dispatch_async("GET", "/v1/audit?tenant=acme", None, b"")
+            .await;
+        assert_eq!(audit_resp.status, 200);
+        let audit_json: serde_json::Value = serde_json::from_slice(&audit_resp.body).expect("json");
+        let events = audit_json["events"].as_array().expect("events");
+        assert!(
+            events.len() >= 5,
+            "expected lifecycle + transition + telemetry + custom events, got {}",
+            events.len()
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["action"] == crate::METERING_TELEMETRY_ACTION)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["action"] == crate::METERING_STATE_TRANSITION_ACTION)
+        );
+        assert!(events.iter().any(|e| e["action"] == "custom.audit.check"));
+
+        // GET /v1/metering/usage hydrates seamlessly from isolated audit.db.
+        let query_to = super::unix_now_ms().saturating_add(60_000);
+        let meter_resp = server
+            .dispatch_async(
+                "GET",
+                &format!("/v1/metering/usage?tenant=acme&from_unix_ms=0&to_unix_ms={query_to}"),
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(meter_resp.status, 200);
+        let meter_json: serde_json::Value = serde_json::from_slice(&meter_resp.body).expect("json");
+        assert_eq!(meter_json["total_proxy_egress_bytes"], 8192);
+        assert_eq!(meter_json["total_paused_storage_bytes"], 65536);
+
+        // POST /v1/maintenance/prune prunes aged events from the external audit.db.
+        let prune_body = serde_json::to_vec(&serde_json::json!({
+            "audit_before_unix_ms": 9_000,
+            "max_rows": 100
+        }))
+        .expect("json");
+        let prune_resp = server
+            .dispatch_async("POST", "/v1/maintenance/prune", None, &prune_body)
+            .await;
+        assert_eq!(prune_resp.status, 200);
+        let prune_json: serde_json::Value = serde_json::from_slice(&prune_resp.body).expect("json");
+        assert_eq!(prune_json["audit_events_deleted"], 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disabled_audit_store_keeps_control_plane_clean_and_returns_501_for_audit_routes() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-audit-store-dis-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let server = ControlServer::open_local_sqlite(dir.join("control.db"))
+            .expect("control sqlite")
+            .with_audit_store(std::sync::Arc::new(crate::DisabledAuditStore));
+
+        let ver: serde_json::Value = serde_json::from_slice(
+            &server
+                .dispatch_async("GET", "/v1/version", None, b"")
+                .await
+                .body,
+        )
+        .expect("version");
+        assert_eq!(ver["audit_store"], "disabled");
+        assert_eq!(ver["audit_store_enabled"], false);
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/readyz", None, b"")
+                .await
+                .status,
+            200
+        );
+
+        // Explicit /v1/audit endpoints return 501 Not Implemented.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/audit", None, b"")
+                .await
+                .status,
+            501
+        );
+        let post_audit = serde_json::to_vec(&serde_json::json!({
+            "sandbox": "sb-1",
+            "action": "test",
+            "actor": "tester",
+            "at_unix_ms": 1_000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/audit", None, &post_audit)
+                .await
+                .status,
+            501
+        );
+
+        // Control-plane sandbox lifecycle still works cleanly with ZERO audit rows stored.
+        let create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "dis-audit-create-1",
+            "now_unix_ms": 1_000
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &create)
+                .await
+                .status,
+            200
+        );
+        let state = server.repo.load_state().await.expect("state");
+        assert_eq!(state.sandboxes.len(), 1);
+        assert_eq!(state.audit_events.len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

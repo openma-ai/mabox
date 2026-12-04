@@ -722,6 +722,14 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("invalid --auto-exit-idle-secs: {e}"))?;
                 opts.auto_exit_idle_secs = (secs > 0).then_some(secs);
             }
+            "--console-dir" => {
+                let raw = take_value(args, &mut i, "--console-dir")?;
+                opts.console_dir = Some(PathBuf::from(raw));
+            }
+            "--no-console" => {
+                opts.console_dir = None;
+                i += 1;
+            }
             other => return Err(format!("unknown option for `mabox dev`: {other}")),
         }
     }

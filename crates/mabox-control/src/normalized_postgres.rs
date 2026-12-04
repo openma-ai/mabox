@@ -264,6 +264,7 @@ struct NormalizedBackend {
     pool: OnceLock<Pool>,
     runtime: OnceLock<tokio::runtime::Runtime>,
     schema_ready: AtomicBool,
+    external_audit_sink: papaya::HashMap<u8, Arc<dyn crate::AuditStore>>,
 }
 
 /// Lock-free normalized relational `PostgreSQL` control-plane store.
@@ -307,6 +308,7 @@ impl NormalizedPostgresStore {
                 pool: OnceLock::new(),
                 runtime: OnceLock::new(),
                 schema_ready: AtomicBool::new(false),
+                external_audit_sink: papaya::HashMap::new(),
             }),
         }
     }
@@ -321,6 +323,49 @@ impl NormalizedPostgresStore {
     #[must_use]
     pub fn max_connections(&self) -> usize {
         self.inner.max_connections
+    }
+
+    /// Attaches (or clears) an external [`crate::AuditStore`] sink so the
+    /// control-plane PostgreSQL database stops accumulating audit rows.
+    pub fn set_audit_sink(&self, sink: Option<Arc<dyn crate::AuditStore>>) {
+        let guard = self.inner.external_audit_sink.pin();
+        if let Some(sink) = sink.filter(|s| s.is_external()) {
+            guard.insert(0, sink);
+        } else {
+            guard.remove(&0);
+        }
+    }
+
+    fn external_audit_sink(&self) -> Option<Arc<dyn crate::AuditStore>> {
+        self.inner.external_audit_sink.pin().get(&0).cloned()
+    }
+
+    /// Resolves the sandbox ID already bound to `(tenant, idempotency_key)`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when PostgreSQL cannot be queried.
+    pub async fn lookup_idempotency_sandbox_async(
+        &self,
+        tenant: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT op.sandbox_id \
+                 FROM mabox_idempotency_keys k \
+                 JOIN mabox_operations op ON op.operation_id = k.operation_id \
+                 WHERE k.tenant_id = $1 AND k.idempotency_key = $2",
+            )
+            .await
+            .map_err(backend_err)?;
+        let row = client
+            .query_opt(&stmt, &[&tenant, &idempotency_key])
+            .await
+            .map_err(backend_err)?;
+        row.map(|r| r.try_get::<_, String>(0).map_err(backend_err))
+            .transpose()
     }
 
     fn build_pool(&self) -> Result<&Pool, StoreError> {
@@ -860,6 +905,19 @@ impl NormalizedPostgresStore {
         operation_id: Option<&str>,
         details: &Value,
     ) -> Result<AuditEvent, ControlError> {
+        if let Some(sink) = self.external_audit_sink() {
+            return sink
+                .record_audit(
+                    tenant,
+                    sandbox,
+                    action,
+                    actor,
+                    at_unix_ms,
+                    operation_id,
+                    details,
+                )
+                .await;
+        }
         let client = self.get_client().await?;
         normalized_ops::op_record_audit(
             &client,
@@ -900,7 +958,8 @@ impl NormalizedPostgresStore {
             policy
         };
         let client = self.get_client().await?;
-        normalized_ops::op_create_with_policy(&client, request, policy).await
+        let ext = self.external_audit_sink();
+        normalized_ops::op_create_with_policy(&client, request, policy, ext.as_deref()).await
     }
 
     /// Async lock-free `heartbeat`.
@@ -960,7 +1019,16 @@ impl NormalizedPostgresStore {
             ));
         }
         let client = self.get_client().await?;
-        normalized_ops::op_exec(&client, key, expected_revision, idempotency_key, request).await
+        let ext = self.external_audit_sink();
+        normalized_ops::op_exec(
+            &client,
+            key,
+            expected_revision,
+            idempotency_key,
+            request,
+            ext.as_deref(),
+        )
+        .await
     }
 
     /// Async lock-free `apply_node_exec_result`.
@@ -974,7 +1042,8 @@ impl NormalizedPostgresStore {
         result: &NodeExecResult,
     ) -> Result<ExecRecord, ControlError> {
         let client = self.get_client().await?;
-        normalized_ops::op_apply_node_exec_result(&client, key, result).await
+        let ext = self.external_audit_sink();
+        normalized_ops::op_apply_node_exec_result(&client, key, result, ext.as_deref()).await
     }
 
     /// Async lock-free `reconcile_node_restart`.
@@ -998,7 +1067,9 @@ impl NormalizedPostgresStore {
         at_unix_ms: u64,
     ) -> Result<u64, ControlError> {
         let client = self.get_client().await?;
-        normalized_ops::op_reconcile_node_restart_at(&client, node, at_unix_ms).await
+        let ext = self.external_audit_sink();
+        normalized_ops::op_reconcile_node_restart_at(&client, node, at_unix_ms, ext.as_deref())
+            .await
     }
 
     /// Async lock-free Track A selective reattach reconciliation (ADR-012).
@@ -1013,7 +1084,15 @@ impl NormalizedPostgresStore {
         at_unix_ms: u64,
     ) -> Result<crate::ReattachReconciliationReport, ControlError> {
         let client = self.get_client().await?;
-        normalized_ops::op_reconcile_node_reattach_at(&client, node, reattached, at_unix_ms).await
+        let ext = self.external_audit_sink();
+        normalized_ops::op_reconcile_node_reattach_at(
+            &client,
+            node,
+            reattached,
+            at_unix_ms,
+            ext.as_deref(),
+        )
+        .await
     }
 
     /// Async lock-free selective restart reconciliation preserving reattached sandboxes.
@@ -1042,11 +1121,13 @@ impl NormalizedPostgresStore {
         at_unix_ms: u64,
     ) -> Result<NodeRestartReconcileReport, ControlError> {
         let client = self.get_client().await?;
+        let ext = self.external_audit_sink();
         normalized_ops::op_reconcile_node_restart_preserving_at(
             &client,
             node,
             preserved_sandboxes,
             at_unix_ms,
+            ext.as_deref(),
         )
         .await
     }
@@ -1237,6 +1318,7 @@ impl NormalizedPostgresStore {
         idempotency_key: &IdempotencyKey,
     ) -> Result<NodeCommand, ControlError> {
         let client = self.get_client().await?;
+        let ext = self.external_audit_sink();
         normalized_ops::op_assign_node(
             &client,
             key,
@@ -1244,6 +1326,7 @@ impl NormalizedPostgresStore {
             expected_revision,
             idempotency_key,
             false,
+            ext.as_deref(),
         )
         .await
     }
@@ -1309,6 +1392,7 @@ impl NormalizedPostgresStore {
             .await?;
             checkpoint_id.map(|_| resolved)
         };
+        let ext = self.external_audit_sink();
         normalized_ops::op_assign_node_with_checkpoint(
             &client,
             key,
@@ -1317,6 +1401,7 @@ impl NormalizedPostgresStore {
             idempotency_key,
             true,
             override_cp.as_ref(),
+            ext.as_deref(),
         )
         .await
     }
@@ -1347,7 +1432,9 @@ impl NormalizedPostgresStore {
         at_unix_ms: u64,
     ) -> Result<SandboxRecord, ControlError> {
         let client = self.get_client().await?;
-        normalized_ops::op_apply_node_event_at(&client, key, event, at_unix_ms).await
+        let ext = self.external_audit_sink();
+        normalized_ops::op_apply_node_event_at(&client, key, event, at_unix_ms, ext.as_deref())
+            .await
     }
 
     /// Async lock-free `execute_defrag_step`: advances pending fenced defragmentation
@@ -2396,6 +2483,7 @@ impl NormalizedPostgresStore {
         command_kind: &NodeCommandKind,
     ) -> Result<OperationRef, ControlError> {
         let client = self.get_client().await?;
+        let ext = self.external_audit_sink();
         normalized_ops::op_request_node_command(
             &client,
             key,
@@ -2404,6 +2492,7 @@ impl NormalizedPostgresStore {
             kind,
             desired,
             command_kind,
+            ext.as_deref(),
         )
         .await
     }
@@ -2488,6 +2577,7 @@ impl NormalizedPostgresStore {
         checkpoint_id: Option<&str>,
     ) -> Result<OperationRef, ControlError> {
         let client = self.get_client().await?;
+        let ext = self.external_audit_sink();
         normalized_ops::op_fork_from_checkpoint(
             &client,
             source,
@@ -2496,6 +2586,7 @@ impl NormalizedPostgresStore {
             now_unix_ms,
             policy_override,
             checkpoint_id,
+            ext.as_deref(),
         )
         .await
     }
@@ -3795,31 +3886,44 @@ impl NormalizedPostgresStore {
                 record.key_id
             )));
         }
-        let audit_stmt = client
-            .prepare_cached(
-                "INSERT INTO mabox_audit_events \
-                 (order_seq, event_id, at_unix_ms, tenant_id, sandbox_id, action, actor, operation_id, details) \
-                 VALUES (nextval('mabox_order_seq'), 'audit-' || nextval('mabox_control_seq'), $1, $2, $3, 'api_key.created', 'control-plane', NULL, $4)",
-            )
-            .await
-            .map_err(backend_err)?;
         let details = json!({
             "key_id": record.key_id,
             "role": record.role.as_str(),
             "tenant": record.tenant,
         });
-        client
-            .execute(
-                &audit_stmt,
-                &[
-                    &created_i64,
-                    &record.tenant,
-                    &record.key_id,
-                    &Json(&details),
-                ],
-            )
-            .await
-            .map_err(backend_err)?;
+        if let Some(sink) = self.external_audit_sink() {
+            sink.emit_background(AuditEvent {
+                event_id: String::new(),
+                at_unix_ms: record.created_unix_ms,
+                tenant: record.tenant.clone(),
+                sandbox: record.key_id.clone(),
+                action: "api_key.created".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details,
+            });
+        } else {
+            let audit_stmt = client
+                .prepare_cached(
+                    "INSERT INTO mabox_audit_events \
+                     (order_seq, event_id, at_unix_ms, tenant_id, sandbox_id, action, actor, operation_id, details) \
+                     VALUES (nextval('mabox_order_seq'), 'audit-' || nextval('mabox_control_seq'), $1, $2, $3, 'api_key.created', 'control-plane', NULL, $4)",
+                )
+                .await
+                .map_err(backend_err)?;
+            client
+                .execute(
+                    &audit_stmt,
+                    &[
+                        &created_i64,
+                        &record.tenant,
+                        &record.key_id,
+                        &Json(&details),
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+        }
         Ok(record.clone())
     }
 
@@ -3911,26 +4015,39 @@ impl NormalizedPostgresStore {
         let mut removed = payload.0;
         removed.revoked = true;
         let now_i64 = u64_to_i64(now_unix_ms, "api_key.revoked_at")?;
-        let audit_stmt = client
-            .prepare_cached(
-                "INSERT INTO mabox_audit_events \
-                 (order_seq, event_id, at_unix_ms, tenant_id, sandbox_id, action, actor, operation_id, details) \
-                 VALUES (nextval('mabox_order_seq'), 'audit-' || nextval('mabox_control_seq'), $1, $2, $3, 'api_key.revoked', 'control-plane', NULL, $4)",
-            )
-            .await
-            .map_err(backend_err)?;
         let details = json!({
             "key_id": removed.key_id,
             "role": removed.role.as_str(),
             "tenant": removed.tenant,
         });
-        client
-            .execute(
-                &audit_stmt,
-                &[&now_i64, &removed.tenant, &removed.key_id, &Json(&details)],
-            )
-            .await
-            .map_err(backend_err)?;
+        if let Some(sink) = self.external_audit_sink() {
+            sink.emit_background(AuditEvent {
+                event_id: String::new(),
+                at_unix_ms: now_unix_ms,
+                tenant: removed.tenant.clone(),
+                sandbox: removed.key_id.clone(),
+                action: "api_key.revoked".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: None,
+                details,
+            });
+        } else {
+            let audit_stmt = client
+                .prepare_cached(
+                    "INSERT INTO mabox_audit_events \
+                     (order_seq, event_id, at_unix_ms, tenant_id, sandbox_id, action, actor, operation_id, details) \
+                     VALUES (nextval('mabox_order_seq'), 'audit-' || nextval('mabox_control_seq'), $1, $2, $3, 'api_key.revoked', 'control-plane', NULL, $4)",
+                )
+                .await
+                .map_err(backend_err)?;
+            client
+                .execute(
+                    &audit_stmt,
+                    &[&now_i64, &removed.tenant, &removed.key_id, &Json(&details)],
+                )
+                .await
+                .map_err(backend_err)?;
+        }
         Ok(Some(removed))
     }
 
@@ -4099,11 +4216,13 @@ impl NormalizedPostgresStore {
                 }
             } else {
                 let client = self.get_client().await?;
+                let ext = self.external_audit_sink();
                 if let Some(op) = normalized_ops::op_expire_unassigned_sandbox(
                     &client,
                     &sandbox.key,
                     sandbox.revision,
                     &idempotency_key,
+                    ext.as_deref(),
                 )
                 .await?
                 {

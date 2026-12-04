@@ -19,6 +19,7 @@ use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+pub mod audit_store;
 pub mod auth;
 pub mod autoscaler;
 pub mod checkpoints;
@@ -36,8 +37,13 @@ pub mod releases;
 pub mod repository;
 mod sqlite_store;
 pub mod templates;
+pub mod tenant_store;
 pub mod tls;
 pub mod volumes;
+pub use audit_store::{
+    AuditStore, AuditStoreMode, ControlRepoAuditAdapter, DisabledAuditStore, PostgresAuditStore,
+    SqliteAuditStore,
+};
 pub use auth::{
     API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuthError, AuthPrincipal,
     BootstrapApiKeySpec, CreatedApiKey, JwtClaims, JwtConfig, Role, authorize_route,
@@ -82,6 +88,10 @@ pub use templates::{
     NodeTemplateBuildDispatch, TemplateBuildEvent, TemplateBuildStep, TemplateOciMetadata,
     TemplateRecord, TemplateSpec, TemplateStatus, apply_template_build_event, validate_template_id,
 };
+pub use tenant_store::{
+    ControlRepoTenantAdapter, DisabledTenantStore, PostgresTenantStore, SqliteTenantStore,
+    TenantStore, TenantStoreMode,
+};
 pub use tls::{
     PeerTlsIdentity, TlsClientOptions, TlsServerOptions, build_rustls_client_config,
     build_rustls_server_config, extract_peer_identity, install_rustls_crypto_provider,
@@ -105,6 +115,28 @@ fn unix_now_ms() -> u64 {
         .map_or(0, |duration| {
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+/// Generates a globally unique, cryptographically unpredictable, DNS-label-safe
+/// sandbox identifier (`sb-<24 lowercase hex chars>`, 96 bits of OS CSPRNG entropy).
+///
+/// Using server-generated unpredictable IDs prevents cross-tenant name collisions
+/// and existence-probing side channels across shared clusters and preview URLs.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] if the OS CSPRNG fails.
+pub fn generate_sandbox_id() -> Result<String, ControlError> {
+    let mut bytes = [0_u8; 12];
+    openssl::rand::rand_bytes(&mut bytes)
+        .map_err(|err| ControlError::InvalidSpec(format!("CSPRNG failed: {err}")))?;
+    let mut out = String::with_capacity(3 + bytes.len() * 2);
+    out.push_str("sb-");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
 }
 
 /// Tenant-scoped sandbox identity.
@@ -377,6 +409,9 @@ pub struct SecretBinding {
     pub allowed_hosts: Vec<String>,
     pub secret_ref: String,
 }
+
+/// Default tenant namespace when single-tenant callers omit `tenant`.
+pub const DEFAULT_TENANT: &str = "default";
 
 /// Default worker pool identifier when no explicit cloud/region pool is specified.
 pub const DEFAULT_POOL_ID: &str = "default";
@@ -5778,13 +5813,24 @@ impl From<StoreError> for ControlError {
 #[derive(Debug)]
 pub struct ControlPlane<S> {
     store: S,
+    audit_sink: Option<std::sync::Arc<dyn AuditStore>>,
 }
 
 impl<S: ControlStore> ControlPlane<S> {
     /// Creates a control plane over a durable metadata store.
     #[must_use]
     pub fn new(store: S) -> Self {
-        Self { store }
+        Self {
+            store,
+            audit_sink: None,
+        }
+    }
+
+    /// Attaches (or clears) an external [`AuditStore`] sink. When an external
+    /// sink is attached, newly generated audit events are routed out of the
+    /// control-plane store into the sink after commit.
+    pub fn set_audit_sink(&mut self, sink: Option<std::sync::Arc<dyn AuditStore>>) {
+        self.audit_sink = sink.filter(|s| s.is_external());
     }
 
     /// Returns a copy of the underlying state for inspection or recovery.
@@ -9683,21 +9729,44 @@ impl<S: ControlStore> ControlPlane<S> {
         &mut self,
         mutation: impl FnOnce(&mut ControlState) -> Result<T, ControlError>,
     ) -> Result<T, ControlError> {
+        let external_sink = self.audit_sink.clone();
         if let Some(state) = self.store.state_mut() {
             if state.version == 0 {
                 state.version = STATE_VERSION;
             }
+            let prev_audit_len = state.audit_events.len();
             let result = mutation(state)?;
+            let emitted = if external_sink.is_some() && state.audit_events.len() > prev_audit_len {
+                state.audit_events.drain(prev_audit_len..).collect()
+            } else {
+                Vec::new()
+            };
             state.version = STATE_VERSION;
             state.store_revision = state.store_revision.saturating_add(1);
+            if let Some(sink) = external_sink {
+                for event in emitted {
+                    sink.emit_background(event);
+                }
+            }
             return Ok(result);
         }
         let before = self.store.load()?.normalized();
+        let prev_audit_len = before.audit_events.len();
         let mut state = before.clone();
         let result = mutation(&mut state)?;
+        let emitted = if external_sink.is_some() && state.audit_events.len() > prev_audit_len {
+            state.audit_events.drain(prev_audit_len..).collect()
+        } else {
+            Vec::new()
+        };
         state.version = STATE_VERSION;
         state.store_revision = state.store_revision.saturating_add(1);
         self.store.commit(&before, &state)?;
+        if let Some(sink) = external_sink {
+            for event in emitted {
+                sink.emit_background(event);
+            }
+        }
         Ok(result)
     }
 }

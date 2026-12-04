@@ -31,7 +31,9 @@ def markdown_files() -> list[Path]:
     return sorted(
         path
         for path in ROOT.rglob("*.md")
-        if ".git" not in path.parts and "target" not in path.parts
+        if ".git" not in path.parts
+        and "target" not in path.parts
+        and "node_modules" not in path.parts
     )
 
 

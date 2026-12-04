@@ -5,3 +5,7 @@
 
 # Local Firecracker state and checkpoints
 .mabox/
+
+# Web console build output and dependencies
+console/node_modules/
+console/dist/

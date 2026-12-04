@@ -17,8 +17,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 zstd = "0.13"
-s3 = { package = "rust-s3", version = "0.38", default-features = false, features = ["sync-rustls-tls", "http-credentials"] }
-tokio = { version = "1", features = ["rt", "sync", "time"] }
+s3 = { package = "rust-s3", version = "0.38", default-features = false, features = ["tokio-rustls-tls", "http-credentials"] }
+tokio = { version = "1", features = ["fs", "io-util", "rt", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }

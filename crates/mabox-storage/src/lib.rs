@@ -75,6 +75,8 @@ const VERIFIED_CACHE_MIN_BYTES: u64 = 64 * 1024;
 const MAX_REMOTE_IO_WORKERS: usize = 8;
 const DEFAULT_GCS_CONCURRENT_DOWNLOADS: usize = 4;
 const GCS_PARALLEL_DOWNLOAD_STRIPE_BYTES: u64 = 8 * 1024 * 1024;
+const DEFAULT_S3_CONCURRENT_DOWNLOADS: usize = 4;
+const S3_PARALLEL_DOWNLOAD_STRIPE_BYTES: u64 = 8 * 1024 * 1024;
 const CHUNK_UNFETCHED: u8 = 0;
 const CHUNK_IN_FLIGHT: u8 = 1;
 const CHUNK_READY: u8 = 2;
@@ -2234,15 +2236,90 @@ impl ObjectStore for FilesystemObjectStore {
 
 /// S3-compatible remote object store used by cloud workers.
 ///
-/// The adapter uses the synchronous rust-s3 client so the node lifecycle
-/// remains synchronous and can be used by Firecracker runtimes without an
-/// embedded async executor. OSS, `MinIO`, and other S3-compatible services are
-/// supported through the custom endpoint and path-style requests. Large blobs
-/// use bounded concurrent multipart uploads while small objects retain the
-/// regular streaming PUT path.
+/// The synchronous [`ObjectStore`] contract is kept for the Firecracker
+/// lifecycle by reusing one shared Tokio runtime and one pooled async `reqwest`
+/// HTTP client (inside `rust-s3`) across the lifetime of this store and its
+/// clones. AWS S3, AWS S3 Express One Zone (virtual-hosted style), OSS,
+/// `MinIO`, and other S3-compatible services are supported. Small conditional
+/// writes use `If-None-Match: *` directly without a prior `HEAD` probe, large
+/// blobs use bounded concurrent multipart uploads, and large immutable blobs
+/// use bounded concurrent striped range downloads.
 #[derive(Clone, Debug)]
 pub struct S3ObjectStore {
-    bucket: Box<s3::Bucket>,
+    bucket: Arc<s3::Bucket>,
+    runtime: Arc<Runtime>,
+    concurrent_downloads: usize,
+}
+
+struct S3ChannelAsyncReader {
+    receiver: tokio::sync::mpsc::Receiver<io::Result<bytes::Bytes>>,
+    pending: bytes::Bytes,
+}
+
+impl tokio::io::AsyncRead for S3ChannelAsyncReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        loop {
+            if !self.pending.is_empty() {
+                let to_copy = self.pending.len().min(buf.remaining());
+                buf.put_slice(&self.pending.split_to(to_copy));
+                return std::task::Poll::Ready(Ok(()));
+            }
+            match self.receiver.poll_recv(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(None) => return std::task::Poll::Ready(Ok(())),
+                std::task::Poll::Ready(Some(Err(error))) => {
+                    return std::task::Poll::Ready(Err(error));
+                }
+                std::task::Poll::Ready(Some(Ok(chunk))) => {
+                    self.pending = chunk;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct PwriteAsyncWriter {
+    file: Arc<File>,
+    offset: u64,
+    written: u64,
+}
+
+#[cfg(unix)]
+impl tokio::io::AsyncWrite for PwriteAsyncWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.file.write_all_at(buf, self.offset) {
+            Ok(()) => {
+                let len = buf.len() as u64;
+                self.offset = self.offset.saturating_add(len);
+                self.written = self.written.saturating_add(len);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            Err(error) => std::task::Poll::Ready(Err(error)),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 impl S3ObjectStore {
@@ -2257,10 +2334,15 @@ impl S3ObjectStore {
     /// exposes one of those AWS-compatible sources. GCP Workload Identity
     /// does not by itself produce S3 credentials for this adapter.
     ///
+    /// Endpoints whose host contains `s3express-` (AWS S3 Express One Zone
+    /// directory buckets) use virtual-hosted-style addressing; all other
+    /// endpoints use path-style addressing for compatibility with `MinIO`,
+    /// `S3Mock`, custom endpoints, and regional AWS S3 endpoints.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the endpoint, bucket, credentials, or region is
-    /// invalid.
+    /// Returns an error when the endpoint, bucket, credentials, region, or
+    /// Tokio runtime cannot be initialized.
     pub fn new(
         endpoint: &str,
         bucket: &str,
@@ -2275,6 +2357,7 @@ impl S3ObjectStore {
             ));
         }
         let endpoint = endpoint.trim_end_matches('/').to_owned();
+        let use_path_style = !Self::is_s3_express_endpoint(&endpoint);
         let region = s3::Region::Custom {
             region: region.to_owned(),
             endpoint,
@@ -2295,10 +2378,60 @@ impl S3ObjectStore {
             }
         }
         .map_err(|error| StorageError::Backend(error.to_string()))?;
+        let runtime =
+            Arc::new(Runtime::new().map_err(|error| StorageError::Backend(error.to_string()))?);
         let bucket = s3::Bucket::new(bucket, region, credentials)
-            .map_err(|error| StorageError::Backend(error.to_string()))?
-            .with_path_style();
-        Ok(Self { bucket })
+            .map_err(|error| StorageError::Backend(error.to_string()))?;
+        let bucket = if use_path_style {
+            bucket.with_path_style()
+        } else {
+            bucket
+        };
+        Ok(Self {
+            bucket: Arc::new(*bucket),
+            runtime,
+            concurrent_downloads: DEFAULT_S3_CONCURRENT_DOWNLOADS,
+        })
+    }
+
+    /// Configures maximum concurrent striped range downloads used by [`ObjectStore::get`]
+    /// for large immutable blobs. Values below 1 are clamped to 1.
+    #[must_use]
+    pub fn with_concurrent_downloads(mut self, concurrent_downloads: usize) -> Self {
+        self.concurrent_downloads = concurrent_downloads.max(1);
+        self
+    }
+
+    /// Returns the configured maximum concurrent download stripes for large blobs.
+    #[must_use]
+    pub fn concurrent_downloads(&self) -> usize {
+        self.concurrent_downloads
+    }
+
+    fn endpoint_host(endpoint: &str) -> &str {
+        let without_scheme = endpoint
+            .split_once("://")
+            .map_or(endpoint, |(_, rest)| rest);
+        let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, rest)| rest);
+        if host_port.starts_with('[') {
+            host_port
+                .split_once(']')
+                .map_or(host_port, |(ipv6, _)| ipv6)
+                .trim_start_matches('[')
+        } else {
+            host_port
+                .split_once(':')
+                .map_or(host_port, |(host, _)| host)
+        }
+    }
+
+    fn is_s3_express_endpoint(endpoint: &str) -> bool {
+        Self::endpoint_host(endpoint)
+            .to_ascii_lowercase()
+            .contains("s3express-")
     }
 
     fn check_status(status: u16, operation: &str) -> Result<(), StorageError> {
@@ -2311,90 +2444,276 @@ impl S3ObjectStore {
         }
     }
 
-    fn put_multipart(&self, key: &str, source: &Path) -> Result<(), StorageError> {
-        let message = self
-            .bucket
-            .initiate_multipart_upload(key, "application/octet-stream")
-            .map_err(|error| StorageError::Backend(error.to_string()))?;
-        let upload_path = message.key;
-        let upload_id = message.upload_id;
-        let result = (|| {
-            let mut file = File::open(source).map_err(StorageError::Io)?;
-            let mut next_part = 1_u32;
-            let mut uploaded_parts = Vec::new();
-            loop {
-                let mut batch = Vec::with_capacity(Self::MULTIPART_CONCURRENCY);
-                for _ in 0..Self::MULTIPART_CONCURRENCY {
-                    let mut chunk = vec![0_u8; s3::bucket::CHUNK_SIZE];
-                    let read = file.read(&mut chunk).map_err(StorageError::Io)?;
-                    if read == 0 {
+    fn is_not_found_error(error: &s3::error::S3Error) -> bool {
+        matches!(error, s3::error::S3Error::HttpFailWithBody(404, _))
+    }
+
+    fn is_precondition_failed_error(error: &s3::error::S3Error) -> bool {
+        match error {
+            s3::error::S3Error::HttpFailWithBody(412, _) => true,
+            s3::error::S3Error::HttpFailWithBody(_, body) => {
+                body.contains("<Code>PreconditionFailed</Code>")
+            }
+            _ => false,
+        }
+    }
+
+    async fn read_multipart_chunk(file: &mut tokio::fs::File) -> Result<Vec<u8>, StorageError> {
+        use tokio::io::AsyncReadExt;
+
+        let mut chunk = Vec::with_capacity(s3::bucket::CHUNK_SIZE);
+        let mut limited = file.take(s3::bucket::CHUNK_SIZE as u64);
+        limited
+            .read_to_end(&mut chunk)
+            .await
+            .map_err(StorageError::Io)?;
+        Ok(chunk)
+    }
+
+    fn put_multipart(
+        &self,
+        key: &str,
+        source: &Path,
+        conditional: bool,
+    ) -> Result<bool, StorageError> {
+        let bucket = Arc::clone(&self.bucket);
+        let key = key.to_owned();
+        let source = source.to_owned();
+        self.runtime.block_on(async move {
+            let message = bucket
+                .initiate_multipart_upload(&key, "application/octet-stream")
+                .await
+                .map_err(|error| StorageError::Backend(error.to_string()))?;
+            let upload_path = message.key;
+            let upload_id = message.upload_id;
+            let result: Result<bool, StorageError> = async {
+                let mut file = tokio::fs::File::open(&source)
+                    .await
+                    .map_err(StorageError::Io)?;
+                let mut next_part = 1_u32;
+                let mut uploaded_parts = Vec::new();
+                let mut in_flight = tokio::task::JoinSet::new();
+                loop {
+                    while in_flight.len() >= Self::MULTIPART_CONCURRENCY {
+                        if let Some(joined) = in_flight.join_next().await {
+                            let part = joined.map_err(|error| {
+                                StorageError::Backend(format!(
+                                    "S3 multipart upload task failed: {error}"
+                                ))
+                            })??;
+                            uploaded_parts.push(part);
+                        }
+                    }
+                    let chunk = Self::read_multipart_chunk(&mut file).await?;
+                    if chunk.is_empty() {
                         break;
                     }
-                    chunk.truncate(read);
-                    batch.push((next_part, chunk));
-                    next_part = next_part.saturating_add(1);
-                }
-                if batch.is_empty() {
-                    break;
-                }
-
-                let parts = std::thread::scope(|scope| {
-                    let handles = batch.into_iter().map(|(part_number, chunk)| {
-                        let bucket = self.bucket.as_ref().clone();
-                        let path = upload_path.clone();
-                        let upload_id = upload_id.clone();
-                        scope.spawn(move || {
-                            bucket
-                                .put_multipart_chunk(
-                                    &chunk,
-                                    &path,
-                                    part_number,
-                                    &upload_id,
-                                    "application/octet-stream",
-                                )
-                                .map_err(|error| StorageError::Backend(error.to_string()))
-                        })
+                    let part_number = next_part;
+                    next_part = next_part.checked_add(1).ok_or_else(|| {
+                        StorageError::Backend("S3 multipart part count overflow".into())
+                    })?;
+                    let bucket = Arc::clone(&bucket);
+                    let path = upload_path.clone();
+                    let upload_id = upload_id.clone();
+                    in_flight.spawn(async move {
+                        bucket
+                            .put_multipart_chunk(
+                                chunk,
+                                &path,
+                                part_number,
+                                &upload_id,
+                                "application/octet-stream",
+                            )
+                            .await
+                            .map_err(|error| StorageError::Backend(error.to_string()))
                     });
-                    handles
-                        .map(|handle| {
-                            handle.join().unwrap_or_else(|_| {
-                                Err(StorageError::Backend(
-                                    "S3 multipart upload thread panicked".into(),
-                                ))
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                })?;
-                let mut parts = parts;
-                parts.sort_by_key(|part| part.part_number);
-                uploaded_parts.extend(parts);
+                }
+                while let Some(joined) = in_flight.join_next().await {
+                    let part = joined.map_err(|error| {
+                        StorageError::Backend(format!("S3 multipart upload task failed: {error}"))
+                    })??;
+                    uploaded_parts.push(part);
+                }
+                if uploaded_parts.is_empty() {
+                    return Err(StorageError::Backend(
+                        "S3 multipart upload source became empty".into(),
+                    ));
+                }
+                uploaded_parts.sort_by_key(|part| part.part_number);
+                let complete_response = if conditional {
+                    let mut complete_bucket = (*bucket).clone();
+                    complete_bucket.add_header("if-none-match", "*");
+                    complete_bucket
+                        .complete_multipart_upload(&upload_path, &upload_id, uploaded_parts)
+                        .await
+                } else {
+                    bucket
+                        .complete_multipart_upload(&upload_path, &upload_id, uploaded_parts)
+                        .await
+                };
+                match complete_response {
+                    Ok(response) => match response.status_code() {
+                        200..=299 => Ok(true),
+                        412 if conditional => Ok(false),
+                        status => Err(StorageError::Backend(format!(
+                            "S3 complete multipart upload returned HTTP status {status}"
+                        ))),
+                    },
+                    Err(error) if conditional && Self::is_precondition_failed_error(&error) => {
+                        Ok(false)
+                    }
+                    Err(error) => Err(StorageError::Backend(error.to_string())),
+                }
             }
-            let response = self
-                .bucket
-                .complete_multipart_upload(&upload_path, &upload_id, uploaded_parts)
-                .map_err(|error| StorageError::Backend(error.to_string()))?;
-            Self::check_status(response.status_code(), "complete multipart upload")
-        })();
-        if result.is_err() {
-            let _ = self.bucket.abort_upload(&upload_path, &upload_id);
+            .await;
+            if !matches!(result, Ok(true)) {
+                let _ = bucket.abort_upload(&upload_path, &upload_id).await;
+            }
+            result
+        })
+    }
+
+    #[cfg(unix)]
+    async fn download_large_object_striped(
+        bucket: Arc<s3::Bucket>,
+        key: String,
+        destination: PathBuf,
+        total_size: u64,
+        concurrency: usize,
+    ) -> Result<u64, StorageError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&destination)
+            .map_err(StorageError::Io)?;
+        file.set_len(total_size).map_err(StorageError::Io)?;
+        let file = Arc::new(file);
+
+        let mut stripes = Vec::new();
+        let mut offset = 0_u64;
+        while offset < total_size {
+            let len = (total_size - offset).min(S3_PARALLEL_DOWNLOAD_STRIPE_BYTES);
+            stripes.push((offset, len));
+            offset += len;
         }
-        result
+        let stripes = Arc::new(stripes);
+        let next_stripe = Arc::new(AtomicUsize::new(0));
+        let workers = concurrency.min(stripes.len()).max(1);
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for _ in 0..workers {
+            let bucket = Arc::clone(&bucket);
+            let key = key.clone();
+            let file = Arc::clone(&file);
+            let stripes = Arc::clone(&stripes);
+            let next_stripe = Arc::clone(&next_stripe);
+            join_set.spawn(async move {
+                loop {
+                    let idx = next_stripe.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(start, expected_len)) = stripes.get(idx) else {
+                        break;
+                    };
+                    let end_inclusive = start + expected_len - 1;
+                    let mut writer = PwriteAsyncWriter {
+                        file: Arc::clone(&file),
+                        offset: start,
+                        written: 0,
+                    };
+                    let status = match bucket
+                        .get_object_range_to_writer(&key, start, Some(end_inclusive), &mut writer)
+                        .await
+                    {
+                        Ok(status) => status,
+                        Err(error) if Self::is_not_found_error(&error) => {
+                            return Err(StorageError::ObjectNotFound(key));
+                        }
+                        Err(error) => return Err(StorageError::Backend(error.to_string())),
+                    };
+                    if status == 404 {
+                        return Err(StorageError::ObjectNotFound(key));
+                    }
+                    if status != 200 && status != 206 {
+                        return Err(StorageError::Backend(format!(
+                            "S3 striped read [{start}..={end_inclusive}] returned HTTP status {status}"
+                        )));
+                    }
+                    if writer.written != expected_len {
+                        return Err(StorageError::Backend(format!(
+                            "S3 striped read [{start}..+{expected_len}) returned {} bytes",
+                            writer.written
+                        )));
+                    }
+                }
+                Ok::<(), StorageError>(())
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            let task_result = joined.map_err(|error| {
+                StorageError::Backend(format!("S3 download task failed: {error}"))
+            })?;
+            task_result?;
+        }
+
+        file.sync_all().map_err(StorageError::Io)?;
+        Ok(total_size)
     }
 }
 
 impl ObjectStore for S3ObjectStore {
     fn contains(&self, key: &str) -> Result<bool, StorageError> {
         validate_object_key(key)?;
-        let (_, status) = self
-            .bucket
-            .head_object(key)
-            .map_err(|error| StorageError::Backend(error.to_string()))?;
-        match status {
-            200..=299 => Ok(true),
-            404 => Ok(false),
-            status => Err(StorageError::Backend(format!(
-                "S3 head returned HTTP status {status}"
-            ))),
+        let bucket = Arc::clone(&self.bucket);
+        let key = key.to_owned();
+        self.runtime.block_on(async move {
+            match bucket.head_object(&key).await {
+                Ok((_, 200..=299)) => Ok(true),
+                Ok((_, 404)) => Ok(false),
+                Ok((_, status)) => Err(StorageError::Backend(format!(
+                    "S3 head returned HTTP status {status}"
+                ))),
+                Err(error) if Self::is_not_found_error(&error) => Ok(false),
+                Err(error) => Err(StorageError::Backend(error.to_string())),
+            }
+        })
+    }
+
+    fn put_if_absent(&self, key: &str, source: &Path) -> Result<bool, StorageError> {
+        validate_object_key(key)?;
+        let metadata = fs::symlink_metadata(source).map_err(StorageError::Io)?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::SourceNotRegularFile(source.to_owned()));
+        }
+        if metadata.len() >= s3::bucket::CHUNK_SIZE as u64 {
+            // S3 multipart uploads only evaluate `If-None-Match: *` during
+            // `CompleteMultipartUpload`. Probe once via the pooled connection
+            // so already-durable large blobs skip redundant multi-megabyte
+            // uploads, while still applying `If-None-Match: *` on completion
+            // to resolve concurrent writer races atomically.
+            if self.contains(key)? {
+                return Ok(false);
+            }
+            self.put_multipart(key, source, true)
+        } else {
+            let bytes = fs::read(source).map_err(StorageError::Io)?;
+            let mut conditional_bucket = (*self.bucket).clone();
+            conditional_bucket.add_header("if-none-match", "*");
+            let key = key.to_owned();
+            self.runtime.block_on(async move {
+                match conditional_bucket.put_object(&key, &bytes).await {
+                    Ok(response) => match response.status_code() {
+                        200..=299 => Ok(true),
+                        412 => Ok(false),
+                        status => Err(StorageError::Backend(format!(
+                            "S3 conditional put returned HTTP status {status}"
+                        ))),
+                    },
+                    Err(error) if Self::is_precondition_failed_error(&error) => Ok(false),
+                    Err(error) => Err(StorageError::Backend(error.to_string())),
+                }
+            })
         }
     }
 
@@ -2405,14 +2724,18 @@ impl ObjectStore for S3ObjectStore {
             return Err(StorageError::SourceNotRegularFile(source.to_owned()));
         }
         if metadata.len() >= s3::bucket::CHUNK_SIZE as u64 {
-            self.put_multipart(key, source)?;
+            self.put_multipart(key, source, false)?;
         } else {
-            let mut file = File::open(source).map_err(StorageError::Io)?;
-            let status = self
-                .bucket
-                .put_object_stream(&mut file, key)
-                .map_err(|error| StorageError::Backend(error.to_string()))?;
-            Self::check_status(status, "put")?;
+            let bytes = fs::read(source).map_err(StorageError::Io)?;
+            let bucket = Arc::clone(&self.bucket);
+            let key = key.to_owned();
+            self.runtime.block_on(async move {
+                let response = bucket
+                    .put_object(&key, &bytes)
+                    .await
+                    .map_err(|error| StorageError::Backend(error.to_string()))?;
+                Self::check_status(response.status_code(), "put")
+            })?;
         }
         Ok(metadata.len())
     }
@@ -2421,14 +2744,71 @@ impl ObjectStore for S3ObjectStore {
         true
     }
 
-    fn put_reader(&self, key: &str, mut reader: Box<dyn Read + Send>) -> Result<u64, StorageError> {
+    fn put_reader(&self, key: &str, reader: Box<dyn Read + Send>) -> Result<u64, StorageError> {
         validate_object_key(key)?;
-        let status = self
-            .bucket
-            .put_object_stream(&mut reader, key)
-            .map_err(|error| StorageError::Backend(error.to_string()))?;
-        Self::check_status(status, "streaming put")?;
-        Ok(0)
+        let (sender, receiver) = tokio::sync::mpsc::channel::<io::Result<bytes::Bytes>>(8);
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(move || -> io::Result<u64> {
+                let mut reader = reader;
+                with_io_buf(|buffer| {
+                    let mut bytes = 0_u64;
+                    loop {
+                        match reader.read(buffer) {
+                            Ok(0) => break,
+                            Ok(read) => {
+                                if sender
+                                    .blocking_send(Ok(bytes::Bytes::copy_from_slice(
+                                        &buffer[..read],
+                                    )))
+                                    .is_err()
+                                {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "S3 upload closed",
+                                    ));
+                                }
+                                bytes = bytes.saturating_add(read as u64);
+                            }
+                            Err(error) => {
+                                let _ = sender.blocking_send(Err(io::Error::new(
+                                    error.kind(),
+                                    error.to_string(),
+                                )));
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Ok(bytes)
+                })
+            });
+            let bucket = Arc::clone(&self.bucket);
+            let key = key.to_owned();
+            let upload_result = self.runtime.block_on(async move {
+                let mut async_reader = S3ChannelAsyncReader {
+                    receiver,
+                    pending: bytes::Bytes::new(),
+                };
+                let response = bucket
+                    .put_object_stream_builder(&key)
+                    .with_max_concurrent_chunks(Self::MULTIPART_CONCURRENCY)
+                    .execute_stream(&mut async_reader)
+                    .await
+                    .map_err(|error| StorageError::Backend(error.to_string()))?;
+                Self::check_status(response.status_code(), "streaming put")?;
+                Ok::<_, StorageError>(response.uploaded_bytes() as u64)
+            });
+            let producer_result = producer
+                .join()
+                .map_err(|_| StorageError::Backend("S3 streaming producer panicked".into()))?;
+            match (upload_result, producer_result) {
+                (Ok(uploaded), Ok(streamed)) => Ok(streamed.max(uploaded)),
+                (_, Err(io_err)) if io_err.kind() != io::ErrorKind::BrokenPipe => {
+                    Err(StorageError::Io(io_err))
+                }
+                (Err(upload_err), _) => Err(upload_err),
+                (Ok(_), Err(io_err)) => Err(StorageError::Io(io_err)),
+            }
+        })
     }
 
     fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
@@ -2440,22 +2820,68 @@ impl ObjectStore for S3ObjectStore {
             "s3-{}",
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut file = File::create(&temporary).map_err(StorageError::Io)?;
-        let status = self
-            .bucket
-            .get_object_to_writer(key, &mut file)
-            .map_err(|error| StorageError::Backend(error.to_string()))?;
-        file.sync_all().map_err(StorageError::Io)?;
-        if let Err(error) = Self::check_status(status, "get") {
-            let _ = fs::remove_file(&temporary);
-            if status == 404 {
-                return Err(StorageError::ObjectNotFound(key.to_owned()));
+        let bucket = Arc::clone(&self.bucket);
+        let key = key.to_owned();
+        let temporary_for_async = temporary.clone();
+        let concurrent_downloads = self.concurrent_downloads;
+        let result = self.runtime.block_on(async move {
+            #[cfg(unix)]
+            if concurrent_downloads > 1 && key.contains("blobs/") {
+                match bucket.head_object(&key).await {
+                    Ok((head, 200..=299)) => {
+                        let total_size = head
+                            .content_length
+                            .and_then(|len| u64::try_from(len).ok())
+                            .unwrap_or(0);
+                        if total_size >= S3_PARALLEL_DOWNLOAD_STRIPE_BYTES.saturating_mul(2) {
+                            return Self::download_large_object_striped(
+                                bucket,
+                                key,
+                                temporary_for_async,
+                                total_size,
+                                concurrent_downloads,
+                            )
+                            .await;
+                        }
+                    }
+                    Ok((_, 404)) => {
+                        return Err(StorageError::ObjectNotFound(key));
+                    }
+                    Err(error) if Self::is_not_found_error(&error) => {
+                        return Err(StorageError::ObjectNotFound(key));
+                    }
+                    Ok(_) | Err(_) => {}
+                }
             }
-            return Err(error);
+            let _ = concurrent_downloads;
+            let mut file = tokio::fs::File::create(&temporary_for_async)
+                .await
+                .map_err(StorageError::Io)?;
+            let status = match bucket.get_object_to_writer(&key, &mut file).await {
+                Ok(status) => status,
+                Err(error) if Self::is_not_found_error(&error) => {
+                    return Err(StorageError::ObjectNotFound(key));
+                }
+                Err(error) => return Err(StorageError::Backend(error.to_string())),
+            };
+            if status == 404 {
+                return Err(StorageError::ObjectNotFound(key));
+            }
+            Self::check_status(status, "get")?;
+            file.sync_all().await.map_err(StorageError::Io)?;
+            let size = file.metadata().await.map_err(StorageError::Io)?.len();
+            Ok::<_, StorageError>(size)
+        });
+        match result {
+            Ok(size) => {
+                fs::rename(&temporary, destination).map_err(StorageError::Io)?;
+                Ok(size)
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                Err(error)
+            }
         }
-        let size = fs::metadata(&temporary).map_err(StorageError::Io)?.len();
-        fs::rename(&temporary, destination).map_err(StorageError::Io)?;
-        Ok(size)
     }
 
     fn supports_range_get(&self) -> bool {
@@ -2472,47 +2898,70 @@ impl ObjectStore for S3ObjectStore {
             .ok_or_else(|| StorageError::Backend("S3 range offset overflow".into()))?;
         let expected_len = usize::try_from(length)
             .map_err(|_| StorageError::Backend("S3 range length exceeds usize".into()))?;
-        let mut buf = Vec::with_capacity(expected_len);
-        let status = self
-            .bucket
-            .get_object_range_to_writer(key, offset, Some(end_inclusive), &mut buf)
-            .map_err(|error| StorageError::Backend(error.to_string()))?;
-        if status == 404 {
-            return Err(StorageError::ObjectNotFound(key.to_owned()));
-        }
-        if status != 200 && status != 206 {
-            return Err(StorageError::Backend(format!(
-                "S3 range get returned HTTP status {status}"
-            )));
-        }
-        if buf.len() != expected_len {
-            return Err(StorageError::Backend(format!(
-                "S3 range get [{offset}..={end_inclusive}] returned {} bytes, expected {expected_len}",
-                buf.len()
-            )));
-        }
-        Ok(buf)
+        let bucket = Arc::clone(&self.bucket);
+        let key = key.to_owned();
+        self.runtime.block_on(async move {
+            let mut buf = Vec::with_capacity(expected_len);
+            let status = match bucket
+                .get_object_range_to_writer(&key, offset, Some(end_inclusive), &mut buf)
+                .await
+            {
+                Ok(status) => status,
+                Err(error) if Self::is_not_found_error(&error) => {
+                    return Err(StorageError::ObjectNotFound(key));
+                }
+                Err(error) => return Err(StorageError::Backend(error.to_string())),
+            };
+            if status == 404 {
+                return Err(StorageError::ObjectNotFound(key));
+            }
+            if status != 200 && status != 206 {
+                return Err(StorageError::Backend(format!(
+                    "S3 range get returned HTTP status {status}"
+                )));
+            }
+            if buf.len() != expected_len {
+                return Err(StorageError::Backend(format!(
+                    "S3 range get [{offset}..={end_inclusive}] returned {} bytes, expected {expected_len}",
+                    buf.len()
+                )));
+            }
+            Ok(buf)
+        })
     }
 
     fn delete(&self, key: &str) -> Result<(), StorageError> {
         validate_object_key(key)?;
-        let response = self
-            .bucket
-            .delete_object(key)
-            .map_err(|error| StorageError::Backend(error.to_string()))?;
-        Self::check_status(response.status_code(), "delete")
+        let bucket = Arc::clone(&self.bucket);
+        let key = key.to_owned();
+        self.runtime.block_on(async move {
+            match bucket.delete_object(&key).await {
+                Ok(response) if response.status_code() == 404 => Ok(()),
+                Ok(response) => Self::check_status(response.status_code(), "delete"),
+                Err(error) if Self::is_not_found_error(&error) => Ok(()),
+                Err(error) => Err(StorageError::Backend(error.to_string())),
+            }
+        })
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         validate_object_key_prefix(prefix)?;
-        let pages = self
-            .bucket
-            .list(prefix.to_owned(), None)
-            .map_err(|error| StorageError::Backend(error.to_string()))?;
-        Ok(pages
-            .into_iter()
-            .flat_map(|page| page.contents.into_iter().map(|object| object.key))
-            .collect())
+        let bucket = Arc::clone(&self.bucket);
+        let prefix = prefix.to_owned();
+        let mut keys: Vec<String> = self.runtime.block_on(async move {
+            let pages = bucket
+                .list(prefix, None)
+                .await
+                .map_err(|error| StorageError::Backend(error.to_string()))?;
+            Ok::<_, StorageError>(
+                pages
+                    .into_iter()
+                    .flat_map(|page| page.contents.into_iter().map(|object| object.key))
+                    .collect(),
+            )
+        })?;
+        keys.sort();
+        Ok(keys)
     }
 }
 
@@ -9332,6 +9781,814 @@ mod tests {
         )
         .expect("S3 adapter configuration");
         assert!(format!("{store:?}").contains("objects.example.test"));
+    }
+
+    struct MockS3State {
+        connections: AtomicUsize,
+        requests: AtomicUsize,
+        head_requests: AtomicUsize,
+        range_requests: AtomicUsize,
+        aborted_uploads: AtomicUsize,
+        next_upload_id: AtomicUsize,
+        seen_if_none_match: Mutex<Vec<Option<String>>>,
+        complete_if_none_match: Mutex<Vec<Option<String>>>,
+        multipart_uploads: Mutex<BTreeMap<String, BTreeMap<u32, Vec<u8>>>>,
+        objects: Mutex<BTreeMap<String, Vec<u8>>>,
+        shutdown: AtomicBool,
+    }
+
+    struct MockHttpRequest {
+        method: String,
+        path: String,
+        query: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    struct MockS3Server {
+        addr: std::net::SocketAddr,
+        state: Arc<MockS3State>,
+        accept_thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockS3Server {
+        fn start() -> Self {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock S3 listener");
+            let addr = listener.local_addr().expect("mock S3 local addr");
+            let state = Arc::new(MockS3State {
+                connections: AtomicUsize::new(0),
+                requests: AtomicUsize::new(0),
+                head_requests: AtomicUsize::new(0),
+                range_requests: AtomicUsize::new(0),
+                aborted_uploads: AtomicUsize::new(0),
+                next_upload_id: AtomicUsize::new(1),
+                seen_if_none_match: Mutex::new(Vec::new()),
+                complete_if_none_match: Mutex::new(Vec::new()),
+                multipart_uploads: Mutex::new(BTreeMap::new()),
+                objects: Mutex::new(BTreeMap::new()),
+                shutdown: AtomicBool::new(false),
+            });
+            let thread_state = Arc::clone(&state);
+            let accept_thread = thread::spawn(move || {
+                let mut workers = Vec::new();
+                while let Ok((stream, _)) = listener.accept() {
+                    if thread_state.shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread_state.connections.fetch_add(1, Ordering::SeqCst);
+                    let conn_state = Arc::clone(&thread_state);
+                    workers.push(thread::spawn(move || {
+                        Self::serve_connection(stream, &conn_state);
+                    }));
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+            Self {
+                addr,
+                state,
+                accept_thread: Some(accept_thread),
+            }
+        }
+
+        fn endpoint(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn insert_object(&self, path: &str, bytes: Vec<u8>) {
+            self.state
+                .objects
+                .lock()
+                .expect("lock mock objects")
+                .insert(path.to_owned(), bytes);
+        }
+
+        fn get_object(&self, path: &str) -> Option<Vec<u8>> {
+            self.state
+                .objects
+                .lock()
+                .expect("lock mock objects")
+                .get(path)
+                .cloned()
+        }
+
+        fn connection_count(&self) -> usize {
+            self.state.connections.load(Ordering::SeqCst)
+        }
+
+        fn request_count(&self) -> usize {
+            self.state.requests.load(Ordering::SeqCst)
+        }
+
+        fn head_count(&self) -> usize {
+            self.state.head_requests.load(Ordering::SeqCst)
+        }
+
+        fn range_count(&self) -> usize {
+            self.state.range_requests.load(Ordering::SeqCst)
+        }
+
+        fn aborted_upload_count(&self) -> usize {
+            self.state.aborted_uploads.load(Ordering::SeqCst)
+        }
+
+        fn seen_if_none_match(&self) -> Vec<Option<String>> {
+            self.state
+                .seen_if_none_match
+                .lock()
+                .expect("lock if-none-match log")
+                .clone()
+        }
+
+        fn complete_if_none_match(&self) -> Vec<Option<String>> {
+            self.state
+                .complete_if_none_match
+                .lock()
+                .expect("lock complete if-none-match log")
+                .clone()
+        }
+
+        fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+            query.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                (k == key).then_some(v)
+            })
+        }
+
+        fn parse_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
+            let spec = header.strip_prefix("bytes=")?;
+            let (start_str, end_str) = spec.split_once('-')?;
+            let start = start_str.parse::<usize>().ok()?;
+            let end = if end_str.is_empty() {
+                total.checked_sub(1)?
+            } else {
+                end_str.parse::<usize>().ok()?.min(total.checked_sub(1)?)
+            };
+            (start <= end && end < total).then_some((start, end))
+        }
+
+        fn read_request(
+            reader: &mut io::BufReader<std::net::TcpStream>,
+        ) -> Option<MockHttpRequest> {
+            use std::io::BufRead;
+
+            let mut request_line = String::new();
+            match reader.read_line(&mut request_line) {
+                Ok(0) | Err(_) => return None,
+                Ok(_) => {}
+            }
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next()?.to_owned();
+            let raw_target = parts.next()?;
+            let (path_str, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+            let path = path_str.to_owned();
+            let query = query_str.to_owned();
+
+            let mut headers = BTreeMap::new();
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(_) => {}
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+                }
+            }
+
+            let content_length = headers
+                .get("content-length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0_u8; content_length];
+            if content_length > 0 && reader.read_exact(&mut body).is_err() {
+                return None;
+            }
+            Some(MockHttpRequest {
+                method,
+                path,
+                query,
+                headers,
+                body,
+            })
+        }
+
+        fn handle_get(
+            writer: &mut std::net::TcpStream,
+            state: &MockS3State,
+            path: &str,
+            headers: &BTreeMap<String, String>,
+            connection_header: &str,
+        ) -> io::Result<()> {
+            let object = state
+                .objects
+                .lock()
+                .expect("lock mock objects")
+                .get(path)
+                .cloned();
+            let Some(data) = object else {
+                return write!(
+                    writer,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: {connection_header}\r\n\r\n"
+                );
+            };
+            if let Some(range_header) = headers.get("range") {
+                state.range_requests.fetch_add(1, Ordering::SeqCst);
+                if let Some((start, end)) = Self::parse_byte_range(range_header, data.len()) {
+                    let slice = &data[start..=end];
+                    write!(
+                        writer,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nConnection: {connection_header}\r\n\r\n",
+                        slice.len(),
+                        data.len()
+                    )?;
+                    return writer.write_all(slice);
+                }
+                return write!(
+                    writer,
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: {connection_header}\r\n\r\n"
+                );
+            }
+            write!(
+                writer,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {connection_header}\r\n\r\n",
+                data.len()
+            )?;
+            writer.write_all(&data)
+        }
+
+        fn handle_post(
+            writer: &mut std::net::TcpStream,
+            state: &MockS3State,
+            path: &str,
+            query: &str,
+            headers: &BTreeMap<String, String>,
+            connection_header: &str,
+        ) -> io::Result<()> {
+            let key = path
+                .strip_prefix("/mabox/")
+                .unwrap_or(path.trim_start_matches('/'));
+            if Self::query_param(query, "uploads").is_some() {
+                let upload_id = format!(
+                    "upload-{}",
+                    state.next_upload_id.fetch_add(1, Ordering::SeqCst)
+                );
+                state
+                    .multipart_uploads
+                    .lock()
+                    .expect("lock multipart uploads")
+                    .insert(upload_id.clone(), BTreeMap::new());
+                let xml = format!(
+                    "<InitiateMultipartUploadResult><Bucket>mabox</Bucket><Key>{key}</Key><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"
+                );
+                return write!(
+                    writer,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: {connection_header}\r\n\r\n{xml}",
+                    xml.len()
+                );
+            }
+            if let Some(upload_id) = Self::query_param(query, "uploadId") {
+                let if_none_match = headers.get("if-none-match").cloned();
+                state
+                    .complete_if_none_match
+                    .lock()
+                    .expect("lock complete if-none-match log")
+                    .push(if_none_match.clone());
+                let mut objects = state.objects.lock().expect("lock mock objects");
+                if if_none_match.as_deref() == Some("*") && objects.contains_key(path) {
+                    drop(objects);
+                    return write!(
+                        writer,
+                        "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: {connection_header}\r\n\r\n"
+                    );
+                }
+                let parts = state
+                    .multipart_uploads
+                    .lock()
+                    .expect("lock multipart uploads")
+                    .remove(upload_id)
+                    .unwrap_or_default();
+                let assembled: Vec<u8> = parts.into_values().flatten().collect();
+                objects.insert(path.to_owned(), assembled);
+                drop(objects);
+                let xml = format!(
+                    "<CompleteMultipartUploadResult><Bucket>mabox</Bucket><Key>{key}</Key><ETag>\"mp-etag\"</ETag></CompleteMultipartUploadResult>"
+                );
+                return write!(
+                    writer,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: {connection_header}\r\n\r\n{xml}",
+                    xml.len()
+                );
+            }
+            write!(
+                writer,
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: {connection_header}\r\n\r\n"
+            )
+        }
+
+        fn handle_put(
+            writer: &mut std::net::TcpStream,
+            state: &MockS3State,
+            path: String,
+            query: &str,
+            headers: &BTreeMap<String, String>,
+            body: Vec<u8>,
+            connection_header: &str,
+        ) -> io::Result<()> {
+            if let Some(upload_id) = Self::query_param(query, "uploadId") {
+                let part_number = Self::query_param(query, "partNumber")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                state
+                    .multipart_uploads
+                    .lock()
+                    .expect("lock multipart uploads")
+                    .entry(upload_id.to_owned())
+                    .or_default()
+                    .insert(part_number, body);
+                return write!(
+                    writer,
+                    "HTTP/1.1 200 OK\r\nETag: \"part-{part_number}\"\r\nContent-Length: 0\r\nConnection: {connection_header}\r\n\r\n"
+                );
+            }
+            let if_none_match = headers.get("if-none-match").cloned();
+            state
+                .seen_if_none_match
+                .lock()
+                .expect("lock if-none-match log")
+                .push(if_none_match.clone());
+            let mut objects = state.objects.lock().expect("lock mock objects");
+            if if_none_match.as_deref() == Some("*") && objects.contains_key(&path) {
+                drop(objects);
+                return write!(
+                    writer,
+                    "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: {connection_header}\r\n\r\n"
+                );
+            }
+            objects.insert(path, body);
+            drop(objects);
+            write!(
+                writer,
+                "HTTP/1.1 200 OK\r\nETag: \"mock-etag\"\r\nContent-Length: 0\r\nConnection: {connection_header}\r\n\r\n"
+            )
+        }
+
+        fn serve_connection(stream: std::net::TcpStream, state: &MockS3State) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let Ok(mut writer) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = io::BufReader::new(stream);
+
+            while let Some(MockHttpRequest {
+                method,
+                path,
+                query,
+                headers,
+                body,
+            }) = Self::read_request(&mut reader)
+            {
+                state.requests.fetch_add(1, Ordering::SeqCst);
+                let should_close = headers
+                    .get("connection")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("close"));
+                let connection_header = if should_close { "close" } else { "keep-alive" };
+
+                let write_result = match method.as_str() {
+                    "HEAD" => {
+                        state.head_requests.fetch_add(1, Ordering::SeqCst);
+                        let len = state
+                            .objects
+                            .lock()
+                            .expect("lock mock objects")
+                            .get(&path)
+                            .map(Vec::len);
+                        if let Some(len) = len {
+                            write!(
+                                writer,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nConnection: {connection_header}\r\n\r\n"
+                            )
+                        } else {
+                            write!(
+                                writer,
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: {connection_header}\r\n\r\n"
+                            )
+                        }
+                    }
+                    "GET" => {
+                        Self::handle_get(&mut writer, state, &path, &headers, connection_header)
+                    }
+                    "POST" => Self::handle_post(
+                        &mut writer,
+                        state,
+                        &path,
+                        &query,
+                        &headers,
+                        connection_header,
+                    ),
+                    "PUT" => Self::handle_put(
+                        &mut writer,
+                        state,
+                        path,
+                        &query,
+                        &headers,
+                        body,
+                        connection_header,
+                    ),
+                    "DELETE" => {
+                        if let Some(upload_id) = Self::query_param(&query, "uploadId") {
+                            state
+                                .multipart_uploads
+                                .lock()
+                                .expect("lock multipart uploads")
+                                .remove(upload_id);
+                            state.aborted_uploads.fetch_add(1, Ordering::SeqCst);
+                            write!(
+                                writer,
+                                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: {connection_header}\r\n\r\n"
+                            )
+                        } else if state
+                            .objects
+                            .lock()
+                            .expect("lock mock objects")
+                            .remove(&path)
+                            .is_some()
+                        {
+                            write!(
+                                writer,
+                                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: {connection_header}\r\n\r\n"
+                            )
+                        } else {
+                            write!(
+                                writer,
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: {connection_header}\r\n\r\n"
+                            )
+                        }
+                    }
+                    _ => write!(
+                        writer,
+                        "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: {connection_header}\r\n\r\n"
+                    ),
+                };
+
+                if write_result.and_then(|()| writer.flush()).is_err() || should_close {
+                    break;
+                }
+            }
+        }
+    }
+
+    impl Drop for MockS3Server {
+        fn drop(&mut self) {
+            self.state.shutdown.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(handle) = self.accept_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn s3_object_store_reuses_pooled_connections_across_range_gets() {
+        let server = MockS3Server::start();
+        let payload: Vec<u8> = (0_usize..65_536)
+            .map(|idx| u8::try_from((idx * 13 + (idx >> 8) * 7) & 0xFF).expect("masked byte"))
+            .collect();
+        server.insert_object("/mabox/blobs/pooled", payload.clone());
+
+        let store = S3ObjectStore::new(
+            &server.endpoint(),
+            "mabox",
+            "us-east-1",
+            Some("access-key"),
+            Some("secret-key"),
+            None,
+        )
+        .expect("build S3 store");
+
+        // Sequential range reads must reuse the exact same keep-alive TCP connection.
+        for slot in 0_u64..8 {
+            let offset = slot * 4096;
+            let got = store
+                .get_range("blobs/pooled", offset, 4096)
+                .expect("sequential range get");
+            let start = usize::try_from(offset).expect("offset fits usize");
+            assert_eq!(got, &payload[start..start + 4096]);
+        }
+        assert_eq!(server.request_count(), 8);
+        assert_eq!(server.connection_count(), 1);
+
+        // Cloning S3ObjectStore must share the same pooled client and runtime.
+        let cloned = store.clone();
+        for slot in 8_u64..12 {
+            let offset = slot * 4096;
+            let got = cloned
+                .get_range("blobs/pooled", offset, 4096)
+                .expect("cloned sequential range get");
+            let start = usize::try_from(offset).expect("offset fits usize");
+            assert_eq!(got, &payload[start..start + 4096]);
+        }
+        assert_eq!(server.request_count(), 12);
+        assert_eq!(server.connection_count(), 1);
+
+        // Concurrent range reads share bounded pooled connections (far fewer
+        // TCP connections than total HTTP requests).
+        std::thread::scope(|scope| {
+            for worker in 0_u64..4 {
+                let worker_store = store.clone();
+                let payload_ref = &payload;
+                scope.spawn(move || {
+                    for iter in 0_u64..4 {
+                        let offset = ((worker * 4 + iter) % 16) * 4096;
+                        let got = worker_store
+                            .get_range("blobs/pooled", offset, 4096)
+                            .expect("concurrent range get");
+                        let start = usize::try_from(offset).expect("offset fits usize");
+                        assert_eq!(got, &payload_ref[start..start + 4096]);
+                    }
+                });
+            }
+        });
+        assert_eq!(server.request_count(), 28);
+        assert!(
+            server.connection_count() < server.request_count(),
+            "expected pooled connection reuse, got {} connections for {} requests",
+            server.connection_count(),
+            server.request_count()
+        );
+        assert!(server.connection_count() <= 4);
+    }
+
+    #[test]
+    fn s3_object_store_put_if_absent_sends_if_none_match_and_handles_412() {
+        let directory = TestDirectory::new("s3-conditional-put");
+        let server = MockS3Server::start();
+        let store = S3ObjectStore::new(
+            &server.endpoint(),
+            "mabox",
+            "us-east-1",
+            Some("access-key"),
+            Some("secret-key"),
+            None,
+        )
+        .expect("build S3 store");
+
+        let first_source = directory.path.join("first.bin");
+        let second_source = directory.path.join("second.bin");
+        fs::write(&first_source, b"first-immutable-payload").expect("write first");
+        fs::write(&second_source, b"second-should-not-overwrite").expect("write second");
+
+        let created = store
+            .put_if_absent("blobs/conditional", &first_source)
+            .expect("first conditional put");
+        assert!(created);
+        assert_eq!(server.head_count(), 0);
+
+        let inserted_again = store
+            .put_if_absent("blobs/conditional", &second_source)
+            .expect("second conditional put maps 412 to Ok(false)");
+        assert!(!inserted_again);
+        assert_eq!(server.head_count(), 0);
+        assert_eq!(
+            server.seen_if_none_match(),
+            vec![Some("*".to_owned()), Some("*".to_owned())]
+        );
+
+        let downloaded = directory.path.join("downloaded.bin");
+        let size = store
+            .get("blobs/conditional", &downloaded)
+            .expect("get preserved object");
+        assert_eq!(size, b"first-immutable-payload".len() as u64);
+        assert_eq!(
+            fs::read(&downloaded).expect("read downloaded"),
+            b"first-immutable-payload"
+        );
+
+        assert!(store.contains("blobs/conditional").expect("contains hit"));
+        assert!(!store.contains("blobs/missing").expect("contains miss"));
+
+        let streamed_bytes = store
+            .put_reader(
+                "blobs/streamed",
+                Box::new(io::Cursor::new(b"streamed-s3-body".to_vec())),
+            )
+            .expect("streaming put");
+        assert_eq!(streamed_bytes, b"streamed-s3-body".len() as u64);
+        let streamed_dst = directory.path.join("streamed.bin");
+        store
+            .get("blobs/streamed", &streamed_dst)
+            .expect("get streamed object");
+        assert_eq!(
+            fs::read(&streamed_dst).expect("read streamed"),
+            b"streamed-s3-body"
+        );
+
+        store
+            .delete("blobs/conditional")
+            .expect("delete existing object");
+        store
+            .delete("blobs/never-existed")
+            .expect("delete missing object is idempotent");
+    }
+
+    #[test]
+    fn s3_object_store_striped_large_object_get_reassembles_exact_bytes() {
+        let directory = TestDirectory::new("s3-striped-get");
+        let server = MockS3Server::start();
+        let total_len =
+            usize::try_from(S3_PARALLEL_DOWNLOAD_STRIPE_BYTES).expect("stripe size fits usize") * 2
+                + 12_345;
+        let payload: Vec<u8> = (0..total_len)
+            .map(|idx| {
+                u8::try_from((idx * 31 + (idx >> 8) * 17 + (idx >> 16) * 5) & 0xFF)
+                    .expect("masked byte")
+            })
+            .collect();
+        server.insert_object("/mabox/blobs/large-striped", payload.clone());
+        server.insert_object("/mabox/manifests/sb/cp.json", b"{\"ok\":true}".to_vec());
+
+        let store = S3ObjectStore::new(
+            &server.endpoint(),
+            "mabox",
+            "us-east-1",
+            Some("access-key"),
+            Some("secret-key"),
+            None,
+        )
+        .expect("build S3 store");
+
+        let large_dst = directory.path.join("large.bin");
+        let downloaded_len = store
+            .get("blobs/large-striped", &large_dst)
+            .expect("striped get large object");
+        assert_eq!(downloaded_len, total_len as u64);
+        assert_eq!(
+            fs::read(&large_dst).expect("read reassembled file"),
+            payload
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(server.head_count(), 1);
+            assert_eq!(server.range_count(), 3);
+            assert!(server.connection_count() <= DEFAULT_S3_CONCURRENT_DOWNLOADS);
+        }
+
+        // Small non-blob manifests skip the HEAD probe and use single GET.
+        let heads_before = server.head_count();
+        let manifest_dst = directory.path.join("manifest.json");
+        let manifest_len = store
+            .get("manifests/sb/cp.json", &manifest_dst)
+            .expect("get small manifest");
+        assert_eq!(manifest_len, b"{\"ok\":true}".len() as u64);
+        assert_eq!(
+            fs::read(&manifest_dst).expect("read manifest"),
+            b"{\"ok\":true}"
+        );
+        assert_eq!(server.head_count(), heads_before);
+    }
+
+    #[test]
+    fn s3_object_store_endpoint_style_detection() {
+        let express = S3ObjectStore::new(
+            "https://s3express-use1-az4.us-east-1.amazonaws.com",
+            "mabox--use1-az4--x-s3",
+            "us-east-1",
+            Some("access-key"),
+            Some("secret-key"),
+            None,
+        )
+        .expect("S3 Express store");
+        assert!(!express.bucket.is_path_style());
+        assert!(express.bucket.is_subdomain_style());
+        assert_eq!(
+            express.bucket.url(),
+            "https://mabox--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com"
+        );
+
+        let express_upper = S3ObjectStore::new(
+            "https://S3EXPRESS-usw2-az1.us-west-2.amazonaws.com:443/",
+            "mabox--usw2-az1--x-s3",
+            "us-west-2",
+            Some("access-key"),
+            Some("secret-key"),
+            None,
+        )
+        .expect("uppercase S3 Express store");
+        assert!(!express_upper.bucket.is_path_style());
+
+        let regional = S3ObjectStore::new(
+            "https://s3.us-east-1.amazonaws.com",
+            "mabox",
+            "us-east-1",
+            Some("access-key"),
+            Some("secret-key"),
+            None,
+        )
+        .expect("standard S3 store");
+        assert!(regional.bucket.is_path_style());
+        assert_eq!(
+            regional.bucket.url(),
+            "https://s3.us-east-1.amazonaws.com/mabox"
+        );
+
+        let minio = S3ObjectStore::new(
+            "http://127.0.0.1:9000",
+            "mabox",
+            "us-east-1",
+            Some("access-key"),
+            Some("secret-key"),
+            None,
+        )
+        .expect("MinIO store");
+        assert!(minio.bucket.is_path_style());
+        assert_eq!(minio.bucket.url(), "http://127.0.0.1:9000/mabox");
+
+        let path_with_express_segment = S3ObjectStore::new(
+            "https://minio.example.test/s3express-prefix",
+            "mabox",
+            "us-east-1",
+            Some("access-key"),
+            Some("secret-key"),
+            None,
+        )
+        .expect("path-prefixed custom S3 store");
+        assert!(path_with_express_segment.bucket.is_path_style());
+
+        assert_eq!(
+            minio.concurrent_downloads(),
+            DEFAULT_S3_CONCURRENT_DOWNLOADS
+        );
+        assert_eq!(
+            minio
+                .clone()
+                .with_concurrent_downloads(0)
+                .concurrent_downloads(),
+            1
+        );
+        assert_eq!(minio.with_concurrent_downloads(8).concurrent_downloads(), 8);
+    }
+
+    #[test]
+    fn s3_object_store_multipart_put_and_conditional_complete() {
+        let directory = TestDirectory::new("s3-multipart-put");
+        let server = MockS3Server::start();
+        let store = S3ObjectStore::new(
+            &server.endpoint(),
+            "mabox",
+            "us-east-1",
+            Some("access-key"),
+            Some("secret-key"),
+            None,
+        )
+        .expect("build S3 store");
+
+        let payload_len = s3::bucket::CHUNK_SIZE + 4096;
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|idx| u8::try_from((idx * 19 + (idx >> 8) * 11) & 0xFF).expect("masked byte"))
+            .collect();
+        let source = directory.path.join("multipart.bin");
+        fs::write(&source, &payload).expect("write multipart source");
+
+        let put_bytes = store
+            .put("blobs/mp-regular", &source)
+            .expect("regular multipart put");
+        assert_eq!(put_bytes, payload_len as u64);
+        assert_eq!(
+            server.get_object("/mabox/blobs/mp-regular"),
+            Some(payload.clone())
+        );
+
+        let inserted = store
+            .put_if_absent("blobs/mp-cond", &source)
+            .expect("conditional multipart put (absent)");
+        assert!(inserted);
+        assert_eq!(server.get_object("/mabox/blobs/mp-cond"), Some(payload));
+
+        // Second put_if_absent short-circuits via pooled HEAD before uploading parts.
+        let requests_before = server.request_count();
+        let inserted_again = store
+            .put_if_absent("blobs/mp-cond", &source)
+            .expect("conditional multipart put (exists via HEAD)");
+        assert!(!inserted_again);
+        assert_eq!(server.request_count(), requests_before + 1);
+
+        // Simulated race after HEAD miss: conditional CompleteMultipartUpload
+        // receives 412, aborts the upload, and returns Ok(false).
+        let race_inserted = store
+            .put_multipart("blobs/mp-cond", &source, true)
+            .expect("conditional multipart race maps 412 to Ok(false)");
+        assert!(!race_inserted);
+        assert_eq!(server.aborted_upload_count(), 1);
+        assert_eq!(
+            server.complete_if_none_match(),
+            vec![None, Some("*".to_owned()), Some("*".to_owned())]
+        );
     }
 
     #[test]

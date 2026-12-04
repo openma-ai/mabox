@@ -1,0 +1,689 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-04_aws_c7i-metal-24xl_prod",
+  "timestamp_utc": "2026-12-04T16:20:00Z",
+  "profile": "production",
+  "notes": "Production bare-metal benchmark on AWS c7i.metal-24xl (96 vCPU / 192 GiB L0 bare metal) with ALL 7 production switches ON (PG17 normalized 17 tables over TLS, CN-bound rustls mTLS + Bearer Token, MABOX_TAP_NETWORKING=true + nftables anti-SSRF, 85%/75% memory guardrails, real AWS S3 via $0 VPC Gateway Endpoint, 3-node private VPC, zero-DB mabox-edge-proxy data plane). All 7 unmodified official computesdk/benchmarks suites passed 100%, including DAX 8C/16G 7/7 phases (73.0s). Canonical pricing: AWS us-east-1 1-Year Standard RI / EC2 Instance Savings Plan (No Upfront) at 70% utilization ($2.8339/hr host -> $0.0843/hr per active 2C/2G sandbox; 100% capacity = $0.0590/hr). Honest caveats recorded for next iteration: (1) c7i.metal-24xl has no local NVMe (EBS gp3 155 MB/s 4K randwrite vs 800-1384 MB/s NVMe competitors); (2) default template booted cold Linux 6.1 kernel rather than pre-baked golden_snapshot; (3) bare Debian image spent 22.1s in DAX prepare installing Node via apt; (4) pause synchronously waited for 2 GiB S3 upload (2.95s); (5) 8 GiB restore in S3 step hit shared_local_memory (581.3ms) whereas 3x 2 GiB runs verified cold UFFD lazy_remote=true (p50 404.8ms); (6) StarSling HPC repo loops and RunsOn CI suites were not executed in this run and remain queued for the post-optimization run.",
+  "git": {
+    "commit": "42835ae8",
+    "branch": "main",
+    "before_commit": "b846e18b",
+    "pr_url": null
+  },
+  "environment": {
+    "provider": "aws",
+    "region": "ap-southeast-2b",
+    "instance_type": "c7i.metal-24xl",
+    "virtualization": "l0_bare_metal",
+    "cpu_model": "Intel Xeon Platinum 8488C (Sapphire Rapids, 96 vCPU single NUMA 0-95, SHA-NI enabled)",
+    "vcpus": 96,
+    "memory_gib": 192,
+    "local_nvme": "None (150 GB EBS gp3 XFS reflink=1, 16,000 IOPS / 1,000 MB/s)",
+    "kernel": "Linux 6.1.102 (guest) / Ubuntu 24.04 L0 bare-metal host",
+    "firecracker_version": "v1.18.0",
+    "object_store_provider": "s3",
+    "object_store_bucket": "s3://mabox-bench-c7i-metal-1796398186 (ap-southeast-2 via $0 VPC Gateway Endpoint, destroyed)",
+    "control_plane_topology": "3-node private VPC: ctrl (c7i.2xlarge: PG17 TLS + mabox-control-server :8443 CN-mTLS + mabox-edge-proxy :8080/:9443) + node-metal (c7i.metal-24xl) + node-peer (c7i.2xlarge)"
+  },
+  "production_checks": {
+    "postgres_normalized": true,
+    "mtls_and_token_auth": true,
+    "tap_and_nftables_firewall": true,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": true,
+    "multi_node_private_network": true,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "pricing_model": "aws_us_east_1_1yr_reserved_no_upfront",
+    "host_hourly_usd": 2.8339,
+    "active_2c_2g_slots_100pct": 48,
+    "unit_cost_2c_2g_100pct_usd_hr": 0.059,
+    "unit_cost_2c_2g_70pct_usd_hr": 0.0843,
+    "notes": "AWS Pricing API exact rate for c7i.metal-24xl Linux in us-east-1: 1-Year Standard RI / EC2 Instance Savings Plan (No Upfront) = $2.8339/hr. 70% fleet utilization ($0.0843/hr) aligns with competitor retail pricing by amortizing 30% idle headroom. (Actual benchmark run in ap-southeast-2 On-Demand $5.5944/hr was terminated immediately after capture.)"
+  },
+  "suites": {
+    "s1_tti_computesdk": {
+      "sequential_10x": {
+        "n": 10,
+        "success_rate": 1.0,
+        "min_ms": 486.61,
+        "p50_ms": 506.54,
+        "max_ms": 519.23,
+        "samples_ms": [
+          519.23,
+          508.58,
+          496.98,
+          512.26,
+          492.5,
+          486.61,
+          517.23,
+          504.49,
+          513.26,
+          487.03
+        ]
+      },
+      "burst_10x": {
+        "n": 10,
+        "concurrency": 10,
+        "success_rate": 1.0,
+        "min_ms": 600.4,
+        "p50_ms": 644.79,
+        "max_ms": 671.24
+      },
+      "burst_25x": {
+        "provider": "mabox",
+        "mode": "concurrent",
+        "concurrency": 25,
+        "wallClockMs": 1001.45,
+        "timeToFirstReadyMs": 718.12,
+        "iterations": [
+          {
+            "ttiMs": 857.17
+          },
+          {
+            "ttiMs": 994.91
+          },
+          {
+            "ttiMs": 717.12
+          },
+          {
+            "ttiMs": 994.41
+          },
+          {
+            "ttiMs": 822
+          },
+          {
+            "ttiMs": 741.49
+          },
+          {
+            "ttiMs": 910.65
+          },
+          {
+            "ttiMs": 908.63
+          },
+          {
+            "ttiMs": 910.2
+          },
+          {
+            "ttiMs": 998.96
+          },
+          {
+            "ttiMs": 886
+          },
+          {
+            "ttiMs": 908.77
+          },
+          {
+            "ttiMs": 872.46
+          },
+          {
+            "ttiMs": 994.67
+          },
+          {
+            "ttiMs": 996.24
+          },
+          {
+            "ttiMs": 991.76
+          },
+          {
+            "ttiMs": 885.36
+          },
+          {
+            "ttiMs": 855.65
+          },
+          {
+            "ttiMs": 941.21
+          },
+          {
+            "ttiMs": 994.19
+          },
+          {
+            "ttiMs": 992.08
+          },
+          {
+            "ttiMs": 991.86
+          },
+          {
+            "ttiMs": 1000.45
+          },
+          {
+            "ttiMs": 941.41
+          },
+          {
+            "ttiMs": 1000.02
+          }
+        ],
+        "summary": {
+          "ttiMs": {
+            "median": 941.21,
+            "p95": 998.96,
+            "p99": 1000.02
+          }
+        },
+        "compositeScore": 90.36,
+        "successRate": 1
+      },
+      "native_edge_seq_10x": {
+        "stats": {
+          "n": 10,
+          "samples_ms": [
+            414.77,
+            256.44,
+            270.55,
+            277.78,
+            251.41,
+            278.26,
+            257.76,
+            276.56,
+            274.23,
+            258.85
+          ],
+          "min_ms": 251.41,
+          "p50_ms": 272.39,
+          "mean_ms": 281.66,
+          "p95_ms": 353.34,
+          "p99_ms": 402.48,
+          "max_ms": 414.77
+        },
+        "computesdk_score": {
+          "total_attempts": 10,
+          "succeeded": 10,
+          "success_rate": 1.0,
+          "trimmed_p50_ms": 272.39,
+          "trimmed_p95_ms": 353.34,
+          "trimmed_p99_ms": 402.48,
+          "ceiling_ms": 10000.0,
+          "score_0_to_100": 96.88
+        }
+      },
+      "native_burst_32x": {
+        "concurrency": 32,
+        "stats": {
+          "n": 32,
+          "samples_ms": [
+            611.14,
+            685.99,
+            649.01,
+            750.88,
+            806.01,
+            866.45,
+            713.25,
+            717.37,
+            888.87,
+            840.93,
+            930.98,
+            916.55,
+            954.15,
+            973.36,
+            1029.31,
+            973.33,
+            917.58,
+            989.99,
+            1082.39,
+            923.37,
+            1028.49,
+            1031.75,
+            987.15,
+            1117.07,
+            1142.77,
+            1185.32,
+            1164.12,
+            1257.57,
+            1289.06,
+            1362.47,
+            1456.18,
+            1365.87
+          ],
+          "min_ms": 611.14,
+          "p50_ms": 973.35,
+          "mean_ms": 987.77,
+          "p95_ms": 1364.0,
+          "p99_ms": 1428.18,
+          "max_ms": 1456.18
+        },
+        "computesdk_score": {
+          "total_attempts": 32,
+          "succeeded": 32,
+          "success_rate": 1.0,
+          "trimmed_p50_ms": 973.34,
+          "trimmed_p95_ms": 1329.44,
+          "trimmed_p99_ms": 1364.89,
+          "ceiling_ms": 10000.0,
+          "score_0_to_100": 88.79
+        }
+      }
+    },
+    "s2_lifecycle_and_exec": {
+      "edge_exec_rtt_zero_db": {
+        "sh_echo_ok": {
+          "n": 50,
+          "samples_ms": [
+            1.79,
+            1.46,
+            1.37,
+            1.27,
+            1.36,
+            1.45,
+            1.15,
+            1.38,
+            1.39,
+            1.19,
+            1.37,
+            1.33,
+            1.11,
+            1.25,
+            1.11,
+            1.63,
+            1.41,
+            1.46,
+            1.29,
+            1.44,
+            1.37,
+            1.42,
+            1.31,
+            1.45,
+            1.55,
+            1.18,
+            1.02,
+            1.11,
+            1.41,
+            1.45,
+            1.56,
+            1.32,
+            1.18,
+            0.91,
+            1.03,
+            1.16,
+            1.08,
+            0.95,
+            0.78,
+            1.0,
+            1.13,
+            0.91,
+            1.01,
+            1.08,
+            0.88,
+            1.01,
+            0.92,
+            0.99,
+            1.14,
+            1.12
+          ],
+          "min_ms": 0.78,
+          "p50_ms": 1.22,
+          "mean_ms": 1.23,
+          "p95_ms": 1.56,
+          "p99_ms": 1.71,
+          "max_ms": 1.79
+        },
+        "node_eval": {
+          "n": 20,
+          "samples_ms": [
+            464.72,
+            26.42,
+            24.16,
+            21.73,
+            22.07,
+            23.27,
+            22.04,
+            20.84,
+            25.3,
+            20.83,
+            21.73,
+            21.7,
+            20.29,
+            20.73,
+            18.67,
+            20.64,
+            18.72,
+            20.27,
+            20.76,
+            22.61
+          ],
+          "min_ms": 18.67,
+          "p50_ms": 21.71,
+          "mean_ms": 43.88,
+          "p95_ms": 48.34,
+          "p99_ms": 381.44,
+          "max_ms": 464.72
+        }
+      },
+      "computesdk_pause_resume": {
+        "n": 3,
+        "success_rate": 1.0,
+        "same_box": true,
+        "create_p50_ms": 113.33,
+        "populate_p50_ms": 172.74,
+        "pause_upload_s3_p50_ms": 2952.22,
+        "resume_p50_ms": 101.2,
+        "verify_p50_ms": 0.95,
+        "destroy_p50_ms": 144.92,
+        "resume_samples_ms": [
+          94.18,
+          101.2,
+          102.28
+        ]
+      }
+    },
+    "s3_cold_s3_restore": {
+      "metal_2g_pause_upload_s3_s": 3.331,
+      "same_node_affinity_hit": {
+        "restore_api_ms": 113.2,
+        "first_shell_exec_ms": 34.17,
+        "e2e_restore_plus_shell_ms": 147.41,
+        "scan_64mib_live_ram_exec_ms": 116.19,
+        "e2e_restore_plus_64mib_scan_ms": 263.62,
+        "ram_verified": true
+      },
+      "cold_2g_uffd_lazy_remote_p50": {
+        "restore_api_ms": 363.17,
+        "first_shell_exec_ms": 34.67,
+        "e2e_restore_plus_shell_ms": 404.75,
+        "scan_64mib_live_ram_exec_ms": 151.04,
+        "e2e_restore_plus_64mib_scan_ms": 550.34,
+        "second_64mib_scan_exec_ms": 79.08
+      },
+      "cold_2g_runs": [
+        {
+          "restore_api_ms": 354.78,
+          "first_shell_exec_ms": 76.65,
+          "e2e_restore_plus_shell_ms": 431.46,
+          "scan_64mib_live_ram_exec_ms": 151.87,
+          "e2e_restore_plus_64mib_scan_ms": 583.35,
+          "second_64mib_scan_exec_ms": 83.23,
+          "ram_verified": true,
+          "run": 1,
+          "uffd_stats": {
+            "raw_log": "Dec 04 16:07:55 ip-172-31-47-33 mabox-node-agent[29817]: mabox uffd active sandbox_id=s3-cold2g-1796400412-1 checkpoint_id=ckpt-p2-1796400412 socket=/mnt/mabox/state/sandboxes/s3-cold2g-1796400412-1/uffd.sock layers=0 extents=0 prefetch_pages=16 lazy_remote=true\nDec 04 16:10:31 ip-172-31-47-33 mabox-node-agent[30176]: mabox uffd active sandbox_id=s3-cold2g-1796400578-1 checkpoint_id=ckpt-2g-1796400578 socket=/mnt/mabox/state/sandboxes/s3-cold2g-1796400578-1/uffd.sock layers=0 extents=0 prefetch_pages=16 lazy_remote=true",
+            "prefetch_pages": 16
+          }
+        },
+        {
+          "restore_api_ms": 370.06,
+          "first_shell_exec_ms": 34.67,
+          "e2e_restore_plus_shell_ms": 404.75,
+          "scan_64mib_live_ram_exec_ms": 145.58,
+          "e2e_restore_plus_64mib_scan_ms": 550.34,
+          "second_64mib_scan_exec_ms": 77.54,
+          "ram_verified": true,
+          "run": 2,
+          "uffd_stats": {
+            "raw_log": "Dec 04 16:10:31 ip-172-31-47-33 mabox-node-agent[30176]: mabox uffd active sandbox_id=s3-cold2g-1796400578-1 checkpoint_id=ckpt-2g-1796400578 socket=/mnt/mabox/state/sandboxes/s3-cold2g-1796400578-1/uffd.sock layers=0 extents=0 prefetch_pages=16 lazy_remote=true\nDec 04 16:11:05 ip-172-31-47-33 mabox-node-agent[30489]: mabox uffd active sandbox_id=s3-cold2g-1796400578-2 checkpoint_id=ckpt-2g-1796400578 socket=/mnt/mabox/state/sandboxes/s3-cold2g-1796400578-2/uffd.sock layers=0 extents=0 prefetch_pages=16 lazy_remote=true",
+            "prefetch_pages": 16
+          }
+        },
+        {
+          "restore_api_ms": 363.17,
+          "first_shell_exec_ms": 33.24,
+          "e2e_restore_plus_shell_ms": 396.44,
+          "scan_64mib_live_ram_exec_ms": 151.04,
+          "e2e_restore_plus_64mib_scan_ms": 547.5,
+          "second_64mib_scan_exec_ms": 79.08,
+          "ram_verified": true,
+          "run": 3,
+          "uffd_stats": {
+            "raw_log": "Dec 04 16:10:31 ip-172-31-47-33 mabox-node-agent[30176]: mabox uffd active sandbox_id=s3-cold2g-1796400578-1 checkpoint_id=ckpt-2g-1796400578 socket=/mnt/mabox/state/sandboxes/s3-cold2g-1796400578-1/uffd.sock layers=0 extents=0 prefetch_pages=16 lazy_remote=true\nDec 04 16:11:05 ip-172-31-47-33 mabox-node-agent[30489]: mabox uffd active sandbox_id=s3-cold2g-1796400578-2 checkpoint_id=ckpt-2g-1796400578 socket=/mnt/mabox/state/sandboxes/s3-cold2g-1796400578-2/uffd.sock layers=0 extents=0 prefetch_pages=16 lazy_remote=true\nDec 04 16:11:39 ip-172-31-47-33 mabox-node-agent[30789]: mabox uffd active sandbox_id=s3-cold2g-1796400578-3 checkpoint_id=ckpt-2g-1796400578 socket=/mnt/mabox/state/sandboxes/s3-cold2g-1796400578-3/uffd.sock layers=0 extents=0 prefetch_pages=16 lazy_remote=true",
+            "prefetch_pages": 16
+          }
+        }
+      ],
+      "warm_local_8g_ram": {
+        "note": "Restored via shared_local_memory (file_map_private) after 8 GiB S3 pause+upload; not cold remote purge",
+        "pause_upload_s3_s": 10.238,
+        "restore_api_ms": 537.92,
+        "e2e_restore_plus_shell_ms": 581.32,
+        "verified": true
+      }
+    },
+    "s4_rl_fanout": {
+      "fanout_16": {
+        "fanout_n": 16,
+        "parent_pause_commit_ms": 2951.88,
+        "fork_latency": {
+          "n": 16,
+          "samples_ms": [
+            196.58,
+            323.64,
+            487.11,
+            514.36,
+            501.25,
+            309.31,
+            355.19,
+            579.21,
+            518.17,
+            590.51,
+            447.81,
+            339.21,
+            452.2,
+            591.8,
+            481.76,
+            365.16
+          ],
+          "min_ms": 196.58,
+          "p50_ms": 466.98,
+          "mean_ms": 440.83,
+          "p95_ms": 590.83,
+          "p99_ms": 591.61,
+          "max_ms": 591.8
+        },
+        "fanout_wall_s": 0.638,
+        "forks_per_sec": 25.09,
+        "isolation_verified": "16/16"
+      },
+      "fanout_32": {
+        "fanout_n": 32,
+        "parent_pause_commit_ms": 2973.82,
+        "fork_latency": {
+          "n": 32,
+          "samples_ms": [
+            395.75,
+            455.75,
+            359.95,
+            708.99,
+            511.14,
+            872.78,
+            639.15,
+            652.13,
+            674.14,
+            486.91,
+            833.38,
+            956.82,
+            759.04,
+            944.2,
+            717.3,
+            768.94,
+            929.26,
+            742.42,
+            776.15,
+            761.73,
+            966.58,
+            993.63,
+            1039.51,
+            1102.24,
+            1048.19,
+            1059.13,
+            1011.22,
+            983.95,
+            796.04,
+            744.89,
+            1045.39,
+            1011.66
+          ],
+          "min_ms": 359.95,
+          "p50_ms": 786.1,
+          "mean_ms": 804.64,
+          "p95_ms": 1053.11,
+          "p99_ms": 1088.88,
+          "max_ms": 1102.24
+        },
+        "fanout_wall_s": 1.257,
+        "forks_per_sec": 25.46,
+        "isolation_verified": "32/32"
+      }
+    },
+    "s5_computesdk_dax_cpu_io": {
+      "dax_8c_16g": {
+        "phases_completed": 7,
+        "phases_total": 7,
+        "total_ms": 73034,
+        "prepare_ms": 22095,
+        "cache_clear_ms": 115,
+        "bun_download_ms": 1676,
+        "bun_unpack_ms": 616,
+        "clone_ms": 5158,
+        "install_ms": 9464,
+        "typecheck_ms": 28606,
+        "disk_after_install_bytes": 3248570368,
+        "commit": "08fb47373509ba64b13441061314eeacf4264f51"
+      },
+      "cpu_openssl_sha256": {
+        "small_1c_2g": {
+          "single_mbps": 1329.71,
+          "multi_mbps": 1325.61,
+          "scaling": 1.0
+        },
+        "medium_2c_4g": {
+          "single_mbps": 1285.92,
+          "multi_mbps": 2571.84,
+          "scaling": 2.0
+        },
+        "large_4c_8g": {
+          "single_mbps": 1297.57,
+          "multi_mbps": 5113.06,
+          "scaling": 3.94
+        },
+        "xlarge_8c_16g": {
+          "single_mbps": 1297.57,
+          "multi_mbps": 10046.71,
+          "scaling": 7.72
+        }
+      },
+      "fs_io_sqlite": {
+        "default_wal_60k": {
+          "score": 84.8,
+          "total_ms": 1426.2,
+          "reads_qps": 7253.5,
+          "verified": true
+        },
+        "fsync_full_25k": {
+          "score": 92.9,
+          "total_ms": 613.43,
+          "reads_qps": 7837.7,
+          "verified": true
+        },
+        "large_wal_250k": {
+          "score": 52.5,
+          "total_ms": 7208.45,
+          "reads_qps": 7201.2,
+          "verified": true
+        }
+      },
+      "guest_fio_4k_randwrite": {
+        "iops": 39574.9,
+        "bw_mib_s": 154.59,
+        "lat_p50_us": 26.8,
+        "lat_p99_us": 125.4
+      }
+    },
+    "s6_saturated_75pct": {
+      "background_sandboxes": 36,
+      "background_allocated_vcpu": 72,
+      "background_allocated_ram_gib": 72,
+      "tti_stats": {
+        "n": 5,
+        "samples_ms": [
+          360.04,
+          353.74,
+          345.58,
+          361.49,
+          354.9
+        ],
+        "min_ms": 345.58,
+        "p50_ms": 354.9,
+        "mean_ms": 355.15,
+        "p95_ms": 361.2,
+        "p99_ms": 361.43,
+        "max_ms": 361.49
+      },
+      "computesdk_score": {
+        "total_attempts": 5,
+        "succeeded": 5,
+        "success_rate": 1.0,
+        "trimmed_p50_ms": 354.9,
+        "trimmed_p95_ms": 361.2,
+        "trimmed_p99_ms": 361.43,
+        "ceiling_ms": 10000.0,
+        "score_0_to_100": 96.43
+      }
+    },
+    "tti": {
+      "sequential": {
+        "description": "Official unmodified computesdk/benchmarks tti (10x1, node -v) over zero-DB mabox-edge-proxy",
+        "success_rate": 1.0,
+        "stats": {
+          "n": 10,
+          "success_rate": 1.0,
+          "min_ms": 486.61,
+          "p50_ms": 506.54,
+          "max_ms": 519.23,
+          "samples_ms": [
+            519.23,
+            508.58,
+            496.98,
+            512.26,
+            492.5,
+            486.61,
+            517.23,
+            504.49,
+            513.26,
+            487.03
+          ]
+        }
+      }
+    },
+    "lifecycle": {
+      "computesdk_pause_resume": {
+        "n": 3,
+        "success_rate": 1.0,
+        "same_box": true,
+        "create_p50_ms": 113.33,
+        "populate_p50_ms": 172.74,
+        "pause_p50_ms": 2952.22,
+        "pause_upload_s3_p50_ms": 2952.22,
+        "resume_p50_ms": 101.2,
+        "verify_p50_ms": 0.95,
+        "destroy_p50_ms": 144.92,
+        "resume_samples_ms": [
+          94.18,
+          101.2,
+          102.28
+        ]
+      },
+      "hibernate_resume_all": {
+        "n": 3,
+        "p50_ms": 101.2,
+        "min_ms": 94.18,
+        "max_ms": 102.28
+      }
+    },
+    "remote_restore": {
+      "same_node_affinity_hit": {
+        "restore_api_ms": 113.2,
+        "first_shell_exec_ms": 34.17,
+        "e2e_restore_plus_shell_ms": 147.41,
+        "scan_64mib_live_ram_exec_ms": 116.19,
+        "e2e_restore_plus_64mib_scan_ms": 263.62,
+        "ram_verified": true
+      },
+      "cold_p50": {
+        "restore_api_ms": 363.17,
+        "first_shell_exec_ms": 34.67,
+        "e2e_restore_plus_shell_ms": 404.75,
+        "scan_64mib_live_ram_exec_ms": 151.04,
+        "e2e_restore_plus_64mib_scan_ms": 550.34,
+        "second_64mib_scan_exec_ms": 79.08
+      }
+    }
+  }
+}

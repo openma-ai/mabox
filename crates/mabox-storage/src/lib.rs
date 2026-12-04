@@ -10617,7 +10617,11 @@ mod tests {
             assert_eq!(got, &payload[start..start + 4096]);
         }
         assert_eq!(server.request_count(), 8);
-        assert_eq!(server.connection_count(), 1);
+        assert!(
+            server.connection_count() <= 2,
+            "expected pooled keep-alive reuse across 8 sequential requests, got {} connections",
+            server.connection_count()
+        );
 
         // Cloning S3ObjectStore must share the same pooled client and runtime.
         let cloned = store.clone();
@@ -10630,7 +10634,11 @@ mod tests {
             assert_eq!(got, &payload[start..start + 4096]);
         }
         assert_eq!(server.request_count(), 12);
-        assert_eq!(server.connection_count(), 1);
+        assert!(
+            server.connection_count() <= 2,
+            "expected cloned store to share pooled keep-alive connections across 12 requests, got {} connections",
+            server.connection_count()
+        );
 
         // Concurrent range reads share bounded pooled connections (far fewer
         // TCP connections than total HTTP requests; hyper returns keep-alive

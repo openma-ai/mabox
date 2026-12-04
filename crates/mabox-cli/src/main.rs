@@ -5,6 +5,7 @@
 //! against both local `mabox dev` and remote cloud `mabox-control-server`
 //! deployments.
 
+mod apple_routing;
 mod dev_server;
 mod http_client;
 mod local_attach;
@@ -82,28 +83,29 @@ impl GlobalOpts {
 }
 
 #[derive(Clone, Debug)]
-struct CreateFlags {
-    sandbox_id: Option<String>,
-    node_id: Option<String>,
-    template: Option<String>,
-    image_ref: String,
-    profile: Option<String>,
-    vcpu_count: u8,
-    memory_mib: u32,
-    disk_size_mib: Option<u32>,
-    hard_ttl_ms: Option<u64>,
-    lease_ttl_ms: Option<u64>,
-    renewal_window_ms: u64,
-    deny_network: bool,
-    allow_private_ips: bool,
-    network_mode: NetworkMode,
-    net_rules: Vec<NetworkRule>,
-    allowed_hosts: Vec<String>,
-    blocked_hosts: Vec<String>,
-    secrets: Vec<SecretBinding>,
-    mounts: Vec<MountSpec>,
-    shadow_hides: Vec<String>,
-    labels: BTreeMap<String, String>,
+pub(crate) struct CreateFlags {
+    pub(crate) sandbox_id: Option<String>,
+    pub(crate) node_id: Option<String>,
+    pub(crate) pool: Option<String>,
+    pub(crate) template: Option<String>,
+    pub(crate) image_ref: String,
+    pub(crate) profile: Option<String>,
+    pub(crate) vcpu_count: u8,
+    pub(crate) memory_mib: u32,
+    pub(crate) disk_size_mib: Option<u32>,
+    pub(crate) hard_ttl_ms: Option<u64>,
+    pub(crate) lease_ttl_ms: Option<u64>,
+    pub(crate) renewal_window_ms: u64,
+    pub(crate) deny_network: bool,
+    pub(crate) allow_private_ips: bool,
+    pub(crate) network_mode: NetworkMode,
+    pub(crate) net_rules: Vec<NetworkRule>,
+    pub(crate) allowed_hosts: Vec<String>,
+    pub(crate) blocked_hosts: Vec<String>,
+    pub(crate) secrets: Vec<SecretBinding>,
+    pub(crate) mounts: Vec<MountSpec>,
+    pub(crate) shadow_hides: Vec<String>,
+    pub(crate) labels: BTreeMap<String, String>,
 }
 
 impl Default for CreateFlags {
@@ -111,6 +113,7 @@ impl Default for CreateFlags {
         Self {
             sandbox_id: None,
             node_id: None,
+            pool: None,
             template: None,
             image_ref: "/rootfs.ext4".to_owned(),
             profile: None,
@@ -174,7 +177,7 @@ impl CreateFlags {
 
         let mut policy = SandboxPolicy {
             profile: self.profile.clone(),
-            pool: String::new(),
+            pool: self.pool.clone().unwrap_or_default(),
             disk_size_mib: self.disk_size_mib,
             autopause: mabox_control::AutopausePolicy::default(),
             network,
@@ -760,11 +763,13 @@ async fn cmd_create(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn cmd_run(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, String> {
     let mut cwd: Option<String> = None;
     let mut env_vars = BTreeMap::new();
     let mut timeout_ms: Option<u64> = None;
     let mut stream = false;
+    let mut auto_apple = apple_routing::AutoAppleOpts::default();
 
     // Split on `--` first so guest command flags aren't parsed as mabox flags.
     let (flag_slice, cmd_slice) = match args.iter().position(|a| a == "--") {
@@ -795,6 +800,25 @@ async fn cmd_run(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, 
                 stream = true;
                 i += 1;
             }
+            "--auto-apple" => {
+                auto_apple.enabled = true;
+                i += 1;
+            }
+            "--macos-pool" => {
+                auto_apple.macos_pool = take_value(flag_slice, &mut i, "--macos-pool")?;
+                auto_apple.enabled = true;
+            }
+            "--macos-image" => {
+                auto_apple.macos_image_ref = take_value(flag_slice, &mut i, "--macos-image")?;
+                auto_apple.enabled = true;
+            }
+            "--workspace" => {
+                auto_apple.workspace_dir = Some(take_value(flag_slice, &mut i, "--workspace")?);
+            }
+            "--macos-workspace" => {
+                auto_apple.macos_workspace_dir =
+                    Some(take_value(flag_slice, &mut i, "--macos-workspace")?);
+            }
             _ => {
                 filtered_create_args.push(flag_slice[i].clone());
                 i += 1;
@@ -819,7 +843,20 @@ async fn cmd_run(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, 
         .ok_or_else(|| "control plane omitted sandbox id".to_owned())?
         .to_owned();
 
-    let exec_result = if stream {
+    let exec_result = if auto_apple.enabled {
+        apple_routing::execute_auto_apple(
+            &client,
+            &globals.tenant,
+            &sandbox_id,
+            &command,
+            cwd,
+            env_vars,
+            timeout_ms,
+            &auto_apple,
+            globals.json_output,
+        )
+        .await
+    } else if stream {
         execute_command_streaming(
             &client,
             &globals.tenant,
@@ -861,6 +898,7 @@ struct ExecCmdArgs {
     timeout_ms: Option<u64>,
     stream: bool,
     detach: bool,
+    auto_apple: apple_routing::AutoAppleOpts,
     command: Vec<String>,
 }
 
@@ -871,6 +909,7 @@ fn parse_exec_args(globals: &mut GlobalOpts, args: &[String]) -> Result<ExecCmdA
     let mut timeout_ms: Option<u64> = None;
     let mut stream = false;
     let mut detach = false;
+    let mut auto_apple = apple_routing::AutoAppleOpts::default();
     let mut command: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -910,6 +949,25 @@ fn parse_exec_args(globals: &mut GlobalOpts, args: &[String]) -> Result<ExecCmdA
                 detach = true;
                 i += 1;
             }
+            "--auto-apple" => {
+                auto_apple.enabled = true;
+                i += 1;
+            }
+            "--macos-pool" => {
+                auto_apple.macos_pool = take_value(args, &mut i, "--macos-pool")?;
+                auto_apple.enabled = true;
+            }
+            "--macos-image" => {
+                auto_apple.macos_image_ref = take_value(args, &mut i, "--macos-image")?;
+                auto_apple.enabled = true;
+            }
+            "--workspace" => {
+                auto_apple.workspace_dir = Some(take_value(args, &mut i, "--workspace")?);
+            }
+            "--macos-workspace" => {
+                auto_apple.macos_workspace_dir =
+                    Some(take_value(args, &mut i, "--macos-workspace")?);
+            }
             other if sandbox_id.is_none() && !other.starts_with('-') => {
                 sandbox_id = Some(other.to_owned());
                 i += 1;
@@ -924,8 +982,11 @@ fn parse_exec_args(globals: &mut GlobalOpts, args: &[String]) -> Result<ExecCmdA
     if stream && detach {
         return Err("`--stream` and `--detach` cannot be combined".to_owned());
     }
+    if auto_apple.enabled && detach {
+        return Err("`--auto-apple` and `--detach` cannot be combined".to_owned());
+    }
     let sandbox_id = sandbox_id.ok_or_else(|| {
-        "usage: mabox exec <sandbox> [--stream|--detach] [--cwd DIR] [-e KEY=VAL] [--timeout-ms MS] -- <program> [args...]"
+        "usage: mabox exec <sandbox> [--stream|--detach|--auto-apple] [--cwd DIR] [-e KEY=VAL] [--timeout-ms MS] -- <program> [args...]"
             .to_owned()
     })?;
     if command.is_empty() {
@@ -939,6 +1000,7 @@ fn parse_exec_args(globals: &mut GlobalOpts, args: &[String]) -> Result<ExecCmdA
         timeout_ms,
         stream,
         detach,
+        auto_apple,
         command,
     })
 }
@@ -946,12 +1008,26 @@ fn parse_exec_args(globals: &mut GlobalOpts, args: &[String]) -> Result<ExecCmdA
 async fn cmd_exec(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, String> {
     if args.iter().any(|a| a == "-h" || a == "--help") && !args.iter().any(|a| a == "--") {
         println!(
-            "Usage: mabox exec <sandbox> [OPTIONS] -- <program> [args...]\n\n  --stream          Stream stdout/stderr chunks live as the process runs\n  --detach, -d      Submit command asynchronously and print its operation_id\n  --cwd, -w DIR     Working directory inside the sandbox\n  --env, -e K=V     Inject environment variable (repeatable)\n  --timeout-ms MS   Guest execution timeout in milliseconds"
+            "Usage: mabox exec <sandbox> [OPTIONS] -- <program> [args...]\n\n  --stream              Stream stdout/stderr chunks live as the process runs\n  --detach, -d          Submit command asynchronously and print its operation_id\n  --auto-apple          Transparently offload Apple tools (xcodebuild/xcrun/simctl/codesign) to macOS pool\n  --macos-pool POOL     Target macOS pool for --auto-apple (default macos-arm64)\n  --macos-image REF     Target macOS guest image ref (default macos)\n  --workspace DIR       Linux workspace directory synced during Apple offload (default /workspace)\n  --macos-workspace DIR macOS workspace directory (defaults to --workspace)\n  --cwd, -w DIR         Working directory inside the sandbox\n  --env, -e K=V         Inject environment variable (repeatable)\n  --timeout-ms MS       Guest execution timeout in milliseconds"
         );
         return Ok(ExitCode::SUCCESS);
     }
     let parsed = parse_exec_args(globals, args)?;
     let client = globals.client()?;
+    if parsed.auto_apple.enabled {
+        return apple_routing::execute_auto_apple(
+            &client,
+            &globals.tenant,
+            &parsed.sandbox_id,
+            &parsed.command,
+            parsed.cwd,
+            parsed.env_vars,
+            parsed.timeout_ms,
+            &parsed.auto_apple,
+            globals.json_output,
+        )
+        .await;
+    }
     if parsed.detach {
         let resp = submit_exec_request(
             &client,
@@ -4360,6 +4436,7 @@ fn parse_create_flags(
             }
             "--id" => flags.sandbox_id = Some(take_value(args, &mut i, "--id")?),
             "--node" => flags.node_id = Some(take_value(args, &mut i, "--node")?),
+            "--pool" => flags.pool = Some(take_value(args, &mut i, "--pool")?),
             "--template" | "-t" => flags.template = Some(take_value(args, &mut i, "--template")?),
             "--image" => flags.image_ref = take_value(args, &mut i, "--image")?,
             "--profile" => flags.profile = Some(take_value(args, &mut i, "--profile")?),
@@ -4635,15 +4712,16 @@ async fn select_healthy_node(
         })
 }
 
-async fn create_and_start_sandbox(
+pub(crate) async fn create_and_start_sandbox(
     client: &ApiClient,
     tenant: &str,
     flags: &CreateFlags,
 ) -> Result<Value, String> {
     let sandbox_id = flags.sandbox_id.clone().unwrap_or_else(|| next_id("sb"));
-    let node_id = match &flags.node_id {
-        Some(node) => node.clone(),
-        None => select_healthy_node(client, flags.vcpu_count, flags.memory_mib).await?,
+    let node_id = match (&flags.node_id, &flags.pool) {
+        (Some(node), _) => node.clone(),
+        (None, Some(_)) => "auto".to_owned(),
+        (None, None) => select_healthy_node(client, flags.vcpu_count, flags.memory_mib).await?,
     };
     let policy = flags.build_policy();
     let mut spec = json!({
@@ -4671,6 +4749,9 @@ async fn create_and_start_sandbox(
         "idempotency_key": next_id("create"),
         "now_unix_ms": unix_now_ms(),
     });
+    if let Some(pool) = &flags.pool {
+        create_body["pool"] = json!(pool);
+    }
     if let Some(profile) = &flags.profile {
         create_body["profile"] = json!(profile);
     }
@@ -4701,10 +4782,12 @@ async fn create_and_start_sandbox(
         )
         .await
         .map_err(|e| e.to_string())?;
-    let op_id = assigned["operation_id"]
-        .as_str()
-        .ok_or_else(|| "missing operation_id from assign".to_owned())?;
-    wait_for_operation(client, op_id, READY_TIMEOUT_MS).await?;
+    if !assigned["queued"].as_bool().unwrap_or(false) {
+        let op_id = assigned["operation_id"]
+            .as_str()
+            .ok_or_else(|| "missing operation_id from assign".to_owned())?;
+        wait_for_operation(client, op_id, READY_TIMEOUT_MS).await?;
+    }
     wait_for_observed(client, tenant, &sandbox_id, "Running").await
 }
 
@@ -4925,7 +5008,7 @@ fn should_fallback_to_shell_fs(err: &ApiError) -> bool {
         || (err.status == Some(404) && !err.message.contains("sandbox not found"))
 }
 
-fn percent_encode_query_value(raw: &str) -> String {
+pub(crate) fn percent_encode_query_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -4937,7 +5020,7 @@ fn percent_encode_query_value(raw: &str) -> String {
     out
 }
 
-async fn run_exec_capture(
+pub(crate) async fn run_exec_capture(
     client: &ApiClient,
     tenant: &str,
     sandbox_id: &str,
@@ -5054,7 +5137,7 @@ async fn get_sandbox(client: &ApiClient, tenant: &str, sandbox_id: &str) -> Resu
         .map_err(|e| e.to_string())
 }
 
-async fn destroy_sandbox(
+pub(crate) async fn destroy_sandbox(
     client: &ApiClient,
     tenant: &str,
     sandbox_id: &str,
@@ -6120,5 +6203,71 @@ mod tests {
         assert!(ops_query.contains("kind=exec"));
         assert!(ops_query.contains("phase=succeeded"));
         assert!(ops_query.contains("limit=10"));
+    }
+
+    #[test]
+    fn parses_pool_and_auto_apple_flags() {
+        let mut globals = GlobalOpts::from_env();
+        let (create_flags, _) = parse_create_flags(
+            &mut globals,
+            &[
+                "--pool".to_owned(),
+                "macos-arm64".to_owned(),
+                "--image".to_owned(),
+                "macos".to_owned(),
+            ],
+            false,
+        )
+        .expect("parse create pool flags");
+        assert_eq!(create_flags.pool.as_deref(), Some("macos-arm64"));
+        assert_eq!(create_flags.image_ref, "macos");
+        assert_eq!(create_flags.build_policy().pool, "macos-arm64");
+
+        let exec_args = parse_exec_args(
+            &mut globals,
+            &[
+                "sb-linux-1".to_owned(),
+                "--auto-apple".to_owned(),
+                "--macos-pool".to_owned(),
+                "mac-baremetal".to_owned(),
+                "--macos-image".to_owned(),
+                "macos://xcode-16".to_owned(),
+                "--workspace".to_owned(),
+                "/workspace".to_owned(),
+                "--macos-workspace".to_owned(),
+                "/Users/ci/work".to_owned(),
+                "--".to_owned(),
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "pnpm test && xcodebuild -version".to_owned(),
+            ],
+        )
+        .expect("parse exec auto-apple args");
+        assert!(exec_args.auto_apple.enabled);
+        assert_eq!(exec_args.auto_apple.macos_pool, "mac-baremetal");
+        assert_eq!(exec_args.auto_apple.macos_image_ref, "macos://xcode-16");
+        assert_eq!(
+            exec_args.auto_apple.workspace_dir.as_deref(),
+            Some("/workspace")
+        );
+        assert_eq!(
+            exec_args.auto_apple.macos_workspace_dir.as_deref(),
+            Some("/Users/ci/work")
+        );
+
+        assert!(
+            parse_exec_args(
+                &mut globals,
+                &[
+                    "sb-linux-1".to_owned(),
+                    "--auto-apple".to_owned(),
+                    "--detach".to_owned(),
+                    "--".to_owned(),
+                    "echo".to_owned(),
+                    "hi".to_owned(),
+                ],
+            )
+            .is_err()
+        );
     }
 }

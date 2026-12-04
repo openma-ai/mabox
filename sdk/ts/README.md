@@ -52,6 +52,33 @@ try {
 const tools = sb.asTools();
 ```
 
+## Automatic Linux / macOS Apple Routing
+
+```ts
+import { AppleRouter } from "@mabox/sdk";
+
+await using router = await AppleRouter.open({
+  routing: {
+    linuxPool: "default",
+    macosPool: "macos-arm64",
+    macosLifecycle: "pause", // frees physical Mac 2-VM slot between runs
+    workspaceDir: "/workspace",
+  },
+});
+
+// Pure Linux work creates zero macOS sandboxes
+await router.run("pnpm lint && pnpm test", { cwd: "/workspace" });
+
+// Nested Apple tools (`xcodebuild`, `xcrun`, `simctl`, `codesign`, `pod`, ...)
+// automatically sync `/workspace` to `pool=macos-arm64`, execute on macOS,
+// sync build artifacts back, and relay stdout/stderr/exit code to Linux
+const res = await router.run(
+  "pnpm build && xcodebuild -scheme MyApp build && simctl list devices",
+  { cwd: "/workspace" },
+);
+console.log(res.target, res.offloadedCalls.length);
+```
+
 ## Running Tests
 
 Requires Node.js >= 22.6 (Node 24 runs TypeScript natively with zero install):

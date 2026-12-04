@@ -1442,7 +1442,7 @@ mod tests {
                         }]
                     },
                     "idempotency_key": "vol-dev-create",
-                    "now_unix_ms": 1_000
+                    "now_unix_ms": unix_now_ms()
                 }),
             )
             .await
@@ -1667,7 +1667,7 @@ mod tests {
                         "renewal_window_ms": 30_000
                     },
                     "idempotency_key": "i10-create",
-                    "now_unix_ms": 1_700_000_000_000_u64
+                    "now_unix_ms": unix_now_ms()
                 }),
             )
             .await

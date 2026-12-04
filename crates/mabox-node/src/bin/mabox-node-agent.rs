@@ -24,14 +24,15 @@ use mabox_core::SandboxState;
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
     ContainerRuntime, ContainerRuntimeConfig, ControlTransport, DEFAULT_DRAIN_CONCURRENCY,
-    DEFAULT_WORKER_SHARDS, FirecrackerRuntime, FirecrackerRuntimeConfig, GoldenBakeRequest,
-    HostMemoryInfo, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
+    FirecrackerRuntime, FirecrackerRuntimeConfig, GoldenBakeRequest, HostMemoryInfo, HostPreset,
+    HugePagesConfig, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
     LinuxNamespaceRuntime, LoopbackNode, MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator,
     ManagedRuntime, NodeShard, OvercommitConfig, PreemptionProbeChain, PreemptionSeverity,
     RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
-    WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig, detect_host_memory,
-    detect_local_host_memory_mib, probe_host_runtime_report, probe_lazy_memory_capabilities,
-    reattach_sharded_sandboxes, require_firecracker_host, run_sharded_worker,
+    WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig, auto_worker_concurrency,
+    auto_worker_shards, detect_host_memory, detect_local_host_memory_mib,
+    probe_host_runtime_report, probe_lazy_memory_capabilities, reattach_sharded_sandboxes,
+    require_firecracker_host, run_sharded_worker,
 };
 #[cfg(test)]
 use mabox_node::{CheckpointRef, RuntimeControl};
@@ -48,6 +49,7 @@ use serde_json::Value;
 const DEFAULT_COMPRESSION_MIN_BYTES: u64 = 4 * 1024;
 const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
 const DEFAULT_IDLE_POLL_MAX_MS: u64 = 5_000;
+const DEFAULT_CONTROL_LONG_POLL_MS: u64 = 25_000;
 const DEFAULT_ACTIVE_LONG_POLL_MS: u64 = 25_000;
 const DEFAULT_ACTIVE_LONG_POLL_GRACE_MS: u64 = 60_000;
 const DEFAULT_LOCAL_GC_INTERVAL_SECS: u64 = 600;
@@ -588,11 +590,16 @@ fn build_control_backend_runtime(
             }
             let profiles = config.profiles.clone();
             if emit_banner {
+                let preset_name = HostPreset::from_env().map_or("balanced", HostPreset::as_str);
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=firecracker node_id={node_id} pool={node_pool} edge_tunnels={edge_tunnel_count} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={initial_memory_mib} overcommit_cpu={:.2}x overcommit_mem={:.2}x max_host_mem_pct={} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} chunked_lazy_memory={} remote_prefetch_chunks={} remote_eager_prefetch_mib={} max_memory_layers={:?} profiles={}",
+                    "mabox-node-agent control transport ready runtime=firecracker preset={preset_name} node_id={node_id} pool={node_pool} edge_tunnels={edge_tunnel_count} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={initial_memory_mib} overcommit_cpu={:.2}x overcommit_mem={:.2}x max_host_mem_pct={} pin_physical_cores={} huge_pages={:?} hot_cache_mib={} warm_cache_mib={} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} chunked_lazy_memory={} remote_prefetch_chunks={} remote_eager_prefetch_mib={} max_memory_layers={:?} profiles={}",
                     overcommit.cpu_ratio,
                     overcommit.memory_ratio,
                     overcommit.max_host_memory_utilization_pct,
+                    config.pin_physical_cores,
+                    config.default_huge_pages,
+                    config.storage_config.hot_cache_capacity_bytes / (1024 * 1024),
+                    config.storage_config.warm_cache_capacity_bytes / (1024 * 1024),
                     capabilities.kvm,
                     capabilities.vsock,
                     capabilities.tun,
@@ -842,15 +849,12 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|value| value.parse().ok())
             .unwrap_or(DEFAULT_IDLE_POLL_MAX_MS),
     );
-    let long_poll_ms = env::var("MABOX_CONTROL_LONG_POLL_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0);
-    let active_long_poll_ms = match env::var("MABOX_CONTROL_ACTIVE_LONG_POLL_MS") {
-        Ok(raw) => raw.trim().parse::<u64>().ok().filter(|value| *value > 0),
-        Err(_) if long_poll_ms.is_none() => Some(DEFAULT_ACTIVE_LONG_POLL_MS),
-        Err(_) => None,
-    };
+    let (long_poll_ms, active_long_poll_ms) = parse_control_long_poll_config(
+        env::var("MABOX_CONTROL_LONG_POLL_MS").ok().as_deref(),
+        env::var("MABOX_CONTROL_ACTIVE_LONG_POLL_MS")
+            .ok()
+            .as_deref(),
+    );
     let active_long_poll_grace = Duration::from_millis(
         env::var("MABOX_CONTROL_ACTIVE_GRACE_MS")
             .ok()
@@ -921,14 +925,14 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let default_shards = if backend_kind == RuntimeBackendKind::InMemory {
         1
     } else {
-        DEFAULT_WORKER_SHARDS
+        auto_worker_shards(physical_cpu_usize)
     };
     let shard_count = env::var("MABOX_NODE_SHARDS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(default_shards);
-    let default_concurrency = physical_cpu_usize.saturating_mul(2).clamp(8, 32);
+    let default_concurrency = auto_worker_concurrency(physical_cpu_usize);
     let concurrency = env::var("MABOX_NODE_CONCURRENCY")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -2404,14 +2408,64 @@ fn parse_max_memory_layers(value: Option<&str>) -> Option<usize> {
     }
 }
 
-fn parse_overcommit_ratio(value: Option<&str>) -> f64 {
+fn parse_control_long_poll_config(
+    long_poll_raw: Option<&str>,
+    active_long_poll_raw: Option<&str>,
+) -> (Option<u64>, Option<u64>) {
+    let long_poll_ms = match long_poll_raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        // ADR-013 zero-config Pareto default: keep an instant-wakeup 25 s long-poll
+        // open even on idle hosts so the very first sandbox never pays a 500 ms+ sleep.
+        None => Some(DEFAULT_CONTROL_LONG_POLL_MS),
+        // Explicit `MABOX_CONTROL_LONG_POLL_MS=0` opts into Cloud Run scale-to-zero
+        // adaptive backoff when idle.
+        Some(raw) => raw.parse::<u64>().ok().filter(|value| *value > 0),
+    };
+    let active_long_poll_ms = match active_long_poll_raw
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        Some(raw) => raw.parse::<u64>().ok().filter(|value| *value > 0),
+        None if long_poll_ms.is_none() => Some(DEFAULT_ACTIVE_LONG_POLL_MS),
+        None => None,
+    };
+    (long_poll_ms, active_long_poll_ms)
+}
+
+fn parse_overcommit_ratio(value: Option<&str>, default: f64) -> f64 {
     value
         .and_then(|raw| raw.trim().parse::<f64>().ok())
         .filter(|ratio| ratio.is_finite() && *ratio >= 1.0)
-        .unwrap_or(1.0)
+        .unwrap_or(default)
+}
+
+fn parse_huge_pages_env(
+    raw: Option<&str>,
+    default: Option<HugePagesConfig>,
+) -> Result<Option<HugePagesConfig>, String> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(default),
+        Some(value)
+            if value.eq_ignore_ascii_case("none")
+                || value.eq_ignore_ascii_case("off")
+                || value == "0" =>
+        {
+            Ok(None)
+        }
+        Some(value)
+            if value.eq_ignore_ascii_case("2m")
+                || value.eq_ignore_ascii_case("2mib")
+                || value.eq_ignore_ascii_case("hugetlbfs2m") =>
+        {
+            Ok(Some(HugePagesConfig::Hugetlbfs2M))
+        }
+        Some(other) => Err(format!(
+            "invalid MABOX_HUGE_PAGES `{other}` (expected `none` or `2M`)"
+        )),
+    }
 }
 
 fn parse_overcommit_config(
+    preset: HostPreset,
     cpu_ratio: Option<&str>,
     memory_ratio: Option<&str>,
     reserve_mib: Option<&str>,
@@ -2419,13 +2473,23 @@ fn parse_overcommit_config(
     balloon_reclaim_pct: Option<&str>,
     max_cpu_util_pct: Option<&str>,
 ) -> OvercommitConfig {
-    let cpu_ratio = parse_overcommit_ratio(cpu_ratio);
-    let memory_ratio = parse_overcommit_ratio(memory_ratio);
+    let preset_defaults = preset.defaults();
+    let cpu_ratio = parse_overcommit_ratio(cpu_ratio, preset_defaults.cpu_overcommit_ratio);
+    let memory_ratio =
+        parse_overcommit_ratio(memory_ratio, preset_defaults.memory_overcommit_ratio);
     let host_memory_reserve_mib = reserve_mib
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .unwrap_or(512);
-    let default_max_pct = if memory_ratio > 1.0 { 85 } else { 0 };
-    let default_balloon_pct = if memory_ratio > 1.0 { 75 } else { 0 };
+    let default_max_pct = if memory_ratio > 1.0 {
+        preset_defaults.max_host_memory_utilization_pct.max(85)
+    } else {
+        preset_defaults.max_host_memory_utilization_pct
+    };
+    let default_balloon_pct = if memory_ratio > 1.0 {
+        preset_defaults.balloon_reclaim_threshold_pct.max(75)
+    } else {
+        preset_defaults.balloon_reclaim_threshold_pct
+    };
     let max_host_memory_utilization_pct = max_util_pct
         .and_then(|raw| raw.trim().parse::<u8>().ok())
         .map_or(default_max_pct, |pct| pct.min(99));
@@ -2452,6 +2516,9 @@ fn runtime_config(
     kernel_image: PathBuf,
     state_dir: PathBuf,
 ) -> Result<FirecrackerRuntimeConfig, Box<dyn std::error::Error>> {
+    let preset =
+        HostPreset::from_env().map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let preset_defaults = preset.defaults();
     let mut config = FirecrackerRuntimeConfig::new(firecracker_bin, kernel_image, state_dir);
     if let Ok(boot_args) = env::var("MABOX_BOOT_ARGS") {
         config.boot_args = boot_args;
@@ -2462,8 +2529,10 @@ fn runtime_config(
     );
     config.evict_on_pause =
         parse_bool_env_default(env::var("MABOX_EVICT_ON_PAUSE").ok().as_deref(), false);
-    config.uffd_lazy_memory =
-        parse_bool_env_default(env::var("MABOX_UFFD_LAZY_MEMORY").ok().as_deref(), true);
+    config.uffd_lazy_memory = parse_bool_env_default(
+        env::var("MABOX_UFFD_LAZY_MEMORY").ok().as_deref(),
+        preset_defaults.uffd_lazy_memory,
+    );
     config.prefer_shared_local_memory = parse_bool_env_default(
         env::var("MABOX_PREFER_SHARED_LOCAL_MEMORY").ok().as_deref(),
         true,
@@ -2489,6 +2558,7 @@ fn runtime_config(
     config.max_memory_layers =
         parse_max_memory_layers(env::var("MABOX_MAX_MEMORY_LAYERS").ok().as_deref());
     config.overcommit = parse_overcommit_config(
+        preset,
         env::var("MABOX_CPU_OVERCOMMIT_RATIO").ok().as_deref(),
         env::var("MABOX_MEMORY_OVERCOMMIT_RATIO").ok().as_deref(),
         env::var("MABOX_MEMORY_RESERVE_MIB").ok().as_deref(),
@@ -2499,13 +2569,20 @@ fn runtime_config(
         env::var("MABOX_CPU_MAX_UTILIZATION_PCT").ok().as_deref(),
     );
     config.profiles = ProfileCatalog::from_env()?;
-    config.storage_config = mabox_node::layer_store_config_from_env();
+    config.storage_config = mabox_node::layer_store_config_from_env_for_path(&config.state_dir);
     config.tap_network = mabox_node::TapNetworkConfig::from_env()
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     config.async_volume_sync =
         parse_bool_env_default(env::var("MABOX_ASYNC_VOLUME_SYNC").ok().as_deref(), false);
-    config.pin_physical_cores =
-        parse_bool_env_default(env::var("MABOX_PIN_PHYSICAL_CORES").ok().as_deref(), false);
+    config.pin_physical_cores = parse_bool_env_default(
+        env::var("MABOX_PIN_PHYSICAL_CORES").ok().as_deref(),
+        preset_defaults.pin_physical_cores,
+    );
+    config.default_huge_pages = parse_huge_pages_env(
+        env::var("MABOX_HUGE_PAGES").ok().as_deref(),
+        preset_defaults.default_huge_pages,
+    )
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     config.balloon = parse_balloon_config(
         env::var("MABOX_BALLOON_MIB").ok().as_deref(),
         env::var("MABOX_FREE_PAGE_REPORTING").ok().as_deref(),
@@ -3095,7 +3172,7 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_help() {
     println!(
-        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  probe                Report Firecracker and local container capabilities as JSON\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_RUNTIME (default firecracker; local non-cloud serve-control also accepts auto, container, in-memory)\n  MABOX_CONTAINER_ENGINE (optional docker or podman executable for container runtime)\n  MABOX_LOCAL_DEFAULT_IMAGE (default alpine:3.20 when mapping /rootfs.ext4 in container runtime)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_CONTROL_ACTIVE_LONG_POLL_MS (adaptive long-poll wait_ms while sandboxes are running, default 25000; 0 disables)\n  MABOX_CONTROL_ACTIVE_GRACE_MS (grace window before reverting to idle backoff after last active sandbox, default 60000)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_HOT_CACHE_MIB (node-local hot CAS cache capacity in MiB, default 512)\n  MABOX_WARM_CACHE_MIB (node-local warm CAS cache capacity in MiB, default 8192)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_PREFER_SHARED_LOCAL_MEMORY (map local full/Golden Snapshot memory via MAP_PRIVATE File page-cache sharing across VMs instead of private UFFDIO_COPY pages, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_REMOTE_PREFETCH_CHUNKS (logical look-ahead chunks coalesced per cold-node Range-GET miss, default 16)
+        "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  probe                Report Firecracker and local container capabilities as JSON\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_RUNTIME (default firecracker; local non-cloud serve-control also accepts auto, container, in-memory)\n  MABOX_CONTAINER_ENGINE (optional docker or podman executable for container runtime)\n  MABOX_LOCAL_DEFAULT_IMAGE (default alpine:3.20 when mapping /rootfs.ext4 in container runtime)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (long-poll wait_ms sent to control server, default 25000; set 0 for scale-to-zero idle backoff)\n  MABOX_CONTROL_ACTIVE_LONG_POLL_MS (adaptive long-poll wait_ms while sandboxes are running when MABOX_CONTROL_LONG_POLL_MS=0, default 25000; 0 disables)\n  MABOX_CONTROL_ACTIVE_GRACE_MS (grace window before reverting to idle backoff after last active sandbox, default 60000)\n  MABOX_NODE_SHARDS (consistent-hash shard count, auto-derived as (nproc/6).clamp(4,32) when unset)\n  MABOX_NODE_CONCURRENCY (lifecycle concurrency budget, auto-derived as (nproc/2).clamp(8,64) when unset)\n  MABOX_HOST_PRESET (semantic host preset: balanced [default], agent-density, or ci-dedicated; explicit env vars override preset defaults)\n  MABOX_HUGE_PAGES (optional host default hugetlbfs setting: none or 2M; defaults to 2M under ci-dedicated)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_HOT_CACHE_MIB (node-local hot CAS cache capacity in MiB, auto-derived as min(25% avail disk, 32 GiB) when unset)\n  MABOX_WARM_CACHE_MIB (node-local warm CAS cache capacity in MiB, auto-derived as min(50% avail disk, 96 GiB) when unset)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_PREFER_SHARED_LOCAL_MEMORY (map local full/Golden Snapshot memory via MAP_PRIVATE File page-cache sharing across VMs instead of private UFFDIO_COPY pages, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_REMOTE_PREFETCH_CHUNKS (logical look-ahead chunks coalesced per cold-node Range-GET miss, default 16)
   MABOX_REMOTE_EAGER_PREFETCH_MIB (compressed MiB eagerly streamed in parallel during cold-node remote lazy restore, default 64; 0 disables)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_CPU_MAX_UTILIZATION_PCT (optional hard physical CPU watermark 1..=99 that locally soft-cordons capacity to 0; default 0 = governed by control-plane scheduler/autoscaler)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)\n  MABOX_TLS_CERT_FILE / MABOX_TLS_KEY_FILE / MABOX_TLS_CLIENT_CA_FILE (native rustls TLS/mTLS for serve-tcp)\n  MABOX_TLS_CA_FILE / MABOX_TLS_CLIENT_CERT_FILE / MABOX_TLS_CLIENT_KEY_FILE (native rustls TLS/mTLS client for serve-control)\n  MABOX_TAP_NETWORKING (enable built-in virtio-net/TAP + nftables L3 CIDR firewalling when true; default false/air-gapped)\n  MABOX_TAP_SUBNET / MABOX_TAP_DNS / MABOX_TAP_UPSTREAM_IFACE / MABOX_TAP_MTU / MABOX_TAP_NAT / MABOX_TAP_RX_RATE_MIB_S / MABOX_TAP_TX_RATE_MIB_S\n  MABOX_ASYNC_VOLUME_SYNC (stage durable RW volume locally via CoW rename and publish CAS asynchronously; default false, enabled per-profile on ci-runner)\n  MABOX_PIN_PHYSICAL_CORES (pin Firecracker vCPUs onto distinct physical host CPU cores tpc=1 and set smt=false; default false)\n  MABOX_PREEMPTION_PROBES (cloud-agnostic preemption probe list: comma-separated file,gcp,aws,azure,http or auto)\n  MABOX_PREEMPTING_FILE / MABOX_PREEMPTION_HTTP_URL / MABOX_PREEMPTION_HTTP_HEADER / MABOX_GCP_PREEMPTION_PROBE / MABOX_AWS_PREEMPTION_PROBE / MABOX_AZURE_PREEMPTION_PROBE\n  MABOX_DRAIN_CONCURRENCY (bounded parallel shard drain concurrency on shutdown/preemption, default 8, range 1..=64)"
     );
 }
@@ -3104,9 +3181,10 @@ fn print_help() {
 mod tests {
     use super::{
         BalloonConfig, ControlClient, DrainReport, FirecrackerRuntimeConfig, HostMemoryInfo,
-        IdleBackoff, NodePollRequest, advertised_node_capacity, drain_active_sandboxes,
-        parse_balloon_config, parse_bool_env_default, parse_compression_level,
-        parse_compression_minimum_bytes, parse_max_memory_layers, parse_meminfo_total_mib,
+        HostPreset, HugePagesConfig, IdleBackoff, NodePollRequest, advertised_node_capacity,
+        drain_active_sandboxes, parse_balloon_config, parse_bool_env_default,
+        parse_compression_level, parse_compression_minimum_bytes, parse_control_long_poll_config,
+        parse_huge_pages_env, parse_max_memory_layers, parse_meminfo_total_mib,
         parse_overcommit_config, parse_uffd_prefetch_pages, runtime_from_storage_backend,
         sleep_interruptible, validate_cloud_image_ref, validate_storage_config,
     };
@@ -3484,6 +3562,55 @@ MemAvailable:   12000000 kB
     }
 
     #[test]
+    fn adr013_zero_config_presets_long_poll_and_huge_pages_env_parsers() {
+        let balanced_oc =
+            parse_overcommit_config(HostPreset::Balanced, None, None, None, None, None, None);
+        assert!((balanced_oc.cpu_ratio - 1.5).abs() < f64::EPSILON);
+        assert!((balanced_oc.memory_ratio - 1.25).abs() < f64::EPSILON);
+        assert_eq!(balanced_oc.max_host_memory_utilization_pct, 85);
+        assert_eq!(balanced_oc.balloon_reclaim_threshold_pct, 75);
+
+        let density_oc =
+            parse_overcommit_config(HostPreset::AgentDensity, None, None, None, None, None, None);
+        assert!((density_oc.cpu_ratio - 2.0).abs() < f64::EPSILON);
+        assert!((density_oc.memory_ratio - 2.0).abs() < f64::EPSILON);
+        assert_eq!(density_oc.max_host_memory_utilization_pct, 85);
+        assert_eq!(density_oc.balloon_reclaim_threshold_pct, 75);
+
+        // ADR-013 zero-config long-poll defaults to 25 s; explicit 0 enables scale-to-zero active-only mode.
+        assert_eq!(
+            parse_control_long_poll_config(None, None),
+            (Some(25_000), None)
+        );
+        assert_eq!(
+            parse_control_long_poll_config(Some("0"), None),
+            (None, Some(25_000))
+        );
+        assert_eq!(
+            parse_control_long_poll_config(Some("0"), Some("0")),
+            (None, None)
+        );
+        assert_eq!(
+            parse_control_long_poll_config(Some("12000"), None),
+            (Some(12_000), None)
+        );
+        assert_eq!(
+            parse_huge_pages_env(None, Some(HugePagesConfig::Hugetlbfs2M)).expect("default 2M"),
+            Some(HugePagesConfig::Hugetlbfs2M)
+        );
+        assert_eq!(
+            parse_huge_pages_env(Some("none"), Some(HugePagesConfig::Hugetlbfs2M))
+                .expect("override none"),
+            None
+        );
+        assert_eq!(
+            parse_huge_pages_env(Some("2M"), None).expect("explicit 2M"),
+            Some(HugePagesConfig::Hugetlbfs2M)
+        );
+        assert!(parse_huge_pages_env(Some("4G"), None).is_err());
+    }
+
+    #[test]
     fn compression_and_runtime_env_parsers_match_wave3_defaults() {
         assert_eq!(parse_compression_minimum_bytes(None), 4 * 1024);
         assert_eq!(parse_compression_minimum_bytes(Some("16384")), 16_384);
@@ -3494,10 +3621,15 @@ MemAvailable:   12000000 kB
         assert_eq!(parse_max_memory_layers(Some("0")), None);
         assert_eq!(parse_max_memory_layers(Some("none")), None);
 
-        let default_oc = parse_overcommit_config(None, None, None, None, None, None);
-        assert_eq!(default_oc.max_host_memory_utilization_pct, 0);
-        assert_eq!(default_oc.max_host_cpu_utilization_pct, 0);
+        let ci_oc =
+            parse_overcommit_config(HostPreset::CiDedicated, None, None, None, None, None, None);
+        assert!((ci_oc.cpu_ratio - 1.0).abs() < f64::EPSILON);
+        assert!((ci_oc.memory_ratio - 1.0).abs() < f64::EPSILON);
+        assert_eq!(ci_oc.max_host_memory_utilization_pct, 0);
+        assert_eq!(ci_oc.max_host_cpu_utilization_pct, 0);
+
         let cloud_oc = parse_overcommit_config(
+            HostPreset::Balanced,
             Some("4.0"),
             Some("2.0"),
             Some("512"),
@@ -3505,6 +3637,8 @@ MemAvailable:   12000000 kB
             None,
             Some("92"),
         );
+        assert!((cloud_oc.cpu_ratio - 4.0).abs() < f64::EPSILON);
+        assert!((cloud_oc.memory_ratio - 2.0).abs() < f64::EPSILON);
         assert_eq!(cloud_oc.max_host_memory_utilization_pct, 85);
         assert_eq!(cloud_oc.max_host_cpu_utilization_pct, 92);
         assert_eq!(cloud_oc.balloon_reclaim_threshold_pct, 75);

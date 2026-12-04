@@ -481,6 +481,34 @@ fn tune_guest_runtime_for_throughput() {
     }
 }
 
+/// Ensures `tmp_dir` exists on a writable rootfs with `01777` permissions so large build/package
+/// workloads (e.g. `bun install`, `cargo`, Docker layers) can use rootfs disk space instead of
+/// hitting `ENOSPC` on a RAM-capped 50% `tmpfs`. Returns `true` only when `tmp_dir` is NOT
+/// writable (e.g. read-only rootfs), signaling PID 1 bootstrap to fall back to mounting `tmpfs`.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn prepare_tmp_dir_or_need_tmpfs(tmp_dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    if std::fs::create_dir_all(tmp_dir).is_err() {
+        return true;
+    }
+    let probe = tmp_dir.join(".mabox-rw-probe");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            let _ = std::fs::set_permissions(tmp_dir, std::fs::Permissions::from_mode(0o1777));
+            false
+        }
+        Err(_) => true,
+    }
+}
+
 /// Performs zero-shell-fork Linux PID 1 guest bootstrap shared by both cloud
 /// Firecracker (`init=/usr/local/bin/mabox-guest-agent`) and local Apple VZ
 /// (`init=/sbin/mabox-init` -> symlink to `mabox-guest-agent`).
@@ -513,13 +541,15 @@ fn bootstrap_pid1_if_needed() -> bool {
             MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
             Some("size=50%,mode=1777"),
         );
-        mount_pseudo_fs_with_data(
-            "tmpfs",
-            "/tmp",
-            "tmpfs",
-            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-            Some("mode=1777"),
-        );
+        if prepare_tmp_dir_or_need_tmpfs(Path::new("/tmp")) {
+            mount_pseudo_fs_with_data(
+                "tmpfs",
+                "/tmp",
+                "tmpfs",
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                Some("mode=1777"),
+            );
+        }
         mount_pseudo_fs(
             "tmpfs",
             "/run",
@@ -894,6 +924,31 @@ mod tests {
         assert!(should_run_pid1_bootstrap(1, &[]));
         assert!(should_run_pid1_bootstrap(42, &["--init".to_owned()]));
         assert!(!should_run_pid1_bootstrap(42, &[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_tmp_dir_prefers_writable_rootfs_and_falls_back_when_unwritable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("mabox-tmp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let writable = base.join("rw-tmp");
+        assert!(!super::prepare_tmp_dir_or_need_tmpfs(&writable));
+        let mode = std::fs::metadata(&writable)
+            .expect("writable tmp dir metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o1777);
+        assert!(!writable.join(".mabox-rw-probe").exists());
+
+        // Passing a file path as tmp_dir simulates an unwritable/non-directory target -> needs tmpfs.
+        let file_blocker = base.join("not-a-dir");
+        std::fs::write(&file_blocker, b"x").expect("write blocker file");
+        assert!(super::prepare_tmp_dir_or_need_tmpfs(&file_blocker));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

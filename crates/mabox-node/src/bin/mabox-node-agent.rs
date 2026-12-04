@@ -22,15 +22,15 @@ use mabox_core::SandboxSpec;
 #[cfg(test)]
 use mabox_core::SandboxState;
 use mabox_node::{
-    AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig, ContainerRuntime, ContainerRuntimeConfig,
-    ControlTransport, DEFAULT_WORKER_SHARDS, FirecrackerRuntime, FirecrackerRuntimeConfig,
-    GoldenBakeRequest, HostMemoryInfo, InMemoryRuntime, InMemoryRuntimeConfig,
-    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeShard,
-    OvercommitConfig, RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot,
-    ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
-    detect_host_memory, detect_local_host_memory_mib, probe_host_runtime_report,
-    probe_lazy_memory_capabilities, reattach_sharded_sandboxes, require_firecracker_host,
-    run_sharded_worker,
+    APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
+    ContainerRuntime, ContainerRuntimeConfig, ControlTransport, DEFAULT_WORKER_SHARDS,
+    FirecrackerRuntime, FirecrackerRuntimeConfig, GoldenBakeRequest, HostMemoryInfo,
+    InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime,
+    LoopbackNode, MacosVmSlotCoordinator, ManagedRuntime, NodeShard, OvercommitConfig,
+    RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
+    WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig, detect_host_memory,
+    detect_local_host_memory_mib, probe_host_runtime_report, probe_lazy_memory_capabilities,
+    reattach_sharded_sandboxes, require_firecracker_host, run_sharded_worker,
 };
 #[cfg(test)]
 use mabox_node::{CheckpointRef, RuntimeControl};
@@ -550,6 +550,7 @@ fn build_control_backend_runtime(
     explicit_capacity_memory_mib: Option<u64>,
     emit_banner: bool,
     shared_storage: Option<mabox_storage::LayerStore>,
+    shared_macos_slots: Option<Arc<MacosVmSlotCoordinator>>,
 ) -> Result<
     (
         ManagedRuntime,
@@ -610,22 +611,58 @@ fn build_control_backend_runtime(
             Ok((runtime, profiles, overcommit, None))
         }
         RuntimeBackendKind::AppleVz => {
-            let kernel = host_report.apple_vz.kernel_path.clone().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "apple-vz kernel image missing")
-            })?;
-            let rootfs = host_report.apple_vz.rootfs_path.clone().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "apple-vz rootfs image missing")
-            })?;
+            let kernel = host_report
+                .apple_vz
+                .kernel_path
+                .clone()
+                .or_else(|| {
+                    host_report
+                        .apple_vz
+                        .macos_guest_available
+                        .then(|| state_dir.join("vz").join("unused-linux-kernel"))
+                })
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "apple-vz kernel image missing (and no macOS guest bundle found)",
+                    )
+                })?;
+            let rootfs = host_report
+                .apple_vz
+                .rootfs_path
+                .clone()
+                .or_else(|| {
+                    host_report
+                        .apple_vz
+                        .macos_guest_available
+                        .then(|| state_dir.join("vz").join("unused-linux-rootfs"))
+                })
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "apple-vz rootfs image missing (and no macOS guest bundle found)",
+                    )
+                })?;
             let profiles = ProfileCatalog::from_env()?;
             let detected_mem = explicit_capacity_memory_mib
                 .or_else(detect_local_host_memory_mib)
                 .unwrap_or(4096);
             let mut cfg = AppleVzRuntimeConfig::new(state_dir.join("vz"), kernel, rootfs);
             cfg.profiles = profiles.clone();
+            if let Some(storage) = shared_storage {
+                cfg.storage = storage;
+            }
+            if let Some(coordinator) = shared_macos_slots {
+                cfg.macos_slot_coordinator = coordinator;
+            }
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=apple-vz node_id={node_id} endpoint={control_endpoint} capacity_memory_mib={detected_mem} save_restore={}",
-                    host_report.apple_vz.save_restore_supported
+                    "mabox-node-agent control transport ready runtime=apple-vz node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={} capacity_memory_mib={detected_mem} save_restore={} macos_guest={} max_macos_vms={} xcode={:?}",
+                    explicit_capacity_cpu.unwrap_or(physical_cpu),
+                    host_report.apple_vz.save_restore_supported,
+                    host_report.apple_vz.macos_guest_available,
+                    cfg.macos_slot_coordinator.max_active_slots(),
+                    host_report.apple_vz.xcode_versions,
                 );
             }
             Ok((
@@ -738,11 +775,23 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let requested_runtime = match env::var("MABOX_RUNTIME").ok().as_deref() {
         Some(raw) if !raw.trim().is_empty() => RuntimeSelection::parse(Some(raw))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+        _ if cfg!(target_os = "macos") => RuntimeSelection::AppleVz,
         _ => RuntimeSelection::Firecracker,
     };
+    let allow_cloud_apple_vz = (cfg!(target_os = "macos")
+        && matches!(
+            requested_runtime,
+            RuntimeSelection::Auto | RuntimeSelection::AppleVz
+        ))
+        || env::var("MABOX_CLOUD_APPLE_VZ").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        });
     let host_report = probe_host_runtime_report();
     let backend_kind = requested_runtime
-        .resolve(&host_report, cloud_only)
+        .resolve_for_node(&host_report, cloud_only, allow_cloud_apple_vz)
         .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
     let control_endpoint = env::var("MABOX_CONTROL_ENDPOINT")?;
     let mut control = ControlClient::parse(&control_endpoint)?;
@@ -818,6 +867,14 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     )?));
     let edge_tunnel_count = tunnel_pool.lock().map_or(0, |pool| pool.endpoint_count());
 
+    let shared_macos_slots = (backend_kind == RuntimeBackendKind::AppleVz).then(|| {
+        let max_slots = env::var("MABOX_MACOS_MAX_ACTIVE_VMS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(APPLE_MAX_CONCURRENT_MACOS_VMS);
+        Arc::new(MacosVmSlotCoordinator::new(max_slots))
+    });
+
     let (first_runtime, profiles, overcommit, fallback_memory_mib) = build_control_backend_runtime(
         backend_kind,
         &host_report,
@@ -831,6 +888,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         explicit_capacity_memory_mib,
         true,
         None,
+        shared_macos_slots.clone(),
     )?;
     // Share ONE initialized LayerStore (and its single GcsObjectStore Tokio runtime,
     // `known_remote`, `verified_cache`, and `lazy_memory_cache`) across all worker shards.
@@ -877,6 +935,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             explicit_capacity_memory_mib,
             false,
             shared_storage.clone(),
+            shared_macos_slots.clone(),
         )?;
         shard_vec.push(Arc::new(tokio::sync::Mutex::new(LoopbackNode::new(
             mabox_node::NodeAgent::new(rt),
@@ -953,7 +1012,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
-    let supported_compat_classes = env::var_os("MABOX_RUNTIME_SLOTS_DIR")
+    let mut supported_compat_classes = env::var_os("MABOX_RUNTIME_SLOTS_DIR")
         .map(PathBuf::from)
         .and_then(|dir| {
             mabox_storage::RuntimeSlotRegistry::open(
@@ -963,6 +1022,17 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
         })
         .map_or_default(|reg| reg.supported_compat_classes());
+    if backend_kind == RuntimeBackendKind::AppleVz {
+        if host_report.apple_vz.artifacts_ready {
+            supported_compat_classes.push("apple-vz-linux".to_owned());
+        }
+        if host_report.apple_vz.macos_guest_available {
+            supported_compat_classes.push("apple-vz-macos".to_owned());
+        }
+        for ver in &host_report.apple_vz.xcode_versions {
+            supported_compat_classes.push(format!("xcode-{ver}"));
+        }
+    }
     let reattach_capable = env::var("MABOX_REATTACH_ENABLED")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let state_dir_for_reattach = env::var_os("MABOX_STATE_DIR")
@@ -2585,7 +2655,14 @@ fn validate_cloud_image_ref(
         return Ok(());
     }
     let expected = env::var("MABOX_ARTIFACT_ROOTFS").unwrap_or_else(|_| "/rootfs.ext4".to_owned());
-    if image_ref == expected || profile_rootfs.is_some_and(|allowed| image_ref == allowed) {
+    let allowed_controlled_macos = matches!(
+        image_ref.trim().to_ascii_lowercase().as_str(),
+        "macos" | "macos://default"
+    );
+    if image_ref == expected
+        || profile_rootfs.is_some_and(|allowed| image_ref == allowed)
+        || allowed_controlled_macos
+    {
         return Ok(());
     }
     Err(format!(

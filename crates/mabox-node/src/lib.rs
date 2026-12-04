@@ -107,9 +107,11 @@ pub use runtime::{
     probe_host_runtime_report,
 };
 pub use vz::{
-    AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeConfig, AppleVzRuntimeError,
-    DEFAULT_VZ_BOOT_ARGS, VzExecHandle, default_local_artifacts_dir, discover_local_kernel_image,
-    discover_local_rootfs_image, probe_apple_vz_capabilities,
+    APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeConfig,
+    AppleVzRuntimeError, DEFAULT_VZ_BOOT_ARGS, MacosExecLease, MacosGuestImageBundle,
+    MacosSlotStats, MacosVmSlotCoordinator, VzExecHandle, VzGuestOs, default_local_artifacts_dir,
+    detect_host_xcode_versions, discover_local_kernel_image, discover_local_macos_image_bundle,
+    discover_local_rootfs_image, load_macos_image_bundle, probe_apple_vz_capabilities,
 };
 pub use worker::{
     ControlTransport, DEFAULT_WORKER_SHARDS, NodeShard, ShardedWorkerConfig, WorkerDrainReport,

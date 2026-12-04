@@ -5381,3 +5381,203 @@ fn local_single_layer_restore_uses_readonly_file_fastpath_even_with_uffd_enabled
     runtime.destroy(&child_id).expect("destroy child-fp");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn adr013_netns_tap_slot_pool_zero_rebind_and_multi_shard_reuse_oracle() {
+    use mabox_control::{NetworkMode, NetworkPolicy};
+    use mabox_node::{
+        HOST_NFT_TABLE, NETNS_GUEST_IP, NETNS_GUEST_MAC, NETNS_TAP_GATEWAY_IP, NETNS_TAP_NAME,
+        TapBackendKind, TapPoolConfig,
+    };
+
+    let root = unique_temp_dir("netns-tap-pool");
+    let fake_fc = write_fake_firecracker(&root);
+    let kernel = root.join("vmlinux");
+    let rootfs = root.join("rootfs.ext4");
+    fs::write(&kernel, b"kernel").expect("write kernel");
+    fs::write(&rootfs, vec![0x44_u8; 32 * 1024]).expect("write rootfs");
+
+    let state_dir = root.join("state");
+    let mut cfg = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, &state_dir);
+    cfg.tap_network.enabled = true;
+    cfg.tap_network.backend = TapBackendKind::DryRun;
+    cfg.tap_network.pool = TapPoolConfig {
+        enabled: true,
+        use_netns: true,
+        new_slots_target: 4,
+        reused_slots_capacity: 8,
+        return_delay_ms: 60,
+        teardown_workers: 2,
+    };
+
+    // Two worker shards sharing one LayerStore and one pre-allocated TapSlotPool.
+    let mut shard0 = FirecrackerRuntime::new(cfg.clone());
+    let shared_pool = shard0
+        .shared_tap_pool()
+        .expect("TapSlotPool must be active when tap_network.enabled && pool.enabled");
+    assert!(
+        shared_pool.wait_until_new_pool_ready(4, Duration::from_secs(3)),
+        "pool should pre-warm 4 fresh slots"
+    );
+    let mut shard1 = FirecrackerRuntime::new_with_shared_storage_and_tap_pool(
+        cfg,
+        shard0.storage().clone(),
+        Some(shared_pool.clone()),
+    );
+
+    let tap_policy = SandboxPolicy {
+        network: NetworkPolicy {
+            mode: NetworkMode::Tap,
+            ..NetworkPolicy::default()
+        },
+        ..SandboxPolicy::default()
+    };
+    let spec = SandboxSpec {
+        image_ref: rootfs.display().to_string(),
+        vcpu_count: 1,
+        memory_mib: 128,
+        hard_ttl: Some(Duration::from_secs(3600)),
+        lease_ttl: Some(Duration::from_secs(600)),
+        renewal_window: Duration::from_secs(30),
+    };
+
+    // 1) Launch sb-pool-1 on shard 0 -> gets constant in-guest IP/gateway/MAC inside its netns!
+    let sb1 = SandboxId::new("sb-pool-1").expect("valid id");
+    let sb1_dir = state_dir.join("sandboxes").join("sb-pool-1");
+    let fc1_sock = sb1_dir.join("firecracker.sock");
+    let fc1_pid = sb1_dir.join("firecracker.pid");
+    let (tx1, rx1) = mpsc::channel();
+    let fc1_srv = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fc1_pid.is_file() {
+            assert!(Instant::now() < deadline, "timed out waiting for sb1 pid");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let listener = UnixListener::bind(&fc1_sock).expect("bind fc1");
+        let (stream, _) = listener.accept().expect("accept fc1");
+        let mut reader = BufReader::new(stream);
+        let mut reqs = Vec::new();
+        while let Some((req_line, body)) = read_http_request(&mut reader) {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+            if req_line.starts_with("PUT /snapshot/create ") {
+                let snap = parsed["snapshot_path"].as_str().expect("snapshot_path");
+                let mem = parsed["mem_file_path"].as_str().expect("mem_file_path");
+                fs::write(snap, b"pool-vmstate").expect("write snap");
+                fs::write(mem, vec![0x22_u8; 4 * PAGE]).expect("write mem");
+            }
+            reqs.push((req_line.clone(), parsed));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .expect("write 204");
+            if req_line.starts_with("PUT /snapshot/create ") {
+                break;
+            }
+        }
+        let _ = tx1.send(reqs);
+    });
+
+    shard0
+        .launch_with_policy(&sb1, &spec, &tap_policy)
+        .expect("launch sb1");
+    let att1 = shard0.tap_attachment(&sb1).expect("sb1 tap").clone();
+    assert!(
+        att1.netns_name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("mbx_ns_"))
+    );
+    assert_eq!(att1.tap_name, NETNS_TAP_NAME);
+    assert_eq!(att1.nft_table, HOST_NFT_TABLE);
+    assert_eq!(att1.effective_guest_ip(), NETNS_GUEST_IP);
+    assert_eq!(att1.effective_guest_gateway(), NETNS_TAP_GATEWAY_IP);
+    assert_eq!(att1.guest_mac, NETNS_GUEST_MAC);
+    assert!(!att1.needs_guest_rebind());
+
+    shard0.pause(&sb1).expect("pause sb1");
+    let cp = CheckpointRef::new("cp-pool");
+    shard0.snapshot(&sb1, &cp).expect("snapshot sb1");
+    fc1_srv.join().expect("fc1 server");
+    let fc1_reqs = rx1.recv().expect("fc1 reqs");
+    let boot_req = fc1_reqs
+        .iter()
+        .find(|(line, _)| line.starts_with("PUT /boot-source "))
+        .expect("boot-source");
+    assert!(
+        boot_req.1["boot_args"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("mabox.net=169.254.0.21/30:169.254.0.22:1.1.1.1,8.8.8.8:1500"),
+        "boot args must carry constant in-netns guest IP/gateway"
+    );
+    let nic_req = fc1_reqs
+        .iter()
+        .find(|(line, _)| line.starts_with("PUT /network-interfaces/eth0 "))
+        .expect("eth0 nic");
+    assert_eq!(nic_req.1["host_dev_name"], NETNS_TAP_NAME);
+    assert_eq!(nic_req.1["guest_mac"], NETNS_GUEST_MAC);
+
+    // 2) Fork/restore sb-pool-fork on shard 1 -> gets a DIFFERENT netns & external IP
+    //    but IDENTICAL in-guest IP/gateway/MAC & `tap0` override (zero guest rebind!).
+    let sb_fork = SandboxId::new("sb-pool-fork").expect("valid id");
+    let fork_dir = state_dir.join("sandboxes").join("sb-pool-fork");
+    let (fork_srv, fork_rx) = spawn_mock_fc_server(
+        fork_dir.join("firecracker.sock"),
+        fork_dir.join("firecracker.pid"),
+        "PATCH /vm ",
+    );
+    shard1
+        .restore_from_with_policy(&sb_fork, "sb-pool-1", &cp, &tap_policy)
+        .expect("restore fork on shard 1");
+    fork_srv.join().expect("fork fc server");
+    let fork_reqs = fork_rx.recv().expect("fork reqs");
+    assert_eq!(
+        fork_reqs[0].1["network_overrides"][0]["host_dev_name"].as_str(),
+        Some(NETNS_TAP_NAME)
+    );
+    let att_fork = shard1.tap_attachment(&sb_fork).expect("fork tap").clone();
+    assert_ne!(att_fork.slot, att1.slot);
+    assert_ne!(att_fork.netns_name, att1.netns_name);
+    assert_ne!(att_fork.guest_ip, att1.guest_ip);
+    assert_eq!(att_fork.effective_guest_ip(), att1.effective_guest_ip());
+    assert_eq!(att_fork.guest_mac, att1.guest_mac);
+    assert!(!att_fork.needs_guest_rebind());
+
+    // 3) Destroy sb-pool-1 -> async cooldown flushes conntrack & recycles slot into
+    //    shared `reused_slots_pool` -> next launch reuses that exact cooled slot!
+    shard0.destroy(&sb1).expect("destroy sb1");
+    assert!(
+        shared_pool.wait_until_cooling_drained(Duration::from_secs(3)),
+        "released slot must finish cooldown and enter reused_slots_pool"
+    );
+    assert_eq!(shared_pool.stats().reused_ready, 1);
+    assert_eq!(shared_pool.stats().conntrack_flushes, 1);
+
+    let sb3 = SandboxId::new("sb-pool-3").expect("valid id");
+    let sb3_dir = state_dir.join("sandboxes").join("sb-pool-3");
+    let (sb3_srv, _sb3_rx) = spawn_mock_fc_server(
+        sb3_dir.join("firecracker.sock"),
+        sb3_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    shard1
+        .launch_with_policy(&sb3, &spec, &tap_policy)
+        .expect("launch sb3 on shard 1 reusing shard 0's cooled slot");
+    sb3_srv.join().expect("sb3 fc server");
+    let att3 = shard1.tap_attachment(&sb3).expect("sb3 tap").clone();
+    assert_eq!(
+        att3.slot, att1.slot,
+        "shard 1 should immediately pop shard 0's cooled slot from shared reused_slots_pool"
+    );
+    assert_eq!(shared_pool.stats().total_acquired_from_reused, 1);
+    assert_eq!(
+        shared_pool.stats().firewall_mutations,
+        0,
+        "default-policy launches must perform zero nftables mutations on hot path"
+    );
+
+    shard1.destroy(&sb_fork).expect("destroy fork");
+    shard1.destroy(&sb3).expect("destroy sb3");
+    shared_pool.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}

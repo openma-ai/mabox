@@ -73,7 +73,11 @@ pub use preemption::{
     GcpMetadataPreemptionProbe, HttpWebhookPreemptionProbe, PreemptionNotice, PreemptionProbeChain,
     PreemptionProbeSource, PreemptionSeverity,
 };
-pub use tap_network::{TapAttachment, TapBackendKind, TapNetworkConfig, TapSlotAllocator};
+pub use tap_network::{
+    HOST_NFT_TABLE, NETNS_GUEST_IP, NETNS_GUEST_MAC, NETNS_TAP_GATEWAY_IP, NETNS_TAP_NAME,
+    TapAttachment, TapBackendKind, TapNetworkConfig, TapPoolConfig, TapSlotAllocator, TapSlotPool,
+    TapSlotPoolStats,
+};
 pub use template_builder::TemplateBuildOutcome;
 
 pub use container::{
@@ -1939,11 +1943,20 @@ pub struct FirecrackerRuntime {
     pending_volume_sync_threads: Vec<thread::JoinHandle<()>>,
     rootfs_cache: LockFreeMap<RootfsFingerprint, BlobRef>,
     tap_allocator: TapSlotAllocator,
+    tap_pool: Option<TapSlotPool>,
     cpu_allocator: PhysicalCoreAllocator,
     apply_os_cpu_affinity: bool,
 }
 
 impl FirecrackerRuntime {
+    fn build_tap_pool(config: &FirecrackerRuntimeConfig) -> Option<TapSlotPool> {
+        if config.tap_network.enabled && config.tap_network.pool.enabled {
+            TapSlotPool::new(config.tap_network.clone()).ok()
+        } else {
+            None
+        }
+    }
+
     /// Creates an empty Firecracker runtime backend.
     #[must_use]
     pub fn new(config: FirecrackerRuntimeConfig) -> Self {
@@ -1958,6 +1971,7 @@ impl FirecrackerRuntime {
         storage_mounts::cleanup_stale_volume_staging_files(&storage);
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
+        let tap_pool = Self::build_tap_pool(&config);
         Self {
             storage,
             config,
@@ -1969,6 +1983,7 @@ impl FirecrackerRuntime {
             pending_volume_sync_threads: Vec::new(),
             rootfs_cache: LockFreeMap::new(),
             tap_allocator,
+            tap_pool,
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
         }
@@ -1992,6 +2007,7 @@ impl FirecrackerRuntime {
         storage_mounts::cleanup_stale_volume_staging_files(&storage);
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
+        let tap_pool = Self::build_tap_pool(&config);
         Self {
             storage,
             config,
@@ -2003,6 +2019,7 @@ impl FirecrackerRuntime {
             pending_volume_sync_threads: Vec::new(),
             rootfs_cache: LockFreeMap::new(),
             tap_allocator,
+            tap_pool,
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
         }
@@ -2013,6 +2030,18 @@ impl FirecrackerRuntime {
     /// set, one `verified_cache`, and one `lazy_memory_cache`).
     #[must_use]
     pub fn new_with_shared_storage(config: FirecrackerRuntimeConfig, storage: LayerStore) -> Self {
+        let tap_pool = Self::build_tap_pool(&config);
+        Self::new_with_shared_storage_and_tap_pool(config, storage, tap_pool)
+    }
+
+    /// Creates a Firecracker runtime sharing both an initialized [`LayerStore`]
+    /// and a node-wide pre-allocated [`TapSlotPool`] across all worker shards.
+    #[must_use]
+    pub fn new_with_shared_storage_and_tap_pool(
+        config: FirecrackerRuntimeConfig,
+        storage: LayerStore,
+        tap_pool: Option<TapSlotPool>,
+    ) -> Self {
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         Self {
@@ -2026,9 +2055,87 @@ impl FirecrackerRuntime {
             pending_volume_sync_threads: Vec::new(),
             rootfs_cache: LockFreeMap::new(),
             tap_allocator,
+            tap_pool,
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
         }
+    }
+
+    /// Returns a cloned handle to the shared pre-allocated [`TapSlotPool`] when enabled.
+    #[must_use]
+    pub fn shared_tap_pool(&self) -> Option<TapSlotPool> {
+        self.tap_pool.clone()
+    }
+
+    /// Returns current queue depths and counters for the pre-allocated TAP slot pool.
+    #[must_use]
+    pub fn tap_pool_stats(&self) -> Option<TapSlotPoolStats> {
+        self.tap_pool.as_ref().map(TapSlotPool::stats)
+    }
+
+    fn provision_sandbox_tap(
+        &mut self,
+        policy: &mabox_control::NetworkPolicy,
+        sandbox_dir: &Path,
+    ) -> Result<Option<TapAttachment>, String> {
+        if !policy.uses_tap_networking() || !self.config.tap_network.enabled {
+            return Ok(None);
+        }
+        if let Some(pool) = &self.tap_pool {
+            pool.acquire(policy, sandbox_dir).map(Some)
+        } else {
+            tap_network::provision_tap_network(
+                &mut self.tap_allocator,
+                &self.config.tap_network,
+                policy,
+                sandbox_dir,
+            )
+            .map(Some)
+        }
+    }
+
+    fn release_sandbox_tap(&mut self, attachment: &TapAttachment, sandbox_dir: &Path) {
+        if let Some(pool) = &self.tap_pool {
+            pool.release(attachment, sandbox_dir);
+        } else {
+            tap_network::teardown_tap_network(
+                &mut self.tap_allocator,
+                &self.config.tap_network,
+                attachment,
+                sandbox_dir,
+            );
+        }
+    }
+
+    fn spawn_firecracker_process(
+        &self,
+        firecracker_bin: &Path,
+        abs_socket_path: &Path,
+        sandbox_dir: &Path,
+        tap_attachment: Option<&TapAttachment>,
+    ) -> io::Result<Child> {
+        if self.config.tap_network.backend == TapBackendKind::LinuxSystem
+            && let Some(ns) = tap_attachment.and_then(|att| att.netns_name.as_deref())
+        {
+            return Command::new("ip")
+                .args(["netns", "exec", ns])
+                .arg(firecracker_bin)
+                .current_dir(sandbox_dir)
+                .arg("--api-sock")
+                .arg(abs_socket_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        Command::new(firecracker_bin)
+            .current_dir(sandbox_dir)
+            .arg("--api-sock")
+            .arg(abs_socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
     }
 
     /// Overrides the host physical CPU topology used for `pin_physical_cores`
@@ -3228,6 +3335,20 @@ impl FirecrackerRuntime {
             }
             fs::remove_file(pid_path).map_err(FirecrackerRuntimeError::Io)?;
         }
+        let preserve_slots: std::collections::BTreeSet<u32> = self
+            .sandboxes
+            .iter()
+            .filter_map(|(id, record)| {
+                skip_sandboxes
+                    .contains(id.as_str())
+                    .then_some(record.tap_attachment.as_ref().map(|att| att.slot))
+                    .flatten()
+            })
+            .collect();
+        let _ = tap_network::reclaim_orphaned_host_network_slots(
+            self.config.tap_network.backend,
+            &preserve_slots,
+        );
         Ok(cleaned)
     }
 
@@ -3406,6 +3527,9 @@ impl FirecrackerRuntime {
                 };
             if let Some(att) = manifest.tap_attachment.as_ref() {
                 let _ = self.tap_allocator.reserve_slot(att.slot);
+                if let Some(pool) = &self.tap_pool {
+                    let _ = pool.reserve_slot(att.slot);
+                }
             }
             let pid_path = sandbox_dir.join("firecracker.pid");
             let state_wire = SandboxStateWire::from(observed_state);
@@ -3573,12 +3697,7 @@ impl FirecrackerRuntime {
         }
         let sandbox_dir = self.sandbox_dir(id);
         if let Some(att) = record.tap_attachment.take() {
-            tap_network::teardown_tap_network(
-                &mut self.tap_allocator,
-                &self.config.tap_network,
-                &att,
-                &sandbox_dir,
-            );
+            self.release_sandbox_tap(&att, &sandbox_dir);
         }
         if let (Some(provider), Some(lease)) = (
             record.lazy_memory_provider.as_ref(),
@@ -4191,22 +4310,13 @@ impl RuntimeControl for FirecrackerRuntime {
             }
         };
         let mut tap_attachment =
-            if normalized_policy.network.uses_tap_networking() && self.config.tap_network.enabled {
-                match tap_network::provision_tap_network(
-                    &mut self.tap_allocator,
-                    &self.config.tap_network,
-                    &normalized_policy.network,
-                    &sandbox_dir,
-                ) {
-                    Ok(att) => Some(att),
-                    Err(error) => {
-                        let _ = self.storage.unpin_owner(id.as_str());
-                        self.cleanup_writable_rootfs(&writable_rootfs);
-                        return Err(FirecrackerRuntimeError::Policy(error));
-                    }
+            match self.provision_sandbox_tap(&normalized_policy.network, &sandbox_dir) {
+                Ok(att) => att,
+                Err(error) => {
+                    let _ = self.storage.unpin_owner(id.as_str());
+                    self.cleanup_writable_rootfs(&writable_rootfs);
+                    return Err(FirecrackerRuntimeError::Policy(error));
                 }
-            } else {
-                None
             };
         if let Err(error) = Self::apply_policy_hooks_with_requirements(
             id,
@@ -4218,12 +4328,7 @@ impl RuntimeControl for FirecrackerRuntime {
             tap_attachment.is_some(),
         ) {
             if let Some(att) = tap_attachment.take() {
-                tap_network::teardown_tap_network(
-                    &mut self.tap_allocator,
-                    &self.config.tap_network,
-                    &att,
-                    &sandbox_dir,
-                );
+                self.release_sandbox_tap(&att, &sandbox_dir);
             }
             let _ = self.storage.unpin_owner(id.as_str());
             let _ = fs::remove_file(sandbox_dir.join("policy.json"));
@@ -4237,12 +4342,7 @@ impl RuntimeControl for FirecrackerRuntime {
             Ok(encoded) => encoded,
             Err(error) => {
                 if let Some(att) = tap_attachment.take() {
-                    tap_network::teardown_tap_network(
-                        &mut self.tap_allocator,
-                        &self.config.tap_network,
-                        &att,
-                        &sandbox_dir,
-                    );
+                    self.release_sandbox_tap(&att, &sandbox_dir);
                 }
                 let _ = self.storage.unpin_owner(id.as_str());
                 let _ = fs::remove_file(sandbox_dir.join("policy.json"));
@@ -4261,12 +4361,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 Ok(result) => result,
                 Err(error) => {
                     if let Some(att) = tap_attachment.take() {
-                        tap_network::teardown_tap_network(
-                            &mut self.tap_allocator,
-                            &self.config.tap_network,
-                            &att,
-                            &sandbox_dir,
-                        );
+                        self.release_sandbox_tap(&att, &sandbox_dir);
                     }
                     let _ = self.storage.unpin_owner(id.as_str());
                     let _ = fs::remove_file(sandbox_dir.join("policy.json"));
@@ -4284,12 +4379,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 proxy.shutdown();
             }
             if let Some(att) = tap_attachment.take() {
-                tap_network::teardown_tap_network(
-                    &mut self.tap_allocator,
-                    &self.config.tap_network,
-                    &att,
-                    &sandbox_dir,
-                );
+                self.release_sandbox_tap(&att, &sandbox_dir);
             }
             let _ = self.storage.unpin_owner(id.as_str());
             self.cleanup_writable_rootfs(&writable_rootfs);
@@ -4299,27 +4389,19 @@ impl RuntimeControl for FirecrackerRuntime {
         let firecracker_bin =
             absolutize_path(&self.config.firecracker_bin).map_err(FirecrackerRuntimeError::Io)?;
         let abs_socket_path = absolutize_path(&socket_path).map_err(FirecrackerRuntimeError::Io)?;
-        let mut child = match Command::new(&firecracker_bin)
-            .current_dir(&sandbox_dir)
-            .arg("--api-sock")
-            .arg(&abs_socket_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        let mut child = match self.spawn_firecracker_process(
+            &firecracker_bin,
+            &abs_socket_path,
+            &sandbox_dir,
+            tap_attachment.as_ref(),
+        ) {
             Ok(child) => child,
             Err(error) => {
                 if let Some(mut proxy) = egress_proxy.take() {
                     proxy.shutdown();
                 }
                 if let Some(att) = tap_attachment.take() {
-                    tap_network::teardown_tap_network(
-                        &mut self.tap_allocator,
-                        &self.config.tap_network,
-                        &att,
-                        &sandbox_dir,
-                    );
+                    self.release_sandbox_tap(&att, &sandbox_dir);
                 }
                 let _ = self.storage.unpin_owner(id.as_str());
                 self.cleanup_writable_rootfs(&writable_rootfs);
@@ -4332,12 +4414,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 proxy.shutdown();
             }
             if let Some(att) = tap_attachment.take() {
-                tap_network::teardown_tap_network(
-                    &mut self.tap_allocator,
-                    &self.config.tap_network,
-                    &att,
-                    &sandbox_dir,
-                );
+                self.release_sandbox_tap(&att, &sandbox_dir);
             }
             let _ = self.storage.unpin_owner(id.as_str());
             self.cleanup_writable_rootfs(&writable_rootfs);
@@ -4369,12 +4446,7 @@ impl RuntimeControl for FirecrackerRuntime {
                     proxy.shutdown();
                 }
                 if let Some(att) = tap_attachment.take() {
-                    tap_network::teardown_tap_network(
-                        &mut self.tap_allocator,
-                        &self.config.tap_network,
-                        &att,
-                        &sandbox_dir,
-                    );
+                    self.release_sandbox_tap(&att, &sandbox_dir);
                 }
                 let _ = self.storage.unpin_owner(id.as_str());
                 let _ = fs::remove_file(&pid_path);
@@ -4695,21 +4767,12 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
         let mut tap_attachment =
-            if normalized_policy.network.uses_tap_networking() && self.config.tap_network.enabled {
-                match tap_network::provision_tap_network(
-                    &mut self.tap_allocator,
-                    &self.config.tap_network,
-                    &normalized_policy.network,
-                    &sandbox_dir,
-                ) {
-                    Ok(att) => Some(att),
-                    Err(error) => {
-                        let _ = self.storage.abort_prepared_checkpoint(&prepared);
-                        return Err(FirecrackerRuntimeError::Policy(error));
-                    }
+            match self.provision_sandbox_tap(&normalized_policy.network, &sandbox_dir) {
+                Ok(att) => att,
+                Err(error) => {
+                    let _ = self.storage.abort_prepared_checkpoint(&prepared);
+                    return Err(FirecrackerRuntimeError::Policy(error));
                 }
-            } else {
-                None
             };
         let mount_hook_required = normalized_policy
             .mounts
@@ -4729,12 +4792,7 @@ impl RuntimeControl for FirecrackerRuntime {
             tap_attachment.is_some(),
         ) {
             if let Some(att) = tap_attachment.take() {
-                tap_network::teardown_tap_network(
-                    &mut self.tap_allocator,
-                    &self.config.tap_network,
-                    &att,
-                    &sandbox_dir,
-                );
+                self.release_sandbox_tap(&att, &sandbox_dir);
             }
             let _ = self.storage.abort_prepared_checkpoint(&prepared);
             let _ = fs::remove_file(sandbox_dir.join("policy.json"));
@@ -4745,12 +4803,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 Ok(result) => result,
                 Err(error) => {
                     if let Some(att) = tap_attachment.take() {
-                        tap_network::teardown_tap_network(
-                            &mut self.tap_allocator,
-                            &self.config.tap_network,
-                            &att,
-                            &sandbox_dir,
-                        );
+                        self.release_sandbox_tap(&att, &sandbox_dir);
                     }
                     let _ = self.storage.abort_prepared_checkpoint(&prepared);
                     let _ = fs::remove_file(sandbox_dir.join("policy.json"));
@@ -4974,15 +5027,12 @@ impl RuntimeControl for FirecrackerRuntime {
         let firecracker_bin =
             absolutize_path(&selected_fc_bin).map_err(FirecrackerRuntimeError::Io)?;
         let abs_socket_path = absolutize_path(&socket_path).map_err(FirecrackerRuntimeError::Io)?;
-        let mut child = match Command::new(&firecracker_bin)
-            .current_dir(&sandbox_dir)
-            .arg("--api-sock")
-            .arg(&abs_socket_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        let mut child = match self.spawn_firecracker_process(
+            &firecracker_bin,
+            &abs_socket_path,
+            &sandbox_dir,
+            tap_attachment.as_ref(),
+        ) {
             Ok(child) => child,
             Err(error) => {
                 if let Some(mut uffd) = uffd_server.take() {
@@ -4992,12 +5042,7 @@ impl RuntimeControl for FirecrackerRuntime {
                     proxy.shutdown();
                 }
                 if let Some(att) = tap_attachment.take() {
-                    tap_network::teardown_tap_network(
-                        &mut self.tap_allocator,
-                        &self.config.tap_network,
-                        &att,
-                        &sandbox_dir,
-                    );
+                    self.release_sandbox_tap(&att, &sandbox_dir);
                 }
                 if let (Some(provider), Some(lease)) =
                     (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
@@ -5021,12 +5066,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 proxy.shutdown();
             }
             if let Some(att) = tap_attachment.take() {
-                tap_network::teardown_tap_network(
-                    &mut self.tap_allocator,
-                    &self.config.tap_network,
-                    &att,
-                    &sandbox_dir,
-                );
+                self.release_sandbox_tap(&att, &sandbox_dir);
             }
             if let (Some(provider), Some(lease)) =
                 (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
@@ -5110,12 +5150,7 @@ impl RuntimeControl for FirecrackerRuntime {
                     proxy.shutdown();
                 }
                 if let Some(att) = tap_attachment.take() {
-                    tap_network::teardown_tap_network(
-                        &mut self.tap_allocator,
-                        &self.config.tap_network,
-                        &att,
-                        &sandbox_dir,
-                    );
+                    self.release_sandbox_tap(&att, &sandbox_dir);
                 }
                 if let (Some(provider), Some(lease)) =
                     (lazy_memory_provider.as_ref(), lazy_memory_lease.as_ref())
@@ -5141,7 +5176,10 @@ impl RuntimeControl for FirecrackerRuntime {
         // prefetchers and guest-agent warm-up overlap.
         let tap_rebind_script = tap_attachment
             .as_ref()
-            .filter(|_| self.config.tap_network.backend != TapBackendKind::DryRun)
+            .filter(|att| {
+                self.config.tap_network.backend != TapBackendKind::DryRun
+                    && att.needs_guest_rebind()
+            })
             .map(|att| {
                 format!(
                     "ip addr flush dev eth0 2>/dev/null || true; \
@@ -5369,12 +5407,7 @@ impl RuntimeControl for FirecrackerRuntime {
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
         let sandbox_dir = self.sandbox_dir(id);
         if let Some(att) = record.tap_attachment.take() {
-            tap_network::teardown_tap_network(
-                &mut self.tap_allocator,
-                &self.config.tap_network,
-                &att,
-                &sandbox_dir,
-            );
+            self.release_sandbox_tap(&att, &sandbox_dir);
         }
         let async_volume_sync = self.resolve_vm_settings(&record.policy).async_volume_sync;
         self.sync_and_record_volumes(id, &record.attached_writable_volumes, async_volume_sync);

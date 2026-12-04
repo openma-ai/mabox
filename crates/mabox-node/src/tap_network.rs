@@ -16,7 +16,7 @@
 //! - All CIDRs, protocols, and interface names are strictly validated before
 //!   rendering `nftables` rulesets (zero shell interpolation; `nft -f -`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -28,7 +28,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 fn global_linux_tap_slots() -> &'static Mutex<BTreeSet<u32>> {
     static SLOTS: OnceLock<Mutex<BTreeSet<u32>>> = OnceLock::new();
@@ -39,6 +41,9 @@ fn host_tap_exists(slot: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
         Path::new(&format!("/sys/class/net/mbxtap{slot}")).exists()
+            || Path::new(&format!("/sys/class/net/mbxveth{slot}")).exists()
+            || Path::new(&format!("/var/run/netns/mbx_ns_{slot}")).exists()
+            || Path::new(&format!("/run/netns/mbx_ns_{slot}")).exists()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -64,6 +69,40 @@ pub const DEFAULT_TAP_MTU: u16 = 1500;
 pub const TAP_METADATA_FILENAME: &str = "tap-network.json";
 /// Rendered `nftables` ruleset snapshot stored in `<sandbox_dir>` for auditability.
 pub const NFTABLES_RULESET_FILENAME: &str = "nftables.conf";
+/// Single host-wide `nftables` table shared across all pooled network slots (ADR-013 PR D).
+pub const HOST_NFT_TABLE: &str = "mbx_fw_host";
+/// Constant in-guest `eth0` IPv4 address inside every per-slot Linux `netns`.
+pub const NETNS_GUEST_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 0, 21);
+/// Constant in-guest `tap0` default gateway IPv4 address inside every per-slot Linux `netns`.
+pub const NETNS_TAP_GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 0, 22);
+/// Constant locally-administered unicast MAC address inside every per-slot Linux `netns`.
+pub const NETNS_GUEST_MAC: &str = "06:00:a9:fe:00:15";
+/// Constant TAP interface name inside each isolated per-slot Linux `netns`.
+pub const NETNS_TAP_NAME: &str = "tap0";
+/// Constant veth peer interface name inside each isolated per-slot Linux `netns`.
+pub const NETNS_VETH_PEER_NAME: &str = "veth_ns";
+/// Default pre-allocated fresh slot pool size (`new_slots_pool`), scaled by host `nproc`.
+pub const DEFAULT_NEW_SLOTS_POOL_SIZE: usize = 32;
+/// Default capacity of the cooled-down reusable slot pool (`reused_slots_pool`).
+pub const DEFAULT_REUSED_SLOTS_POOL_SIZE: usize = 100;
+/// Default cooldown before a released slot may re-enter `reused_slots_pool` (`3 s`).
+pub const DEFAULT_SLOT_RETURN_DELAY_MS: u64 = 3_000;
+/// Default bounded background teardown/recycle worker count.
+pub const DEFAULT_TEARDOWN_WORKERS: usize = 4;
+
+/// Computes the default `new_slots_pool` target from host logical CPU count
+/// (`(nproc / 2).clamp(32, 64)`).
+#[must_use]
+pub const fn auto_new_slots_pool_size(nproc: usize) -> usize {
+    let half = nproc / 2;
+    if half < DEFAULT_NEW_SLOTS_POOL_SIZE {
+        DEFAULT_NEW_SLOTS_POOL_SIZE
+    } else if half > 64 {
+        64
+    } else {
+        half
+    }
+}
 
 const ANTI_SSRF_IPV4_CIDRS: &[&str] = &[
     "0.0.0.0/8",
@@ -97,6 +136,41 @@ pub enum TapBackendKind {
     DryRun,
 }
 
+/// Configuration for the dual-tier pre-allocated network slot pool (ADR-013 PR D).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TapPoolConfig {
+    /// Enables the pre-allocated network slot pool when TAP networking is active.
+    pub enabled: bool,
+    /// Isolates each slot in a dedicated Linux network namespace (`mbx_ns_<slot>`)
+    /// with constant in-guest IP/gateway (`169.254.0.21/30` <-> `169.254.0.22/30`)
+    /// and a single host `nftables` table (`mbx_fw_host`), eliminating guest `eth0`
+    /// IP rebind on snapshot restore and `1->N` fork.
+    pub use_netns: bool,
+    /// Target number of freshly pre-allocated slots maintained in `new_slots_pool`.
+    pub new_slots_target: usize,
+    /// Maximum number of cooled-down slots retained in `reused_slots_pool`.
+    pub reused_slots_capacity: usize,
+    /// Cooldown duration (in milliseconds) after sandbox teardown before a
+    /// slot re-enters `reused_slots_pool` (`conntrack` & `TIME_WAIT` drain).
+    pub return_delay_ms: u64,
+    /// Bounded worker thread count for asynchronous slot reset, cooldown, and teardown.
+    pub teardown_workers: usize,
+}
+
+impl Default for TapPoolConfig {
+    fn default() -> Self {
+        let nproc = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        Self {
+            enabled: true,
+            use_netns: true,
+            new_slots_target: auto_new_slots_pool_size(nproc),
+            reused_slots_capacity: DEFAULT_REUSED_SLOTS_POOL_SIZE,
+            return_delay_ms: DEFAULT_SLOT_RETURN_DELAY_MS,
+            teardown_workers: DEFAULT_TEARDOWN_WORKERS,
+        }
+    }
+}
+
 /// Worker-level configuration for optional built-in TAP + `virtio-net` networking.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TapNetworkConfig {
@@ -119,6 +193,8 @@ pub struct TapNetworkConfig {
     pub tx_rate_mib_s: Option<u32>,
     /// Execution backend (`LinuxSystem` in production, `DryRun` for tests).
     pub backend: TapBackendKind,
+    /// Dual-tier pre-allocated network slot pool + per-slot `netns` settings.
+    pub pool: TapPoolConfig,
 }
 
 impl Default for TapNetworkConfig {
@@ -136,6 +212,7 @@ impl Default for TapNetworkConfig {
             rx_rate_mib_s: None,
             tx_rate_mib_s: None,
             backend: TapBackendKind::LinuxSystem,
+            pool: TapPoolConfig::default(),
         }
     }
 }
@@ -184,6 +261,23 @@ impl TapNetworkConfig {
         } else {
             TapBackendKind::LinuxSystem
         };
+        let mut pool = TapPoolConfig {
+            enabled: env_bool("MABOX_TAP_POOL_ENABLED", true),
+            use_netns: env_bool("MABOX_TAP_USE_NETNS", true),
+            ..TapPoolConfig::default()
+        };
+        if let Some(size) = env_opt_usize("MABOX_TAP_NEW_POOL_SIZE")? {
+            pool.new_slots_target = size;
+        }
+        if let Some(cap) = env_opt_usize("MABOX_TAP_REUSED_POOL_SIZE")? {
+            pool.reused_slots_capacity = cap;
+        }
+        if let Some(delay_ms) = env_opt_u64("MABOX_TAP_RETURN_DELAY_MS")? {
+            pool.return_delay_ms = delay_ms;
+        }
+        if let Some(workers) = env_opt_usize("MABOX_TAP_TEARDOWN_WORKERS")? {
+            pool.teardown_workers = workers.clamp(1, 16);
+        }
         let cfg = Self {
             enabled,
             subnet_cidr,
@@ -194,6 +288,7 @@ impl TapNetworkConfig {
             rx_rate_mib_s,
             tx_rate_mib_s,
             backend,
+            pool,
         };
         if cfg.enabled {
             cfg.validate()?;
@@ -245,9 +340,49 @@ pub struct TapAttachment {
     pub guest_mac: String,
     pub mtu: u16,
     pub dns_servers: Vec<String>,
+    /// Optional dedicated Linux network namespace isolating this slot (`mbx_ns_<slot>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netns_name: Option<String>,
+    /// Optional host-side veth paired with `veth_ns` inside `netns_name` (`mbxveth<slot>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_veth: Option<String>,
+    /// Constant in-guest `eth0` IPv4 address when running inside `netns_name` (`169.254.0.21`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_guest_ip: Option<Ipv4Addr>,
+    /// Constant in-guest `tap0` default gateway IPv4 address inside `netns_name` (`169.254.0.22`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_guest_gateway: Option<Ipv4Addr>,
 }
 
 impl TapAttachment {
+    /// Returns the guest-visible `eth0` IPv4 address (constant `169.254.0.21` in
+    /// `netns` pool mode, or the per-slot `/30` guest IP in legacy host-TAP mode).
+    #[must_use]
+    pub fn effective_guest_ip(&self) -> Ipv4Addr {
+        self.in_guest_ip.unwrap_or(self.guest_ip)
+    }
+
+    /// Returns the guest-visible default gateway IPv4 address (constant `169.254.0.22`
+    /// in `netns` pool mode, or `host_ip` in legacy host-TAP mode).
+    #[must_use]
+    pub fn effective_guest_gateway(&self) -> Ipv4Addr {
+        self.in_guest_gateway.unwrap_or(self.host_ip)
+    }
+
+    /// Returns the host root-netns interface facing this sandbox (`mbxveth<slot>`
+    /// in `netns` mode, or `mbxtap<slot>` in legacy host-TAP mode).
+    #[must_use]
+    pub fn host_iface_name(&self) -> &str {
+        self.host_veth.as_deref().unwrap_or(&self.tap_name)
+    }
+
+    /// Returns `true` when restored/forked guests must rebind `eth0` over VSOCK.
+    /// `false` in `netns` mode because every slot shares the exact same in-guest IP/MAC!
+    #[must_use]
+    pub const fn needs_guest_rebind(&self) -> bool {
+        self.netns_name.is_none()
+    }
+
     /// Builds the Firecracker `PUT /network-interfaces/eth0` payload.
     #[must_use]
     pub fn to_firecracker_interface(&self, config: &TapNetworkConfig) -> NetworkInterface {
@@ -277,7 +412,11 @@ impl TapAttachment {
         let dns_csv = self.dns_servers.join(",");
         format!(
             "mabox.net={}/{}:{}:{}:{}",
-            self.guest_ip, self.prefix_len, self.host_ip, dns_csv, self.mtu
+            self.effective_guest_ip(),
+            self.prefix_len,
+            self.effective_guest_gateway(),
+            dns_csv,
+            self.mtu
         )
     }
 }
@@ -365,12 +504,30 @@ impl TapSlotAllocator {
         inserted
     }
 
-    /// Allocates the next available `/30` point-to-point guest link.
+    /// Allocates the next available `/30` point-to-point guest link for direct
+    /// host-TAP mode (`netns_name == None`).
     ///
     /// # Errors
     ///
     /// Returns an error when all `/30` slots in the configured subnet are exhausted.
     pub fn allocate(&mut self, config: &TapNetworkConfig) -> Result<TapAttachment, String> {
+        let slot = self.allocate_slot_id(config)?;
+        Ok(self.build_attachment(slot, config, false))
+    }
+
+    /// Allocates the next available `/30` slot configured for the pre-allocated
+    /// network slot pool (`netns` fixed guest IP + single host `nftables` table
+    /// when `config.pool.use_netns` is `true`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when all `/30` slots in the configured subnet are exhausted.
+    pub fn allocate_pooled(&mut self, config: &TapNetworkConfig) -> Result<TapAttachment, String> {
+        let slot = self.allocate_slot_id(config)?;
+        Ok(self.build_attachment(slot, config, config.pool.use_netns))
+    }
+
+    fn allocate_slot_id(&mut self, config: &TapNetworkConfig) -> Result<u32, String> {
         if self.max_slots == 0 || self.in_use.len() >= self.max_slots as usize {
             return Err(format!(
                 "TAP subnet {} exhausted (all {} /30 slots in use)",
@@ -403,7 +560,7 @@ impl TapSlotAllocator {
                 } else {
                     candidate + 1
                 };
-                return Ok(self.build_attachment(candidate, config));
+                return Ok(candidate);
             }
             candidate = if candidate >= self.max_slots {
                 1
@@ -432,10 +589,32 @@ impl TapSlotAllocator {
         self.in_use.len()
     }
 
-    fn build_attachment(&self, slot: u32, config: &TapNetworkConfig) -> TapAttachment {
+    fn build_attachment(
+        &self,
+        slot: u32,
+        config: &TapNetworkConfig,
+        use_netns: bool,
+    ) -> TapAttachment {
         let block_base = self.base_network.saturating_add(slot.saturating_mul(4));
         let host_ip = Ipv4Addr::from(block_base.saturating_add(1));
         let guest_ip = Ipv4Addr::from(block_base.saturating_add(2));
+        if use_netns {
+            return TapAttachment {
+                slot,
+                tap_name: NETNS_TAP_NAME.to_owned(),
+                nft_table: HOST_NFT_TABLE.to_owned(),
+                host_ip,
+                guest_ip,
+                prefix_len: 30,
+                guest_mac: NETNS_GUEST_MAC.to_owned(),
+                mtu: config.mtu,
+                dns_servers: config.dns_servers.clone(),
+                netns_name: Some(format!("mbx_ns_{slot}")),
+                host_veth: Some(format!("mbxveth{slot}")),
+                in_guest_ip: Some(NETNS_GUEST_IP),
+                in_guest_gateway: Some(NETNS_TAP_GATEWAY_IP),
+            };
+        }
         let oct = guest_ip.octets();
         let guest_mac = format!(
             "06:00:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -451,6 +630,10 @@ impl TapSlotAllocator {
             guest_mac,
             mtu: config.mtu,
             dns_servers: config.dns_servers.clone(),
+            netns_name: None,
+            host_veth: None,
+            in_guest_ip: None,
+            in_guest_gateway: None,
         }
     }
 }
@@ -983,10 +1166,1351 @@ pub fn cleanup_orphaned_tap_in_dir(sandbox_dir: &Path, backend: TapBackendKind) 
     if let Ok(meta) = serde_json::from_slice::<TapAttachment>(&bytes)
         && backend == TapBackendKind::LinuxSystem
     {
-        teardown_linux_tap_and_nftables(&meta.tap_name, &meta.nft_table);
+        if meta.netns_name.is_some() {
+            destroy_linux_pooled_slot(&meta);
+        } else {
+            teardown_linux_tap_and_nftables(&meta.tap_name, &meta.nft_table);
+        }
     }
     let _ = fs::remove_file(meta_path);
     let _ = fs::remove_file(sandbox_dir.join(NFTABLES_RULESET_FILENAME));
+}
+
+/// Returns `true` when `policy` matches the pre-warmed slot default firewall
+/// (allow public egress, deny ingress, anti-SSRF private/IMDS blocking enabled,
+/// no custom L3 CIDR rules), enabling zero-subprocess O(1) slot acquisition.
+#[must_use]
+pub fn is_default_pool_policy(policy: &NetworkPolicy) -> bool {
+    policy.rules.is_empty()
+        && !policy.allow_private_ips
+        && policy.default_egress == NetworkAction::Allow
+        && policy.default_ingress == NetworkAction::Deny
+}
+
+/// Renders the idempotent single host-wide `nftables` table (`mbx_fw_host`)
+/// using O(1) `ifname : verdict` dispatch maps (`@egress_dispatch`,
+/// `@ingress_dispatch`), shared host input protection, TCP MSS clamping, and
+/// subnet-level NAT masquerade.
+///
+/// # Errors
+///
+/// Returns a descriptive error if `config` contains an invalid subnet or upstream interface.
+pub fn render_host_nft_base_table(config: &TapNetworkConfig) -> Result<String, String> {
+    config.validate()?;
+    let subnet = ParsedCidr::parse(&config.subnet_cidr)?.canonical_string();
+    let mut out = String::with_capacity(1024);
+
+    let _ = writeln!(out, "add table inet {HOST_NFT_TABLE}");
+    let _ = writeln!(out, "table inet {HOST_NFT_TABLE} {{");
+    let _ = writeln!(out, "  map egress_dispatch {{");
+    let _ = writeln!(out, "    type ifname : verdict");
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "  map ingress_dispatch {{");
+    let _ = writeln!(out, "    type ifname : verdict");
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "  chain input {{");
+    let _ = writeln!(
+        out,
+        "    type filter hook input priority -10; policy accept;"
+    );
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "  chain forward {{");
+    let _ = writeln!(
+        out,
+        "    type filter hook forward priority -10; policy accept;"
+    );
+    let _ = writeln!(out, "  }}");
+    if config.enable_nat {
+        let _ = writeln!(out, "  chain postrouting {{");
+        let _ = writeln!(
+            out,
+            "    type nat hook postrouting priority 100; policy accept;"
+        );
+        let _ = writeln!(out, "  }}");
+    }
+    let _ = writeln!(out, "}}");
+
+    let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} input");
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} input iifname \"mbxveth*\" ct state established,related accept"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} input iifname \"mbxveth*\" drop"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} input iifname \"mbxtap*\" ct state established,related accept"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} input iifname \"mbxtap*\" drop"
+    );
+
+    let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} forward");
+    if config.enable_nat {
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} forward iifname \"mbxveth*\" tcp flags syn tcp option maxseg size set rt mtu"
+        );
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} forward oifname \"mbxveth*\" tcp flags syn tcp option maxseg size set rt mtu"
+        );
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} forward iifname \"mbxtap*\" tcp flags syn tcp option maxseg size set rt mtu"
+        );
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} forward oifname \"mbxtap*\" tcp flags syn tcp option maxseg size set rt mtu"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} forward iifname vmap @egress_dispatch"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} forward oifname vmap @ingress_dispatch"
+    );
+
+    if config.enable_nat {
+        let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} postrouting");
+        if let Some(upstream) = &config.upstream_interface {
+            let _ = writeln!(
+                out,
+                "add rule inet {HOST_NFT_TABLE} postrouting ip saddr {subnet} oifname \"{upstream}\" masquerade"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "add rule inet {HOST_NFT_TABLE} postrouting ip saddr {subnet} oifname != \"mbxveth*\" oifname != \"mbxtap*\" masquerade"
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Renders an atomic per-slot chain update inside the single host `nftables`
+/// table (`mbx_fw_host`). Set `attach_vmap = true` on initial slot creation and
+/// `attach_vmap = false` when updating or resetting rules on an already-registered slot.
+///
+/// # Errors
+///
+/// Returns a descriptive error if `config`, interface name, or any L3 rule is invalid.
+#[allow(clippy::too_many_lines)]
+pub fn render_host_table_slot_ruleset(
+    attachment: &TapAttachment,
+    policy: &NetworkPolicy,
+    config: &TapNetworkConfig,
+    attach_vmap: bool,
+) -> Result<String, String> {
+    config.validate()?;
+    let iface = attachment.host_iface_name();
+    validate_linux_iface_name(iface)?;
+    for rule in &policy.rules {
+        validate_network_rule(rule).map_err(|e| e.to_string())?;
+    }
+
+    let slot = attachment.slot;
+    let guest_ip = attachment.guest_ip;
+    let egress_chain = format!("slot_{slot}_egress");
+    let ingress_chain = format!("slot_{slot}_ingress");
+    let mut out = String::with_capacity(1536);
+
+    let _ = writeln!(out, "add chain inet {HOST_NFT_TABLE} {egress_chain}");
+    let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} {egress_chain}");
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} {egress_chain} meta nfproto != ipv4 drop"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} {egress_chain} ip saddr != {guest_ip} drop"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} {egress_chain} ct state invalid drop"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} {egress_chain} ct state established,related accept"
+    );
+    if !policy.allow_private_ips {
+        let mut blocked_v4: Vec<String> = ANTI_SSRF_IPV4_CIDRS
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect();
+        let tap_subnet = ParsedCidr::parse(&config.subnet_cidr)?.canonical_string();
+        if !blocked_v4.contains(&tap_subnet) {
+            blocked_v4.push(tap_subnet);
+        }
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} {egress_chain} ip daddr {{ {} }} drop",
+            blocked_v4.join(", ")
+        );
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} {egress_chain} ip6 daddr {{ {} }} drop",
+            ANTI_SSRF_IPV6_CIDRS.join(", ")
+        );
+    }
+    for rule in policy
+        .rules
+        .iter()
+        .filter(|r| r.direction == NetworkDirection::Egress)
+    {
+        let stmt = format_nft_rule(rule, "daddr")?;
+        let _ = writeln!(out, "add rule inet {HOST_NFT_TABLE} {egress_chain} {stmt}");
+    }
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} {egress_chain} {}",
+        nft_verdict(policy.default_egress)
+    );
+
+    let _ = writeln!(out, "add chain inet {HOST_NFT_TABLE} {ingress_chain}");
+    let _ = writeln!(out, "flush chain inet {HOST_NFT_TABLE} {ingress_chain}");
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} {ingress_chain} meta nfproto != ipv4 drop"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} {ingress_chain} ip daddr != {guest_ip} drop"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} {ingress_chain} ct state invalid drop"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} {ingress_chain} ct state established,related accept"
+    );
+    for rule in policy
+        .rules
+        .iter()
+        .filter(|r| r.direction == NetworkDirection::Ingress)
+    {
+        let stmt = format_nft_rule(rule, "saddr")?;
+        let _ = writeln!(out, "add rule inet {HOST_NFT_TABLE} {ingress_chain} {stmt}");
+    }
+    let _ = writeln!(
+        out,
+        "add rule inet {HOST_NFT_TABLE} {ingress_chain} {}",
+        nft_verdict(policy.default_ingress)
+    );
+
+    if attach_vmap {
+        let _ = writeln!(
+            out,
+            "add element inet {HOST_NFT_TABLE} egress_dispatch {{ \"{iface}\" : jump {egress_chain} }}"
+        );
+        let _ = writeln!(
+            out,
+            "add element inet {HOST_NFT_TABLE} ingress_dispatch {{ \"{iface}\" : jump {ingress_chain} }}"
+        );
+    }
+    Ok(out)
+}
+
+/// Renders the `nftables` statements to remove one slot's vmap dispatch entries
+/// and per-slot chains from `mbx_fw_host`.
+#[must_use]
+pub fn render_host_table_slot_remove(attachment: &TapAttachment) -> String {
+    let slot = attachment.slot;
+    let iface = attachment.host_iface_name();
+    format!(
+        "delete element inet {HOST_NFT_TABLE} egress_dispatch {{ \"{iface}\" }}\n\
+         delete element inet {HOST_NFT_TABLE} ingress_dispatch {{ \"{iface}\" }}\n\
+         flush chain inet {HOST_NFT_TABLE} slot_{slot}_egress\n\
+         delete chain inet {HOST_NFT_TABLE} slot_{slot}_egress\n\
+         flush chain inet {HOST_NFT_TABLE} slot_{slot}_ingress\n\
+         delete chain inet {HOST_NFT_TABLE} slot_{slot}_ingress\n"
+    )
+}
+
+/// Renders the static 1:1 stateless NAT ruleset installed once inside a per-slot
+/// Linux `netns` (`mbx_ns_<slot>`), mapping constant in-guest `169.254.0.21`
+/// to the slot's unique host-routable IP `attachment.guest_ip`.
+#[must_use]
+pub fn render_netns_nat_ruleset(attachment: &TapAttachment) -> String {
+    let in_guest_ip = attachment.effective_guest_ip();
+    let external_ip = attachment.guest_ip;
+    format!(
+        "add table ip mbx_slot_nat\n\
+         delete table ip mbx_slot_nat\n\
+         table ip mbx_slot_nat {{\n\
+           chain prerouting {{\n\
+             type nat hook prerouting priority dstnat; policy accept;\n\
+             iifname \"{NETNS_VETH_PEER_NAME}\" ip daddr {external_ip} dnat to {in_guest_ip}\n\
+           }}\n\
+           chain postrouting {{\n\
+             type nat hook postrouting priority srcnat; policy accept;\n\
+             oifname \"{NETNS_VETH_PEER_NAME}\" ip saddr {in_guest_ip} snat to {external_ip}\n\
+           }}\n\
+         }}\n"
+    )
+}
+
+/// Live observability snapshot of [`TapSlotPool`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TapSlotPoolStats {
+    pub new_ready: usize,
+    pub reused_ready: usize,
+    pub cooling_down: usize,
+    pub in_use: usize,
+    pub total_created: u64,
+    pub total_acquired_from_new: u64,
+    pub total_acquired_from_reused: u64,
+    pub total_acquired_on_demand: u64,
+    pub total_recycled: u64,
+    pub total_destroyed: u64,
+    pub conntrack_flushes: u64,
+    pub firewall_mutations: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PooledSlot {
+    attachment: TapAttachment,
+    custom_firewall_applied: bool,
+}
+
+struct TeardownJob {
+    slot: PooledSlot,
+    ready_at: Instant,
+}
+
+struct PoolState {
+    allocator: TapSlotAllocator,
+    host_table_initialized: bool,
+    new_slots: VecDeque<PooledSlot>,
+    reused_slots: VecDeque<PooledSlot>,
+    in_use: BTreeMap<u32, PooledSlot>,
+    teardown_queue: VecDeque<TeardownJob>,
+    cooling_inflight: usize,
+    shutdown: bool,
+    stats: TapSlotPoolStats,
+}
+
+struct TapSlotPoolInner {
+    config: TapNetworkConfig,
+    state: Mutex<PoolState>,
+    refill_cv: Condvar,
+    teardown_cv: Condvar,
+    ready_cv: Condvar,
+}
+
+struct PoolShutdownGuard {
+    inner: Arc<TapSlotPoolInner>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for PoolShutdownGuard {
+    fn drop(&mut self) {
+        shutdown_pool_inner(&self.inner, &self.workers);
+    }
+}
+
+fn shutdown_pool_inner(inner: &TapSlotPoolInner, workers: &Mutex<Vec<JoinHandle<()>>>) {
+    {
+        let mut guard = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.shutdown = true;
+        inner.refill_cv.notify_all();
+        inner.teardown_cv.notify_all();
+        inner.ready_cv.notify_all();
+    }
+    let handles: Vec<JoinHandle<()>> = {
+        let mut locked = workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *locked)
+    };
+    for handle in handles {
+        let _ = handle.join();
+    }
+    // Destroy any remaining idle pooled slots cleanly on shutdown.
+    let leftover: Vec<PooledSlot> = {
+        let mut guard = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut items = Vec::with_capacity(guard.new_slots.len() + guard.reused_slots.len());
+        items.extend(guard.new_slots.drain(..));
+        items.extend(guard.reused_slots.drain(..));
+        items
+    };
+    for slot in leftover {
+        if inner.config.backend == TapBackendKind::LinuxSystem {
+            destroy_pooled_slot_kernel(&slot.attachment);
+        }
+        let mut guard = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.allocator.release(slot.attachment.slot);
+        guard.stats.total_destroyed = guard.stats.total_destroyed.saturating_add(1);
+    }
+}
+
+/// Dual-tier pre-allocated network slot pool shared across all worker shards
+/// (`new_slots_pool` + cooled-down `reused_slots_pool` + bounded teardown pool).
+#[derive(Clone)]
+pub struct TapSlotPool {
+    inner: Arc<TapSlotPoolInner>,
+    shutdown_guard: Arc<PoolShutdownGuard>,
+}
+
+impl std::fmt::Debug for TapSlotPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TapSlotPool")
+            .field("use_netns", &self.inner.config.pool.use_netns)
+            .field("new_slots_target", &self.inner.config.pool.new_slots_target)
+            .field(
+                "reused_slots_capacity",
+                &self.inner.config.pool.reused_slots_capacity,
+            )
+            .field("return_delay_ms", &self.inner.config.pool.return_delay_ms)
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+impl TapSlotPool {
+    /// Creates a new dual-tier network slot pool and spawns its background
+    /// pre-allocation refiller and bounded teardown/cooldown worker threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error if `config` is invalid.
+    pub fn new(config: TapNetworkConfig) -> Result<Self, String> {
+        config.validate()?;
+        let allocator = TapSlotAllocator::new(&config.subnet_cidr)?;
+        let teardown_workers = config.pool.teardown_workers.clamp(1, 16);
+        let inner = Arc::new(TapSlotPoolInner {
+            config,
+            state: Mutex::new(PoolState {
+                allocator,
+                host_table_initialized: false,
+                new_slots: VecDeque::new(),
+                reused_slots: VecDeque::new(),
+                in_use: BTreeMap::new(),
+                teardown_queue: VecDeque::new(),
+                cooling_inflight: 0,
+                shutdown: false,
+                stats: TapSlotPoolStats::default(),
+            }),
+            refill_cv: Condvar::new(),
+            teardown_cv: Condvar::new(),
+            ready_cv: Condvar::new(),
+        });
+
+        let mut handles = Vec::with_capacity(teardown_workers + 1);
+        if inner.config.pool.new_slots_target > 0 {
+            let refill_inner = Arc::clone(&inner);
+            if let Ok(handle) = thread::Builder::new()
+                .name("mabox-tap-refill".to_owned())
+                .spawn(move || refill_worker_loop(&refill_inner))
+            {
+                handles.push(handle);
+            }
+        }
+        for idx in 0..teardown_workers {
+            let td_inner = Arc::clone(&inner);
+            if let Ok(handle) = thread::Builder::new()
+                .name(format!("mabox-tap-td-{idx}"))
+                .spawn(move || teardown_worker_loop(&td_inner))
+            {
+                handles.push(handle);
+            }
+        }
+        let guard = Arc::new(PoolShutdownGuard {
+            inner: Arc::clone(&inner),
+            workers: Mutex::new(handles),
+        });
+        Ok(Self {
+            inner,
+            shutdown_guard: guard,
+        })
+    }
+
+    /// Returns a point-in-time snapshot of pool queue depths and lifetime counters.
+    #[must_use]
+    pub fn stats(&self) -> TapSlotPoolStats {
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = guard.stats;
+        s.new_ready = guard.new_slots.len();
+        s.reused_ready = guard.reused_slots.len();
+        s.cooling_down = guard
+            .teardown_queue
+            .len()
+            .saturating_add(guard.cooling_inflight);
+        s.in_use = guard.in_use.len();
+        s
+    }
+
+    /// Reserves an already-live slot ID during rolling-upgrade reattach so
+    /// newly created pool slots never collide with a surviving sandbox.
+    pub fn reserve_slot(&self, slot: u32) -> bool {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.allocator.reserve_slot(slot)
+    }
+
+    /// Waits up to `timeout` until `new_slots_pool` holds at least `target`
+    /// pre-warmed slots. Returns `true` if reached before timeout.
+    #[must_use]
+    pub fn wait_until_new_pool_ready(&self, target: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.new_slots.len() < target && !guard.shutdown {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .inner
+                .ready_cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+        }
+        guard.new_slots.len() >= target
+    }
+
+    /// Waits up to `timeout` until all pending teardown/cooldown jobs finish.
+    #[must_use]
+    pub fn wait_until_cooling_drained(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while (!guard.teardown_queue.is_empty() || guard.cooling_inflight > 0) && !guard.shutdown {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .inner
+                .ready_cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+        }
+        guard.teardown_queue.is_empty() && guard.cooling_inflight == 0
+    }
+
+    /// Acquires a ready network slot in `O(1)` from `reused_slots_pool` or
+    /// `new_slots_pool` (falling back to on-demand creation during extreme
+    /// bursts), mutating the single host `nftables` table only when `policy`
+    /// deviates from the pre-warmed anti-SSRF default.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error on invalid policy, subnet exhaustion, or
+    /// kernel provisioning failure.
+    pub fn acquire(
+        &self,
+        policy: &NetworkPolicy,
+        sandbox_dir: &Path,
+    ) -> Result<TapAttachment, String> {
+        self.inner.config.validate()?;
+        for rule in &policy.rules {
+            validate_network_rule(rule).map_err(|e| e.to_string())?;
+        }
+
+        let default_policy = is_default_pool_policy(policy);
+        let popped = {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(slot) = guard.reused_slots.pop_front() {
+                guard.stats.total_acquired_from_reused =
+                    guard.stats.total_acquired_from_reused.saturating_add(1);
+                Some(slot)
+            } else if let Some(slot) = guard.new_slots.pop_front() {
+                guard.stats.total_acquired_from_new =
+                    guard.stats.total_acquired_from_new.saturating_add(1);
+                if guard.new_slots.len() < self.inner.config.pool.new_slots_target {
+                    self.inner.refill_cv.notify_one();
+                }
+                Some(slot)
+            } else {
+                self.inner.refill_cv.notify_one();
+                None
+            }
+        };
+
+        let mut slot = if let Some(slot) = popped {
+            slot
+        } else {
+            let created = allocate_and_create_slot(&self.inner)?;
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.stats.total_acquired_on_demand =
+                guard.stats.total_acquired_on_demand.saturating_add(1);
+            created
+        };
+
+        let ruleset = if slot.attachment.netns_name.is_some() {
+            render_host_table_slot_ruleset(&slot.attachment, policy, &self.inner.config, false)?
+        } else {
+            render_nftables_ruleset(&slot.attachment, policy, &self.inner.config)?
+        };
+
+        if !default_policy {
+            if self.inner.config.backend == TapBackendKind::LinuxSystem
+                && let Err(err) = update_linux_pooled_slot_firewall(&slot.attachment, &ruleset)
+            {
+                self.requeue_failed_acquire(slot);
+                return Err(err);
+            }
+            slot.custom_firewall_applied = true;
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.stats.firewall_mutations = guard.stats.firewall_mutations.saturating_add(1);
+        }
+
+        if let Err(err) = fs::write(sandbox_dir.join(NFTABLES_RULESET_FILENAME), &ruleset) {
+            self.requeue_failed_acquire(slot);
+            return Err(format!(
+                "failed to write {NFTABLES_RULESET_FILENAME}: {err}"
+            ));
+        }
+        let meta_bytes = match serde_json::to_vec_pretty(&slot.attachment) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.requeue_failed_acquire(slot);
+                return Err(format!("failed to serialize tap metadata: {err}"));
+            }
+        };
+        if let Err(err) = fs::write(sandbox_dir.join(TAP_METADATA_FILENAME), meta_bytes) {
+            let _ = fs::remove_file(sandbox_dir.join(NFTABLES_RULESET_FILENAME));
+            self.requeue_failed_acquire(slot);
+            return Err(format!("failed to write {TAP_METADATA_FILENAME}: {err}"));
+        }
+
+        let attachment = slot.attachment.clone();
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_use.insert(attachment.slot, slot);
+        Ok(attachment)
+    }
+
+    fn requeue_failed_acquire(&self, slot: PooledSlot) {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.teardown_queue.push_back(TeardownJob {
+            slot,
+            ready_at: Instant::now(),
+        });
+        self.inner.teardown_cv.notify_one();
+    }
+
+    /// Releases an active slot asynchronously into the bounded teardown/cooldown
+    /// pool so `destroy` never blocks on kernel netns/conntrack/nftables cleanup.
+    pub fn release(&self, attachment: &TapAttachment, sandbox_dir: &Path) {
+        let _ = fs::remove_file(sandbox_dir.join(TAP_METADATA_FILENAME));
+        let _ = fs::remove_file(sandbox_dir.join(NFTABLES_RULESET_FILENAME));
+
+        let slot = {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_use.remove(&attachment.slot).unwrap_or(PooledSlot {
+                attachment: attachment.clone(),
+                // Unknown origin (e.g. reattached slot): conservatively reset firewall rules.
+                custom_firewall_applied: true,
+            })
+        };
+        let ready_at =
+            Instant::now() + Duration::from_millis(self.inner.config.pool.return_delay_ms);
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .teardown_queue
+            .push_back(TeardownJob { slot, ready_at });
+        self.inner.teardown_cv.notify_one();
+    }
+
+    /// Explicitly stops background pool threads and cleans up all idle pooled slots.
+    pub fn shutdown(&self) {
+        shutdown_pool_inner(&self.inner, &self.shutdown_guard.workers);
+    }
+}
+
+fn ensure_host_table_once(inner: &TapSlotPoolInner) -> Result<(), String> {
+    {
+        let guard = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.host_table_initialized {
+            return Ok(());
+        }
+    }
+    if inner.config.backend == TapBackendKind::LinuxSystem && inner.config.pool.use_netns {
+        let base_ruleset = render_host_nft_base_table(&inner.config)?;
+        apply_linux_nft_stdin(&base_ruleset, None)?;
+    }
+    let mut guard = inner
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.host_table_initialized = true;
+    Ok(())
+}
+
+fn allocate_and_create_slot(inner: &TapSlotPoolInner) -> Result<PooledSlot, String> {
+    ensure_host_table_once(inner)?;
+    let mut attachment = {
+        let mut guard = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.allocator.allocate_pooled(&inner.config)?
+    };
+    if inner.config.backend == TapBackendKind::LinuxSystem {
+        let upstream_mtu = detect_linux_upstream_mtu(inner.config.upstream_interface.as_deref());
+        attachment.mtu = clamp_mtu_to_upstream(attachment.mtu, upstream_mtu);
+        if let Err(err) = create_pooled_slot_kernel(&attachment, &inner.config) {
+            destroy_pooled_slot_kernel(&attachment);
+            let mut guard = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.allocator.release(attachment.slot);
+            return Err(err);
+        }
+    }
+    let mut guard = inner
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.stats.total_created = guard.stats.total_created.saturating_add(1);
+    Ok(PooledSlot {
+        attachment,
+        custom_firewall_applied: false,
+    })
+}
+
+fn refill_worker_loop(inner: &TapSlotPoolInner) {
+    let target = inner.config.pool.new_slots_target;
+    loop {
+        {
+            let mut guard = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !guard.shutdown && guard.new_slots.len() >= target {
+                guard = inner
+                    .refill_cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if guard.shutdown {
+                break;
+            }
+        }
+
+        if let Ok(slot) = allocate_and_create_slot(inner) {
+            let mut guard = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.shutdown {
+                drop(guard);
+                if inner.config.backend == TapBackendKind::LinuxSystem {
+                    destroy_pooled_slot_kernel(&slot.attachment);
+                }
+                let mut g2 = inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                g2.allocator.release(slot.attachment.slot);
+                g2.stats.total_destroyed = g2.stats.total_destroyed.saturating_add(1);
+                break;
+            }
+            guard.new_slots.push_back(slot);
+            inner.ready_cv.notify_all();
+        } else {
+            // Back off briefly if subnet is temporarily exhausted or kernel command failed.
+            let guard = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.shutdown {
+                break;
+            }
+            let _ = inner
+                .refill_cv
+                .wait_timeout(guard, Duration::from_millis(250));
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn teardown_worker_loop(inner: &TapSlotPoolInner) {
+    let default_policy = NetworkPolicy::default();
+    loop {
+        let mut job = {
+            let mut guard = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while guard.teardown_queue.is_empty() && !guard.shutdown {
+                guard = inner
+                    .teardown_cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if let Some(job) = guard.teardown_queue.pop_front() {
+                guard.cooling_inflight = guard.cooling_inflight.saturating_add(1);
+                job
+            } else {
+                break;
+            }
+        };
+
+        // 1) Immediately flush conntrack state and reset any custom firewall rules
+        //    so no tenant connection state or custom CIDR rules ever survive reuse.
+        if inner.config.backend == TapBackendKind::LinuxSystem {
+            flush_linux_slot_conntrack(&job.slot.attachment);
+        }
+        {
+            let mut guard = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.stats.conntrack_flushes = guard.stats.conntrack_flushes.saturating_add(1);
+        }
+
+        let mut reset_ok = true;
+        if job.slot.custom_firewall_applied {
+            if inner.config.backend == TapBackendKind::LinuxSystem {
+                let reset_ruleset = if job.slot.attachment.netns_name.is_some() {
+                    render_host_table_slot_ruleset(
+                        &job.slot.attachment,
+                        &default_policy,
+                        &inner.config,
+                        false,
+                    )
+                } else {
+                    render_nftables_ruleset(&job.slot.attachment, &default_policy, &inner.config)
+                };
+                if let Ok(ruleset) = reset_ruleset {
+                    if update_linux_pooled_slot_firewall(&job.slot.attachment, &ruleset).is_err() {
+                        reset_ok = false;
+                    }
+                } else {
+                    reset_ok = false;
+                }
+            }
+            job.slot.custom_firewall_applied = false;
+            let mut guard = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.stats.firewall_mutations = guard.stats.firewall_mutations.saturating_add(1);
+        }
+
+        // 2) Decide whether to cool down & recycle into `reused_slots_pool` or destroy.
+        let mut should_recycle = reset_ok && inner.config.pool.reused_slots_capacity > 0;
+        if should_recycle {
+            let mut guard = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !guard.shutdown {
+                if guard.reused_slots.len() >= inner.config.pool.reused_slots_capacity {
+                    should_recycle = false;
+                    break;
+                }
+                let now = Instant::now();
+                if now >= job.ready_at {
+                    break;
+                }
+                let (next, _) = inner
+                    .teardown_cv
+                    .wait_timeout(guard, job.ready_at.saturating_duration_since(now))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next;
+            }
+            if guard.shutdown || guard.reused_slots.len() >= inner.config.pool.reused_slots_capacity
+            {
+                should_recycle = false;
+            }
+            if should_recycle {
+                guard.reused_slots.push_back(job.slot);
+                guard.stats.total_recycled = guard.stats.total_recycled.saturating_add(1);
+                guard.cooling_inflight = guard.cooling_inflight.saturating_sub(1);
+                inner.ready_cv.notify_all();
+                continue;
+            }
+        }
+
+        // 3) Pool full, shutdown requested, or firewall reset failed: destroy permanently.
+        if inner.config.backend == TapBackendKind::LinuxSystem {
+            destroy_pooled_slot_kernel(&job.slot.attachment);
+        }
+        let mut guard = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.allocator.release(job.slot.attachment.slot);
+        guard.stats.total_destroyed = guard.stats.total_destroyed.saturating_add(1);
+        guard.cooling_inflight = guard.cooling_inflight.saturating_sub(1);
+        inner.ready_cv.notify_all();
+    }
+}
+
+/// Extracts orphaned Mabox slot IDs from observed `/var/run/netns` and
+/// `/sys/class/net` entry names, excluding any live slot IDs in `preserve_slots`.
+#[must_use]
+pub fn parse_orphan_slot_ids(
+    netns_names: &[String],
+    netdev_names: &[String],
+    preserve_slots: &BTreeSet<u32>,
+) -> Vec<u32> {
+    let mut found = BTreeSet::new();
+    for name in netns_names {
+        if let Some(rest) = name.strip_prefix("mbx_ns_")
+            && let Ok(slot) = rest.parse::<u32>()
+            && slot > 0
+            && !preserve_slots.contains(&slot)
+        {
+            found.insert(slot);
+        }
+    }
+    for name in netdev_names {
+        let rest = name
+            .strip_prefix("mbxveth")
+            .or_else(|| name.strip_prefix("mbxtap"));
+        if let Some(rest) = rest
+            && let Ok(slot) = rest.parse::<u32>()
+            && slot > 0
+            && !preserve_slots.contains(&slot)
+        {
+            found.insert(slot);
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Startup orphan reclaim: scans host Linux network namespaces (`mbx_ns_*`) and
+/// host network interfaces (`mbxveth*`, `mbxtap*`) and tears down any orphaned
+/// slots left behind by an unclean process crash, skipping `preserve_slots`.
+#[must_use]
+pub fn reclaim_orphaned_host_network_slots(
+    backend: TapBackendKind,
+    preserve_slots: &BTreeSet<u32>,
+) -> usize {
+    if backend != TapBackendKind::LinuxSystem {
+        return 0;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut netns_names = Vec::new();
+        for dir in ["/var/run/netns", "/run/netns"] {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        netns_names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        let mut netdev_names = Vec::new();
+        if let Ok(entries) = fs::read_dir("/sys/class/net") {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    netdev_names.push(name.to_owned());
+                }
+            }
+        }
+        let orphans = parse_orphan_slot_ids(&netns_names, &netdev_names, preserve_slots);
+        for slot in &orphans {
+            let synthetic = TapAttachment {
+                slot: *slot,
+                tap_name: NETNS_TAP_NAME.to_owned(),
+                nft_table: HOST_NFT_TABLE.to_owned(),
+                host_ip: Ipv4Addr::UNSPECIFIED,
+                guest_ip: Ipv4Addr::UNSPECIFIED,
+                prefix_len: 30,
+                guest_mac: NETNS_GUEST_MAC.to_owned(),
+                mtu: DEFAULT_TAP_MTU,
+                dns_servers: Vec::new(),
+                netns_name: Some(format!("mbx_ns_{slot}")),
+                host_veth: Some(format!("mbxveth{slot}")),
+                in_guest_ip: Some(NETNS_GUEST_IP),
+                in_guest_gateway: Some(NETNS_TAP_GATEWAY_IP),
+            };
+            destroy_linux_pooled_slot(&synthetic);
+            teardown_linux_tap_and_nftables(&format!("mbxtap{slot}"), &format!("mbx_fw_{slot}"));
+        }
+        orphans.len()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = preserve_slots;
+        0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_nft_stdin(ruleset: &str, netns: Option<&str>) -> Result<(), String> {
+    let mut cmd = if let Some(ns) = netns {
+        let mut c = Command::new("ip");
+        c.args(["netns", "exec", ns, "nft", "-f", "-"]);
+        c
+    } else {
+        let mut c = Command::new("nft");
+        c.args(["-f", "-"]);
+        c
+    };
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn `nft -f -` (netns={netns:?}): {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(ruleset.as_bytes())
+            .map_err(|err| format!("failed to write nftables ruleset to stdin: {err}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("failed waiting for `nft -f -`: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`nft -f -` (netns={netns:?}) failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_linux_nft_stdin(ruleset: &str, netns: Option<&str>) -> Result<(), String> {
+    let _ = (ruleset, netns);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "built-in Linux TAP/nftables networking requires Linux with CAP_NET_ADMIN (or MABOX_TAP_DRY_RUN=true for dry-run)",
+    )
+    .to_string())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
+fn create_pooled_slot_kernel(
+    attachment: &TapAttachment,
+    config: &TapNetworkConfig,
+) -> Result<(), String> {
+    let default_policy = NetworkPolicy::default();
+    if let (Some(ns), Some(host_veth)) = (&attachment.netns_name, &attachment.host_veth) {
+        let mtu = attachment.mtu.to_string();
+        let host_cidr = format!("{}/{}", attachment.host_ip, attachment.prefix_len);
+        let peer_cidr = format!("{}/{}", attachment.guest_ip, attachment.prefix_len);
+        let host_gw = attachment.host_ip.to_string();
+        let tap_gw_cidr = format!(
+            "{}/{}",
+            attachment.effective_guest_gateway(),
+            attachment.prefix_len
+        );
+
+        if let Err(err) = fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n") {
+            let current = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
+            if current.trim() != "1" {
+                return Err(format!(
+                    "failed to enable /proc/sys/net/ipv4/ip_forward: {err}"
+                ));
+            }
+        }
+
+        // 1) Dedicated per-slot Linux netns + host/ns veth pair.
+        run_cmd("ip", &["netns", "add", ns])?;
+        run_cmd(
+            "ip",
+            &[
+                "link",
+                "add",
+                host_veth,
+                "type",
+                "veth",
+                "peer",
+                "name",
+                NETNS_VETH_PEER_NAME,
+                "netns",
+                ns,
+            ],
+        )?;
+        let _ = fs::write(
+            format!("/proc/sys/net/ipv6/conf/{host_veth}/disable_ipv6"),
+            b"1\n",
+        );
+        run_cmd("ip", &["addr", "add", &host_cidr, "dev", host_veth])?;
+        run_cmd("ip", &["link", "set", "dev", host_veth, "mtu", &mtu, "up"])?;
+
+        // 2) Inside netns: bring up loopback, veth_ns, tap0 (constant 169.254.0.22/30),
+        //    enable ip_forward, default route to host_veth, and static 1:1 SNAT/DNAT.
+        run_cmd(
+            "ip",
+            &["netns", "exec", ns, "ip", "link", "set", "lo", "up"],
+        )?;
+        run_cmd(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                ns,
+                "ip",
+                "addr",
+                "add",
+                &peer_cidr,
+                "dev",
+                NETNS_VETH_PEER_NAME,
+            ],
+        )?;
+        run_cmd(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                ns,
+                "ip",
+                "link",
+                "set",
+                "dev",
+                NETNS_VETH_PEER_NAME,
+                "mtu",
+                &mtu,
+                "up",
+            ],
+        )?;
+        run_cmd(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                ns,
+                "ip",
+                "route",
+                "add",
+                "default",
+                "via",
+                &host_gw,
+                "dev",
+                NETNS_VETH_PEER_NAME,
+            ],
+        )?;
+        run_cmd(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                ns,
+                "ip",
+                "tuntap",
+                "add",
+                "dev",
+                NETNS_TAP_NAME,
+                "mode",
+                "tap",
+            ],
+        )?;
+        run_cmd(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                ns,
+                "ip",
+                "addr",
+                "add",
+                &tap_gw_cidr,
+                "dev",
+                NETNS_TAP_NAME,
+            ],
+        )?;
+        run_cmd(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                ns,
+                "ip",
+                "link",
+                "set",
+                "dev",
+                NETNS_TAP_NAME,
+                "mtu",
+                &mtu,
+                "up",
+            ],
+        )?;
+        let _ = run_cmd(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                ns,
+                "sysctl",
+                "-q",
+                "-w",
+                "net.ipv4.ip_forward=1",
+                "net.ipv6.conf.all.disable_ipv6=1",
+            ],
+        );
+
+        let ns_nat = render_netns_nat_ruleset(attachment);
+        apply_linux_nft_stdin(&ns_nat, Some(ns))?;
+
+        // 3) Register slot chains + vmap entries in the single host table `mbx_fw_host`.
+        let host_slot_rules =
+            render_host_table_slot_ruleset(attachment, &default_policy, config, true)?;
+        apply_linux_nft_stdin(&host_slot_rules, None)?;
+        Ok(())
+    } else {
+        let ruleset = render_nftables_ruleset(attachment, &default_policy, config)?;
+        apply_linux_tap_and_nftables(attachment, &ruleset)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_pooled_slot_kernel(
+    attachment: &TapAttachment,
+    config: &TapNetworkConfig,
+) -> Result<(), String> {
+    let _ = (attachment, config);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "built-in Linux TAP/netns slot pool requires Linux with CAP_NET_ADMIN (or MABOX_TAP_DRY_RUN=true)",
+    )
+    .to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn update_linux_pooled_slot_firewall(
+    attachment: &TapAttachment,
+    ruleset: &str,
+) -> Result<(), String> {
+    let _ = attachment;
+    apply_linux_nft_stdin(ruleset, None)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
+fn update_linux_pooled_slot_firewall(
+    attachment: &TapAttachment,
+    ruleset: &str,
+) -> Result<(), String> {
+    let _ = (attachment, ruleset);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn flush_linux_slot_conntrack(attachment: &TapAttachment) {
+    if let Some(ns) = &attachment.netns_name {
+        let _ = Command::new("ip")
+            .args(["netns", "exec", ns, "conntrack", "-F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let ip_str = attachment.guest_ip.to_string();
+    let _ = Command::new("conntrack")
+        .args(["-D", "-s", &ip_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("conntrack")
+        .args(["-D", "-d", &ip_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn flush_linux_slot_conntrack(attachment: &TapAttachment) {
+    let _ = attachment;
+}
+
+#[cfg(target_os = "linux")]
+fn destroy_linux_pooled_slot(attachment: &TapAttachment) {
+    let remove_rules = render_host_table_slot_remove(attachment);
+    let _ = apply_linux_nft_stdin(&remove_rules, None);
+    if let Some(host_veth) = &attachment.host_veth {
+        let _ = Command::new("ip")
+            .args(["link", "del", "dev", host_veth])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    if let Some(ns) = &attachment.netns_name {
+        let _ = Command::new("ip")
+            .args(["netns", "delete", ns])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn destroy_linux_pooled_slot(attachment: &TapAttachment) {
+    let _ = attachment;
+}
+
+fn destroy_pooled_slot_kernel(attachment: &TapAttachment) {
+    if attachment.netns_name.is_some() {
+        destroy_linux_pooled_slot(attachment);
+    } else {
+        teardown_linux_tap_and_nftables(&attachment.tap_name, &attachment.nft_table);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1142,6 +2666,28 @@ fn env_opt_u32(name: &str) -> Result<Option<u32>, String> {
                 .map_err(|err| format!("invalid {name}={raw:?}: {err}"))?;
             Ok((val > 0).then_some(val))
         }
+        _ => Ok(None),
+    }
+}
+
+fn env_opt_u64(name: &str) -> Result<Option<u64>, String> {
+    match env::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|err| format!("invalid {name}={raw:?}: {err}")),
+        _ => Ok(None),
+    }
+}
+
+fn env_opt_usize(name: &str) -> Result<Option<usize>, String> {
+    match env::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|err| format!("invalid {name}={raw:?}: {err}")),
         _ => Ok(None),
     }
 }
@@ -1441,5 +2987,214 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
         assert!(!dir.join(TAP_METADATA_FILENAME).exists());
         assert!(!dir.join(NFTABLES_RULESET_FILENAME).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_table_host_nftables_and_netns_nat_rulesets_are_valid_and_constant_guest_ip() {
+        let cfg = TapNetworkConfig {
+            enabled: true,
+            subnet_cidr: "172.16.0.0/16".to_owned(),
+            upstream_interface: Some("ens5".to_owned()),
+            backend: TapBackendKind::DryRun,
+            ..TapNetworkConfig::default()
+        };
+        let mut alloc = TapSlotAllocator::new(&cfg.subnet_cidr).expect("alloc");
+        let s1 = alloc.allocate_pooled(&cfg).expect("slot 1");
+        let s2 = alloc.allocate_pooled(&cfg).expect("slot 2");
+
+        // Every netns slot shares constant in-guest IP/gateway/MAC/tap0 -> zero guest eth0 rebind!
+        assert_eq!(s1.netns_name.as_deref(), Some("mbx_ns_1"));
+        assert_eq!(s2.netns_name.as_deref(), Some("mbx_ns_2"));
+        assert_eq!(s1.host_veth.as_deref(), Some("mbxveth1"));
+        assert_eq!(s2.host_veth.as_deref(), Some("mbxveth2"));
+        assert_eq!(s1.tap_name, NETNS_TAP_NAME);
+        assert_eq!(s2.tap_name, NETNS_TAP_NAME);
+        assert_eq!(s1.guest_mac, NETNS_GUEST_MAC);
+        assert_eq!(s2.guest_mac, NETNS_GUEST_MAC);
+        assert_eq!(s1.effective_guest_ip(), NETNS_GUEST_IP);
+        assert_eq!(s2.effective_guest_ip(), NETNS_GUEST_IP);
+        assert_eq!(s1.effective_guest_gateway(), NETNS_TAP_GATEWAY_IP);
+        assert_eq!(s2.effective_guest_gateway(), NETNS_TAP_GATEWAY_IP);
+        assert!(!s1.needs_guest_rebind());
+        assert_eq!(s1.to_guest_boot_arg(), s2.to_guest_boot_arg());
+        assert_eq!(
+            s1.to_guest_boot_arg(),
+            "mabox.net=169.254.0.21/30:169.254.0.22:1.1.1.1,8.8.8.8:1500"
+        );
+        // Host-routable external SNAT/DNAT IPs remain strictly disjoint per slot!
+        assert_ne!(s1.guest_ip, s2.guest_ip);
+        assert_eq!(s1.nft_table, HOST_NFT_TABLE);
+
+        let base = render_host_nft_base_table(&cfg).expect("base table");
+        assert!(base.contains("add table inet mbx_fw_host"));
+        assert!(base.contains("map egress_dispatch"));
+        assert!(base.contains("iifname vmap @egress_dispatch"));
+        assert!(base.contains("oifname vmap @ingress_dispatch"));
+        assert!(base.contains("ip saddr 172.16.0.0/16 oifname \"ens5\" masquerade"));
+
+        let slot_add = render_host_table_slot_ruleset(&s1, &NetworkPolicy::default(), &cfg, true)
+            .expect("slot add");
+        assert!(slot_add.contains("add chain inet mbx_fw_host slot_1_egress"));
+        assert!(slot_add.contains("ip saddr != 172.16.0.6 drop"));
+        assert!(slot_add.contains("169.254.0.0/16"));
+        assert!(slot_add.contains(
+            "add element inet mbx_fw_host egress_dispatch { \"mbxveth1\" : jump slot_1_egress }"
+        ));
+
+        let slot_update =
+            render_host_table_slot_ruleset(&s1, &NetworkPolicy::default(), &cfg, false)
+                .expect("slot update");
+        assert!(!slot_update.contains("add element"));
+
+        let slot_rm = render_host_table_slot_remove(&s1);
+        assert!(
+            slot_rm.contains("delete element inet mbx_fw_host egress_dispatch { \"mbxveth1\" }")
+        );
+        assert!(slot_rm.contains("delete chain inet mbx_fw_host slot_1_egress"));
+
+        let ns_nat = render_netns_nat_ruleset(&s1);
+        assert!(ns_nat.contains("iifname \"veth_ns\" ip daddr 172.16.0.6 dnat to 169.254.0.21"));
+        assert!(ns_nat.contains("oifname \"veth_ns\" ip saddr 169.254.0.21 snat to 172.16.0.6"));
+    }
+
+    #[test]
+    fn tap_slot_pool_prewarms_reuses_after_cooldown_caps_reused_and_isolates_custom_rules() {
+        let dir = env::temp_dir().join(format!(
+            "mabox-tap-pool-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut cfg = TapNetworkConfig {
+            enabled: true,
+            subnet_cidr: "172.19.0.0/24".to_owned(),
+            backend: TapBackendKind::DryRun,
+            ..TapNetworkConfig::default()
+        };
+        cfg.pool = TapPoolConfig {
+            enabled: true,
+            use_netns: true,
+            new_slots_target: 4,
+            reused_slots_capacity: 2,
+            return_delay_ms: 80,
+            teardown_workers: 2,
+        };
+
+        let pool = TapSlotPool::new(cfg).expect("create pool");
+        assert!(
+            pool.wait_until_new_pool_ready(4, Duration::from_secs(3)),
+            "background refiller must pre-warm new_slots_pool"
+        );
+
+        let default_policy = NetworkPolicy {
+            mode: NetworkMode::Tap,
+            ..NetworkPolicy::default()
+        };
+        assert!(is_default_pool_policy(&default_policy));
+
+        // 1) Acquire 3 slots with default policy: O(1) pop from new_slots_pool, 0 firewall mutations!
+        let sb1 = dir.join("sb1");
+        let sb2 = dir.join("sb2");
+        let sb3 = dir.join("sb3");
+        for d in [&sb1, &sb2, &sb3] {
+            fs::create_dir_all(d).expect("mkdir sb");
+        }
+        let a1 = pool.acquire(&default_policy, &sb1).expect("a1");
+        let a2 = pool.acquire(&default_policy, &sb2).expect("a2");
+        let a3 = pool.acquire(&default_policy, &sb3).expect("a3");
+        assert_eq!(pool.stats().total_acquired_from_new, 3);
+        assert_eq!(pool.stats().firewall_mutations, 0);
+        assert!(!a1.needs_guest_rebind());
+
+        // 2) Acquire 1 slot with custom CIDR rule -> mutates firewall once.
+        let custom_dir = dir.join("sb-custom");
+        fs::create_dir_all(&custom_dir).expect("mkdir custom");
+        let mut custom_policy = default_policy.clone();
+        custom_policy.default_egress = NetworkAction::Deny;
+        custom_policy.rules.push(NetworkRule {
+            direction: NetworkDirection::Egress,
+            action: NetworkAction::Allow,
+            cidr: "1.1.1.1/32".to_owned(),
+            port_start: 443,
+            port_end: 443,
+            protocol: "tcp".to_owned(),
+        });
+        let a_custom = pool.acquire(&custom_policy, &custom_dir).expect("a_custom");
+        assert_eq!(pool.stats().firewall_mutations, 1);
+
+        // 3) Release `a_custom` -> immediately enters cooldown (NOT reusable yet!),
+        //    flushes conntrack, resets custom firewall (+1 mutation -> 2), and becomes
+        //    reusable only AFTER `return_delay_ms`.
+        pool.release(&a_custom, &custom_dir);
+        let immediate = pool.acquire(&default_policy, &sb1).expect("immediate");
+        assert_ne!(
+            immediate.slot, a_custom.slot,
+            "cooling-down slot must NEVER be re-issued before return_delay expires"
+        );
+        assert!(
+            pool.wait_until_cooling_drained(Duration::from_secs(3)),
+            "cooldown must complete"
+        );
+        let stats_after_recycle = pool.stats();
+        assert_eq!(stats_after_recycle.reused_ready, 1);
+        assert_eq!(stats_after_recycle.conntrack_flushes, 1);
+        assert_eq!(
+            stats_after_recycle.firewall_mutations, 2,
+            "custom firewall must be reset back to default anti-SSRF on recycle"
+        );
+
+        // 4) Next acquire prefers the cooled-down `reused_slots_pool`!
+        let reused = pool.acquire(&default_policy, &custom_dir).expect("reused");
+        assert_eq!(reused.slot, a_custom.slot);
+        assert_eq!(pool.stats().total_acquired_from_reused, 1);
+
+        // 5) Release 4 active slots when `reused_slots_capacity == 2`: 2 recycle, 2 destroy!
+        pool.release(&a1, &sb1);
+        pool.release(&a2, &sb2);
+        pool.release(&a3, &sb3);
+        pool.release(&immediate, &sb1);
+        pool.release(&reused, &custom_dir);
+        assert!(
+            pool.wait_until_cooling_drained(Duration::from_secs(5)),
+            "all teardown workers must drain"
+        );
+        let final_stats = pool.stats();
+        assert_eq!(final_stats.reused_ready, 2);
+        assert!(
+            final_stats.total_destroyed >= 3,
+            "excess released slots beyond reused_slots_capacity must be permanently destroyed"
+        );
+        assert_eq!(final_stats.conntrack_flushes, 6);
+
+        pool.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_orphan_slot_reclaim_parses_netns_veth_tap_and_spares_preserved_slots() {
+        let netns = vec![
+            "mbx_ns_1".to_owned(),
+            "mbx_ns_4".to_owned(),
+            "other_ns".to_owned(),
+            "mbx_ns_bad".to_owned(),
+        ];
+        let netdevs = vec![
+            "eth0".to_owned(),
+            "mbxveth4".to_owned(),
+            "mbxveth9".to_owned(),
+            "mbxtap12".to_owned(),
+            "mbxtap0".to_owned(),
+        ];
+        let mut preserve = BTreeSet::new();
+        preserve.insert(4);
+        let orphans = parse_orphan_slot_ids(&netns, &netdevs, &preserve);
+        assert_eq!(orphans, vec![1, 9, 12]);
+        assert_eq!(auto_new_slots_pool_size(8), 32);
+        assert_eq!(auto_new_slots_pool_size(96), 48);
+        assert_eq!(auto_new_slots_pool_size(192), 64);
     }
 }

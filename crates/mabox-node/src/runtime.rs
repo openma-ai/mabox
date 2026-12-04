@@ -1004,6 +1004,20 @@ impl ManagedRuntime {
         }
     }
 
+    /// Returns a cloned handle to the shared pre-allocated [`crate::TapSlotPool`]
+    /// when backed by Firecracker with TAP slot pooling enabled.
+    #[must_use]
+    pub fn shared_tap_pool(&self) -> Option<crate::TapSlotPool> {
+        match self {
+            Self::Firecracker(runtime) => runtime.shared_tap_pool(),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
     /// Returns the backing `LayerStore` root directory for lock-free
     /// cache-affinity scanning when the backend uses CAS storage.
     #[must_use]

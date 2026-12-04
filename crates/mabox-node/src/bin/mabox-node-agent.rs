@@ -556,6 +556,7 @@ fn build_control_backend_runtime(
     explicit_capacity_memory_mib: Option<u64>,
     emit_banner: bool,
     shared_storage: Option<mabox_storage::LayerStore>,
+    shared_tap_pool: Option<mabox_node::TapSlotPool>,
     shared_macos_slots: Option<Arc<MacosVmSlotCoordinator>>,
 ) -> Result<
     (
@@ -613,9 +614,13 @@ fn build_control_backend_runtime(
                 );
             }
             let runtime = if let Some(storage) = shared_storage {
-                ManagedRuntime::Firecracker(Box::new(FirecrackerRuntime::new_with_shared_storage(
-                    config, storage,
-                )))
+                ManagedRuntime::Firecracker(Box::new(
+                    FirecrackerRuntime::new_with_shared_storage_and_tap_pool(
+                        config,
+                        storage,
+                        shared_tap_pool,
+                    ),
+                ))
             } else {
                 ManagedRuntime::Firecracker(Box::new(runtime_from_env(config)?))
             };
@@ -910,11 +915,14 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         explicit_capacity_memory_mib,
         true,
         None,
+        None,
         shared_macos_slots.clone(),
     )?;
     // Share ONE initialized LayerStore (and its single GcsObjectStore Tokio runtime,
-    // `known_remote`, `verified_cache`, and `lazy_memory_cache`) across all worker shards.
+    // `known_remote`, `verified_cache`, and `lazy_memory_cache`) and ONE node-wide
+    // pre-allocated `TapSlotPool` across all worker shards.
     let shared_storage = first_runtime.shared_storage();
+    let shared_tap_pool = first_runtime.shared_tap_pool();
     let reattach_enabled = env::var("MABOX_REATTACH_ON_RESTART").map_or(true, |raw| {
         !matches!(
             raw.trim().to_ascii_lowercase().as_str(),
@@ -957,6 +965,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             explicit_capacity_memory_mib,
             false,
             shared_storage.clone(),
+            shared_tap_pool.clone(),
             shared_macos_slots.clone(),
         )?;
         shard_vec.push(Arc::new(tokio::sync::Mutex::new(LoopbackNode::new(

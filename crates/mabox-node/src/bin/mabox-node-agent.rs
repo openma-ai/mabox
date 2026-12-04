@@ -7,7 +7,7 @@
 use std::env;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, mpsc};
@@ -23,10 +23,11 @@ use mabox_core::SandboxSpec;
 use mabox_core::SandboxState;
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
-    ContainerRuntime, ContainerRuntimeConfig, ControlTransport, DEFAULT_WORKER_SHARDS,
-    FirecrackerRuntime, FirecrackerRuntimeConfig, GoldenBakeRequest, HostMemoryInfo,
-    InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime,
-    LoopbackNode, MacosVmSlotCoordinator, ManagedRuntime, NodeShard, OvercommitConfig,
+    ContainerRuntime, ContainerRuntimeConfig, ControlTransport, DEFAULT_DRAIN_CONCURRENCY,
+    DEFAULT_WORKER_SHARDS, FirecrackerRuntime, FirecrackerRuntimeConfig, GoldenBakeRequest,
+    HostMemoryInfo, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
+    LinuxNamespaceRuntime, LoopbackNode, MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator,
+    ManagedRuntime, NodeShard, OvercommitConfig, PreemptionProbeChain, PreemptionSeverity,
     RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
     WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig, detect_host_memory,
     detect_local_host_memory_mib, probe_host_runtime_report, probe_lazy_memory_capabilities,
@@ -1008,11 +1009,30 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     };
     let shards = Arc::new(shard_vec);
 
-    let preemption_probe = Arc::new(StdMutex::new(PreemptionProbe::from_env()));
+    let preemption_probe = Arc::new(StdMutex::new((
+        PreemptionProbeChain::from_env(),
+        PreemptionSeverity::None,
+    )));
     let preemption_checker: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
         preemption_probe
             .lock()
-            .is_ok_and(|mut probe| probe.is_preempting())
+            .is_ok_and(|mut state| {
+                let (probe, last_severity) = &mut *state;
+                if let Some(notice) = probe.poll_notice() {
+                    if notice.severity > *last_severity {
+                        eprintln!(
+                            "mabox-node-agent detected preemption signal provider={} severity={} detail={}",
+                            notice.provider,
+                            notice.severity.as_str(),
+                            notice.detail
+                        );
+                        *last_severity = notice.severity;
+                    }
+                    notice.severity.is_active()
+                } else {
+                    false
+                }
+            })
     });
 
     let tunnel_pool_reconciler = Arc::clone(&tunnel_pool);
@@ -1095,6 +1115,13 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v > 0)
         .map_or(Duration::from_secs(300), Duration::from_secs);
+    let drain_concurrency = env::var("MABOX_DRAIN_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .map_or(DEFAULT_DRAIN_CONCURRENCY, |v| {
+            v.clamp(1, MAX_DRAIN_CONCURRENCY)
+        });
     let worker_config = ShardedWorkerConfig {
         node_id,
         pool: node_pool,
@@ -1106,6 +1133,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         scale_explicit_with_overcommit: true,
         lifecycle_concurrency: concurrency,
         exec_concurrency: concurrency.saturating_mul(4).max(32),
+        drain_concurrency,
         long_poll_ms,
         active_long_poll_ms,
         active_long_poll_grace,
@@ -1387,91 +1415,6 @@ fn advertised_node_capacity(
             }
         }),
     )
-}
-
-const PREEMPTION_PROBE_INTERVAL: Duration = Duration::from_secs(2);
-const GCP_METADATA_PREEMPT_ADDR: &str = "169.254.169.254:80";
-
-struct PreemptionProbe {
-    file_override: Option<PathBuf>,
-    gcp_probe_enabled: bool,
-    last_checked: Option<Instant>,
-    cached_preempting: bool,
-}
-
-impl PreemptionProbe {
-    fn from_env() -> Self {
-        let file_override = env::var_os("MABOX_PREEMPTING_FILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let gcp_probe_enabled = env::var("MABOX_GCP_PREEMPTION_PROBE").is_ok_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        });
-        Self {
-            file_override,
-            gcp_probe_enabled,
-            last_checked: None,
-            cached_preempting: false,
-        }
-    }
-
-    fn is_preempting(&mut self) -> bool {
-        if self.cached_preempting {
-            return true;
-        }
-        if let Some(path) = &self.file_override
-            && let Ok(raw) = std::fs::read_to_string(path)
-        {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            if matches!(trimmed.as_str(), "1" | "true" | "yes" | "preempted") {
-                self.cached_preempting = true;
-                return true;
-            }
-            return false;
-        }
-        if !self.gcp_probe_enabled {
-            return false;
-        }
-        if self
-            .last_checked
-            .is_some_and(|last| last.elapsed() < PREEMPTION_PROBE_INTERVAL)
-        {
-            return self.cached_preempting;
-        }
-        self.last_checked = Some(Instant::now());
-        if probe_gcp_metadata_preempted() {
-            eprintln!("mabox-node-agent detected GCP Spot preemption notice via metadata server");
-            self.cached_preempting = true;
-        }
-        self.cached_preempting
-    }
-}
-
-fn probe_gcp_metadata_preempted() -> bool {
-    let Ok(addr) = GCP_METADATA_PREEMPT_ADDR.parse::<SocketAddr>() else {
-        return false;
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-    let request = b"GET /computeMetadata/v1/instance/preempted HTTP/1.1\r\nHost: metadata.google.internal\r\nMetadata-Flavor: Google\r\nConnection: close\r\n\r\n";
-    if stream.write_all(request).is_err() {
-        return false;
-    }
-    let mut raw = Vec::with_capacity(256);
-    if stream.read_to_end(&mut raw).is_err() {
-        return false;
-    }
-    let Ok((status, body)) = mabox_control::http_client::parse_http_response(&raw) else {
-        return false;
-    };
-    status == 200
-        && std::str::from_utf8(&body).is_ok_and(|text| text.trim().eq_ignore_ascii_case("true"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3153,7 +3096,7 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
 fn print_help() {
     println!(
         "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  probe                Report Firecracker and local container capabilities as JSON\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_RUNTIME (default firecracker; local non-cloud serve-control also accepts auto, container, in-memory)\n  MABOX_CONTAINER_ENGINE (optional docker or podman executable for container runtime)\n  MABOX_LOCAL_DEFAULT_IMAGE (default alpine:3.20 when mapping /rootfs.ext4 in container runtime)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (optional long-poll wait_ms sent to control server, default 0)\n  MABOX_CONTROL_ACTIVE_LONG_POLL_MS (adaptive long-poll wait_ms while sandboxes are running, default 25000; 0 disables)\n  MABOX_CONTROL_ACTIVE_GRACE_MS (grace window before reverting to idle backoff after last active sandbox, default 60000)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_HOT_CACHE_MIB (node-local hot CAS cache capacity in MiB, default 512)\n  MABOX_WARM_CACHE_MIB (node-local warm CAS cache capacity in MiB, default 8192)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_PREFER_SHARED_LOCAL_MEMORY (map local full/Golden Snapshot memory via MAP_PRIVATE File page-cache sharing across VMs instead of private UFFDIO_COPY pages, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_REMOTE_PREFETCH_CHUNKS (logical look-ahead chunks coalesced per cold-node Range-GET miss, default 16)
-  MABOX_REMOTE_EAGER_PREFETCH_MIB (compressed MiB eagerly streamed in parallel during cold-node remote lazy restore, default 64; 0 disables)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_CPU_MAX_UTILIZATION_PCT (optional hard physical CPU watermark 1..=99 that locally soft-cordons capacity to 0; default 0 = governed by control-plane scheduler/autoscaler)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)\n  MABOX_TLS_CERT_FILE / MABOX_TLS_KEY_FILE / MABOX_TLS_CLIENT_CA_FILE (native rustls TLS/mTLS for serve-tcp)\n  MABOX_TLS_CA_FILE / MABOX_TLS_CLIENT_CERT_FILE / MABOX_TLS_CLIENT_KEY_FILE (native rustls TLS/mTLS client for serve-control)\n  MABOX_TAP_NETWORKING (enable built-in virtio-net/TAP + nftables L3 CIDR firewalling when true; default false/air-gapped)\n  MABOX_TAP_SUBNET / MABOX_TAP_DNS / MABOX_TAP_UPSTREAM_IFACE / MABOX_TAP_MTU / MABOX_TAP_NAT / MABOX_TAP_RX_RATE_MIB_S / MABOX_TAP_TX_RATE_MIB_S\n  MABOX_ASYNC_VOLUME_SYNC (stage durable RW volume locally via CoW rename and publish CAS asynchronously; default false, enabled per-profile on ci-runner)\n  MABOX_PIN_PHYSICAL_CORES (pin Firecracker vCPUs onto distinct physical host CPU cores tpc=1 and set smt=false; default false)"
+  MABOX_REMOTE_EAGER_PREFETCH_MIB (compressed MiB eagerly streamed in parallel during cold-node remote lazy restore, default 64; 0 disables)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_CPU_MAX_UTILIZATION_PCT (optional hard physical CPU watermark 1..=99 that locally soft-cordons capacity to 0; default 0 = governed by control-plane scheduler/autoscaler)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)\n  MABOX_TLS_CERT_FILE / MABOX_TLS_KEY_FILE / MABOX_TLS_CLIENT_CA_FILE (native rustls TLS/mTLS for serve-tcp)\n  MABOX_TLS_CA_FILE / MABOX_TLS_CLIENT_CERT_FILE / MABOX_TLS_CLIENT_KEY_FILE (native rustls TLS/mTLS client for serve-control)\n  MABOX_TAP_NETWORKING (enable built-in virtio-net/TAP + nftables L3 CIDR firewalling when true; default false/air-gapped)\n  MABOX_TAP_SUBNET / MABOX_TAP_DNS / MABOX_TAP_UPSTREAM_IFACE / MABOX_TAP_MTU / MABOX_TAP_NAT / MABOX_TAP_RX_RATE_MIB_S / MABOX_TAP_TX_RATE_MIB_S\n  MABOX_ASYNC_VOLUME_SYNC (stage durable RW volume locally via CoW rename and publish CAS asynchronously; default false, enabled per-profile on ci-runner)\n  MABOX_PIN_PHYSICAL_CORES (pin Firecracker vCPUs onto distinct physical host CPU cores tpc=1 and set smt=false; default false)\n  MABOX_PREEMPTION_PROBES (cloud-agnostic preemption probe list: comma-separated file,gcp,aws,azure,http or auto)\n  MABOX_PREEMPTING_FILE / MABOX_PREEMPTION_HTTP_URL / MABOX_PREEMPTION_HTTP_HEADER / MABOX_GCP_PREEMPTION_PROBE / MABOX_AWS_PREEMPTION_PROBE / MABOX_AZURE_PREEMPTION_PROBE\n  MABOX_DRAIN_CONCURRENCY (bounded parallel shard drain concurrency on shutdown/preemption, default 8, range 1..=64)"
     );
 }
 

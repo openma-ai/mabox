@@ -56,6 +56,7 @@ mod gvisor;
 mod linux_ns;
 mod local;
 pub mod metrics;
+pub mod preemption;
 mod runtime;
 pub mod storage_mounts;
 pub mod tap_network;
@@ -66,6 +67,12 @@ mod wsl;
 
 pub use cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCore, PhysicalCoreAllocator};
 pub use metrics::{NodeMetrics, NodeMetricsServerHandle, start_node_metrics_server};
+pub use preemption::{
+    AwsImdsPreemptionProbe, AzureImdsPreemptionProbe, DEFAULT_CLOUD_METADATA_ADDR,
+    DEFAULT_PREEMPTION_HTTP_TIMEOUT, DEFAULT_PREEMPTION_PROBE_INTERVAL, FilePreemptionProbe,
+    GcpMetadataPreemptionProbe, HttpWebhookPreemptionProbe, PreemptionNotice, PreemptionProbeChain,
+    PreemptionProbeSource, PreemptionSeverity,
+};
 pub use tap_network::{TapAttachment, TapBackendKind, TapNetworkConfig, TapSlotAllocator};
 pub use template_builder::TemplateBuildOutcome;
 
@@ -114,10 +121,11 @@ pub use vz::{
     discover_local_rootfs_image, load_macos_image_bundle, probe_apple_vz_capabilities,
 };
 pub use worker::{
-    ControlTransport, DEFAULT_WORKER_SHARDS, NodeShard, ShardedWorkerConfig, WorkerDrainReport,
-    WorkerPollRequest, WorkerPollResponse, compute_worker_advertised_capacity,
-    compute_worker_physical_capacity, drain_all_shards, prepare_for_upgrade_all_shards,
-    reattach_sharded_sandboxes, reclaim_across_shards, run_sharded_worker, worker_shard_index,
+    ControlTransport, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_WORKER_SHARDS, MAX_DRAIN_CONCURRENCY,
+    NodeShard, ShardedWorkerConfig, WorkerDrainReport, WorkerPollRequest, WorkerPollResponse,
+    compute_worker_advertised_capacity, compute_worker_physical_capacity, drain_all_shards,
+    drain_all_shards_bounded, prepare_for_upgrade_all_shards, reattach_sharded_sandboxes,
+    reclaim_across_shards, run_sharded_worker, worker_shard_index,
 };
 pub use wsl::{
     WslCapabilities, WslRuntime, WslRuntimeConfig, WslRuntimeError, probe_wsl_capabilities,

@@ -33,9 +33,9 @@ use mabox_proxy::{
 };
 use mabox_storage::{
     ArtifactBackend, BlobRef, CheckpointManifest, DEFAULT_MAX_MEMORY_LAYERS,
-    DEFAULT_REMOTE_PREFETCH_CHUNKS, Digest, LayerStore, LayerStoreConfig, LazyMemoryStatsSnapshot,
-    MemoryReadKind, MemorySnapshotView, StorageError, disk_delta_stats, format_cas_ref,
-    parse_cas_ref,
+    DEFAULT_REMOTE_EAGER_PREFETCH_MIB, DEFAULT_REMOTE_PREFETCH_CHUNKS, Digest, LayerStore,
+    LayerStoreConfig, LazyMemoryStatsSnapshot, MemoryReadKind, MemorySnapshotView, StorageError,
+    disk_delta_stats, format_cas_ref, parse_cas_ref,
 };
 use mabox_uffd::{
     DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer, UffdServerConfig,
@@ -1236,6 +1236,10 @@ pub struct FirecrackerRuntimeConfig {
     /// Number of contiguous remote chunks to coalesce and prefetch ahead on a
     /// cold-node lazy UFFD Range-GET miss.
     pub remote_prefetch_chunks: usize,
+    /// Compressed wire budget (in MiB) eagerly pre-warmed by parallel
+    /// background Range-GET workers when restoring a remote lazy memory view
+    /// (`0` disables background prefetch).
+    pub remote_eager_prefetch_mib: usize,
     /// Maximum incremental memory layers retained before automatic compaction
     /// (`None` disables automatic compaction; defaults to `Some(8)`).
     pub max_memory_layers: Option<usize>,
@@ -1331,6 +1335,7 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("uffd_prefetch_pages", &self.uffd_prefetch_pages)
             .field("chunked_lazy_memory", &self.chunked_lazy_memory)
             .field("remote_prefetch_chunks", &self.remote_prefetch_chunks)
+            .field("remote_eager_prefetch_mib", &self.remote_eager_prefetch_mib)
             .field("max_memory_layers", &self.max_memory_layers)
             .field(
                 "secret_overrides",
@@ -1379,6 +1384,7 @@ impl FirecrackerRuntimeConfig {
             uffd_prefetch_pages: DEFAULT_PREFETCH_PAGES,
             chunked_lazy_memory: false,
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
+            remote_eager_prefetch_mib: DEFAULT_REMOTE_EAGER_PREFETCH_MIB,
             max_memory_layers: Some(DEFAULT_MAX_MEMORY_LAYERS),
             secret_overrides: BTreeMap::new(),
             proxy_extra_upstream_ca_pem: None,
@@ -1742,7 +1748,8 @@ impl FirecrackerRuntime {
         )
         .with_max_memory_layers(config.max_memory_layers)
         .with_chunked_lazy_memory(config.chunked_lazy_memory)
-        .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
+        .with_remote_prefetch_chunks(config.remote_prefetch_chunks)
+        .with_remote_eager_prefetch_mib(config.remote_eager_prefetch_mib);
         storage_mounts::cleanup_stale_volume_staging_files(&storage);
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
@@ -1775,7 +1782,8 @@ impl FirecrackerRuntime {
             LayerStore::with_backend(storage_root, config.storage_config.clone(), backend)
                 .with_max_memory_layers(config.max_memory_layers)
                 .with_chunked_lazy_memory(config.chunked_lazy_memory)
-                .with_remote_prefetch_chunks(config.remote_prefetch_chunks);
+                .with_remote_prefetch_chunks(config.remote_prefetch_chunks)
+                .with_remote_eager_prefetch_mib(config.remote_eager_prefetch_mib);
         storage_mounts::cleanup_stale_volume_staging_files(&storage);
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
@@ -4912,7 +4920,22 @@ impl RuntimeControl for FirecrackerRuntime {
         let guest_agent = GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT);
         // Best-effort wall-clock resync after snapshot load so TLS/JWT/SigV4
         // inside restored microVMs do not fail with stale snapshot timestamps.
-        let _ = guest_agent.sync_clock(unix_now_ms());
+        // On cold cross-node lazy remote restores, run this asynchronously so
+        // `restore_with_policy` returns immediately while parallel background
+        // prefetchers and guest-agent warm-up overlap.
+        let is_lazy_remote = lazy_memory_view
+            .as_ref()
+            .is_some_and(MemorySnapshotView::is_lazy_remote);
+        if is_lazy_remote {
+            let sync_client = guest_agent.clone();
+            let _ = thread::Builder::new()
+                .name("mabox-sync-clock".to_owned())
+                .spawn(move || {
+                    let _ = sync_client.sync_clock(unix_now_ms());
+                });
+        } else {
+            let _ = guest_agent.sync_clock(unix_now_ms());
+        }
         let (balloon_enabled, balloon_mib) = settings.balloon.as_ref().map_or((false, 0), |b| {
             let enabled = b.amount_mib > 0 || b.free_page_reporting == Some(true);
             (enabled, if enabled { b.amount_mib } else { 0 })

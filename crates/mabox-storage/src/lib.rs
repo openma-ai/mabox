@@ -10298,14 +10298,16 @@ mod tests {
         assert_eq!(server.connection_count(), 1);
 
         // Concurrent range reads share bounded pooled connections (far fewer
-        // TCP connections than total HTTP requests).
+        // TCP connections than total HTTP requests; hyper returns keep-alive
+        // sockets to its idle pool asynchronously after body completion, so up
+        // to ~2 sockets per concurrent worker may be opened under slow CI/cov).
         std::thread::scope(|scope| {
             for worker in 0_u64..4 {
                 let worker_store = store.clone();
                 let payload_ref = &payload;
                 scope.spawn(move || {
-                    for iter in 0_u64..4 {
-                        let offset = ((worker * 4 + iter) % 16) * 4096;
+                    for iter in 0_u64..8 {
+                        let offset = ((worker * 8 + iter) % 16) * 4096;
                         let got = worker_store
                             .get_range("blobs/pooled", offset, 4096)
                             .expect("concurrent range get");
@@ -10315,14 +10317,13 @@ mod tests {
                 });
             }
         });
-        assert_eq!(server.request_count(), 28);
+        assert_eq!(server.request_count(), 44);
         assert!(
-            server.connection_count() < server.request_count(),
-            "expected pooled connection reuse, got {} connections for {} requests",
-            server.connection_count(),
-            server.request_count()
+            server.connection_count() <= 8,
+            "expected bounded pooled connection reuse across {} requests, got {} connections",
+            server.request_count(),
+            server.connection_count()
         );
-        assert!(server.connection_count() <= 4);
     }
 
     #[test]

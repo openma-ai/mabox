@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "last_verified_utc": "2026-12-04T11:08:00Z",
-  "notes": "Verified competitor & public benchmark catalog. Keep dated and source-linked; update here instead of re-searching ad hoc. Hosted provider latencies include public API/TLS gateway RTT (~50-150ms).",
+  "last_verified_utc": "2026-12-04T16:45:00Z",
+  "notes": "Verified competitor & public benchmark catalog refreshed directly from live computesdk.com (2026-12-04, 38-43 providers) and starslingdev/hpc-sandbox-benchmarks LEADERBOARD.md (run 45952135262, 2026-11-27). Replaces earlier stale cold-start estimates for Blaxel (was 2,800ms -> live Burst TTI 366ms) and Modal (was 2,437ms -> live Burst TTI 656ms). Hosted provider latencies include public API/TLS gateway RTT (~50-150ms).",
   "benchmarks_reference": {
     "computesdk": {
       "category": "ai_agent_sandbox_leaderboard",
@@ -9,11 +9,23 @@
       "repo": "https://github.com/computesdk/benchmarks",
       "site": "https://www.computesdk.com/benchmarks/sandboxes",
       "suites": [
-        "tti.bench.ts (Sequential / Burst 10-100 concurrent, create -> first node -v)",
-        "dax.bench.ts (7-phase OpenCode dev loop: pkgs+Node, Bun, shallow clone, bun install, typecheck)",
-        "sandbox-pause-resume.bench.ts, sandbox-snapshot.bench.ts, cpu.bench.ts (small/medium/large/xlarge), sandbox-fs-io.bench.ts (SQLite WAL/fsync/large)"
+        "burst-tti (100 concurrent sandboxes, create -> first node -v; linear 10s ceiling)",
+        "dax (7-phase OpenCode dev loop: apt+Node, cacheClear, Bun, shallow clone, bun install, typecheck; linear 200s ceiling)",
+        "pause-resume (create/pause/resume/destroy; reciprocal ceilings 4s/15s/5s/2.5s)",
+        "snapshot (create/snapshot/restore/destroy; reciprocal ceilings 2.5s/10s/5s/2s)",
+        "snapshot-fanout (1->10 parallel snapshot restore; reciprocal ceilings 2.5s/10s/5s/10s/3s)",
+        "cpu (OpenSSL SHA-256 across small/medium/large/xlarge; reciprocal higher-is-better ref 2000 MB/s)",
+        "filesystem-io (SQLite default WAL / fsync FULL / large 250k; reciprocal ceiling 8s)"
       ],
-      "scoring_formula": "Trim top/bottom 5% outliers; 10s ceiling; (0.60 * p50_score + 0.25 * p95_score + 0.15 * p99_score) * success_rate"
+      "live_leaders_2026_12_04": {
+        "burst_tti": { "provider": "isorun", "score": 98.85, "median_ms": 113.1, "providers_ranked": 41 },
+        "pause_resume": { "provider": "styne", "score": 99.58, "providers_ranked": 38 },
+        "snapshot": { "provider": "arker", "score": 98.92, "providers_ranked": 38 },
+        "snapshot_fanout": { "provider": "styne", "score": 98.54, "providers_ranked": 38 },
+        "cpu": { "provider": "sfcompute", "score": 50.42, "providers_ranked": 38 },
+        "filesystem_io": { "provider": "groundbox", "score": 80.83, "providers_ranked": 38 },
+        "dax": { "provider": "daytona", "score": 84.78, "median_s": 30.4, "providers_ranked": 43 }
+      }
     },
     "hpc_sandbox_benchmarks": {
       "category": "ai_agent_sandbox_leaderboard",
@@ -24,7 +36,22 @@
       "suites": [
         "Real-world coding agent loops: Better-Auth, Mastra, OpenClaw (git clone -> cold install -> build -> lint -> typecheck -> test)",
         "Hardware & network: fio 4K/1M + Hardlink throughput, STREAM memory bandwidth, iperf3, github/npm/pypi/crates/ghcr DNS & HTTPS latency"
-      ]
+      ],
+      "fio_4k_randwrite_o_direct_mbps_2026_11_27": {
+        "modal_vm": 1384.0,
+        "vercel": 1355.0,
+        "modal_vm_burst": 839.4,
+        "blaxel": 814.2,
+        "modal_gvisor": 794.3,
+        "run_cloud": 469.2,
+        "createos": 446.7,
+        "digitalocean_microvm": 397.9,
+        "namespace": 382.7,
+        "novita": 326.6,
+        "e2b": 198.7,
+        "microsandbox": 178.3,
+        "boat": 156.2
+      }
     },
     "agent_sandbox_lifecycle_audit": {
       "category": "ai_agent_sandbox_audit",
@@ -70,10 +97,80 @@
     }
   },
   "competitors": {
+    "blaxel": {
+      "display_name": "Blaxel",
+      "category": "ai_agent_sandbox",
+      "isolation": "Firecracker / microVM (golden snapshot + standby)",
+      "host_hardware_class": "Cloud / bare-metal NVMe server hosts",
+      "pricing_usd": {
+        "sandbox_2c_2g_per_hr": 0.083,
+        "sandbox_4c_8g_per_hr": null,
+        "notes": "2 GiB tier ($0.166/hr at default 4 GiB tier)."
+      },
+      "latency_ms": {
+        "cold_create_p50": 366.4,
+        "cold_create_display": "366 ms (ComputeSDK Burst TTI)",
+        "resume_p50": null,
+        "resume_display": "ComputeSDK Pause/Resume score 85.67"
+      },
+      "computesdk_live_2026_12_04": {
+        "burst_tti_score": 96.15,
+        "burst_tti_p50_ms": 366.4,
+        "pause_resume_score": 85.67,
+        "snapshot_score": 69.60,
+        "snapshot_fanout_score": 83.18,
+        "cpu_score": 43.13,
+        "filesystem_io_score": 73.50,
+        "dax_score": 69.87,
+        "dax_median_s": 60.3
+      },
+      "starsling_fio_4k_randwrite_mbps": 814.2,
+      "sources": [
+        "https://blaxel.ai/",
+        "https://www.computesdk.com/benchmarks/sandboxes",
+        "https://github.com/starslingdev/hpc-sandbox-benchmarks/blob/main/LEADERBOARD.md"
+      ],
+      "verified_date": "2026-12-04"
+    },
+    "modal": {
+      "display_name": "Modal Sandbox",
+      "category": "ai_agent_sandbox",
+      "isolation": "gVisor container / VM",
+      "host_hardware_class": "Multi-tenant cloud server fleet with local NVMe",
+      "pricing_usd": {
+        "sandbox_2c_2g_per_hr": 0.190,
+        "sandbox_4c_8g_per_hr": 0.476,
+        "notes": "Includes Modal Sandbox 3x compute pricing multiplier over standard functions."
+      },
+      "latency_ms": {
+        "cold_create_p50": 656.2,
+        "cold_create_display": "656 ms (ComputeSDK Burst TTI)",
+        "resume_p50": null,
+        "resume_display": "No native same-box pause/resume (Snapshot score 94.53)"
+      },
+      "computesdk_live_2026_12_04": {
+        "burst_tti_score": 92.15,
+        "burst_tti_p50_ms": 656.2,
+        "pause_resume_score": 0.0,
+        "snapshot_score": 94.53,
+        "snapshot_fanout_score": 93.78,
+        "cpu_score": 21.61,
+        "filesystem_io_score": 78.09,
+        "dax_score": 75.79,
+        "dax_median_s": 48.4
+      },
+      "starsling_fio_4k_randwrite_mbps": 1384.0,
+      "sources": [
+        "https://modal.com/pricing",
+        "https://www.computesdk.com/benchmarks/sandboxes",
+        "https://github.com/starslingdev/hpc-sandbox-benchmarks/blob/main/LEADERBOARD.md"
+      ],
+      "verified_date": "2026-12-04"
+    },
     "e2b": {
       "display_name": "E2B",
       "category": "ai_agent_sandbox",
-      "isolation": "Firecracker microVM",
+      "isolation": "Firecracker microVM (template golden snapshot + async S3/GCS upload + netns/TAP pool)",
       "host_hardware_class": "High-core-count AMD EPYC bare-metal hosts (64-192 vCPU class) sliced into 1-8+ vCPU microVMs",
       "pricing_usd": {
         "sandbox_2c_2g_per_hr": 0.133,
@@ -81,37 +178,129 @@
         "notes": "Usage-only compute estimate (excludes Pro $150/mo base fee)."
       },
       "latency_ms": {
-        "cold_create_range": [442, 717],
-        "cold_create_display": "442-717 ms",
+        "cold_create_p50": 1168.5,
+        "cold_create_display": "1,168 ms (ComputeSDK Burst TTI; 442-717 ms serial)",
         "resume_p50": 662,
-        "resume_display": "~662 ms"
+        "resume_display": "~662 ms (ComputeSDK Pause/Resume score 91.92)"
       },
+      "computesdk_live_2026_12_04": {
+        "burst_tti_score": 86.65,
+        "burst_tti_p50_ms": 1168.5,
+        "pause_resume_score": 91.92,
+        "snapshot_score": 85.91,
+        "snapshot_fanout_score": 87.99,
+        "cpu_score": 14.94,
+        "filesystem_io_score": 67.04,
+        "dax_score": 61.28,
+        "dax_median_s": 77.4
+      },
+      "starsling_fio_4k_randwrite_mbps": 198.7,
       "sources": [
         "https://e2b.dev/pricing",
-        "https://e2b.dev/docs"
+        "https://github.com/e2b-dev/infra",
+        "https://www.computesdk.com/benchmarks/sandboxes",
+        "https://github.com/starslingdev/hpc-sandbox-benchmarks/blob/main/LEADERBOARD.md"
       ],
-      "verified_date": "2026-12-03"
+      "verified_date": "2026-12-04"
     },
-    "modal": {
-      "display_name": "Modal Sandbox",
+    "daytona": {
+      "display_name": "Daytona",
       "category": "ai_agent_sandbox",
-      "isolation": "gVisor container",
-      "host_hardware_class": "Multi-tenant cloud server fleet (high-core server CPUs)",
+      "isolation": "Container / Kata",
+      "host_hardware_class": "Server-class multi-tenant compute hosts",
       "pricing_usd": {
-        "sandbox_2c_2g_per_hr": 0.190,
-        "sandbox_4c_8g_per_hr": 0.476,
-        "notes": "Includes Modal Sandbox 3x compute pricing multiplier over standard functions."
+        "sandbox_2c_2g_per_hr": 0.105,
+        "sandbox_4c_8g_per_hr": null,
+        "notes": "Estimated 2C/2G active hourly equivalent."
       },
       "latency_ms": {
-        "cold_create_p50": 2437,
-        "cold_create_display": "2,437 ms",
-        "resume_p50": 2347,
-        "resume_display": "~2,347 ms (snapshot restart)"
+        "cold_create_p50": 1349.4,
+        "cold_create_display": "1,349 ms (ComputeSDK Burst TTI; 663-742 ms serial)",
+        "resume_p50": 1254,
+        "resume_display": "~1,254 ms (ComputeSDK Pause/Resume score 17.65)"
+      },
+      "computesdk_live_2026_12_04": {
+        "burst_tti_score": 85.20,
+        "burst_tti_p50_ms": 1349.4,
+        "pause_resume_score": 17.65,
+        "snapshot_score": 32.97,
+        "snapshot_fanout_score": 37.57,
+        "cpu_score": 40.72,
+        "filesystem_io_score": 71.93,
+        "dax_score": 84.78,
+        "dax_median_s": 30.4
       },
       "sources": [
-        "https://modal.com/pricing"
+        "https://www.daytona.io/",
+        "https://www.computesdk.com/benchmarks/sandboxes"
       ],
-      "verified_date": "2026-12-03"
+      "verified_date": "2026-12-04"
+    },
+    "vercel": {
+      "display_name": "Vercel Sandbox",
+      "category": "ai_agent_sandbox",
+      "isolation": "Firecracker microVM",
+      "host_hardware_class": "Dedicated cloud NVMe compute hosts",
+      "pricing_usd": {
+        "sandbox_2c_2g_per_hr": null,
+        "sandbox_4c_8g_per_hr": null,
+        "notes": "Metered vCPU-hr + memory-hr + active compute pricing."
+      },
+      "latency_ms": {
+        "cold_create_p50": 467.6,
+        "cold_create_display": "468 ms (ComputeSDK Burst TTI)",
+        "resume_p50": null,
+        "resume_display": "ComputeSDK Pause/Resume score 86.77"
+      },
+      "computesdk_live_2026_12_04": {
+        "burst_tti_score": 94.60,
+        "burst_tti_p50_ms": 467.6,
+        "pause_resume_score": 86.77,
+        "snapshot_score": 0.0,
+        "snapshot_fanout_score": 0.0,
+        "cpu_score": 29.83,
+        "filesystem_io_score": 63.59,
+        "dax_score": 65.15,
+        "dax_median_s": 69.7
+      },
+      "starsling_fio_4k_randwrite_mbps": 1355.0,
+      "sources": [
+        "https://www.computesdk.com/benchmarks/sandboxes",
+        "https://github.com/starslingdev/hpc-sandbox-benchmarks/blob/main/LEADERBOARD.md"
+      ],
+      "verified_date": "2026-12-04"
+    },
+    "cloudflare": {
+      "display_name": "Cloudflare Containers",
+      "category": "ai_agent_sandbox",
+      "isolation": "Container / microVM edge runtime",
+      "host_hardware_class": "Cloudflare global edge fleet",
+      "pricing_usd": {
+        "sandbox_2c_2g_per_hr": null,
+        "sandbox_4c_8g_per_hr": null,
+        "notes": "Metered edge container pricing."
+      },
+      "latency_ms": {
+        "cold_create_p50": 686.9,
+        "cold_create_display": "687 ms (ComputeSDK Burst TTI)",
+        "resume_p50": null,
+        "resume_display": "No native same-box pause/resume (Snapshot score 78.51)"
+      },
+      "computesdk_live_2026_12_04": {
+        "burst_tti_score": 92.23,
+        "burst_tti_p50_ms": 686.9,
+        "pause_resume_score": 0.0,
+        "snapshot_score": 78.51,
+        "snapshot_fanout_score": 80.60,
+        "cpu_score": 36.60,
+        "filesystem_io_score": 58.44,
+        "dax_score": 51.13,
+        "dax_median_s": 97.7
+      },
+      "sources": [
+        "https://www.computesdk.com/benchmarks/sandboxes"
+      ],
+      "verified_date": "2026-12-04"
     },
     "fly_sprites": {
       "display_name": "Fly.io Sprites",
@@ -125,62 +314,28 @@
       },
       "latency_ms": {
         "cold_create_range": [1000, 2000],
-        "cold_create_display": "1.0-2.0 s",
+        "cold_create_display": "1.0-2.0 s serial (ComputeSDK Burst 100x failed: 19% sr)",
         "resume_range": [100, 500],
         "resume_display": "100-500 ms"
       },
-      "sources": [
-        "https://fly.io/docs/machines/"
-      ],
-      "verified_date": "2026-12-03"
-    },
-    "daytona": {
-      "display_name": "Daytona",
-      "category": "ai_agent_sandbox",
-      "isolation": "Container / Kata",
-      "host_hardware_class": "Server-class multi-tenant compute hosts",
-      "pricing_usd": {
-        "sandbox_2c_2g_per_hr": 0.105,
-        "sandbox_4c_8g_per_hr": null,
-        "notes": "Estimated 2C/2G active hourly equivalent."
-      },
-      "latency_ms": {
-        "cold_create_range": [663, 742],
-        "cold_create_display": "663-742 ms",
-        "resume_p50": 1254,
-        "resume_display": "~1,254 ms"
+      "computesdk_live_2026_12_04": {
+        "burst_tti_score": 0.0,
+        "burst_tti_p50_ms": 61653.4,
+        "burst_tti_success_rate": 0.19,
+        "dax_score": 0.0,
+        "dax_success_rate": 0.0
       },
       "sources": [
-        "https://www.daytona.io/"
+        "https://fly.io/docs/machines/",
+        "https://www.computesdk.com/benchmarks/sandboxes"
       ],
-      "verified_date": "2026-12-03"
-    },
-    "blaxel": {
-      "display_name": "Blaxel",
-      "category": "ai_agent_sandbox",
-      "isolation": "microVM",
-      "host_hardware_class": "Cloud / bare-metal server hosts",
-      "pricing_usd": {
-        "sandbox_2c_2g_per_hr": 0.083,
-        "sandbox_4c_8g_per_hr": null,
-        "notes": "2 GiB tier ($0.166/hr at default 4 GiB tier)."
-      },
-      "latency_ms": {
-        "cold_create_p50": 2800,
-        "cold_create_display": "~2,800 ms",
-        "resume_p50": null,
-        "resume_display": "N/A"
-      },
-      "sources": [
-        "https://blaxel.ai/"
-      ],
-      "verified_date": "2026-12-03"
+      "verified_date": "2026-12-04"
     },
     "namespace": {
       "display_name": "Namespace",
       "category": "ci_and_devbox",
       "isolation": "Ephemeral microVM / KVM",
-      "host_hardware_class": "Custom-colocated high-frequency AMD EPYC bare-metal hosts (NOT 8/16-core desktop Ryzen; slices up to 64x256 and 32x512 per VM) + AmpereOne ARM64 + Apple Silicon",
+      "host_hardware_class": "Custom-colocated high-frequency AMD EPYC bare-metal hosts (slices up to 64x256 and 32x512 per VM) + AmpereOne ARM64 + Apple Silicon",
       "pricing_usd": {
         "sandbox_2c_2g_per_hr": null,
         "sandbox_4c_8g_per_hr": 0.48,
@@ -190,11 +345,23 @@
         "cold_create_range": null,
         "cold_create_display": "CI runner startup (1-3 s)",
         "resume_p50": null,
-        "resume_display": "N/A"
+        "resume_display": "N/A (Pause/Snapshot unsupported)"
       },
+      "computesdk_live_2026_12_04": {
+        "pause_resume_score": 0.0,
+        "snapshot_score": 0.0,
+        "snapshot_fanout_score": 0.0,
+        "cpu_score": 49.54,
+        "filesystem_io_score": 80.61,
+        "dax_score": 67.35,
+        "dax_median_s": 65.3
+      },
+      "starsling_fio_4k_randwrite_mbps": 382.7,
       "sources": [
         "https://namespace.so/blog/so-you-want-to-build-your-own-datacenter",
-        "https://namespace.so/docs/reference/platform/shapes"
+        "https://namespace.so/docs/reference/platform/shapes",
+        "https://www.computesdk.com/benchmarks/sandboxes",
+        "https://github.com/starslingdev/hpc-sandbox-benchmarks/blob/main/LEADERBOARD.md"
       ],
       "verified_date": "2026-12-04"
     },

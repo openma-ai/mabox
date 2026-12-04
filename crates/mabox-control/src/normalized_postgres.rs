@@ -32,12 +32,12 @@ use crate::{
     NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics, NodeId,
     NodeRestartReconcileReport, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch,
     OperationKind, OperationListFilter, OperationListPage, OperationPhase, OperationRef,
-    PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
-    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceConfig,
-    RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxListFilter, SandboxListPage,
-    SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
-    TemplateBuildEvent, TemplateRecord, VolumeAttachment, VolumeRecord, VolumeStatus,
-    VolumeSyncEvent, apply_template_build_event, build_postgres_tls,
+    PREEMPTION_PARKED_ACTION, PersistedExecRequest, PersistedExecResult, PersistedIdempotency,
+    PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats,
+    RebalanceAction, RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey,
+    SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire,
+    SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord, VolumeAttachment,
+    VolumeRecord, VolumeStatus, VolumeSyncEvent, apply_template_build_event, build_postgres_tls,
     check_volume_attachment_allowed, decode_operation_cursor, decode_sandbox_cursor,
     encode_operation_cursor, encode_sandbox_cursor, normalize_pool_id, unix_now_ms,
     validate_api_key_id, validate_api_key_record, validate_checkpoint_id, validate_disk_size_mib,
@@ -1576,6 +1576,7 @@ impl NormalizedPostgresStore {
     ) -> Result<RebalanceExecutionReport, ControlError> {
         let mut restored_operations = Vec::new();
         let mut paused_operations = Vec::new();
+        let mut parked_operations = Vec::new();
         let audit_at = if config.now_unix_ms > 0 {
             config.now_unix_ms
         } else {
@@ -1635,12 +1636,18 @@ impl NormalizedPostgresStore {
                     "rebalance-pause-{}-g{}-r{}",
                     plan.sandbox, plan.current_generation, plan.current_revision
                 ))?;
-                let checkpoint_id = format!(
-                    "rebalance-{}-g{}-{}",
-                    entry.reason.as_str(),
-                    plan.current_generation,
-                    plan.target_node
-                );
+                let checkpoint_id = match entry.action {
+                    RebalanceAction::Migrate => format!(
+                        "rebalance-{}-g{}-{}",
+                        entry.reason.as_str(),
+                        plan.current_generation,
+                        plan.target_node
+                    ),
+                    RebalanceAction::ParkInObjectStore => format!(
+                        "preempt-park-g{}-r{}",
+                        plan.current_generation, plan.current_revision
+                    ),
+                };
                 match self
                     .request_node_command_async(
                         &key,
@@ -1657,10 +1664,14 @@ impl NormalizedPostgresStore {
                     Ok(op) => {
                         let op_id = op.operation_id.clone();
                         if !op.replayed {
+                            let audit_action = match entry.action {
+                                RebalanceAction::Migrate => DEFRAG_MIGRATION_PLANNED_ACTION,
+                                RebalanceAction::ParkInObjectStore => PREEMPTION_PARKED_ACTION,
+                            };
                             self.record_audit_async(
                                 &plan.tenant,
                                 &plan.sandbox,
-                                DEFRAG_MIGRATION_PLANNED_ACTION,
+                                audit_action,
                                 "control-plane",
                                 audit_at,
                                 Some(op_id.as_str()),
@@ -1671,11 +1682,15 @@ impl NormalizedPostgresStore {
                                     "fence_token": plan.current_fence_token,
                                     "checkpoint_id": checkpoint_id,
                                     "reason": entry.reason.as_str(),
+                                    "action": entry.action,
                                 }),
                             )
                             .await?;
                         }
-                        paused_operations.push(op_id);
+                        match entry.action {
+                            RebalanceAction::Migrate => paused_operations.push(op_id),
+                            RebalanceAction::ParkInObjectStore => parked_operations.push(op_id),
+                        }
                     }
                     Err(
                         ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_),
@@ -1714,6 +1729,7 @@ impl NormalizedPostgresStore {
         Ok(RebalanceExecutionReport {
             planned,
             paused_operations,
+            parked_operations,
             restored_operations,
             overcommitted_nodes,
             preempting_nodes,

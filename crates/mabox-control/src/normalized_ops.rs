@@ -708,7 +708,17 @@ pub(crate) async fn op_assign_node_with_checkpoint(
                    AND EXISTS (\
                        SELECT 1 FROM mabox_nodes \
                        WHERE node_id = $3 \
-                         AND pool = COALESCE(NULLIF(policy->>'pool', ''), 'default')\
+                         AND (\
+                             pool = COALESCE(NULLIF(BTRIM(policy->>'pool'), ''), 'default') \
+                             OR (\
+                                 jsonb_typeof(policy->'fallback_pools') = 'array' \
+                                 AND EXISTS (\
+                                     SELECT 1 \
+                                     FROM jsonb_array_elements_text(policy->'fallback_pools') AS fp(val) \
+                                     WHERE COALESCE(NULLIF(BTRIM(fp.val), ''), 'default') = mabox_nodes.pool\
+                                 )\
+                             )\
+                         )\
                    ) \
                    AND NOT EXISTS (\
                        SELECT 1 FROM mabox_idempotency_keys \
@@ -867,7 +877,7 @@ pub(crate) async fn op_assign_node_with_checkpoint(
         let sandbox = fetch_sandbox(client, key)
             .await?
             .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-        if crate::normalize_pool_id(&node_pool) != sandbox.pool_id() {
+        if !sandbox.allows_pool(&node_pool) {
             return Err(ControlError::InvalidNodeState(format!(
                 "cross-pool assignment rejected: sandbox {} requires pool {}, node {} belongs to pool {}",
                 key.sandbox,

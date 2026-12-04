@@ -224,7 +224,7 @@ enum PersistenceDriver {
     Sqlite(SqliteDriver),
 }
 
-enum PersistenceBatch<'a> {
+enum PersistenceBatchInner<'a> {
     Fjall {
         driver: &'a FjallDriver,
         batch: fjall::OwnedWriteBatch,
@@ -234,7 +234,36 @@ enum PersistenceBatch<'a> {
     },
 }
 
+struct PersistenceBatch<'a> {
+    inner: PersistenceBatchInner<'a>,
+    deferred_audits: Option<Vec<AuditEvent>>,
+}
+
+impl<'a> std::ops::Deref for PersistenceBatch<'a> {
+    type Target = PersistenceBatchInner<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for PersistenceBatch<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 impl PersistenceBatch<'_> {
+    fn put_audit_event(&mut self, order: u64, event: &AuditEvent) -> Result<(), StoreError> {
+        if let Some(ref mut deferred) = self.deferred_audits {
+            deferred.push(event.clone());
+            return Ok(());
+        }
+        self.inner.put_audit_event_local(order, event)
+    }
+}
+
+impl PersistenceBatchInner<'_> {
     fn put_sandbox(
         &mut self,
         key: &SandboxKey,
@@ -445,7 +474,7 @@ impl PersistenceBatch<'_> {
         }
     }
 
-    fn put_audit_event(&mut self, order: u64, event: &AuditEvent) -> Result<(), StoreError> {
+    fn put_audit_event_local(&mut self, order: u64, event: &AuditEvent) -> Result<(), StoreError> {
         match self {
             Self::Fjall { driver, batch } => {
                 batch.insert(
@@ -720,6 +749,7 @@ struct LsmBackend {
     api_keys: LockFreeMap<String, Arc<ApiKeyRecord>>,
     releases: LockFreeMap<String, Arc<crate::ReleaseManifest>>,
     rollouts: LockFreeMap<String, Arc<crate::RolloutRecord>>,
+    external_audit_sink: LockFreeMap<u8, Arc<dyn crate::AuditStore>>,
 }
 
 impl Drop for LsmBackend {
@@ -820,6 +850,30 @@ impl LsmBackend {
         }
     }
 
+    fn external_audit_sink(&self) -> Option<Arc<dyn crate::AuditStore>> {
+        self.external_audit_sink.pin().get(&0).cloned()
+    }
+
+    fn cache_audit_event(&self, order: u64, event: AuditEvent) {
+        if self.external_audit_sink.pin().get(&0).is_none() {
+            self.audit_events.pin().insert(order, Arc::new(event));
+        }
+    }
+
+    fn flush_deferred_audits(&self, deferred: Option<Vec<AuditEvent>>) {
+        let Some(events) = deferred else {
+            return;
+        };
+        if events.is_empty() {
+            return;
+        }
+        if let Some(sink) = self.external_audit_sink() {
+            for event in events {
+                sink.emit_background(event);
+            }
+        }
+    }
+
     /// Commits a hot-path batch without touching the global `META_KEY`.
     ///
     /// Order and sequence counters are recovered from persisted records on
@@ -827,50 +881,71 @@ impl LsmBackend {
     /// `Drop`. Under `SyncData` / `SyncAll` (and always for SQLite),
     /// concurrent callers share a single lock-free group-commit barrier.
     fn commit_batch(&self, batch: PersistenceBatch<'_>) -> Result<(), StoreError> {
-        match (&self.driver, batch) {
-            (PersistenceDriver::Fjall(fjall), PersistenceBatch::Fjall { batch, .. }) => {
+        let PersistenceBatch {
+            inner,
+            deferred_audits,
+        } = batch;
+        match (&self.driver, inner) {
+            (PersistenceDriver::Fjall(fjall), PersistenceBatchInner::Fjall { batch, .. }) => {
                 batch.commit().map_err(lsm_err)?;
-                self.await_fjall_durability(fjall)
+                self.await_fjall_durability(fjall)?;
             }
-            (PersistenceDriver::Sqlite(sqlite), PersistenceBatch::Sqlite { ops }) => {
-                sqlite.commit_ops(ops)
+            (PersistenceDriver::Sqlite(sqlite), PersistenceBatchInner::Sqlite { ops }) => {
+                sqlite.commit_ops(ops)?;
             }
-            _ => Err(StoreError::Backend(
-                "mismatched persistence batch for embedded store driver".into(),
-            )),
+            _ => {
+                return Err(StoreError::Backend(
+                    "mismatched persistence batch for embedded store driver".into(),
+                ));
+            }
         }
+        self.flush_deferred_audits(deferred_audits);
+        Ok(())
     }
 
     /// Commits a full-state replacement batch together with an explicit
     /// metadata snapshot (`save` / `commit`).
     fn commit_batch_with_meta(&self, batch: PersistenceBatch<'_>) -> Result<(), StoreError> {
         let meta = self.current_meta();
-        match (&self.driver, batch) {
-            (PersistenceDriver::Fjall(fjall), PersistenceBatch::Fjall { mut batch, .. }) => {
+        let PersistenceBatch {
+            inner,
+            deferred_audits,
+        } = batch;
+        match (&self.driver, inner) {
+            (PersistenceDriver::Fjall(fjall), PersistenceBatchInner::Fjall { mut batch, .. }) => {
                 let meta_bytes = encode_lsm_record(&meta)?;
                 batch.insert(&fjall.ks_meta, META_KEY, meta_bytes);
                 batch.commit().map_err(lsm_err)?;
-                self.await_fjall_durability(fjall)
+                self.await_fjall_durability(fjall)?;
             }
-            (PersistenceDriver::Sqlite(sqlite), PersistenceBatch::Sqlite { mut ops }) => {
+            (PersistenceDriver::Sqlite(sqlite), PersistenceBatchInner::Sqlite { mut ops }) => {
                 ops.push(SqliteOp::PutMeta(meta));
-                sqlite.commit_ops(ops)
+                sqlite.commit_ops(ops)?;
             }
-            _ => Err(StoreError::Backend(
-                "mismatched persistence batch for embedded store driver".into(),
-            )),
+            _ => {
+                return Err(StoreError::Backend(
+                    "mismatched persistence batch for embedded store driver".into(),
+                ));
+            }
         }
+        self.flush_deferred_audits(deferred_audits);
+        Ok(())
     }
 
     fn new_batch(&self) -> PersistenceBatch<'_> {
-        match &self.driver {
-            PersistenceDriver::Fjall(fjall) => PersistenceBatch::Fjall {
+        let deferred_audits = self.external_audit_sink.pin().get(&0).map(|_| Vec::new());
+        let inner = match &self.driver {
+            PersistenceDriver::Fjall(fjall) => PersistenceBatchInner::Fjall {
                 driver: fjall,
                 batch: fjall.db.batch().durability(Some(PersistMode::Buffer)),
             },
-            PersistenceDriver::Sqlite(_) => PersistenceBatch::Sqlite {
+            PersistenceDriver::Sqlite(_) => PersistenceBatchInner::Sqlite {
                 ops: Vec::with_capacity(6),
             },
+        };
+        PersistenceBatch {
+            inner,
+            deferred_audits,
         }
     }
 }
@@ -1245,6 +1320,7 @@ impl LsmStore {
                 api_keys,
                 releases,
                 rollouts,
+                external_audit_sink: LockFreeMap::new(),
             }),
         })
     }
@@ -1436,6 +1512,7 @@ impl LsmStore {
                 api_keys,
                 releases,
                 rollouts,
+                external_audit_sink: LockFreeMap::new(),
             }),
         })
     }
@@ -1450,6 +1527,43 @@ impl LsmStore {
     #[must_use]
     pub fn durability(&self) -> LsmDurability {
         self.inner.durability
+    }
+
+    /// Attaches (or clears) an external [`crate::AuditStore`] sink.
+    ///
+    /// When an external sink is attached, audit rows are no longer persisted
+    /// into the control-plane LSM/SQLite store or its in-memory audit cache;
+    /// instead they are forwarded to the external sink immediately after commit.
+    pub fn set_audit_sink(&self, sink: Option<Arc<dyn crate::AuditStore>>) {
+        let guard = self.inner.external_audit_sink.pin();
+        if let Some(sink) = sink.filter(|s| s.is_external()) {
+            guard.insert(0, sink);
+        } else {
+            guard.remove(&0);
+        }
+    }
+
+    /// Wait-free lookup of the sandbox ID already bound to `(tenant, idempotency_key)`.
+    #[must_use]
+    pub fn lookup_idempotency_sandbox(
+        &self,
+        tenant: &str,
+        idempotency_key: &str,
+    ) -> Option<String> {
+        let slot = self
+            .inner
+            .idempotency
+            .pin()
+            .get(&(tenant.to_owned(), idempotency_key.to_owned()))?
+            .clone();
+        if slot.wait_until_settled() != IDEM_COMMITTED {
+            return None;
+        }
+        self.inner
+            .operations
+            .pin()
+            .get(&slot.op_id)
+            .map(|op| op.item.sandbox.clone())
     }
 
     /// Flushes metadata and fsyncs/checkpoints the write-ahead journal to disk.
@@ -1889,10 +2003,7 @@ impl LsmStore {
         let mut batch = self.inner.new_batch();
         batch.put_audit_event(order, &event)?;
         self.inner.commit_batch(batch)?;
-        self.inner
-            .audit_events
-            .pin()
-            .insert(order, Arc::new(event.clone()));
+        self.inner.cache_audit_event(order, event.clone());
         Ok(event)
     }
 
@@ -2123,10 +2234,7 @@ impl LsmStore {
         batch.put_audit_event(audit_order, &audit)?;
         self.inner.commit_batch(batch)?;
         node_g.insert(node.0.clone(), ordered);
-        self.inner
-            .audit_events
-            .pin()
-            .insert(audit_order, Arc::new(audit));
+        self.inner.cache_audit_event(audit_order, audit);
         self.load_state()?
             .node_capacities()
             .into_iter()
@@ -2237,10 +2345,7 @@ impl LsmStore {
         batch.put_audit_event(audit_order, &audit)?;
         self.inner.commit_batch(batch)?;
         self.inner.checkpoints.pin().insert(cp_key, cp_rec);
-        self.inner
-            .audit_events
-            .pin()
-            .insert(audit_order, Arc::new(audit));
+        self.inner.cache_audit_event(audit_order, audit);
         Ok(public)
     }
 
@@ -2407,7 +2512,7 @@ impl LsmStore {
                 .pin()
                 .insert(op_id.clone(), Arc::clone(&ordered_op));
             self.inner.sync_running_op_index(&ordered_op.item);
-            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            self.inner.cache_audit_event(order, audit);
             slot.state.store(IDEM_COMMITTED, Ordering::Release);
 
             return Ok(OperationRef {
@@ -2679,7 +2784,7 @@ impl LsmStore {
                 .pin()
                 .insert(op_id.clone(), Arc::clone(&ordered_op));
             self.inner.sync_running_op_index(&ordered_op.item);
-            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            self.inner.cache_audit_event(order, audit);
             slot.state.store(IDEM_COMMITTED, Ordering::Release);
 
             return Ok(NodeCommand {
@@ -2954,7 +3059,7 @@ impl LsmStore {
                 .pin()
                 .insert(op_id.clone(), Arc::clone(&ordered_op));
             self.inner.sync_running_op_index(&ordered_op.item);
-            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            self.inner.cache_audit_event(order, audit);
             slot.state.store(IDEM_COMMITTED, Ordering::Release);
 
             return Ok(OperationRef {
@@ -3254,10 +3359,9 @@ impl LsmStore {
 
         self.inner.sync_autopause_index(key, &new_sb.item);
         self.inner.sync_running_op_index(&new_op.item);
-        let aud_g = self.inner.audit_events.pin();
-        aud_g.insert(order, Arc::new(audit));
+        self.inner.cache_audit_event(order, audit);
         if let Some((m_order, m_event)) = metering_audit {
-            aud_g.insert(m_order, Arc::new(m_event));
+            self.inner.cache_audit_event(m_order, m_event);
         }
         Ok(public)
     }
@@ -3454,7 +3558,7 @@ impl LsmStore {
                 .pin()
                 .insert(op_id.clone(), Arc::clone(&ordered_op));
             self.inner.sync_running_op_index(&ordered_op.item);
-            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            self.inner.cache_audit_event(order, audit);
             slot.state.store(IDEM_COMMITTED, Ordering::Release);
 
             return Ok(ExecOperationRef {
@@ -3585,7 +3689,7 @@ impl LsmStore {
             .pin()
             .insert(new_op.item.id.clone(), Arc::clone(&new_op));
         self.inner.sync_running_op_index(&new_op.item);
-        self.inner.audit_events.pin().insert(order, Arc::new(audit));
+        self.inner.cache_audit_event(order, audit);
         // Refresh last_activity_unix_ms on exec completion (without bumping revision)
         // so long-running execs are not immediately autopaused upon completion.
         let completed_at = unix_now_ms();
@@ -3853,7 +3957,7 @@ impl LsmStore {
                 .pin()
                 .insert(op_id.clone(), Arc::clone(&ordered_op));
             self.inner.sync_running_op_index(&ordered_op.item);
-            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            self.inner.cache_audit_event(order, audit);
             slot.state.store(IDEM_COMMITTED, Ordering::Release);
 
             return Ok(OperationRef {
@@ -3996,7 +4100,6 @@ impl LsmStore {
         }
         drop(sb_g);
 
-        let aud_g = self.inner.audit_events.pin();
         for (tenant, sandbox, observed, generation, fence_token) in preserved_audits {
             let audit_seq = self.inner.alloc_seq();
             let audit_order = self.inner.alloc_order();
@@ -4016,7 +4119,7 @@ impl LsmStore {
                 }),
             };
             batch.put_audit_event(audit_order, &audit)?;
-            aud_g.insert(audit_order, Arc::new(audit));
+            self.inner.cache_audit_event(audit_order, audit);
         }
 
         if !affected.is_empty() {
@@ -4061,7 +4164,7 @@ impl LsmStore {
                     let audit_order = self.inner.alloc_order();
                     let audit = make_op_transitioned_audit_at(audit_seq, &new.1.item, at_unix_ms);
                     batch.put_audit_event(audit_order, &audit)?;
-                    aud_g.insert(audit_order, Arc::new(audit));
+                    self.inner.cache_audit_event(audit_order, audit);
                 }
             }
             for (tenant, sandbox, vcpu_count, memory_mib, generation, fence_token) in
@@ -4082,10 +4185,9 @@ impl LsmStore {
                     at_unix_ms,
                 );
                 batch.put_audit_event(audit_order, &audit)?;
-                aud_g.insert(audit_order, Arc::new(audit));
+                self.inner.cache_audit_event(audit_order, audit);
             }
         }
-        drop(aud_g);
 
         let _ = self.inner.bump_store_revision();
         self.inner.commit_batch(batch)?;
@@ -4308,7 +4410,6 @@ impl LsmStore {
             matching_ops.sort_by_key(|(order, _)| *order);
 
             let op_g = self.inner.operations.pin();
-            let aud_g = self.inner.audit_events.pin();
             for (_, op_id) in matching_ops {
                 let compute = op_g.compute(op_id.clone(), |entry| match entry {
                     Some((_, current))
@@ -4335,7 +4436,7 @@ impl LsmStore {
                     let audit_order = self.inner.alloc_order();
                     let audit = make_op_transitioned_audit_at(audit_seq, &new.1.item, at_unix_ms);
                     batch.put_audit_event(audit_order, &audit)?;
-                    aud_g.insert(audit_order, Arc::new(audit));
+                    self.inner.cache_audit_event(audit_order, audit);
                 }
             }
             for (tenant, sandbox, vcpu_count, memory_mib, generation, fence_token) in
@@ -4356,7 +4457,7 @@ impl LsmStore {
                     at_unix_ms,
                 );
                 batch.put_audit_event(audit_order, &audit)?;
-                aud_g.insert(audit_order, Arc::new(audit));
+                self.inner.cache_audit_event(audit_order, audit);
             }
         }
 
@@ -4379,10 +4480,7 @@ impl LsmStore {
                 }),
             };
             batch.put_audit_event(audit_order, &audit)?;
-            self.inner
-                .audit_events
-                .pin()
-                .insert(audit_order, Arc::new(audit));
+            self.inner.cache_audit_event(audit_order, audit);
             let _ = self.inner.bump_store_revision();
             self.inner.commit_batch(batch)?;
         }
@@ -5242,7 +5340,7 @@ impl LsmStore {
             .pin()
             .insert(op_id.clone(), Arc::clone(&ordered_op));
         self.inner.sync_running_op_index(&ordered_op.item);
-        self.inner.audit_events.pin().insert(order, Arc::new(audit));
+        self.inner.cache_audit_event(order, audit);
         slot.state.store(IDEM_COMMITTED, Ordering::Release);
 
         Ok(Some(OperationRef {
@@ -6135,7 +6233,7 @@ impl LsmStore {
             batch.put_audit_event(order, &audit)?;
             self.inner.commit_batch_with_meta(batch)?;
             cp_g.remove(&key);
-            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            self.inner.cache_audit_event(order, audit);
             Ok(Some(removed))
         } else {
             let res = cp_g.compute(key, |entry| match entry {
@@ -6208,7 +6306,7 @@ impl LsmStore {
             vol_g.remove(&key);
             return Err(ControlError::Store(err));
         }
-        self.inner.audit_events.pin().insert(order, Arc::new(audit));
+        self.inner.cache_audit_event(order, audit);
         Ok(record.clone())
     }
 
@@ -6508,7 +6606,7 @@ impl LsmStore {
             batch.put_audit_event(order, &audit)?;
             self.inner.commit_batch_with_meta(batch)?;
             vol_g.remove(&key);
-            self.inner.audit_events.pin().insert(order, Arc::new(audit));
+            self.inner.cache_audit_event(order, audit);
             Ok(Some(removed))
         } else {
             let res = vol_g.compute(key.clone(), |entry| match entry {
@@ -6586,7 +6684,7 @@ impl LsmStore {
             key_g.remove(&record.key_id);
             return Err(ControlError::Store(err));
         }
-        self.inner.audit_events.pin().insert(order, Arc::new(audit));
+        self.inner.cache_audit_event(order, audit);
         Ok(record.clone())
     }
 
@@ -6657,7 +6755,7 @@ impl LsmStore {
         batch.put_audit_event(order, &audit)?;
         self.inner.commit_batch_with_meta(batch)?;
         key_g.remove(key_id);
-        self.inner.audit_events.pin().insert(order, Arc::new(audit));
+        self.inner.cache_audit_event(order, audit);
         Ok(Some(removed))
     }
 
@@ -6702,10 +6800,7 @@ impl LsmStore {
         batch.put_audit_event(audit_order, &audit)?;
         self.inner.commit_batch_with_meta(batch)?;
         rel_g.insert(manifest.release_id.clone(), Arc::new(manifest.clone()));
-        self.inner
-            .audit_events
-            .pin()
-            .insert(audit_order, Arc::new(audit));
+        self.inner.cache_audit_event(audit_order, audit);
         Ok(manifest.clone())
     }
 
@@ -6797,10 +6892,7 @@ impl LsmStore {
         batch.put_audit_event(audit_order, &audit)?;
         self.inner.commit_batch_with_meta(batch)?;
         ro_g.insert(rollout.rollout_id.clone(), Arc::new(rollout.clone()));
-        self.inner
-            .audit_events
-            .pin()
-            .insert(audit_order, Arc::new(audit));
+        self.inner.cache_audit_event(audit_order, audit);
         Ok(rollout.clone())
     }
 
@@ -6881,10 +6973,7 @@ impl LsmStore {
         batch.put_audit_event(audit_order, &audit)?;
         self.inner.commit_batch_with_meta(batch)?;
         ro_g.insert(rollout.rollout_id.clone(), Arc::new(rollout.clone()));
-        self.inner
-            .audit_events
-            .pin()
-            .insert(audit_order, Arc::new(audit));
+        self.inner.cache_audit_event(audit_order, audit);
         Ok(rollout.clone())
     }
 }

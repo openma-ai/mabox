@@ -81,6 +81,19 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
     /// Loads durable audit events in append order.
     fn audit_events(&self) -> RepoFuture<'_, Result<Vec<AuditEvent>, StoreError>>;
 
+    /// Attaches (or clears) an external [`crate::AuditStore`] sink so audit
+    /// events are routed out of the control-plane store after commit.
+    fn set_audit_sink(&self, _sink: Option<std::sync::Arc<dyn crate::AuditStore>>) {}
+
+    /// Looks up the sandbox ID already bound to `(tenant, idempotency_key)`,
+    /// enabling exact idempotent retries when `sandbox` is omitted and generated
+    /// server-side.
+    fn lookup_idempotency_sandbox<'a>(
+        &'a self,
+        tenant: &'a str,
+        idempotency_key: &'a str,
+    ) -> RepoFuture<'a, Result<Option<String>, StoreError>>;
+
     /// Lists running sandboxes eligible for autopause at `now_unix_ms`.
     fn autopause_due_records(
         &self,
@@ -643,6 +656,18 @@ impl ControlRepository for NormalizedPostgresStore {
 
     fn audit_events(&self) -> RepoFuture<'_, Result<Vec<AuditEvent>, StoreError>> {
         Box::pin(self.audit_events_async())
+    }
+
+    fn set_audit_sink(&self, sink: Option<std::sync::Arc<dyn crate::AuditStore>>) {
+        Self::set_audit_sink(self, sink);
+    }
+
+    fn lookup_idempotency_sandbox<'a>(
+        &'a self,
+        tenant: &'a str,
+        idempotency_key: &'a str,
+    ) -> RepoFuture<'a, Result<Option<String>, StoreError>> {
+        Box::pin(self.lookup_idempotency_sandbox_async(tenant, idempotency_key))
     }
 
     fn autopause_due_records(
@@ -1325,6 +1350,23 @@ impl ControlRepository for LsmStore {
 
     fn audit_events(&self) -> RepoFuture<'_, Result<Vec<AuditEvent>, StoreError>> {
         let result = Ok(self.audit_events_list());
+        Box::pin(std::future::ready(result))
+    }
+
+    fn set_audit_sink(&self, sink: Option<std::sync::Arc<dyn crate::AuditStore>>) {
+        Self::set_audit_sink(self, sink);
+    }
+
+    fn lookup_idempotency_sandbox<'a>(
+        &'a self,
+        tenant: &'a str,
+        idempotency_key: &'a str,
+    ) -> RepoFuture<'a, Result<Option<String>, StoreError>> {
+        let result = Ok(Self::lookup_idempotency_sandbox(
+            self,
+            tenant,
+            idempotency_key,
+        ));
         Box::pin(std::future::ready(result))
     }
 
@@ -2414,6 +2456,23 @@ impl ControlRepository for SqliteStore {
 
     fn audit_events(&self) -> RepoFuture<'_, Result<Vec<AuditEvent>, StoreError>> {
         let result = Ok(self.as_embedded().audit_events_list());
+        Box::pin(std::future::ready(result))
+    }
+
+    fn set_audit_sink(&self, sink: Option<std::sync::Arc<dyn crate::AuditStore>>) {
+        Self::set_audit_sink(self, sink);
+    }
+
+    fn lookup_idempotency_sandbox<'a>(
+        &'a self,
+        tenant: &'a str,
+        idempotency_key: &'a str,
+    ) -> RepoFuture<'a, Result<Option<String>, StoreError>> {
+        let result = Ok(Self::lookup_idempotency_sandbox(
+            self,
+            tenant,
+            idempotency_key,
+        ));
         Box::pin(std::future::ready(result))
     }
 
@@ -3570,6 +3629,12 @@ enum ActorRequest {
         details: Value,
         reply: oneshot::Sender<Result<AuditEvent, ControlError>>,
     },
+    SetAuditSink(Option<std::sync::Arc<dyn crate::AuditStore>>),
+    LookupIdempotencySandbox {
+        tenant: String,
+        idempotency_key: String,
+        reply: oneshot::Sender<Result<Option<String>, StoreError>>,
+    },
     ReconcileNodeRestart(NodeId, oneshot::Sender<Result<u64, ControlError>>),
     ReconcileNodeReattach(
         NodeId,
@@ -3915,6 +3980,27 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::AuditEvents(reply) => {
             let _ = reply.send(plane.store.audit_events());
+        }
+        ActorRequest::SetAuditSink(sink) => {
+            plane.set_audit_sink(sink);
+        }
+        ActorRequest::LookupIdempotencySandbox {
+            tenant,
+            idempotency_key,
+            reply,
+        } => {
+            let res = plane.store.load().map(|state| {
+                let entry = state
+                    .idempotency
+                    .iter()
+                    .find(|e| e.tenant == tenant && e.key == idempotency_key)?;
+                state
+                    .operations
+                    .iter()
+                    .find(|op| op.id == entry.operation_id)
+                    .map(|op| op.sandbox.clone())
+            });
+            let _ = reply.send(res);
         }
         ActorRequest::AutopauseDue(now_unix_ms, reply) => {
             let _ = reply.send(plane.autopause_due(now_unix_ms));
@@ -4287,6 +4373,26 @@ impl ControlRepository for ControlStoreRepository {
 
     fn audit_events(&self) -> RepoFuture<'_, Result<Vec<AuditEvent>, StoreError>> {
         Box::pin(self.call_store(ActorRequest::AuditEvents))
+    }
+
+    fn set_audit_sink(&self, sink: Option<std::sync::Arc<dyn crate::AuditStore>>) {
+        let _ = self.tx.try_send(ActorRequest::SetAuditSink(sink));
+    }
+
+    fn lookup_idempotency_sandbox<'a>(
+        &'a self,
+        tenant: &'a str,
+        idempotency_key: &'a str,
+    ) -> RepoFuture<'a, Result<Option<String>, StoreError>> {
+        let tenant = tenant.to_owned();
+        let idempotency_key = idempotency_key.to_owned();
+        Box::pin(
+            self.call_store(move |reply| ActorRequest::LookupIdempotencySandbox {
+                tenant,
+                idempotency_key,
+                reply,
+            }),
+        )
     }
 
     fn autopause_due_records(

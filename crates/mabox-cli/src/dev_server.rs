@@ -115,6 +115,34 @@ pub struct DevServerOptions {
     pub evict_on_pause: bool,
     pub quiet: bool,
     pub auto_exit_idle_secs: Option<u64>,
+    pub console_dir: Option<PathBuf>,
+}
+
+/// Discovers a pre-built console bundle (`index.html`) from `MABOX_CONSOLE_DIR`,
+/// `./console/dist`, or `<exe_dir>/../../console/dist`.
+#[must_use]
+pub fn detect_local_console_dir() -> Option<PathBuf> {
+    if let Some(env_dir) = env::var_os("MABOX_CONSOLE_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.join("index.html").is_file())
+    {
+        return Some(env_dir);
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let candidate = cwd.join("console").join("dist");
+        if candidate.join("index.html").is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(workspace_root) = exe.parent().and_then(Path::parent).and_then(Path::parent)
+    {
+        let candidate = workspace_root.join("console").join("dist");
+        if candidate.join("index.html").is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 impl DevServerOptions {
@@ -145,6 +173,7 @@ impl DevServerOptions {
             evict_on_pause: true,
             quiet: false,
             auto_exit_idle_secs: None,
+            console_dir: detect_local_console_dir(),
         }
     }
 
@@ -368,6 +397,7 @@ pub struct RunningDevServer {
     pub advertised_cpu: u32,
     pub advertised_memory_mib: u64,
     control_server: Arc<ControlServer>,
+    pub console_enabled: bool,
     shutdown_tx: watch::Sender<bool>,
     http_task: tokio::task::JoinHandle<io::Result<()>>,
     worker_task: tokio::task::JoinHandle<()>,
@@ -466,14 +496,27 @@ pub async fn start_dev_server(
         .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
 
     fs::create_dir_all(&options.state_dir)?;
+    let console_dir = options
+        .console_dir
+        .clone()
+        .filter(|dir| dir.join("index.html").is_file());
+    let console_enabled = console_dir.is_some();
     let server = match options.store {
         LocalStoreKind::Sqlite => {
             let db_path = options.state_dir.join("control.db");
-            Arc::new(ControlServer::open_local_sqlite(&db_path).map_err(io::Error::other)?)
+            Arc::new(
+                ControlServer::open_local_sqlite(&db_path)
+                    .map_err(io::Error::other)?
+                    .with_console_dir(console_dir),
+            )
         }
         LocalStoreKind::Lsm => {
             let lsm_dir = options.state_dir.join("control.lsm");
-            Arc::new(ControlServer::open_local_lsm(&lsm_dir).map_err(io::Error::other)?)
+            Arc::new(
+                ControlServer::open_local_lsm(&lsm_dir)
+                    .map_err(io::Error::other)?
+                    .with_console_dir(console_dir),
+            )
         }
     };
 
@@ -624,6 +667,7 @@ pub async fn start_dev_server(
         advertised_cpu,
         advertised_memory_mib,
         control_server: server,
+        console_enabled,
         shutdown_tx,
         http_task,
         worker_task,
@@ -647,9 +691,15 @@ pub async fn run_dev_foreground(
     let auto_exit_idle_secs = options.auto_exit_idle_secs.filter(|secs| *secs > 0);
     let running = start_dev_server(options).await?;
     if !quiet {
+        let console_line = if running.console_enabled {
+            format!("\n  console:     http://{}/", running.addr)
+        } else {
+            String::new()
+        };
         eprintln!(
-            "mabox dev ready\n  endpoint:    http://{}\n  runtime:     {} (golden={} evict_on_pause={})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox wt init && mabox wt fork demo\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
+            "mabox dev ready\n  endpoint:    http://{}{}\n  runtime:     {} (golden={} evict_on_pause={})\n  store:       {} + localfs-cow\n  scaling:     concurrency={} capacity={}vCPU/{}MiB\n  node_id:     {}\n  state_dir:   {}\n\nTry:\n  mabox run -- echo \"hello from mabox\"\n  mabox wt init && mabox wt fork demo\n  mabox ps\n  MABOX_ENDPOINT=http://{} node your-agent.ts",
             running.addr,
+            console_line,
             running.backend,
             golden_enabled,
             evict_enabled,

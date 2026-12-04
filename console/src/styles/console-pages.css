@@ -1,0 +1,378 @@
+.console-detail-layout {
+  width: 100%;
+  min-height: 100%;
+  padding: var(--detail-frame-inset);
+}
+
+.console-detail-layout--single {
+  display: block;
+}
+
+.console-detail-layout--rail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(290px, var(--detail-rail-w));
+  align-items: start;
+  gap: var(--detail-layout-gap);
+}
+
+.console-detail-body,
+.console-detail-rail {
+  min-width: 0;
+}
+
+.console-detail-rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--console-gap-lg);
+}
+
+.console-detail-stack {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--console-pad-xl);
+}
+
+.console-property-group {
+  min-width: 0;
+  border: 1px solid var(--border-chrome);
+  border-radius: var(--console-radius-card);
+  padding: var(--console-pad-lg);
+  background: var(--data-row-bg);
+}
+
+.console-property-group-title {
+  margin: 0 0 var(--console-gap-lg);
+  color: var(--fg);
+  font-size: var(--console-type-body);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 18px;
+}
+
+.console-property-list {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--console-gap-2xs);
+}
+
+.console-property-row {
+  display: grid;
+  min-height: 26px;
+  grid-template-columns: minmax(92px, 0.44fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--console-gap-lg);
+  border-radius: var(--console-radius-sm);
+  padding-inline: var(--console-pad-xs);
+  font-size: var(--console-type-body);
+  line-height: var(--type-line);
+}
+
+.console-property-row:hover {
+  background: var(--surface-row-hover);
+}
+
+.console-property-row dt {
+  color: var(--fg-subtle);
+}
+
+.console-property-row dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--fg);
+}
+
+.console-detail-code-block {
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--border-chrome);
+  border-radius: var(--console-radius-row);
+  padding: var(--console-pad-lg);
+  background: var(--bg-sidebar);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.console-dashboard-layout {
+  display: flex;
+  width: 100%;
+  min-height: 100%;
+  max-width: 1560px;
+  flex-direction: column;
+  gap: var(--console-pad-xl);
+  padding: var(--dashboard-frame-inset);
+  margin-inline: auto;
+}
+
+.console-dashboard-intro h1 {
+  color: var(--fg);
+  font-size: clamp(22px, 2.5vw, 28px);
+  font-weight: 620;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+}
+
+.console-dashboard-intro p {
+  max-width: 680px;
+  margin-top: 6px;
+  color: var(--fg-muted);
+  font-size: var(--console-type-body);
+  line-height: 19px;
+}
+
+.console-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--console-gap-lg);
+}
+
+.console-kpi-card {
+  display: flex;
+  min-width: 0;
+  min-height: var(--dashboard-kpi-h);
+  flex-direction: column;
+  justify-content: space-between;
+  border: 1px solid var(--border-chrome);
+  border-radius: var(--console-radius-row);
+  padding: var(--console-pad-lg) var(--console-pad-lg);
+  background: var(--data-row-bg);
+  color: var(--fg);
+  text-align: left;
+  transition: background var(--dur-quick) var(--ease-soft), border-color var(--dur-quick) var(--ease-soft);
+}
+
+.console-kpi-card:hover {
+  border-color: var(--pill-hover-border);
+  background: var(--pill-hover-bg);
+}
+
+.console-kpi-value {
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--console-type-kpi);
+  font-weight: 560;
+  letter-spacing: -0.03em;
+  line-height: 32px;
+  font-variant-numeric: tabular-nums;
+}
+
+.console-kpi-label {
+  overflow: hidden;
+  color: var(--fg-subtle);
+  font-size: var(--console-type-label);
+  font-weight: 580;
+  letter-spacing: 0.06em;
+  line-height: 14px;
+  text-overflow: ellipsis;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.console-secondary-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--console-gap-lg);
+}
+
+.console-secondary-stat {
+  display: flex;
+  min-width: 0;
+  height: 34px;
+  align-items: center;
+  justify-content: space-between;
+  border: 1px solid var(--border-chrome);
+  border-radius: var(--console-radius-row);
+  padding-inline: var(--console-pad-md);
+  background: var(--data-row-bg);
+  color: var(--fg-muted);
+  font-size: var(--console-type-body);
+  transition: border-color var(--dur-quick) var(--ease-soft), background var(--dur-quick) var(--ease-soft);
+}
+
+.console-secondary-stat:hover {
+  border-color: var(--pill-hover-border);
+  background: var(--pill-hover-bg);
+  color: var(--fg);
+}
+
+.console-secondary-stat strong {
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.console-activity-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(320px, 0.75fr);
+  align-items: start;
+  gap: 12px;
+}
+
+.console-panel {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-chrome);
+  border-radius: var(--console-radius-row);
+  background: var(--data-row-bg);
+}
+
+.console-panel-header {
+  display: flex;
+  min-height: 50px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 14px;
+}
+
+.console-panel-title {
+  color: var(--fg);
+  font-size: var(--console-type-ui);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 20px;
+}
+
+.console-panel-description {
+  margin-top: 1px;
+  color: var(--fg-subtle);
+  font-size: var(--console-type-label);
+  line-height: 15px;
+}
+
+.console-panel-action {
+  flex: 0 0 auto;
+}
+
+.console-panel-content {
+  min-width: 0;
+  border-top: 1px solid var(--border-chrome);
+}
+
+.console-quickstart-step {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 14px;
+  padding: 12px 14px;
+}
+
+.console-quickstart-step + .console-quickstart-step {
+  border-top: 1px solid var(--border-chrome);
+}
+
+.console-step-index {
+  color: var(--fg-subtle);
+  font-family: var(--font-mono);
+  font-size: var(--console-type-label);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  line-height: 15px;
+}
+
+.console-step-title {
+  margin-top: 2px;
+  color: var(--fg);
+  font-size: var(--console-type-body);
+  font-weight: 560;
+  line-height: var(--type-line);
+}
+
+.console-step-body {
+  min-width: 0;
+  color: var(--fg-muted);
+  font-size: var(--console-type-body);
+  line-height: var(--type-line);
+}
+
+.console-copy-control {
+  display: inline-flex;
+  max-width: 100%;
+  min-height: var(--control-h);
+  align-items: center;
+  gap: 8px;
+  margin-top: 7px;
+  border: 1px solid var(--border-chrome);
+  border-radius: 6px;
+  padding: 4px 8px;
+  background: var(--bg-sidebar);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--console-type-label);
+  text-align: left;
+  cursor: pointer;
+}
+
+.console-copy-control:hover {
+  border-color: var(--border-strong);
+  background: var(--pill-hover-bg);
+}
+
+.console-copy-control > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.console-page-header {
+  background: var(--surface-route);
+}
+
+.console-page-header-primary {
+  display: flex;
+  min-height: var(--list-toolbar-h);
+  align-items: center;
+  gap: 14px;
+  padding-inline: var(--detail-frame-inset);
+}
+
+.console-meter-track {
+  height: 5px;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+}
+
+:root:not(.dark) .console-meter-track {
+  background: rgba(0, 0, 0, 0.08);
+}
+
+.console-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width var(--dur-base) var(--ease-soft);
+}
+
+@media (max-width: 1120px) {
+  .console-kpi-row,
+  .console-secondary-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .console-activity-grid,
+  .console-detail-layout--rail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 767px) {
+  .console-detail-layout,
+  .console-dashboard-layout {
+    padding: var(--console-pad-lg);
+  }
+
+  .console-kpi-row,
+  .console-secondary-stats {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .console-quickstart-step {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

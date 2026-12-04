@@ -435,6 +435,7 @@ pub(crate) async fn op_create_with_policy(
     client: &Client,
     request: &CreateRequest,
     policy: &SandboxPolicy,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<OperationRef, ControlError> {
     let tenant = request.key.tenant.as_str();
     let idem_key = request.idempotency_key.0.as_str();
@@ -474,63 +475,67 @@ pub(crate) async fn op_create_with_policy(
     )?;
     let autopause_due = autopause_due_at(&sandbox);
     let last_activity = u64_to_i64(sandbox.last_activity_unix_ms, "last_activity_unix_ms")?;
-    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_now_ms = unix_now_ms();
+    let audit_at = u64_to_i64(audit_now_ms, "audit_event.at_unix_ms")?;
     let audit_action = requested_audit_action(OperationKind::Create);
     let audit_details = json!({"phase": OperationPhase::Pending});
+    let audit_guard = if external_audit.is_some() {
+        " WHERE FALSE"
+    } else {
+        ""
+    };
 
-    let cte_stmt = client
-        .prepare_cached(
-            "WITH seqs AS MATERIALIZED (\
-                 SELECT nextval('mabox_control_seq') AS op_seq, \
-                        nextval('mabox_control_seq') AS audit_seq, \
-                        nextval('mabox_order_seq') AS ord, \
-                        nextval('mabox_revision_seq') AS rev \
-                 WHERE NOT EXISTS (\
-                     SELECT 1 FROM mabox_idempotency_keys \
-                     WHERE tenant_id = $1 AND idempotency_key = $2\
-                 ) \
-                 AND NOT EXISTS (\
-                     SELECT 1 FROM mabox_sandboxes \
-                     WHERE sandbox_id = $3\
-                 )\
-             ), ins_idem AS (\
-                 INSERT INTO mabox_idempotency_keys (\
-                     tenant_id, idempotency_key, operation_id, insert_order\
-                 ) \
-                 SELECT $1, $2, 'op-' || seqs.op_seq::text, seqs.ord \
-                 FROM seqs\
-             ), ins_sb AS (\
-                 INSERT INTO mabox_sandboxes (\
-                     tenant_id, sandbox_id, spec, desired, observed, runtime_generation, \
-                     fence_token, assigned_node, checkpoint, lease_expires_at_unix_ms, \
-                     lease_hard_deadline_unix_ms, lease_renewal_window_ms, revision, \
-                     autopause_enabled, autopause_idle_ttl_ms, autopause_grace_period_ms, \
-                     autopause_due_at_unix_ms, policy, last_activity_unix_ms, insert_order\
-                 ) \
-                 SELECT $1, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, \
-                        $10, $11, $12, $13, $14, $15, $16, $17, $18, seqs.ord \
-                 FROM seqs\
-             ), ins_op AS (\
-                 INSERT INTO mabox_operations (\
-                     operation_id, kind, tenant_id, sandbox_id, phase, \
-                     generation, fence_token, command, error, insert_order\
-                 ) \
-                 SELECT 'op-' || seqs.op_seq::text, 'Create', $1, $3, 'Pending', \
-                        $7, $8, NULL, NULL, seqs.ord \
-                 FROM seqs\
-             ), ins_audit AS (\
-                 INSERT INTO mabox_audit_events (\
-                     event_id, at_unix_ms, tenant_id, sandbox_id, \
-                     action, actor, operation_id, details, insert_order\
-                 ) \
-                 SELECT 'audit-' || seqs.audit_seq::text, $19, $1, $3, \
-                        $20, 'control-plane', 'op-' || seqs.op_seq::text, $21, seqs.ord \
-                 FROM seqs\
+    let cte_sql = format!(
+        "WITH seqs AS MATERIALIZED (\
+             SELECT nextval('mabox_control_seq') AS op_seq, \
+                    nextval('mabox_control_seq') AS audit_seq, \
+                    nextval('mabox_order_seq') AS ord, \
+                    nextval('mabox_revision_seq') AS rev \
+             WHERE NOT EXISTS (\
+                 SELECT 1 FROM mabox_idempotency_keys \
+                 WHERE tenant_id = $1 AND idempotency_key = $2\
              ) \
-             SELECT 'op-' || seqs.op_seq::text FROM seqs",
-        )
-        .await
-        .map_err(backend_err)?;
+             AND NOT EXISTS (\
+                 SELECT 1 FROM mabox_sandboxes \
+                 WHERE sandbox_id = $3\
+             )\
+         ), ins_idem AS (\
+             INSERT INTO mabox_idempotency_keys (\
+                 tenant_id, idempotency_key, operation_id, insert_order\
+             ) \
+             SELECT $1, $2, 'op-' || seqs.op_seq::text, seqs.ord \
+             FROM seqs\
+         ), ins_sb AS (\
+             INSERT INTO mabox_sandboxes (\
+                 tenant_id, sandbox_id, spec, desired, observed, runtime_generation, \
+                 fence_token, assigned_node, checkpoint, lease_expires_at_unix_ms, \
+                 lease_hard_deadline_unix_ms, lease_renewal_window_ms, revision, \
+                 autopause_enabled, autopause_idle_ttl_ms, autopause_grace_period_ms, \
+                 autopause_due_at_unix_ms, policy, last_activity_unix_ms, insert_order\
+             ) \
+             SELECT $1, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, \
+                    $10, $11, $12, $13, $14, $15, $16, $17, $18, seqs.ord \
+             FROM seqs\
+         ), ins_op AS (\
+             INSERT INTO mabox_operations (\
+                 operation_id, kind, tenant_id, sandbox_id, phase, \
+                 generation, fence_token, command, error, insert_order\
+             ) \
+             SELECT 'op-' || seqs.op_seq::text, 'Create', $1, $3, 'Pending', \
+                    $7, $8, NULL, NULL, seqs.ord \
+             FROM seqs\
+         ), ins_audit AS (\
+             INSERT INTO mabox_audit_events (\
+                 event_id, at_unix_ms, tenant_id, sandbox_id, \
+                 action, actor, operation_id, details, insert_order\
+             ) \
+             SELECT 'audit-' || seqs.audit_seq::text, $19, $1, $3, \
+                    $20, 'control-plane', 'op-' || seqs.op_seq::text, $21, seqs.ord \
+             FROM seqs{audit_guard}\
+         ) \
+         SELECT 'op-' || seqs.op_seq::text FROM seqs"
+    );
+    let cte_stmt = client.prepare_cached(&cte_sql).await.map_err(backend_err)?;
 
     for _attempt in 0..2 {
         match client
@@ -573,6 +578,18 @@ pub(crate) async fn op_create_with_policy(
                     fence_token: sandbox.fence_token,
                     error: None,
                 };
+                if let Some(sink) = external_audit {
+                    sink.emit_background(AuditEvent {
+                        event_id: String::new(),
+                        at_unix_ms: audit_now_ms,
+                        tenant: tenant.to_owned(),
+                        sandbox: sandbox_name.to_owned(),
+                        action: audit_action,
+                        actor: "control-plane".to_owned(),
+                        operation_id: Some(operation_id.clone()),
+                        details: audit_details,
+                    });
+                }
                 return Ok(OperationRef {
                     operation_id,
                     sandbox: public_sandbox,
@@ -622,7 +639,7 @@ pub(crate) async fn op_create_with_policy(
     Err(ControlError::Store(StoreError::Conflict))
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) async fn op_assign_node(
     client: &Client,
     key: &SandboxKey,
@@ -630,6 +647,7 @@ pub(crate) async fn op_assign_node(
     expected_revision: u64,
     idempotency_key: &IdempotencyKey,
     require_checkpoint: bool,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<NodeCommand, ControlError> {
     op_assign_node_with_checkpoint(
         client,
@@ -639,11 +657,12 @@ pub(crate) async fn op_assign_node(
         idempotency_key,
         require_checkpoint,
         None,
+        external_audit,
     )
     .await
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) async fn op_assign_node_with_checkpoint(
     client: &Client,
     key: &SandboxKey,
@@ -652,18 +671,24 @@ pub(crate) async fn op_assign_node_with_checkpoint(
     idempotency_key: &IdempotencyKey,
     require_checkpoint: bool,
     override_checkpoint: Option<&CheckpointRef>,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<NodeCommand, ControlError> {
     let tenant = key.tenant.as_str();
     let sandbox_id = key.sandbox.as_str();
     let node_id = node.0.as_str();
     let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
     let idem_key = idempotency_key.0.as_str();
-    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_now_ms = unix_now_ms();
+    let audit_at = u64_to_i64(audit_now_ms, "audit_event.at_unix_ms")?;
     let override_cp_json = override_checkpoint.map(Json);
+    let audit_guard = if external_audit.is_some() {
+        " WHERE FALSE"
+    } else {
+        ""
+    };
 
-    let cte_stmt = client
-        .prepare_cached(
-            "WITH updated_sb AS (\
+    let cte_sql = format!(
+        "WITH updated_sb AS (\
                  UPDATE mabox_sandboxes \
                  SET assigned_node = $3, \
                      pending_assignment = FALSE, \
@@ -728,14 +753,13 @@ pub(crate) async fn op_assign_node_with_checkpoint(
                              ELSE 'operation.restore.requested' \
                         END, \
                         'control-plane', 'op-' || s.op_seq::text, \
-                        '{\"phase\":\"Running\"}'::jsonb, s.ord \
-                 FROM seqs s\
+                        '{{\"phase\":\"Running\"}}'::jsonb, s.ord \
+                 FROM seqs s{audit_guard}\
              ) \
              SELECT 'op-' || s.op_seq::text, s.runtime_generation, s.fence_token, s.checkpoint \
-             FROM seqs s",
-        )
-        .await
-        .map_err(backend_err)?;
+             FROM seqs s"
+    );
+    let cte_stmt = client.prepare_cached(&cte_sql).await.map_err(backend_err)?;
 
     for _attempt in 0..2 {
         match client
@@ -762,9 +786,26 @@ pub(crate) async fn op_assign_node_with_checkpoint(
                     .map_err(|_| StoreError::Backend("negative fence_token".into()))?;
                 let checkpoint: Option<Json<CheckpointRef>> =
                     row.try_get(3).map_err(backend_err)?;
+                let is_restore = checkpoint.is_some();
                 let kind = checkpoint.map_or(NodeCommandKind::Start, |cp| {
                     NodeCommandKind::Restore { checkpoint: cp.0 }
                 });
+                if let Some(sink) = external_audit {
+                    sink.emit_background(AuditEvent {
+                        event_id: String::new(),
+                        at_unix_ms: audit_now_ms,
+                        tenant: tenant.to_owned(),
+                        sandbox: sandbox_id.to_owned(),
+                        action: if is_restore {
+                            "operation.restore.requested".to_owned()
+                        } else {
+                            "operation.start.requested".to_owned()
+                        },
+                        actor: "control-plane".to_owned(),
+                        operation_id: Some(operation_id.clone()),
+                        details: json!({"phase": "Running"}),
+                    });
+                }
                 return Ok(NodeCommand {
                     operation_id,
                     sandbox: sandbox_id.to_owned(),
@@ -847,6 +888,7 @@ pub(crate) async fn op_assign_node_with_checkpoint(
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn op_request_node_command(
     client: &Client,
     key: &SandboxKey,
@@ -855,6 +897,7 @@ pub(crate) async fn op_request_node_command(
     kind: OperationKind,
     desired: DesiredState,
     command_kind: &NodeCommandKind,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<OperationRef, ControlError> {
     let tenant = key.tenant.as_str();
     let sandbox_id = key.sandbox.as_str();
@@ -863,8 +906,14 @@ pub(crate) async fn op_request_node_command(
     let allowed = allowed_observed_states(command_kind);
     let idem_key = idempotency_key.0.as_str();
     let kind_str = operation_kind_to_str(kind);
-    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_now_ms = unix_now_ms();
+    let audit_at = u64_to_i64(audit_now_ms, "audit_event.at_unix_ms")?;
     let audit_action = requested_audit_action(kind);
+    let audit_guard = if external_audit.is_some() {
+        " WHERE FALSE"
+    } else {
+        ""
+    };
 
     let sql = format!(
         "WITH updated_sb AS (\
@@ -909,7 +958,7 @@ pub(crate) async fn op_request_node_command(
              SELECT 'audit-' || s.audit_seq::text, $9, $1, $2, \
                     $10, 'control-plane', 'op-' || s.op_seq::text, \
                     '{{\"phase\":\"Running\"}}'::jsonb, s.ord \
-             FROM seqs s\
+             FROM seqs s{audit_guard}\
          ) \
          SELECT 'op-' || s.op_seq::text, {SELECT_SANDBOX_COLS} FROM seqs s"
     );
@@ -949,6 +998,18 @@ pub(crate) async fn op_request_node_command(
                     fence_token,
                     error: None,
                 };
+                if let Some(sink) = external_audit {
+                    sink.emit_background(AuditEvent {
+                        event_id: String::new(),
+                        at_unix_ms: audit_now_ms,
+                        tenant: tenant.to_owned(),
+                        sandbox: sandbox_id.to_owned(),
+                        action: audit_action,
+                        actor: "control-plane".to_owned(),
+                        operation_id: Some(operation_id.clone()),
+                        details: json!({"phase": "Running"}),
+                    });
+                }
                 return Ok(OperationRef {
                     operation_id: operation_id.clone(),
                     sandbox: public_sandbox,
@@ -1013,6 +1074,7 @@ pub(crate) async fn op_apply_node_event_at(
     key: &SandboxKey,
     event: &NodeEvent,
     at_unix_ms: u64,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<SandboxRecord, ControlError> {
     if event.sandbox != key.sandbox.as_str() {
         return Err(ControlError::InvalidNodeState(
@@ -1034,10 +1096,14 @@ pub(crate) async fn op_apply_node_event_at(
     let checkpoint_json = event.checkpoint.as_ref().map(Json);
     let audit_at = u64_to_i64(at_unix_ms, "audit_event.at_unix_ms")?;
     let audit_details = json!({"phase": phase, "error": event.error});
+    let audit_guard = if external_audit.is_some() {
+        " WHERE FALSE"
+    } else {
+        ""
+    };
 
-    let cte_stmt = client
-        .prepare_cached(
-            "WITH prev_sb AS (\
+    let cte_sql = format!(
+        "WITH prev_sb AS (\
                  SELECT observed AS prev_observed \
                  FROM mabox_sandboxes \
                  WHERE tenant_id = $2 \
@@ -1106,7 +1172,7 @@ pub(crate) async fn op_apply_node_event_at(
                         $10, $2, $3, \
                         'operation.' || lower(u.op_kind) || '.transitioned', \
                         'control-plane', $1, $11, nextval('mabox_order_seq') \
-                 FROM updated_sb u \
+                 FROM updated_sb u{audit_guard} \
                  RETURNING event_id\
              ), ins_metering_audit AS (\
                  INSERT INTO mabox_audit_events (\
@@ -1134,12 +1200,12 @@ pub(crate) async fn op_apply_node_event_at(
                     u.lease_expires_at_unix_ms, u.lease_hard_deadline_unix_ms, \
                     u.lease_renewal_window_ms, u.revision, u.policy, \
                     u.last_activity_unix_ms, u.pending_assignment, \
-                    CASE WHEN u.tenant_id IS NULL THEN (1::bigint / (CASE WHEN u.tenant_id IS NULL THEN 0::bigint ELSE 1::bigint END)) ELSE nextval('mabox_revision_seq') END \
+                    CASE WHEN u.tenant_id IS NULL THEN (1::bigint / (CASE WHEN u.tenant_id IS NULL THEN 0::bigint ELSE 1::bigint END)) ELSE nextval('mabox_revision_seq') END, \
+                    u.op_kind, u.prev_observed \
              FROM updated_op o \
-             LEFT JOIN updated_sb u ON TRUE",
-        )
-        .await
-        .map_err(backend_err)?;
+             LEFT JOIN updated_sb u ON TRUE"
+    );
+    let cte_stmt = client.prepare_cached(&cte_sql).await.map_err(backend_err)?;
 
     match client
         .query_opt(
@@ -1162,6 +1228,38 @@ pub(crate) async fn op_apply_node_event_at(
     {
         Ok(Some(row)) => {
             let persisted = decode_sandbox(&row, 0)?;
+            if let Some(sink) = external_audit {
+                let op_kind: String = row.try_get(17).map_err(backend_err)?;
+                let prev_observed: String = row.try_get(18).map_err(backend_err)?;
+                sink.emit_background(AuditEvent {
+                    event_id: String::new(),
+                    at_unix_ms,
+                    tenant: persisted.tenant.clone(),
+                    sandbox: persisted.sandbox.clone(),
+                    action: format!("operation.{}.transitioned", op_kind.to_ascii_lowercase()),
+                    actor: "control-plane".to_owned(),
+                    operation_id: Some(event.operation_id.clone()),
+                    details: audit_details,
+                });
+                if prev_observed != observed_str {
+                    sink.emit_background(AuditEvent {
+                        event_id: String::new(),
+                        at_unix_ms,
+                        tenant: persisted.tenant.clone(),
+                        sandbox: persisted.sandbox.clone(),
+                        action: crate::METERING_STATE_TRANSITION_ACTION.to_owned(),
+                        actor: "control-plane".to_owned(),
+                        operation_id: Some(event.operation_id.clone()),
+                        details: json!({
+                            "observed": observed_str,
+                            "vcpu_count": persisted.spec.vcpu_count,
+                            "memory_mib": persisted.spec.memory_mib,
+                            "generation": persisted.runtime_generation,
+                            "fence_token": persisted.fence_token,
+                        }),
+                    });
+                }
+            }
             if event.observed == SandboxStateWire::Paused
                 && event.error.is_none()
                 && let Some(cp) = &event.checkpoint
@@ -1300,13 +1398,20 @@ pub(crate) async fn op_exec(
     expected_revision: u64,
     idempotency_key: &IdempotencyKey,
     request: &ExecRequest,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<ExecOperationRef, ControlError> {
     let tenant = key.tenant.as_str();
     let sandbox_id = key.sandbox.as_str();
-    let now_i64 = u64_to_i64(unix_now_ms(), "last_activity_unix_ms")?;
+    let now_ms = unix_now_ms();
+    let now_i64 = u64_to_i64(now_ms, "last_activity_unix_ms")?;
     let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
     let idem_key = idempotency_key.0.as_str();
     let audit_at = now_i64;
+    let audit_guard = if external_audit.is_some() {
+        " WHERE FALSE"
+    } else {
+        ""
+    };
 
     let sql = format!(
         "WITH updated_sb AS (\
@@ -1363,7 +1468,7 @@ pub(crate) async fn op_exec(
              SELECT 'audit-' || s.audit_seq::text, $7, $1, $2, \
                     'operation.exec.requested', 'control-plane', \
                     'op-' || s.op_seq::text, '{{\"phase\":\"Running\"}}'::jsonb, s.ord \
-             FROM seqs s\
+             FROM seqs s{audit_guard}\
          ) \
          SELECT 'op-' || s.op_seq::text, {SELECT_SANDBOX_COLS} FROM seqs s"
     );
@@ -1400,6 +1505,18 @@ pub(crate) async fn op_exec(
                     fence_token,
                     error: None,
                 };
+                if let Some(sink) = external_audit {
+                    sink.emit_background(AuditEvent {
+                        event_id: String::new(),
+                        at_unix_ms: now_ms,
+                        tenant: tenant.to_owned(),
+                        sandbox: sandbox_id.to_owned(),
+                        action: "operation.exec.requested".to_owned(),
+                        actor: "control-plane".to_owned(),
+                        operation_id: Some(operation_id.clone()),
+                        details: json!({"phase": "Running"}),
+                    });
+                }
                 return Ok(ExecOperationRef {
                     operation_id: operation_id.clone(),
                     sandbox: public_sandbox,
@@ -1490,6 +1607,7 @@ pub(crate) async fn op_apply_node_exec_result(
     client: &Client,
     key: &SandboxKey,
     result: &NodeExecResult,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<ExecRecord, ControlError> {
     if result.sandbox != key.sandbox.as_str() {
         return Err(ControlError::InvalidNodeState(
@@ -1515,12 +1633,17 @@ pub(crate) async fn op_apply_node_exec_result(
         OperationPhase::Succeeded
     };
     let phase_str = operation_phase_to_str(phase);
-    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_now_ms = unix_now_ms();
+    let audit_at = u64_to_i64(audit_now_ms, "audit_event.at_unix_ms")?;
     let audit_details = json!({"phase": phase, "error": result.error});
+    let audit_guard = if external_audit.is_some() {
+        " WHERE FALSE"
+    } else {
+        ""
+    };
 
-    let cte_stmt = client
-        .prepare_cached(
-            "WITH eligible AS MATERIALIZED (\
+    let cte_sql = format!(
+        "WITH eligible AS MATERIALIZED (\
                  SELECT o.operation_id \
                  FROM mabox_operations o \
                  WHERE o.operation_id = $1 \
@@ -1565,12 +1688,11 @@ pub(crate) async fn op_apply_node_exec_result(
                  SELECT 'audit-' || nextval('mabox_control_seq')::text, \
                         $12, $2, $3, 'operation.exec.transitioned', \
                         'control-plane', r.operation_id, $13, r.insert_order \
-                 FROM ins_res r\
+                 FROM ins_res r{audit_guard}\
              ) \
-             SELECT r.operation_id, nextval('mabox_revision_seq') FROM ins_res r",
-        )
-        .await
-        .map_err(backend_err)?;
+             SELECT r.operation_id, nextval('mabox_revision_seq') FROM ins_res r"
+    );
+    let cte_stmt = client.prepare_cached(&cte_sql).await.map_err(backend_err)?;
 
     if client
         .query_opt(
@@ -1595,6 +1717,18 @@ pub(crate) async fn op_apply_node_exec_result(
         .map_err(backend_err)?
         .is_some()
     {
+        if let Some(sink) = external_audit {
+            sink.emit_background(AuditEvent {
+                event_id: String::new(),
+                at_unix_ms: audit_now_ms,
+                tenant: tenant.to_owned(),
+                sandbox: sandbox_id.to_owned(),
+                action: "operation.exec.transitioned".to_owned(),
+                actor: "control-plane".to_owned(),
+                operation_id: Some(result.operation_id.clone()),
+                details: audit_details,
+            });
+        }
         return Ok(ExecRecord {
             operation_id: result.operation_id.clone(),
             request_id: result.request_id,
@@ -1653,6 +1787,7 @@ pub(crate) async fn op_apply_node_exec_result(
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn op_fork_from_checkpoint(
     client: &Client,
     source: &SandboxKey,
@@ -1661,6 +1796,7 @@ pub(crate) async fn op_fork_from_checkpoint(
     now_unix_ms: u64,
     policy_override: Option<&SandboxPolicy>,
     checkpoint_id: Option<&str>,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<OperationRef, ControlError> {
     if let Some(cp_id) = checkpoint_id {
         validate_checkpoint_id(cp_id)?;
@@ -1690,7 +1826,15 @@ pub(crate) async fn op_fork_from_checkpoint(
         Some(cp)
     };
 
-    let mut op_ref = op_fork(client, source, child, idempotency_key, now_unix_ms).await?;
+    let mut op_ref = op_fork(
+        client,
+        source,
+        child,
+        idempotency_key,
+        now_unix_ms,
+        external_audit,
+    )
+    .await?;
     if !op_ref.replayed {
         if let Some(cp) = resolved_cp.filter(|_| checkpoint_id.is_some()) {
             let stmt = client
@@ -1845,6 +1989,7 @@ pub(crate) async fn op_fork(
     child: &SandboxKey,
     idempotency_key: &IdempotencyKey,
     now_unix_ms: u64,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<OperationRef, ControlError> {
     let src_tenant = source.tenant.as_str();
     let src_sandbox = source.sandbox.as_str();
@@ -1852,7 +1997,13 @@ pub(crate) async fn op_fork(
     let child_name = child.sandbox.as_str();
     let idem_key = idempotency_key.0.as_str();
     let now_i64 = u64_to_i64(now_unix_ms, "last_activity_unix_ms")?;
-    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_now_ms = unix_now_ms();
+    let audit_at = u64_to_i64(audit_now_ms, "audit_event.at_unix_ms")?;
+    let audit_guard = if external_audit.is_some() {
+        " WHERE FALSE"
+    } else {
+        ""
+    };
 
     let sql = format!(
         "WITH src AS MATERIALIZED (\
@@ -1935,7 +2086,7 @@ pub(crate) async fn op_fork(
              SELECT 'audit-' || s.audit_seq::text, $7, $3, $4, \
                     'operation.fork.requested', 'control-plane', \
                     'op-' || s.op_seq::text, '{{\"phase\":\"Succeeded\"}}'::jsonb, s.ord \
-             FROM seqs s\
+             FROM seqs s{audit_guard}\
          ) \
          SELECT 'op-' || s.op_seq::text, \
                 b.tenant_id, b.sandbox_id, b.spec, b.desired, b.observed, b.runtime_generation, \
@@ -1977,6 +2128,18 @@ pub(crate) async fn op_fork(
                     fence_token: 0,
                     error: None,
                 };
+                if let Some(sink) = external_audit {
+                    sink.emit_background(AuditEvent {
+                        event_id: String::new(),
+                        at_unix_ms: audit_now_ms,
+                        tenant: child_tenant.to_owned(),
+                        sandbox: child_name.to_owned(),
+                        action: "operation.fork.requested".to_owned(),
+                        actor: "control-plane".to_owned(),
+                        operation_id: Some(operation_id.clone()),
+                        details: json!({"phase": "Succeeded"}),
+                    });
+                }
                 return Ok(OperationRef {
                     operation_id,
                     sandbox: public_sandbox,
@@ -2042,10 +2205,11 @@ pub(crate) async fn op_reconcile_node_restart_at(
     client: &Client,
     node: &NodeId,
     at_unix_ms: u64,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<u64, ControlError> {
     let empty = HashSet::new();
     Ok(
-        op_reconcile_node_restart_preserving_at(client, node, &empty, at_unix_ms)
+        op_reconcile_node_restart_preserving_at(client, node, &empty, at_unix_ms, external_audit)
             .await?
             .failed_sandboxes,
     )
@@ -2057,105 +2221,109 @@ pub(crate) async fn op_reconcile_node_restart_preserving_at(
     node: &NodeId,
     preserved_sandboxes: &HashSet<String>,
     at_unix_ms: u64,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<NodeRestartReconcileReport, ControlError> {
     let node_id = node.0.as_str();
     let err_msg = "node agent restarted before runtime reattach";
     let audit_at = u64_to_i64(at_unix_ms, "audit_event.at_unix_ms")?;
     let audit_details = json!({"phase": OperationPhase::Failed, "error": err_msg});
     let preserved_vec: Vec<String> = preserved_sandboxes.iter().cloned().collect();
-    let stmt = client
-        .prepare_cached(
-            "WITH preserved_sb AS MATERIALIZED (\
-                 SELECT tenant_id, sandbox_id, observed, runtime_generation, fence_token \
-                 FROM mabox_sandboxes \
-                 WHERE assigned_node = $1 \
-                   AND observed IN ('Running', 'Paused') \
-                   AND sandbox_id = ANY($5::text[]) \
-                 ORDER BY insert_order ASC\
-             ), ins_preserved_audits AS (\
-                 INSERT INTO mabox_audit_events (\
-                     event_id, at_unix_ms, tenant_id, sandbox_id, \
-                     action, actor, operation_id, details, insert_order\
-                 ) \
-                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
-                        $3, p.tenant_id, p.sandbox_id, \
-                        'node.reattached', \
-                        'control-plane', NULL, \
-                        jsonb_build_object(\
-                            'node_id', $1, \
-                            'observed', p.observed, \
-                            'generation', p.runtime_generation, \
-                            'fence_token', p.fence_token\
-                        ), \
-                        nextval('mabox_order_seq') \
-                 FROM preserved_sb p \
-                 RETURNING sandbox_id\
-             ), updated_sb AS (\
-                 UPDATE mabox_sandboxes \
-                 SET observed = 'Failed', \
-                     desired = 'Stopped', \
-                     assigned_node = NULL, \
-                     runtime_generation = runtime_generation + 1, \
-                     fence_token = fence_token + 1, \
-                     revision = revision + 1, \
-                     autopause_due_at_unix_ms = NULL \
-                 WHERE assigned_node = $1 \
-                   AND observed NOT IN ('Stopped', 'Failed') \
-                   AND NOT (observed IN ('Running', 'Paused') AND sandbox_id = ANY($5::text[])) \
-                 RETURNING tenant_id, sandbox_id, spec, runtime_generation, fence_token, insert_order\
-             ), ordered_sb AS MATERIALIZED (\
-                 SELECT tenant_id, sandbox_id, spec, runtime_generation, fence_token \
-                 FROM updated_sb \
-                 ORDER BY insert_order ASC\
-             ), updated_ops AS (\
-                 UPDATE mabox_operations o \
-                 SET phase = 'Failed', error = $2 \
-                 FROM updated_sb s \
-                 WHERE o.tenant_id = s.tenant_id \
-                   AND o.sandbox_id = s.sandbox_id \
-                   AND o.phase IN ('Pending', 'Running') \
-                 RETURNING o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.insert_order\
-             ), ordered_ops AS MATERIALIZED (\
-                 SELECT operation_id, kind, tenant_id, sandbox_id \
-                 FROM updated_ops \
-                 ORDER BY insert_order ASC\
-             ), ins_audits AS (\
-                 INSERT INTO mabox_audit_events (\
-                     event_id, at_unix_ms, tenant_id, sandbox_id, \
-                     action, actor, operation_id, details, insert_order\
-                 ) \
-                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
-                        $3, o.tenant_id, o.sandbox_id, \
-                        'operation.' || lower(o.kind) || '.transitioned', \
-                        'control-plane', o.operation_id, $4, nextval('mabox_order_seq') \
-                 FROM ordered_ops o \
-                 RETURNING event_id\
-             ), ins_metering_audits AS (\
-                 INSERT INTO mabox_audit_events (\
-                     event_id, at_unix_ms, tenant_id, sandbox_id, \
-                     action, actor, operation_id, details, insert_order\
-                 ) \
-                 SELECT 'audit-' || nextval('mabox_control_seq')::text, \
-                        $3, s.tenant_id, s.sandbox_id, \
-                        'metering.state_transition', \
-                        'control-plane', NULL, \
-                        jsonb_build_object(\
-                            'observed', 'Failed', \
-                            'vcpu_count', s.spec->'vcpu_count', \
-                            'memory_mib', s.spec->'memory_mib', \
-                            'generation', s.runtime_generation, \
-                            'fence_token', s.fence_token\
-                        ), \
-                        nextval('mabox_order_seq') \
-                 FROM ordered_sb s \
-                 CROSS JOIN (SELECT count(*) FROM ins_audits) AS _after_ops\
+    let audit_guard = if external_audit.is_some() {
+        " WHERE FALSE"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "WITH preserved_sb AS MATERIALIZED (\
+             SELECT tenant_id, sandbox_id, observed, runtime_generation, fence_token \
+             FROM mabox_sandboxes \
+             WHERE assigned_node = $1 \
+               AND observed IN ('Running', 'Paused') \
+               AND sandbox_id = ANY($5::text[]) \
+             ORDER BY insert_order ASC\
+         ), ins_preserved_audits AS (\
+             INSERT INTO mabox_audit_events (\
+                 event_id, at_unix_ms, tenant_id, sandbox_id, \
+                 action, actor, operation_id, details, insert_order\
              ) \
-             SELECT (SELECT count(*)::bigint FROM updated_sb), \
-                    COALESCE((SELECT array_agg(sandbox_id) FROM ins_preserved_audits), ARRAY[]::text[]), \
-                    nextval('mabox_revision_seq')",
-        )
-        .await
-        .map_err(backend_err)?;
+             SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                    $3, p.tenant_id, p.sandbox_id, \
+                    'node.reattached', \
+                    'control-plane', NULL, \
+                    jsonb_build_object(\
+                        'node_id', $1, \
+                        'observed', p.observed, \
+                        'generation', p.runtime_generation, \
+                        'fence_token', p.fence_token\
+                    ), \
+                    nextval('mabox_order_seq') \
+             FROM preserved_sb p{audit_guard} \
+             RETURNING sandbox_id\
+         ), updated_sb AS (\
+             UPDATE mabox_sandboxes \
+             SET observed = 'Failed', \
+                 desired = 'Stopped', \
+                 assigned_node = NULL, \
+                 runtime_generation = runtime_generation + 1, \
+                 fence_token = fence_token + 1, \
+                 revision = revision + 1, \
+                 autopause_due_at_unix_ms = NULL \
+             WHERE assigned_node = $1 \
+               AND observed NOT IN ('Stopped', 'Failed') \
+               AND NOT (observed IN ('Running', 'Paused') AND sandbox_id = ANY($5::text[])) \
+             RETURNING tenant_id, sandbox_id, spec, runtime_generation, fence_token, insert_order\
+         ), ordered_sb AS MATERIALIZED (\
+             SELECT tenant_id, sandbox_id, spec, runtime_generation, fence_token \
+             FROM updated_sb \
+             ORDER BY insert_order ASC\
+         ), updated_ops AS (\
+             UPDATE mabox_operations o \
+             SET phase = 'Failed', error = $2 \
+             FROM updated_sb s \
+             WHERE o.tenant_id = s.tenant_id \
+               AND o.sandbox_id = s.sandbox_id \
+               AND o.phase IN ('Pending', 'Running') \
+             RETURNING o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.insert_order\
+         ), ordered_ops AS MATERIALIZED (\
+             SELECT operation_id, kind, tenant_id, sandbox_id \
+             FROM updated_ops \
+             ORDER BY insert_order ASC\
+         ), ins_audits AS (\
+             INSERT INTO mabox_audit_events (\
+                 event_id, at_unix_ms, tenant_id, sandbox_id, \
+                 action, actor, operation_id, details, insert_order\
+             ) \
+             SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                    $3, o.tenant_id, o.sandbox_id, \
+                    'operation.' || lower(o.kind) || '.transitioned', \
+                    'control-plane', o.operation_id, $4, nextval('mabox_order_seq') \
+             FROM ordered_ops o{audit_guard} \
+             RETURNING event_id\
+         ), ins_metering_audits AS (\
+             INSERT INTO mabox_audit_events (\
+                 event_id, at_unix_ms, tenant_id, sandbox_id, \
+                 action, actor, operation_id, details, insert_order\
+             ) \
+             SELECT 'audit-' || nextval('mabox_control_seq')::text, \
+                    $3, s.tenant_id, s.sandbox_id, \
+                    'metering.state_transition', \
+                    'control-plane', NULL, \
+                    jsonb_build_object(\
+                        'observed', 'Failed', \
+                        'vcpu_count', s.spec->'vcpu_count', \
+                        'memory_mib', s.spec->'memory_mib', \
+                        'generation', s.runtime_generation, \
+                        'fence_token', s.fence_token\
+                    ), \
+                    nextval('mabox_order_seq') \
+             FROM ordered_sb s \
+             CROSS JOIN (SELECT count(*) FROM ins_audits) AS _after_ops{audit_guard}\
+         ) \
+         SELECT (SELECT count(*)::bigint FROM updated_sb), \
+                COALESCE((SELECT array_agg(sandbox_id) FROM preserved_sb), ARRAY[]::text[]), \
+                nextval('mabox_revision_seq')"
+    );
+    let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
     let row = client
         .query_one(
             &stmt,
@@ -2173,6 +2341,24 @@ pub(crate) async fn op_reconcile_node_restart_preserving_at(
     let preserved: Vec<String> = row.try_get(1).map_err(backend_err)?;
     let failed_sandboxes = u64::try_from(affected)
         .map_err(|_| ControlError::Store(StoreError::Backend("negative reconcile count".into())))?;
+    if (failed_sandboxes > 0 || !preserved.is_empty())
+        && let Some(sink) = external_audit
+    {
+        sink.emit_background(AuditEvent {
+            event_id: String::new(),
+            at_unix_ms,
+            tenant: "_system".to_owned(),
+            sandbox: node_id.to_owned(),
+            action: "node.restart_reconciled".to_owned(),
+            actor: node_id.to_owned(),
+            operation_id: None,
+            details: json!({
+                "node_id": node_id,
+                "failed_closed_count": failed_sandboxes,
+                "preserved_count": preserved.len(),
+            }),
+        });
+    }
     Ok(NodeRestartReconcileReport {
         failed_sandboxes,
         preserved_sandboxes: preserved,
@@ -2185,11 +2371,22 @@ pub(crate) async fn op_reconcile_node_reattach_at(
     node: &NodeId,
     reattached: &[crate::ReattachedSandbox],
     at_unix_ms: u64,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<crate::ReattachReconciliationReport, ControlError> {
     let node_id = node.0.as_str();
     let err_msg = "node restarted without verified shim reattach";
     let audit_at = u64_to_i64(at_unix_ms, "audit_event.at_unix_ms")?;
     let audit_details = json!({"phase": OperationPhase::Failed, "error": err_msg});
+    let audit_guard = if external_audit.is_some() {
+        " WHERE FALSE"
+    } else {
+        ""
+    };
+    let audit_and_guard = if external_audit.is_some() {
+        " AND FALSE"
+    } else {
+        ""
+    };
     let verified_rows: Vec<serde_json::Value> = reattached
         .iter()
         .filter(|r| {
@@ -2209,9 +2406,8 @@ pub(crate) async fn op_reconcile_node_reattach_at(
         .collect();
     let verified_json = serde_json::Value::Array(verified_rows);
 
-    let stmt = client
-        .prepare_cached(
-            "WITH verified AS MATERIALIZED (\
+    let sql = format!(
+        "WITH verified AS MATERIALIZED (\
                  SELECT tenant_id, sandbox_id, generation, fence_token \
                  FROM jsonb_to_recordset($5) AS x(tenant_id text, sandbox_id text, generation bigint, fence_token bigint)\
              ), preserved AS MATERIALIZED (\
@@ -2265,7 +2461,7 @@ pub(crate) async fn op_reconcile_node_reattach_at(
                         $3, o.tenant_id, o.sandbox_id, \
                         'operation.' || lower(o.kind) || '.transitioned', \
                         'control-plane', o.operation_id, $4, nextval('mabox_order_seq') \
-                 FROM ordered_ops o \
+                 FROM ordered_ops o{audit_guard} \
                  RETURNING event_id\
              ), ins_metering_audits AS (\
                  INSERT INTO mabox_audit_events (\
@@ -2285,7 +2481,7 @@ pub(crate) async fn op_reconcile_node_reattach_at(
                         ), \
                         nextval('mabox_order_seq') \
                  FROM ordered_sb s \
-                 CROSS JOIN (SELECT count(*) FROM ins_audits) AS _after_ops\
+                 CROSS JOIN (SELECT count(*) FROM ins_audits) AS _after_ops{audit_guard} \
                  RETURNING event_id\
              ), counts AS (\
                  SELECT (SELECT count(*)::bigint FROM preserved) AS p_cnt, \
@@ -2301,12 +2497,11 @@ pub(crate) async fn op_reconcile_node_reattach_at(
                         nextval('mabox_order_seq') \
                  FROM counts c \
                  CROSS JOIN (SELECT count(*) FROM ins_metering_audits) AS _after_m \
-                 WHERE c.p_cnt > 0 OR c.f_cnt > 0\
+                 WHERE (c.p_cnt > 0 OR c.f_cnt > 0){audit_and_guard}\
              ) \
-             SELECT c.p_cnt, c.f_cnt, nextval('mabox_revision_seq') FROM counts c",
-        )
-        .await
-        .map_err(backend_err)?;
+             SELECT c.p_cnt, c.f_cnt, nextval('mabox_revision_seq') FROM counts c"
+    );
+    let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
     let row = client
         .query_one(
             &stmt,
@@ -2326,6 +2521,24 @@ pub(crate) async fn op_reconcile_node_reattach_at(
         u64::try_from(row.try_get::<_, i64>(1).map_err(backend_err)?).map_err(|_| {
             ControlError::Store(StoreError::Backend("negative failed_closed count".into()))
         })?;
+    if (preserved > 0 || failed_closed > 0)
+        && let Some(sink) = external_audit
+    {
+        sink.emit_background(AuditEvent {
+            event_id: String::new(),
+            at_unix_ms,
+            tenant: "_system".to_owned(),
+            sandbox: node_id.to_owned(),
+            action: "node.reattach_reconciled".to_owned(),
+            actor: node_id.to_owned(),
+            operation_id: None,
+            details: json!({
+                "node_id": node_id,
+                "preserved_count": preserved,
+                "failed_closed_count": failed_closed,
+            }),
+        });
+    }
     Ok(crate::ReattachReconciliationReport {
         preserved_count: preserved,
         failed_closed_count: failed_closed,
@@ -2338,12 +2551,19 @@ pub(crate) async fn op_expire_unassigned_sandbox(
     key: &SandboxKey,
     expected_revision: u64,
     idempotency_key: &IdempotencyKey,
+    external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<Option<OperationRef>, ControlError> {
     let tenant = key.tenant.as_str();
     let sandbox_id = key.sandbox.as_str();
     let expected_i64 = u64_to_i64(expected_revision, "expected_revision")?;
     let idem_key = idempotency_key.0.as_str();
-    let audit_at = u64_to_i64(unix_now_ms(), "audit_event.at_unix_ms")?;
+    let audit_now_ms = unix_now_ms();
+    let audit_at = u64_to_i64(audit_now_ms, "audit_event.at_unix_ms")?;
+    let audit_guard = if external_audit.is_some() {
+        " WHERE FALSE"
+    } else {
+        ""
+    };
 
     let sql = format!(
         "WITH updated_sb AS (\
@@ -2399,7 +2619,7 @@ pub(crate) async fn op_expire_unassigned_sandbox(
              SELECT 'audit-' || s.audit_seq::text, $5, $1, $2, \
                     'operation.destroy.requested', 'control-plane', \
                     'op-' || s.op_seq::text, '{{\"phase\":\"Succeeded\"}}'::jsonb, s.ord \
-             FROM seqs s\
+             FROM seqs s{audit_guard}\
          ) \
          SELECT 'op-' || s.op_seq::text, {SELECT_SANDBOX_COLS} FROM seqs s"
     );
@@ -2426,6 +2646,18 @@ pub(crate) async fn op_expire_unassigned_sandbox(
                 fence_token,
                 error: None,
             };
+            if let Some(sink) = external_audit {
+                sink.emit_background(AuditEvent {
+                    event_id: String::new(),
+                    at_unix_ms: audit_now_ms,
+                    tenant: tenant.to_owned(),
+                    sandbox: sandbox_id.to_owned(),
+                    action: "operation.destroy.requested".to_owned(),
+                    actor: "control-plane".to_owned(),
+                    operation_id: Some(operation_id.clone()),
+                    details: json!({"phase": "Succeeded"}),
+                });
+            }
             Ok(Some(OperationRef {
                 operation_id,
                 sandbox: public_sandbox,

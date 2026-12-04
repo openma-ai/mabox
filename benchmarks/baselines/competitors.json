@@ -1,0 +1,224 @@
+{
+  "schema_version": "1.0",
+  "last_verified_utc": "2026-12-04T11:08:00Z",
+  "notes": "Verified competitor & public benchmark catalog. Keep dated and source-linked; update here instead of re-searching ad hoc. Hosted provider latencies include public API/TLS gateway RTT (~50-150ms).",
+  "benchmarks_reference": {
+    "computesdk": {
+      "category": "ai_agent_sandbox_leaderboard",
+      "name": "ComputeSDK Open Benchmarks",
+      "repo": "https://github.com/computesdk/benchmarks",
+      "site": "https://www.computesdk.com/benchmarks/sandboxes",
+      "suites": [
+        "tti.bench.ts (Sequential / Burst 10-100 concurrent, create -> first node -v)",
+        "dax.bench.ts (7-phase OpenCode dev loop: pkgs+Node, Bun, shallow clone, bun install, typecheck)",
+        "sandbox-pause-resume.bench.ts, sandbox-snapshot.bench.ts, cpu.bench.ts (small/medium/large/xlarge), sandbox-fs-io.bench.ts (SQLite WAL/fsync/large)"
+      ],
+      "scoring_formula": "Trim top/bottom 5% outliers; 10s ceiling; (0.60 * p50_score + 0.25 * p95_score + 0.15 * p99_score) * success_rate"
+    },
+    "hpc_sandbox_benchmarks": {
+      "category": "ai_agent_sandbox_leaderboard",
+      "name": "StarSling HPC Sandbox Benchmarks",
+      "repo": "https://github.com/starslingdev/hpc-sandbox-benchmarks",
+      "leaderboard": "https://github.com/starslingdev/hpc-sandbox-benchmarks/blob/main/LEADERBOARD.md",
+      "target_spec": "4 vCPU / 8 GiB RAM / 40 GB disk across 15+ cloud sandboxes (E2B, Modal gVisor & VM, Daytona container & FC, Namespace, Blaxel, Vercel, Microsandbox, DigitalOcean, CreateOS)",
+      "suites": [
+        "Real-world coding agent loops: Better-Auth, Mastra, OpenClaw (git clone -> cold install -> build -> lint -> typecheck -> test)",
+        "Hardware & network: fio 4K/1M + Hardlink throughput, STREAM memory bandwidth, iperf3, github/npm/pypi/crates/ghcr DNS & HTTPS latency"
+      ]
+    },
+    "agent_sandbox_lifecycle_audit": {
+      "category": "ai_agent_sandbox_audit",
+      "name": "FrigaZzz Agent Sandbox Benchmark & Community Multi-Provider Suites",
+      "repos": [
+        "https://github.com/FrigaZzz/agent-sandbox-benchmark",
+        "https://github.com/daytonaio/ai-sandbox-benchmark",
+        "https://github.com/nibzard/ai-sandbox-benchmark-2"
+      ],
+      "focus": "Cold create vs memory pause/resume p50/p95/p99, true in-memory process state preservation, multi-turn tool-call overhead, normalized cost per vCPU-sec"
+    },
+    "runs_on_ci_runners": {
+      "category": "ci_runner_leaderboard",
+      "name": "RunsOn & cirunners.org GitHub Actions Runner Benchmarks",
+      "repo": "https://github.com/runs-on-demo/benchmark-public",
+      "sites": [
+        "https://runs-on.com/benchmarks/",
+        "https://cirunners.org/"
+      ],
+      "competitors": "GitHub-Hosted, Blacksmith, Namespace, WarpBuild, Depot, Ubicloud, RunsOn",
+      "suites": [
+        "Rust cold build (aome510/spotify-player): apt + cargo fmt + cargo test + double cargo clippy",
+        "TypeScript cold build (anomalyco/opencode): bun install + turbo typecheck",
+        "Docker build (PostHog Dockerfile via docker buildx)",
+        "bin/hw-bench.py (PassMark single/multi-core, IOPS) + 4 GiB build cache save/restore"
+      ]
+    },
+    "rl_fork_and_rollout_infra": {
+      "category": "agentic_rl_sandbox_infra",
+      "name": "Public Agentic RL Sandbox & Rollout Infrastructure Benchmarks",
+      "primary_repos": [
+        "https://github.com/WukLab/ForkRL (BunshinRL, arXiv:2611.10453 — GRPO whole-workspace 1->N fork & CoW shared memory vs Docker/CRIU)",
+        "https://github.com/tanksys/ATSuite (LLM-free DAG trajectory replay across E2B/AWS/Aliyun/GCP stateful execution backends)",
+        "https://github.com/bytedance/SandboxFusion (high-QPS parallel RL reward/code-verification server over HumanEval/MBPP/FullStackBench)",
+        "https://github.com/PrimeIntellect-ai/verifiers & https://github.com/NVIDIA-NeMo/Gym (high-concurrency RL environment provisioning & tail latency)"
+      ],
+      "additional_2026_systems_reference": [
+        "NVlabs TimeTravelContainer (TTC): rootless live container CoW fork",
+        "DeepSeek Elastic Compute (DSec): 380k+ concurrent sandboxes / 5k+ creates/s",
+        "AWS labsweep (EC2 metal Firecracker RLVR latency-density curve) & LumiOpen/firecracker-rl-sandbox",
+        "Alibaba ROCK (alibaba/ROCK), Meta/HF OpenEnv (openenv/OpenEnv), SWE-agent/SWE-ReX, CUA-Sandbox"
+      ]
+    }
+  },
+  "competitors": {
+    "e2b": {
+      "display_name": "E2B",
+      "category": "ai_agent_sandbox",
+      "isolation": "Firecracker microVM",
+      "host_hardware_class": "High-core-count AMD EPYC bare-metal hosts (64-192 vCPU class) sliced into 1-8+ vCPU microVMs",
+      "pricing_usd": {
+        "sandbox_2c_2g_per_hr": 0.133,
+        "sandbox_4c_8g_per_hr": 0.331,
+        "notes": "Usage-only compute estimate (excludes Pro $150/mo base fee)."
+      },
+      "latency_ms": {
+        "cold_create_range": [442, 717],
+        "cold_create_display": "442-717 ms",
+        "resume_p50": 662,
+        "resume_display": "~662 ms"
+      },
+      "sources": [
+        "https://e2b.dev/pricing",
+        "https://e2b.dev/docs"
+      ],
+      "verified_date": "2026-12-03"
+    },
+    "modal": {
+      "display_name": "Modal Sandbox",
+      "category": "ai_agent_sandbox",
+      "isolation": "gVisor container",
+      "host_hardware_class": "Multi-tenant cloud server fleet (high-core server CPUs)",
+      "pricing_usd": {
+        "sandbox_2c_2g_per_hr": 0.190,
+        "sandbox_4c_8g_per_hr": 0.476,
+        "notes": "Includes Modal Sandbox 3x compute pricing multiplier over standard functions."
+      },
+      "latency_ms": {
+        "cold_create_p50": 2437,
+        "cold_create_display": "2,437 ms",
+        "resume_p50": 2347,
+        "resume_display": "~2,347 ms (snapshot restart)"
+      },
+      "sources": [
+        "https://modal.com/pricing"
+      ],
+      "verified_date": "2026-12-03"
+    },
+    "fly_sprites": {
+      "display_name": "Fly.io Sprites",
+      "category": "ai_agent_sandbox",
+      "isolation": "Firecracker microVM",
+      "host_hardware_class": "Dedicated AMD EPYC bare-metal hosts across edge PoPs",
+      "pricing_usd": {
+        "sandbox_2c_2g_per_hr": 0.121,
+        "sandbox_4c_8g_per_hr": null,
+        "notes": "Active microVM billing; scales down when idle."
+      },
+      "latency_ms": {
+        "cold_create_range": [1000, 2000],
+        "cold_create_display": "1.0-2.0 s",
+        "resume_range": [100, 500],
+        "resume_display": "100-500 ms"
+      },
+      "sources": [
+        "https://fly.io/docs/machines/"
+      ],
+      "verified_date": "2026-12-03"
+    },
+    "daytona": {
+      "display_name": "Daytona",
+      "category": "ai_agent_sandbox",
+      "isolation": "Container / Kata",
+      "host_hardware_class": "Server-class multi-tenant compute hosts",
+      "pricing_usd": {
+        "sandbox_2c_2g_per_hr": 0.105,
+        "sandbox_4c_8g_per_hr": null,
+        "notes": "Estimated 2C/2G active hourly equivalent."
+      },
+      "latency_ms": {
+        "cold_create_range": [663, 742],
+        "cold_create_display": "663-742 ms",
+        "resume_p50": 1254,
+        "resume_display": "~1,254 ms"
+      },
+      "sources": [
+        "https://www.daytona.io/"
+      ],
+      "verified_date": "2026-12-03"
+    },
+    "blaxel": {
+      "display_name": "Blaxel",
+      "category": "ai_agent_sandbox",
+      "isolation": "microVM",
+      "host_hardware_class": "Cloud / bare-metal server hosts",
+      "pricing_usd": {
+        "sandbox_2c_2g_per_hr": 0.083,
+        "sandbox_4c_8g_per_hr": null,
+        "notes": "2 GiB tier ($0.166/hr at default 4 GiB tier)."
+      },
+      "latency_ms": {
+        "cold_create_p50": 2800,
+        "cold_create_display": "~2,800 ms",
+        "resume_p50": null,
+        "resume_display": "N/A"
+      },
+      "sources": [
+        "https://blaxel.ai/"
+      ],
+      "verified_date": "2026-12-03"
+    },
+    "namespace": {
+      "display_name": "Namespace",
+      "category": "ci_and_devbox",
+      "isolation": "Ephemeral microVM / KVM",
+      "host_hardware_class": "Custom-colocated high-frequency AMD EPYC bare-metal hosts (NOT 8/16-core desktop Ryzen; slices up to 64x256 and 32x512 per VM) + AmpereOne ARM64 + Apple Silicon",
+      "pricing_usd": {
+        "sandbox_2c_2g_per_hr": null,
+        "sandbox_4c_8g_per_hr": 0.48,
+        "notes": "4x16 tier ~$0.48-0.72/hr depending on plan/commitment; 1:2 vCPU:GB unit billing."
+      },
+      "latency_ms": {
+        "cold_create_range": null,
+        "cold_create_display": "CI runner startup (1-3 s)",
+        "resume_p50": null,
+        "resume_display": "N/A"
+      },
+      "sources": [
+        "https://namespace.so/blog/so-you-want-to-build-your-own-datacenter",
+        "https://namespace.so/docs/reference/platform/shapes"
+      ],
+      "verified_date": "2026-12-04"
+    },
+    "blacksmith": {
+      "display_name": "Blacksmith",
+      "category": "ci_runner",
+      "isolation": "Firecracker microVM",
+      "host_hardware_class": "Colocated bare-metal high-clock desktop/gaming CPUs (e.g., AMD Ryzen 16-core class) + local NVMe; offers 2-32 vCPU runner slices",
+      "pricing_usd": {
+        "sandbox_2c_2g_per_hr": null,
+        "sandbox_4c_8g_per_hr": null,
+        "notes": "Per-minute GitHub Actions runner pricing (~50% of GitHub Hosted)."
+      },
+      "latency_ms": {
+        "cold_create_range": [1000, 3000],
+        "cold_create_display": "<3 s Firecracker runner spinup",
+        "resume_p50": null,
+        "resume_display": "N/A"
+      },
+      "sources": [
+        "https://www.blacksmith.sh/",
+        "https://www.ycombinator.com/companies/blacksmith"
+      ],
+      "verified_date": "2026-12-04"
+    }
+  }
+}

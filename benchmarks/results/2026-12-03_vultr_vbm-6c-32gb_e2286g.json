@@ -1,0 +1,387 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-03_vultr_vbm-6c-32gb_e2286g",
+  "timestamp_utc": "2026-12-04T03:12:14Z",
+  "profile": "exploratory",
+  "notes": "Pure Vultr Chicago vbm-6c-32gb L0 bare-metal run (pre-PR#30 binary for cross-node GCS matrix). Honestly tagged exploratory because PostgreSQL normalized, mTLS/auth, TAP+nftables, 85% guardrail, and separate multi-host VPC control plane were not enabled in this run.",
+  "git": {
+    "commit": "ba6748c8",
+    "branch": "main",
+    "before_commit": null,
+    "pr_url": null
+  },
+  "environment": {
+    "provider": "vultr",
+    "region": "ord",
+    "instance_type": "vbm-6c-32gb",
+    "virtualization": "l0_bare_metal",
+    "cpu_model": "Intel(R) Xeon(R) E-2286G CPU @ 4.00GHz",
+    "vcpus": 12,
+    "memory_gib": 32,
+    "local_nvme": "2x 960 GB NVMe",
+    "kernel": null,
+    "firecracker_version": null,
+    "object_store_provider": "gcs",
+    "object_store_bucket": "mabox-bm-gcs-bench-1796354968",
+    "control_plane_topology": "single-host loopback control-server + real GCS us-central1 (1.6ms RTT)"
+  },
+  "production_checks": {
+    "postgres_normalized": false,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": false,
+    "real_remote_object_store": true,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "pricing_model": "on_demand_hourly",
+    "host_hourly_usd": 0.275,
+    "active_2c_2g_slots_100pct": 6,
+    "unit_cost_2c_2g_100pct_usd_hr": 0.0458,
+    "unit_cost_2c_2g_70pct_usd_hr": 0.0655,
+    "notes": "Pure Vultr vbm-6c-32gb compute hourly ledger ($0.275/hr / 6 slots)."
+  },
+  "suites": {
+    "lifecycle": {
+      "first_4g_import_ms": 13730.34,
+      "restart_cache_hit_boot_ms": 175.55,
+      "warm_cas_cold_boot": {
+        "n": 5,
+        "samples_ms": [
+          167.48,
+          166.1,
+          167.36,
+          181.4,
+          179.24
+        ],
+        "min_ms": 166.1,
+        "p50_ms": 167.48,
+        "mean_ms": 172.32,
+        "p95_ms": 180.97,
+        "p99_ms": 181.31,
+        "max_ms": 181.4
+      },
+      "standby_pause_first_ms": 10094.92,
+      "standby_pause_inc": {
+        "n": 4,
+        "samples_ms": [
+          228.49,
+          219.09,
+          215.11,
+          214.63
+        ],
+        "min_ms": 214.63,
+        "p50_ms": 217.1,
+        "mean_ms": 219.33,
+        "p95_ms": 227.08,
+        "p99_ms": 228.21,
+        "max_ms": 228.49
+      },
+      "standby_resume": {
+        "n": 5,
+        "samples_ms": [
+          4.27,
+          3.23,
+          3.31,
+          3.12,
+          3.11
+        ],
+        "min_ms": 3.11,
+        "p50_ms": 3.23,
+        "mean_ms": 3.41,
+        "p95_ms": 4.08,
+        "p99_ms": 4.23,
+        "max_ms": 4.27
+      },
+      "hibernate_pause_first_ms": 10076.67,
+      "hibernate_pause_inc": {
+        "n": 4,
+        "samples_ms": [
+          2995.09,
+          3076.35,
+          3074.74,
+          3075.33
+        ],
+        "min_ms": 2995.09,
+        "p50_ms": 3075.03,
+        "mean_ms": 3055.38,
+        "p95_ms": 3076.2,
+        "p99_ms": 3076.32,
+        "max_ms": 3076.35
+      },
+      "hibernate_resume_c1_map_private_ms": 17.01,
+      "hibernate_resume_c2_5_uffd": {
+        "n": 4,
+        "samples_ms": [
+          27.48,
+          30.79,
+          31.44,
+          35.29
+        ],
+        "min_ms": 27.48,
+        "p50_ms": 31.12,
+        "mean_ms": 31.25,
+        "p95_ms": 34.71,
+        "p99_ms": 35.17,
+        "max_ms": 35.29
+      },
+      "hibernate_resume_all": {
+        "n": 5,
+        "samples_ms": [
+          17.01,
+          27.48,
+          30.79,
+          31.44,
+          35.29
+        ],
+        "min_ms": 17.01,
+        "p50_ms": 30.79,
+        "mean_ms": 28.4,
+        "p95_ms": 34.52,
+        "p99_ms": 35.14,
+        "max_ms": 35.29
+      },
+      "golden_template_commit_ms": 10064.95,
+      "golden_snapshot_fork": {
+        "n": 5,
+        "samples_ms": [
+          19.3,
+          18.63,
+          17.27,
+          16.88,
+          17.91
+        ],
+        "min_ms": 16.88,
+        "p50_ms": 17.91,
+        "mean_ms": 18.0,
+        "p95_ms": 19.17,
+        "p99_ms": 19.27,
+        "max_ms": 19.3
+      }
+    },
+    "exec_rtt": {
+      "sh_echo_ok": {
+        "n": 50,
+        "samples_ms": [
+          4.71,
+          0.83,
+          1.01,
+          0.79,
+          0.96,
+          1.32,
+          1.04,
+          0.96,
+          0.89,
+          0.86,
+          1.04,
+          1.17,
+          1.05,
+          1.01,
+          1.0,
+          0.7,
+          1.1,
+          1.04,
+          0.81,
+          0.92,
+          0.82,
+          0.79,
+          0.92,
+          0.8,
+          0.74,
+          0.73,
+          0.83,
+          0.79,
+          0.78,
+          0.85,
+          0.87,
+          0.81,
+          0.7,
+          0.71,
+          0.76,
+          0.81,
+          0.73,
+          0.85,
+          1.01,
+          0.73,
+          0.83,
+          0.81,
+          0.83,
+          0.82,
+          0.72,
+          0.83,
+          0.78,
+          0.69,
+          0.77,
+          0.8
+        ],
+        "min_ms": 0.69,
+        "p50_ms": 0.83,
+        "mean_ms": 0.94,
+        "p95_ms": 1.14,
+        "p99_ms": 3.05,
+        "max_ms": 4.71
+      },
+      "node_eval": {
+        "n": 20,
+        "samples_ms": [
+          400.89,
+          50.9,
+          23.78,
+          25.18,
+          24.14,
+          34.22,
+          29.76,
+          30.21,
+          32.29,
+          31.37,
+          31.88,
+          25.87,
+          22.84,
+          29.62,
+          23.78,
+          27.39,
+          26.58,
+          23.8,
+          23.91,
+          23.79
+        ],
+        "min_ms": 22.84,
+        "p50_ms": 26.98,
+        "mean_ms": 47.11,
+        "p95_ms": 68.4,
+        "p99_ms": 334.39,
+        "max_ms": 400.89
+      }
+    },
+    "rl_fanout": {
+      "parent_pause_commit_ms": 10382.69,
+      "fork_latency": {
+        "n": 16,
+        "samples_ms": [
+          18.46,
+          18.57,
+          18.18,
+          19.2,
+          17.55,
+          17.96,
+          17.91,
+          18.07,
+          19.16,
+          19.12,
+          18.97,
+          19.21,
+          18.86,
+          19.04,
+          19.05,
+          18.72
+        ],
+        "min_ms": 17.55,
+        "p50_ms": 18.79,
+        "mean_ms": 18.63,
+        "p95_ms": 19.2,
+        "p99_ms": 19.21,
+        "max_ms": 19.21
+      },
+      "fanout_wall_s": 0.298,
+      "forks_per_sec": 53.68,
+      "rollout_wall_s": 0.5,
+      "ram_preserved": "16/16",
+      "strict_isolation": "16/16",
+      "rss_post_fork_mib": 529.98,
+      "pss_post_fork_mib": 74.78,
+      "rss_post_rollout_mib": 878.84,
+      "pss_post_rollout_mib": 203.68,
+      "overcommit_pss_post_fork": 438.2,
+      "overcommit_pss_post_rollout": 160.9
+    },
+    "remote_restore": {
+      "pre_pr30_gcs_matrix": {
+        "topology": {
+          "control_plane": "mabox-control-server (HTTP + long-poll)",
+          "workers": "Vultr Chicago Bare Metal (Xeon E-2286G L0 KVM)",
+          "object_store": "REAL Google Cloud Storage gs://mabox-bm-gcs-bench-1796354968 (us-central1, TCP RTT 1.6 ms)"
+        },
+        "pause_upload_gcs_full_s": 10.906,
+        "mode_a_uffd_lazy_prefetch2": {
+          "purged_local_items": 1,
+          "restore_api_ms": 5589.8,
+          "first_shell_exec_ms": 492.47,
+          "e2e_restore_plus_shell_ms": 6083.01,
+          "scan_64mib_live_ram_exec_ms": 6027.76,
+          "e2e_restore_plus_64mib_scan_ms": 12111.82,
+          "second_64mib_scan_exec_ms": 24.56,
+          "worker_breakdown": {
+            "restore_storage_ms": 408.29,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 0.23,
+            "firecracker_restore_ms": 113.5,
+            "guest_exec_ms": 17.81,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "208",
+              "remote_bytes_fetched": "15667335",
+              "cache_hits": "2686",
+              "zero_chunk_hits": "3",
+              "prefetch_chunks_loaded": "301"
+            }
+          }
+        },
+        "mode_b_uffd_lazy_prefetch16": {
+          "purged_local_items": 1,
+          "restore_api_ms": 2957.7,
+          "first_shell_exec_ms": 266.01,
+          "e2e_restore_plus_shell_ms": 3225.89,
+          "scan_64mib_live_ram_exec_ms": 1457.26,
+          "e2e_restore_plus_64mib_scan_ms": 4684.98,
+          "second_64mib_scan_exec_ms": 32.3,
+          "worker_breakdown": {
+            "restore_storage_ms": 26.71,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 0.25,
+            "firecracker_restore_ms": 226.17,
+            "guest_exec_ms": 25.6,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "57",
+              "remote_bytes_fetched": "17307514",
+              "cache_hits": "2835",
+              "zero_chunk_hits": "71",
+              "prefetch_chunks_loaded": "493"
+            }
+          }
+        },
+        "mode_c_full_zstd_blob_map_private": {
+          "purged_local_items": 1,
+          "restore_api_ms": 12150.28,
+          "first_shell_exec_ms": 13.32,
+          "e2e_restore_plus_shell_ms": 12166.0,
+          "scan_64mib_live_ram_exec_ms": 34.77,
+          "e2e_restore_plus_64mib_scan_ms": 12203.13,
+          "second_64mib_scan_exec_ms": 25.16,
+          "worker_breakdown": {
+            "restore_storage_ms": 12132.88,
+            "backend": "file_map_private",
+            "restore_memory_ms": 0.08,
+            "firecracker_restore_ms": 3.69,
+            "guest_exec_ms": 16.72
+          }
+        },
+        "mode_d_same_node_affinity_hit": {
+          "restore_api_ms": 55.27,
+          "first_shell_exec_ms": 10.94,
+          "e2e_restore_plus_shell_ms": 67.3,
+          "scan_64mib_live_ram_exec_ms": 34.43,
+          "e2e_restore_plus_64mib_scan_ms": 102.92,
+          "worker_breakdown": {
+            "restore_storage_ms": 27.03,
+            "backend": "file_map_private",
+            "restore_memory_ms": 0.07,
+            "firecracker_restore_ms": 4.26,
+            "guest_exec_ms": 25.66
+          }
+        }
+      }
+    }
+  }
+}

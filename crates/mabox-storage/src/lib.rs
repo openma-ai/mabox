@@ -2055,9 +2055,8 @@ impl<S: ObjectStore> ObjectStore for CompressedObjectStore<S> {
                     let mut decoder = zstd::stream::read::Decoder::new(input)
                         .map_err(|error| StorageError::Backend(error.to_string()))?;
                     let mut output = File::create(&temporary).map_err(StorageError::Io)?;
-                    io::copy(&mut decoder, &mut output).map_err(StorageError::Io)?;
+                    let bytes = copy_sparse(&mut decoder, &mut output).map_err(StorageError::Io)?;
                     output.sync_all().map_err(StorageError::Io)?;
-                    let bytes = output.metadata().map_err(StorageError::Io)?.len();
                     drop(output);
                     fs::rename(&temporary, destination).map_err(StorageError::Io)?;
                     Ok(bytes)
@@ -7610,6 +7609,56 @@ struct CacheEntry {
     modified: SystemTime,
 }
 
+/// Copies `reader` into `output` while leaving all-zero 64 KiB chunks as sparse
+/// filesystem holes so large sparse disk images (e.g. 16 GiB ext4 rootfs blobs)
+/// retain their physical sparsity after remote object-store decompression.
+fn copy_sparse<R: Read>(reader: &mut R, output: &mut File) -> io::Result<u64> {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut buf = vec![0_u8; CHUNK_BYTES];
+    let mut offset = 0_u64;
+    let mut pending_hole = false;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf[..n].iter().all(|&b| b == 0) {
+            offset = offset.checked_add(n as u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "sparse copy length overflow")
+            })?;
+            pending_hole = true;
+        } else {
+            if pending_hole {
+                output.seek(SeekFrom::Start(offset))?;
+                pending_hole = false;
+            }
+            output.write_all(&buf[..n])?;
+            offset = offset.checked_add(n as u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "sparse copy length overflow")
+            })?;
+        }
+    }
+    if pending_hole {
+        output.set_len(offset)?;
+    }
+    Ok(offset)
+}
+
+/// Returns the physical disk footprint of a cached blob (`st_blocks * 512`,
+/// capped at logical length) so sparse rootfs/memory images do not trigger
+/// spurious cache eviction against `warm_cache_capacity_bytes` / `hot_cache_capacity_bytes`.
+fn physical_file_bytes(metadata: &fs::Metadata) -> u64 {
+    let logical = metadata.len();
+    #[cfg(unix)]
+    {
+        let blocks = metadata.blocks();
+        if blocks > 0 || logical > 64 * 1024 {
+            return blocks.saturating_mul(512).min(logical);
+        }
+    }
+    logical
+}
+
 fn cache_entries(directory: &Path) -> Result<Vec<CacheEntry>, StorageError> {
     if !directory.is_dir() {
         return Ok(Vec::new());
@@ -7635,7 +7684,7 @@ fn cache_entries(directory: &Path) -> Result<Vec<CacheEntry>, StorageError> {
         entries.push(CacheEntry {
             digest,
             path,
-            bytes: metadata.len(),
+            bytes: physical_file_bytes(&metadata),
             modified: metadata.modified().map_err(StorageError::Io)?,
         });
     }
@@ -7864,10 +7913,197 @@ fn sparse_union_block_spans(
     coalesced
 }
 
+/// One verified on-disk physical extent returned by Linux `FS_IOC_FIEMAP`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PhysicalExtent {
+    logical: u64,
+    physical: u64,
+    length: u64,
+}
+
+/// Queries verified, synced on-disk extents via Linux `FS_IOC_FIEMAP`.
+///
+/// Extents with uncertain, delayed-allocation, inline, encoded, unaligned,
+/// unwritten, or synthetic-merged flags are excluded so callers never skip
+/// extents whose physical offsets are not provably identical on disk.
+/// Returns `None` if the underlying filesystem does not support `FIEMAP`.
+#[cfg(target_os = "linux")]
+fn query_fiemap_extents(file: &File) -> Option<Vec<PhysicalExtent>> {
+    use fiemap::{Fiemap, FiemapExtentFlags};
+
+    let unsafe_flags = FiemapExtentFlags::UNKNOWN
+        | FiemapExtentFlags::DELALLOC
+        | FiemapExtentFlags::ENCODED
+        | FiemapExtentFlags::DATA_ENCRYPTED
+        | FiemapExtentFlags::NOT_ALIGNED
+        | FiemapExtentFlags::DATA_INLINE
+        | FiemapExtentFlags::DATA_TAIL
+        | FiemapExtentFlags::UNWRITTEN
+        | FiemapExtentFlags::MERGED;
+
+    // Flush delayed-allocation pages once up front instead of passing FIEMAP_FLAG_SYNC
+    // on every 8-extent ioctl page.
+    let _ = file.sync_data();
+
+    let mut extents = Vec::new();
+    for item in Fiemap::new(file) {
+        let ext = item.ok()?;
+        if ext.fe_length == 0 || ext.fe_flags.intersects(unsafe_flags) {
+            continue;
+        }
+        extents.push(PhysicalExtent {
+            logical: ext.fe_logical,
+            physical: ext.fe_physical,
+            length: ext.fe_length,
+        });
+    }
+    Some(extents)
+}
+
+/// Computes block-aligned `[start, end)` intervals where `base` and `writable`
+/// map to the exact same physical block range on the same block device.
+///
+/// Coalesces contiguous identical physical runs before shrinking inward to
+/// `block_bytes` boundaries so partially shared blocks are conservatively kept
+/// for byte-by-byte comparison.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shared_physical_spans(
+    base: &[PhysicalExtent],
+    writable: &[PhysicalExtent],
+    total_bytes: u64,
+    block_bytes: u32,
+) -> Vec<(u64, u64)> {
+    if total_bytes == 0 || base.is_empty() || writable.is_empty() {
+        return Vec::new();
+    }
+    let mut base_sorted = base.to_vec();
+    let mut writ_sorted = writable.to_vec();
+    base_sorted.sort_unstable_by_key(|e| e.logical);
+    writ_sorted.sort_unstable_by_key(|e| e.logical);
+
+    let mut raw_shared: Vec<(u64, u64)> = Vec::new();
+    let (mut bi, mut wi) = (0_usize, 0_usize);
+    while bi < base_sorted.len() && wi < writ_sorted.len() {
+        let b = base_sorted[bi];
+        let w = writ_sorted[wi];
+        let b_end = b.logical.saturating_add(b.length).min(total_bytes);
+        let w_end = w.logical.saturating_add(w.length).min(total_bytes);
+        if b.logical >= total_bytes || w.logical >= total_bytes {
+            break;
+        }
+        let lo = b.logical.max(w.logical);
+        let hi = b_end.min(w_end);
+        if lo < hi {
+            let b_phys = b.physical.checked_add(lo - b.logical);
+            let w_phys = w.physical.checked_add(lo - w.logical);
+            if b_phys.is_some() && b_phys == w_phys {
+                if let Some(last) = raw_shared.last_mut()
+                    && lo <= last.1
+                {
+                    last.1 = last.1.max(hi);
+                } else {
+                    raw_shared.push((lo, hi));
+                }
+            }
+        }
+        if b_end <= w_end {
+            bi += 1;
+        } else {
+            wi += 1;
+        }
+    }
+
+    let block = u64::from(block_bytes.max(1));
+    let mut aligned: Vec<(u64, u64)> = Vec::with_capacity(raw_shared.len());
+    for (start, end) in raw_shared {
+        let aligned_start = start.div_ceil(block).saturating_mul(block);
+        let aligned_end = (end / block).saturating_mul(block);
+        if aligned_end > aligned_start {
+            aligned.push((aligned_start, aligned_end));
+        }
+    }
+    aligned
+}
+
+/// Subtracts sorted, disjoint `skip` intervals from sorted, disjoint `spans`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn subtract_spans(spans: &[(u64, u64)], skip: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if spans.is_empty() || skip.is_empty() {
+        return spans.to_vec();
+    }
+    let mut out = Vec::with_capacity(spans.len());
+    let mut si = 0_usize;
+    for &(mut cur_start, cur_end) in spans {
+        if cur_start >= cur_end {
+            continue;
+        }
+        while si < skip.len() && skip[si].1 <= cur_start {
+            si += 1;
+        }
+        let mut idx = si;
+        while idx < skip.len() && skip[idx].0 < cur_end {
+            let (sk_start, sk_end) = skip[idx];
+            if sk_start > cur_start {
+                out.push((cur_start, sk_start.min(cur_end)));
+            }
+            if sk_end >= cur_end {
+                cur_start = cur_end;
+                break;
+            }
+            cur_start = cur_start.max(sk_end);
+            idx += 1;
+        }
+        if cur_start < cur_end {
+            out.push((cur_start, cur_end));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn prune_fiemap_shared_spans(
+    base_file: &File,
+    writable_file: &File,
+    spans: Vec<(u64, u64)>,
+    total_bytes: u64,
+    block_bytes: u32,
+) -> Vec<(u64, u64)> {
+    if spans.is_empty() {
+        return spans;
+    }
+    let (Ok(base_meta), Ok(writ_meta)) = (base_file.metadata(), writable_file.metadata()) else {
+        return spans;
+    };
+    // Physical offsets are only comparable when both files reside on the exact same device.
+    if base_meta.dev() != writ_meta.dev() {
+        return spans;
+    }
+    let (Some(base_extents), Some(writ_extents)) = (
+        query_fiemap_extents(base_file),
+        query_fiemap_extents(writable_file),
+    ) else {
+        return spans;
+    };
+    let shared = shared_physical_spans(&base_extents, &writ_extents, total_bytes, block_bytes);
+    subtract_spans(&spans, &shared)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prune_fiemap_shared_spans(
+    _base_file: &File,
+    _writable_file: &File,
+    spans: Vec<(u64, u64)>,
+    _total_bytes: u64,
+    _block_bytes: u32,
+) -> Vec<(u64, u64)> {
+    spans
+}
+
 /// Stream-compares `base_file` and `writable_file` in paired chunks at
-/// `block_bytes` granularity across their sparse data union, coalescing
-/// contiguous changed blocks and skipping regions that are sparse holes in both
-/// files.
+/// `block_bytes` granularity across their non-shared sparse data union,
+/// skipping regions that are sparse holes in both files or provably share the
+/// exact same on-disk physical extents via Linux `FS_IOC_FIEMAP` (XFS/Btrfs reflink).
 ///
 /// Returns `Ok(None)` as soon as `dirty_bytes` exceeds `max_delta_bytes`.
 fn diff_files_by_block(
@@ -7877,7 +8113,14 @@ fn diff_files_by_block(
     block_bytes: u32,
     max_delta_bytes: u64,
 ) -> Result<Option<FileBlockDiff>, StorageError> {
-    let spans = sparse_union_block_spans(base_file, writable_file, total_bytes, block_bytes);
+    let sparse_spans = sparse_union_block_spans(base_file, writable_file, total_bytes, block_bytes);
+    let spans = prune_fiemap_shared_spans(
+        base_file,
+        writable_file,
+        sparse_spans,
+        total_bytes,
+        block_bytes,
+    );
     if spans.is_empty() {
         return Ok(Some(FileBlockDiff {
             ranges: Vec::new(),
@@ -13682,5 +13925,119 @@ mod tests {
             "foreground UFFD + parallel eager workers must fetch every compressed byte at most once (zero duplicate Range-GETs)"
         );
         node_b.invalidate_lazy_memory_cache(&chunk_index.chunked_blob.digest);
+    }
+
+    #[test]
+    fn shared_physical_spans_and_subtract_skip_cow_extents_and_preserve_partial_blocks() {
+        let block = 4096_u32;
+        let total = 100 * 4096_u64;
+        // Base has one 100-block physical extent starting at physical offset 1_000_000.
+        let base = vec![PhysicalExtent {
+            logical: 0,
+            physical: 1_000_000,
+            length: total,
+        }];
+        // Writable shares blocks [0..20) and [25..100), except a CoW split mutated [20..25)
+        // to a different physical offset, plus an unaligned split inside block 25 (starts at +1024).
+        let writable = vec![
+            PhysicalExtent {
+                logical: 0,
+                physical: 1_000_000,
+                length: 20 * 4096,
+            },
+            PhysicalExtent {
+                logical: 20 * 4096,
+                physical: 9_000_000,
+                length: 5 * 4096 + 1024,
+            },
+            PhysicalExtent {
+                logical: 25 * 4096 + 1024,
+                physical: 1_000_000 + 25 * 4096 + 1024,
+                length: total - (25 * 4096 + 1024),
+            },
+        ];
+
+        let shared = shared_physical_spans(&base, &writable, total, block);
+        // [0..20*4096) is fully shared; [25*4096+1024..total) shrinks inward to [26*4096..total)
+        // so partially-mutated block 25 is conservatively retained for byte comparison!
+        assert_eq!(shared, vec![(0, 20 * 4096), (26 * 4096, total)]);
+
+        let remaining = subtract_spans(&[(0, total)], &shared);
+        assert_eq!(remaining, vec![(20 * 4096, 26 * 4096)]);
+    }
+
+    #[test]
+    fn copy_sparse_preserves_exact_bytes_and_trailing_holes() {
+        let dir = TestDirectory::new("copy-sparse");
+        // Use a >16 MiB interior zero run so macOS APFS (which only enables sparse
+        // extents past its 16 MiB threshold) and Linux ext4/xfs both retain holes.
+        let logical_len = 24 * 1024 * 1024_usize;
+        let mut payload = vec![0_u8; logical_len];
+        payload[0..4096].fill(0xAB);
+        payload[20 * 1024 * 1024..20 * 1024 * 1024 + 8192].fill(0xCD);
+        // Leave last ~4 MiB as trailing zeroes to exercise set_len(offset).
+
+        let dest = dir.path.join("sparse-out.bin");
+        let mut out = File::create(&dest).expect("create sparse dest");
+        let mut cursor = io::Cursor::new(&payload);
+        let written = copy_sparse(&mut cursor, &mut out).expect("copy_sparse");
+        out.sync_all().expect("sync sparse dest");
+        drop(out);
+
+        assert_eq!(written, logical_len as u64);
+        let read_back = fs::read(&dest).expect("read back sparse file");
+        assert_eq!(read_back, payload);
+
+        let meta = fs::metadata(&dest).expect("metadata");
+        assert_eq!(meta.len(), logical_len as u64);
+        let phys = physical_file_bytes(&meta);
+        assert!(
+            phys < (logical_len as u64) / 4,
+            "expected physical blocks ({phys}) << logical size ({logical_len})"
+        );
+    }
+
+    #[test]
+    fn physical_cache_accounting_retains_large_sparse_blob_within_budget() {
+        let dir = TestDirectory::new("physical-cache");
+        let remote_root = dir.path.join("remote");
+        let compressed =
+            CompressedObjectStore::with_defaults(FilesystemObjectStore::new(&remote_root));
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(compressed));
+
+        // Create an 8 MiB sparse file with only 64 KiB of non-zero data.
+        let src_path = dir.path.join("rootfs-sparse.ext4");
+        write_sparse_diff_file(
+            &src_path,
+            8 * 1024 * 1024,
+            &[(0, &vec![0x5A_u8; 64 * 1024])],
+        );
+
+        // Configure a 2 MiB warm cache budget: smaller than 8 MiB logical size,
+        // larger than ~64 KiB physical footprint.
+        let store = LayerStore::with_backend(
+            dir.path.join("node"),
+            LayerStoreConfig {
+                hot_cache_capacity_bytes: 2 * 1024 * 1024,
+                warm_cache_capacity_bytes: 2 * 1024 * 1024,
+                ..LayerStoreConfig::default()
+            },
+            Arc::clone(&backend),
+        );
+
+        let blob = store
+            .put_file(&src_path)
+            .expect("put sparse blob into remote-backed store");
+        assert_eq!(blob.bytes, 8 * 1024 * 1024);
+
+        // Enforce warm cache eviction; with physical block accounting the sparse blob stays cached!
+        store
+            .enforce_cache_capacity(CacheTier::Warm, 2 * 1024 * 1024, false, &[])
+            .expect("enforce warm cache");
+        assert!(
+            store.cache_path(CacheTier::Warm, &blob.digest).is_file()
+                || store.cache_path(CacheTier::Hot, &blob.digest).is_file(),
+            "8 MiB sparse blob with ~64 KiB physical footprint should not be evicted from 2 MiB cache"
+        );
     }
 }

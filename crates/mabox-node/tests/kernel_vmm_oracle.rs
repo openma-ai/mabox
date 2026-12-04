@@ -5826,6 +5826,187 @@ fn adr013_async_checkpoint_upload_same_node_resume_cross_node_restore_and_drain_
         .expect("cold peer node must restore cleanly after remote durability");
     peer_srv.join().expect("peer server exited");
     runtime_b.destroy(&peer_sb).expect("destroy peer sb");
+    let _ = fs::remove_dir_all(&root);
+}
 
+#[test]
+#[allow(clippy::too_many_lines)]
+fn adr013_template_golden_snapshot_fastboot_shape_l0_l1_tier_and_tap_fallback_oracle() {
+    use mabox_control::{NetworkMode, NetworkPolicy};
+    use mabox_node::TapBackendKind;
+
+    let root = unique_temp_dir("tmpl-golden-fastboot");
+    let fake_fc = write_fake_firecracker(&root);
+    let kernel = root.join("vmlinux");
+    let rootfs = root.join("dev-rootfs.ext4");
+    fs::write(&kernel, b"linux-6.1-kernel").expect("write kernel");
+    fs::write(&rootfs, vec![0x33_u8; 64 * 1024]).expect("write rootfs");
+
+    let state_dir = root.join("state");
+    let mut cfg_l0 = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, &state_dir);
+    cfg_l0.host_virtualization_tier = Some("l0".to_owned());
+    cfg_l0.tap_network.enabled = true;
+    cfg_l0.tap_network.backend = TapBackendKind::DryRun;
+    let mut rt_l0 = FirecrackerRuntime::new(cfg_l0.clone());
+
+    // Commit a golden template snapshot stamped with L0 tier, (1 vCPU, 256 MiB), and TAP=true.
+    let base_blob = rt_l0.storage().put_file(&rootfs).expect("put base");
+    let seed = rt_l0
+        .storage()
+        .create_writable_layer("tmpl-dev-v1", &base_blob.digest)
+        .expect("seed writable");
+    let vmstate = root.join("tmpl.vmstate");
+    let mem = root.join("tmpl.mem");
+    fs::write(&vmstate, b"golden-dev-vmstate").expect("write vmstate");
+    fs::write(&mem, vec![0x55_u8; 4 * PAGE]).expect("write mem");
+    rt_l0
+        .storage()
+        .commit_checkpoint(
+            "tmpl-dev-v1",
+            "golden-v1",
+            &base_blob.digest,
+            &seed.path,
+            &vmstate,
+            &mem,
+        )
+        .expect("commit golden");
+    let stamped_compat = rt_l0
+        .host_runtime_compat()
+        .with_vm_shape(Some(1), Some(256), Some(true));
+    rt_l0
+        .storage()
+        .stamp_checkpoint_compat("tmpl-dev-v1", "golden-v1", stamped_compat)
+        .expect("stamp compat");
+    rt_l0.storage().unpin_owner("tmpl-dev-v1").expect("unpin");
+
+    let golden_ref = GoldenSnapshotRef {
+        source_sandbox: "tmpl-dev-v1".to_owned(),
+        checkpoint_id: "golden-v1".to_owned(),
+    };
+    let matching_spec = SandboxSpec {
+        image_ref: rootfs.display().to_string(),
+        vcpu_count: 1,
+        memory_mib: 256,
+        hard_ttl: Some(Duration::from_secs(3600)),
+        lease_ttl: Some(Duration::from_secs(600)),
+        renewal_window: Duration::from_secs(30),
+    };
+    let tap_template_policy = SandboxPolicy {
+        template: Some("dev".to_owned()),
+        template_snapshot: Some(golden_ref.clone()),
+        network: NetworkPolicy {
+            mode: NetworkMode::Tap,
+            ..NetworkPolicy::default()
+        },
+        ..SandboxPolicy::default()
+    };
+
+    // 1) Matching (1 vCPU, 256 MiB, L0, TAP=true) -> takes sub-50ms golden snapshot fast path!
+    let sb_hit = SandboxId::new("sb-golden-hit").expect("id");
+    let hit_dir = state_dir.join("sandboxes").join("sb-golden-hit");
+    let (hit_srv, hit_rx) = spawn_mock_fc_server(
+        hit_dir.join("firecracker.sock"),
+        hit_dir.join("firecracker.pid"),
+        "PATCH /vm ",
+    );
+    rt_l0
+        .launch_with_policy(&sb_hit, &matching_spec, &tap_template_policy)
+        .expect("matching template launch must take golden fast path");
+    hit_srv.join().expect("hit server");
+    let hit_reqs = hit_rx.recv().expect("hit reqs");
+    assert!(
+        hit_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /snapshot/load ")),
+        "matching TAP template launch must use PUT /snapshot/load fast path, got {hit_reqs:?}"
+    );
+    assert!(
+        !hit_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /boot-source ")),
+        "golden fast path must NOT cold-boot kernel"
+    );
+    rt_l0.destroy(&sb_hit).expect("destroy hit");
+
+    // 2) Shape mismatch (2 vCPU / 512 MiB vs baked 1 vCPU / 256 MiB) -> clean cold-boot fallback!
+    let mut larger_spec = matching_spec.clone();
+    larger_spec.vcpu_count = 2;
+    larger_spec.memory_mib = 512;
+    let sb_shape = SandboxId::new("sb-shape-fallback").expect("id");
+    let shape_dir = state_dir.join("sandboxes").join("sb-shape-fallback");
+    let (shape_srv, shape_rx) = spawn_mock_fc_server(
+        shape_dir.join("firecracker.sock"),
+        shape_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    rt_l0
+        .launch_with_policy(&sb_shape, &larger_spec, &tap_template_policy)
+        .expect("shape mismatch must cleanly fall back to cold boot");
+    shape_srv.join().expect("shape server");
+    let shape_reqs = shape_rx.recv().expect("shape reqs");
+    assert!(
+        shape_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /boot-source ")),
+        "shape mismatch must cold-boot instead of loading mismatched golden snapshot"
+    );
+    rt_l0.destroy(&sb_shape).expect("destroy shape");
+
+    // 3) TAP parity mismatch (airgapped sandbox vs TAP-baked golden) -> clean cold-boot fallback!
+    let airgapped_policy = SandboxPolicy {
+        template: Some("dev".to_owned()),
+        template_snapshot: Some(golden_ref),
+        ..SandboxPolicy::default()
+    };
+    let sb_tap_miss = SandboxId::new("sb-tap-fallback").expect("id");
+    let tap_miss_dir = state_dir.join("sandboxes").join("sb-tap-fallback");
+    let (tap_srv, tap_rx) = spawn_mock_fc_server(
+        tap_miss_dir.join("firecracker.sock"),
+        tap_miss_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    rt_l0
+        .launch_with_policy(&sb_tap_miss, &matching_spec, &airgapped_policy)
+        .expect("TAP mismatch must cleanly fall back to cold boot");
+    tap_srv.join().expect("tap miss server");
+    let tap_reqs = tap_rx.recv().expect("tap reqs");
+    assert!(
+        tap_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /boot-source ")),
+        "airgapped sandbox must cold-boot rather than loading TAP-baked golden snapshot"
+    );
+    rt_l0.destroy(&sb_tap_miss).expect("destroy tap miss");
+
+    // 4) Virtualization tier mismatch (L1 nested KVM host loading L0 bare-metal golden) ->
+    //    clean cold-boot fallback with zero KVM MSR crash!
+    let mut cfg_l1 = cfg_l0;
+    cfg_l1.host_virtualization_tier = Some("l1".to_owned());
+    let mut rt_l1 = FirecrackerRuntime::new(cfg_l1);
+    let sb_l1 = SandboxId::new("sb-l1-fallback").expect("id");
+    let l1_dir = state_dir.join("sandboxes").join("sb-l1-fallback");
+    let (l1_srv, l1_rx) = spawn_mock_fc_server(
+        l1_dir.join("firecracker.sock"),
+        l1_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    rt_l1
+        .launch_with_policy(&sb_l1, &matching_spec, &tap_template_policy)
+        .expect("L1 host must cleanly fall back to cold boot for L0-baked golden snapshot");
+    l1_srv.join().expect("l1 server");
+    let l1_reqs = l1_rx.recv().expect("l1 reqs");
+    assert!(
+        l1_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /boot-source ")),
+        "L0/L1 virtualization tier mismatch must cold-boot safely"
+    );
+    rt_l1.destroy(&sb_l1).expect("destroy l1");
+    if let Some(pool) = rt_l0.shared_tap_pool() {
+        pool.shutdown();
+    }
+    if let Some(pool) = rt_l1.shared_tap_pool() {
+        pool.shutdown();
+    }
     let _ = fs::remove_dir_all(&root);
 }

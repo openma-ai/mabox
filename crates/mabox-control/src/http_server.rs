@@ -373,6 +373,12 @@ struct CreateTemplateRequest {
     #[serde(default)]
     golden_snapshot: Option<GoldenSnapshotRef>,
     #[serde(default)]
+    golden_vcpu_count: Option<u8>,
+    #[serde(default)]
+    golden_memory_mib: Option<u32>,
+    #[serde(default)]
+    golden_tap_enabled: Option<bool>,
+    #[serde(default)]
     init_path: Option<String>,
     #[serde(default)]
     oci_metadata: Option<TemplateOciMetadata>,
@@ -5543,6 +5549,9 @@ impl ControlServer {
             rootfs_digest: req.rootfs_digest,
             golden_snapshot: req.golden_snapshot,
             golden_snapshots_by_compat: BTreeMap::new(),
+            golden_vcpu_count: req.golden_vcpu_count,
+            golden_memory_mib: req.golden_memory_mib,
+            golden_tap_enabled: req.golden_tap_enabled,
             init_path: req.init_path,
             oci_metadata: req.oci_metadata.unwrap_or_default(),
             cache_key: req.cache_key,
@@ -8439,7 +8448,14 @@ async fn command_repository_async(
                 // the caller's runtime network/secrets/mounts/autopause completely
                 // decoupled from build-time network allowlists.
                 policy.template = Some(tmpl.template_id.clone());
-                policy.template_snapshot.clone_from(&tmpl.golden_snapshot);
+                policy.template_snapshot = tmpl
+                    .golden_snapshot_for_launch(
+                        spec.vcpu_count,
+                        spec.memory_mib,
+                        policy.required_compat_class.as_deref(),
+                        policy.network.uses_tap_networking(),
+                    )
+                    .cloned();
                 if policy.template_env.is_empty() {
                     policy.template_env = tmpl.effective_env();
                 } else {

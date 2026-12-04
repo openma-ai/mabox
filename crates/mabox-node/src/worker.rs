@@ -2140,6 +2140,7 @@ async fn execute_checkpoint_delete_dispatch<T: ControlTransport>(
     ctx.op_done_notify.notify_one();
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_template_build_dispatch<T: ControlTransport>(
     ctx: WorkerShared<T>,
     build: NodeTemplateBuildDispatch,
@@ -2168,6 +2169,9 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             rootfs_digest: None,
             golden_snapshot: None,
             compat_class_id: None,
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
             init_path: None,
             oci_metadata: None,
             cache_key: None,
@@ -2204,7 +2208,10 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             resolved_oci_digest: outcome.resolved_oci_digest,
             rootfs_digest: outcome.rootfs_digest,
             golden_snapshot: outcome.golden_snapshot,
-            compat_class_id: None,
+            compat_class_id: outcome.compat_class_id,
+            golden_vcpu_count: outcome.golden_vcpu_count,
+            golden_memory_mib: outcome.golden_memory_mib,
+            golden_tap_enabled: outcome.golden_tap_enabled,
             init_path: outcome.init_path,
             oci_metadata: Some(outcome.oci_metadata),
             cache_key: outcome.cache_key,
@@ -2222,6 +2229,9 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             rootfs_digest: None,
             golden_snapshot: None,
             compat_class_id: None,
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
             init_path: None,
             oci_metadata: None,
             cache_key: None,

@@ -2107,6 +2107,7 @@ impl AppleVzRuntime {
                 oci_metadata,
                 cache_key: Some(cache_key),
                 logs,
+                ..TemplateBuildOutcome::default()
             })
         })();
         template_builder::cleanup_staging_dir(&staging_dir);

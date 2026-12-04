@@ -1039,6 +1039,21 @@ impl ManagedRuntime {
         }
     }
 
+    /// Returns the active backend's primary compatibility class identifier
+    /// (covering host architecture, Firecracker ABI, CPU template, kernel digest,
+    /// and L0/L1 virtualization tier) when supported.
+    #[must_use]
+    pub fn host_compat_class_id(&self) -> Option<String> {
+        match self {
+            Self::Firecracker(runtime) => Some(runtime.host_runtime_compat().compat_class_id),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
     /// Returns a cloned handle to the shared local CAS [`mabox_storage::LayerStore`]
     /// when backed by Firecracker, enabling all worker shards to share one store,
     /// one GCS client runtime, and one `lazy_memory_cache`.
@@ -1292,6 +1307,7 @@ impl ManagedRuntime {
                     oci_metadata,
                     cache_key: Some(cache_key),
                     logs: vec![format!("in-memory template build ok for {template_id}")],
+                    ..TemplateBuildOutcome::default()
                 })
             }
             Self::Wsl(_) => Err(ManagedRuntimeError::Wsl(WslRuntimeError::CommandFailed(

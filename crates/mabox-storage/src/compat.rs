@@ -48,9 +48,53 @@ pub struct RuntimeCompatFingerprint {
     /// Guest-agent vsock wire protocol version baked into the guest image.
     #[serde(default = "default_guest_protocol_version")]
     pub guest_protocol_version: u16,
+    /// Host virtualization tier (`"l0"` bare-metal vs `"l1"` nested KVM hypervisor),
+    /// preventing unsafe cross-tier MSR snapshot restore (ADR-013 PR E).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub virtualization_tier: String,
+    /// Optional vCPU count baked into the checkpoint's `vm_state` (for golden snapshot shape gating).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpu_count: Option<u8>,
+    /// Optional memory size in MiB baked into the checkpoint's `vm_state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+    /// Optional flag indicating whether the baked snapshot contains a `virtio-net` TAP NIC (`eth0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap_enabled: Option<bool>,
     /// Deterministic short compatibility class identifier derived from
-    /// `(arch, hypervisor, snapshot_abi_version, cpu_template, kernel_digest)`.
+    /// `(arch, hypervisor, snapshot_abi_version, cpu_template, kernel_digest[, virtualization_tier])`.
     pub compat_class_id: String,
+}
+
+/// Parses Linux `/proc/cpuinfo` text and returns `"l1"` if the `hypervisor`
+/// CPU flag is present (nested virtualization / cloud VM), or `"l0"` (bare metal).
+#[must_use]
+pub fn parse_virtualization_tier_from_cpuinfo(cpuinfo: &str) -> &'static str {
+    for line in cpuinfo.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some((key, val)) = lower.split_once(':')
+            && matches!(key.trim(), "flags" | "features")
+            && val.split_whitespace().any(|tok| tok == "hypervisor")
+        {
+            return "l1";
+        }
+    }
+    "l0"
+}
+
+/// Detects the current host's virtualization tier (`"l0"` bare-metal vs `"l1"` nested KVM).
+#[must_use]
+pub fn detect_host_virtualization_tier() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .map_or("l0", |raw| parse_virtualization_tier_from_cpuinfo(&raw))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "l0"
+    }
 }
 
 const fn default_guest_protocol_version() -> u16 {
@@ -91,8 +135,45 @@ impl RuntimeCompatFingerprint {
             cpu_template,
             kernel_digest,
             guest_protocol_version,
+            virtualization_tier: String::new(),
+            vcpu_count: None,
+            memory_mib: None,
+            tap_enabled: None,
             compat_class_id,
         }
+    }
+
+    /// Attaches a host virtualization tier (`"l0"` bare-metal or `"l1"` nested
+    /// KVM) and recomputes `compat_class_id` so L0 and L1 golden snapshots never
+    /// collide across mixed host pools.
+    #[must_use]
+    pub fn with_virtualization_tier(mut self, tier: impl Into<String>) -> Self {
+        let normalized = tier.into().trim().to_ascii_lowercase();
+        self.virtualization_tier = normalized;
+        self.compat_class_id = Self::compute_compat_class_id_with_tier(
+            &self.arch,
+            &self.hypervisor,
+            &self.snapshot_abi_version,
+            &self.cpu_template,
+            &self.kernel_digest,
+            &self.virtualization_tier,
+        );
+        self
+    }
+
+    /// Records the baked microVM shape (`vcpu_count`, `memory_mib`, `tap_enabled`)
+    /// onto this compatibility fingerprint for fast-path golden snapshot gating.
+    #[must_use]
+    pub const fn with_vm_shape(
+        mut self,
+        vcpu_count: Option<u8>,
+        memory_mib: Option<u32>,
+        tap_enabled: Option<bool>,
+    ) -> Self {
+        self.vcpu_count = vcpu_count;
+        self.memory_mib = memory_mib;
+        self.tap_enabled = tap_enabled;
+        self
     }
 
     /// Computes a deterministic 16-hex compatibility class identifier for O(1)
@@ -105,6 +186,28 @@ impl RuntimeCompatFingerprint {
         cpu_template: &str,
         kernel_digest: &str,
     ) -> String {
+        Self::compute_compat_class_id_with_tier(
+            arch,
+            hypervisor,
+            snapshot_abi_version,
+            cpu_template,
+            kernel_digest,
+            "",
+        )
+    }
+
+    /// Computes a deterministic 16-hex compatibility class identifier including
+    /// an optional virtualization tier (`"l0"` / `"l1"`). When `virtualization_tier`
+    /// is empty, produces the exact legacy v1 hash for backwards compatibility.
+    #[must_use]
+    pub fn compute_compat_class_id_with_tier(
+        arch: &str,
+        hypervisor: &str,
+        snapshot_abi_version: &str,
+        cpu_template: &str,
+        kernel_digest: &str,
+        virtualization_tier: &str,
+    ) -> String {
         let mut hasher = Sha256::new();
         hasher.update(b"mabox-compat-v1\0");
         hasher.update(arch.trim().to_ascii_lowercase().as_bytes());
@@ -116,6 +219,11 @@ impl RuntimeCompatFingerprint {
         hasher.update(cpu_template.trim().as_bytes());
         hasher.update(b"\0");
         hasher.update(kernel_digest.trim().to_ascii_lowercase().as_bytes());
+        let tier = virtualization_tier.trim().to_ascii_lowercase();
+        if !tier.is_empty() {
+            hasher.update(b"\0tier=");
+            hasher.update(tier.as_bytes());
+        }
         let full = hex_lower(&hasher.finalize());
         format!(
             "{}-{}-{}",
@@ -123,6 +231,17 @@ impl RuntimeCompatFingerprint {
             arch.trim().to_ascii_lowercase(),
             &full[..16]
         )
+    }
+
+    /// Returns `true` when this fingerprint's virtualization tier matches `host_tier`
+    /// (empty tier is treated as unversioned legacy compatibility).
+    #[must_use]
+    pub fn is_virtualization_tier_compatible(&self, host_tier: &str) -> bool {
+        if self.virtualization_tier.is_empty() || host_tier.trim().is_empty() {
+            return true;
+        }
+        self.virtualization_tier
+            .eq_ignore_ascii_case(host_tier.trim())
     }
 
     /// Returns whether this fingerprint is satisfied by a worker advertising
@@ -540,5 +659,47 @@ mod tests {
         assert_eq!(reloaded.supported_compat_classes().len(), 2);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn virtualization_tier_detection_and_vm_shape_compat_gating() {
+        let bare_metal_cpuinfo =
+            "processor\t: 0\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 vmx avx2\n";
+        let nested_vm_cpuinfo =
+            "processor\t: 0\nflags\t\t: fpu vme de pse tsc msr pae hypervisor vmx avx2\n";
+        assert_eq!(
+            parse_virtualization_tier_from_cpuinfo(bare_metal_cpuinfo),
+            "l0"
+        );
+        assert_eq!(
+            parse_virtualization_tier_from_cpuinfo(nested_vm_cpuinfo),
+            "l1"
+        );
+
+        let base = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "1.10.0",
+            "1.10",
+            "T2S",
+            "abcd",
+            1,
+        );
+        let l0 = base.clone().with_virtualization_tier("l0").with_vm_shape(
+            Some(2),
+            Some(2048),
+            Some(true),
+        );
+        let l1 = base
+            .with_virtualization_tier("l1")
+            .with_vm_shape(Some(2), Some(2048), Some(true));
+
+        assert_ne!(l0.compat_class_id, l1.compat_class_id);
+        assert!(l0.is_virtualization_tier_compatible("l0"));
+        assert!(!l0.is_virtualization_tier_compatible("l1"));
+        assert!(l1.is_virtualization_tier_compatible("l1"));
+        assert_eq!(l0.vcpu_count, Some(2));
+        assert_eq!(l0.memory_mib, Some(2048));
+        assert_eq!(l0.tap_enabled, Some(true));
     }
 }

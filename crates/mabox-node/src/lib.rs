@@ -35,7 +35,8 @@ use mabox_storage::{
     ArtifactBackend, BlobRef, CheckpointManifest, CheckpointUploadConfig, CheckpointUploadManager,
     DEFAULT_MAX_MEMORY_LAYERS, DEFAULT_REMOTE_EAGER_PREFETCH_MIB, DEFAULT_REMOTE_PREFETCH_CHUNKS,
     Digest, LayerStore, LayerStoreConfig, LazyMemoryStatsSnapshot, MemoryReadKind,
-    MemorySnapshotView, StorageError, disk_delta_stats, format_cas_ref, parse_cas_ref,
+    MemorySnapshotView, RuntimeCompatFingerprint, StorageError, compute_file_sha256,
+    detect_host_virtualization_tier, disk_delta_stats, format_cas_ref, parse_cas_ref,
 };
 use mabox_uffd::{
     DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer, UffdServerConfig,
@@ -1315,6 +1316,9 @@ pub struct FirecrackerRuntimeConfig {
     /// Disk-admission backpressure watermark (in bytes) for queued + in-flight
     /// background remote snapshot uploads (`0` disables backpressure).
     pub snapshot_upload_max_pending_bytes: u64,
+    /// Optional explicit virtualization tier override (`"l0"` bare-metal vs
+    /// `"l1"` nested KVM hypervisor). When `None`, auto-detected from `/proc/cpuinfo`.
+    pub host_virtualization_tier: Option<String>,
 }
 
 /// Semantic host preset (`MABOX_HOST_PRESET`) selecting genuine Pareto frontier
@@ -1602,6 +1606,7 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
                 "snapshot_upload_max_pending_bytes",
                 &self.snapshot_upload_max_pending_bytes,
             )
+            .field("host_virtualization_tier", &self.host_virtualization_tier)
             .finish()
     }
 }
@@ -1649,6 +1654,7 @@ impl FirecrackerRuntimeConfig {
             async_checkpoint_upload: true,
             snapshot_upload_concurrency: DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY,
             snapshot_upload_max_pending_bytes: CheckpointUploadConfig::default().max_pending_bytes,
+            host_virtualization_tier: None,
         }
     }
 }
@@ -2278,6 +2284,41 @@ impl FirecrackerRuntime {
             .and_then(|record| record.tap_attachment.as_ref())
     }
 
+    /// Returns the effective virtualization tier (`"l0"` bare-metal vs `"l1"`
+    /// nested KVM) for golden snapshot and cross-host compatibility gating.
+    #[must_use]
+    pub fn effective_virtualization_tier(&self) -> &str {
+        self.config
+            .host_virtualization_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| detect_host_virtualization_tier())
+    }
+
+    /// Computes this worker's deterministic [`RuntimeCompatFingerprint`] covering
+    /// host architecture, Firecracker ABI, CPU template, guest kernel digest, and
+    /// virtualization tier (`L0` vs `L1`).
+    #[must_use]
+    pub fn host_runtime_compat(&self) -> RuntimeCompatFingerprint {
+        let cpu_template = self
+            .config
+            .cpu_template
+            .map_or_else(|| "host".to_owned(), |tpl| format!("{tpl:?}"));
+        let kernel_digest = compute_file_sha256(&self.config.kernel_image)
+            .map_or_default(|d| d.as_str().to_owned());
+        RuntimeCompatFingerprint::new(
+            std::env::consts::ARCH,
+            "firecracker",
+            "1",
+            "1",
+            cpu_template,
+            kernel_digest,
+            1,
+        )
+        .with_virtualization_tier(self.effective_virtualization_tier())
+    }
+
     /// Takes and clears the most recent lifecycle metering telemetry recorded
     /// for `id` (populated on `pause` and `destroy`).
     pub fn take_last_telemetry(&mut self, id: &SandboxId) -> Option<SandboxTelemetrySnapshot> {
@@ -2459,21 +2500,32 @@ impl FirecrackerRuntime {
                 }
 
                 let pause_started = Instant::now();
+                let baked_tap_enabled =
+                    bake_policy.network.uses_tap_networking() && self.config.tap_network.enabled;
                 self.pause(&sandbox_id)?;
                 self.snapshot(&sandbox_id, &checkpoint_ref)?;
                 // Golden snapshots are fleet-wide templates: always wait for remote
                 // durability (and background `memory_chunk_index` publication) before
-                // returning the baked profile.
+                // stamping runtime compatibility and returning the baked profile.
                 self.wait_for_checkpoint_durable(
                     &request.sandbox_id,
                     &request.checkpoint_id,
                     Duration::from_secs(120),
                 )?;
-                let pause_commit_ms = pause_started.elapsed().as_secs_f64() * 1000.0;
+                let golden_compat = self.host_runtime_compat().with_vm_shape(
+                    Some(request.spec.vcpu_count),
+                    Some(request.spec.memory_mib),
+                    Some(baked_tap_enabled),
+                );
                 let manifest = self
                     .storage
-                    .load_checkpoint(&request.sandbox_id, &request.checkpoint_id)
+                    .stamp_checkpoint_compat(
+                        &request.sandbox_id,
+                        &request.checkpoint_id,
+                        golden_compat,
+                    )
                     .map_err(FirecrackerRuntimeError::Storage)?;
+                let pause_commit_ms = pause_started.elapsed().as_secs_f64() * 1000.0;
                 Ok((cold_boot_ready_ms, pause_commit_ms, manifest))
             })();
 
@@ -2661,6 +2713,10 @@ impl FirecrackerRuntime {
 
             let needs_vm_build = spec.bake_snapshot || !spec.steps.is_empty();
             let mut golden_snapshot = None;
+            let mut golden_compat_class_id = None;
+            let mut golden_vcpu_count = None;
+            let mut golden_memory_mib = None;
+            let mut golden_tap_enabled = None;
             if needs_vm_build {
                 let bake_sandbox_name =
                     format!("tmpl-{}-v{version}", template_id.replace('.', "-"));
@@ -2678,6 +2734,8 @@ impl FirecrackerRuntime {
                 };
                 let build_policy =
                     template_builder::build_isolated_build_policy(spec, init_path.clone());
+                let baked_tap =
+                    build_policy.network.uses_tap_networking() && self.config.tap_network.enabled;
 
                 // Temporarily bypass default profile golden snapshot during template cold boot.
                 let saved_default_golden = self
@@ -2700,45 +2758,74 @@ impl FirecrackerRuntime {
                 }
                 launch_res?;
 
-                let run_res: Result<GoldenSnapshotRef, FirecrackerRuntimeError> = (|| {
-                    let mut req_id = 1_u64;
-                    template_builder::wait_for_build_sandbox_ready(
-                        self,
-                        &bake_id,
-                        &mut req_id,
-                        template_builder::default_build_ready_timeout(),
-                    )
-                    .map_err(FirecrackerRuntimeError::Policy)?;
-                    template_builder::run_build_steps_on_runtime(
-                        self,
-                        &bake_id,
-                        &spec.steps,
-                        &mut oci_metadata,
-                        &mut req_id,
-                        &mut logs,
-                    )
-                    .map_err(FirecrackerRuntimeError::Policy)?;
-                    self.pause(&bake_id)?;
-                    self.snapshot(&bake_id, &checkpoint_ref)?;
-                    logs.push(format!(
-                        "committed golden snapshot {bake_sandbox_name}/{checkpoint_id}"
+                let run_res: Result<(GoldenSnapshotRef, String), FirecrackerRuntimeError> =
+                    (|| {
+                        let mut req_id = 1_u64;
+                        template_builder::wait_for_build_sandbox_ready(
+                            self,
+                            &bake_id,
+                            &mut req_id,
+                            template_builder::default_build_ready_timeout(),
+                        )
+                        .map_err(FirecrackerRuntimeError::Policy)?;
+                        template_builder::run_build_steps_on_runtime(
+                            self,
+                            &bake_id,
+                            &spec.steps,
+                            &mut oci_metadata,
+                            &mut req_id,
+                            &mut logs,
+                        )
+                        .map_err(FirecrackerRuntimeError::Policy)?;
+                        self.pause(&bake_id)?;
+                        self.snapshot(&bake_id, &checkpoint_ref)?;
+                        // Template golden snapshots are fleet-wide artifacts: wait for
+                        // remote durability before stamping runtime_compat and marking
+                        // the template Ready for cross-node fast boots.
+                        self.wait_for_checkpoint_durable(
+                            &bake_sandbox_name,
+                            &checkpoint_id,
+                            Duration::from_secs(120),
+                        )?;
+                        let compat = self.host_runtime_compat().with_vm_shape(
+                            Some(spec.vcpu_count),
+                            Some(spec.memory_mib),
+                            Some(baked_tap),
+                        );
+                        let compat_id = compat.compat_class_id.clone();
+                        let _ = self
+                            .storage
+                            .stamp_checkpoint_compat(&bake_sandbox_name, &checkpoint_id, compat)
+                            .map_err(FirecrackerRuntimeError::Storage)?;
+                        logs.push(format!(
+                        "committed golden snapshot {bake_sandbox_name}/{checkpoint_id} compat={compat_id}"
                     ));
-                    Ok(GoldenSnapshotRef {
-                        source_sandbox: bake_sandbox_name.clone(),
-                        checkpoint_id: checkpoint_id.clone(),
-                    })
-                })(
-                );
+                        Ok((
+                            GoldenSnapshotRef {
+                                source_sandbox: bake_sandbox_name.clone(),
+                                checkpoint_id: checkpoint_id.clone(),
+                            },
+                            compat_id,
+                        ))
+                    })();
                 let destroy_res = self.destroy(&bake_id);
-                let baked = run_res?;
+                let (baked, compat_id) = run_res?;
                 destroy_res?;
                 golden_snapshot = Some(baked);
+                golden_compat_class_id = Some(compat_id);
+                golden_vcpu_count = Some(spec.vcpu_count);
+                golden_memory_mib = Some(spec.memory_mib);
+                golden_tap_enabled = Some(baked_tap);
             }
 
             Ok(TemplateBuildOutcome {
                 resolved_oci_digest,
                 rootfs_digest: Some(rootfs_digest),
                 golden_snapshot,
+                compat_class_id: golden_compat_class_id,
+                golden_vcpu_count,
+                golden_memory_mib,
+                golden_tap_enabled,
                 init_path,
                 oci_metadata,
                 cache_key: Some(cache_key),
@@ -3429,23 +3516,87 @@ impl FirecrackerRuntime {
         settings
     }
 
+    #[cfg(test)]
     fn golden_snapshot_satisfies_disk_mib(
         &self,
         golden: &GoldenSnapshotRef,
         requested_mib: u32,
     ) -> bool {
-        let requested_bytes = u64::from(requested_mib).saturating_mul(1024 * 1024);
         let Ok(manifest) = self
             .storage
             .load_checkpoint(&golden.source_sandbox, &golden.checkpoint_id)
         else {
             return false;
         };
+        Self::manifest_satisfies_disk_mib(&manifest, requested_mib)
+    }
+
+    fn manifest_satisfies_disk_mib(manifest: &CheckpointManifest, requested_mib: u32) -> bool {
+        let requested_bytes = u64::from(requested_mib).saturating_mul(1024 * 1024);
         let golden_bytes = manifest
             .writable_delta
             .as_ref()
             .map_or(manifest.writable_layer.bytes, |delta| delta.logical_bytes);
         golden_bytes >= requested_bytes
+    }
+
+    /// Evaluates whether a template/profile golden snapshot is safe to fast-clone
+    /// for `(spec, policy)` on this host, returning `Ok(())` when compatible or
+    /// `Err(reason)` to trigger a clean cold-boot fallback (never falling back on
+    /// blob corruption).
+    fn check_golden_snapshot_compatibility(
+        &self,
+        golden: &GoldenSnapshotRef,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Result<(), &'static str> {
+        if !policy.mounts.is_empty() || !policy.vaults.is_empty() {
+            return Err("mounts_or_vaults");
+        }
+        let Ok(manifest) = self
+            .storage
+            .load_checkpoint(&golden.source_sandbox, &golden.checkpoint_id)
+        else {
+            return Err("manifest_missing");
+        };
+        if let Some(requested_mib) = policy.disk_size_mib
+            && !Self::manifest_satisfies_disk_mib(&manifest, requested_mib)
+        {
+            return Err("disk_size_too_small");
+        }
+        let wants_tap = policy.network.uses_tap_networking() && self.config.tap_network.enabled;
+        if let Some(compat) = &manifest.runtime_compat {
+            if compat.vcpu_count.is_some_and(|v| v != spec.vcpu_count) {
+                return Err("vcpu_mismatch");
+            }
+            if compat.memory_mib.is_some_and(|m| m != spec.memory_mib) {
+                return Err("memory_mismatch");
+            }
+            let host_tier = self.effective_virtualization_tier();
+            if !compat.is_virtualization_tier_compatible(host_tier) {
+                return Err("virtualization_tier_mismatch");
+            }
+            let host_compat = self.host_runtime_compat();
+            if !compat.arch.is_empty() && compat.arch != host_compat.arch {
+                return Err("arch_mismatch");
+            }
+            if !compat.cpu_template.is_empty() && compat.cpu_template != host_compat.cpu_template {
+                return Err("cpu_template_mismatch");
+            }
+            if !compat.kernel_digest.is_empty()
+                && !host_compat.kernel_digest.is_empty()
+                && compat.kernel_digest != host_compat.kernel_digest
+            {
+                return Err("kernel_digest_mismatch");
+            }
+            if compat.tap_enabled.unwrap_or(false) != wants_tap {
+                return Err("tap_network_mismatch");
+            }
+        } else if wants_tap {
+            // Legacy golden snapshot with no metadata was baked airgapped (no eth0).
+            return Err("tap_network_mismatch");
+        }
+        Ok(())
     }
 
     fn resolve_vm_settings(&self, policy: &SandboxPolicy) -> EffectiveVmSettings {
@@ -4383,44 +4534,48 @@ impl RuntimeControl for FirecrackerRuntime {
         }
         self.check_overcommit_admission(Some(spec), detect_host_memory())?;
         let mut settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
-        let mounts_and_vaults_ok = policy.mounts.is_empty()
-            && policy.vaults.is_empty()
-            && !policy.network.uses_tap_networking();
-        if mounts_and_vaults_ok
-            && let Some(golden) = &settings.golden_snapshot
-            && policy.disk_size_mib.is_none_or(|requested_mib| {
-                self.golden_snapshot_satisfies_disk_mib(golden, requested_mib)
-            })
-        {
-            let golden_ref = CheckpointRef::from_source(
-                golden.source_sandbox.clone(),
-                golden.checkpoint_id.clone(),
-            );
-            let started_at = Instant::now();
-            match self.restore_with_policy(id, &golden_ref, policy) {
+        if let Some(golden) = &settings.golden_snapshot {
+            match self.check_golden_snapshot_compatibility(golden, spec, policy) {
                 Ok(()) => {
-                    if let Some(record) = self.sandboxes.get_mut(id) {
-                        record.spec = Some(spec.clone());
-                    }
-                    emit_checkpoint_timing(
-                        id.as_str(),
-                        golden.checkpoint_id.as_str(),
-                        "golden_clone",
-                        started_at.elapsed(),
+                    let golden_ref = CheckpointRef::from_source(
+                        golden.source_sandbox.clone(),
+                        golden.checkpoint_id.clone(),
                     );
-                    return Ok(());
+                    let started_at = Instant::now();
+                    match self.restore_with_policy(id, &golden_ref, policy) {
+                        Ok(()) => {
+                            if let Some(record) = self.sandboxes.get_mut(id) {
+                                record.spec = Some(spec.clone());
+                            }
+                            emit_checkpoint_timing(
+                                id.as_str(),
+                                golden.checkpoint_id.as_str(),
+                                "golden_clone",
+                                started_at.elapsed(),
+                            );
+                            return Ok(());
+                        }
+                        Err(FirecrackerRuntimeError::Storage(
+                            StorageError::ManifestNotFound { .. } | StorageError::ObjectNotFound(_),
+                        )) => {
+                            eprintln!(
+                                "mabox golden snapshot missing sandbox_id={} golden={}/{} fallback=cold-boot",
+                                id.as_str(),
+                                golden.source_sandbox,
+                                golden.checkpoint_id
+                            );
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
-                Err(FirecrackerRuntimeError::Storage(
-                    StorageError::ManifestNotFound { .. } | StorageError::ObjectNotFound(_),
-                )) => {
+                Err(reason) => {
                     eprintln!(
-                        "mabox golden snapshot missing sandbox_id={} golden={}/{} fallback=cold-boot",
+                        "mabox golden snapshot skipped sandbox_id={} golden={}/{} reason={reason} fallback=cold-boot",
                         id.as_str(),
                         golden.source_sandbox,
                         golden.checkpoint_id
                     );
                 }
-                Err(error) => return Err(error),
             }
         }
         let base_blob = if let Some(parsed) = parse_cas_ref(&spec.image_ref) {

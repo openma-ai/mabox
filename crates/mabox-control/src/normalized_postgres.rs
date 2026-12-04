@@ -3412,10 +3412,32 @@ impl NormalizedPostgresStore {
         &self,
         event: &crate::CheckpointDurabilityEvent,
     ) -> Result<Option<CheckpointRecord>, ControlError> {
-        let mut rec = match self
-            .get_checkpoint_async(&event.tenant, &event.source_sandbox, &event.checkpoint_id)
-            .await?
-        {
+        let existing = if event.tenant.is_empty() {
+            let client = self.get_client().await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT payload FROM mabox_checkpoints \
+                     WHERE sandbox_id = $1 AND checkpoint_id = $2 LIMIT 1",
+                )
+                .await
+                .map_err(backend_err)?;
+            let row = client
+                .query_opt(&stmt, &[&event.source_sandbox, &event.checkpoint_id])
+                .await
+                .map_err(backend_err)?;
+            match row {
+                Some(row) => Some(
+                    row.try_get::<_, Json<CheckpointRecord>>(0)
+                        .map_err(backend_err)?
+                        .0,
+                ),
+                None => return Ok(None),
+            }
+        } else {
+            self.get_checkpoint_async(&event.tenant, &event.source_sandbox, &event.checkpoint_id)
+                .await?
+        };
+        let mut rec = match existing {
             Some(existing) => existing,
             None => CheckpointRecord {
                 tenant: event.tenant.clone(),
@@ -3472,7 +3494,7 @@ impl NormalizedPostgresStore {
             });
             let _ = self
                 .record_audit_async(
-                    &event.tenant,
+                    &saved.tenant,
                     &event.source_sandbox,
                     action,
                     &event.node_id,

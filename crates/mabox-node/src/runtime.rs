@@ -909,6 +909,55 @@ impl ManagedRuntime {
         }
     }
 
+    /// Takes and clears whether the most recent snapshot for `id` queued a
+    /// background remote upload (`CheckpointRemoteState::Uploading`).
+    pub fn take_last_checkpoint_upload_pending(&mut self, id: &SandboxId) -> bool {
+        match self {
+            Self::Firecracker(runtime) => runtime.take_last_checkpoint_upload_pending(id),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => false,
+        }
+    }
+
+    /// Returns a cloned handle to the shared node-wide background checkpoint
+    /// upload manager when enabled.
+    #[must_use]
+    pub fn shared_upload_manager(&self) -> Option<mabox_storage::CheckpointUploadManager> {
+        match self {
+            Self::Firecracker(runtime) => runtime.shared_upload_manager(),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
+    /// Blocks until all queued and in-flight background remote snapshot uploads
+    /// complete (used during graceful shutdown and Spot preemption drain).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] if draining times out or fails.
+    pub fn wait_for_pending_uploads(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .wait_for_pending_uploads(timeout)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => Ok(()),
+        }
+    }
+
     /// Triggers progressive `virtio-balloon` memory reclaim when supported.
     pub fn reclaim_memory_under_pressure(&mut self) -> usize {
         match self {

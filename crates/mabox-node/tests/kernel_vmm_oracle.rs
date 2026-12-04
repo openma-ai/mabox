@@ -5581,3 +5581,251 @@ fn adr013_netns_tap_slot_pool_zero_rebind_and_multi_shard_reuse_oracle() {
     shared_pool.shutdown();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn adr013_async_checkpoint_upload_same_node_resume_cross_node_restore_and_drain_oracle() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use mabox_node::SnapshotUploadOutcome;
+    use mabox_storage::{
+        ArtifactBackend, BlobRef, CheckpointManifest, FilesystemObjectStore, ObjectArtifactBackend,
+    };
+
+    /// Wraps a real filesystem-backed remote artifact store and gates `publish_manifest`
+    /// behind an explicit release signal so tests deterministically observe the
+    /// exact async window between local CAS commit and S3/GCS durability.
+    #[derive(Debug)]
+    struct GatedRemoteBackend {
+        inner: ObjectArtifactBackend<FilesystemObjectStore>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl ArtifactBackend for GatedRemoteBackend {
+        fn publish_blob(
+            &self,
+            digest: &mabox_storage::Digest,
+            source: &Path,
+        ) -> Result<BlobRef, StorageError> {
+            self.inner.publish_blob(digest, source)
+        }
+
+        fn fetch_blob(
+            &self,
+            digest: &mabox_storage::Digest,
+            destination: &Path,
+        ) -> Result<BlobRef, StorageError> {
+            self.inner.fetch_blob(digest, destination)
+        }
+
+        fn publish_manifest(&self, manifest: &CheckpointManifest) -> Result<(), StorageError> {
+            let (lock, cv) = &*self.gate;
+            let mut released = lock.lock().expect("gate lock");
+            while !*released {
+                released = cv.wait(released).expect("gate wait");
+            }
+            drop(released);
+            self.inner.publish_manifest(manifest)
+        }
+
+        fn fetch_manifest(
+            &self,
+            sandbox_id: &str,
+            checkpoint_id: &str,
+        ) -> Result<CheckpointManifest, StorageError> {
+            self.inner.fetch_manifest(sandbox_id, checkpoint_id)
+        }
+
+        fn list_blobs(&self) -> Result<Vec<BlobRef>, StorageError> {
+            self.inner.list_blobs()
+        }
+
+        fn list_manifests(&self) -> Result<Vec<CheckpointManifest>, StorageError> {
+            self.inner.list_manifests()
+        }
+
+        fn remove_blob(&self, digest: &mabox_storage::Digest) -> Result<(), StorageError> {
+            self.inner.remove_blob(digest)
+        }
+
+        fn remove_manifest(
+            &self,
+            sandbox_id: &str,
+            checkpoint_id: &str,
+        ) -> Result<(), StorageError> {
+            self.inner.remove_manifest(sandbox_id, checkpoint_id)
+        }
+    }
+
+    let root = unique_temp_dir("async-cp-upload");
+    let fake_fc = write_fake_firecracker(&root);
+    let kernel = root.join("vmlinux");
+    let rootfs = root.join("rootfs.ext4");
+    fs::write(&kernel, b"kernel-image").expect("write kernel");
+    fs::write(&rootfs, vec![0x42_u8; 64 * 1024]).expect("write rootfs");
+
+    let remote_dir = root.join("remote-s3");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let backend: Arc<dyn ArtifactBackend> = Arc::new(GatedRemoteBackend {
+        inner: ObjectArtifactBackend::new(FilesystemObjectStore::new(&remote_dir)),
+        gate: Arc::clone(&gate),
+    });
+
+    let state_a = root.join("node-a");
+    let mut cfg_a = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, &state_a);
+    cfg_a.evict_on_pause = true;
+    cfg_a.async_checkpoint_upload = true;
+    cfg_a.snapshot_upload_concurrency = 2;
+    let mut runtime_a = FirecrackerRuntime::new_with_backend(cfg_a, Arc::clone(&backend));
+
+    let uploader = runtime_a
+        .shared_upload_manager()
+        .expect("async upload manager must be active for remote backend");
+    let outcomes: Arc<Mutex<Vec<SnapshotUploadOutcome>>> = Arc::new(Mutex::new(Vec::new()));
+    let outcomes_cb = Arc::clone(&outcomes);
+    uploader.set_callback(move |outcome| {
+        outcomes_cb.lock().expect("outcomes lock").push(outcome);
+    });
+
+    let sb_id = SandboxId::new("sb-async").expect("valid id");
+    let sb_dir = state_a.join("sandboxes").join("sb-async");
+    let fc_sock = sb_dir.join("firecracker.sock");
+    let fc_pid = sb_dir.join("firecracker.pid");
+
+    let fc_srv = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fc_pid.is_file() {
+            assert!(Instant::now() < deadline, "timed out waiting for pid");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let listener = UnixListener::bind(&fc_sock).expect("bind fc sock");
+        let (stream, _) = listener.accept().expect("accept fc");
+        let mut reader = BufReader::new(stream);
+        while let Some((req_line, body)) = read_http_request(&mut reader) {
+            if req_line.starts_with("PUT /snapshot/create ") {
+                let payload: serde_json::Value =
+                    serde_json::from_slice(&body).expect("snapshot json");
+                let snap = payload["snapshot_path"].as_str().expect("snapshot_path");
+                let mem = payload["mem_file_path"].as_str().expect("mem_file_path");
+                fs::write(snap, b"async-vmstate-bytes").expect("write snap");
+                fs::write(mem, vec![0x77_u8; 8 * PAGE]).expect("write mem");
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .expect("write 204");
+            if req_line.starts_with("PUT /snapshot/create ") {
+                break;
+            }
+        }
+    });
+
+    let spec = SandboxSpec {
+        image_ref: rootfs.display().to_string(),
+        vcpu_count: 1,
+        memory_mib: 128,
+        hard_ttl: Some(Duration::from_secs(3600)),
+        lease_ttl: Some(Duration::from_secs(600)),
+        renewal_window: Duration::from_secs(30),
+    };
+    runtime_a
+        .launch_with_policy(&sb_id, &spec, &SandboxPolicy::default())
+        .expect("launch sb-async");
+    runtime_a.pause(&sb_id).expect("pause sb-async");
+
+    // 1) Pause snapshot MUST return immediately while remote S3 gate is CLOSED,
+    //    evict host VM RAM, mark upload pending, and persist a durable WAL entry.
+    let cp = CheckpointRef::new("cp-async");
+    runtime_a
+        .snapshot(&sb_id, &cp)
+        .expect("async local snapshot commit should not block on gated remote backend");
+    fc_srv.join().expect("fc mock exited");
+
+    assert!(
+        runtime_a.take_last_checkpoint_upload_pending(&sb_id),
+        "runtime must signal pending remote upload for control-plane hard-affinity"
+    );
+    assert!(
+        uploader.is_pending("sb-async", "cp-async"),
+        "upload manager must track cp-async as active while remote gate is closed"
+    );
+    assert!(
+        !runtime_a
+            .storage()
+            .list_pending_remote_uploads()
+            .expect("list wal")
+            .is_empty(),
+        "durable WAL entry must exist on disk until remote upload completes"
+    );
+
+    // 2) Same-node resume/fork succeeds immediately from local pinned CAS while S3 upload is pending,
+    //    whereas a cold peer node cannot fetch from remote yet.
+    let same_node_clone = SandboxId::new("sb-async-local").expect("valid id");
+    let clone_dir = state_a.join("sandboxes").join("sb-async-local");
+    let (clone_srv, _clone_rx) = spawn_mock_fc_server(
+        clone_dir.join("firecracker.sock"),
+        clone_dir.join("firecracker.pid"),
+        "PATCH /vm ",
+    );
+    runtime_a
+        .restore_from(&same_node_clone, "sb-async", &cp)
+        .expect("same-node restore must work immediately from local CAS while uploading");
+    clone_srv.join().expect("clone server exited");
+    runtime_a
+        .destroy(&same_node_clone)
+        .expect("destroy same-node clone");
+
+    let state_b = root.join("node-b");
+    let cfg_b = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, &state_b);
+    let mut runtime_b = FirecrackerRuntime::new_with_backend(cfg_b, Arc::clone(&backend));
+    assert!(
+        runtime_b
+            .storage()
+            .load_checkpoint("sb-async", "cp-async")
+            .is_err(),
+        "cold peer node must NOT see checkpoint remotely before gate releases"
+    );
+
+    // 3) Release remote upload gate -> wait_for_pending_uploads drains cleanly,
+    //    emits Durable callback, removes WAL, and cold peer node restores cleanly!
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().expect("gate lock") = true;
+        cv.notify_all();
+    }
+    runtime_a
+        .wait_for_pending_uploads(Duration::from_secs(5))
+        .expect("drain pending uploads");
+    assert!(!uploader.is_pending("sb-async", "cp-async"));
+    assert!(
+        runtime_a
+            .storage()
+            .list_pending_remote_uploads()
+            .expect("list wal after drain")
+            .is_empty(),
+        "WAL must be cleared after remote durability confirmation"
+    );
+    let emitted = outcomes.lock().expect("outcomes lock").clone();
+    assert_eq!(
+        emitted,
+        vec![SnapshotUploadOutcome::Durable {
+            sandbox_id: "sb-async".to_owned(),
+            checkpoint_id: "cp-async".to_owned(),
+        }]
+    );
+
+    let peer_sb = SandboxId::new("sb-async-peer").expect("valid id");
+    let peer_dir = state_b.join("sandboxes").join("sb-async-peer");
+    let (peer_srv, _peer_rx) = spawn_mock_fc_server(
+        peer_dir.join("firecracker.sock"),
+        peer_dir.join("firecracker.pid"),
+        "PATCH /vm ",
+    );
+    runtime_b
+        .restore_from(&peer_sb, "sb-async", &cp)
+        .expect("cold peer node must restore cleanly after remote durability");
+    peer_srv.join().expect("peer server exited");
+    runtime_b.destroy(&peer_sb).expect("destroy peer sb");
+
+    let _ = fs::remove_dir_all(&root);
+}

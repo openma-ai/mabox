@@ -2759,8 +2759,11 @@ impl ControlServer {
         event: &CheckpointDurabilityEvent,
     ) -> Result<Option<CheckpointRecord>, ControlError> {
         let updated = self.repo.apply_checkpoint_durability_event(event).await?;
+        let notify_tenant = updated
+            .as_ref()
+            .map_or(event.tenant.as_str(), |cp| cp.tenant.as_str());
         self.runtime
-            .notify_checkpoint(&event.tenant, &event.source_sandbox, &event.checkpoint_id);
+            .notify_checkpoint(notify_tenant, &event.source_sandbox, &event.checkpoint_id);
         Ok(updated)
     }
 
@@ -2796,6 +2799,32 @@ impl ControlServer {
         proxy_egress_bytes: Option<u64>,
         paused_storage_bytes: Option<u64>,
     ) -> Result<crate::SandboxRecord, ControlError> {
+        self.apply_node_event_typed_with_durability(
+            tenant,
+            sandbox,
+            event,
+            proxy_egress_bytes,
+            paused_storage_bytes,
+            None,
+        )
+        .await
+    }
+
+    /// Commits a node lifecycle event directly in-process with optional
+    /// checkpoint remote durability metadata (ADR-013 PR C).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the key is invalid or the event is rejected.
+    pub async fn apply_node_event_typed_with_durability(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        event: &NodeEvent,
+        proxy_egress_bytes: Option<u64>,
+        paused_storage_bytes: Option<u64>,
+        checkpoint_remote_state: Option<CheckpointRemoteState>,
+    ) -> Result<crate::SandboxRecord, ControlError> {
         apply_node_event_inner(
             self.repo.as_ref(),
             self.audit_store.as_ref(),
@@ -2805,7 +2834,7 @@ impl ControlServer {
             event,
             proxy_egress_bytes,
             paused_storage_bytes,
-            None,
+            checkpoint_remote_state,
         )
         .await
     }
@@ -5841,8 +5870,11 @@ impl ControlServer {
             .await
         {
             Ok(updated) => {
+                let notify_tenant = updated
+                    .as_ref()
+                    .map_or(envelope.event.tenant.as_str(), |cp| cp.tenant.as_str());
                 self.runtime.notify_checkpoint(
-                    &envelope.event.tenant,
+                    notify_tenant,
                     &envelope.event.source_sandbox,
                     &envelope.event.checkpoint_id,
                 );
@@ -5886,8 +5918,11 @@ impl ControlServer {
             .await
         {
             Ok(updated) => {
+                let notify_tenant = updated
+                    .as_ref()
+                    .map_or(envelope.event.tenant.as_str(), |cp| cp.tenant.as_str());
                 self.runtime.notify_checkpoint(
-                    &envelope.event.tenant,
+                    notify_tenant,
                     &envelope.event.source_sandbox,
                     &envelope.event.checkpoint_id,
                 );

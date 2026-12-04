@@ -6291,15 +6291,25 @@ impl LsmStore {
         &self,
         event: &CheckpointDurabilityEvent,
     ) -> Result<Option<CheckpointRecord>, ControlError> {
+        let cp_g = self.inner.checkpoints.pin();
+        let resolved_tenant = if event.tenant.is_empty() {
+            let Some((tenant, _, _)) = cp_g.iter().find_map(|(k, _)| {
+                (k.1 == event.source_sandbox && k.2 == event.checkpoint_id).then_some(k)
+            }) else {
+                return Ok(None);
+            };
+            tenant.clone()
+        } else {
+            event.tenant.clone()
+        };
         let key = (
-            event.tenant.clone(),
+            resolved_tenant.clone(),
             event.source_sandbox.clone(),
             event.checkpoint_id.clone(),
         );
-        let cp_g = self.inner.checkpoints.pin();
         let fallback_pool = mabox_core::SandboxId::new(event.source_sandbox.clone())
             .ok()
-            .and_then(|sb_id| SandboxKey::new(&event.tenant, sb_id).ok())
+            .and_then(|sb_id| SandboxKey::new(&resolved_tenant, sb_id).ok())
             .and_then(|sb_key| {
                 self.inner
                     .sandboxes
@@ -6337,7 +6347,7 @@ impl LsmStore {
                 }
             }
             None => CheckpointRecord {
-                tenant: event.tenant.clone(),
+                tenant: resolved_tenant,
                 sandbox: event.source_sandbox.clone(),
                 checkpoint_id: event.checkpoint_id.clone(),
                 status: CheckpointStatus::Active,
@@ -6373,7 +6383,7 @@ impl LsmStore {
             let audit = AuditEvent {
                 event_id: format!("audit-{audit_seq}"),
                 at_unix_ms: event.at_unix_ms,
-                tenant: event.tenant.clone(),
+                tenant: updated.tenant.clone(),
                 sandbox: event.source_sandbox.clone(),
                 action: action.to_owned(),
                 actor: event.node_id.clone(),

@@ -414,6 +414,18 @@ impl ControlTransport for HttpControlTransport {
         event: NodeEvent,
         telemetry: SandboxTelemetrySnapshot,
     ) -> Result<(), String> {
+        self.post_event_with_durability(tenant, sandbox, event, telemetry, None)
+            .await
+    }
+
+    async fn post_event_with_durability(
+        &self,
+        tenant: String,
+        sandbox: String,
+        event: NodeEvent,
+        telemetry: SandboxTelemetrySnapshot,
+        checkpoint_remote_state: Option<mabox_control::CheckpointRemoteState>,
+    ) -> Result<(), String> {
         let body = NodeEventRequest {
             tenant,
             sandbox,
@@ -421,8 +433,21 @@ impl ControlTransport for HttpControlTransport {
             registration_token: self.registration_token.clone(),
             proxy_egress_bytes: telemetry.proxy_egress_bytes,
             paused_storage_bytes: telemetry.paused_storage_bytes,
+            checkpoint_remote_state,
         };
         self.post_event_json("/v1/event".to_owned(), body).await
+    }
+
+    async fn post_checkpoint_durability_event(
+        &self,
+        event: mabox_control::CheckpointDurabilityEvent,
+    ) -> Result<(), String> {
+        let body = CheckpointDurabilityEventRequest {
+            event,
+            registration_token: self.registration_token.clone(),
+        };
+        self.post_event_json("/v1/checkpoints/durability".to_owned(), body)
+            .await
     }
 
     async fn post_exec_event(
@@ -557,6 +582,7 @@ fn build_control_backend_runtime(
     emit_banner: bool,
     shared_storage: Option<mabox_storage::LayerStore>,
     shared_tap_pool: Option<mabox_node::TapSlotPool>,
+    shared_upload_manager: Option<mabox_node::SnapshotUploadManager>,
     shared_macos_slots: Option<Arc<MacosVmSlotCoordinator>>,
 ) -> Result<
     (
@@ -593,7 +619,7 @@ fn build_control_backend_runtime(
             if emit_banner {
                 let preset_name = HostPreset::from_env().map_or("balanced", HostPreset::as_str);
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=firecracker preset={preset_name} node_id={node_id} pool={node_pool} edge_tunnels={edge_tunnel_count} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={initial_memory_mib} overcommit_cpu={:.2}x overcommit_mem={:.2}x max_host_mem_pct={} pin_physical_cores={} huge_pages={:?} hot_cache_mib={} warm_cache_mib={} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} chunked_lazy_memory={} remote_prefetch_chunks={} remote_eager_prefetch_mib={} max_memory_layers={:?} profiles={}",
+                    "mabox-node-agent control transport ready runtime=firecracker preset={preset_name} node_id={node_id} pool={node_pool} edge_tunnels={edge_tunnel_count} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={initial_memory_mib} overcommit_cpu={:.2}x overcommit_mem={:.2}x max_host_mem_pct={} pin_physical_cores={} huge_pages={:?} hot_cache_mib={} warm_cache_mib={} kvm={} vsock={} tun={} uffd_supported={} uffd_enabled={} chunked_lazy_memory={} remote_prefetch_chunks={} remote_eager_prefetch_mib={} max_memory_layers={:?} async_checkpoint_upload={} snapshot_upload_concurrency={} snapshot_upload_max_pending_mib={} profiles={}",
                     overcommit.cpu_ratio,
                     overcommit.memory_ratio,
                     overcommit.max_host_memory_utilization_pct,
@@ -610,14 +636,18 @@ fn build_control_backend_runtime(
                     config.remote_prefetch_chunks,
                     config.remote_eager_prefetch_mib,
                     config.max_memory_layers,
+                    config.async_checkpoint_upload,
+                    config.snapshot_upload_concurrency,
+                    config.snapshot_upload_max_pending_bytes / (1024 * 1024),
                     profiles.list().len()
                 );
             }
             let runtime = if let Some(storage) = shared_storage {
                 ManagedRuntime::Firecracker(Box::new(
-                    FirecrackerRuntime::new_with_shared_storage_and_tap_pool(
+                    FirecrackerRuntime::new_with_shared_resources(
                         config,
                         storage,
+                        shared_upload_manager,
                         shared_tap_pool,
                     ),
                 ))
@@ -916,13 +946,16 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         true,
         None,
         None,
+        None,
         shared_macos_slots.clone(),
     )?;
     // Share ONE initialized LayerStore (and its single GcsObjectStore Tokio runtime,
-    // `known_remote`, `verified_cache`, and `lazy_memory_cache`) and ONE node-wide
-    // pre-allocated `TapSlotPool` across all worker shards.
+    // `known_remote`, `verified_cache`, and `lazy_memory_cache`), ONE node-wide
+    // pre-allocated `TapSlotPool`, and ONE bounded `CheckpointUploadManager` pool
+    // across all worker shards.
     let shared_storage = first_runtime.shared_storage();
     let shared_tap_pool = first_runtime.shared_tap_pool();
+    let shared_upload_manager = first_runtime.shared_upload_manager();
     let reattach_enabled = env::var("MABOX_REATTACH_ON_RESTART").map_or(true, |raw| {
         !matches!(
             raw.trim().to_ascii_lowercase().as_str(),
@@ -966,6 +999,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             false,
             shared_storage.clone(),
             shared_tap_pool.clone(),
+            shared_upload_manager.clone(),
             shared_macos_slots.clone(),
         )?;
         shard_vec.push(Arc::new(tokio::sync::Mutex::new(LoopbackNode::new(
@@ -1497,6 +1531,14 @@ struct CheckpointDeleteEventRequest {
 }
 
 #[derive(Debug, Serialize)]
+struct CheckpointDurabilityEventRequest {
+    #[serde(flatten)]
+    event: mabox_control::CheckpointDurabilityEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 #[allow(clippy::struct_excessive_bools)]
 struct NodePollRequest {
     node_id: String,
@@ -1607,6 +1649,8 @@ struct NodeEventRequest {
     proxy_egress_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     paused_storage_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_remote_state: Option<mabox_control::CheckpointRemoteState>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2520,6 +2564,7 @@ fn parse_overcommit_config(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn runtime_config(
     firecracker_bin: PathBuf,
     kernel_image: PathBuf,
@@ -2592,6 +2637,23 @@ fn runtime_config(
         preset_defaults.default_huge_pages,
     )
     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    config.async_checkpoint_upload = parse_bool_env_default(
+        env::var("MABOX_ASYNC_CHECKPOINT_UPLOAD").ok().as_deref(),
+        true,
+    );
+    config.snapshot_upload_concurrency = env::var("MABOX_SNAPSHOT_UPLOAD_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(mabox_node::DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY);
+    config.snapshot_upload_max_pending_bytes =
+        match env::var("MABOX_SNAPSHOT_UPLOAD_MAX_PENDING_MIB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+        {
+            Some(mib) => mib.saturating_mul(1024 * 1024),
+            None => mabox_node::default_snapshot_upload_max_pending_bytes(&config.state_dir),
+        };
     config.balloon = parse_balloon_config(
         env::var("MABOX_BALLOON_MIB").ok().as_deref(),
         env::var("MABOX_FREE_PAGE_REPORTING").ok().as_deref(),

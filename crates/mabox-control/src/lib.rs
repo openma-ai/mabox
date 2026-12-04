@@ -8703,7 +8703,7 @@ impl<S: ControlStore> ControlPlane<S> {
     ) -> Result<Option<CheckpointRecord>, ControlError> {
         self.mutate(|state| {
             let pos = state.checkpoints.iter().position(|cp| {
-                cp.tenant == event.tenant
+                (event.tenant.is_empty() || cp.tenant == event.tenant)
                     && cp.sandbox == event.source_sandbox
                     && cp.checkpoint_id == event.checkpoint_id
             });
@@ -8730,6 +8730,10 @@ impl<S: ControlStore> ControlPlane<S> {
                     }
                 }
                 cp.clone()
+            } else if event.tenant.is_empty() {
+                // Crash-recovery WAL replay without a cached tenant only updates
+                // existing checkpoint records; never fabricate a blank-tenant entry.
+                return Ok(None);
             } else {
                 // Handle rare race where fast background upload completes and reports
                 // durability before the node's Paused event creates the record.
@@ -8770,7 +8774,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 state.audit_events.push(AuditEvent {
                     event_id: format!("audit-{}", state.next_sequence),
                     at_unix_ms: event.at_unix_ms,
-                    tenant: event.tenant.clone(),
+                    tenant: updated.tenant.clone(),
                     sandbox: event.source_sandbox.clone(),
                     action: action.to_owned(),
                     actor: event.node_id.clone(),
@@ -14001,11 +14005,13 @@ mod tests {
             .expect_err("must block cross-node placement while uploading");
         assert!(err.contains("awaiting_checkpoint_durability"), "got: {err}");
 
-        // 3) Once background upload confirms Durable, node-peer becomes immediately selectable
-        // and a stale out-of-order Uploading report CANNOT regress it back to Uploading!
+        // 3) Once background upload confirms Durable (even via crash-recovery WAL replay
+        // where tenant is empty and resolved by globally-unique sandbox+checkpoint),
+        // node-peer becomes immediately selectable and a stale out-of-order Uploading
+        // report CANNOT regress it back to Uploading!
         let durable = plane
             .apply_checkpoint_durability_event(&CheckpointDurabilityEvent {
-                tenant: "t1".to_owned(),
+                tenant: String::new(),
                 source_sandbox: "sb-async".to_owned(),
                 checkpoint_id: "cp-async".to_owned(),
                 node_id: "node-owner".to_owned(),
@@ -14014,6 +14020,7 @@ mod tests {
             })
             .expect("durable")
             .expect("rec");
+        assert_eq!(durable.tenant, "t1");
         assert!(durable.remote_state.is_durable());
         assert_eq!(durable.durable_unix_ms, Some(1_300));
 

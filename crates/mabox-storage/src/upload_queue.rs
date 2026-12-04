@@ -121,6 +121,22 @@ struct UploadQueueInner {
     done_cv: Condvar,
 }
 
+struct ShutdownGuard {
+    inner: Arc<UploadQueueInner>,
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.shutdown = true;
+        self.inner.work_cv.notify_all();
+    }
+}
+
 /// Bounded multi-threaded background uploader managing durable remote checkpoint
 /// publication, disk-admission backpressure, crash-recovery WAL replay, and
 /// graceful drain synchronization.
@@ -128,6 +144,7 @@ struct UploadQueueInner {
 pub struct CheckpointUploadManager {
     inner: Arc<UploadQueueInner>,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    _shutdown_guard: Arc<ShutdownGuard>,
 }
 
 impl std::fmt::Debug for CheckpointUploadManager {
@@ -176,9 +193,13 @@ impl CheckpointUploadManager {
                 handles.push(handle);
             }
         }
+        let shutdown_guard = Arc::new(ShutdownGuard {
+            inner: Arc::clone(&inner),
+        });
         Self {
             inner,
             workers: Arc::new(Mutex::new(handles)),
+            _shutdown_guard: shutdown_guard,
         }
     }
 
@@ -193,6 +214,17 @@ impl CheckpointUploadManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.callback = Some(Arc::new(callback));
+    }
+
+    /// Removes any registered completion callback, releasing any captured sender
+    /// handles during graceful shutdown.
+    pub fn clear_callback(&self) {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.callback = None;
     }
 
     /// Returns the number of queued + currently uploading checkpoints.
@@ -491,7 +523,20 @@ fn upload_worker_loop(inner: &UploadQueueInner) {
             }
         };
 
-        let callback = {
+        // Invoke completion callback BEFORE removing `key` from `active` and
+        // signaling `done_cv` so `wait_for_checkpoint` / `wait_for_all_drained`
+        // strictly happens-after callback delivery.
+        let callback = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .callback
+            .clone();
+        if let Some(cb) = callback {
+            cb(outcome.clone());
+        }
+
+        {
             let mut guard = inner
                 .state
                 .lock()
@@ -510,14 +555,8 @@ fn upload_worker_loop(inner: &UploadQueueInner) {
                     guard.completed.remove(&oldest);
                 }
             }
-            let cb = guard.callback.clone();
             inner.space_cv.notify_all();
             inner.done_cv.notify_all();
-            cb
-        };
-
-        if let Some(cb) = callback {
-            cb(outcome);
         }
     }
 }

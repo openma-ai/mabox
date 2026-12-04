@@ -244,6 +244,7 @@ impl ControlTransport for DirectControlTransport {
                 reattach_mode: request.reattach_mode,
                 reattached_sandboxes: request.reattached_sandboxes,
                 preserved_sandboxes: request.preserved_sandboxes,
+                supports_direct_exec: request.supports_direct_exec,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -545,6 +546,8 @@ pub async fn start_dev_server(
         lifecycle_concurrency: concurrency,
         exec_concurrency: concurrency.saturating_mul(4).max(32),
         long_poll_ms: Some(LOCAL_LONG_POLL_WAIT_MS),
+        active_long_poll_ms: None,
+        active_long_poll_grace: Duration::ZERO,
         idle_poll_initial: Duration::from_millis(25),
         idle_poll_max: Duration::from_millis(250),
         local_gc_interval: None,

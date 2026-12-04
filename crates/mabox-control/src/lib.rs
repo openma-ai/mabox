@@ -56,8 +56,8 @@ pub use checkpoints::{
     check_checkpoint_delete_safety, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
 };
 pub use live_relay::{
-    DataRpcResultPayload, ExecSignalEvent, NodeDataRpcDispatch, NodeExecSignalDispatch,
-    SandboxDataRpcKind,
+    CachedSandboxRoute, DataRpcResultPayload, DirectExecHub, DirectExecSnapshot, ExecSignalEvent,
+    NodeDataRpcDispatch, NodeExecSignalDispatch, SandboxDataRpcKind, SandboxRouteCache,
 };
 pub use lsm_store::{LsmDurability, LsmStore};
 pub use mabox_protocol::{DirEntry, ExecSignal, OutputStream};

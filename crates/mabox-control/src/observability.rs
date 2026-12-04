@@ -1263,6 +1263,10 @@ pub struct ControlMetrics {
     exec_stream_chunks_total: AtomicU64,
     exec_signals_total: AtomicU64,
     data_rpcs_total: AtomicU64,
+    route_cache_hits_total: AtomicU64,
+    route_cache_misses_total: AtomicU64,
+    direct_execs_total: AtomicU64,
+    zero_db_poll_wakeups_total: AtomicU64,
 }
 
 impl Default for ControlMetrics {
@@ -1284,6 +1288,10 @@ impl ControlMetrics {
             exec_stream_chunks_total: AtomicU64::new(0),
             exec_signals_total: AtomicU64::new(0),
             data_rpcs_total: AtomicU64::new(0),
+            route_cache_hits_total: AtomicU64::new(0),
+            route_cache_misses_total: AtomicU64::new(0),
+            direct_execs_total: AtomicU64::new(0),
+            zero_db_poll_wakeups_total: AtomicU64::new(0),
         }
     }
 
@@ -1337,9 +1345,31 @@ impl ControlMetrics {
         self.exec_signals_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Records one control-relayed data RPC (archive/process list).
+    /// Records one control-relayed data RPC (archive/process list/direct exec).
     pub fn inc_data_rpc(&self) {
         self.data_rpcs_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one sandbox route cache hit (0 DB reads).
+    pub fn inc_route_cache_hit(&self) {
+        self.route_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one sandbox route cache miss (fell back to repository lookup).
+    pub fn inc_route_cache_miss(&self) {
+        self.route_cache_misses_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one zero-DB direct `POST /v1/exec` handled via in-memory `DataRpcHub`.
+    pub fn inc_direct_exec(&self) {
+        self.direct_execs_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one worker long-poll wakeup served directly from in-memory data RPCs with 0 DB queries.
+    pub fn inc_zero_db_poll_wakeup(&self) {
+        self.zero_db_poll_wakeups_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Renders all control-plane metrics in Prometheus `0.0.4` text format.
@@ -1433,13 +1463,60 @@ impl ControlMetrics {
 
         let _ = writeln!(
             out,
-            "# HELP mabox_control_data_rpcs_total Control-relayed sandbox data RPCs (processes/archives)."
+            "# HELP mabox_control_data_rpcs_total Control-relayed sandbox data RPCs (processes/archives/direct exec)."
         );
         let _ = writeln!(out, "# TYPE mabox_control_data_rpcs_total counter");
         let _ = writeln!(
             out,
             "mabox_control_data_rpcs_total {}",
             self.data_rpcs_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_control_route_cache_hits_total Sandbox routing lookups served from short-TTL memory cache (0 DB reads)."
+        );
+        let _ = writeln!(out, "# TYPE mabox_control_route_cache_hits_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_control_route_cache_hits_total {}",
+            self.route_cache_hits_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_control_route_cache_misses_total Sandbox routing lookups that queried the backing repository."
+        );
+        let _ = writeln!(out, "# TYPE mabox_control_route_cache_misses_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_control_route_cache_misses_total {}",
+            self.route_cache_misses_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_control_direct_execs_total Synchronous POST /v1/exec calls served via zero-DB memory fast-path."
+        );
+        let _ = writeln!(out, "# TYPE mabox_control_direct_execs_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_control_direct_execs_total {}",
+            self.direct_execs_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_control_zero_db_poll_wakeups_total Worker poll wakeups served directly from in-memory data RPCs with 0 DB queries."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_control_zero_db_poll_wakeups_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_control_zero_db_poll_wakeups_total {}",
+            self.zero_db_poll_wakeups_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

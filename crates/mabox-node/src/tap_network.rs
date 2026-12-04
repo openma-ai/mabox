@@ -28,6 +28,24 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+fn global_linux_tap_slots() -> &'static Mutex<BTreeSet<u32>> {
+    static SLOTS: OnceLock<Mutex<BTreeSet<u32>>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn host_tap_exists(slot: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/sys/class/net/mbxtap{slot}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = slot;
+        false
+    }
+}
 
 use mabox_control::{
     NetworkAction, NetworkDirection, NetworkPolicy, NetworkRule, validate_network_rule,
@@ -271,7 +289,20 @@ pub struct TapSlotAllocator {
     base_network: u32,
     max_slots: u32,
     in_use: BTreeSet<u32>,
+    global_claimed: BTreeSet<u32>,
     next_hint: u32,
+}
+
+impl Drop for TapSlotAllocator {
+    fn drop(&mut self) {
+        if !self.global_claimed.is_empty()
+            && let Ok(mut global) = global_linux_tap_slots().lock()
+        {
+            for slot in &self.global_claimed {
+                global.remove(slot);
+            }
+        }
+    }
 }
 
 impl TapSlotAllocator {
@@ -301,6 +332,7 @@ impl TapSlotAllocator {
             base_network,
             max_slots,
             in_use: BTreeSet::new(),
+            global_claimed: BTreeSet::new(),
             next_hint: 1,
         })
     }
@@ -312,6 +344,7 @@ impl TapSlotAllocator {
             base_network: u32::from_be_bytes([172, 16, 0, 0]),
             max_slots: 16_383,
             in_use: BTreeSet::new(),
+            global_claimed: BTreeSet::new(),
             next_hint: 1,
         }
     }
@@ -322,7 +355,14 @@ impl TapSlotAllocator {
         if slot == 0 || slot > self.max_slots {
             return false;
         }
-        self.in_use.insert(slot)
+        let inserted = self.in_use.insert(slot);
+        if inserted && host_tap_exists(slot) {
+            if let Ok(mut global) = global_linux_tap_slots().lock() {
+                global.insert(slot);
+            }
+            self.global_claimed.insert(slot);
+        }
+        inserted
     }
 
     /// Allocates the next available `/30` point-to-point guest link.
@@ -337,10 +377,27 @@ impl TapSlotAllocator {
                 config.subnet_cidr, self.max_slots
             ));
         }
+        let use_global = config.backend == TapBackendKind::LinuxSystem;
+        let mut global_guard = if use_global {
+            Some(
+                global_linux_tap_slots()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        } else {
+            None
+        };
         let mut candidate = self.next_hint.clamp(1, self.max_slots);
         for _ in 0..self.max_slots {
-            if !self.in_use.contains(&candidate) {
+            let busy_global = global_guard
+                .as_ref()
+                .is_some_and(|g| g.contains(&candidate) || host_tap_exists(candidate));
+            if !self.in_use.contains(&candidate) && !busy_global {
                 self.in_use.insert(candidate);
+                if let Some(ref mut g) = global_guard {
+                    g.insert(candidate);
+                    self.global_claimed.insert(candidate);
+                }
                 self.next_hint = if candidate >= self.max_slots {
                     1
                 } else {
@@ -363,6 +420,11 @@ impl TapSlotAllocator {
     /// Releases a previously allocated `/30` slot back into the pool.
     pub fn release(&mut self, slot: u32) {
         self.in_use.remove(&slot);
+        if self.global_claimed.remove(&slot)
+            && let Ok(mut global) = global_linux_tap_slots().lock()
+        {
+            global.remove(&slot);
+        }
     }
 
     #[must_use]

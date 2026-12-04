@@ -16,6 +16,11 @@ use serde::{Deserialize, Serialize};
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Minimum socket read/write timeout for `PUT /snapshot/create`.
+///
+/// Full memory snapshots for 8–16 GiB microVMs on SATA SSDs or shared disks
+/// can legitimately take 15–30 seconds to flush dirty pages and fsync.
+const SNAPSHOT_CREATE_MIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A synchronous client for the Firecracker Unix-socket API.
 #[derive(Clone, Debug)]
@@ -216,7 +221,12 @@ impl FirecrackerClient {
     /// Returns [`FirecrackerError`] when the API socket cannot be reached or
     /// Firecracker rejects the snapshot request.
     pub fn create_snapshot(&self, request: &SnapshotCreate) -> Result<(), FirecrackerError> {
-        self.put_json("/snapshot/create", request)
+        self.request_json_with_timeout(
+            "PUT",
+            "/snapshot/create",
+            request,
+            self.timeout.max(SNAPSHOT_CREATE_MIN_TIMEOUT),
+        )
     }
 
     /// Loads a snapshot into a fresh Firecracker process.
@@ -278,11 +288,21 @@ impl FirecrackerClient {
         path: &str,
         value: &T,
     ) -> Result<(), FirecrackerError> {
+        self.request_json_with_timeout(method, path, value, self.timeout)
+    }
+
+    fn request_json_with_timeout<T: Serialize>(
+        &self,
+        method: &str,
+        path: &str,
+        value: &T,
+        timeout: Duration,
+    ) -> Result<(), FirecrackerError> {
         #[cfg(unix)]
         {
             let body = serde_json::to_vec(value).map_err(FirecrackerError::Serialize)?;
             let request = render_json_request_bytes(method, path, &body, "close");
-            let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
+            let stream = connect_unix_stream(&self.socket_path, timeout)?;
             let mut reader = BufReader::new(stream);
             reader
                 .get_mut()
@@ -294,7 +314,7 @@ impl FirecrackerClient {
         }
         #[cfg(not(unix))]
         {
-            let _ = (method, path, value);
+            let _ = (method, path, value, timeout);
             Err(FirecrackerError::Connect(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Firecracker Unix socket API requires Linux/Unix",
@@ -538,7 +558,12 @@ impl FirecrackerSession {
     /// Returns [`FirecrackerError`] when the API socket cannot be reached or
     /// Firecracker rejects the snapshot request.
     pub fn create_snapshot(&mut self, request: &SnapshotCreate) -> Result<(), FirecrackerError> {
-        self.put_json("/snapshot/create", request)
+        self.request_json_with_timeout(
+            "PUT",
+            "/snapshot/create",
+            request,
+            self.timeout.max(SNAPSHOT_CREATE_MIN_TIMEOUT),
+        )
     }
 
     /// Loads a snapshot into a fresh Firecracker process.
@@ -624,6 +649,16 @@ impl FirecrackerSession {
         path: &str,
         value: &T,
     ) -> Result<(), FirecrackerError> {
+        self.request_json_with_timeout(method, path, value, self.timeout)
+    }
+
+    fn request_json_with_timeout<T: Serialize>(
+        &mut self,
+        method: &str,
+        path: &str,
+        value: &T,
+        timeout: Duration,
+    ) -> Result<(), FirecrackerError> {
         #[cfg(unix)]
         {
             let body = serde_json::to_vec(value).map_err(FirecrackerError::Serialize)?;
@@ -632,9 +667,19 @@ impl FirecrackerSession {
             for attempt in 0..2_u8 {
                 let reused = self.reader.is_some();
                 let reader = if let Some(reader) = self.reader.as_mut() {
+                    if timeout != self.timeout {
+                        reader
+                            .get_mut()
+                            .set_read_timeout(Some(timeout))
+                            .map_err(FirecrackerError::ConfigureSocket)?;
+                        reader
+                            .get_mut()
+                            .set_write_timeout(Some(timeout))
+                            .map_err(FirecrackerError::ConfigureSocket)?;
+                    }
                     reader
                 } else {
-                    let stream = connect_unix_stream(&self.socket_path, self.timeout)?;
+                    let stream = connect_unix_stream(&self.socket_path, timeout)?;
                     self.reader.insert(BufReader::new(stream))
                 };
 
@@ -648,6 +693,11 @@ impl FirecrackerSession {
                     Ok(response) => {
                         if !response.keep_alive {
                             self.reader = None;
+                        } else if timeout != self.timeout
+                            && let Some(reader) = self.reader.as_mut()
+                        {
+                            let _ = reader.get_mut().set_read_timeout(Some(self.timeout));
+                            let _ = reader.get_mut().set_write_timeout(Some(self.timeout));
                         }
                         return check_http_response(&response);
                     }
@@ -665,7 +715,14 @@ impl FirecrackerSession {
         }
         #[cfg(not(unix))]
         {
-            let _ = (&self.socket_path, self.timeout, method, path, value);
+            let _ = (
+                &self.socket_path,
+                self.timeout,
+                method,
+                path,
+                value,
+                timeout,
+            );
             Err(FirecrackerError::Connect(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Firecracker Unix socket API requires Linux/Unix",
@@ -2264,13 +2321,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn get_instance_info_reads_live_vmm_state() {
-        let socket_path = std::env::temp_dir().join(format!(
-            "mabox-fc-info-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
+        let socket_path = unique_socket_path("fc-info");
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path).expect("bind unix listener");
 
@@ -2305,5 +2356,90 @@ mod tests {
         let req_line = server.join().expect("server join");
         let _ = std::fs::remove_file(&socket_path);
         assert!(req_line.starts_with("GET / HTTP/1.1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_snapshot_uses_extended_timeout_and_restores_session_timeout() {
+        let socket_path = unique_socket_path("snap-to");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("bind unix listener");
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+
+            // Helper to read one HTTP request with Content-Length body.
+            let mut read_req = || -> String {
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).expect("read req line");
+                let mut content_len = 0_usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).expect("read hdr");
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().expect("parse content-length");
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0_u8; content_len];
+                    reader.read_exact(&mut body).expect("read body");
+                }
+                req_line
+            };
+
+            // 1. Fast GET / to establish a keep-alive stream.
+            let req1 = read_req();
+            assert!(req1.starts_with("GET / HTTP/1.1"));
+            let info_body = r#"{"id":"sb-snap","state":"Paused","vmm_version":"1.18.0","app_name":"Firecracker"}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{info_body}",
+                info_body.len()
+            );
+            stream.write_all(resp1.as_bytes()).expect("write resp1");
+
+            // 2. Slow PUT /snapshot/create exceeding the session's 80ms default timeout.
+            let req2 = read_req();
+            assert!(req2.starts_with("PUT /snapshot/create HTTP/1.1"));
+            std::thread::sleep(Duration::from_millis(220));
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+                .expect("write resp2");
+
+            // 3. Another slow GET / to verify the session timeout was restored to 80ms.
+            let req3 = read_req();
+            assert!(req3.starts_with("GET / HTTP/1.1"));
+            std::thread::sleep(Duration::from_millis(220));
+            let _ = stream.write_all(resp1.as_bytes());
+        });
+
+        let mut session =
+            crate::FirecrackerSession::new(&socket_path).with_timeout(Duration::from_millis(80));
+        let info = session.get_instance_info().expect("initial keep-alive GET");
+        assert_eq!(info.id, "sb-snap");
+
+        // Must succeed even though server sleeps 220ms (> 80ms session timeout).
+        session
+            .create_snapshot(&crate::SnapshotCreate {
+                snapshot_type: crate::SnapshotType::Full,
+                snapshot_path: "/tmp/vmstate".to_owned(),
+                mem_file_path: "/tmp/mem".to_owned(),
+                sync_snapshot_files: Some(false),
+            })
+            .expect("create_snapshot should use extended timeout");
+
+        // Subsequent non-snapshot call must time out again after 80ms.
+        let err = session
+            .get_instance_info()
+            .expect_err("subsequent GET must restore short session timeout");
+        assert!(matches!(err, crate::FirecrackerError::Read(_)));
+
+        server.join().expect("server join");
+        let _ = std::fs::remove_file(&socket_path);
     }
 }

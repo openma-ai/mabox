@@ -21,7 +21,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,9 +52,15 @@ const DISK_DELTA_COMPARE_CHUNK_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_MEMORY_LAYERS: usize = 8;
 /// Default chunk size (256 KiB) for seekable chunked base-memory blobs.
 pub const DEFAULT_MEMORY_CHUNK_BYTES: u32 = 256 * 1024;
-/// Default number of contiguous look-ahead chunks coalesced into one remote
-/// HTTP Range-GET request during lazy UFFD page faults.
-pub const DEFAULT_REMOTE_PREFETCH_CHUNKS: usize = 2;
+/// Default number of logical look-ahead chunk slots (4 MiB at 256 KiB/chunk)
+/// coalesced into one remote HTTP Range-GET request during lazy UFFD page faults.
+pub const DEFAULT_REMOTE_PREFETCH_CHUNKS: usize = 16;
+/// Default compressed wire budget (in MiB) eagerly pre-warmed by parallel
+/// background Range-GET workers during cross-node remote lazy restores.
+pub const DEFAULT_REMOTE_EAGER_PREFETCH_MIB: usize = 64;
+const MAX_COALESCED_WIRE_BYTES: u64 = 4 * 1024 * 1024;
+const EAGER_PREFETCH_STRIPE_BYTES: u64 = 1024 * 1024;
+const EAGER_PREFETCH_WORKERS: usize = 6;
 /// Default minimum raw object size (4 KiB) above which [`CompressedObjectStore`]
 /// applies zstd transport compression so 2 MiB incremental memory delta chunks
 /// and `vm_state` blobs are compressed by default.
@@ -471,14 +477,23 @@ impl SnapshotFile {
 
 struct ClaimGuard<'a> {
     states: &'a [AtomicU8],
+    in_flight_lock: &'a Mutex<()>,
+    in_flight_cv: &'a Condvar,
     claimed: &'a [usize],
     committed_count: usize,
 }
 
 impl Drop for ClaimGuard<'_> {
     fn drop(&mut self) {
-        for &idx in &self.claimed[self.committed_count..] {
-            self.states[idx].store(CHUNK_UNFETCHED, Ordering::Release);
+        if self.committed_count < self.claimed.len() {
+            for &idx in &self.claimed[self.committed_count..] {
+                self.states[idx].store(CHUNK_UNFETCHED, Ordering::Release);
+            }
+            let _guard = self
+                .in_flight_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.in_flight_cv.notify_all();
         }
     }
 }
@@ -489,6 +504,9 @@ struct LazyChunkedMemory {
     chunked_blob_digest: Digest,
     chunks: Box<[SeekableMemoryChunk]>,
     chunk_states: Box<[AtomicU8]>,
+    in_flight_lock: Mutex<()>,
+    in_flight_cv: Condvar,
+    cancel_prefetch: AtomicBool,
     remote: Arc<dyn ArtifactBackend>,
     prefetch_chunks: usize,
     cache_path: PathBuf,
@@ -557,6 +575,9 @@ impl LazyChunkedMemory {
             chunked_blob_digest: chunk_index.chunked_blob.digest.clone(),
             chunks: chunk_index.chunks.clone().into_boxed_slice(),
             chunk_states,
+            in_flight_lock: Mutex::new(()),
+            in_flight_cv: Condvar::new(),
+            cancel_prefetch: AtomicBool::new(false),
             remote,
             prefetch_chunks,
             cache_path,
@@ -568,6 +589,185 @@ impl LazyChunkedMemory {
             zero_chunk_hits: AtomicU64::new(0),
             prefetch_chunks_loaded: AtomicU64::new(0),
         })
+    }
+
+    fn cancel_background_prefetch(&self) {
+        self.cancel_prefetch.store(true, Ordering::Release);
+    }
+
+    fn notify_chunk_ready(&self) {
+        let _guard = self
+            .in_flight_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.in_flight_cv.notify_all();
+    }
+
+    fn spawn_eager_prefetch(self: &Arc<Self>, budget_bytes: u64) {
+        if budget_bytes == 0 || self.cancel_prefetch.load(Ordering::Acquire) {
+            return;
+        }
+        // Partition non-zero chunks (up to `budget_bytes` compressed wire bytes)
+        // into contiguous ~2 MiB stripes so 4 parallel workers stream hot RAM
+        // from GCS/S3 while Firecracker restores and boots.
+        let mut stripes: Vec<Vec<usize>> = Vec::new();
+        let mut current: Vec<usize> = Vec::new();
+        let mut current_bytes = 0_u64;
+        let mut total_bytes = 0_u64;
+        let mut prev_end: Option<u64> = None;
+
+        for (idx, chunk) in self.chunks.iter().enumerate() {
+            if chunk.blob_len == 0 {
+                continue;
+            }
+            let len = u64::from(chunk.blob_len);
+            if total_bytes.saturating_add(len) > budget_bytes {
+                break;
+            }
+            let contiguous = prev_end.is_some_and(|end| chunk.blob_offset == end);
+            if !current.is_empty()
+                && (!contiguous || current_bytes.saturating_add(len) > EAGER_PREFETCH_STRIPE_BYTES)
+            {
+                stripes.push(std::mem::take(&mut current));
+                current_bytes = 0;
+            }
+            current.push(idx);
+            current_bytes = current_bytes.saturating_add(len);
+            total_bytes = total_bytes.saturating_add(len);
+            prev_end = Some(chunk.blob_offset + len);
+        }
+        if !current.is_empty() {
+            stripes.push(current);
+        }
+        if stripes.is_empty() {
+            return;
+        }
+
+        let worker_count = stripes.len().min(EAGER_PREFETCH_WORKERS);
+        let stripes = Arc::new(stripes);
+        let next_stripe = Arc::new(AtomicUsize::new(0));
+        for worker_id in 0..worker_count {
+            let mem = Arc::clone(self);
+            let stripes = Arc::clone(&stripes);
+            let next_stripe = Arc::clone(&next_stripe);
+            let _ = thread::Builder::new()
+                .name(format!("mabox-lazy-pre-{worker_id}"))
+                .spawn(move || {
+                    while !mem.cancel_prefetch.load(Ordering::Acquire) {
+                        let stripe_idx = next_stripe.fetch_add(1, Ordering::AcqRel);
+                        let Some(stripe) = stripes.get(stripe_idx) else {
+                            break;
+                        };
+                        mem.prefetch_stripe(stripe);
+                    }
+                });
+        }
+    }
+
+    fn prefetch_stripe(&self, stripe: &[usize]) {
+        // Claim contiguous unfetched runs within the stripe so any chunk already
+        // fetched or claimed by a foreground UFFD fault is cleanly skipped with
+        // zero duplicate remote Range-GETs.
+        let mut cursor = 0_usize;
+        while cursor < stripe.len() && !self.cancel_prefetch.load(Ordering::Acquire) {
+            let mut claimed = Vec::new();
+            let mut batch_offset = 0_u64;
+            let mut prev_end = 0_u64;
+
+            while cursor < stripe.len() {
+                let idx = stripe[cursor];
+                cursor += 1;
+                let chunk = &self.chunks[idx];
+                if chunk.blob_len == 0 {
+                    continue;
+                }
+                if !claimed.is_empty() && chunk.blob_offset != prev_end {
+                    cursor -= 1;
+                    break;
+                }
+                if self.chunk_states[idx]
+                    .compare_exchange(
+                        CHUNK_UNFETCHED,
+                        CHUNK_IN_FLIGHT,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    if !claimed.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                if claimed.is_empty() {
+                    batch_offset = chunk.blob_offset;
+                }
+                prev_end = chunk.blob_offset + u64::from(chunk.blob_len);
+                claimed.push(idx);
+            }
+
+            if !claimed.is_empty() {
+                let batch_len = prev_end - batch_offset;
+                let _ = self.fetch_and_commit_background_batch(&claimed, batch_offset, batch_len);
+            }
+        }
+    }
+
+    fn fetch_and_commit_background_batch(
+        &self,
+        claimed: &[usize],
+        batch_offset: u64,
+        batch_len: u64,
+    ) -> Result<(), StorageError> {
+        let mut guard = ClaimGuard {
+            states: &self.chunk_states,
+            in_flight_lock: &self.in_flight_lock,
+            in_flight_cv: &self.in_flight_cv,
+            claimed,
+            committed_count: 0,
+        };
+        let wire_bytes =
+            self.remote
+                .fetch_blob_range(&self.chunked_blob_digest, batch_offset, batch_len)?;
+        let wire_len = u64::try_from(wire_bytes.len())
+            .map_err(|_| StorageError::Backend("remote range response length overflow".into()))?;
+        if wire_len != batch_len {
+            return Err(StorageError::Backend(format!(
+                "remote range fetch returned {wire_len} bytes, expected {batch_len}"
+            )));
+        }
+        self.remote_range_fetches.fetch_add(1, Ordering::Relaxed);
+        self.remote_bytes_fetched
+            .fetch_add(batch_len, Ordering::Relaxed);
+
+        let chunk_size = u64::from(self.chunk_bytes);
+        let mut decompressor: Option<zstd::bulk::Decompressor<'static>> = None;
+
+        for &idx in claimed {
+            let chunk = &self.chunks[idx];
+            let rel_start = usize::try_from(chunk.blob_offset - batch_offset)
+                .map_err(|_| StorageError::Backend("chunk relative offset overflow".into()))?;
+            let blob_len = usize::try_from(chunk.blob_len)
+                .map_err(|_| StorageError::Backend("chunk blob length overflow".into()))?;
+            let slice = wire_bytes
+                .get(rel_start..rel_start + blob_len)
+                .ok_or_else(|| {
+                    StorageError::Backend(format!(
+                        "coalesced range buffer missing slice for chunk {idx}"
+                    ))
+                })?;
+            let raw = decode_and_verify_seekable_chunk(chunk, idx, slice, &mut decompressor)?;
+
+            let chunk_raw_offset = (idx as u64) * chunk_size;
+            self.write_cache_at(chunk_raw_offset, &raw)?;
+            self.chunk_states[idx].store(CHUNK_READY, Ordering::Release);
+            guard.committed_count += 1;
+            self.notify_chunk_ready();
+        }
+
+        self.prefetch_chunks_loaded
+            .fetch_add(claimed.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     fn matches(&self, logical_bytes: u64, chunk_index: &MemoryChunkIndex) -> bool {
@@ -690,7 +890,15 @@ impl LazyChunkedMemory {
                 return Ok(());
             }
             if state == CHUNK_IN_FLIGHT {
-                thread::yield_now();
+                let guard = self
+                    .in_flight_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.chunk_states[chunk_idx].load(Ordering::Acquire) == CHUNK_IN_FLIGHT {
+                    let _ = self
+                        .in_flight_cv
+                        .wait_timeout(guard, Duration::from_millis(50));
+                }
                 continue;
             }
             if self.chunk_states[chunk_idx]
@@ -714,7 +922,19 @@ impl LazyChunkedMemory {
                 let Some(next_chunk) = self.chunks.get(next_idx) else {
                     break;
                 };
-                if next_chunk.blob_len == 0 || next_chunk.blob_offset != prev_end {
+                if next_chunk.blob_len == 0 {
+                    // Zero chunks occupy 0 wire bytes in `chunked_blob`; skip
+                    // them so nearby non-zero chunks within the look-ahead
+                    // window remain coalesced into one remote Range-GET.
+                    continue;
+                }
+                if next_chunk.blob_offset != prev_end {
+                    break;
+                }
+                let next_len = u64::from(next_chunk.blob_len);
+                if (prev_end - primary.blob_offset).saturating_add(next_len)
+                    > MAX_COALESCED_WIRE_BYTES
+                {
                     break;
                 }
                 if self.chunk_states[next_idx]
@@ -729,7 +949,7 @@ impl LazyChunkedMemory {
                     break;
                 }
                 claimed.push(next_idx);
-                prev_end += u64::from(next_chunk.blob_len);
+                prev_end += next_len;
             }
 
             let batch_offset = primary.blob_offset;
@@ -756,6 +976,8 @@ impl LazyChunkedMemory {
     ) -> Result<(), StorageError> {
         let mut guard = ClaimGuard {
             states: &self.chunk_states,
+            in_flight_lock: &self.in_flight_lock,
+            in_flight_cv: &self.in_flight_cv,
             claimed,
             committed_count: 0,
         };
@@ -795,6 +1017,7 @@ impl LazyChunkedMemory {
             self.write_cache_at(chunk_raw_offset, &raw)?;
             self.chunk_states[idx].store(CHUNK_READY, Ordering::Release);
             guard.committed_count += 1;
+            self.notify_chunk_ready();
 
             if idx == target_chunk_idx {
                 dst.copy_from_slice(&raw[in_chunk_offset..in_chunk_offset + dst.len()]);
@@ -3388,6 +3611,7 @@ pub struct LayerStore {
     chunked_lazy_memory: bool,
     memory_chunk_bytes: u32,
     remote_prefetch_chunks: usize,
+    remote_eager_prefetch_mib: usize,
     remote: Option<Arc<dyn ArtifactBackend>>,
     clone_backend: Arc<dyn WritableCloneBackend>,
     clone_stats: Arc<DiskCloneStats>,
@@ -3469,6 +3693,7 @@ impl LayerStore {
             chunked_lazy_memory: false,
             memory_chunk_bytes: DEFAULT_MEMORY_CHUNK_BYTES,
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
+            remote_eager_prefetch_mib: 0,
             remote: None,
             clone_backend: Arc::new(ReflinkWritableCloneBackend),
             clone_stats: Arc::new(DiskCloneStats::default()),
@@ -3525,6 +3750,7 @@ impl LayerStore {
             chunked_lazy_memory: false,
             memory_chunk_bytes: DEFAULT_MEMORY_CHUNK_BYTES,
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
+            remote_eager_prefetch_mib: 0,
             remote: Some(remote),
             clone_backend: Arc::new(ReflinkWritableCloneBackend),
             clone_stats: Arc::new(DiskCloneStats::default()),
@@ -3560,11 +3786,20 @@ impl LayerStore {
         self
     }
 
-    /// Configures how many contiguous look-ahead chunks are coalesced into one
+    /// Configures how many logical look-ahead chunk slots are coalesced into one
     /// remote HTTP Range-GET request on a lazy UFFD page fault.
     #[must_use]
     pub fn with_remote_prefetch_chunks(mut self, chunks: usize) -> Self {
         self.remote_prefetch_chunks = chunks;
+        self
+    }
+
+    /// Configures the compressed wire budget (in MiB) eagerly pre-warmed by
+    /// parallel background Range-GET workers when opening a cold remote lazy
+    /// memory view. `0` disables background prefetch (pure on-demand).
+    #[must_use]
+    pub fn with_remote_eager_prefetch_mib(mut self, mib: usize) -> Self {
+        self.remote_eager_prefetch_mib = mib;
         self
     }
 
@@ -5629,7 +5864,9 @@ impl LayerStore {
     /// Active [`MemorySnapshotView`] holders keep their `Arc` valid until drop,
     /// while subsequent restores create a fresh lazy cache instance.
     pub fn invalidate_lazy_memory_cache(&self, chunked_blob_digest: &Digest) {
-        self.lazy_memory_cache.pin().remove(chunked_blob_digest);
+        if let Some(removed) = self.lazy_memory_cache.pin().remove(chunked_blob_digest) {
+            removed.cancel_background_prefetch();
+        }
     }
 
     /// Returns the number of chunked base-memory blobs currently resident in
@@ -5661,17 +5898,32 @@ impl LayerStore {
             Arc::clone(remote),
             self.remote_prefetch_chunks,
         )?);
-        match guard.try_insert(key.clone(), Arc::clone(&candidate)) {
-            Ok(_) => Ok(candidate),
+        let selected = match guard.try_insert(key.clone(), Arc::clone(&candidate)) {
+            Ok(_) => {
+                if self.remote_eager_prefetch_mib > 0 {
+                    let budget_bytes =
+                        (self.remote_eager_prefetch_mib as u64).saturating_mul(1024 * 1024);
+                    candidate.spawn_eager_prefetch(budget_bytes);
+                }
+                candidate
+            }
             Err(err) => {
                 if err.current.matches(logical_bytes, chunk_index) {
-                    Ok(Arc::clone(err.current))
+                    Arc::clone(err.current)
                 } else {
-                    guard.insert(key.clone(), Arc::clone(&candidate));
-                    Ok(candidate)
+                    if let Some(prev) = guard.insert(key.clone(), Arc::clone(&candidate)) {
+                        prev.cancel_background_prefetch();
+                    }
+                    if self.remote_eager_prefetch_mib > 0 {
+                        let budget_bytes =
+                            (self.remote_eager_prefetch_mib as u64).saturating_mul(1024 * 1024);
+                        candidate.spawn_eager_prefetch(budget_bytes);
+                    }
+                    candidate
                 }
             }
-        }
+        };
+        Ok(selected)
     }
 
     fn open_base_memory_source(
@@ -5977,6 +6229,16 @@ impl LayerStore {
             allow_lazy_remote_memory && !base_memory_is_local && can_lazy_remote;
         let reconstruct_base_memory =
             !defer_base_memory && !base_memory_is_local && manifest.memory_chunk_index.is_some();
+
+        // Kick off parallel background memory prefetch as soon as the manifest
+        // arrives so compressed memory stripes stream concurrently with
+        // `vm_state` / `writable_delta` fetches and Firecracker VM startup.
+        if defer_base_memory
+            && self.remote_eager_prefetch_mib > 0
+            && let (Some(chunk_index), Some(remote)) = (&manifest.memory_chunk_index, &self.remote)
+        {
+            let _ = self.open_or_create_lazy_chunked(manifest.memory.bytes, chunk_index, remote);
+        }
 
         // When `writable_delta` is absent, restore materializes the writable
         // disk directly from `manifest.writable_layer` and never reads
@@ -6893,7 +7155,9 @@ impl LayerStore {
             }
         }
         for digest in evict_keys {
-            guard.remove(&digest);
+            if let Some(removed) = guard.remove(&digest) {
+                removed.cancel_background_prefetch();
+            }
         }
         drop(guard);
 
@@ -13201,5 +13465,222 @@ mod tests {
         let blob2 = store2.put_file(&img_path).expect("put v2");
         assert_ne!(blob2.digest, blob1.digest);
         assert_eq!(blob2.bytes, payload_v2.len() as u64);
+    }
+
+    #[test]
+    fn lazy_chunked_memory_coalesces_across_zero_holes_within_prefetch_window() {
+        const CHUNK: usize = DEFAULT_MEMORY_CHUNK_BYTES as usize;
+        const CHUNK_COUNT: usize = 6;
+        const MEM_BYTES: usize = CHUNK * CHUNK_COUNT;
+        const PAGE: usize = 4096;
+
+        let dir = TestDirectory::new("lazy-coalesce-zero-holes");
+        let counting_inner = Arc::new(RangeCountingObjectStore::new(dir.path.join("remote")));
+        let compressed = CompressedObjectStore::with_defaults(SharedRangeCountingStore(
+            Arc::clone(&counting_inner),
+        ));
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(compressed));
+
+        let node_a = LayerStore::with_backend(
+            dir.path.join("node-a"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_memory(true);
+
+        let base = node_a
+            .put_bytes(&vec![0x55_u8; 16 * 1024])
+            .expect("put base");
+        let writable = node_a
+            .create_writable_layer("sb-holes", &base.digest)
+            .expect("create writable");
+        let snapshot_path = dir.path.join("vm.state");
+        fs::write(&snapshot_path, b"vmstate-holes").expect("write vmstate");
+
+        // Non-zero chunks at indices [0, 2, 4] separated by all-zero holes at [1, 3, 5].
+        let mut oracle = vec![0_u8; MEM_BYTES];
+        for idx in [0_usize, 2, 4] {
+            let start = idx * CHUNK;
+            let fill = u8::try_from(0xA0 + idx).expect("fill");
+            oracle[start..start + CHUNK].fill(fill);
+            oracle[start] = u8::try_from(idx + 1).expect("marker");
+        }
+        let mem_path = dir.path.join("base.mem");
+        fs::write(&mem_path, &oracle).expect("write base.mem");
+
+        let manifest = node_a
+            .commit_checkpoint(
+                "sb-holes",
+                "cp-0",
+                &base.digest,
+                &writable.path,
+                &snapshot_path,
+                &mem_path,
+            )
+            .expect("commit checkpoint");
+
+        // Cold node with prefetch_chunks=4 (spans slots 1..=4) and eager prefetch disabled.
+        let node_b = LayerStore::with_backend(
+            dir.path.join("node-b"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_remote_prefetch_chunks(4)
+        .with_remote_eager_prefetch_mib(0);
+
+        counting_inner.reset_counts();
+        let prepared = node_b
+            .prepare_checkpoint_for_lazy_uffd("sb-cold", "sb-holes", "cp-0")
+            .expect("prepare lazy checkpoint");
+        let view = node_b
+            .open_memory_snapshot_view(&prepared.manifest)
+            .expect("open lazy view");
+        assert!(view.is_lazy_remote());
+        assert_eq!(counting_inner.range_gets.load(AtomicOrdering::Relaxed), 0);
+
+        // Reading chunk 0 must skip zero holes 1 and 3 and coalesce chunks [0, 2, 4]
+        // into ONE single remote Range-GET.
+        let mut buf = vec![0_u8; PAGE];
+        let kind = view.read_at(0, &mut buf).expect("read chunk 0");
+        assert_eq!(kind, MemoryReadKind::Data);
+        assert_eq!(&buf[..], &oracle[..PAGE]);
+
+        let stats_after_first = view.lazy_stats();
+        assert_eq!(
+            stats_after_first.remote_range_fetches, 1,
+            "chunks 0, 2, 4 separated by zero holes must coalesce into 1 Range-GET"
+        );
+        assert_eq!(stats_after_first.prefetch_chunks_loaded, 2);
+
+        // Subsequent reads of chunks 2 and 4 must be pure local cache hits with 0 new Range-GETs.
+        for idx in [2_usize, 4] {
+            let offset = (idx * CHUNK) as u64;
+            let k = view.read_at(offset, &mut buf).expect("read prefetched");
+            assert_eq!(k, MemoryReadKind::Data);
+            assert_eq!(&buf[..], &oracle[idx * CHUNK..idx * CHUNK + PAGE]);
+        }
+        assert_eq!(view.lazy_stats().remote_range_fetches, 1);
+        assert_eq!(counting_inner.range_gets.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(manifest.memory.bytes, MEM_BYTES as u64);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lazy_chunked_memory_eager_parallel_prefetch_warms_chunks_without_duplicates() {
+        const CHUNK: usize = DEFAULT_MEMORY_CHUNK_BYTES as usize;
+        const CHUNK_COUNT: usize = 20;
+        const MEM_BYTES: usize = CHUNK * CHUNK_COUNT;
+
+        let dir = TestDirectory::new("lazy-eager-parallel");
+        let counting_inner = Arc::new(RangeCountingObjectStore::new(dir.path.join("remote")));
+        let compressed = CompressedObjectStore::with_defaults(SharedRangeCountingStore(
+            Arc::clone(&counting_inner),
+        ));
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(compressed));
+
+        let node_a = LayerStore::with_backend(
+            dir.path.join("node-a"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_memory(true);
+
+        let base = node_a
+            .put_bytes(&vec![0x33_u8; 16 * 1024])
+            .expect("put base");
+        let writable = node_a
+            .create_writable_layer("sb-eager", &base.digest)
+            .expect("create writable");
+        let snapshot_path = dir.path.join("vm.state");
+        fs::write(&snapshot_path, b"vmstate-eager").expect("write vmstate");
+
+        // Mix of incompressible chunks (so chunked_blob spans >3 MiB = multiple 1 MiB stripes),
+        // compressible chunks, and zero holes.
+        let mut oracle = vec![0_u8; MEM_BYTES];
+        let mut rng = Xorshift64::new(0x1234_5678_9ABC_DEF0);
+        for chunk_idx in 0..CHUNK_COUNT {
+            let start = chunk_idx * CHUNK;
+            if chunk_idx % 5 == 2 {
+                // Zero hole.
+            } else if chunk_idx % 2 == 0 {
+                rng.fill_bytes(&mut oracle[start..start + CHUNK]);
+            } else {
+                oracle[start..start + CHUNK].fill(u8::try_from(chunk_idx + 11).expect("fill"));
+                oracle[start + 7] = u8::try_from(chunk_idx).expect("marker");
+            }
+        }
+        let mem_path = dir.path.join("base.mem");
+        fs::write(&mem_path, &oracle).expect("write base.mem");
+
+        let manifest = node_a
+            .commit_checkpoint(
+                "sb-eager",
+                "cp-0",
+                &base.digest,
+                &writable.path,
+                &snapshot_path,
+                &mem_path,
+            )
+            .expect("commit eager checkpoint");
+        let chunk_index = manifest
+            .memory_chunk_index
+            .as_ref()
+            .expect("chunk index present");
+        assert!(
+            chunk_index.chunked_blob.bytes > EAGER_PREFETCH_STRIPE_BYTES,
+            "test fixture should span multiple parallel prefetch stripes"
+        );
+
+        let node_b = LayerStore::with_backend(
+            dir.path.join("node-b"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_remote_prefetch_chunks(DEFAULT_REMOTE_PREFETCH_CHUNKS)
+        .with_remote_eager_prefetch_mib(DEFAULT_REMOTE_EAGER_PREFETCH_MIB);
+
+        counting_inner.reset_counts();
+        let prepared = node_b
+            .prepare_checkpoint_for_lazy_uffd("sb-cold-eager", "sb-eager", "cp-0")
+            .expect("prepare lazy checkpoint with eager prefetch");
+        let view = Arc::new(
+            node_b
+                .open_memory_snapshot_view(&prepared.manifest)
+                .expect("open eager lazy view"),
+        );
+        assert!(view.is_lazy_remote());
+
+        // Concurrently read every chunk from 4 threads while background workers stream stripes.
+        let oracle = Arc::new(oracle);
+        std::thread::scope(|scope| {
+            for worker in 0..4_usize {
+                let view = Arc::clone(&view);
+                let oracle = Arc::clone(&oracle);
+                scope.spawn(move || {
+                    let mut buf = vec![0_u8; CHUNK];
+                    for step in 0..CHUNK_COUNT {
+                        let idx = (step * 7 + worker * 3) % CHUNK_COUNT;
+                        let offset = (idx * CHUNK) as u64;
+                        let kind = view
+                            .read_at(offset, &mut buf)
+                            .expect("concurrent chunk read");
+                        if idx % 5 == 2 {
+                            assert_eq!(kind, MemoryReadKind::Zero);
+                            assert!(buf.iter().all(|&b| b == 0));
+                        } else {
+                            assert_eq!(kind, MemoryReadKind::Data);
+                            assert_eq!(&buf[..], &oracle[idx * CHUNK..(idx + 1) * CHUNK]);
+                        }
+                    }
+                });
+            }
+        });
+
+        let stats = view.lazy_stats();
+        assert_eq!(
+            stats.remote_bytes_fetched, chunk_index.chunked_blob.bytes,
+            "foreground UFFD + parallel eager workers must fetch every compressed byte at most once (zero duplicate Range-GETs)"
+        );
+        node_b.invalidate_lazy_memory_cache(&chunk_index.chunked_blob.digest);
     }
 }

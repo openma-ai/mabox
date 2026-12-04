@@ -1106,6 +1106,13 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
         })
         .map_or_default(|reg| reg.supported_compat_classes());
+    if let Some(host_compat) = shards
+        .first()
+        .and_then(|s| s.blocking_lock().agent().runtime().host_compat_class_id())
+        && !supported_compat_classes.contains(&host_compat)
+    {
+        supported_compat_classes.push(host_compat);
+    }
     if backend_kind == RuntimeBackendKind::AppleVz {
         if host_report.apple_vz.artifacts_ready {
             supported_compat_classes.push("apple-vz-linux".to_owned());
@@ -2679,6 +2686,10 @@ fn runtime_config(
     config.runtime_slots_dir = env::var_os("MABOX_RUNTIME_SLOTS_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
+    config.host_virtualization_tier = env::var("MABOX_VIRTUALIZATION_TIER")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
     Ok(config)
 }
 

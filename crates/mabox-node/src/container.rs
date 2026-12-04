@@ -1098,6 +1098,7 @@ impl ContainerRuntime {
             oci_metadata,
             cache_key: Some(cache_key),
             logs,
+            ..TemplateBuildOutcome::default()
         })
     }
 

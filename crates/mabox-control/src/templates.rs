@@ -289,6 +289,15 @@ pub struct TemplateRecord {
     /// simultaneously during progressive releases without invalidating `v_old`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub golden_snapshots_by_compat: BTreeMap<String, GoldenSnapshotRef>,
+    /// Baked vCPU count of `golden_snapshot` (when known) for fast-path shape gating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_vcpu_count: Option<u8>,
+    /// Baked memory size in MiB of `golden_snapshot` (when known) for fast-path shape gating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_memory_mib: Option<u32>,
+    /// Whether `golden_snapshot` was baked with a `virtio-net` TAP NIC (`eth0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_tap_enabled: Option<bool>,
     /// Guest init binary path inside rootfs (e.g. `"/sbin/mabox-init"` for OCI-built images).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_path: Option<String>,
@@ -337,6 +346,39 @@ impl TemplateRecord {
             return self.golden_snapshots_by_compat.get(cid);
         }
         self.golden_snapshot.as_ref()
+    }
+
+    /// Resolves a Golden Snapshot compatible with a sandbox launch request's
+    /// hardware shape (`vcpu_count`, `memory_mib`), networking mode (`tap_enabled`),
+    /// and optional runtime compatibility class (`compat_class_id`). Returns `None`
+    /// on any mismatch so the launcher cleanly falls back to cold kernel boot.
+    #[must_use]
+    pub fn golden_snapshot_for_launch(
+        &self,
+        requested_vcpu: u8,
+        requested_memory_mib: u32,
+        compat_class_id: Option<&str>,
+        requested_tap_enabled: bool,
+    ) -> Option<&GoldenSnapshotRef> {
+        if self
+            .golden_vcpu_count
+            .is_some_and(|baked| baked != requested_vcpu)
+        {
+            return None;
+        }
+        if self
+            .golden_memory_mib
+            .is_some_and(|baked| baked != requested_memory_mib)
+        {
+            return None;
+        }
+        if self
+            .golden_tap_enabled
+            .is_some_and(|baked| baked != requested_tap_enabled)
+        {
+            return None;
+        }
+        self.golden_snapshot_for_compat(compat_class_id)
     }
 
     /// Computes merged default environment variables (OCI image `Env` overlaid
@@ -392,6 +434,12 @@ pub struct TemplateBuildEvent {
     pub golden_snapshot: Option<GoldenSnapshotRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat_class_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_vcpu_count: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_memory_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_tap_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -449,6 +497,15 @@ pub fn apply_template_build_event(record: &mut TemplateRecord, event: &TemplateB
                 .golden_snapshots_by_compat
                 .insert(compat.to_owned(), golden.clone());
         }
+        if let Some(vcpu) = event.golden_vcpu_count {
+            record.golden_vcpu_count = Some(vcpu);
+        }
+        if let Some(mem) = event.golden_memory_mib {
+            record.golden_memory_mib = Some(mem);
+        }
+        if let Some(tap) = event.golden_tap_enabled {
+            record.golden_tap_enabled = Some(tap);
+        }
     }
     if let Some(init_path) = &event.init_path {
         record.init_path = Some(init_path.clone());
@@ -473,4 +530,86 @@ pub fn apply_template_build_event(record: &mut TemplateRecord, event: &TemplateB
         record.error = Some(err.clone());
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn golden_snapshot_for_launch_enforces_shape_tap_and_compat_class() {
+        let mut by_compat = BTreeMap::new();
+        let l0_ref = GoldenSnapshotRef {
+            source_sandbox: "tmpl-dev-v1".to_owned(),
+            checkpoint_id: "golden-l0".to_owned(),
+        };
+        let l1_ref = GoldenSnapshotRef {
+            source_sandbox: "tmpl-dev-v1".to_owned(),
+            checkpoint_id: "golden-l1".to_owned(),
+        };
+        by_compat.insert("fc-x86_64-l0".to_owned(), l0_ref.clone());
+        by_compat.insert("fc-x86_64-l1".to_owned(), l1_ref.clone());
+
+        let record = TemplateRecord {
+            tenant: "t1".to_owned(),
+            template_id: "dev".to_owned(),
+            alias: None,
+            version: 1,
+            status: TemplateStatus::Ready,
+            spec: TemplateSpec {
+                base_image: "/dev-rootfs.ext4".to_owned(),
+                steps: Vec::new(),
+                vcpu_count: 2,
+                memory_mib: 2048,
+                disk_size_mib: None,
+                arch: "amd64".to_owned(),
+                pool: "default".to_owned(),
+                build_network_allowed_hosts: Vec::new(),
+                registry_auth_ref: None,
+                bake_snapshot: true,
+                profile: None,
+            },
+            resolved_oci_digest: None,
+            rootfs_digest: Some("a".repeat(64)),
+            golden_snapshot: Some(l0_ref.clone()),
+            golden_snapshots_by_compat: by_compat,
+            golden_vcpu_count: Some(2),
+            golden_memory_mib: Some(2048),
+            golden_tap_enabled: Some(true),
+            init_path: Some("/sbin/mabox-init".to_owned()),
+            oci_metadata: TemplateOciMetadata::default(),
+            cache_key: None,
+            assigned_builder_node: None,
+            build_logs: Vec::new(),
+            error: None,
+            created_unix_ms: 1,
+            updated_unix_ms: 1,
+        };
+
+        assert_eq!(
+            record.golden_snapshot_for_launch(2, 2048, Some("fc-x86_64-l0"), true),
+            Some(&l0_ref)
+        );
+        assert_eq!(
+            record.golden_snapshot_for_launch(2, 2048, Some("fc-x86_64-l1"), true),
+            Some(&l1_ref)
+        );
+        // Shape, TAP, or compat mismatch cleanly returns None -> cold boot fallback.
+        assert_eq!(
+            record.golden_snapshot_for_launch(4, 2048, Some("fc-x86_64-l0"), true),
+            None
+        );
+        assert_eq!(
+            record.golden_snapshot_for_launch(2, 4096, Some("fc-x86_64-l0"), true),
+            None
+        );
+        assert_eq!(
+            record.golden_snapshot_for_launch(2, 2048, Some("fc-x86_64-l0"), false),
+            None
+        );
+        assert_eq!(
+            record.golden_snapshot_for_launch(2, 2048, Some("fc-x86_64-unknown"), true),
+            None
+        );
+    }
 }

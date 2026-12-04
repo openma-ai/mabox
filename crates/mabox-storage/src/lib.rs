@@ -9,7 +9,8 @@ pub mod compat;
 pub mod upload_queue;
 pub use compat::{
     DEFAULT_RETAINED_RUNTIME_SLOTS, RuntimeArtifactSlot, RuntimeCompatFingerprint,
-    RuntimeSlotRegistry, compute_file_sha256, stage_verified_artifact, verify_file_sha256,
+    RuntimeSlotRegistry, compute_file_sha256, detect_host_virtualization_tier,
+    parse_virtualization_tier_from_cpuinfo, stage_verified_artifact, verify_file_sha256,
 };
 pub use upload_queue::{
     CheckpointLocalCommit, CheckpointUploadConfig, CheckpointUploadManager,
@@ -6860,6 +6861,31 @@ impl LayerStore {
         let manifest: CheckpointManifest =
             serde_json::from_slice(&bytes).map_err(StorageError::Json)?;
         validate_manifest(&manifest, sandbox_id, checkpoint_id, &path)?;
+        Ok(manifest)
+    }
+
+    /// Atomically stamps [`RuntimeCompatFingerprint`] (including virtualization
+    /// tier and baked VM shape `(vcpu_count, memory_mib, tap_enabled)`) onto an
+    /// already-committed checkpoint manifest, updating both local CAS and any
+    /// configured remote object-store manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the manifest does not exist or cannot be written.
+    pub fn stamp_checkpoint_compat(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        compat: RuntimeCompatFingerprint,
+    ) -> Result<CheckpointManifest, StorageError> {
+        let mut manifest = self.load_checkpoint(sandbox_id, checkpoint_id)?;
+        manifest.runtime_compat = Some(compat);
+        let path = self.manifest_path(sandbox_id, checkpoint_id);
+        let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+        write_atomic(&path, &encoded)?;
+        if let Some(remote) = &self.remote {
+            remote.publish_manifest(&manifest)?;
+        }
         Ok(manifest)
     }
 

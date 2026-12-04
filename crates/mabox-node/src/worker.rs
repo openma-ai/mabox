@@ -52,6 +52,7 @@ pub type NodeShard = Arc<AsyncMutex<LoopbackNode<ManagedRuntime>>>;
 
 /// Typed poll request emitted by [`run_sharded_worker`] to its [`ControlTransport`].
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WorkerPollRequest {
     pub node_id: String,
     pub pool: String,
@@ -75,6 +76,7 @@ pub struct WorkerPollRequest {
     pub reattach_mode: Option<String>,
     pub reattached_sandboxes: Vec<ReattachedSandbox>,
     pub preserved_sandboxes: Vec<String>,
+    pub supports_direct_exec: bool,
 }
 
 /// Typed poll response returned by a [`ControlTransport`].
@@ -231,6 +233,15 @@ pub struct ShardedWorkerConfig {
     pub lifecycle_concurrency: usize,
     pub exec_concurrency: usize,
     pub long_poll_ms: Option<u64>,
+    /// Adaptive long-poll wait used automatically while the worker has at least
+    /// one active `Running` sandbox (or is within [`Self::active_long_poll_grace`])
+    /// and [`Self::long_poll_ms`] is `None`. Keeps idle Cloud Run scale-to-zero
+    /// intact while delivering `< 1 ms` wakeup latency for active sandboxes.
+    pub active_long_poll_ms: Option<u64>,
+    /// Grace window after the last active sandbox stops or the last dispatched
+    /// work item completes before reverting from [`Self::active_long_poll_ms`]
+    /// back to short-poll idle backoff.
+    pub active_long_poll_grace: Duration,
     pub idle_poll_initial: Duration,
     pub idle_poll_max: Duration,
     pub local_gc_interval: Option<Duration>,
@@ -288,6 +299,8 @@ impl fmt::Debug for ShardedWorkerConfig {
             .field("lifecycle_concurrency", &self.lifecycle_concurrency)
             .field("exec_concurrency", &self.exec_concurrency)
             .field("long_poll_ms", &self.long_poll_ms)
+            .field("active_long_poll_ms", &self.active_long_poll_ms)
+            .field("active_long_poll_grace", &self.active_long_poll_grace)
             .field("cloud_only", &self.cloud_only)
             .field("log_prefix", &self.log_prefix)
             .finish_non_exhaustive()
@@ -555,6 +568,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     let mut last_local_gc = Instant::now();
     let local_gc_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut current_idle = config.idle_poll_initial;
+    let mut last_active_at: Option<Instant> = None;
 
     // Background 2s Spot-preemption probe: wakes active long-polls immediately on
     // preemption transition without blocking the Tokio async thread on metadata HTTP.
@@ -706,13 +720,6 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         tokio::pin!(preempt_woken);
         preempt_woken.as_mut().enable();
 
-        let has_in_flight = shared.in_flight.lock().is_ok_and(|guard| !guard.is_empty());
-        let wait_ms = if restarted || has_in_flight || preempting {
-            Some(0)
-        } else {
-            config.long_poll_ms
-        };
-
         let (active_ingress_sandboxes, recent_activity_sandboxes) =
             shared.ingress_registry.as_ref().map_or_else(
                 || (Vec::new(), Vec::new()),
@@ -728,6 +735,25 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 u64::try_from(active_ingress_sandboxes.len()).unwrap_or(u64::MAX),
             );
         }
+        let has_in_flight = shared.in_flight.lock().is_ok_and(|guard| !guard.is_empty());
+        let has_active_sandboxes = shared
+            .active_fences
+            .lock()
+            .is_ok_and(|guard| !guard.is_empty())
+            || !active_ingress_sandboxes.is_empty();
+        if has_active_sandboxes {
+            last_active_at = Some(Instant::now());
+        }
+        let wait_ms = resolve_adaptive_poll_wait_ms(
+            config.long_poll_ms,
+            config.active_long_poll_ms,
+            config.active_long_poll_grace,
+            restarted,
+            has_in_flight,
+            preempting,
+            has_active_sandboxes,
+            last_active_at.map(|ts| ts.elapsed()),
+        );
         let sent_recent_activity = recent_activity_sandboxes.clone();
         let poll_req = WorkerPollRequest {
             node_id: config.node_id.clone(),
@@ -764,6 +790,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             } else {
                 Vec::new()
             },
+            supports_direct_exec: true,
         };
 
         let poll_result = if let Some(notify) = &node_notify {
@@ -869,13 +896,14 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                     }
                     let dispatched = dispatch_batch(&shared, resp);
                     if dispatched > 0 {
+                        last_active_at = Some(Instant::now());
                         current_idle = config.idle_poll_initial;
                     } else {
                         let still_in_flight =
                             shared.in_flight.lock().is_ok_and(|guard| !guard.is_empty());
                         let sleep_dur = if still_in_flight {
                             Duration::from_millis(250)
-                        } else if config.long_poll_ms.is_some() {
+                        } else if wait_ms.is_some_and(|ms| ms > 0) {
                             Duration::ZERO
                         } else {
                             let next = current_idle;
@@ -1318,12 +1346,190 @@ async fn execute_exec_signal_dispatch<T: ControlTransport>(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn resolve_adaptive_poll_wait_ms(
+    long_poll_ms: Option<u64>,
+    active_long_poll_ms: Option<u64>,
+    active_long_poll_grace: Duration,
+    restarted: bool,
+    has_in_flight: bool,
+    preempting: bool,
+    has_active_sandboxes: bool,
+    last_active_elapsed: Option<Duration>,
+) -> Option<u64> {
+    if restarted || has_in_flight || preempting {
+        return Some(0);
+    }
+    if let Some(explicit) = long_poll_ms {
+        return Some(explicit);
+    }
+    let active_ms = active_long_poll_ms.filter(|&ms| ms > 0)?;
+    if has_active_sandboxes
+        || last_active_elapsed.is_some_and(|elapsed| elapsed < active_long_poll_grace)
+    {
+        Some(active_ms)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn execute_direct_exec_rpc<T: ControlTransport>(
+    ctx: WorkerShared<T>,
+    rpc_id: String,
+    sandbox_name: String,
+    operation_id: String,
+    guest_request: crate::ExecRequest,
+) {
+    let exec_started = Instant::now();
+    let shard = Arc::clone(&ctx.shards[worker_shard_index(&sandbox_name, ctx.shards.len())]);
+    let permit = ctx.exec_sem.clone().acquire_owned().await.ok();
+
+    let result = match SandboxId::new(sandbox_name.clone()) {
+        Err(error) => DataRpcResultPayload::Error {
+            status: 400,
+            message: error.to_string(),
+        },
+        Ok(sandbox_id) => {
+            let mut owned_guard = shard.clone().lock_owned().await;
+            if owned_guard.agent().sandbox_state(&sandbox_id) == Some(SandboxState::Running) {
+                match owned_guard
+                    .agent_mut()
+                    .runtime_mut()
+                    .ensure_slot_resident(&sandbox_id)
+                    .and_then(|_| {
+                        owned_guard
+                            .agent()
+                            .runtime()
+                            .concurrent_exec_handle(&sandbox_id)
+                    }) {
+                    Ok(Some(handle)) => {
+                        drop(owned_guard);
+                        let (chunk_tx, mut chunk_rx) = mpsc::channel::<(OutputStream, Vec<u8>)>(64);
+                        let fwd_transport = ctx.transport.clone();
+                        let fwd_op_id = operation_id.clone();
+                        let chunk_forwarder = tokio::spawn(async move {
+                            while let Some((stream, data)) = chunk_rx.recv().await {
+                                let _ = fwd_transport
+                                    .post_exec_chunk(fwd_op_id.clone(), stream, data)
+                                    .await;
+                            }
+                        });
+                        let exec_op_id = operation_id.clone();
+                        let exec_res = tokio::task::spawn_blocking(move || {
+                            let mut on_chunk = |stream: OutputStream, bytes: &[u8]| {
+                                let _ = chunk_tx.blocking_send((stream, bytes.to_vec()));
+                            };
+                            handle.exec_streaming(&guest_request, Some(&exec_op_id), &mut on_chunk)
+                        })
+                        .await;
+                        let _ = chunk_forwarder.await;
+                        match exec_res {
+                            Ok(Ok(output)) => DataRpcResultPayload::Exec {
+                                stdout: output.stdout,
+                                stderr: output.stderr,
+                                exit_code: Some(output.exit_code),
+                                error: None,
+                            },
+                            Ok(Err(error)) => DataRpcResultPayload::Exec {
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                exit_code: None,
+                                error: Some(error.to_string()),
+                            },
+                            Err(error) => DataRpcResultPayload::Exec {
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                exit_code: None,
+                                error: Some(format!("direct exec task panicked: {error}")),
+                            },
+                        }
+                    }
+                    Ok(None) => {
+                        let exec_res = tokio::task::spawn_blocking(move || {
+                            owned_guard
+                                .agent_mut()
+                                .runtime_mut()
+                                .exec(&sandbox_id, &guest_request)
+                        })
+                        .await;
+                        match exec_res {
+                            Ok(Ok(output)) => DataRpcResultPayload::Exec {
+                                stdout: output.stdout,
+                                stderr: output.stderr,
+                                exit_code: Some(output.exit_code),
+                                error: None,
+                            },
+                            Ok(Err(error)) => DataRpcResultPayload::Exec {
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                exit_code: None,
+                                error: Some(error.to_string()),
+                            },
+                            Err(error) => DataRpcResultPayload::Exec {
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                exit_code: None,
+                                error: Some(format!("direct exec task panicked: {error}")),
+                            },
+                        }
+                    }
+                    Err(error) => DataRpcResultPayload::Error {
+                        status: 404,
+                        message: error.to_string(),
+                    },
+                }
+            } else {
+                DataRpcResultPayload::Error {
+                    status: 404,
+                    message: format!("sandbox {sandbox_name} is not running on this worker"),
+                }
+            }
+        }
+    };
+    drop(permit);
+
+    if let Some(metrics) = &ctx.metrics {
+        let succeeded = matches!(&result, DataRpcResultPayload::Exec { error: None, .. });
+        metrics.record_exec(succeeded, exec_started.elapsed());
+    }
+
+    if let Err(error) = ctx.transport.complete_data_rpc(rpc_id, result).await {
+        tracing::warn!(
+            component = ctx.log_prefix,
+            error = %error,
+            "worker direct exec completion delivery failed"
+        );
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn execute_data_rpc_dispatch<T: ControlTransport>(
     ctx: WorkerShared<T>,
     dispatch: NodeDataRpcDispatch,
 ) {
     let rpc_id = dispatch.rpc_id.clone();
+    if let SandboxDataRpcKind::Exec {
+        operation_id,
+        request_id,
+        program,
+        args,
+        cwd,
+        env,
+        timeout_ms,
+    } = dispatch.kind
+    {
+        let guest_request = crate::ExecRequest {
+            request_id,
+            program,
+            args,
+            cwd,
+            env,
+            timeout_ms,
+        };
+        execute_direct_exec_rpc(ctx, rpc_id, dispatch.sandbox, operation_id, guest_request).await;
+        return;
+    }
     let shard = Arc::clone(&ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())]);
     let handle_res = {
         let mut guard = shard.lock().await;
@@ -1530,6 +1736,7 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                 message: format!("failed to fetch archive upload body: {error}"),
             },
         },
+        SandboxDataRpcKind::Exec { .. } => unreachable!("handled above"),
     };
 
     if let Err(error) = ctx.transport.complete_data_rpc(rpc_id, result).await {
@@ -2308,12 +2515,12 @@ mod tests {
     use std::time::Duration;
 
     use mabox_control::{
-        CheckpointDeleteEvent, DEFAULT_POOL_ID, EmergencyCheckpointReport,
+        CheckpointDeleteEvent, DEFAULT_POOL_ID, DataRpcResultPayload, EmergencyCheckpointReport,
         ExecRequest as ControlExecRequest, NodeApplyRequest, NodeCheckpointDeleteDispatch,
-        NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
-        NodeExecResult, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch,
-        ProfileCatalog, SandboxPolicy, SandboxStateWire, TemplateBuildEvent, TemplateSpec,
-        TemplateStatus, VolumeSyncEvent,
+        NodeCommand, NodeCommandKind, NodeDataRpcDispatch, NodeDispatch, NodeEvent,
+        NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeSpec, NodeTemplateBuildDispatch,
+        NodeVolumeDeleteDispatch, ProfileCatalog, SandboxDataRpcKind, SandboxPolicy,
+        SandboxStateWire, TemplateBuildEvent, TemplateSpec, TemplateStatus, VolumeSyncEvent,
     };
     use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 
@@ -2335,6 +2542,8 @@ mod tests {
         checkpoint_delete_events: Arc<StdMutex<Vec<CheckpointDeleteEvent>>>,
         volume_events: Arc<StdMutex<Vec<VolumeSyncEvent>>>,
         emergency_checkpoints: Arc<StdMutex<Vec<EmergencyCheckpointReport>>>,
+        data_rpc_results: Arc<StdMutex<Vec<(String, DataRpcResultPayload)>>>,
+        last_poll_supports_direct_exec: Arc<StdMutex<bool>>,
         notify: Arc<Notify>,
         done_notify: Arc<Notify>,
     }
@@ -2342,8 +2551,11 @@ mod tests {
     impl ControlTransport for MockTransport {
         fn poll(
             &self,
-            _request: WorkerPollRequest,
+            request: WorkerPollRequest,
         ) -> impl std::future::Future<Output = Result<WorkerPollResponse, String>> + Send {
+            if let Ok(mut flag) = self.last_poll_supports_direct_exec.lock() {
+                *flag = request.supports_direct_exec;
+            }
             let mut guard = self.pending.lock().expect("lock pending");
             std::future::ready(Ok(std::mem::take(&mut *guard)))
         }
@@ -2422,6 +2634,19 @@ mod tests {
             std::future::ready(Ok(()))
         }
 
+        fn complete_data_rpc(
+            &self,
+            rpc_id: String,
+            result: DataRpcResultPayload,
+        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            self.data_rpc_results
+                .lock()
+                .expect("lock data rpc results")
+                .push((rpc_id, result));
+            self.done_notify.notify_waiters();
+            std::future::ready(Ok(()))
+        }
+
         fn node_notifier(&self, _node_id: &str) -> Option<Arc<Notify>> {
             Some(Arc::clone(&self.notify))
         }
@@ -2459,6 +2684,8 @@ mod tests {
             lifecycle_concurrency: 4,
             exec_concurrency: 8,
             long_poll_ms: Some(100),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
             idle_poll_initial: Duration::from_millis(20),
             idle_poll_max: Duration::from_millis(100),
             local_gc_interval: None,
@@ -2626,6 +2853,8 @@ mod tests {
             lifecycle_concurrency: 2,
             exec_concurrency: 4,
             long_poll_ms: Some(100),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
             idle_poll_initial: Duration::from_millis(20),
             idle_poll_max: Duration::from_millis(100),
             local_gc_interval: None,
@@ -2743,6 +2972,8 @@ mod tests {
             lifecycle_concurrency: 2,
             exec_concurrency: 4,
             long_poll_ms: Some(100),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
             idle_poll_initial: Duration::from_millis(20),
             idle_poll_max: Duration::from_millis(100),
             local_gc_interval: None,
@@ -2845,6 +3076,8 @@ mod tests {
             lifecycle_concurrency: 2,
             exec_concurrency: 4,
             long_poll_ms: Some(100),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
             idle_poll_initial: Duration::from_millis(20),
             idle_poll_max: Duration::from_millis(100),
             local_gc_interval: None,
@@ -2974,6 +3207,8 @@ mod tests {
             lifecycle_concurrency: 2,
             exec_concurrency: 4,
             long_poll_ms: Some(100),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
             idle_poll_initial: Duration::from_millis(20),
             idle_poll_max: Duration::from_millis(100),
             local_gc_interval: None,
@@ -3065,5 +3300,301 @@ mod tests {
         let shard_idx = worker_shard_index("sb-zero-pause", shards.len());
         let active_ids = shards[shard_idx].lock().await.agent().active_sandbox_ids();
         assert_eq!(active_ids.len(), 1);
+    }
+
+    #[test]
+    fn adaptive_long_poll_switches_between_active_grace_and_idle_backoff() {
+        let grace = Duration::from_secs(60);
+        // Immediate poll on restart, in-flight DB op, or Spot preemption.
+        assert_eq!(
+            super::resolve_adaptive_poll_wait_ms(
+                None,
+                Some(25_000),
+                grace,
+                true,
+                false,
+                false,
+                true,
+                None,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            super::resolve_adaptive_poll_wait_ms(
+                None,
+                Some(25_000),
+                grace,
+                false,
+                true,
+                false,
+                true,
+                None,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            super::resolve_adaptive_poll_wait_ms(
+                None,
+                Some(25_000),
+                grace,
+                false,
+                false,
+                true,
+                true,
+                None,
+            ),
+            Some(0)
+        );
+        // Explicit long_poll_ms always takes precedence when not restarting/in-flight/preempting.
+        assert_eq!(
+            super::resolve_adaptive_poll_wait_ms(
+                Some(12_000),
+                Some(25_000),
+                grace,
+                false,
+                false,
+                false,
+                false,
+                None,
+            ),
+            Some(12_000)
+        );
+        // Active sandbox -> adaptive 25s long-poll for <1ms wakeup.
+        assert_eq!(
+            super::resolve_adaptive_poll_wait_ms(
+                None,
+                Some(25_000),
+                grace,
+                false,
+                false,
+                false,
+                true,
+                None,
+            ),
+            Some(25_000)
+        );
+        // Zero sandboxes but still inside grace window -> keep 25s long-poll.
+        assert_eq!(
+            super::resolve_adaptive_poll_wait_ms(
+                None,
+                Some(25_000),
+                grace,
+                false,
+                false,
+                false,
+                false,
+                Some(Duration::from_secs(10)),
+            ),
+            Some(25_000)
+        );
+        // Zero sandboxes past grace window -> None (reverts to idle exponential backoff for scale-to-zero).
+        assert_eq!(
+            super::resolve_adaptive_poll_wait_ms(
+                None,
+                Some(25_000),
+                grace,
+                false,
+                false,
+                false,
+                false,
+                Some(Duration::from_secs(65)),
+            ),
+            None
+        );
+        // Disabled adaptive long-poll -> None even with active sandboxes.
+        assert_eq!(
+            super::resolve_adaptive_poll_wait_ms(
+                None, None, grace, false, false, false, true, None,
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn unified_sharded_worker_executes_zero_db_direct_exec_data_rpc() {
+        let transport = MockTransport::default();
+        let shards: Arc<Vec<NodeShard>> = Arc::new(
+            (0..2)
+                .map(|_| {
+                    Arc::new(AsyncMutex::new(LoopbackNode::new(NodeAgent::new(
+                        ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+                            InMemoryRuntimeConfig {
+                                capacity_vcpus: 8,
+                                capacity_memory_mib: 4096,
+                                fail_every: None,
+                            },
+                        ))),
+                    ))))
+                })
+                .collect(),
+        );
+        let config = ShardedWorkerConfig {
+            node_id: "direct-exec-node".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(8),
+            explicit_memory_mib: Some(4096),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 8,
+            long_poll_ms: Some(100),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
+            idle_poll_initial: Duration::from_millis(20),
+            idle_poll_max: Duration::from_millis(100),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-direct-exec",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            metrics: None,
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker registered");
+        assert!(
+            *transport
+                .last_poll_supports_direct_exec
+                .lock()
+                .expect("flag"),
+            "worker poll must advertise supports_direct_exec=true"
+        );
+
+        // Start a sandbox first.
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.commands.push(NodeDispatch {
+                tenant: "t1".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-start-direct".to_owned(),
+                        sandbox: "sb-direct-1".to_owned(),
+                        kind: NodeCommandKind::Start,
+                        generation: 0,
+                        fence_token: 1,
+                    },
+                    spec: NodeSpec {
+                        image_ref: "alpine:latest".to_owned(),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        disk_size_mib: None,
+                        hard_ttl_ms: None,
+                        lease_ttl_ms: None,
+                        renewal_window_ms: 30_000,
+                        policy: SandboxPolicy::default(),
+                    },
+                },
+            });
+        }
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !transport.events.lock().expect("events").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("start delivered");
+
+        // Dispatch a zero-DB direct exec via `data_rpcs` AND one for a missing sandbox (404).
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.data_rpcs.push(NodeDataRpcDispatch {
+                rpc_id: "rpc-exec-1".to_owned(),
+                tenant: "t1".to_owned(),
+                sandbox: "sb-direct-1".to_owned(),
+                kind: SandboxDataRpcKind::Exec {
+                    operation_id: "dexec-1".to_owned(),
+                    request_id: 99,
+                    program: "/bin/echo".to_owned(),
+                    args: vec!["zero-db-ok".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(5_000),
+                },
+            });
+            pending.data_rpcs.push(NodeDataRpcDispatch {
+                rpc_id: "rpc-exec-missing".to_owned(),
+                tenant: "t1".to_owned(),
+                sandbox: "sb-nonexistent".to_owned(),
+                kind: SandboxDataRpcKind::Exec {
+                    operation_id: "dexec-missing".to_owned(),
+                    request_id: 100,
+                    program: "/bin/echo".to_owned(),
+                    args: vec!["nope".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(5_000),
+                },
+            });
+        }
+        transport.notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if transport.data_rpc_results.lock().expect("results").len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("direct exec results delivered");
+
+        let results = transport.data_rpc_results.lock().expect("results").clone();
+        let ok_res = results
+            .iter()
+            .find(|(id, _)| id == "rpc-exec-1")
+            .expect("rpc-exec-1");
+        match &ok_res.1 {
+            DataRpcResultPayload::Exec {
+                stdout,
+                exit_code,
+                error,
+                ..
+            } => {
+                assert_eq!(*exit_code, Some(0));
+                assert!(error.is_none());
+                assert!(String::from_utf8_lossy(stdout).contains("zero-db-ok"));
+            }
+            other => panic!("expected DataRpcResultPayload::Exec, got {other:?}"),
+        }
+
+        let missing_res = results
+            .iter()
+            .find(|(id, _)| id == "rpc-exec-missing")
+            .expect("rpc-exec-missing");
+        match &missing_res.1 {
+            DataRpcResultPayload::Error { status, .. } => assert_eq!(*status, 404),
+            other => panic!("expected 404 error for missing sandbox, got {other:?}"),
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = worker_handle.await.expect("worker stopped");
     }
 }

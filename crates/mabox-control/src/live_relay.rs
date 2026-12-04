@@ -7,11 +7,13 @@
 //! both remote cloud `mabox-node-agent` (HTTP/HTTPS) and embedded `mabox dev`
 //! (zero-copy in-process calls).
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body::{Body, Frame};
@@ -21,12 +23,16 @@ use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use crate::{OperationPhase, PersistedExecResult, SandboxRecord};
+
 /// Unified hyper response body supporting both buffered (`Full`) and live
 /// HTTP/1.1 chunked streaming (`ChannelBody`) responses.
 pub type ControlResponseBody = BoxBody<Bytes, Infallible>;
 
 const MAX_BUFFERED_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRACKED_EXEC_STREAMS: usize = 4096;
+const MAX_TRACKED_DIRECT_EXECS: usize = 4096;
+const MAX_CACHED_SANDBOX_ROUTES: usize = 32_768;
 
 static NEXT_RELAY_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -324,6 +330,21 @@ pub enum SandboxDataRpcKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
     },
+    /// Zero-DB in-memory direct synchronous `exec` dispatched to a locally
+    /// polling worker that advertises `supports_direct_exec`.
+    Exec {
+        operation_id: String,
+        request_id: u64,
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
 }
 
 /// One queued control-plane direct binary `fs` / streaming `archive` RPC for a worker.
@@ -359,6 +380,14 @@ pub enum DataRpcResultPayload {
     ArchiveFinished {
         total_bytes: u64,
         entries: u64,
+    },
+    Exec {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Error {
         status: u16,
@@ -533,6 +562,366 @@ impl DataRpcHub {
     }
 }
 
+/// Cached routing + metadata snapshot for a `Running` sandbox.
+#[derive(Clone, Debug)]
+pub struct CachedSandboxRoute {
+    pub node_id: String,
+    pub record: SandboxRecord,
+    expires_at: Instant,
+}
+
+/// Lock-free short-TTL in-memory cache for `sandbox_id -> (node_id, SandboxRecord)`
+/// routing lookups on the direct `fs`, `archive`, `signal`, and zero-DB `exec`
+/// hot paths.
+pub struct SandboxRouteCache {
+    ttl: Duration,
+    entries: LockFreeMap<String, CachedSandboxRoute>,
+}
+
+impl Default for SandboxRouteCache {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(10))
+    }
+}
+
+impl SandboxRouteCache {
+    /// Creates a route cache with `ttl`. A zero duration disables caching.
+    #[must_use]
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: LockFreeMap::new(),
+        }
+    }
+
+    /// Returns whether route caching is enabled (`ttl > 0`).
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        !self.ttl.is_zero()
+    }
+
+    /// Looks up a fresh cached routing entry for `(tenant, sandbox_id)`.
+    #[must_use]
+    pub fn get(&self, sandbox_id: &str, tenant: &str) -> Option<CachedSandboxRoute> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let guard = self.entries.pin();
+        let entry = guard.get(sandbox_id)?;
+        if Instant::now() >= entry.expires_at {
+            guard.remove(sandbox_id);
+            return None;
+        }
+        (entry.record.key.tenant == tenant).then(|| entry.clone())
+    }
+
+    /// Inserts or refreshes a `Running` sandbox routing entry.
+    pub fn put(&self, sandbox_id: &str, record: &SandboxRecord, node_id: &str) {
+        if !self.is_enabled() {
+            return;
+        }
+        let now = Instant::now();
+        let guard = self.entries.pin();
+        if guard.len() >= MAX_CACHED_SANDBOX_ROUTES {
+            let expired: Vec<String> = guard
+                .iter()
+                .filter(|&(_, v)| now >= v.expires_at)
+                .map(|(k, _)| k.clone())
+                .take(MAX_CACHED_SANDBOX_ROUTES / 2)
+                .collect();
+            for key in expired {
+                guard.remove(&key);
+            }
+            if guard.len() >= MAX_CACHED_SANDBOX_ROUTES {
+                let extra: Vec<String> = guard
+                    .keys()
+                    .take(MAX_CACHED_SANDBOX_ROUTES / 4)
+                    .cloned()
+                    .collect();
+                for key in extra {
+                    guard.remove(&key);
+                }
+            }
+        }
+        guard.insert(
+            sandbox_id.to_owned(),
+            CachedSandboxRoute {
+                node_id: node_id.to_owned(),
+                record: record.clone(),
+                expires_at: now + self.ttl,
+            },
+        );
+    }
+
+    /// Removes any cached route for `sandbox_id` (e.g. on pause, destroy, or stale 404).
+    pub fn invalidate(&self, sandbox_id: &str) {
+        self.entries.pin().remove(sandbox_id);
+    }
+
+    /// Removes all cached routes pointing at `node_id` (e.g. on worker restart or drain).
+    pub fn invalidate_node(&self, node_id: &str) {
+        let guard = self.entries.pin();
+        let doomed: Vec<String> = guard
+            .iter()
+            .filter(|&(_, v)| v.node_id == node_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in doomed {
+            guard.remove(&key);
+        }
+    }
+}
+
+/// Immutable snapshot of one in-memory zero-DB direct `exec` operation.
+#[derive(Clone, Debug)]
+pub struct DirectExecSnapshot {
+    pub operation_id: String,
+    pub tenant: String,
+    pub sandbox: String,
+    pub node_id: String,
+    pub request_id: u64,
+    pub generation: u64,
+    pub fence_token: u64,
+    pub phase: OperationPhase,
+    pub error: Option<String>,
+    pub result: Option<PersistedExecResult>,
+}
+
+#[derive(Debug)]
+struct DirectExecState {
+    operation_id: String,
+    tenant: String,
+    sandbox: String,
+    node_id: String,
+    request_id: u64,
+    generation: u64,
+    fence_token: u64,
+    idempotency_key: Option<String>,
+    phase: OperationPhase,
+    error: Option<String>,
+    result: Option<PersistedExecResult>,
+    notify: Arc<Notify>,
+}
+
+impl DirectExecState {
+    fn snapshot(&self) -> DirectExecSnapshot {
+        DirectExecSnapshot {
+            operation_id: self.operation_id.clone(),
+            tenant: self.tenant.clone(),
+            sandbox: self.sandbox.clone(),
+            node_id: self.node_id.clone(),
+            request_id: self.request_id,
+            generation: self.generation,
+            fence_token: self.fence_token,
+            phase: self.phase,
+            error: self.error.clone(),
+            result: self.result.clone(),
+        }
+    }
+}
+
+/// Lock-free in-memory tracker for zero-DB direct `POST /v1/exec` operations.
+///
+/// Allows `GET /v1/exec/{id}`, `GET /v1/exec/{id}/stream`, and
+/// `POST /v1/exec/{id}/signal` to inspect, stream, and signal direct execs
+/// with zero database reads or writes even when execution outlives the initial
+/// `POST /v1/exec` `wait_ms` window.
+#[derive(Default)]
+pub struct DirectExecHub {
+    entries: LockFreeMap<String, Arc<StdMutex<DirectExecState>>>,
+    idempotency: LockFreeMap<(String, String), String>,
+}
+
+impl DirectExecHub {
+    /// Looks up an existing in-memory direct exec by `(tenant, idempotency_key)`.
+    #[must_use]
+    pub fn lookup_idempotency(&self, tenant: &str, idempotency_key: &str) -> Option<String> {
+        if idempotency_key.is_empty() {
+            return None;
+        }
+        let op_id = self
+            .idempotency
+            .pin()
+            .get(&(tenant.to_owned(), idempotency_key.to_owned()))
+            .cloned()?;
+        self.entries.pin().get(&op_id).map(|_| op_id)
+    }
+
+    /// Registers a new in-flight zero-DB direct exec and returns its generated `operation_id`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn register(
+        &self,
+        tenant: String,
+        sandbox: String,
+        node_id: String,
+        request_id: u64,
+        generation: u64,
+        fence_token: u64,
+        idempotency_key: Option<String>,
+    ) -> String {
+        let op_id = next_relay_id("dexec");
+        let guard = self.entries.pin();
+        let idem_guard = self.idempotency.pin();
+        if guard.len() >= MAX_TRACKED_DIRECT_EXECS {
+            let stale: Vec<(String, Option<(String, String)>)> = guard
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.lock().ok().and_then(|s| {
+                        matches!(s.phase, OperationPhase::Succeeded | OperationPhase::Failed).then(
+                            || {
+                                let idem = s
+                                    .idempotency_key
+                                    .as_ref()
+                                    .map(|ik| (s.tenant.clone(), ik.clone()));
+                                (k.clone(), idem)
+                            },
+                        )
+                    })
+                })
+                .take(MAX_TRACKED_DIRECT_EXECS / 2)
+                .collect();
+            for (key, idem) in stale {
+                guard.remove(&key);
+                if let Some(idem_key) = idem {
+                    idem_guard.remove(&idem_key);
+                }
+            }
+        }
+        let stored_idem = idempotency_key.filter(|k| !k.is_empty());
+        if let Some(ik) = &stored_idem {
+            idem_guard.insert((tenant.clone(), ik.clone()), op_id.clone());
+        }
+        guard.insert(
+            op_id.clone(),
+            Arc::new(StdMutex::new(DirectExecState {
+                operation_id: op_id.clone(),
+                tenant,
+                sandbox,
+                node_id,
+                request_id,
+                generation,
+                fence_token,
+                idempotency_key: stored_idem,
+                phase: OperationPhase::Running,
+                error: None,
+                result: None,
+                notify: Arc::new(Notify::new()),
+            })),
+        );
+        op_id
+    }
+
+    /// Removes a tracked direct exec entry (used when falling back to durable DB execution).
+    pub fn remove(&self, operation_id: &str) {
+        if let Some(entry) = self.entries.pin().remove(operation_id).cloned()
+            && let Ok(guard) = entry.lock()
+            && let Some(ik) = &guard.idempotency_key
+        {
+            self.idempotency
+                .pin()
+                .remove(&(guard.tenant.clone(), ik.clone()));
+        }
+    }
+
+    /// Marks `operation_id` completed with guest `stdout`/`stderr`/`exit_code` or error.
+    pub fn complete(
+        &self,
+        operation_id: &str,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        exit_code: Option<i32>,
+        error: Option<String>,
+    ) -> Option<DirectExecSnapshot> {
+        let entry = self.entries.pin().get(operation_id).cloned()?;
+        let (snap, notify) = {
+            let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.phase = if error.is_some() {
+                OperationPhase::Failed
+            } else {
+                OperationPhase::Succeeded
+            };
+            guard.error.clone_from(&error);
+            guard.result = Some(PersistedExecResult {
+                operation_id: guard.operation_id.clone(),
+                request_id: guard.request_id,
+                stdout,
+                stderr,
+                exit_code,
+                error,
+            });
+            (guard.snapshot(), Arc::clone(&guard.notify))
+        };
+        notify.notify_waiters();
+        Some(snap)
+    }
+
+    /// Marks `operation_id` failed with a transport/runtime error message.
+    pub fn fail(&self, operation_id: &str, error: String) -> Option<DirectExecSnapshot> {
+        let entry = self.entries.pin().get(operation_id).cloned()?;
+        let (snap, notify) = {
+            let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.phase = OperationPhase::Failed;
+            guard.error = Some(error);
+            (guard.snapshot(), Arc::clone(&guard.notify))
+        };
+        notify.notify_waiters();
+        Some(snap)
+    }
+
+    /// Returns a point-in-time snapshot of `operation_id`, if tracked in memory.
+    #[must_use]
+    pub fn get(&self, operation_id: &str) -> Option<DirectExecSnapshot> {
+        let entry = self.entries.pin().get(operation_id).cloned()?;
+        let guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(guard.snapshot())
+    }
+
+    /// Waits up to `wait_ms` for `operation_id` to reach a terminal phase.
+    pub async fn wait(&self, operation_id: &str, wait_ms: u64) -> Option<DirectExecSnapshot> {
+        let entry = self.entries.pin().get(operation_id).cloned()?;
+        let (initial, notify) = {
+            let guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
+            (guard.snapshot(), Arc::clone(&guard.notify))
+        };
+        if wait_ms == 0
+            || matches!(
+                initial.phase,
+                OperationPhase::Succeeded | OperationPhase::Failed
+            )
+        {
+            return Some(initial);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let snap = {
+                let guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.snapshot()
+            };
+            if matches!(
+                snap.phase,
+                OperationPhase::Succeeded | OperationPhase::Failed
+            ) {
+                return Some(snap);
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Some(snap);
+            }
+            tokio::select! {
+                () = notified => {}
+                () = tokio::time::sleep(remaining) => {
+                    let guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
+                    return Some(guard.snapshot());
+                }
+            }
+        }
+    }
+}
+
 /// Decodes a percent-encoded HTTP query parameter value (`%2F` -> `/`, `%20` -> ` `).
 #[must_use]
 pub fn percent_decode_query_value(raw: &str) -> String {
@@ -621,5 +1010,112 @@ mod tests {
         assert_eq!(seen[0].data, b"chunk-1\n");
         assert_eq!(seen[1].stream, OutputStream::Stderr);
         assert_eq!(seen[1].data, b"warn-2\n");
+    }
+
+    fn sample_record(tenant: &str, sandbox: &str, node: &str) -> SandboxRecord {
+        SandboxRecord {
+            key: crate::SandboxKey {
+                tenant: tenant.to_owned(),
+                sandbox: mabox_core::SandboxId::new(sandbox).expect("sb id"),
+            },
+            spec: mabox_core::SandboxSpec {
+                image_ref: "/rootfs.ext4".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 256,
+                hard_ttl: None,
+                lease_ttl: None,
+                renewal_window: Duration::from_secs(30),
+            },
+            desired: crate::DesiredState::Running,
+            observed: mabox_core::SandboxState::Running,
+            runtime_generation: 1,
+            fence_token: 1,
+            assigned_node: Some(crate::NodeId::new(node).expect("node id")),
+            checkpoint: None,
+            revision: 3,
+            last_activity_unix_ms: 1_000,
+            lease: crate::LeaseRecord {
+                expires_at_unix_ms: Some(60_000),
+                hard_deadline_unix_ms: None,
+                renewal_window_ms: 30_000,
+            },
+            policy: crate::SandboxPolicy::default(),
+        }
+    }
+
+    #[test]
+    fn sandbox_route_cache_hits_invalidates_and_expires() {
+        let cache = SandboxRouteCache::new(Duration::from_millis(40));
+        assert!(cache.is_enabled());
+        assert!(cache.get("sb-1", "t1").is_none());
+
+        let r1 = sample_record("t1", "sb-1", "node-a");
+        let r2 = sample_record("t1", "sb-2", "node-a");
+        let r3 = sample_record("t2", "sb-3", "node-b");
+        cache.put("sb-1", &r1, "node-a");
+        cache.put("sb-2", &r2, "node-a");
+        cache.put("sb-3", &r3, "node-b");
+        assert_eq!(
+            cache
+                .get("sb-1", "t1")
+                .map(|c| (c.node_id, c.record.revision)),
+            Some(("node-a".to_owned(), 3))
+        );
+        // Cross-tenant lookup must never match.
+        assert!(cache.get("sb-1", "t2").is_none());
+
+        cache.invalidate("sb-1");
+        assert!(cache.get("sb-1", "t1").is_none());
+        assert_eq!(
+            cache.get("sb-2", "t1").map(|c| c.node_id),
+            Some("node-a".to_owned())
+        );
+
+        cache.invalidate_node("node-a");
+        assert!(cache.get("sb-2", "t1").is_none());
+        assert_eq!(
+            cache.get("sb-3", "t2").map(|c| c.node_id),
+            Some("node-b".to_owned())
+        );
+
+        std::thread::sleep(Duration::from_millis(55));
+        assert!(cache.get("sb-3", "t2").is_none());
+
+        let disabled = SandboxRouteCache::new(Duration::ZERO);
+        assert!(!disabled.is_enabled());
+        let r9 = sample_record("t1", "sb-9", "node-a");
+        disabled.put("sb-9", &r9, "node-a");
+        assert!(disabled.get("sb-9", "t1").is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_exec_hub_wakes_waiters_and_preserves_result() {
+        let hub = Arc::new(DirectExecHub::default());
+        let op_id = hub.register(
+            "t1".to_owned(),
+            "sb-1".to_owned(),
+            "node-1".to_owned(),
+            42,
+            1,
+            7,
+            Some("idem-1".to_owned()),
+        );
+        let initial = hub.get(&op_id).expect("registered");
+        assert_eq!(initial.phase, OperationPhase::Running);
+        assert_eq!(hub.lookup_idempotency("t1", "idem-1"), Some(op_id.clone()));
+
+        let hub_bg = Arc::clone(&hub);
+        let op_bg = op_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            hub_bg.complete(&op_bg, b"fast-ok\n".to_vec(), Vec::new(), Some(0), None);
+        });
+
+        let done = hub.wait(&op_id, 2_000).await.expect("completed");
+        assert_eq!(done.phase, OperationPhase::Succeeded);
+        let res = done.result.expect("result");
+        assert_eq!(res.stdout, b"fast-ok\n");
+        assert_eq!(res.exit_code, Some(0));
+        assert_eq!(done.fence_token, 7);
     }
 }

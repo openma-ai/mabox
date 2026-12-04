@@ -31,9 +31,9 @@ use crate::autoscaler::{
     CloudWorkerInstance, ScaleUpRole, worker_driver_from_env,
 };
 use crate::live_relay::{
-    ChannelBody, ControlResponseBody, DataRpcHub, DataRpcResultPayload, ExecSignalEvent,
-    ExecSignalHub, LiveExecStreamHub, NodeDataRpcDispatch, NodeExecSignalDispatch,
-    SandboxDataRpcKind,
+    ChannelBody, ControlResponseBody, DataRpcHub, DataRpcResultPayload, DirectExecHub,
+    DirectExecSnapshot, ExecSignalEvent, ExecSignalHub, LiveExecStreamHub, NodeDataRpcDispatch,
+    NodeExecSignalDispatch, SandboxDataRpcKind, SandboxRouteCache,
 };
 use crate::observability::{
     ControlMetrics, ControlStateMetricsSnapshot, PROMETHEUS_CONTENT_TYPE, generate_trace_id,
@@ -92,6 +92,9 @@ const DEFAULT_PRUNE_BATCH_ROWS: u64 = 1_000;
 const EDGE_HEARTBEAT_TTL_MS: u64 = 45_000;
 const DEFAULT_DRAIN_PRE_STOP_MS: u64 = 5_000;
 const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 25_000;
+const DEFAULT_ROUTE_CACHE_TTL_MS: u64 = 10_000;
+const DEFAULT_NODE_DB_POLL_INTERVAL_MS: u64 = 5_000;
+const LOCAL_NODE_POLL_FRESHNESS_MS: u64 = 35_000;
 
 /// Minimum control<->node HTTP protocol version supported by this server (ADR-012).
 pub const CONTROL_PROTOCOL_MIN: u16 = 1;
@@ -746,6 +749,8 @@ struct ExecRequestBody {
     timeout_ms: Option<u64>,
     #[serde(default)]
     wait_ms: Option<u64>,
+    #[serde(default)]
+    direct: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -912,6 +917,7 @@ enum ReattachedSandboxWire {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 struct NodePollRequest {
     node_id: String,
     capacity_cpu: u32,
@@ -954,6 +960,8 @@ struct NodePollRequest {
     reattached_sandboxes: Vec<ReattachedSandboxWire>,
     #[serde(default)]
     preserved_sandboxes: Vec<String>,
+    #[serde(default)]
+    supports_direct_exec: bool,
 }
 
 impl NodePollRequest {
@@ -1249,6 +1257,15 @@ struct ServerRuntime {
     exec_streams: LiveExecStreamHub,
     exec_signals: ExecSignalHub,
     data_rpcs: DataRpcHub,
+    route_cache: SandboxRouteCache,
+    direct_execs: DirectExecHub,
+    direct_exec_rpc_to_op: LockFreeMap<String, String>,
+    local_nodes: LockFreeMap<String, (Instant, bool)>,
+    db_work_dirty: LockFreeMap<String, Arc<AtomicBool>>,
+    global_db_work_epoch: AtomicU64,
+    node_db_work_epoch: LockFreeMap<String, Arc<AtomicU64>>,
+    last_db_poll_at: LockFreeMap<String, Instant>,
+    direct_activity: LockFreeMap<String, Arc<std::sync::Mutex<HashSet<String>>>>,
     metrics: Arc<ControlMetrics>,
 }
 
@@ -1270,6 +1287,15 @@ impl Default for ServerRuntime {
             exec_streams: LiveExecStreamHub::default(),
             exec_signals: ExecSignalHub::default(),
             data_rpcs: DataRpcHub::default(),
+            route_cache: SandboxRouteCache::new(Duration::from_millis(DEFAULT_ROUTE_CACHE_TTL_MS)),
+            direct_execs: DirectExecHub::default(),
+            direct_exec_rpc_to_op: LockFreeMap::new(),
+            local_nodes: LockFreeMap::new(),
+            db_work_dirty: LockFreeMap::new(),
+            global_db_work_epoch: AtomicU64::new(0),
+            node_db_work_epoch: LockFreeMap::new(),
+            last_db_poll_at: LockFreeMap::new(),
+            direct_activity: LockFreeMap::new(),
             metrics: Arc::new(ControlMetrics::new()),
         }
     }
@@ -1308,6 +1334,7 @@ impl ServerRuntime {
                 config.tenant_rate_limit_rps.unwrap_or(0),
                 config.tenant_rate_limit_burst,
             ),
+            route_cache: SandboxRouteCache::new(Duration::from_millis(config.route_cache_ttl_ms)),
             ..Self::default()
         }
     }
@@ -1349,6 +1376,7 @@ impl ServerRuntime {
     }
 
     fn notify_all_nodes(&self) {
+        self.global_db_work_epoch.fetch_add(1, Ordering::Release);
         let guard = self.node_notifiers.pin();
         for notify in guard.values() {
             notify.notify_waiters();
@@ -1473,10 +1501,166 @@ impl ServerRuntime {
         }
     }
 
+    fn node_db_dirty_flag(&self, node_id: &str) -> Arc<AtomicBool> {
+        let guard = self.db_work_dirty.pin();
+        if let Some(existing) = guard.get(node_id) {
+            return Arc::clone(existing);
+        }
+        let fresh = Arc::new(AtomicBool::new(false));
+        match guard.try_insert(node_id.to_owned(), Arc::clone(&fresh)) {
+            Ok(_) => fresh,
+            Err(occupied) => Arc::clone(occupied.current),
+        }
+    }
+
+    fn node_epoch_slot(&self, node_id: &str) -> Arc<AtomicU64> {
+        let guard = self.node_db_work_epoch.pin();
+        if let Some(existing) = guard.get(node_id) {
+            return Arc::clone(existing);
+        }
+        let fresh = Arc::new(AtomicU64::new(0));
+        match guard.try_insert(node_id.to_owned(), Arc::clone(&fresh)) {
+            Ok(_) => fresh,
+            Err(occupied) => Arc::clone(occupied.current),
+        }
+    }
+
+    fn mark_node_db_work_dirty(&self, node_id: &str) {
+        self.node_db_dirty_flag(node_id)
+            .store(true, Ordering::Release);
+    }
+
+    fn has_db_work_dirty(&self, node_id: &str) -> bool {
+        if self.node_db_dirty_flag(node_id).load(Ordering::Acquire) {
+            return true;
+        }
+        let global = self.global_db_work_epoch.load(Ordering::Acquire);
+        self.node_epoch_slot(node_id).load(Ordering::Acquire) < global
+    }
+
+    fn take_db_work_dirty(&self, node_id: &str) -> bool {
+        let was_dirty = self
+            .node_db_dirty_flag(node_id)
+            .swap(false, Ordering::AcqRel);
+        let global = self.global_db_work_epoch.load(Ordering::Acquire);
+        let prev_epoch = self.node_epoch_slot(node_id).swap(global, Ordering::AcqRel);
+        was_dirty || prev_epoch < global
+    }
+
+    fn record_db_poll_completed(&self, node_id: &str) {
+        self.last_db_poll_at
+            .pin()
+            .insert(node_id.to_owned(), Instant::now());
+    }
+
+    fn can_skip_pre_sleep_db_poll(&self, node_id: &str, min_interval_ms: u64) -> bool {
+        if min_interval_ms == 0 {
+            return false;
+        }
+        let guard = self.last_db_poll_at.pin();
+        guard
+            .get(node_id)
+            .is_some_and(|ts| ts.elapsed() < Duration::from_millis(min_interval_ms))
+    }
+
+    fn record_local_node_poll(&self, node_id: &str, supports_direct_exec: bool) {
+        self.local_nodes
+            .pin()
+            .insert(node_id.to_owned(), (Instant::now(), supports_direct_exec));
+    }
+
+    fn is_direct_exec_ready(&self, node_id: &str) -> bool {
+        let guard = self.local_nodes.pin();
+        guard.get(node_id).is_some_and(|(last_poll, supported)| {
+            *supported && last_poll.elapsed() <= Duration::from_millis(LOCAL_NODE_POLL_FRESHNESS_MS)
+        })
+    }
+
+    fn record_direct_activity(&self, node_id: &str, sandbox_id: &str) {
+        let slot = {
+            let guard = self.direct_activity.pin();
+            if let Some(existing) = guard.get(node_id) {
+                Arc::clone(existing)
+            } else {
+                let fresh = Arc::new(std::sync::Mutex::new(HashSet::new()));
+                match guard.try_insert(node_id.to_owned(), Arc::clone(&fresh)) {
+                    Ok(_) => fresh,
+                    Err(occupied) => Arc::clone(occupied.current),
+                }
+            }
+        };
+        let mut set = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        set.insert(sandbox_id.to_owned());
+    }
+
+    fn take_direct_activity(&self, node_id: &str) -> Vec<String> {
+        let Some(slot) = self.direct_activity.pin().get(node_id).cloned() else {
+            return Vec::new();
+        };
+        let mut set = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if set.is_empty() {
+            return Vec::new();
+        }
+        set.drain().collect()
+    }
+
     fn notify_node(&self, node_id: &str) {
+        self.mark_node_db_work_dirty(node_id);
         if let Some(notify) = self.node_notifiers.pin().get(node_id) {
             notify.notify_waiters();
         }
+    }
+
+    /// Wakes a long-polling worker solely for in-memory `data_rpcs` or `exec_signals`
+    /// without marking DB dispatches dirty (enabling zero-DB poll wakeups).
+    fn notify_node_data_rpc(&self, node_id: &str) {
+        if let Some(notify) = self.node_notifiers.pin().get(node_id) {
+            notify.notify_waiters();
+        }
+    }
+
+    /// Completes a queued data RPC and, when it corresponds to a zero-DB direct
+    /// exec, updates [`DirectExecHub`] and [`LiveExecStreamHub`] atomically so
+    /// long-running follow-ups (`GET /v1/exec/{id}`, `/stream`) stay consistent.
+    fn complete_data_rpc(&self, rpc_id: &str, result: DataRpcResultPayload) -> bool {
+        if let Some(op_id) = self.direct_exec_rpc_to_op.pin().remove(rpc_id).cloned() {
+            match &result {
+                DataRpcResultPayload::Exec {
+                    stdout,
+                    stderr,
+                    exit_code,
+                    error,
+                } => {
+                    self.direct_execs.complete(
+                        &op_id,
+                        stdout.clone(),
+                        stderr.clone(),
+                        *exit_code,
+                        error.clone(),
+                    );
+                    self.exec_streams.mark_finished(
+                        &op_id,
+                        stdout,
+                        stderr,
+                        *exit_code,
+                        error.clone(),
+                    );
+                }
+                DataRpcResultPayload::Error { message, .. } => {
+                    self.direct_execs.fail(&op_id, message.clone());
+                    self.exec_streams
+                        .mark_finished(&op_id, &[], &[], None, Some(message.clone()));
+                }
+                _ => {
+                    let msg = "unexpected data RPC result for direct exec".to_owned();
+                    self.direct_execs.fail(&op_id, msg.clone());
+                    self.exec_streams
+                        .mark_finished(&op_id, &[], &[], None, Some(msg));
+                }
+            }
+            self.notify_operation(&op_id);
+        }
+        self.data_rpcs.complete(rpc_id, result)
     }
 
     fn op_notifier(&self, operation_id: &str) -> Arc<Notify> {
@@ -1570,6 +1754,17 @@ fn env_bool(name: &str) -> bool {
     })
 }
 
+fn env_bool_default(name: &str, default: bool) -> bool {
+    match env::var(name) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
 fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1635,6 +1830,9 @@ struct ServerConfig {
     metrics_require_auth: bool,
     console_dir: Option<PathBuf>,
     require_generated_sandbox_id: bool,
+    direct_exec_enabled: bool,
+    route_cache_ttl_ms: u64,
+    node_db_poll_interval_ms: u64,
 }
 
 #[derive(Serialize)]
@@ -1741,6 +1939,11 @@ impl ServerConfig {
                 .map(PathBuf::from)
                 .filter(|dir| !dir.as_os_str().is_empty()),
             require_generated_sandbox_id: env_bool("MABOX_REQUIRE_GENERATED_SANDBOX_ID"),
+            direct_exec_enabled: env_bool_default("MABOX_CONTROL_DIRECT_EXEC", true),
+            route_cache_ttl_ms: env_u64("MABOX_ROUTE_CACHE_TTL_MS")
+                .unwrap_or(DEFAULT_ROUTE_CACHE_TTL_MS),
+            node_db_poll_interval_ms: env_u64("MABOX_NODE_DB_POLL_INTERVAL_MS")
+                .unwrap_or(DEFAULT_NODE_DB_POLL_INTERVAL_MS),
         }
     }
 
@@ -1820,6 +2023,11 @@ impl ServerConfig {
         if env_bool("MABOX_REQUIRE_GENERATED_SANDBOX_ID") {
             self.require_generated_sandbox_id = true;
         }
+        self.direct_exec_enabled = env_bool_default("MABOX_CONTROL_DIRECT_EXEC", true);
+        self.route_cache_ttl_ms =
+            env_u64("MABOX_ROUTE_CACHE_TTL_MS").unwrap_or(DEFAULT_ROUTE_CACHE_TTL_MS);
+        self.node_db_poll_interval_ms =
+            env_u64("MABOX_NODE_DB_POLL_INTERVAL_MS").unwrap_or(DEFAULT_NODE_DB_POLL_INTERVAL_MS);
         let strategy_raw = env::var("MABOX_SCHEDULER_STRATEGY").ok();
         self.scheduler_strategy =
             SchedulerStrategy::parse(strategy_raw.as_deref()).map_err(ControlError::InvalidSpec)?;
@@ -2129,6 +2337,7 @@ impl ServerConfig {
 /// Zero-JSON typed poll request used by embedded in-process workers
 /// (`DirectControlTransport` in `mabox dev`).
 #[derive(Clone, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TypedNodePoll {
     pub node_id: String,
     pub capacity_cpu: u32,
@@ -2152,6 +2361,7 @@ pub struct TypedNodePoll {
     pub reattach_mode: Option<String>,
     pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
     pub preserved_sandboxes: Vec<String>,
+    pub supports_direct_exec: bool,
 }
 
 /// Shared lock-free native HTTP control-plane server.
@@ -2291,7 +2501,7 @@ impl ControlServer {
     #[allow(dead_code)]
     fn new(state_path: impl Into<PathBuf>) -> Self {
         let config = ServerConfig::from_mode(false, None);
-        let runtime = Arc::new(ServerRuntime::default());
+        let runtime = Arc::new(ServerRuntime::from_config(&config));
         let repo: Arc<dyn ControlRepository> = Arc::new(
             ControlStoreRepository::spawn("file", FileStore::new(state_path))
                 .expect("legacy file repository"),
@@ -2471,6 +2681,7 @@ impl ControlServer {
                 .map(ReattachedSandboxWire::Verified)
                 .collect(),
             preserved_sandboxes: req.preserved_sandboxes,
+            supports_direct_exec: req.supports_direct_exec,
         };
         poll_repository_async(self.repo.as_ref(), &self.config, &self.runtime, poll).await
     }
@@ -2486,6 +2697,9 @@ impl ControlServer {
         report: &crate::EmergencyCheckpointReport,
     ) -> Result<crate::SandboxRecord, ControlError> {
         let record = self.repo.apply_emergency_checkpoint(report).await?;
+        self.runtime
+            .route_cache
+            .invalidate(record.key.sandbox.as_str());
         self.runtime.notify_all_operations();
         Ok(record)
     }
@@ -2610,10 +2824,10 @@ impl ControlServer {
             .await
     }
 
-    /// Completes a queued direct binary `fs` or streaming `archive` data RPC.
+    /// Completes a queued direct binary `fs`, `exec`, or streaming `archive` data RPC.
     #[must_use]
     pub fn complete_data_rpc_typed(&self, rpc_id: &str, result: DataRpcResultPayload) -> bool {
-        self.runtime.data_rpcs.complete(rpc_id, result)
+        self.runtime.complete_data_rpc(rpc_id, result)
     }
 
     /// Builds a control server from standard `MABOX_*` environment variables.
@@ -2982,9 +3196,251 @@ impl ControlServer {
             .exec(&key, expected_revision, &idem, &exec_req)
             .await?;
         if let Some(node) = &op.sandbox.assigned_node {
+            if op.sandbox.observed == SandboxState::Running {
+                self.runtime.route_cache.put(
+                    op.sandbox.key.sandbox.as_str(),
+                    &op.sandbox,
+                    node.as_str(),
+                );
+            }
             self.runtime.notify_node(node.as_str());
         }
         Ok(op)
+    }
+
+    /// Attempts to execute `POST /v1/exec` entirely in memory via `DataRpcHub`
+    /// and `DirectExecHub` with zero database reads or writes. Returns `None` to
+    /// transparently fall back to the durable DB queue when ineligible (e.g.
+    /// `--detach`, legacy worker, cross-replica worker, stale revision, or
+    /// non-running sandbox).
+    #[allow(clippy::too_many_lines)]
+    async fn try_handle_direct_exec_async(
+        &self,
+        req: &ExecRequestBody,
+        tenant: &str,
+        wait_ms: u64,
+    ) -> Option<HttpResponse> {
+        if !self.config.direct_exec_enabled
+            || (wait_ms == 0 && !req.direct)
+            || req.program.trim().is_empty()
+        {
+            return None;
+        }
+
+        // Fast idempotency replay for repeated direct exec requests.
+        if let Some(existing_op_id) = self
+            .runtime
+            .direct_execs
+            .lookup_idempotency(tenant, &req.idempotency_key)
+            && let Some(snap) = self
+                .runtime
+                .direct_execs
+                .wait(&existing_op_id, wait_ms)
+                .await
+            && snap.tenant == tenant
+            && snap.sandbox == req.sandbox
+            && let Ok((record, _, _)) = self
+                .resolve_running_sandbox_route(tenant, &req.sandbox)
+                .await
+        {
+            let node_req = crate::NodeExecRequest {
+                operation_id: snap.operation_id.clone(),
+                sandbox: req.sandbox.clone(),
+                generation: snap.generation,
+                fence_token: snap.fence_token,
+                request: ExecRequest {
+                    request_id: req.request_id,
+                    program: req.program.clone(),
+                    args: req.args.clone(),
+                    cwd: req.cwd.clone(),
+                    env: req.env.clone(),
+                    timeout_ms: req.timeout_ms,
+                },
+            };
+            return Some(HttpResponse::json(
+                200,
+                ExecOperationView {
+                    operation_id: &snap.operation_id,
+                    replayed: true,
+                    sandbox: RecordView::from_record(&record),
+                    request: &node_req,
+                    phase: Some(snap.phase),
+                    error: snap.error.as_deref(),
+                    result: snap.result.as_ref(),
+                },
+            ));
+        }
+
+        let Ok((mut record, mut node_id, mut from_cache)) = self
+            .resolve_running_sandbox_route(tenant, &req.sandbox)
+            .await
+        else {
+            return None;
+        };
+
+        if let Some(expected) = req.expected_revision
+            && expected != record.revision
+        {
+            if from_cache {
+                self.runtime.route_cache.invalidate(&req.sandbox);
+                let Ok((fresh_record, fresh_node)) = self
+                    .resolve_running_sandbox_route_uncached(tenant, &req.sandbox)
+                    .await
+                else {
+                    return None;
+                };
+                if expected != fresh_record.revision {
+                    return None;
+                }
+                record = fresh_record;
+                node_id = fresh_node;
+                from_cache = false;
+            } else {
+                return None;
+            }
+        }
+
+        if !self.runtime.is_direct_exec_ready(&node_id) {
+            return None;
+        }
+
+        let op_id = self.runtime.direct_execs.register(
+            tenant.to_owned(),
+            req.sandbox.clone(),
+            node_id.clone(),
+            req.request_id,
+            record.runtime_generation,
+            record.fence_token,
+            Some(req.idempotency_key.clone()),
+        );
+        let exec_kind = SandboxDataRpcKind::Exec {
+            operation_id: op_id.clone(),
+            request_id: req.request_id,
+            program: req.program.clone(),
+            args: req.args.clone(),
+            cwd: req.cwd.clone(),
+            env: req.env.clone(),
+            timeout_ms: req.timeout_ms,
+        };
+        let pending = self.runtime.data_rpcs.enqueue(
+            &node_id,
+            tenant.to_owned(),
+            req.sandbox.clone(),
+            exec_kind,
+            None,
+        );
+        self.runtime
+            .direct_exec_rpc_to_op
+            .pin()
+            .insert(pending.rpc_id.clone(), op_id.clone());
+        self.runtime.metrics.inc_direct_exec();
+        self.runtime.record_direct_activity(&node_id, &req.sandbox);
+        self.runtime.notify_node_data_rpc(&node_id);
+
+        let node_req = crate::NodeExecRequest {
+            operation_id: op_id.clone(),
+            sandbox: req.sandbox.clone(),
+            generation: record.runtime_generation,
+            fence_token: record.fence_token,
+            request: ExecRequest {
+                request_id: req.request_id,
+                program: req.program.clone(),
+                args: req.args.clone(),
+                cwd: req.cwd.clone(),
+                env: req.env.clone(),
+                timeout_ms: req.timeout_ms,
+            },
+        };
+
+        if wait_ms == 0 {
+            return Some(HttpResponse::json(
+                200,
+                ExecOperationView {
+                    operation_id: &op_id,
+                    replayed: false,
+                    sandbox: RecordView::from_record(&record),
+                    request: &node_req,
+                    phase: Some(OperationPhase::Running),
+                    error: None,
+                    result: None,
+                },
+            ));
+        }
+
+        match tokio::time::timeout(Duration::from_millis(wait_ms), pending.result_rx).await {
+            Ok(Ok(DataRpcResultPayload::Exec {
+                stdout,
+                stderr,
+                exit_code,
+                error,
+            })) => {
+                let phase = if error.is_some() {
+                    OperationPhase::Failed
+                } else {
+                    OperationPhase::Succeeded
+                };
+                let persisted_result = crate::PersistedExecResult {
+                    operation_id: op_id.clone(),
+                    request_id: req.request_id,
+                    stdout,
+                    stderr,
+                    exit_code,
+                    error: error.clone(),
+                };
+                Some(HttpResponse::json(
+                    200,
+                    ExecOperationView {
+                        operation_id: &op_id,
+                        replayed: false,
+                        sandbox: RecordView::from_record(&record),
+                        request: &node_req,
+                        phase: Some(phase),
+                        error: error.as_deref(),
+                        result: Some(&persisted_result),
+                    },
+                ))
+            }
+            Ok(Ok(DataRpcResultPayload::Error { status, message })) => {
+                if status == 404 && from_cache {
+                    self.runtime.route_cache.invalidate(&req.sandbox);
+                    self.runtime.direct_execs.remove(&op_id);
+                    return None;
+                }
+                Some(HttpResponse::json(
+                    200,
+                    ExecOperationView {
+                        operation_id: &op_id,
+                        replayed: false,
+                        sandbox: RecordView::from_record(&record),
+                        request: &node_req,
+                        phase: Some(OperationPhase::Failed),
+                        error: Some(&message),
+                        result: None,
+                    },
+                ))
+            }
+            Ok(Ok(_)) => Some(HttpResponse::error(
+                502,
+                "unexpected worker data RPC payload for direct exec",
+            )),
+            Ok(Err(_)) | Err(_) => {
+                // Command is still running on the worker; keep `direct_exec_rpc_to_op`
+                // and `direct_execs` alive so subsequent `GET /v1/exec/{id}`, `/stream`,
+                // and `/signal` receive live chunks and the final result with zero DB I/O.
+                Some(HttpResponse::json(
+                    200,
+                    ExecOperationView {
+                        operation_id: &op_id,
+                        replayed: false,
+                        sandbox: RecordView::from_record(&record),
+                        request: &node_req,
+                        phase: Some(OperationPhase::Running),
+                        error: None,
+                        result: None,
+                    },
+                ))
+            }
+        }
     }
 
     async fn handle_post_exec_async(
@@ -3002,12 +3458,18 @@ impl ControlServer {
         {
             return resp;
         }
-        req.tenant = Some(tenant);
         let wait_ms = req
             .wait_ms
             .or(query_wait_ms)
             .unwrap_or(0)
             .min(MAX_LONG_POLL_WAIT_MS);
+        if let Some(resp) = self
+            .try_handle_direct_exec_async(&req, &tenant, wait_ms)
+            .await
+        {
+            return resp;
+        }
+        req.tenant = Some(tenant);
         let op = match self.submit_exec_async(req).await {
             Ok(op) => op,
             Err(error) => return error_response(error),
@@ -3034,6 +3496,21 @@ impl ControlServer {
         wait_ms: u64,
         principal: &AuthPrincipal,
     ) -> HttpResponse {
+        if let Some(snap) = self.runtime.direct_execs.get(op_id) {
+            if let Err(err) = principal.check_tenant_access(&snap.tenant) {
+                return HttpResponse::error(err.status_code(), err.message());
+            }
+            let latest = if wait_ms == 0 || is_terminal_phase(snap.phase) {
+                snap
+            } else {
+                self.runtime
+                    .direct_execs
+                    .wait(op_id, wait_ms)
+                    .await
+                    .unwrap_or(snap)
+            };
+            return exec_status_response_direct(&latest);
+        }
         match self.get_operation_async(op_id).await {
             Ok(Some((op, _))) if op.kind != OperationKind::Exec => {
                 return HttpResponse::error(404, "exec operation not found");
@@ -3058,6 +3535,21 @@ impl ControlServer {
         wait_ms: u64,
         principal: &AuthPrincipal,
     ) -> HttpResponse {
+        if let Some(snap) = self.runtime.direct_execs.get(op_id) {
+            if let Err(err) = principal.check_tenant_access(&snap.tenant) {
+                return HttpResponse::error(err.status_code(), err.message());
+            }
+            let latest = if wait_ms == 0 || is_terminal_phase(snap.phase) {
+                snap
+            } else {
+                self.runtime
+                    .direct_execs
+                    .wait(op_id, wait_ms)
+                    .await
+                    .unwrap_or(snap)
+            };
+            return build_direct_exec_stream_response(&latest);
+        }
         let state = match self.get_operation_async(op_id).await {
             Ok(Some((op, _))) if op.kind != OperationKind::Exec => {
                 return HttpResponse::error(404, "exec operation not found");
@@ -3172,47 +3664,70 @@ impl ControlServer {
             .unwrap_or(DEFAULT_SIGNAL_WAIT_MS)
             .min(MAX_LONG_POLL_WAIT_MS);
 
-        let op = match self.get_operation_async(op_id).await {
-            Ok(Some((op, _))) if op.kind == OperationKind::Exec => op,
-            Ok(Some(_) | None) => return HttpResponse::error(404, "exec operation not found"),
-            Err(error) => return error_response(error),
-        };
-        if let Err(err) = principal.check_tenant_access(&op.tenant) {
-            return HttpResponse::error(err.status_code(), err.message());
-        }
-        if is_terminal_phase(op.phase) {
-            return HttpResponse::json(
-                200,
-                ExecSignalResponse {
-                    operation_id: op_id,
-                    signal: signal.posix_name(),
-                    delivered: false,
-                    pid: None,
-                    already_finished: true,
-                    error: None,
-                },
-            );
-        }
-
-        let sandbox = match self.repo.find_sandbox_by_id(&op.sandbox).await {
-            Ok(Some(sb)) if sb.tenant == op.tenant => sb,
-            Ok(_) => return HttpResponse::error(404, "sandbox not found"),
-            Err(error) => return error_response(ControlError::Store(error)),
-        };
-        let Some(node_id) = sandbox.assigned_node.as_deref() else {
-            return HttpResponse::error(409, "sandbox is not assigned to a running node");
-        };
+        let (op_tenant, op_sandbox, op_node_id, op_request_id) =
+            if let Some(snap) = self.runtime.direct_execs.get(op_id) {
+                if let Err(err) = principal.check_tenant_access(&snap.tenant) {
+                    return HttpResponse::error(err.status_code(), err.message());
+                }
+                if is_terminal_phase(snap.phase) {
+                    return HttpResponse::json(
+                        200,
+                        ExecSignalResponse {
+                            operation_id: op_id,
+                            signal: signal.posix_name(),
+                            delivered: false,
+                            pid: None,
+                            already_finished: true,
+                            error: None,
+                        },
+                    );
+                }
+                (snap.tenant, snap.sandbox, snap.node_id, snap.request_id)
+            } else {
+                let op = match self.get_operation_async(op_id).await {
+                    Ok(Some((op, _))) if op.kind == OperationKind::Exec => op,
+                    Ok(Some(_) | None) => {
+                        return HttpResponse::error(404, "exec operation not found");
+                    }
+                    Err(error) => return error_response(error),
+                };
+                if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                    return HttpResponse::error(err.status_code(), err.message());
+                }
+                if is_terminal_phase(op.phase) {
+                    return HttpResponse::json(
+                        200,
+                        ExecSignalResponse {
+                            operation_id: op_id,
+                            signal: signal.posix_name(),
+                            delivered: false,
+                            pid: None,
+                            already_finished: true,
+                            error: None,
+                        },
+                    );
+                }
+                let node_id = match self
+                    .resolve_running_sandbox_node(&op.tenant, &op.sandbox)
+                    .await
+                {
+                    Ok(node) => node,
+                    Err(resp) => return resp,
+                };
+                (op.tenant, op.sandbox, node_id, 0)
+            };
 
         self.runtime.metrics.inc_exec_signal();
         let (signal_id, rx) = self.runtime.exec_signals.enqueue(
-            node_id,
-            op.tenant.clone(),
-            op.sandbox.clone(),
-            op.id.clone(),
-            0,
+            &op_node_id,
+            op_tenant,
+            op_sandbox,
+            op_id.to_owned(),
+            op_request_id,
             signal,
         );
-        self.runtime.notify_node(node_id);
+        self.runtime.notify_node_data_rpc(&op_node_id);
+        let node_id = op_node_id;
 
         if wait_ms == 0 {
             return HttpResponse::json(
@@ -3259,17 +3774,18 @@ impl ControlServer {
         }
     }
 
-    async fn resolve_running_sandbox_node(
+    async fn resolve_running_sandbox_route_uncached(
         &self,
         tenant: &str,
         sandbox_id: &str,
-    ) -> Result<String, HttpResponse> {
+    ) -> Result<(crate::SandboxRecord, String), HttpResponse> {
         let sandbox = match self.repo.find_sandbox_by_id(sandbox_id).await {
             Ok(Some(sb)) if sb.tenant == tenant => sb,
             Ok(_) => return Err(HttpResponse::error(404, "sandbox not found")),
             Err(error) => return Err(error_response(ControlError::Store(error))),
         };
         if sandbox.observed != SandboxStateWire::Running {
+            self.runtime.route_cache.invalidate(sandbox_id);
             return Err(HttpResponse::error(
                 409,
                 format!(
@@ -3278,9 +3794,45 @@ impl ControlServer {
                 ),
             ));
         }
-        sandbox.assigned_node.ok_or_else(|| {
-            HttpResponse::error(409, format!("sandbox {sandbox_id} has no assigned node"))
-        })
+        let Some(node_id) = sandbox.assigned_node.clone() else {
+            self.runtime.route_cache.invalidate(sandbox_id);
+            return Err(HttpResponse::error(
+                409,
+                format!("sandbox {sandbox_id} has no assigned node"),
+            ));
+        };
+        let record = sandbox.to_public().map_err(error_response)?;
+        self.runtime.route_cache.put(sandbox_id, &record, &node_id);
+        Ok((record, node_id))
+    }
+
+    async fn resolve_running_sandbox_route(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+    ) -> Result<(crate::SandboxRecord, String, bool), HttpResponse> {
+        if let Some(cached) = self.runtime.route_cache.get(sandbox_id, tenant) {
+            self.runtime.metrics.inc_route_cache_hit();
+            return Ok((cached.record, cached.node_id, true));
+        }
+        if self.runtime.route_cache.is_enabled() {
+            self.runtime.metrics.inc_route_cache_miss();
+        }
+        let (record, node_id) = self
+            .resolve_running_sandbox_route_uncached(tenant, sandbox_id)
+            .await?;
+        Ok((record, node_id, false))
+    }
+
+    async fn resolve_running_sandbox_node(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+    ) -> Result<String, HttpResponse> {
+        let (_, node_id, _) = self
+            .resolve_running_sandbox_route(tenant, sandbox_id)
+            .await?;
+        Ok(node_id)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3309,8 +3861,11 @@ impl ControlServer {
             );
         }
 
-        let node_id = match self.resolve_running_sandbox_node(&tenant, sandbox_id).await {
-            Ok(node) => node,
+        let (_, mut node_id, mut from_cache) = match self
+            .resolve_running_sandbox_route(&tenant, sandbox_id)
+            .await
+        {
+            Ok(resolved) => resolved,
             Err(resp) => return resp,
         };
         let wait_ms = parse_wait_ms_opt(query)
@@ -3356,61 +3911,94 @@ impl ControlServer {
             }
         };
 
-        self.runtime.metrics.inc_data_rpc();
-        let pending = self.runtime.data_rpcs.enqueue(
-            &node_id,
-            tenant,
-            sandbox_id.to_owned(),
-            kind,
-            upload_body,
-        );
-        self.runtime.notify_node(&node_id);
+        loop {
+            self.runtime.metrics.inc_data_rpc();
+            let pending = self.runtime.data_rpcs.enqueue(
+                &node_id,
+                tenant.clone(),
+                sandbox_id.to_owned(),
+                kind.clone(),
+                upload_body.clone(),
+            );
+            self.runtime.record_direct_activity(&node_id, sandbox_id);
+            self.runtime.notify_node_data_rpc(&node_id);
 
-        match tokio::time::timeout(Duration::from_millis(wait_ms), pending.result_rx).await {
-            Ok(Ok(DataRpcResultPayload::FsRead { data, truncated })) => {
-                HttpResponse::binary(200, "application/octet-stream", data, Some(truncated))
-            }
-            Ok(Ok(DataRpcResultPayload::FsWritten { bytes })) => {
-                HttpResponse::json(200, FsWriteResponse { bytes })
-            }
-            Ok(Ok(DataRpcResultPayload::FsStat {
-                exists,
-                is_dir,
-                is_file,
-                size_bytes,
-                mode,
-            })) => HttpResponse::json(
-                200,
-                FsStatResponse {
+            match tokio::time::timeout(Duration::from_millis(wait_ms), pending.result_rx).await {
+                Ok(Ok(DataRpcResultPayload::FsRead { data, truncated })) => {
+                    return HttpResponse::binary(
+                        200,
+                        "application/octet-stream",
+                        data,
+                        Some(truncated),
+                    );
+                }
+                Ok(Ok(DataRpcResultPayload::FsWritten { bytes })) => {
+                    return HttpResponse::json(200, FsWriteResponse { bytes });
+                }
+                Ok(Ok(DataRpcResultPayload::FsStat {
                     exists,
                     is_dir,
                     is_file,
                     size_bytes,
                     mode,
-                },
-            ),
-            Ok(Ok(DataRpcResultPayload::FsList { entries })) => {
-                HttpResponse::json(200, FsListResponse { entries })
-            }
-            Ok(Ok(DataRpcResultPayload::ArchiveFinished {
-                total_bytes,
-                entries,
-            })) => HttpResponse::json(
-                200,
-                ArchiveTransferResponse {
+                })) => {
+                    return HttpResponse::json(
+                        200,
+                        FsStatResponse {
+                            exists,
+                            is_dir,
+                            is_file,
+                            size_bytes,
+                            mode,
+                        },
+                    );
+                }
+                Ok(Ok(DataRpcResultPayload::FsList { entries })) => {
+                    return HttpResponse::json(200, FsListResponse { entries });
+                }
+                Ok(Ok(DataRpcResultPayload::ArchiveFinished {
                     total_bytes,
                     entries,
-                },
-            ),
-            Ok(Ok(DataRpcResultPayload::Error { status, message })) => {
-                HttpResponse::error(if status == 0 { 400 } else { status }, message)
-            }
-            Ok(Err(_)) | Err(_) => {
-                self.runtime.data_rpcs.cleanup(&pending.rpc_id);
-                HttpResponse::error(
-                    504,
-                    format!("timed out waiting for worker {node_id} to complete data RPC"),
-                )
+                })) => {
+                    return HttpResponse::json(
+                        200,
+                        ArchiveTransferResponse {
+                            total_bytes,
+                            entries,
+                        },
+                    );
+                }
+                Ok(Ok(DataRpcResultPayload::Error { status, message })) => {
+                    if status == 404 && from_cache {
+                        self.runtime.route_cache.invalidate(sandbox_id);
+                        from_cache = false;
+                        match self
+                            .resolve_running_sandbox_route_uncached(&tenant, sandbox_id)
+                            .await
+                        {
+                            Ok((_, fresh_node)) if fresh_node != node_id => {
+                                node_id = fresh_node;
+                                continue;
+                            }
+                            Err(resp) => return resp,
+                            Ok(_) => {}
+                        }
+                    }
+                    return HttpResponse::error(if status == 0 { 400 } else { status }, message);
+                }
+                Ok(Ok(DataRpcResultPayload::Exec { .. })) => {
+                    return HttpResponse::error(
+                        502,
+                        "unexpected exec payload returned for fs/archive data RPC",
+                    );
+                }
+                Ok(Err(_)) | Err(_) => {
+                    self.runtime.data_rpcs.cleanup(&pending.rpc_id);
+                    return HttpResponse::error(
+                        504,
+                        format!("timed out waiting for worker {node_id} to complete data RPC"),
+                    );
+                }
             }
         }
     }
@@ -3480,7 +4068,7 @@ impl ControlServer {
                 if let Err((status, msg)) = self.config.node_auth_valid(token, peer_tls, None) {
                     return HttpResponse::error(status, msg);
                 }
-                self.runtime.data_rpcs.complete(rpc_id, req.result);
+                self.runtime.complete_data_rpc(rpc_id, req.result);
                 HttpResponse::static_json(200, ACCEPTED_JSON)
             }
             _ => HttpResponse::error(404, "unknown worker data-rpc route"),
@@ -3513,26 +4101,38 @@ impl ControlServer {
                 .into_hyper(release_id, draining);
         }
 
-        let (op, res) = match self.get_operation_async(op_id).await {
-            Ok(Some((op, res))) if op.kind == OperationKind::Exec => (op, res),
-            Ok(Some(_) | None) => {
-                return HttpResponse::error(404, "exec operation not found")
+        let (op_id_owned, is_direct) = if let Some(snap) = self.runtime.direct_execs.get(op_id) {
+            if let Err(err) = principal.check_tenant_access(&snap.tenant) {
+                return HttpResponse::error(err.status_code(), err.message())
                     .into_hyper(release_id, draining);
             }
-            Err(error) => return error_response(error).into_hyper(release_id, draining),
+            if is_terminal_phase(snap.phase) {
+                return build_direct_exec_stream_response(&snap).into_hyper(release_id, draining);
+            }
+            (snap.operation_id, true)
+        } else {
+            let (op, res) = match self.get_operation_async(op_id).await {
+                Ok(Some((op, res))) if op.kind == OperationKind::Exec => (op, res),
+                Ok(Some(_) | None) => {
+                    return HttpResponse::error(404, "exec operation not found")
+                        .into_hyper(release_id, draining);
+                }
+                Err(error) => return error_response(error).into_hyper(release_id, draining),
+            };
+            if let Err(err) = principal.check_tenant_access(&op.tenant) {
+                return HttpResponse::error(err.status_code(), err.message())
+                    .into_hyper(release_id, draining);
+            }
+            if is_terminal_phase(op.phase) {
+                return build_exec_stream_response(&op, res.as_ref())
+                    .into_hyper(release_id, draining);
+            }
+            (op.id, false)
         };
-        if let Err(err) = principal.check_tenant_access(&op.tenant) {
-            return HttpResponse::error(err.status_code(), err.message())
-                .into_hyper(release_id, draining);
-        }
-        if is_terminal_phase(op.phase) {
-            return build_exec_stream_response(&op, res.as_ref()).into_hyper(release_id, draining);
-        }
 
-        let state = self.runtime.exec_streams.get_or_create(op_id);
-        let op_notify = self.runtime.op_notifier(op_id);
+        let state = self.runtime.exec_streams.get_or_create(&op_id_owned);
+        let op_notify = self.runtime.op_notifier(&op_id_owned);
         let (tx, rx) = mpsc::channel::<Bytes>(64);
-        let op_id_owned = op.id.clone();
         let server = Arc::clone(&self);
 
         tokio::spawn(async move {
@@ -3595,8 +4195,51 @@ impl ControlServer {
                     return;
                 }
 
-                // Fallback check against durable repo (e.g. failure via node restart reconcile).
-                if let Ok(Some((latest_op, latest_res))) =
+                // Fallback check against in-memory direct exec or durable repo.
+                if is_direct {
+                    if let Some(latest) = server.runtime.direct_execs.get(&op_id_owned)
+                        && is_terminal_phase(latest.phase)
+                    {
+                        if let Some(exec_res) = latest.result {
+                            if cursor == 0 {
+                                if !exec_res.stdout.is_empty() {
+                                    let _ = tx
+                                        .send(encode_exec_stream_event(ExecStreamEvent::Stdout {
+                                            data: &exec_res.stdout,
+                                        }))
+                                        .await;
+                                }
+                                if !exec_res.stderr.is_empty() {
+                                    let _ = tx
+                                        .send(encode_exec_stream_event(ExecStreamEvent::Stderr {
+                                            data: &exec_res.stderr,
+                                        }))
+                                        .await;
+                                }
+                            }
+                            if let Some(err_msg) = exec_res.error.as_deref() {
+                                let _ = tx
+                                    .send(encode_exec_stream_event(ExecStreamEvent::Error {
+                                        error: err_msg,
+                                    }))
+                                    .await;
+                            } else if let Some(code) = exec_res.exit_code {
+                                let _ = tx
+                                    .send(encode_exec_stream_event(ExecStreamEvent::Finished {
+                                        exit_code: code,
+                                    }))
+                                    .await;
+                            }
+                        } else if latest.phase == OperationPhase::Failed {
+                            let _ = tx
+                                .send(encode_exec_stream_event(ExecStreamEvent::Error {
+                                    error: latest.error.as_deref().unwrap_or("exec failed"),
+                                }))
+                                .await;
+                        }
+                        return;
+                    }
+                } else if let Ok(Some((latest_op, latest_res))) =
                     server.get_operation_async(&op_id_owned).await
                     && is_terminal_phase(latest_op.phase)
                 {
@@ -3706,8 +4349,11 @@ impl ControlServer {
             )
             .into_hyper(release_id, draining);
         }
-        let node_id = match self.resolve_running_sandbox_node(&tenant, sandbox_id).await {
-            Ok(node) => node,
+        let (_, mut node_id, mut from_cache) = match self
+            .resolve_running_sandbox_route(&tenant, sandbox_id)
+            .await
+        {
+            Ok(resolved) => resolved,
             Err(resp) => return resp.into_hyper(release_id, draining),
         };
         let wait_ms = parse_wait_ms_opt(query)
@@ -3715,67 +4361,89 @@ impl ControlServer {
             .clamp(1_000, 120_000);
         let max_bytes = parse_query_u64(query, "max_bytes");
 
-        self.runtime.metrics.inc_data_rpc();
-        let mut pending = self.runtime.data_rpcs.enqueue(
-            &node_id,
-            tenant,
-            sandbox_id.to_owned(),
-            SandboxDataRpcKind::ArchiveDownload { path, max_bytes },
-            None,
-        );
-        self.runtime.notify_node(&node_id);
+        let (rpc_id, mut download_rx, mut result_rx, first_chunk) = loop {
+            self.runtime.metrics.inc_data_rpc();
+            let mut pending = self.runtime.data_rpcs.enqueue(
+                &node_id,
+                tenant.clone(),
+                sandbox_id.to_owned(),
+                SandboxDataRpcKind::ArchiveDownload {
+                    path: path.clone(),
+                    max_bytes,
+                },
+                None,
+            );
+            self.runtime.record_direct_activity(&node_id, sandbox_id);
+            self.runtime.notify_node_data_rpc(&node_id);
 
-        let Some(mut download_rx) = pending.download_rx.take() else {
-            self.runtime.data_rpcs.cleanup(&pending.rpc_id);
-            return HttpResponse::error(500, "archive download stream channel missing")
-                .into_hyper(release_id, draining);
-        };
-        let mut result_rx = pending.result_rx;
+            let Some(mut download_rx) = pending.download_rx.take() else {
+                self.runtime.data_rpcs.cleanup(&pending.rpc_id);
+                return HttpResponse::error(500, "archive download stream channel missing")
+                    .into_hyper(release_id, draining);
+            };
+            let mut result_rx = pending.result_rx;
 
-        // Wait for either the first tar chunk OR an immediate worker error so
-        // missing paths return HTTP 400/404 instead of an empty HTTP 200 stream.
-        let first_chunk = tokio::select! {
-            chunk = download_rx.recv() => match chunk {
-                Some(bytes) => Some(bytes),
-                None => match (&mut result_rx).await {
-                    Ok(DataRpcResultPayload::Error { status, message }) => {
-                        return HttpResponse::error(if status == 0 { 400 } else { status }, message)
-                            .into_hyper(release_id, draining);
+            // Wait for either the first tar chunk OR an immediate worker error so
+            // missing paths return HTTP 400/404 instead of an empty HTTP 200 stream.
+            let initial = tokio::select! {
+                chunk = download_rx.recv() => match chunk {
+                    Some(bytes) => Ok(Some(bytes)),
+                    None => match (&mut result_rx).await {
+                        Ok(DataRpcResultPayload::Error { status, message }) => Err((status, message)),
+                        Ok(DataRpcResultPayload::ArchiveFinished { .. }) => Ok(None),
+                        _ => {
+                            return HttpResponse::error(502, "archive download terminated unexpectedly")
+                                .into_hyper(release_id, draining);
+                        }
+                    },
+                },
+                res = &mut result_rx => match res {
+                    Ok(DataRpcResultPayload::Error { status, message }) => Err((status, message)),
+                    Ok(DataRpcResultPayload::ArchiveFinished { .. }) => {
+                        // Worker finished quickly; drain any chunk buffered in download_rx.
+                        Ok(download_rx.try_recv().ok())
                     }
-                    Ok(DataRpcResultPayload::ArchiveFinished { .. }) => None,
                     _ => {
-                        return HttpResponse::error(502, "archive download terminated unexpectedly")
+                        return HttpResponse::error(502, "archive download failed")
                             .into_hyper(release_id, draining);
                     }
                 },
-            },
-            res = &mut result_rx => match res {
-                Ok(DataRpcResultPayload::Error { status, message }) => {
+                () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
+                    self.runtime.data_rpcs.cleanup(&pending.rpc_id);
+                    return HttpResponse::error(
+                        504,
+                        format!("timed out waiting for worker {node_id} to start archive stream"),
+                    )
+                    .into_hyper(release_id, draining);
+                }
+            };
+
+            match initial {
+                Ok(first_chunk) => break (pending.rpc_id, download_rx, result_rx, first_chunk),
+                Err((status, message)) => {
+                    if status == 404 && from_cache {
+                        self.runtime.route_cache.invalidate(sandbox_id);
+                        from_cache = false;
+                        match self
+                            .resolve_running_sandbox_route_uncached(&tenant, sandbox_id)
+                            .await
+                        {
+                            Ok((_, fresh_node)) if fresh_node != node_id => {
+                                node_id = fresh_node;
+                                continue;
+                            }
+                            Err(resp) => return resp.into_hyper(release_id, draining),
+                            Ok(_) => {}
+                        }
+                    }
                     return HttpResponse::error(if status == 0 { 400 } else { status }, message)
                         .into_hyper(release_id, draining);
                 }
-                Ok(DataRpcResultPayload::ArchiveFinished { .. }) => {
-                    // Worker finished quickly; drain any chunk buffered in download_rx.
-                    download_rx.try_recv().ok()
-                }
-                _ => {
-                    return HttpResponse::error(502, "archive download failed")
-                        .into_hyper(release_id, draining);
-                }
-            },
-            () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
-                self.runtime.data_rpcs.cleanup(&pending.rpc_id);
-                return HttpResponse::error(
-                    504,
-                    format!("timed out waiting for worker {node_id} to start archive stream"),
-                )
-                .into_hyper(release_id, draining);
             }
         };
 
         let (tx, rx) = mpsc::channel::<Bytes>(32);
         let server = Arc::clone(&self);
-        let rpc_id = pending.rpc_id;
         tokio::spawn(async move {
             if let Some(first) = first_chunk
                 && tx.send(first).await.is_err()
@@ -6380,6 +7048,13 @@ async fn apply_node_event_inner(
             )
             .await?;
     }
+    if record.observed == SandboxState::Running
+        && let Some(node) = &record.assigned_node
+    {
+        runtime.route_cache.put(sandbox, &record, node.as_str());
+    } else {
+        runtime.route_cache.invalidate(sandbox);
+    }
     runtime.notify_operation(&event.operation_id);
     Ok(record)
 }
@@ -6511,6 +7186,40 @@ fn parse_wait_ms(query: Option<&str>) -> u64 {
 
 const fn is_terminal_phase(phase: OperationPhase) -> bool {
     matches!(phase, OperationPhase::Succeeded | OperationPhase::Failed)
+}
+
+fn build_direct_exec_stream_response(snapshot: &DirectExecSnapshot) -> HttpResponse {
+    let mut out = Vec::with_capacity(256);
+    let mut push_event = |event: ExecStreamEvent<'_>| {
+        if serde_json::to_writer(&mut out, &event).is_ok() {
+            out.push(b'\n');
+        }
+    };
+    push_event(ExecStreamEvent::Accepted {
+        operation_id: &snapshot.operation_id,
+    });
+    if let Some(exec_result) = snapshot.result.as_ref() {
+        if !exec_result.stdout.is_empty() {
+            push_event(ExecStreamEvent::Stdout {
+                data: &exec_result.stdout,
+            });
+        }
+        if !exec_result.stderr.is_empty() {
+            push_event(ExecStreamEvent::Stderr {
+                data: &exec_result.stderr,
+            });
+        }
+        if let Some(error) = exec_result.error.as_deref() {
+            push_event(ExecStreamEvent::Error { error });
+        } else if let Some(exit_code) = exec_result.exit_code {
+            push_event(ExecStreamEvent::Finished { exit_code });
+        }
+    } else if snapshot.phase == OperationPhase::Failed {
+        push_event(ExecStreamEvent::Error {
+            error: snapshot.error.as_deref().unwrap_or("exec failed"),
+        });
+    }
+    HttpResponse::ndjson(200, out)
 }
 
 fn build_exec_stream_response(
@@ -7108,6 +7817,7 @@ async fn dispatch_repository_async(
                     }
                     match repo.apply_emergency_checkpoint(&req.report).await {
                         Ok(record) => {
+                            runtime.route_cache.invalidate(record.key.sandbox.as_str());
                             runtime.notify_all_operations();
                             HttpResponse::json(200, RecordView::from_record(&record))
                         }
@@ -7850,6 +8560,7 @@ async fn command_repository_async(
                     &NodeCommandKind::Snapshot { checkpoint_id },
                 )
                 .await?;
+            runtime.route_cache.invalidate(&sandbox);
             if let Some(node) = &op.sandbox.assigned_node {
                 runtime.notify_node(node.as_str());
             }
@@ -7925,6 +8636,7 @@ async fn command_repository_async(
                     checkpoint_id.as_deref(),
                 )
                 .await?;
+            runtime.route_cache.invalidate(&sandbox);
             runtime.notify_node(node.as_str());
             Ok(HttpResponse::json(200, &cmd))
         }
@@ -8010,6 +8722,7 @@ async fn command_repository_async(
                     &NodeCommandKind::Destroy,
                 )
                 .await?;
+            runtime.route_cache.invalidate(&sandbox);
             if let Some(node) = &op.sandbox.assigned_node {
                 runtime.notify_node(node.as_str());
             }
@@ -8033,7 +8746,14 @@ async fn command_repository_async(
                 now_unix_ms,
             )
             .await
-            .map(|record| HttpResponse::json(200, RecordView::from_record(&record)))
+            .map(|record| {
+                if record.observed == SandboxState::Running
+                    && let Some(node) = &record.assigned_node
+                {
+                    runtime.route_cache.put(&sandbox, &record, node.as_str());
+                }
+                HttpResponse::json(200, RecordView::from_record(&record))
+            })
         }
         CommandRequest::Fork {
             source_tenant,
@@ -8132,6 +8852,11 @@ async fn command_repository_async(
                 )
                 .await?;
             if let Some(node) = &op.sandbox.assigned_node {
+                if op.sandbox.observed == SandboxState::Running {
+                    runtime
+                        .route_cache
+                        .put(&sandbox, &op.sandbox, node.as_str());
+                }
                 runtime.notify_node(node.as_str());
             }
             Ok(HttpResponse::json(
@@ -8229,15 +8954,17 @@ async fn poll_repository_async(
     runtime: &ServerRuntime,
     req: NodePollRequest,
 ) -> Result<TypedPollOutcome, ControlError> {
-    let metrics = req.metrics();
+    let mut metrics = req.metrics();
     let is_preempting = metrics.preempting;
     let should_claim =
         metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !is_preempting;
     let node = NodeId::new(req.node_id)?;
+    runtime.record_local_node_poll(node.as_str(), req.supports_direct_exec);
     // Reconcile any prior node crash/restart BEFORE claiming newly queued sandboxes
     // so a freshly booted worker (`restarted: true`) never marks its just-claimed
     // `Creating` sandboxes `Failed` on startup.
     if req.restarted {
+        runtime.route_cache.invalidate_node(node.as_str());
         let changed = if req.reattach_mode.as_deref() == Some("verified_shims") {
             let verified: Vec<crate::ReattachedSandbox> = req
                 .reattached_sandboxes
@@ -8289,6 +9016,7 @@ async fn poll_repository_async(
             runtime.notify_all_operations();
         }
     }
+    let mut persisted_heartbeat = false;
     if runtime.should_persist_heartbeat(
         node.as_str(),
         &metrics,
@@ -8296,7 +9024,16 @@ async fn poll_repository_async(
         req.restarted,
         config.heartbeat_write_interval_ms,
     ) {
+        persisted_heartbeat = true;
         let cached_metrics = metrics.clone();
+        let direct_active = runtime.take_direct_activity(node.as_str());
+        if !direct_active.is_empty() {
+            for sb in direct_active {
+                if !metrics.recent_activity_sandboxes.iter().any(|s| s == &sb) {
+                    metrics.recent_activity_sandboxes.push(sb);
+                }
+            }
+        }
         repo.heartbeat_with_metrics(&node, metrics, req.now_unix_ms)
             .await?;
         runtime.record_persisted_heartbeat(node.as_str(), &cached_metrics, req.now_unix_ms);
@@ -8318,12 +9055,14 @@ async fn poll_repository_async(
         req.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS)
     };
     if wait_ms == 0 {
+        let _ = runtime.take_db_work_dirty(node.as_str());
         let (commands, execs) = repo.pending_dispatches(&node).await?;
         let template_builds = repo
             .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
             .await?;
         let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
         let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
+        runtime.record_db_poll_completed(node.as_str());
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
         return Ok(TypedPollOutcome {
@@ -8340,42 +9079,81 @@ async fn poll_repository_async(
     let notified = notify.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
-    let (commands, execs) = repo.pending_dispatches(&node).await?;
-    let template_builds = repo
-        .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
-        .await?;
-    let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
-    let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
-    let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
-    let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
-    if !commands.is_empty()
-        || !execs.is_empty()
-        || !template_builds.is_empty()
-        || !checkpoint_deletes.is_empty()
-        || !volume_deletes.is_empty()
-        || !exec_signals.is_empty()
-        || !data_rpcs.is_empty()
-    {
-        return Ok(TypedPollOutcome {
-            commands,
-            execs,
-            template_builds,
-            checkpoint_deletes,
-            volume_deletes,
-            exec_signals,
-            data_rpcs,
-        });
+
+    // Zero-DB pre-sleep fast path: when no DB work has been queued for this node
+    // and we recently polled the DB, skip the 4 DB queries on immediate re-entry
+    // after a direct exec / fs burst, returning any queued in-memory RPCs right
+    // away or parking directly in `select!`.
+    let skip_pre_sleep_db = !req.restarted
+        && !persisted_heartbeat
+        && !runtime.has_db_work_dirty(node.as_str())
+        && runtime.can_skip_pre_sleep_db_poll(node.as_str(), config.node_db_poll_interval_ms);
+    if skip_pre_sleep_db {
+        let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
+        let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
+        if !exec_signals.is_empty() || !data_rpcs.is_empty() {
+            runtime.metrics.inc_zero_db_poll_wakeup();
+            return Ok(TypedPollOutcome {
+                exec_signals,
+                data_rpcs,
+                ..TypedPollOutcome::default()
+            });
+        }
     }
-    tokio::select! {
-        () = notified => {}
-        () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+    if !skip_pre_sleep_db || runtime.has_db_work_dirty(node.as_str()) {
+        let _ = runtime.take_db_work_dirty(node.as_str());
+        let (commands, execs) = repo.pending_dispatches(&node).await?;
+        let template_builds = repo
+            .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
+            .await?;
+        let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
+        let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
+        runtime.record_db_poll_completed(node.as_str());
+        let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
+        let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
+        if !commands.is_empty()
+            || !execs.is_empty()
+            || !template_builds.is_empty()
+            || !checkpoint_deletes.is_empty()
+            || !volume_deletes.is_empty()
+            || !exec_signals.is_empty()
+            || !data_rpcs.is_empty()
+        {
+            return Ok(TypedPollOutcome {
+                commands,
+                execs,
+                template_builds,
+                checkpoint_deletes,
+                volume_deletes,
+                exec_signals,
+                data_rpcs,
+            });
+        }
     }
+    let woken_by_notify = tokio::select! {
+        () = notified => true,
+        () = tokio::time::sleep(Duration::from_millis(wait_ms)) => false,
+    };
+    if woken_by_notify && !runtime.has_db_work_dirty(node.as_str()) {
+        let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
+        let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
+        if !exec_signals.is_empty() || !data_rpcs.is_empty() {
+            runtime.metrics.inc_zero_db_poll_wakeup();
+            return Ok(TypedPollOutcome {
+                exec_signals,
+                data_rpcs,
+                ..TypedPollOutcome::default()
+            });
+        }
+    }
+    let _ = runtime.take_db_work_dirty(node.as_str());
     let (commands, execs) = repo.pending_dispatches(&node).await?;
     let template_builds = repo
         .claim_pending_template_builds(node.as_str(), &pool, 1, unix_now_ms())
         .await?;
     let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
     let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
+    runtime.record_db_poll_completed(node.as_str());
     let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
     let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
     Ok(TypedPollOutcome {
@@ -8402,6 +9180,18 @@ fn exec_body_to_command(request: ExecRequestBody) -> CommandRequest {
         env: request.env,
         timeout_ms: request.timeout_ms,
     }
+}
+
+fn exec_status_response_direct(snapshot: &DirectExecSnapshot) -> HttpResponse {
+    HttpResponse::json(
+        200,
+        ExecStatusView {
+            operation_id: &snapshot.operation_id,
+            phase: snapshot.phase,
+            error: snapshot.error.as_deref(),
+            result: snapshot.result.as_ref(),
+        },
+    )
 }
 
 fn exec_status_response_ctrl(result: OperationLookupResult) -> HttpResponse {
@@ -13741,6 +14531,7 @@ mod tests {
                 reattach_mode: None,
                 reattached_sandboxes: Vec::new(),
                 preserved_sandboxes: Vec::new(),
+                supports_direct_exec: false,
             })
             .await
             .expect("register node");
@@ -13929,6 +14720,7 @@ mod tests {
                         reattach_mode: None,
                         reattached_sandboxes: Vec::new(),
                         preserved_sandboxes: Vec::new(),
+                        supports_direct_exec: false,
                     })
                     .await
                     .expect("worker poll");
@@ -13992,6 +14784,7 @@ mod tests {
                         reattach_mode: None,
                         reattached_sandboxes: Vec::new(),
                         preserved_sandboxes: Vec::new(),
+                        supports_direct_exec: false,
                     })
                     .await
                     .expect("fs poll");
@@ -15529,6 +16322,373 @@ mod tests {
         let state = server.repo.load_state().await.expect("state");
         assert_eq!(state.sandboxes.len(), 1);
         assert_eq!(state.audit_events.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn zero_db_direct_exec_route_cache_and_zero_db_poll_wakeup() {
+        use super::{
+            DataRpcResultPayload, ExecSignalEvent, NodeEvent, OutputStream, SandboxDataRpcKind,
+            SandboxStateWire, Value, unix_now_ms,
+        };
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-direct-fastpath-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let server = Arc::new(
+            ControlServer::open_local_sqlite(dir.join("control.db")).expect("control sqlite"),
+        );
+        let now = unix_now_ms();
+
+        // 1. Register direct-exec-capable worker and start a sandbox.
+        let reg = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-fast".to_owned(),
+                capacity_cpu: 4,
+                capacity_memory_mib: 4096,
+                now_unix_ms: now,
+                restarted: true,
+                wait_ms: Some(0),
+                physical_cpu: 4,
+                physical_memory_mib: 4096,
+                pool: "default".to_owned(),
+                supports_direct_exec: true,
+                ..Default::default()
+            })
+            .await
+            .expect("register worker");
+        assert_eq!(reg.commands.len(), 0);
+
+        let create_body = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-fast",
+            "sandbox": "sb-fast",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "hard_ttl_ms": 600_000,
+                "lease_ttl_ms": 300_000,
+                "renewal_window_ms": 30_000
+            },
+            "idempotency_key": "fast-create-1",
+            "now_unix_ms": now
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &create_body)
+                .await
+                .status,
+            200
+        );
+        let assign_body = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-fast",
+            "sandbox": "sb-fast",
+            "node_id": "node-fast",
+            "expected_revision": 1,
+            "idempotency_key": "fast-assign-1"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &assign_body)
+                .await
+                .status,
+            200
+        );
+        let poll_start = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-fast".to_owned(),
+                capacity_cpu: 4,
+                capacity_memory_mib: 4096,
+                now_unix_ms: now + 10,
+                wait_ms: Some(0),
+                pool: "default".to_owned(),
+                supports_direct_exec: true,
+                ..Default::default()
+            })
+            .await
+            .expect("poll start");
+        assert_eq!(poll_start.commands.len(), 1);
+        let start_cmd = &poll_start.commands[0].request.command;
+        server
+            .apply_node_event_typed(
+                "t-fast",
+                "sb-fast",
+                &NodeEvent {
+                    operation_id: start_cmd.operation_id.clone(),
+                    sandbox: "sb-fast".to_owned(),
+                    generation: start_cmd.generation,
+                    fence_token: start_cmd.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("running event");
+
+        let ops_before = server
+            .repo
+            .load_state()
+            .await
+            .expect("state")
+            .operations
+            .len();
+
+        // 2. Spawn long-polling worker answering direct exec RPCs + signals.
+        let srv_worker = Arc::clone(&server);
+        let worker_task = tokio::spawn(async move {
+            let mut handled_execs = 0_usize;
+            let mut handled_signals = 0_usize;
+            while handled_execs < 3 || handled_signals < 1 {
+                let out = srv_worker
+                    .poll_node_all_typed(super::TypedNodePoll {
+                        node_id: "node-fast".to_owned(),
+                        capacity_cpu: 4,
+                        capacity_memory_mib: 4096,
+                        now_unix_ms: unix_now_ms(),
+                        wait_ms: Some(3_000),
+                        pool: "default".to_owned(),
+                        supports_direct_exec: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("worker poll");
+                for sig in out.exec_signals {
+                    handled_signals += 1;
+                    let _ = srv_worker.apply_exec_signal_event_typed(ExecSignalEvent {
+                        signal_id: sig.signal_id,
+                        operation_id: sig.operation_id,
+                        delivered: true,
+                        pid: Some(777),
+                        error: None,
+                    });
+                }
+                for rpc in out.data_rpcs {
+                    handled_execs += 1;
+                    if let SandboxDataRpcKind::Exec {
+                        operation_id,
+                        program,
+                        args,
+                        ..
+                    } = rpc.kind
+                    {
+                        if program == "slow" {
+                            let srv_bg = Arc::clone(&srv_worker);
+                            let rpc_id = rpc.rpc_id;
+                            tokio::spawn(async move {
+                                srv_bg.push_exec_chunk_typed(
+                                    &operation_id,
+                                    OutputStream::Stdout,
+                                    b"streaming-part\n".to_vec(),
+                                );
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                let _ = srv_bg.complete_data_rpc_typed(
+                                    &rpc_id,
+                                    DataRpcResultPayload::Exec {
+                                        stdout: b"streaming-part\ndone\n".to_vec(),
+                                        stderr: Vec::new(),
+                                        exit_code: Some(0),
+                                        error: None,
+                                    },
+                                );
+                            });
+                        } else {
+                            let out_text = format!("ok:{program}:{}\n", args.join(","));
+                            let _ = srv_worker.complete_data_rpc_typed(
+                                &rpc.rpc_id,
+                                DataRpcResultPayload::Exec {
+                                    stdout: out_text.into_bytes(),
+                                    stderr: Vec::new(),
+                                    exit_code: Some(0),
+                                    error: None,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // 3. Two fast direct execs (one without expected_revision, one with exact revision=3)
+        //    plus an idempotency replay of the first!
+        let exec1 = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-fast",
+            "sandbox": "sb-fast",
+            "idempotency_key": "direct-idem-1",
+            "request_id": 1,
+            "program": "echo",
+            "args": ["hello"],
+            "wait_ms": 5_000
+        }))
+        .expect("json");
+        let resp1 = server
+            .dispatch_async("POST", "/v1/exec", None, &exec1)
+            .await;
+        assert_eq!(resp1.status, 200);
+        let j1: Value = serde_json::from_slice(&resp1.body).expect("j1");
+        assert_eq!(j1["phase"], "Succeeded");
+        assert_eq!(j1["replayed"], false);
+        assert!(
+            j1["operation_id"]
+                .as_str()
+                .expect("id")
+                .starts_with("dexec-")
+        );
+        assert_eq!(j1["sandbox"]["revision"], 3);
+        let stdout1: Vec<u8> = j1["result"]["stdout"]
+            .as_array()
+            .expect("bytes")
+            .iter()
+            .map(|v| u8::try_from(v.as_u64().expect("u8")).expect("byte"))
+            .collect();
+        assert_eq!(stdout1, b"ok:echo:hello\n");
+
+        // Idempotency replay returns the exact same operation_id with replayed=true without waking worker.
+        let replay1 = server
+            .dispatch_async("POST", "/v1/exec", None, &exec1)
+            .await;
+        assert_eq!(replay1.status, 200);
+        let jr1: Value = serde_json::from_slice(&replay1.body).expect("jr1");
+        assert_eq!(jr1["replayed"], true);
+        assert_eq!(jr1["operation_id"], j1["operation_id"]);
+
+        // Second direct exec with explicit matching expected_revision=3 (like Python & TS SDKs!).
+        let exec2 = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-fast",
+            "sandbox": "sb-fast",
+            "expected_revision": 3,
+            "idempotency_key": "direct-idem-2",
+            "request_id": 2,
+            "program": "uname",
+            "args": ["-a"],
+            "wait_ms": 5_000
+        }))
+        .expect("json");
+        let resp2 = server
+            .dispatch_async("POST", "/v1/exec", None, &exec2)
+            .await;
+        assert_eq!(resp2.status, 200);
+        let j2: Value = serde_json::from_slice(&resp2.body).expect("j2");
+        assert_eq!(j2["phase"], "Succeeded");
+        assert_eq!(j2["sandbox"]["revision"], 3);
+
+        // 4. Slow direct exec exceeds initial wait_ms=30 -> GET /v1/exec/{id}, /signal, /stream all work with 0 DB rows!
+        let exec3 = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-fast",
+            "sandbox": "sb-fast",
+            "idempotency_key": "direct-idem-3",
+            "request_id": 3,
+            "program": "slow",
+            "args": [],
+            "wait_ms": 30
+        }))
+        .expect("json");
+        let resp3 = server
+            .dispatch_async("POST", "/v1/exec", None, &exec3)
+            .await;
+        assert_eq!(resp3.status, 200);
+        let j3: Value = serde_json::from_slice(&resp3.body).expect("j3");
+        let slow_op = j3["operation_id"].as_str().expect("slow op").to_owned();
+        assert_eq!(j3["phase"], "Running");
+
+        let sig_resp = server
+            .dispatch_async(
+                "POST",
+                &format!("/v1/exec/{slow_op}/signal?wait_ms=3000"),
+                None,
+                br#"{"signal":"SIGTERM"}"#,
+            )
+            .await;
+        assert_eq!(sig_resp.status, 200);
+        let sig_json: Value = serde_json::from_slice(&sig_resp.body).expect("sig");
+        assert_eq!(sig_json["delivered"], true);
+        assert_eq!(sig_json["pid"], 777);
+
+        let wait_resp = server
+            .dispatch_async(
+                "GET",
+                &format!("/v1/exec/{slow_op}?wait_ms=3000"),
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(wait_resp.status, 200);
+        let wait_json: Value = serde_json::from_slice(&wait_resp.body).expect("wait");
+        assert_eq!(wait_json["phase"], "Succeeded");
+        assert_eq!(wait_json["result"]["exit_code"], 0);
+
+        let stream_resp = server
+            .dispatch_async("GET", &format!("/v1/exec/{slow_op}/stream"), None, b"")
+            .await;
+        assert_eq!(stream_resp.status, 200);
+        let stream_text = String::from_utf8_lossy(&stream_resp.body);
+        assert!(stream_text.contains("\"kind\":\"accepted\""));
+        assert!(stream_text.contains("\"kind\":\"finished\""));
+
+        worker_task.await.expect("worker finished");
+
+        // 5. Verify ZERO new operations were written to the DB!
+        let ops_after = server
+            .repo
+            .load_state()
+            .await
+            .expect("state")
+            .operations
+            .len();
+        assert_eq!(
+            ops_after, ops_before,
+            "zero-DB direct execs must not persist operations to the database"
+        );
+
+        // 6. Verify Prometheus metrics recorded direct execs, route cache hits, and zero-DB poll wakeups!
+        let metrics_resp = server.dispatch_async("GET", "/metrics", None, b"").await;
+        assert_eq!(metrics_resp.status, 200);
+        let metrics_text = String::from_utf8_lossy(&metrics_resp.body);
+        assert!(
+            metrics_text.contains("mabox_control_direct_execs_total 3"),
+            "expected 3 direct execs in /metrics, got:\n{metrics_text}"
+        );
+        assert!(
+            !metrics_text.contains("mabox_control_route_cache_hits_total 0\n"),
+            "expected route cache hits > 0"
+        );
+        assert!(
+            !metrics_text.contains("mabox_control_zero_db_poll_wakeups_total 0\n"),
+            "expected zero-DB poll wakeups > 0"
+        );
+
+        // 7. Stale expected_revision must still fall back to DB and return 409 conflict!
+        let stale_exec = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-fast",
+            "sandbox": "sb-fast",
+            "expected_revision": 999,
+            "idempotency_key": "stale-rev-1",
+            "request_id": 4,
+            "program": "echo",
+            "args": ["nope"],
+            "wait_ms": 5_000
+        }))
+        .expect("json");
+        let stale_resp = server
+            .dispatch_async("POST", "/v1/exec", None, &stale_exec)
+            .await;
+        assert_eq!(stale_resp.status, 409);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

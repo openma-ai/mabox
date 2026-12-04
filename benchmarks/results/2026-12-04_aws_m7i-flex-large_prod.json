@@ -1,0 +1,289 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-04_aws_m7i-flex-large_prod",
+  "timestamp_utc": "2026-12-04T09:25:02Z",
+  "profile": "production",
+  "notes": "First 100% production-verified Mabox multi-node AWS Sydney benchmark with ALL 7 production switches enabled (PostgreSQL 17 normalized 17-table schema, rustls mTLS + Bearer Token, MABOX_TAP_NETWORKING=true + real nftables anti-SSRF verified IMDS:BLOCKED & INET:200, 85% memory guardrail + 75% balloon reclaim, real AWS S3 via $0 VPC Gateway Endpoint, 3-node private VPC, single m7i-flex.large hardware profile). Includes both Mabox-native multi-node S3/RL suites and unmodified official computesdk/benchmarks suites (tti, pause-resume, cpu, fs-io, dax). Caveats: (1) L1 Nested KVM on 2 vCPU / 8 GiB EBS gp3 (250 MB/s) — not L0 bare metal / local NVMe; (2) optional MABOX_FREE_PAGE_REPORTING kept at default false after observing UFFD_EVENT_REMOVE race during concurrent UFFD lazy restores; (3) official dax.bench.ts completed 5/7 phases and hit ENOSPC in bun install because mabox-guest-agent mounts /tmp as default 50%-RAM tmpfs (1.92 GiB on 4 GiB sandbox).",
+  "git": {
+    "commit": "b846e18b",
+    "branch": "fix/firecracker-tap-snapshot-network-override+perf/s3-object-store-pooling",
+    "before_commit": "2a451c16",
+    "pr_url": "https://github.com/openma-ai/mabox/pull/31"
+  },
+  "environment": {
+    "provider": "aws",
+    "region": "ap-southeast-2a",
+    "instance_type": "m7i-flex.large",
+    "virtualization": "l1_nested_kvm",
+    "cpu_model": "Intel Xeon Platinum 8488C (Sapphire Rapids, 3.5 GHz, SHA-NI enabled)",
+    "vcpus": 2,
+    "memory_gib": 8,
+    "local_nvme": "None (40 GB EBS gp3 XFS reflink=1, 250 MB/s max throughput)",
+    "kernel": "Linux 6.1.102 (guest) / Ubuntu 24.04 host with /dev/kvm NestedVirtualization=enabled",
+    "firecracker_version": "v1.10+",
+    "object_store_provider": "s3",
+    "object_store_bucket": "s3://mabox-prod-bench-1796369398 (ap-southeast-2 via $0 VPC Gateway Endpoint, destroyed after run)",
+    "control_plane_topology": "3-node private VPC: ctrl (PG 17 + mabox-control-server :8443 mTLS) + node-a + node-b (identical m7i-flex.large workers)"
+  },
+  "production_checks": {
+    "postgres_normalized": true,
+    "mtls_and_token_auth": true,
+    "tap_and_nftables_firewall": true,
+    "memory_guardrail_85pct": true,
+    "real_remote_object_store": true,
+    "multi_node_private_network": true,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "pricing_model": "aws_on_demand_hourly (ap-southeast-2 m7i-flex.large; Spot verified $0.0565/hr)",
+    "host_hourly_usd": 0.1197,
+    "active_2c_2g_slots_100pct": 1,
+    "unit_cost_2c_2g_100pct_usd_hr": 0.1197,
+    "unit_cost_2c_2g_70pct_usd_hr": 0.171,
+    "notes": "Strict single-machine ledger for the exact On-Demand m7i-flex.large workers benchmarked ($0.1197/hr; Spot $0.0565/hr). Small 2-vCPU hosts fit only 1 active 2C/2G slot; larger multi-core bare-metal hosts (e.g. i7ie.metal-24xl) amortize host overhead across 48 slots."
+  },
+  "suites": {
+    "lifecycle": {
+      "warm_cas_cold_boot": {
+        "description": "End-to-end Mabox cold boot over mTLS+PG17+TAP+nftables (create + assign + boot + first /bin/sh echo ok)",
+        "n": 5,
+        "min_ms": 543.23,
+        "p50_ms": 547.83,
+        "mean_ms": 549.35,
+        "p95_ms": 557.54,
+        "p99_ms": 558.58,
+        "max_ms": 558.84,
+        "samples_ms": [558.84, 543.23, 547.83, 552.36, 544.51]
+      },
+      "computesdk_pause_resume": {
+        "description": "Official unmodified computesdk/benchmarks sandbox-pause-resume.bench.ts (3x, sameBox=true, verifyPassed=true, includes full 2 GiB snapshot upload to AWS S3 on pause)",
+        "n": 3,
+        "success_rate": 1.0,
+        "create_p50_ms": 131.82,
+        "populate_p50_ms": 512.38,
+        "pause_p50_ms": 26343.86,
+        "resume_p50_ms": 114.29,
+        "verify_p50_ms": 30.11,
+        "destroy_p50_ms": 98.2,
+        "resume_samples_ms": [118.4, 113.1, 114.29],
+        "pause_samples_ms": [26825.03, 26343.86, 26230.35]
+      },
+      "hibernate_resume_all": {
+        "n": 3,
+        "p50_ms": 114.29,
+        "min_ms": 113.1,
+        "max_ms": 118.4
+      }
+    },
+    "tti": {
+      "sequential": {
+        "description": "Official unmodified computesdk/benchmarks benchmarks/sandbox/tti.bench.ts (--iterations 10 --concurrency 1, first command node -v)",
+        "success_rate": 1.0,
+        "approx_composite_score": 92.35,
+        "stats": {
+          "n": 10,
+          "min_ms": 688.42,
+          "p50_ms": 758.36,
+          "mean_ms": 740.44,
+          "p95_ms": 774.45,
+          "p99_ms": 776.92,
+          "max_ms": 777.53,
+          "samples_ms": [716.11, 770.66, 688.42, 695.42, 699.55, 751.07, 770.67, 769.28, 765.66, 777.53]
+        }
+      },
+      "burst_concurrency_2": {
+        "description": "Official unmodified computesdk/benchmarks benchmarks/sandbox/tti.bench.ts (--iterations 6 --concurrency 2, first command node -v)",
+        "success_rate": 1.0,
+        "composite_score": 86.72,
+        "wall_clock_ms": 4328.24,
+        "stats": {
+          "n": 6,
+          "min_ms": 1094.31,
+          "p50_ms": 1243.26,
+          "mean_ms": 1252.79,
+          "p95_ms": 1454.24,
+          "p99_ms": 1454.24,
+          "max_ms": 1454.24,
+          "samples_ms": [1094.31, 1337.33, 1144.34, 1336.37, 1150.15, 1454.24]
+        }
+      }
+    },
+    "exec_rtt": {
+      "sh_echo_ok": {
+        "n": 50,
+        "min_ms": 25.22,
+        "p50_ms": 27.29,
+        "mean_ms": 35.74,
+        "p95_ms": 30.56,
+        "p99_ms": 240.22,
+        "max_ms": 439.96
+      },
+      "node_eval": {
+        "n": 20,
+        "min_ms": 52.57,
+        "p50_ms": 55.09,
+        "mean_ms": 83.62,
+        "p95_ms": 92.16,
+        "p99_ms": 501.29,
+        "max_ms": 603.57
+      }
+    },
+    "remote_restore": {
+      "description": "True cross-node cold AWS S3 restore: pause+upload on node-a -> S3 ap-southeast-2 VPC Gateway Endpoint -> purged cold node-b with TAP network_overrides + guest eth0 rebind + UFFD lazy remote paging",
+      "source_2g_pause_upload_s3_s": 26.272,
+      "same_node_affinity_hit": {
+        "restore_api_ms": 338.6,
+        "first_shell_exec_ms": 30.43,
+        "e2e_restore_plus_shell_ms": 369.06,
+        "scan_64mib_live_ram_exec_ms": 322.64,
+        "e2e_restore_plus_64mib_scan_ms": 691.73,
+        "ram_verified": true
+      },
+      "cold_p50": {
+        "n": 3,
+        "restore_api_ms": 174.92,
+        "first_shell_exec_ms": 33.77,
+        "e2e_restore_plus_shell_ms": 208.72,
+        "scan_64mib_live_ram_exec_ms": 295.46,
+        "e2e_restore_plus_64mib_scan_ms": 507.63,
+        "second_64mib_scan_exec_ms": 83.56,
+        "remote_range_fetches": 19,
+        "remote_bytes_fetched": 16983069,
+        "uffd_errors": 0,
+        "ram_verified": true
+      },
+      "cold_runs_2g": [
+        {
+          "run": 1,
+          "restore_api_ms": 331.57,
+          "first_shell_exec_ms": 88.02,
+          "e2e_restore_plus_shell_ms": 419.63,
+          "scan_64mib_live_ram_exec_ms": 295.46,
+          "e2e_restore_plus_64mib_scan_ms": 715.12,
+          "second_64mib_scan_exec_ms": 83.56,
+          "remote_range_fetches": 19,
+          "remote_bytes_fetched": 16983069,
+          "uffd_errors": 0,
+          "ram_verified": true
+        },
+        {
+          "run": 2,
+          "restore_api_ms": 174.92,
+          "first_shell_exec_ms": 33.77,
+          "e2e_restore_plus_shell_ms": 208.72,
+          "scan_64mib_live_ram_exec_ms": 298.88,
+          "e2e_restore_plus_64mib_scan_ms": 507.63,
+          "second_64mib_scan_exec_ms": 82.19,
+          "remote_range_fetches": 19,
+          "remote_bytes_fetched": 16983069,
+          "uffd_errors": 0,
+          "ram_verified": true
+        },
+        {
+          "run": 3,
+          "restore_api_ms": 173.39,
+          "first_shell_exec_ms": 33.33,
+          "e2e_restore_plus_shell_ms": 206.76,
+          "scan_64mib_live_ram_exec_ms": 294.03,
+          "e2e_restore_plus_64mib_scan_ms": 500.81,
+          "second_64mib_scan_exec_ms": 88.8,
+          "remote_range_fetches": 19,
+          "remote_bytes_fetched": 16983069,
+          "uffd_errors": 0,
+          "ram_verified": true
+        }
+      ],
+      "cold_4g_ram": {
+        "pause_upload_s3_s": 60.032,
+        "restore_api_ms": 298.21,
+        "first_shell_exec_ms": 191.61,
+        "e2e_restore_plus_shell_ms": 489.85,
+        "remote_range_fetches": 17,
+        "remote_bytes_fetched": 16047070,
+        "uffd_errors": 0
+      }
+    },
+    "rl_fanout": {
+      "fanout_n": 6,
+      "tap_and_nftables_per_child": true,
+      "fanout_wall_s": 0.832,
+      "forks_per_sec": 7.21,
+      "ram_and_isolation_verified": "6/6",
+      "fork_latency": {
+        "n": 6,
+        "min_ms": 255.43,
+        "p50_ms": 500.16,
+        "mean_ms": 502.59,
+        "p95_ms": 717.04,
+        "p99_ms": 737.49,
+        "max_ms": 742.6,
+        "samples_ms": [255.43, 640.36, 742.6, 527.93, 472.4, 376.82]
+      }
+    },
+    "computesdk_cpu": {
+      "description": "Official unmodified computesdk/benchmarks benchmarks/stealth/sandbox/cpu.bench.ts (OpenSSL SHA-256 single/multi-core; large/xlarge honestly unsupported on 2-vCPU host)",
+      "small_1c_2g": {
+        "vcpus": 1,
+        "memory_mib": 2048,
+        "single_core_mbps": 1160.8,
+        "multi_core_mbps": 1173.49,
+        "scaling_factor": 1.01,
+        "total_ms": 6169,
+        "sha_extensions": "yes"
+      },
+      "medium_2c_4g": {
+        "vcpus": 2,
+        "memory_mib": 4096,
+        "single_core_mbps": 1157.67,
+        "multi_core_mbps": 1533.92,
+        "scaling_factor": 1.33,
+        "total_ms": 7324,
+        "sha_extensions": "yes"
+      },
+      "large_4c_8g": "size_not_supported_on_2vcpu_host",
+      "xlarge_8c_16g": "size_not_supported_on_2vcpu_host"
+    },
+    "computesdk_fs_io": {
+      "description": "Official unmodified computesdk/benchmarks benchmarks/stealth/sandbox/sandbox-fs-io.bench.ts (SQLite 3.54.1 on EBS gp3)",
+      "default_wal_60k_rows": {
+        "composite_score": 79.46,
+        "total_ms": 2068.28,
+        "sequential_inserts_ms": 124.63,
+        "like_queries_ms": 828.55,
+        "concurrent_reads_qps": 3313.0,
+        "db_size_mb": 8.7,
+        "verified": true
+      },
+      "fsync_full_25k_rows": {
+        "composite_score": 88.6,
+        "total_ms": 1029.93,
+        "sequential_inserts_ms": 94.63,
+        "like_queries_ms": 135.25,
+        "concurrent_reads_qps": 3475.1,
+        "db_size_mb": 4.05,
+        "verified": true
+      },
+      "large_wal_250k_rows": {
+        "composite_score": 45.1,
+        "total_ms": 9733.52,
+        "sequential_inserts_ms": 353.33,
+        "like_queries_ms": 7019.7,
+        "concurrent_reads_qps": 3312.9,
+        "db_size_mb": 34.83,
+        "verified": true
+      }
+    },
+    "dax": {
+      "description": "Official unmodified computesdk/benchmarks benchmarks/sandbox/dax.bench.ts (2 iterations, 2 vCPU / 4 GiB sandbox)",
+      "iterations": 2,
+      "success_rate": 0.0,
+      "phases_completed": "5/7",
+      "failed_phase": "install",
+      "failure_reason": "ENOSPC during bun install of OpenCode (~2.5+ GiB node_modules) because mabox-guest-agent mounts /tmp as default 50%-RAM tmpfs (1.92 GiB on 4 GiB sandbox)",
+      "prepare_p50_ms": 7486.5,
+      "bun_download_p50_ms": 876.0,
+      "bun_unpack_p50_ms": 700.0,
+      "clone_p50_ms": 6298.5
+    }
+  }
+}

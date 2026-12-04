@@ -1,0 +1,388 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-12-03_pr30_gcp_c4_gcs_ab",
+  "timestamp_utc": "2026-12-04T05:02:00Z",
+  "profile": "exploratory",
+  "notes": "Side-by-side Before (ba6748c8) vs After (PR #30, merged as d78649ca) cross-node cold GCS lazy restore A/B on the exact same GCP c4-standard-8-lssd host (us-central1 intra-region + us-east4 cross-region WAN + 8 GiB RAM snapshot timeout fix). Honestly tagged exploratory because control plane used loopback HTTP without Postgres/mTLS/TAP+nftables.",
+  "git": {
+    "commit": "d78649ca",
+    "branch": "main",
+    "before_commit": "ba6748c8",
+    "pr_url": "https://github.com/openma-ai/mabox/pull/30"
+  },
+  "environment": {
+    "provider": "gcp",
+    "region": "us-central1-a",
+    "instance_type": "c4-standard-8-lssd",
+    "virtualization": "l1_nested_kvm",
+    "cpu_model": "Intel Xeon 5th Gen (Emerald Rapids, 8 vCPU)",
+    "vcpus": 8,
+    "memory_gib": 30,
+    "local_nvme": "375 GB Local SSD NVMe (XFS reflink=1)",
+    "kernel": null,
+    "firecracker_version": null,
+    "object_store_provider": "gcs",
+    "object_store_bucket": "mabox-bm-gcs-opt-1796358317",
+    "control_plane_topology": "single-host loopback control-server + real GCS (us-central1 & us-east4)"
+  },
+  "production_checks": {
+    "postgres_normalized": false,
+    "mtls_and_token_auth": false,
+    "tap_and_nftables_firewall": false,
+    "memory_guardrail_85pct": false,
+    "real_remote_object_store": true,
+    "multi_node_private_network": false,
+    "single_hardware_profile": true
+  },
+  "pricing": {
+    "pricing_model": "on_demand_estimate",
+    "host_hourly_usd": 0.46,
+    "active_2c_2g_slots_100pct": 4,
+    "unit_cost_2c_2g_100pct_usd_hr": 0.115,
+    "unit_cost_2c_2g_70pct_usd_hr": 0.1643,
+    "notes": "Pure GCP c4-standard-8-lssd compute ledger; A/B focused on remote GCS UFFD restore speedup."
+  },
+  "suites": {
+    "gcs_ab": {
+      "host": "GCP c4-standard-8-lssd (us-central1-a, Emerald Rapids 8 vCPU, 375G Local NVMe XFS reflink=1, KVM)",
+      "before_commit": "origin/main (ba6748c8)",
+      "after_branch": "perf/cross-cloud-gcs-lazy-restore",
+      "us_central1": {
+        "bucket": "mabox-bm-gcs-opt-1796358317",
+        "region": "us_central1",
+        "pause_upload_gcs_s": 3.095,
+        "before_main_default_p2": {
+          "purged_local_items": 1,
+          "restore_api_ms": 3031.06,
+          "first_shell_exec_ms": 257.19,
+          "e2e_restore_plus_shell_ms": 3288.8,
+          "scan_64mib_live_ram_exec_ms": 3999.93,
+          "e2e_restore_plus_64mib_scan_ms": 7289.76,
+          "second_64mib_scan_exec_ms": 43.26,
+          "worker_breakdown": {
+            "restore_storage_ms": 159.18,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 0.33,
+            "firecracker_restore_ms": 104.55,
+            "guest_exec_ms": 39.91,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "193",
+              "remote_bytes_fetched": "15385107",
+              "cache_hits": "2573",
+              "zero_chunk_hits": "68",
+              "prefetch_chunks_loaded": "298"
+            }
+          },
+          "worker_banner": "mabox-node-agent control transport ready runtime=firecracker node_id=node-b pool=default edge_tunnels=0 endpoint=http://127.0.0.1:18080 capacity_cpu=8 capacity_memory_mib=28672 overcommit_cpu=1.00x overcommit_mem=1.00x max_host_mem_pct=0 kvm=true vsock=true tun=true uffd_supported=true uffd_enabled=true chunked_lazy_memory=true remote_prefetch_chunks=2 max_memory_layers=Some(8) profiles=6"
+        },
+        "before_main_p16": {
+          "purged_local_items": 3,
+          "restore_api_ms": 1533.82,
+          "first_shell_exec_ms": 92.97,
+          "e2e_restore_plus_shell_ms": 1627.57,
+          "scan_64mib_live_ram_exec_ms": 867.44,
+          "e2e_restore_plus_64mib_scan_ms": 2496.25,
+          "second_64mib_scan_exec_ms": 36.02,
+          "worker_breakdown": {
+            "restore_storage_ms": 95.18,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 0.3,
+            "firecracker_restore_ms": 72.97,
+            "guest_exec_ms": 32.42,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "59",
+              "remote_bytes_fetched": "16644732",
+              "cache_hits": "2672",
+              "zero_chunk_hits": "79",
+              "prefetch_chunks_loaded": "472"
+            }
+          },
+          "worker_banner": "mabox-node-agent control transport ready runtime=firecracker node_id=node-b pool=default edge_tunnels=0 endpoint=http://127.0.0.1:18080 capacity_cpu=8 capacity_memory_mib=28672 overcommit_cpu=1.00x overcommit_mem=1.00x max_host_mem_pct=0 kvm=true vsock=true tun=true uffd_supported=true uffd_enabled=true chunked_lazy_memory=true remote_prefetch_chunks=16 max_memory_layers=Some(8) profiles=6"
+        },
+        "after_pr_p16_no_eager": {
+          "purged_local_items": 3,
+          "restore_api_ms": 212.57,
+          "first_shell_exec_ms": 1214.97,
+          "e2e_restore_plus_shell_ms": 1428.25,
+          "scan_64mib_live_ram_exec_ms": 812.64,
+          "e2e_restore_plus_64mib_scan_ms": 2242.28,
+          "second_64mib_scan_exec_ms": 46.92,
+          "worker_breakdown": {
+            "restore_storage_ms": 93.19,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 0.28,
+            "firecracker_restore_ms": 101.8,
+            "guest_exec_ms": 42.61,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "55",
+              "remote_bytes_fetched": "16543437",
+              "cache_hits": "2673",
+              "zero_chunk_hits": "79",
+              "prefetch_chunks_loaded": "465"
+            }
+          },
+          "worker_banner": "mabox-node-agent control transport ready runtime=firecracker node_id=node-b pool=default edge_tunnels=0 endpoint=http://127.0.0.1:18080 capacity_cpu=8 capacity_memory_mib=28672 overcommit_cpu=1.00x overcommit_mem=1.00x max_host_mem_pct=0 kvm=true vsock=true tun=true uffd_supported=true uffd_enabled=true chunked_lazy_memory=true remote_prefetch_chunks=16 remote_eager_prefetch_mib=0 max_memory_layers=Some(8) profiles=6"
+        },
+        "after_pr_default_run1": {
+          "purged_local_items": 3,
+          "restore_api_ms": 117.05,
+          "first_shell_exec_ms": 102.41,
+          "e2e_restore_plus_shell_ms": 220.65,
+          "scan_64mib_live_ram_exec_ms": 156.06,
+          "e2e_restore_plus_64mib_scan_ms": 378.45,
+          "second_64mib_scan_exec_ms": 39.77,
+          "worker_breakdown": {
+            "restore_storage_ms": 88.13,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 0.23,
+            "firecracker_restore_ms": 18.18,
+            "guest_exec_ms": 35.15,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "19",
+              "remote_bytes_fetched": "18293527",
+              "cache_hits": "2664",
+              "zero_chunk_hits": "79",
+              "prefetch_chunks_loaded": "642"
+            }
+          },
+          "worker_banner": "mabox-node-agent control transport ready runtime=firecracker node_id=node-b pool=default edge_tunnels=0 endpoint=http://127.0.0.1:18080 capacity_cpu=8 capacity_memory_mib=28672 overcommit_cpu=1.00x overcommit_mem=1.00x max_host_mem_pct=0 kvm=true vsock=true tun=true uffd_supported=true uffd_enabled=true chunked_lazy_memory=true remote_prefetch_chunks=16 remote_eager_prefetch_mib=64 max_memory_layers=Some(8) profiles=6"
+        },
+        "after_pr_default_run2": {
+          "purged_local_items": 3,
+          "restore_api_ms": 129.14,
+          "first_shell_exec_ms": 93.27,
+          "e2e_restore_plus_shell_ms": 223.41,
+          "scan_64mib_live_ram_exec_ms": 160.86,
+          "e2e_restore_plus_64mib_scan_ms": 386.39,
+          "second_64mib_scan_exec_ms": 42.25,
+          "worker_breakdown": {
+            "restore_storage_ms": 83.55,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 1.1,
+            "firecracker_restore_ms": 26.11,
+            "guest_exec_ms": 36.61,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "19",
+              "remote_bytes_fetched": "18293527",
+              "cache_hits": "2666",
+              "zero_chunk_hits": "76",
+              "prefetch_chunks_loaded": "642"
+            }
+          },
+          "worker_banner": "mabox-node-agent control transport ready runtime=firecracker node_id=node-b pool=default edge_tunnels=0 endpoint=http://127.0.0.1:18080 capacity_cpu=8 capacity_memory_mib=28672 overcommit_cpu=1.00x overcommit_mem=1.00x max_host_mem_pct=0 kvm=true vsock=true tun=true uffd_supported=true uffd_enabled=true chunked_lazy_memory=true remote_prefetch_chunks=16 remote_eager_prefetch_mib=64 max_memory_layers=Some(8) profiles=6"
+        },
+        "after_pr_default_run3": {
+          "purged_local_items": 3,
+          "restore_api_ms": 120.21,
+          "first_shell_exec_ms": 114.04,
+          "e2e_restore_plus_shell_ms": 235.3,
+          "scan_64mib_live_ram_exec_ms": 146.61,
+          "e2e_restore_plus_64mib_scan_ms": 383.78,
+          "second_64mib_scan_exec_ms": 45.41,
+          "worker_breakdown": {
+            "restore_storage_ms": 93.59,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 0.3,
+            "firecracker_restore_ms": 11.4,
+            "guest_exec_ms": 40.11,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "19",
+              "remote_bytes_fetched": "18293527",
+              "cache_hits": "2651",
+              "zero_chunk_hits": "86",
+              "prefetch_chunks_loaded": "642"
+            }
+          },
+          "worker_banner": "mabox-node-agent control transport ready runtime=firecracker node_id=node-b pool=default edge_tunnels=0 endpoint=http://127.0.0.1:18080 capacity_cpu=8 capacity_memory_mib=28672 overcommit_cpu=1.00x overcommit_mem=1.00x max_host_mem_pct=0 kvm=true vsock=true tun=true uffd_supported=true uffd_enabled=true chunked_lazy_memory=true remote_prefetch_chunks=16 remote_eager_prefetch_mib=64 max_memory_layers=Some(8) profiles=6"
+        },
+        "same_node_affinity_hit": {
+          "restore_api_ms": 40.42,
+          "first_shell_exec_ms": 22.21,
+          "e2e_restore_plus_shell_ms": 63.68,
+          "scan_64mib_live_ram_exec_ms": 77.12,
+          "e2e_restore_plus_64mib_scan_ms": 142.35,
+          "worker_breakdown": {
+            "restore_storage_ms": 2.87,
+            "backend": "file_map_private",
+            "restore_memory_ms": 0.07,
+            "firecracker_restore_ms": 4.68,
+            "guest_exec_ms": 70.99
+          }
+        },
+        "after_pr_default_p50": {
+          "restore_api_ms": 120.21,
+          "first_shell_exec_ms": 102.41,
+          "e2e_restore_plus_shell_ms": 223.41,
+          "scan_64mib_live_ram_exec_ms": 156.06,
+          "e2e_restore_plus_64mib_scan_ms": 383.78,
+          "second_64mib_scan_exec_ms": 42.25
+        }
+      },
+      "cross_region_us_east4": {
+        "bucket": "mabox-bm-gcs-opt-east-1796358317",
+        "region": "cross_region_us_east4",
+        "pause_upload_gcs_s": 3.578,
+        "before_main_default_p2": {
+          "purged_local_items": 1,
+          "restore_api_ms": 5918.54,
+          "first_shell_exec_ms": 4742.39,
+          "e2e_restore_plus_shell_ms": 10661.53,
+          "scan_64mib_live_ram_exec_ms": 8561.44,
+          "e2e_restore_plus_64mib_scan_ms": 19223.91,
+          "second_64mib_scan_exec_ms": 42.99,
+          "worker_breakdown": {
+            "restore_storage_ms": 587.46,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 0.26,
+            "firecracker_restore_ms": 197.0,
+            "guest_exec_ms": 39.62,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "198",
+              "remote_bytes_fetched": "15398122",
+              "cache_hits": "2551",
+              "zero_chunk_hits": "76",
+              "prefetch_chunks_loaded": "295"
+            }
+          },
+          "worker_banner": "mabox-node-agent control transport ready runtime=firecracker node_id=node-b pool=default edge_tunnels=0 endpoint=http://127.0.0.1:18080 capacity_cpu=8 capacity_memory_mib=28672 overcommit_cpu=1.00x overcommit_mem=1.00x max_host_mem_pct=0 kvm=true vsock=true tun=true uffd_supported=true uffd_enabled=true chunked_lazy_memory=true remote_prefetch_chunks=2 max_memory_layers=Some(8) profiles=6"
+        },
+        "before_main_p16": {
+          "purged_local_items": 3,
+          "restore_api_ms": 4850.47,
+          "first_shell_exec_ms": 210.32,
+          "e2e_restore_plus_shell_ms": 5061.5,
+          "scan_64mib_live_ram_exec_ms": 2243.87,
+          "e2e_restore_plus_64mib_scan_ms": 7312.08,
+          "second_64mib_scan_exec_ms": 68.61,
+          "worker_breakdown": {
+            "restore_storage_ms": 370.07,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 0.29,
+            "firecracker_restore_ms": 182.76,
+            "guest_exec_ms": 40.5,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "51",
+              "remote_bytes_fetched": "16550251",
+              "cache_hits": "2683",
+              "zero_chunk_hits": "76",
+              "prefetch_chunks_loaded": "466"
+            }
+          },
+          "worker_banner": "mabox-node-agent control transport ready runtime=firecracker node_id=node-b pool=default edge_tunnels=0 endpoint=http://127.0.0.1:18080 capacity_cpu=8 capacity_memory_mib=28672 overcommit_cpu=1.00x overcommit_mem=1.00x max_host_mem_pct=0 kvm=true vsock=true tun=true uffd_supported=true uffd_enabled=true chunked_lazy_memory=true remote_prefetch_chunks=16 max_memory_layers=Some(8) profiles=6"
+        },
+        "after_pr_default_run1": {
+          "purged_local_items": 3,
+          "restore_api_ms": 451.95,
+          "first_shell_exec_ms": 373.29,
+          "e2e_restore_plus_shell_ms": 825.96,
+          "scan_64mib_live_ram_exec_ms": 152.02,
+          "e2e_restore_plus_64mib_scan_ms": 979.47,
+          "second_64mib_scan_exec_ms": 21.4,
+          "worker_breakdown": {
+            "restore_storage_ms": 354.58,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 0.3,
+            "firecracker_restore_ms": 88.25,
+            "guest_exec_ms": 17.33,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "19",
+              "remote_bytes_fetched": "18265874",
+              "cache_hits": "2703",
+              "zero_chunk_hits": "4",
+              "prefetch_chunks_loaded": "645"
+            }
+          },
+          "worker_banner": "mabox-node-agent control transport ready runtime=firecracker node_id=node-b pool=default edge_tunnels=0 endpoint=http://127.0.0.1:18080 capacity_cpu=8 capacity_memory_mib=28672 overcommit_cpu=1.00x overcommit_mem=1.00x max_host_mem_pct=0 kvm=true vsock=true tun=true uffd_supported=true uffd_enabled=true chunked_lazy_memory=true remote_prefetch_chunks=16 remote_eager_prefetch_mib=64 max_memory_layers=Some(8) profiles=6"
+        },
+        "after_pr_default_run2": {
+          "purged_local_items": 3,
+          "restore_api_ms": 555.55,
+          "first_shell_exec_ms": 295.7,
+          "e2e_restore_plus_shell_ms": 852.15,
+          "scan_64mib_live_ram_exec_ms": 150.04,
+          "e2e_restore_plus_64mib_scan_ms": 1003.63,
+          "second_64mib_scan_exec_ms": 46.7,
+          "worker_breakdown": {
+            "restore_storage_ms": 347.89,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 0.24,
+            "firecracker_restore_ms": 198.52,
+            "guest_exec_ms": 41.75,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "20",
+              "remote_bytes_fetched": "18265874",
+              "cache_hits": "2706",
+              "zero_chunk_hits": "76",
+              "prefetch_chunks_loaded": "644"
+            }
+          },
+          "worker_banner": "mabox-node-agent control transport ready runtime=firecracker node_id=node-b pool=default edge_tunnels=0 endpoint=http://127.0.0.1:18080 capacity_cpu=8 capacity_memory_mib=28672 overcommit_cpu=1.00x overcommit_mem=1.00x max_host_mem_pct=0 kvm=true vsock=true tun=true uffd_supported=true uffd_enabled=true chunked_lazy_memory=true remote_prefetch_chunks=16 remote_eager_prefetch_mib=64 max_memory_layers=Some(8) profiles=6"
+        },
+        "after_pr_default_run3": {
+          "purged_local_items": 3,
+          "restore_api_ms": 565.44,
+          "first_shell_exec_ms": 263.38,
+          "e2e_restore_plus_shell_ms": 829.8,
+          "scan_64mib_live_ram_exec_ms": 156.65,
+          "e2e_restore_plus_64mib_scan_ms": 988.03,
+          "second_64mib_scan_exec_ms": 39.67,
+          "worker_breakdown": {
+            "restore_storage_ms": 363.08,
+            "backend": "uffd_remote",
+            "restore_memory_ms": 0.23,
+            "firecracker_restore_ms": 184.95,
+            "guest_exec_ms": 34.85,
+            "lazy_stats": {
+              "lazy_remote": "true",
+              "remote_range_fetches": "19",
+              "remote_bytes_fetched": "18265874",
+              "cache_hits": "2707",
+              "zero_chunk_hits": "76",
+              "prefetch_chunks_loaded": "645"
+            }
+          },
+          "worker_banner": "mabox-node-agent control transport ready runtime=firecracker node_id=node-b pool=default edge_tunnels=0 endpoint=http://127.0.0.1:18080 capacity_cpu=8 capacity_memory_mib=28672 overcommit_cpu=1.00x overcommit_mem=1.00x max_host_mem_pct=0 kvm=true vsock=true tun=true uffd_supported=true uffd_enabled=true chunked_lazy_memory=true remote_prefetch_chunks=16 remote_eager_prefetch_mib=64 max_memory_layers=Some(8) profiles=6"
+        },
+        "after_pr_default_p50": {
+          "restore_api_ms": 555.55,
+          "first_shell_exec_ms": 295.7,
+          "e2e_restore_plus_shell_ms": 829.8,
+          "scan_64mib_live_ram_exec_ms": 152.02,
+          "e2e_restore_plus_64mib_scan_ms": 988.03,
+          "second_64mib_scan_exec_ms": 39.67
+        }
+      },
+      "snapshot_8gib_ram_test": {
+        "pause_8gib_upload_gcs_s": 20.183,
+        "cold_node_8gib_restore_api_ms": 206.42,
+        "cold_node_8gib_first_shell_ms": 135.59,
+        "cold_node_8gib_e2e_restore_plus_shell_ms": 342.8,
+        "worker_breakdown": {
+          "restore_storage_ms": 183.48,
+          "backend": "uffd_remote",
+          "restore_memory_ms": 0.67,
+          "firecracker_restore_ms": 10.99,
+          "guest_exec_ms": 132.02,
+          "lazy_stats": {
+            "lazy_remote": "true",
+            "remote_range_fetches": "21",
+            "remote_bytes_fetched": "18305407",
+            "cache_hits": "952",
+            "zero_chunk_hits": "4",
+            "prefetch_chunks_loaded": "835"
+          }
+        }
+      }
+    }
+  }
+}

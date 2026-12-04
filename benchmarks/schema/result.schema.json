@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Mabox Benchmark Result",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "timestamp_utc",
+    "profile",
+    "git",
+    "environment",
+    "production_checks",
+    "pricing",
+    "suites"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "run_id": { "type": "string", "minLength": 4 },
+    "timestamp_utc": { "type": "string" },
+    "profile": { "type": "string", "enum": ["production", "exploratory"] },
+    "notes": { "type": "string" },
+    "git": {
+      "type": "object",
+      "required": ["commit", "branch"],
+      "properties": {
+        "commit": { "type": "string", "minLength": 7 },
+        "branch": { "type": "string" },
+        "before_commit": { "type": ["string", "null"] },
+        "pr_url": { "type": ["string", "null"] }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "required": [
+        "provider",
+        "region",
+        "instance_type",
+        "virtualization",
+        "cpu_model",
+        "vcpus",
+        "memory_gib",
+        "object_store_provider"
+      ],
+      "properties": {
+        "provider": { "type": "string" },
+        "region": { "type": "string" },
+        "instance_type": { "type": "string" },
+        "virtualization": { "type": "string", "enum": ["l0_bare_metal", "l1_nested_kvm"] },
+        "cpu_model": { "type": "string" },
+        "vcpus": { "type": "integer", "minimum": 1 },
+        "memory_gib": { "type": "number", "minimum": 1 },
+        "local_nvme": { "type": "string" },
+        "kernel": { "type": ["string", "null"] },
+        "firecracker_version": { "type": ["string", "null"] },
+        "object_store_provider": { "type": "string", "enum": ["s3", "gcs", "local", "mixed_none"] },
+        "object_store_bucket": { "type": ["string", "null"] },
+        "control_plane_topology": { "type": "string" }
+      }
+    },
+    "production_checks": {
+      "type": "object",
+      "required": [
+        "postgres_normalized",
+        "mtls_and_token_auth",
+        "tap_and_nftables_firewall",
+        "memory_guardrail_85pct",
+        "real_remote_object_store",
+        "multi_node_private_network",
+        "single_hardware_profile"
+      ],
+      "properties": {
+        "postgres_normalized": { "type": "boolean" },
+        "mtls_and_token_auth": { "type": "boolean" },
+        "tap_and_nftables_firewall": { "type": "boolean" },
+        "memory_guardrail_85pct": { "type": "boolean" },
+        "real_remote_object_store": { "type": "boolean" },
+        "multi_node_private_network": { "type": "boolean" },
+        "single_hardware_profile": { "type": "boolean" }
+      }
+    },
+    "pricing": {
+      "type": "object",
+      "required": ["pricing_model", "host_hourly_usd", "active_2c_2g_slots_100pct"],
+      "properties": {
+        "pricing_model": { "type": "string" },
+        "host_hourly_usd": { "type": "number", "minimum": 0 },
+        "active_2c_2g_slots_100pct": { "type": "integer", "minimum": 1 },
+        "unit_cost_2c_2g_100pct_usd_hr": { "type": "number", "minimum": 0 },
+        "unit_cost_2c_2g_70pct_usd_hr": { "type": "number", "minimum": 0 },
+        "notes": { "type": "string" }
+      }
+    },
+    "suites": {
+      "type": "object",
+      "description": "Recorded workload suites (tti, lifecycle, exec_rtt, remote_restore, rl_fanout, dax, contention, gcs_ab)."
+    }
+  }
+}

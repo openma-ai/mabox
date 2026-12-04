@@ -1,0 +1,81 @@
+# Mabox Benchmark Methodology
+
+This document defines the exact rules required for a Mabox benchmark run to be comparable, reproducible, and honest.
+
+## 1. Production Compliance Contract
+
+Every result file must declare `"profile": "production"` or `"profile": "exploratory"`.
+
+A run **cannot** be labeled `"production"` unless **all 7** checks below are verified `true` and recorded in `production_checks`:
+
+| Check Key | Requirement |
+| :--- | :--- |
+| `postgres_normalized` | Control plane backed by real PostgreSQL 17 using the `normalized` schema (not `MemoryStore`, `FileStore`, or `LsmStore`). |
+| `mtls_and_token_auth` | Control plane and worker transport protected with `rustls` mTLS certificates and API token authentication (never plaintext HTTP / open auth). |
+| `tap_and_nftables_firewall` | Workers run with `MABOX_TAP_NETWORKING=true` and active `nftables` L3 egress + anti-SSRF rules. |
+| `memory_guardrail_85pct` | Workers enforce `MABOX_MEMORY_MAX_UTILIZATION_PCT=85` and `MABOX_BALLOON_RECLAIM_THRESHOLD_PCT=75`. |
+| `real_remote_object_store` | Durable checkpoint/snapshot storage uses a real cloud object store (`s3` or `gcs`, e.g., AWS S3 via VPC Gateway Endpoint or GCS native API) — never local disk mocks. |
+| `multi_node_private_network` | Control plane and at least two worker nodes communicate over real VPC private IPs (never `127.0.0.1` loopback). |
+| `single_hardware_profile` | Every metric and unit cost in the result file comes strictly from one named hardware SKU in one region, with zero data mixed from other clouds or instance classes. |
+
+[`harness/validate_result.py`](harness/validate_result.py) hard-fails any `"production"` JSON that violates any of these 7 checks.
+
+## 2. Zero-Mixing & Fair Pricing Ledger
+
+- **One machine = one result = one ledger**: Never combine latency from Cloud A with hourly pricing from Cloud B.
+- **Explicit virtualization level**: Always record `l0_bare_metal` vs `l1_nested_kvm` explicitly. Nested KVM overhead must never be hidden or silently extrapolated to bare metal.
+- **Conservative utilization pricing**: Always report both:
+  - `100%` theoretical host capacity cost per active sandbox hour (`host_hourly_usd / concurrent_sandboxes`), and
+  - `70%` realistic production fleet utilization cost (`host_hourly_usd / (concurrent_sandboxes * 0.70)`), plus a clear note on whether control-plane and object-store overhead are included.
+- **Public-gateway RTT disclosure**: When comparing internal VPC client measurements against third-party hosted APIs (E2B, Modal, Fly.io, Daytona, Namespace), explicitly note the 50–150 ms public internet/TLS gateway RTT paid by external callers, or run the Mabox client over public TLS edge as an explicit column.
+
+## 3. Standardized Workload Suites
+
+Suites align with industry benchmarks (notably [ComputeSDK Benchmarks](https://github.com/computesdk/benchmarks): TTI Sequential/Staggered/Burst, DAX 7-step developer loop, and Snapshot/Restore) while adding Mabox's core cross-node UFFD lazy restore and RL fork fan-out workloads.
+
+### S1: TTI — Time To Interactive (ComputeSDK-Aligned)
+Measures wall-clock latency from `POST /v1/sandboxes` (`create`) until the first guest command (`exec "echo ok"` / `node -v`) succeeds:
+- **Sequential**: `N >= 10` serial cold creations (warm local base OS CAS, cold microVM boot).
+- **Staggered**: `N` sandboxes launched with `200 ms` spacing (queue depth & scheduler ramp).
+- **Burst**: `N` concurrent sandboxes launched simultaneously (`N = 16` on small hosts, `N = 50–100` on 96+ vCPU bare metal).
+- **Metrics**: `min`, `p50`, `p95`, `p99`, `max`, `success_rate`, and ComputeSDK composite score (`trimmed_5pct`, 10 s ceiling: `(0.60 * p50_score + 0.25 * p95_score + 0.15 * p99_score) * success_rate`).
+
+### S2: MicroVM Lifecycle & Vsock Exec RTT
+- Warm-CAS cold boot (`2 vCPU / 2 GiB`).
+- Standby pause (first & incremental) and standby resume.
+- Hibernate pause (first & incremental) and local hibernate resume (`file_map_private` vs `uffd`).
+- Golden template commit and instant CoW fork.
+- Vsock exec RTT: `50× sh -c "echo ok"` and `20× node -e "console.log(1+1)"`.
+
+### S3: Cross-Node Cold Remote Restore (S3 / GCS)
+Simulates a sandbox paused on **Node A**, uploaded to real S3/GCS, and restored on **Cold Node B** with zero local checkpoint cache:
+- **Cold-Node Purge Protocol (CRITICAL)**: On Node B before each cold run, delete `checkpoints/`, `cache/`, `lazy/`, `refs.json`, and every non-base blob under `objects/**`, while **preserving** the warm base OS blob and its entry in `verified-cache.json` (otherwise Node B spends ~2.5 s re-hashing the static 4 GiB base rootfs).
+- **Live Workload**: `2 vCPU / 2 GiB` sandbox running a live Python process holding `64 MiB` of non-zero deterministic memory pages (`bytearray` with checksum verification).
+- **Measurements (p50 of >= 3 cold runs)**:
+  1. `pause_upload_s`: Pause + upload to real remote object store.
+  2. `restore_api_ms`: Control-plane `resume` API wall latency on Cold Node B.
+  3. `first_shell_exec_ms` & `e2e_restore_plus_shell_ms`: Time until first shell command completes.
+  4. `scan_64mib_live_ram_exec_ms` & `e2e_restore_plus_64mib_scan_ms`: Checksumming all `64 MiB` live RAM pages over UFFD remote demand paging.
+  5. `second_64mib_scan_exec_ms`: Re-scan after resident in guest RAM.
+  6. `remote_range_fetches` & `remote_bytes_fetched`: Exact worker `lazy_stats`.
+- **Large RAM Test**: `4 vCPU / 8 GiB` sandbox pause + upload + cold-node restore + first shell (verifies no Firecracker snapshot timeout).
+- **Same-Node Affinity Baseline**: Recorded separately as `same_node_affinity_hit` for contrast.
+
+### S4: RL Fan-Out (`1 -> 16` Parallel Fork)
+- Parent sandbox allocates live verifiable memory state, pauses into a golden checkpoint.
+- Fork `16` concurrent children from the same checkpoint, verify `16/16` live RAM checksums and `16/16` cross-child isolation (mutating RAM/disk in child `i` never leaks to child `j`).
+- Record per-fork `p50/p95/max`, total fan-out wall time, `forks/sec`, host RSS vs PSS (`smaps_rollup`), and effective memory overcommit ratio.
+
+### S5: DAX Real Developer Loop & Disk I/O (ComputeSDK-Aligned)
+- **DAX 7-Phase Loop** (inside `4 vCPU / 8 GiB` sandbox):
+  1. System packages / Node.js verify
+  2. Bun availability / unpack
+  3. Shallow clone pinned repo commit
+  4. Dependency install (`bun install` / `npm ci`)
+  5. Typecheck / compile (`bun typecheck` / build)
+  - Report per-phase median durations and `completed_phases / total_phases`.
+- **Disk I/O**: `fio` 4K random write IOPS inside guest (`direct=1`, `iodepth=32`).
+
+### S6: Multi-Tenant Saturated Contention
+- Fill host to `75–80%` active vCPU/RAM with background sandboxes performing mixed CPU + disk I/O + memory allocation.
+- Re-run `S1` (Sequential TTI) and `S3` (Cold Remote Restore) while saturated, reporting p50/p95/p99 degradation vs empty host.

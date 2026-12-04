@@ -41,25 +41,26 @@ use crate::observability::{
 };
 use crate::{
     API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuditEvent, AuditStore, AuditStoreMode,
-    AuthError, AuthPrincipal, CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus,
-    ControlError, ControlRepoAuditAdapter, ControlRepoTenantAdapter, ControlRepository,
-    ControlStoreRepository, CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
-    DefragConfig, DefragExecutionReport, DesiredState, DirEntry, DisabledAuditStore,
-    DisabledTenantStore, ExecRequest, ExecSignal, FileStore, GoldenSnapshotRef, IdempotencyKey,
-    JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, MountKind, MountWriteMode, NetworkPolicy,
-    NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
-    NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, NormalizedPostgresStore,
-    OperationKind, OperationListFilter, OperationLookup, OperationPhase, OutputStream,
-    PeerTlsIdentity, PersistedEdge, PostgresAuditStore, PostgresStore, PostgresTenantStore,
-    ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey,
-    SandboxListFilter, SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteAuditStore,
-    SqliteStore, SqliteTenantStore, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord,
-    TemplateSpec, TemplateStatus, TenantQuotaLimits, TenantQuotaView, TenantRateLimiter,
-    TenantStore, TenantStoreMode, TlsServerOptions, VolumeAttachment, VolumeRecord, VolumeStatus,
-    VolumeSyncEvent, authorize_route, build_rustls_server_config, compute_tenant_quota_usage,
-    constant_time_eq, extract_peer_identity, generate_api_key, generate_sandbox_id,
-    is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys, parse_operation_kind,
-    parse_operation_phase, parse_sandbox_state_wire, tenant_allocated_disk_mib,
+    AuthError, AuthPrincipal, CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointRecord,
+    CheckpointRemoteState, CheckpointStatus, ControlError, ControlRepoAuditAdapter,
+    ControlRepoTenantAdapter, ControlRepository, ControlStoreRepository, CreateRequest,
+    CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS, DefragConfig, DefragExecutionReport,
+    DesiredState, DirEntry, DisabledAuditStore, DisabledTenantStore, ExecRequest, ExecSignal,
+    FileStore, GoldenSnapshotRef, IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION,
+    MountKind, MountWriteMode, NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind,
+    NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch,
+    NodeVolumeDeleteDispatch, NormalizedPostgresStore, OperationKind, OperationListFilter,
+    OperationLookup, OperationPhase, OutputStream, PeerTlsIdentity, PersistedEdge,
+    PostgresAuditStore, PostgresStore, PostgresTenantStore, ProfileCatalog, RebalanceConfig,
+    RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey, SandboxListFilter, SandboxPolicy,
+    SandboxStateWire, SchedulerStrategy, SqliteAuditStore, SqliteStore, SqliteTenantStore,
+    TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
+    TenantQuotaLimits, TenantQuotaView, TenantRateLimiter, TenantStore, TenantStoreMode,
+    TlsServerOptions, VolumeAttachment, VolumeRecord, VolumeStatus, VolumeSyncEvent,
+    authorize_route, build_rustls_server_config, compute_tenant_quota_usage, constant_time_eq,
+    extract_peer_identity, generate_api_key, generate_sandbox_id, is_default_pool_id,
+    normalize_pool_id, parse_bootstrap_api_keys, parse_operation_kind, parse_operation_phase,
+    parse_sandbox_state_wire, resolve_checkpoint_remote_state, tenant_allocated_disk_mib,
     validate_checkpoint_id, validate_disk_size_mib, validate_template_id, validate_volume_id,
     verify_api_key_against_records, verify_jwt_hs256,
 };
@@ -335,6 +336,14 @@ struct CheckpointDeleteResponse {
 struct CheckpointDeleteEventEnvelope {
     #[serde(flatten)]
     event: CheckpointDeleteEvent,
+    #[serde(default)]
+    registration_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckpointDurabilityEventEnvelope {
+    #[serde(flatten)]
+    event: CheckpointDurabilityEvent,
     #[serde(default)]
     registration_token: Option<String>,
 }
@@ -763,6 +772,8 @@ struct EventRequest {
     proxy_egress_bytes: Option<u64>,
     #[serde(default)]
     paused_storage_bytes: Option<u64>,
+    #[serde(default)]
+    checkpoint_remote_state: Option<CheckpointRemoteState>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2737,6 +2748,22 @@ impl ControlServer {
         Ok(updated)
     }
 
+    /// Commits a worker [`CheckpointDurabilityEvent`] directly in-process and
+    /// wakes any waiters waiting for checkpoint durability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if persistence fails.
+    pub async fn apply_checkpoint_durability_event_typed(
+        &self,
+        event: &CheckpointDurabilityEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        let updated = self.repo.apply_checkpoint_durability_event(event).await?;
+        self.runtime
+            .notify_checkpoint(&event.tenant, &event.source_sandbox, &event.checkpoint_id);
+        Ok(updated)
+    }
+
     /// Commits a worker [`TemplateBuildEvent`] directly in-process and wakes
     /// any `?wait_ms=` waiters on `/v1/templates`.
     ///
@@ -2778,6 +2805,7 @@ impl ControlServer {
             event,
             proxy_egress_bytes,
             paused_storage_bytes,
+            None,
         )
         .await
     }
@@ -4824,6 +4852,11 @@ impl ControlServer {
                 .handle_checkpoint_delete_event_async(body, peer_tls)
                 .await;
         }
+        if method == "POST" && route_path == "/v1/checkpoints/durability" {
+            return self
+                .handle_checkpoint_durability_event_async(body, peer_tls)
+                .await;
+        }
         if let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
             && let Some((sandbox_id, tail)) = rest.split_once("/checkpoints")
             && !sandbox_id.is_empty()
@@ -5826,6 +5859,50 @@ impl ControlServer {
         }
     }
 
+    async fn handle_checkpoint_durability_event_async(
+        &self,
+        body: &[u8],
+        peer_tls: Option<&PeerTlsIdentity>,
+    ) -> HttpResponse {
+        let envelope = match serde_json::from_slice::<CheckpointDurabilityEventEnvelope>(body) {
+            Ok(env) => env,
+            Err(error) => {
+                return HttpResponse::error(
+                    400,
+                    format!("invalid checkpoint durability event: {error}"),
+                );
+            }
+        };
+        if let Err((status, msg)) = self.config.node_auth_valid(
+            envelope.registration_token.as_deref(),
+            peer_tls,
+            Some(envelope.event.node_id.as_str()),
+        ) {
+            return HttpResponse::error(status, msg);
+        }
+        match self
+            .repo
+            .apply_checkpoint_durability_event(&envelope.event)
+            .await
+        {
+            Ok(updated) => {
+                self.runtime.notify_checkpoint(
+                    &envelope.event.tenant,
+                    &envelope.event.source_sandbox,
+                    &envelope.event.checkpoint_id,
+                );
+                HttpResponse::json(
+                    200,
+                    serde_json::json!({
+                        "accepted": true,
+                        "checkpoint": updated,
+                    }),
+                )
+            }
+            Err(error) => error_response(error),
+        }
+    }
+
     async fn handle_create_volume_async(
         &self,
         body: &[u8],
@@ -6799,6 +6876,7 @@ fn is_worker_route(method: &str, route_path: &str) -> bool {
                 | "/v1/exec/signal/event"
                 | "/v1/templates/event"
                 | "/v1/checkpoints/event"
+                | "/v1/checkpoints/durability"
                 | "/v1/volumes/event"
                 | "/v1/edge/heartbeat"
         ))
@@ -6959,35 +7037,17 @@ fn resolve_auto_node(
     let preferred_artifacts =
         crate::sandbox_preferred_artifacts(sandbox, override_checkpoint_id, Some(profiles));
     let now_ms = unix_now_ms();
-    if let Some(node) = state.select_node_for_spec_with_affinity_in_pool_and_compat(
-        u32::from(sandbox.spec.vcpu_count),
-        u64::from(sandbox.spec.memory_mib),
+    match state.select_node_for_sandbox_with_checkpoint_durability(
+        sandbox,
+        override_checkpoint_id,
         now_ms,
         60_000,
         strategy,
-        Some(sandbox.pool_id()),
         &preferred_artifacts,
-        sandbox.policy.required_compat_class.as_deref(),
     ) {
-        return NodeId::new(node.id).map(Some).map_err(error_response);
-    }
-    for fallback_pool in &sandbox.policy.fallback_pools {
-        let fb = crate::normalize_pool_id(fallback_pool);
-        if fb == sandbox.pool_id() {
-            continue;
-        }
-        if let Some(node) = state.select_node_for_spec_with_affinity_in_pool_and_compat(
-            u32::from(sandbox.spec.vcpu_count),
-            u64::from(sandbox.spec.memory_mib),
-            now_ms,
-            60_000,
-            strategy,
-            Some(fb),
-            &preferred_artifacts,
-            sandbox.policy.required_compat_class.as_deref(),
-        ) {
-            return NodeId::new(node.id).map(Some).map_err(error_response);
-        }
+        Ok(Some(node)) => return NodeId::new(node.id).map(Some).map_err(error_response),
+        Ok(None) => {}
+        Err(reason) => return Err(HttpResponse::error(409, reason)),
     }
     if state
         .idempotency
@@ -7044,18 +7104,33 @@ async fn apply_node_event_inner(
     event: &NodeEvent,
     proxy_egress_bytes: Option<u64>,
     paused_storage_bytes: Option<u64>,
+    checkpoint_remote_state: Option<CheckpointRemoteState>,
 ) -> Result<crate::SandboxRecord, ControlError> {
     let key = make_key(tenant, sandbox)?;
     let record = repo.apply_node_event(&key, event).await?;
     if event.observed == SandboxStateWire::Paused
         && event.error.is_none()
         && let Some(cp) = &event.checkpoint
-        && let Some(bytes) = paused_storage_bytes
+        && (paused_storage_bytes.is_some() || checkpoint_remote_state.is_some())
         && let Ok(Some(mut cp_rec)) = repo
             .get_checkpoint(tenant, &cp.source_sandbox, &cp.checkpoint_id)
             .await
     {
-        cp_rec.storage_bytes = Some(bytes);
+        if let Some(bytes) = paused_storage_bytes {
+            cp_rec.storage_bytes = Some(bytes);
+        }
+        if let Some(remote_state) = checkpoint_remote_state
+            && !(cp_rec.durable_unix_ms.is_some()
+                && matches!(remote_state, CheckpointRemoteState::Uploading { .. }))
+        {
+            if remote_state.is_durable() {
+                cp_rec.durable_unix_ms = Some(unix_now_ms());
+                cp_rec.error = None;
+            } else if let CheckpointRemoteState::Failed { reason } = &remote_state {
+                cp_rec.error = Some(reason.clone());
+            }
+            cp_rec.remote_state = remote_state;
+        }
         let _ = repo.upsert_checkpoint(&cp_rec).await;
     }
     if audit_store.is_enabled()
@@ -8079,6 +8154,7 @@ async fn dispatch_repository_async(
                     &req.event,
                     req.proxy_egress_bytes,
                     req.paused_storage_bytes,
+                    req.checkpoint_remote_state,
                 )
                 .await
                 {
@@ -8645,6 +8721,27 @@ async fn command_repository_async(
                             explicit_node,
                             target_cap.lifecycle_state.as_str()
                         )));
+                    }
+                    if let Some((cp_ref, remote_state)) =
+                        resolve_checkpoint_remote_state(&state, sb, checkpoint_id.as_deref())
+                    {
+                        match remote_state {
+                            CheckpointRemoteState::Failed { reason } => {
+                                return Err(ControlError::InvalidNodeState(format!(
+                                    "checkpoint {}/{} remote upload failed: {reason}",
+                                    cp_ref.source_sandbox, cp_ref.checkpoint_id
+                                )));
+                            }
+                            CheckpointRemoteState::Uploading { owner_node_id }
+                                if owner_node_id != explicit_node.as_str() =>
+                            {
+                                return Err(ControlError::InvalidNodeState(format!(
+                                    "checkpoint {}/{} is still uploading from owner node {owner_node_id}; awaiting_checkpoint_durability before restoring on {}",
+                                    cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
+                                )));
+                            }
+                            _ => {}
+                        }
                     }
                     if let Some(req_compat) = sb.policy.required_compat_class.as_deref()
                         && !target_cap.supports_compat(Some(req_compat))

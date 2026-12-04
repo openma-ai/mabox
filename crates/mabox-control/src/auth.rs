@@ -677,6 +677,7 @@ pub fn authorize_route(
         || route_path == "/v1/exec/signal/event"
         || route_path == "/v1/templates/event"
         || route_path == "/v1/checkpoints/event"
+        || route_path == "/v1/checkpoints/durability"
         || route_path == "/v1/volumes/event"
         || route_path == "/v1/edge/heartbeat"
         || route_path.starts_with("/v1/edge/")

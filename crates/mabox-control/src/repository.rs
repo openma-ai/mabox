@@ -476,6 +476,12 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         event: &'a CheckpointDeleteEvent,
     ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>>;
 
+    /// Updates a checkpoint's [`crate::CheckpointRemoteState`] (`Uploading` -> `Durable`/`Failed`).
+    fn apply_checkpoint_durability_event<'a>(
+        &'a self,
+        event: &'a crate::CheckpointDurabilityEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>>;
+
     /// Creates a new durable persistent volume.
     fn create_volume<'a>(
         &'a self,
@@ -1113,6 +1119,13 @@ impl ControlRepository for NormalizedPostgresStore {
         event: &'a CheckpointDeleteEvent,
     ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
         Box::pin(self.apply_checkpoint_delete_event_async(event))
+    }
+
+    fn apply_checkpoint_durability_event<'a>(
+        &'a self,
+        event: &'a crate::CheckpointDurabilityEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        Box::pin(self.apply_checkpoint_durability_event_async(event))
     }
 
     fn create_volume<'a>(
@@ -2133,6 +2146,22 @@ impl ControlRepository for LsmStore {
         let event = event.clone();
         Box::pin(run_embedded_write(false, move || {
             store.apply_checkpoint_delete_event(&event)
+        }))
+    }
+
+    fn apply_checkpoint_durability_event<'a>(
+        &'a self,
+        event: &'a crate::CheckpointDurabilityEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.apply_checkpoint_durability_event(event),
+            ));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_checkpoint_durability_event(&event)
         }))
     }
 
@@ -3244,6 +3273,22 @@ impl ControlRepository for SqliteStore {
         }))
     }
 
+    fn apply_checkpoint_durability_event<'a>(
+        &'a self,
+        event: &'a crate::CheckpointDurabilityEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.apply_checkpoint_durability_event(event),
+            ));
+        }
+        let store = self.clone();
+        let event = event.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.apply_checkpoint_durability_event(&event)
+        }))
+    }
+
     fn create_volume<'a>(
         &'a self,
         record: &'a VolumeRecord,
@@ -3793,6 +3838,10 @@ enum ActorRequest {
         Box<CheckpointDeleteEvent>,
         oneshot::Sender<Result<Option<CheckpointRecord>, ControlError>>,
     ),
+    ApplyCheckpointDurabilityEvent(
+        Box<crate::CheckpointDurabilityEvent>,
+        oneshot::Sender<Result<Option<CheckpointRecord>, ControlError>>,
+    ),
     CreateVolume(
         Box<VolumeRecord>,
         oneshot::Sender<Result<VolumeRecord, ControlError>>,
@@ -4262,6 +4311,9 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::ApplyCheckpointDeleteEvent(event, reply) => {
             let _ = reply.send(plane.apply_checkpoint_delete_event(&event));
+        }
+        ActorRequest::ApplyCheckpointDurabilityEvent(event, reply) => {
+            let _ = reply.send(plane.apply_checkpoint_durability_event(&event));
         }
         ActorRequest::CreateVolume(record, reply) => {
             let _ = reply.send(plane.create_volume(*record));
@@ -4968,6 +5020,16 @@ impl ControlRepository for ControlStoreRepository {
         let event = Box::new(event.clone());
         Box::pin(
             self.call_ctrl(move |reply| ActorRequest::ApplyCheckpointDeleteEvent(event, reply)),
+        )
+    }
+
+    fn apply_checkpoint_durability_event<'a>(
+        &'a self,
+        event: &'a crate::CheckpointDurabilityEvent,
+    ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
+        let event = Box::new(event.clone());
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::ApplyCheckpointDurabilityEvent(event, reply)),
         )
     }
 

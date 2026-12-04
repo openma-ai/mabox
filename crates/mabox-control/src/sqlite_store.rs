@@ -1890,6 +1890,18 @@ impl SqliteStore {
         self.inner.apply_checkpoint_delete_event(event)
     }
 
+    /// Commits a worker [`crate::CheckpointDurabilityEvent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite failure.
+    pub fn apply_checkpoint_durability_event(
+        &self,
+        event: &crate::CheckpointDurabilityEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        self.inner.apply_checkpoint_durability_event(event)
+    }
+
     /// Creates a new durable persistent volume.
     ///
     /// # Errors

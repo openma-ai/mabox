@@ -23,15 +23,17 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
-    CheckpointDeleteEvent, CheckpointRef as ControlCheckpointRef, DataRpcResultPayload,
-    EmergencyCheckpointReport, ExecSignalEvent, NodeApplyRequest, NodeCheckpointDeleteDispatch,
-    NodeCommand, NodeCommandKind, NodeDataRpcDispatch, NodeDispatch, NodeEvent, NodeExecDispatch,
-    NodeExecRequest, NodeExecResult, NodeExecSignalDispatch, NodeTemplateBuildDispatch,
-    NodeVolumeDeleteDispatch, OutputStream, ProfileCatalog, ReattachedSandbox, SandboxDataRpcKind,
-    SandboxStateWire, TemplateBuildEvent, TemplateStatus, VolumeSyncEvent, normalize_pool_id,
+    CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointRef as ControlCheckpointRef,
+    CheckpointRemoteState, DataRpcResultPayload, EmergencyCheckpointReport, ExecSignalEvent,
+    NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind,
+    NodeDataRpcDispatch, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
+    NodeExecResult, NodeExecSignalDispatch, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch,
+    OutputStream, ProfileCatalog, ReattachedSandbox, SandboxDataRpcKind, SandboxStateWire,
+    TemplateBuildEvent, TemplateStatus, VolumeSyncEvent, normalize_pool_id,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_proxy::ingress_tunnel::{SandboxIngressTarget, WorkerIngressRegistry};
+use mabox_storage::{CheckpointUploadManager, CheckpointUploadOutcome};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 
 use super::{
@@ -144,6 +146,27 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
         event: NodeEvent,
         telemetry: SandboxTelemetrySnapshot,
     ) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Reports a lifecycle transition event together with optional checkpoint
+    /// remote durability metadata (ADR-013 PR C). Defaults to [`Self::post_event`].
+    fn post_event_with_durability(
+        &self,
+        tenant: String,
+        sandbox: String,
+        event: NodeEvent,
+        telemetry: SandboxTelemetrySnapshot,
+        _checkpoint_remote_state: Option<CheckpointRemoteState>,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.post_event(tenant, sandbox, event, telemetry)
+    }
+
+    /// Reports a background remote checkpoint durability transition (`Durable` or `Failed`).
+    fn post_checkpoint_durability_event(
+        &self,
+        _event: CheckpointDurabilityEvent,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
 
     /// Reports a completed or failed guest `exec` result.
     fn post_exec_event(
@@ -539,14 +562,17 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     mut shutdown_rx: watch::Receiver<bool>,
     mut ready_tx: Option<oneshot::Sender<()>>,
 ) -> WorkerDrainReport {
-    let artifact_scanner = if let Some(first_shard) = shards.first() {
+    let (artifact_scanner, upload_manager) = if let Some(first_shard) = shards.first() {
         let guard = first_shard.lock().await;
-        CachedArtifactScanner {
-            storage_root: guard.agent().runtime().storage_root(),
-            vz_checkpoints_root: guard.agent().runtime().vz_checkpoints_root(),
-        }
+        (
+            CachedArtifactScanner {
+                storage_root: guard.agent().runtime().storage_root(),
+                vz_checkpoints_root: guard.agent().runtime().vz_checkpoints_root(),
+            },
+            guard.agent().runtime().shared_upload_manager(),
+        )
     } else {
-        CachedArtifactScanner::default()
+        (CachedArtifactScanner::default(), None)
     };
 
     let shared = WorkerShared {
@@ -587,6 +613,93 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     };
 
     let node_pool = normalize_pool_id(&config.pool).to_owned();
+    let upload_reporter_handle = if let Some(uploader) = upload_manager.clone() {
+        let (upload_tx, mut upload_rx) = mpsc::unbounded_channel::<CheckpointUploadOutcome>();
+        uploader.set_callback(move |outcome| {
+            let _ = upload_tx.send(outcome);
+        });
+        let reporter_transport = shared.transport.clone();
+        let reporter_tenants = Arc::clone(&shared.sandbox_tenants);
+        let reporter_node_id = shared.node_id.clone();
+        let reporter_log_prefix = shared.log_prefix;
+        let handle = tokio::spawn(async move {
+            while let Some(outcome) = upload_rx.recv().await {
+                let (source_sandbox, checkpoint_id, remote_state) = match outcome {
+                    CheckpointUploadOutcome::Durable {
+                        sandbox_id,
+                        checkpoint_id,
+                    } => (sandbox_id, checkpoint_id, CheckpointRemoteState::Durable),
+                    CheckpointUploadOutcome::Failed {
+                        sandbox_id,
+                        checkpoint_id,
+                        reason,
+                    } => (
+                        sandbox_id,
+                        checkpoint_id,
+                        CheckpointRemoteState::Failed { reason },
+                    ),
+                };
+                let tenant = reporter_tenants
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&source_sandbox).cloned())
+                    .unwrap_or_default();
+                let event = CheckpointDurabilityEvent {
+                    tenant,
+                    source_sandbox: source_sandbox.clone(),
+                    checkpoint_id: checkpoint_id.clone(),
+                    node_id: reporter_node_id.clone(),
+                    remote_state,
+                    at_unix_ms: unix_now_ms(),
+                };
+                for attempt in 0_u64..3 {
+                    match reporter_transport
+                        .post_checkpoint_durability_event(event.clone())
+                        .await
+                    {
+                        Ok(()) => break,
+                        Err(error) => {
+                            if attempt == 2 {
+                                tracing::warn!(
+                                    component = reporter_log_prefix,
+                                    sandbox = %source_sandbox,
+                                    checkpoint = %checkpoint_id,
+                                    error = %error,
+                                    "checkpoint durability event delivery failed"
+                                );
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(250 * (attempt + 1)))
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let recover_uploader = uploader;
+        let log_prefix = config.log_prefix;
+        match tokio::task::spawn_blocking(move || recover_uploader.recover_pending_uploads()).await
+        {
+            Ok(Ok(count)) if count > 0 => {
+                tracing::info!(
+                    component = log_prefix,
+                    recovered_uploads = count,
+                    "replayed pending remote checkpoint uploads from WAL on startup"
+                );
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    component = log_prefix,
+                    error = %error,
+                    "failed to replay pending remote checkpoint WAL on startup"
+                );
+            }
+            _ => {}
+        }
+        Some(handle)
+    } else {
+        None
+    };
     let node_notify = transport.node_notifier(&config.node_id);
     let mut restarted = true;
     let mut registered = false;
@@ -1014,6 +1127,12 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             live_shims = shared.active_fences.lock().map_or(0, |guard| guard.len()),
             "Track A hot handover requested: leaving live shims untouched for v_new reattach"
         );
+        if let Some(uploader) = &upload_manager {
+            uploader.clear_callback();
+        }
+        if let Some(handle) = upload_reporter_handle {
+            let _ = handle.await;
+        }
         return WorkerDrainReport::default();
     }
 
@@ -1040,6 +1159,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         &shared.transport,
         &shared.node_id,
         &shared.active_fences,
+        upload_manager.as_ref(),
         effective_drain_concurrency(config.drain_concurrency),
         config.log_prefix,
     )
@@ -1053,6 +1173,42 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         .await;
     }
     flush_completed_async_volume_syncs(&shared).await;
+    if let Some(uploader) = &upload_manager {
+        let pending_before = uploader.pending_count();
+        if pending_before > 0 {
+            tracing::info!(
+                component = config.log_prefix,
+                pending_uploads = pending_before,
+                "flushing pending background remote checkpoint uploads before shutdown"
+            );
+        }
+        let drain_uploader = uploader.clone();
+        match tokio::task::spawn_blocking(move || {
+            drain_uploader.wait_for_all_drained(Duration::from_secs(90))
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    component = config.log_prefix,
+                    error = %error,
+                    "graceful shutdown timed out waiting for pending remote checkpoint uploads"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    component = config.log_prefix,
+                    error = %error,
+                    "remote checkpoint upload drain task failed"
+                );
+            }
+        }
+        uploader.clear_callback();
+    }
+    if let Some(handle) = upload_reporter_handle {
+        let _ = handle.await;
+    }
     drain_report
 }
 
@@ -2154,10 +2310,15 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let cloud_rootfs = ctx.cloud_artifact_rootfs.clone();
     let ingress_registry = ctx.ingress_registry.clone();
 
-    let (event, telemetry, volume_syncs) = tokio::task::spawn_blocking(move || {
-        let mut node = owned_guard;
-        let event =
-            match validate_apply_spec(&dispatch.request, &profiles, cloud_only, &cloud_rootfs) {
+    let (event, telemetry, volume_syncs, checkpoint_upload_pending) =
+        tokio::task::spawn_blocking(move || {
+            let mut node = owned_guard;
+            let event = match validate_apply_spec(
+                &dispatch.request,
+                &profiles,
+                cloud_only,
+                &cloud_rootfs,
+            ) {
                 Ok(spec) => match node.apply_with_policy(
                     &dispatch.request.command,
                     &spec,
@@ -2183,38 +2344,45 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 },
                 Err(error) => failed_event(&dispatch.request.command, error),
             };
-        if let Some(registry) = &ingress_registry
-            && let Ok(sandbox_id) = SandboxId::new(dispatch.request.command.sandbox.clone())
-        {
-            if event.observed == SandboxStateWire::Running {
-                if let Some(vsock_path) = node.agent().runtime().sandbox_vsock_path(&sandbox_id) {
-                    registry.register(
-                        dispatch.request.command.sandbox.clone(),
-                        SandboxIngressTarget::firecracker_vsock(vsock_path),
-                    );
+            if let Some(registry) = &ingress_registry
+                && let Ok(sandbox_id) = SandboxId::new(dispatch.request.command.sandbox.clone())
+            {
+                if event.observed == SandboxStateWire::Running {
+                    if let Some(vsock_path) = node.agent().runtime().sandbox_vsock_path(&sandbox_id)
+                    {
+                        registry.register(
+                            dispatch.request.command.sandbox.clone(),
+                            SandboxIngressTarget::firecracker_vsock(vsock_path),
+                        );
+                    }
+                } else {
+                    registry.unregister(&dispatch.request.command.sandbox);
                 }
-            } else {
-                registry.unregister(&dispatch.request.command.sandbox);
             }
-        }
-        let sandbox_id = SandboxId::new(dispatch.request.command.sandbox.clone()).ok();
-        let telemetry = sandbox_id
-            .as_ref()
-            .and_then(|id| node.agent_mut().runtime_mut().take_last_telemetry(id))
-            .unwrap_or_default();
-        let volume_syncs = sandbox_id
-            .as_ref()
-            .map_or_default(|id| node.agent_mut().runtime_mut().take_last_volume_syncs(id));
-        (event, telemetry, volume_syncs)
-    })
-    .await
-    .unwrap_or_else(|err| {
-        (
-            failed_event(&command, format!("worker task failed: {err}")),
-            SandboxTelemetrySnapshot::default(),
-            Vec::new(),
-        )
-    });
+            let sandbox_id = SandboxId::new(dispatch.request.command.sandbox.clone()).ok();
+            let telemetry = sandbox_id
+                .as_ref()
+                .and_then(|id| node.agent_mut().runtime_mut().take_last_telemetry(id))
+                .unwrap_or_default();
+            let volume_syncs = sandbox_id
+                .as_ref()
+                .map_or_default(|id| node.agent_mut().runtime_mut().take_last_volume_syncs(id));
+            let checkpoint_upload_pending = sandbox_id.as_ref().is_some_and(|id| {
+                node.agent_mut()
+                    .runtime_mut()
+                    .take_last_checkpoint_upload_pending(id)
+            });
+            (event, telemetry, volume_syncs, checkpoint_upload_pending)
+        })
+        .await
+        .unwrap_or_else(|err| {
+            (
+                failed_event(&command, format!("worker task failed: {err}")),
+                SandboxTelemetrySnapshot::default(),
+                Vec::new(),
+                false,
+            )
+        });
     drop(permit);
 
     if let Ok(mut fences) = ctx.active_fences.lock() {
@@ -2271,9 +2439,21 @@ async fn execute_command_dispatch<T: ControlTransport>(
         }
     }
 
+    let checkpoint_remote_state = (checkpoint_upload_pending
+        && event.observed == SandboxStateWire::Paused
+        && event.error.is_none())
+    .then(|| CheckpointRemoteState::Uploading {
+        owner_node_id: ctx.node_id.clone(),
+    });
     if let Err(error) = ctx
         .transport
-        .post_event(tenant, sandbox_name, event, telemetry)
+        .post_event_with_durability(
+            tenant,
+            sandbox_name,
+            event,
+            telemetry,
+            checkpoint_remote_state,
+        )
         .await
     {
         tracing::warn!(
@@ -2454,6 +2634,7 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
     transport: &T,
     node_id: &str,
     active_fences: &Arc<StdMutex<HashMap<String, ActiveSandboxFence>>>,
+    upload_manager: Option<&CheckpointUploadManager>,
     drain_concurrency: usize,
     log_prefix: &'static str,
 ) -> WorkerDrainReport {
@@ -2500,28 +2681,61 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
         total
     };
 
+    let report_uploader = upload_manager.cloned();
     let report_fut = async move {
+        let mut report_handles = Vec::new();
         while let Some((sandbox_id, checkpoint_id, at_unix_ms)) = checkpoint_rx.recv().await {
-            if let Some(fence) = fence_snapshot.get(&sandbox_id) {
-                let report = EmergencyCheckpointReport {
-                    tenant: fence.tenant.clone(),
-                    sandbox: sandbox_id.clone(),
-                    node_id: node_id.to_owned(),
-                    generation: fence.generation,
-                    fence_token: fence.fence_token,
-                    checkpoint: ControlCheckpointRef {
-                        source_sandbox: sandbox_id.clone(),
-                        checkpoint_id,
-                    },
-                    compat_class_id: fence.compat_class_id.clone(),
-                    at_unix_ms,
-                };
-                if let Err(error) = transport.post_emergency_checkpoint(report).await {
-                    eprintln!(
-                        "{log_prefix} failed to report emergency checkpoint sandbox_id={sandbox_id} error={error}"
-                    );
-                }
+            if let Some(fence) = fence_snapshot.get(&sandbox_id).cloned() {
+                let transport = transport.clone();
+                let node_id = node_id.to_owned();
+                let uploader = report_uploader.clone();
+                report_handles.push(tokio::spawn(async move {
+                    if let Some(uploader) = uploader {
+                        let sb = sandbox_id.clone();
+                        let cp = checkpoint_id.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            uploader.wait_for_checkpoint(&sb, &cp, Duration::from_secs(90))
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                eprintln!(
+                                    "{log_prefix} emergency checkpoint remote upload failed sandbox_id={sandbox_id} checkpoint_id={checkpoint_id} error={error}"
+                                );
+                                return;
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "{log_prefix} emergency checkpoint wait task failed sandbox_id={sandbox_id} error={error}"
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    let report = EmergencyCheckpointReport {
+                        tenant: fence.tenant,
+                        sandbox: sandbox_id.clone(),
+                        node_id,
+                        generation: fence.generation,
+                        fence_token: fence.fence_token,
+                        checkpoint: ControlCheckpointRef {
+                            source_sandbox: sandbox_id.clone(),
+                            checkpoint_id,
+                        },
+                        compat_class_id: fence.compat_class_id,
+                        at_unix_ms,
+                    };
+                    if let Err(error) = transport.post_emergency_checkpoint(report).await {
+                        eprintln!(
+                            "{log_prefix} failed to report emergency checkpoint sandbox_id={sandbox_id} error={error}"
+                        );
+                    }
+                }));
             }
+        }
+        for handle in report_handles {
+            let _ = handle.await;
         }
     };
 

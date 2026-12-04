@@ -6,9 +6,15 @@
 //! filesystem with the previous node.
 
 pub mod compat;
+pub mod upload_queue;
 pub use compat::{
     DEFAULT_RETAINED_RUNTIME_SLOTS, RuntimeArtifactSlot, RuntimeCompatFingerprint,
     RuntimeSlotRegistry, compute_file_sha256, stage_verified_artifact, verify_file_sha256,
+};
+pub use upload_queue::{
+    CheckpointLocalCommit, CheckpointUploadConfig, CheckpointUploadManager,
+    CheckpointUploadOutcome, DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY, MAX_SNAPSHOT_UPLOAD_CONCURRENCY,
+    PendingRemoteUpload,
 };
 
 use std::cell::RefCell;
@@ -4083,6 +4089,10 @@ pub struct LayerStore {
     /// Access frequencies for lazy chunked memories. Keeping this separate
     /// from the file cache avoids changing the lock-free restore fast path.
     lazy_cache_frequency: Arc<Mutex<FrequencySketch>>,
+    /// Reference-counted in-memory pin table protecting local CAS objects
+    /// queued for asynchronous remote checkpoint publication from cache
+    /// eviction or local GC until remote upload completes.
+    upload_pinned_digests: Arc<Mutex<BTreeMap<Digest, usize>>>,
     default_runtime_compat: Option<RuntimeCompatFingerprint>,
 }
 
@@ -4161,6 +4171,7 @@ impl LayerStore {
             lazy_memory_cache: Arc::new(LockFreeMap::new()),
             cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(4096))),
             lazy_cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(1024))),
+            upload_pinned_digests: Arc::new(Mutex::new(BTreeMap::new())),
             default_runtime_compat: None,
         }
     }
@@ -4220,6 +4231,7 @@ impl LayerStore {
             lazy_memory_cache: Arc::new(LockFreeMap::new()),
             cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(4096))),
             lazy_cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(1024))),
+            upload_pinned_digests: Arc::new(Mutex::new(BTreeMap::new())),
             default_runtime_compat: None,
         }
     }
@@ -5493,6 +5505,703 @@ impl LayerStore {
     /// # Errors
     ///
     /// Returns an error when any input cannot be imported or the manifest fails.
+    /// Returns `true` when this store is backed by a remote [`ArtifactBackend`].
+    #[must_use]
+    pub fn has_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// Directory holding durable write-ahead records for checkpoints awaiting
+    /// asynchronous remote object-store publication.
+    #[must_use]
+    pub fn pending_remote_uploads_dir(&self) -> PathBuf {
+        self.root.join("pending_remote_uploads")
+    }
+
+    fn pending_upload_path(&self, sandbox_id: &str, checkpoint_id: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(sandbox_id.as_bytes());
+        hasher.update(b"/");
+        hasher.update(checkpoint_id.as_bytes());
+        let sum = hex_encode(&hasher.finalize());
+        let short = &sum[..8];
+        self.pending_remote_uploads_dir()
+            .join(format!("{sandbox_id}_{checkpoint_id}_{short}.json"))
+    }
+
+    /// Increments the upload-pin reference count for each digest so cache
+    /// eviction and local GC cannot delete them while remote upload is pending.
+    pub fn pin_upload_digests(&self, digests: &[Digest]) {
+        let mut pins = self
+            .upload_pinned_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for digest in digests {
+            *pins.entry(digest.clone()).or_insert(0) += 1;
+        }
+    }
+
+    /// Decrements the upload-pin reference count for each digest after remote
+    /// upload completes or the checkpoint is deleted.
+    pub fn unpin_upload_digests(&self, digests: &[Digest]) {
+        let mut pins = self
+            .upload_pinned_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for digest in digests {
+            if let Some(count) = pins.get_mut(digest) {
+                if *count <= 1 {
+                    pins.remove(digest);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when `digest` currently holds at least one active upload pin.
+    #[must_use]
+    pub fn is_upload_pinned(&self, digest: &Digest) -> bool {
+        self.upload_pinned_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(digest)
+    }
+
+    /// Persists a durable write-ahead queue entry for a pending remote upload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if directory creation or atomic file write fails.
+    pub fn write_pending_remote_upload(
+        &self,
+        pending: &PendingRemoteUpload,
+    ) -> Result<(), StorageError> {
+        validate_component(&pending.sandbox_id)?;
+        validate_component(&pending.checkpoint_id)?;
+        self.ensure_layout()?;
+        let encoded = serde_json::to_vec_pretty(pending).map_err(StorageError::Json)?;
+        write_atomic(
+            &self.pending_upload_path(&pending.sandbox_id, &pending.checkpoint_id),
+            &encoded,
+        )
+    }
+
+    /// Removes the durable write-ahead record for `(sandbox_id, checkpoint_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if component validation or removal fails.
+    pub fn remove_pending_remote_upload(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        match fs::remove_file(self.pending_upload_path(sandbox_id, checkpoint_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    /// Scans `<root>/pending_remote_uploads/*.json` and returns all persisted
+    /// checkpoints awaiting remote publication (sorted by enqueue timestamp).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on directory read or JSON parse errors.
+    pub fn list_pending_remote_uploads(&self) -> Result<Vec<PendingRemoteUpload>, StorageError> {
+        let dir = self.pending_remote_uploads_dir();
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut entries = Vec::new();
+        for item in fs::read_dir(&dir).map_err(StorageError::Io)? {
+            let path = item.map_err(StorageError::Io)?.path();
+            if !path.is_file() || path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(StorageError::Io(error)),
+            };
+            let record: PendingRemoteUpload =
+                serde_json::from_slice(&bytes).map_err(StorageError::Json)?;
+            entries.push(record);
+        }
+        entries.sort_by_key(|rec| rec.enqueued_at_unix_ms);
+        Ok(entries)
+    }
+
+    /// Phase 1 of ADR-013 unified async checkpoint publication: imports
+    /// `writable_rootfs`, `snapshot_path`, and `memory_path` into local
+    /// immutable CAS, writes the atomic local manifest, pins referenced blobs
+    /// against eviction, and persists a durable WAL record when a remote
+    /// backend is configured — WITHOUT blocking on memory chunk indexing or
+    /// remote object-store network I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if local CAS import or manifest/WAL write fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn commit_checkpoint_local(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_path: &Path,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let base = self.verify_unlocked(base_layer)?;
+        let mut temp_cleanup = TempFileCleanup::default();
+        let mut local_pins: Vec<Digest> = vec![base.digest.clone()];
+        if self.remote.is_some() {
+            self.pin_upload_digests(std::slice::from_ref(&base.digest));
+        }
+
+        let commit_res = (|| -> Result<CheckpointLocalCommit, StorageError> {
+            let import_started_at = Instant::now();
+            let imported_writable = self.import_writable_delta_unlocked(&base, writable_rootfs)?;
+            temp_cleanup.track(imported_writable.packed_precompressed_source.clone());
+            if self.remote.is_some() {
+                let mut w_pins = vec![imported_writable.writable_layer.digest.clone()];
+                if let Some(packed) = imported_writable
+                    .writable_delta
+                    .as_ref()
+                    .and_then(|d| d.packed_blob.as_ref())
+                {
+                    w_pins.push(packed.digest.clone());
+                }
+                self.pin_upload_digests(&w_pins);
+                local_pins.extend(w_pins);
+            }
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "writable_import",
+                import_started_at.elapsed(),
+            );
+
+            let vm_state_started_at = Instant::now();
+            let vm_state = self.put_immutable_file_unlocked_with_remote(snapshot_path, false)?;
+            temp_cleanup.track(vm_state.precompressed_source.clone());
+            if self.remote.is_some() {
+                self.pin_upload_digests(std::slice::from_ref(&vm_state.blob.digest));
+                local_pins.push(vm_state.blob.digest.clone());
+            }
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "vm_state_import",
+                vm_state_started_at.elapsed(),
+            );
+
+            let memory_started_at = Instant::now();
+            let memory =
+                self.put_immutable_file_unlocked_with_options(memory_path, false, false)?;
+            temp_cleanup.track(memory.precompressed_source.clone());
+            if self.remote.is_some() {
+                self.pin_upload_digests(std::slice::from_ref(&memory.blob.digest));
+                local_pins.push(memory.blob.digest.clone());
+            }
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "memory_import",
+                memory_started_at.elapsed(),
+            );
+
+            let manifest = CheckpointManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                sandbox_id: sandbox_id.to_owned(),
+                checkpoint_id: checkpoint_id.to_owned(),
+                base_layer: base,
+                writable_layer: imported_writable.writable_layer,
+                writable_delta: imported_writable.writable_delta,
+                vm_state: vm_state.blob,
+                memory: memory.blob,
+                memory_chunk_index: None,
+                memory_layers: Vec::new(),
+                runtime_compat: self.default_runtime_compat.clone(),
+                created_at_unix_ms: unix_now_ms(),
+            };
+            let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+            let manifest_started_at = Instant::now();
+            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "manifest_commit_local",
+                manifest_started_at.elapsed(),
+            );
+
+            let pending_upload = if self.remote.is_some() {
+                let blobs = manifest_digests(&manifest);
+                // Replace incremental in-flight pins with the exact canonical
+                // manifest digest pin set before writing the durable WAL entry.
+                self.pin_upload_digests(&blobs);
+                self.unpin_upload_digests(&local_pins);
+                local_pins.clone_from(&blobs);
+                let writable_bytes = manifest
+                    .writable_delta
+                    .as_ref()
+                    .and_then(|d| d.packed_blob.as_ref())
+                    .map_or(manifest.writable_layer.bytes, |b| b.bytes);
+                let estimated_bytes = manifest
+                    .vm_state
+                    .bytes
+                    .saturating_add(manifest.memory.bytes)
+                    .saturating_add(writable_bytes);
+                let pending = PendingRemoteUpload {
+                    sandbox_id: sandbox_id.to_owned(),
+                    checkpoint_id: checkpoint_id.to_owned(),
+                    blobs,
+                    estimated_bytes,
+                    needs_memory_chunk_index: self.chunked_lazy_memory,
+                    enqueued_at_unix_ms: unix_now_ms(),
+                };
+                self.write_pending_remote_upload(&pending)?;
+                Some(pending)
+            } else {
+                None
+            };
+            Ok(CheckpointLocalCommit {
+                manifest,
+                pending_upload,
+            })
+        })();
+
+        drop(temp_cleanup);
+        if commit_res.is_err() && !local_pins.is_empty() && self.remote.is_some() {
+            self.unpin_upload_digests(&local_pins);
+        }
+        commit_res
+    }
+
+    /// Phase 1 of ADR-013 unified async checkpoint publication for incremental
+    /// Firecracker `Diff` checkpoints: commits all local CAS objects and the
+    /// local manifest synchronously, pins referenced blobs, and writes a
+    /// durable WAL entry without blocking on remote network publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if parent verification, local import, or WAL write fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn commit_incremental_checkpoint_local(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        parent_sandbox_id: &str,
+        parent_checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_diff_path: &Path,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let base = self.verify_unlocked(base_layer)?;
+        let parent = self.load_checkpoint(parent_sandbox_id, parent_checkpoint_id)?;
+        if parent.base_layer.digest != base.digest {
+            return Err(StorageError::Backend(
+                "incremental checkpoint base layer differs from parent".into(),
+            ));
+        }
+        let verified_base_memory = self.ensure_manifest_memory_local_unlocked(&parent)?;
+        if verified_base_memory.bytes != parent.memory.bytes {
+            return Err(StorageError::Backend(format!(
+                "verified parent base memory size {} does not match manifest size {}",
+                verified_base_memory.bytes, parent.memory.bytes
+            )));
+        }
+        let mut verified_parent_blobs = BTreeMap::new();
+        for layer in &parent.memory_layers {
+            validate_memory_layer(layer, parent.memory.bytes)?;
+            if let Some(packed) = &layer.packed_blob {
+                let actual_bytes = if let Some(&bytes) = verified_parent_blobs.get(&packed.digest) {
+                    bytes
+                } else {
+                    let verified = self.verify_or_fetch_unlocked(&packed.digest)?;
+                    verified_parent_blobs.insert(packed.digest.clone(), verified.bytes);
+                    verified.bytes
+                };
+                if actual_bytes != packed.bytes {
+                    return Err(StorageError::Backend(format!(
+                        "verified parent packed layer size {actual_bytes} does not match manifest size {}",
+                        packed.bytes
+                    )));
+                }
+            } else {
+                for chunk in &layer.chunks {
+                    let actual_bytes =
+                        if let Some(&bytes) = verified_parent_blobs.get(&chunk.blob.digest) {
+                            bytes
+                        } else {
+                            let verified = self.verify_or_fetch_unlocked(&chunk.blob.digest)?;
+                            verified_parent_blobs.insert(chunk.blob.digest.clone(), verified.bytes);
+                            verified.bytes
+                        };
+                    if actual_bytes != chunk.blob.bytes {
+                        return Err(StorageError::Backend(format!(
+                            "verified parent chunk size {actual_bytes} does not match manifest size {}",
+                            chunk.blob.bytes
+                        )));
+                    }
+                }
+            }
+        }
+
+        let mut temp_cleanup = TempFileCleanup::default();
+        let mut local_pins: Vec<Digest> = vec![base.digest.clone(), parent.memory.digest.clone()];
+        if self.remote.is_some() {
+            self.pin_upload_digests(&local_pins);
+        }
+
+        let commit_res = (|| -> Result<CheckpointLocalCommit, StorageError> {
+            let import_started_at = Instant::now();
+            let imported_writable = self.import_writable_delta_unlocked(&base, writable_rootfs)?;
+            temp_cleanup.track(imported_writable.packed_precompressed_source.clone());
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "writable_import",
+                import_started_at.elapsed(),
+            );
+            let vm_state_started_at = Instant::now();
+            let vm_state = self.put_immutable_file_unlocked_with_remote(snapshot_path, false)?;
+            temp_cleanup.track(vm_state.precompressed_source.clone());
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "vm_state_import",
+                vm_state_started_at.elapsed(),
+            );
+            let memory_started_at = Instant::now();
+            let imported_layer = self.import_memory_delta_unlocked(memory_diff_path)?;
+            temp_cleanup.track(imported_layer.packed_precompressed_source.clone());
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "memory_import",
+                memory_started_at.elapsed(),
+            );
+
+            let inherited_compat = parent
+                .runtime_compat
+                .clone()
+                .or_else(|| self.default_runtime_compat.clone());
+            let mut memory_layers = parent.memory_layers;
+            let new_layer_bytes = imported_layer.layer.packed_blob.as_ref().map_or_else(
+                || {
+                    imported_layer
+                        .layer
+                        .chunks
+                        .iter()
+                        .map(|c| c.blob.bytes)
+                        .sum()
+                },
+                |b| b.bytes,
+            );
+            memory_layers.push(imported_layer.layer);
+
+            let (manifest_memory, manifest_memory_chunk_index, manifest_memory_layers) = if self
+                .max_memory_layers
+                .is_some_and(|max| memory_layers.len() > max)
+            {
+                let compact_started_at = Instant::now();
+                let candidate = CheckpointManifest {
+                    schema_version: MANIFEST_SCHEMA_VERSION,
+                    sandbox_id: sandbox_id.to_owned(),
+                    checkpoint_id: checkpoint_id.to_owned(),
+                    base_layer: base.clone(),
+                    writable_layer: imported_writable.writable_layer.clone(),
+                    writable_delta: imported_writable.writable_delta.clone(),
+                    vm_state: vm_state.blob.clone(),
+                    memory: parent.memory,
+                    memory_chunk_index: parent.memory_chunk_index,
+                    memory_layers,
+                    runtime_compat: inherited_compat.clone(),
+                    created_at_unix_ms: unix_now_ms(),
+                };
+                let view = self.open_memory_snapshot_view(&candidate)?;
+                let compacted = self.compact_memory_view_to_cas_unlocked(&view)?;
+                temp_cleanup.track(compacted.precompressed_source.clone());
+                emit_checkpoint_timing(
+                    sandbox_id,
+                    checkpoint_id,
+                    "memory_compact",
+                    compact_started_at.elapsed(),
+                );
+                // Defer `build_memory_chunk_index_unlocked` to Phase 2 background upload.
+                (compacted.blob, None, Vec::new())
+            } else {
+                (parent.memory, parent.memory_chunk_index, memory_layers)
+            };
+
+            let manifest = CheckpointManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                sandbox_id: sandbox_id.to_owned(),
+                checkpoint_id: checkpoint_id.to_owned(),
+                base_layer: base,
+                writable_layer: imported_writable.writable_layer,
+                writable_delta: imported_writable.writable_delta,
+                vm_state: vm_state.blob,
+                memory: manifest_memory,
+                memory_chunk_index: manifest_memory_chunk_index,
+                memory_layers: manifest_memory_layers,
+                runtime_compat: inherited_compat,
+                created_at_unix_ms: unix_now_ms(),
+            };
+            let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+            let manifest_started_at = Instant::now();
+            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "manifest_commit_local",
+                manifest_started_at.elapsed(),
+            );
+
+            let pending_upload = if self.remote.is_some() {
+                let blobs = manifest_digests(&manifest);
+                self.pin_upload_digests(&blobs);
+                self.unpin_upload_digests(&local_pins);
+                local_pins.clone_from(&blobs);
+                let writable_bytes = manifest
+                    .writable_delta
+                    .as_ref()
+                    .and_then(|d| d.packed_blob.as_ref())
+                    .map_or(manifest.writable_layer.bytes, |b| b.bytes);
+                let mem_bytes = if manifest.memory_layers.is_empty() {
+                    manifest.memory.bytes
+                } else {
+                    new_layer_bytes
+                };
+                let estimated_bytes = manifest
+                    .vm_state
+                    .bytes
+                    .saturating_add(mem_bytes)
+                    .saturating_add(writable_bytes);
+                let needs_chunk_index = self.chunked_lazy_memory
+                    && manifest.memory_chunk_index.is_none()
+                    && manifest.memory_layers.is_empty();
+                let pending = PendingRemoteUpload {
+                    sandbox_id: sandbox_id.to_owned(),
+                    checkpoint_id: checkpoint_id.to_owned(),
+                    blobs,
+                    estimated_bytes,
+                    needs_memory_chunk_index: needs_chunk_index,
+                    enqueued_at_unix_ms: unix_now_ms(),
+                };
+                self.write_pending_remote_upload(&pending)?;
+                Some(pending)
+            } else {
+                None
+            };
+            Ok(CheckpointLocalCommit {
+                manifest,
+                pending_upload,
+            })
+        })();
+
+        drop(temp_cleanup);
+        if commit_res.is_err() && !local_pins.is_empty() && self.remote.is_some() {
+            self.unpin_upload_digests(&local_pins);
+        }
+        commit_res
+    }
+
+    /// Phase 2 of ADR-013 unified async checkpoint publication: reads the
+    /// locally committed immutable CAS objects, builds `memory_chunk_index` if
+    /// configured, publishes all referenced blobs + manifest to the remote
+    /// [`ArtifactBackend`], atomically updates the local manifest, removes the
+    /// WAL record, unpins local blobs, and enforces hot-cache capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] if the local manifest was deleted, or
+    /// any I/O / remote publish error.
+    #[allow(clippy::too_many_lines)]
+    pub fn publish_checkpoint_remote(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<CheckpointManifest, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let manifest_path = self.manifest_path(sandbox_id, checkpoint_id);
+        let bytes = match fs::read(&manifest_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(StorageError::ManifestNotFound {
+                    sandbox_id: sandbox_id.to_owned(),
+                    checkpoint_id: checkpoint_id.to_owned(),
+                });
+            }
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+        let mut manifest: CheckpointManifest =
+            serde_json::from_slice(&bytes).map_err(StorageError::Json)?;
+        validate_manifest(&manifest, sandbox_id, checkpoint_id, &manifest_path)?;
+
+        let wal_path = self.pending_upload_path(sandbox_id, checkpoint_id);
+        let pin_digests = fs::read(&wal_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<PendingRemoteUpload>(&raw).ok())
+            .map_or_else(|| manifest_digests(&manifest), |wal| wal.blobs);
+
+        if let Some(remote) = &self.remote {
+            let mut manifest_updated = false;
+            if self.chunked_lazy_memory
+                && manifest.memory_chunk_index.is_none()
+                && manifest.memory_layers.is_empty()
+            {
+                let chunk_started_at = Instant::now();
+                let mem_path = self.object_path(&manifest.memory.digest);
+                if !mem_path.is_file() {
+                    let _ = self.verify_or_fetch_unlocked(&manifest.memory.digest)?;
+                }
+                let index = self.build_memory_chunk_index_unlocked(
+                    &self.object_path(&manifest.memory.digest),
+                    manifest.memory.bytes,
+                )?;
+                emit_checkpoint_timing(
+                    sandbox_id,
+                    checkpoint_id,
+                    "memory_chunk_index_async",
+                    chunk_started_at.elapsed(),
+                );
+                manifest.memory_chunk_index = Some(index);
+                manifest_updated = true;
+            }
+
+            let mut blobs = vec![BlobUpload {
+                digest: manifest.base_layer.digest.clone(),
+                source: self.object_path(&manifest.base_layer.digest),
+                bytes: manifest.base_layer.bytes,
+                precompressed_source: None,
+                precompression_attempted: false,
+                raw_transport: false,
+            }];
+            if manifest.writable_layer.digest != manifest.base_layer.digest {
+                blobs.push(BlobUpload {
+                    digest: manifest.writable_layer.digest.clone(),
+                    source: self.object_path(&manifest.writable_layer.digest),
+                    bytes: manifest.writable_layer.bytes,
+                    precompressed_source: None,
+                    precompression_attempted: false,
+                    raw_transport: false,
+                });
+            }
+            if let Some(packed) = manifest
+                .writable_delta
+                .as_ref()
+                .and_then(|delta| delta.packed_blob.as_ref())
+            {
+                blobs.push(BlobUpload {
+                    digest: packed.digest.clone(),
+                    source: self.object_path(&packed.digest),
+                    bytes: packed.bytes,
+                    precompressed_source: None,
+                    precompression_attempted: false,
+                    raw_transport: false,
+                });
+            }
+            if let Some(chunk_index) = &manifest.memory_chunk_index {
+                if !self.object_path(&chunk_index.chunked_blob.digest).is_file() {
+                    let _ = self.verify_or_fetch_unlocked(&chunk_index.chunked_blob.digest)?;
+                }
+                blobs.push(BlobUpload {
+                    digest: chunk_index.chunked_blob.digest.clone(),
+                    source: self.object_path(&chunk_index.chunked_blob.digest),
+                    bytes: chunk_index.chunked_blob.bytes,
+                    precompressed_source: None,
+                    precompression_attempted: false,
+                    raw_transport: true,
+                });
+            } else {
+                blobs.push(BlobUpload {
+                    digest: manifest.memory.digest.clone(),
+                    source: self.object_path(&manifest.memory.digest),
+                    bytes: manifest.memory.bytes,
+                    precompressed_source: None,
+                    precompression_attempted: false,
+                    raw_transport: false,
+                });
+            }
+            blobs.push(BlobUpload {
+                digest: manifest.vm_state.digest.clone(),
+                source: self.object_path(&manifest.vm_state.digest),
+                bytes: manifest.vm_state.bytes,
+                precompressed_source: None,
+                precompression_attempted: false,
+                raw_transport: false,
+            });
+            for layer in &manifest.memory_layers {
+                if let Some(packed) = &layer.packed_blob {
+                    blobs.push(BlobUpload {
+                        digest: packed.digest.clone(),
+                        source: self.object_path(&packed.digest),
+                        bytes: packed.bytes,
+                        precompressed_source: None,
+                        precompression_attempted: false,
+                        raw_transport: false,
+                    });
+                } else {
+                    for chunk in &layer.chunks {
+                        blobs.push(BlobUpload {
+                            digest: chunk.blob.digest.clone(),
+                            source: self.object_path(&chunk.blob.digest),
+                            bytes: chunk.blob.bytes,
+                            precompressed_source: None,
+                            precompression_attempted: false,
+                            raw_transport: false,
+                        });
+                    }
+                }
+            }
+
+            let remote_started_at = Instant::now();
+            remote.publish_checkpoint(&manifest, &blobs)?;
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "remote_publish_async",
+                remote_started_at.elapsed(),
+            );
+
+            if manifest_updated {
+                let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+                write_atomic(&manifest_path, &encoded)?;
+            }
+        }
+
+        self.remove_pending_remote_upload(sandbox_id, checkpoint_id)?;
+        self.unpin_upload_digests(&pin_digests);
+        if self.remote.is_some() {
+            self.enforce_cache_capacity(
+                CacheTier::Hot,
+                self.config.hot_cache_capacity_bytes,
+                true,
+                &[],
+            )?;
+        }
+        Ok(manifest)
+    }
+
+    /// Imports and synchronously publishes a full checkpoint to the local CAS
+    /// and optional remote [`ArtifactBackend`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] when local CAS import, remote publication, or
+    /// manifest persistence fails.
     #[allow(clippy::too_many_lines)]
     pub fn commit_checkpoint(
         &self,
@@ -7166,6 +7875,13 @@ impl LayerStore {
         if let Some(remote) = &self.remote {
             remote.remove_manifest(sandbox_id, checkpoint_id)?;
         }
+        let wal_path = self.pending_upload_path(sandbox_id, checkpoint_id);
+        if let Ok(raw) = fs::read(&wal_path)
+            && let Ok(pending) = serde_json::from_slice::<PendingRemoteUpload>(&raw)
+        {
+            self.unpin_upload_digests(&pending.blobs);
+        }
+        let _ = self.remove_pending_remote_upload(sandbox_id, checkpoint_id);
         // refs.json is a derived GC index rebuilt by `gc()` and explicit
         // `rebuild_refs()`, so avoid scanning all manifests/pins on remove.
         match fs::remove_file(self.manifest_path(sandbox_id, checkpoint_id)) {
@@ -7291,6 +8007,7 @@ impl LayerStore {
         let refs: RefIndex =
             serde_json::from_slice(&fs::read(self.refs_path()).map_err(StorageError::Io)?)
                 .map_err(StorageError::Json)?;
+        let pinned = self.load_pinned_digests()?;
         let cutoff = now.checked_sub(self.config.gc_grace).unwrap_or(UNIX_EPOCH);
         let mut report = GcReport {
             scanned_blobs: 0,
@@ -7305,7 +8022,7 @@ impl LayerStore {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(StorageError::Io(error)),
             };
-            if refs.blobs.contains_key(&digest) || modified > cutoff {
+            if refs.blobs.contains_key(&digest) || pinned.contains(&digest) || modified > cutoff {
                 report.retained_blobs += 1;
             } else {
                 self.invalidate_verified(&digest);
@@ -7399,6 +8116,7 @@ impl LayerStore {
             self.root.join("cache/lazy"),
             self.root.join("manifests"),
             self.root.join("pins"),
+            self.root.join("pending_remote_uploads"),
             self.root.join("staging"),
             self.root.join("writable"),
         ] {
@@ -7538,6 +8256,18 @@ impl LayerStore {
             let owner_pins: BTreeSet<Digest> =
                 serde_json::from_slice(&bytes).map_err(StorageError::Json)?;
             pinned.extend(owner_pins);
+        }
+        {
+            let upload_pins = self
+                .upload_pinned_digests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pinned.extend(upload_pins.keys().cloned());
+        }
+        if let Ok(pending_uploads) = self.list_pending_remote_uploads() {
+            for pending in pending_uploads {
+                pinned.extend(pending.blobs);
+            }
         }
         Ok(pinned)
     }

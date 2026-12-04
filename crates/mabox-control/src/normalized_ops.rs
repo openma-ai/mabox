@@ -1286,6 +1286,8 @@ pub(crate) async fn op_apply_node_event_at(
                     created_unix_ms: at_unix_ms,
                     deleted_unix_ms: None,
                     error: None,
+                    remote_state: crate::CheckpointRemoteState::Durable,
+                    durable_unix_ms: None,
                 };
                 let created_i64 = u64_to_i64(at_unix_ms, "checkpoint.created_unix_ms")?;
                 let cp_stmt = client

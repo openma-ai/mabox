@@ -52,8 +52,9 @@ pub use auth::{
     verify_jwt_hs256,
 };
 pub use checkpoints::{
-    CheckpointDeleteEvent, CheckpointRecord, CheckpointStatus, NodeCheckpointDeleteDispatch,
-    check_checkpoint_delete_safety, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
+    CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointRecord, CheckpointRemoteState,
+    CheckpointStatus, NodeCheckpointDeleteDispatch, check_checkpoint_delete_safety,
+    resolve_checkpoint_remote_state, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
 };
 pub use live_relay::{
     CachedSandboxRoute, DataRpcResultPayload, DirectExecHub, DirectExecSnapshot, ExecSignalEvent,
@@ -4492,6 +4493,121 @@ impl ControlState {
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
     /// the requested [`SchedulerStrategy`], optionally restricted to `pool`.
+    /// Marks any checkpoints still in `CheckpointRemoteState::Uploading` owned
+    /// by permanently lost `node_id` as `CheckpointRemoteState::Failed`.
+    /// Returns the number of affected checkpoints.
+    pub fn fail_uploading_checkpoints_for_lost_node(
+        &mut self,
+        node_id: &str,
+        reason: &str,
+    ) -> usize {
+        let mut updated = 0_usize;
+        for cp in &mut self.checkpoints {
+            if cp.remote_state.uploading_owner() == Some(node_id) {
+                cp.remote_state = CheckpointRemoteState::Failed {
+                    reason: reason.to_owned(),
+                };
+                cp.error = Some(reason.to_owned());
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    /// Selects a node for restoring/forking `sandbox` while honoring
+    /// [`CheckpointRemoteState::Uploading`] hard affinity to `owner_node_id`:
+    /// - If the target checkpoint is `Uploading { owner_node_id }`, ONLY
+    ///   `owner_node_id` is eligible until remote upload completes (avoiding a
+    ///   guaranteed cross-node 404). Returns `Err(reason)` if `owner_node_id`
+    ///   currently lacks capacity or is unschedulable.
+    /// - If the target checkpoint is `Failed { reason }`, fails closed.
+    /// - If `Durable` (or no checkpoint record), falls back to standard
+    ///   soft-affinity placement across primary and fallback pools.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive reason string when placement must wait for remote
+    /// durability or when the checkpoint upload failed permanently.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_node_for_sandbox_with_checkpoint_durability(
+        &self,
+        sandbox: &PersistedSandbox,
+        override_checkpoint_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        preferred_artifacts: &[String],
+    ) -> Result<Option<NodeCapacityView>, String> {
+        let vcpu_count = u32::from(sandbox.spec.vcpu_count);
+        let memory_mib = u64::from(sandbox.spec.memory_mib);
+        let required_compat = sandbox.policy.required_compat_class.as_deref();
+
+        if let Some((cp_ref, remote_state)) =
+            resolve_checkpoint_remote_state(self, sandbox, override_checkpoint_id)
+        {
+            match remote_state {
+                CheckpointRemoteState::Failed { reason } => {
+                    return Err(format!(
+                        "checkpoint {}/{} remote upload failed: {reason}",
+                        cp_ref.source_sandbox, cp_ref.checkpoint_id
+                    ));
+                }
+                CheckpointRemoteState::Uploading { owner_node_id } => {
+                    let owner = self.node_capacities().into_iter().find(|node| {
+                        node.id == owner_node_id
+                            && node.schedulable
+                            && node.supports_compat(required_compat)
+                            && (max_heartbeat_age_ms == 0
+                                || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                                    <= max_heartbeat_age_ms)
+                            && node.available_cpu >= vcpu_count
+                            && node.available_memory_mib >= memory_mib
+                    });
+                    return match owner {
+                        Some(node) => Ok(Some(node)),
+                        None => Err(format!(
+                            "checkpoint {}/{} is still uploading from owner node {owner_node_id}; awaiting_checkpoint_durability",
+                            cp_ref.source_sandbox, cp_ref.checkpoint_id
+                        )),
+                    };
+                }
+                CheckpointRemoteState::Durable => {}
+            }
+        }
+
+        if let Some(node) = self.select_node_for_spec_with_affinity_in_pool_and_compat(
+            vcpu_count,
+            memory_mib,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            Some(sandbox.pool_id()),
+            preferred_artifacts,
+            required_compat,
+        ) {
+            return Ok(Some(node));
+        }
+        for fallback_pool in &sandbox.policy.fallback_pools {
+            let fb = normalize_pool_id(fallback_pool);
+            if fb == sandbox.pool_id() {
+                continue;
+            }
+            if let Some(node) = self.select_node_for_spec_with_affinity_in_pool_and_compat(
+                vcpu_count,
+                memory_mib,
+                now_unix_ms,
+                max_heartbeat_age_ms,
+                strategy,
+                Some(fb),
+                preferred_artifacts,
+                required_compat,
+            ) {
+                return Ok(Some(node));
+            }
+        }
+        Ok(None)
+    }
+
     #[must_use]
     pub fn select_node_for_spec_with_strategy_in_pool(
         &self,
@@ -7813,6 +7929,8 @@ impl<S: ControlStore> ControlPlane<S> {
                         created_unix_ms: at_unix_ms,
                         deleted_unix_ms: None,
                         error: None,
+                        remote_state: CheckpointRemoteState::Durable,
+                        durable_unix_ms: None,
                     });
                 }
             }
@@ -8569,6 +8687,105 @@ impl<S: ControlStore> ControlPlane<S> {
                 cp.error.clone_from(&event.error);
                 Ok(Some(cp.clone()))
             }
+        })
+    }
+
+    /// Updates (or records) the [`CheckpointRemoteState`] of a checkpoint
+    /// (`Uploading` -> `Durable` or `Failed`), preventing out-of-order
+    /// `Uploading` reports from regressing a confirmed `Durable` checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    pub fn apply_checkpoint_durability_event(
+        &mut self,
+        event: &CheckpointDurabilityEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        self.mutate(|state| {
+            let pos = state.checkpoints.iter().position(|cp| {
+                (event.tenant.is_empty() || cp.tenant == event.tenant)
+                    && cp.sandbox == event.source_sandbox
+                    && cp.checkpoint_id == event.checkpoint_id
+            });
+            let updated = if let Some(idx) = pos {
+                let cp = &mut state.checkpoints[idx];
+                if cp.durable_unix_ms.is_some()
+                    && matches!(event.remote_state, CheckpointRemoteState::Uploading { .. })
+                {
+                    return Ok(Some(cp.clone()));
+                }
+                cp.remote_state = event.remote_state.clone();
+                match &event.remote_state {
+                    CheckpointRemoteState::Durable => {
+                        cp.durable_unix_ms = Some(event.at_unix_ms);
+                        cp.error = None;
+                    }
+                    CheckpointRemoteState::Failed { reason } => {
+                        cp.error = Some(reason.clone());
+                    }
+                    CheckpointRemoteState::Uploading { owner_node_id } => {
+                        if cp.node_id.is_none() {
+                            cp.node_id = Some(owner_node_id.clone());
+                        }
+                    }
+                }
+                cp.clone()
+            } else if event.tenant.is_empty() {
+                // Crash-recovery WAL replay without a cached tenant only updates
+                // existing checkpoint records; never fabricate a blank-tenant entry.
+                return Ok(None);
+            } else {
+                // Handle rare race where fast background upload completes and reports
+                // durability before the node's Paused event creates the record.
+                let pool = state
+                    .sandboxes
+                    .iter()
+                    .find(|sb| sb.tenant == event.tenant && sb.sandbox == event.source_sandbox)
+                    .map_or_else(default_pool_id, |sb| sb.pool_id().to_owned());
+                let rec = CheckpointRecord {
+                    tenant: event.tenant.clone(),
+                    sandbox: event.source_sandbox.clone(),
+                    checkpoint_id: event.checkpoint_id.clone(),
+                    status: CheckpointStatus::Active,
+                    pool,
+                    node_id: Some(event.node_id.clone()),
+                    storage_bytes: None,
+                    compat_class_id: None,
+                    created_unix_ms: event.at_unix_ms,
+                    deleted_unix_ms: None,
+                    error: match &event.remote_state {
+                        CheckpointRemoteState::Failed { reason } => Some(reason.clone()),
+                        _ => None,
+                    },
+                    durable_unix_ms: event.remote_state.is_durable().then_some(event.at_unix_ms),
+                    remote_state: event.remote_state.clone(),
+                };
+                state.checkpoints.push(rec.clone());
+                rec
+            };
+
+            if !matches!(event.remote_state, CheckpointRemoteState::Uploading { .. }) {
+                state.next_sequence = state.next_sequence.saturating_add(1);
+                let action = if event.remote_state.is_durable() {
+                    "checkpoint.durable"
+                } else {
+                    "checkpoint.upload_failed"
+                };
+                state.audit_events.push(AuditEvent {
+                    event_id: format!("audit-{}", state.next_sequence),
+                    at_unix_ms: event.at_unix_ms,
+                    tenant: updated.tenant.clone(),
+                    sandbox: event.source_sandbox.clone(),
+                    action: action.to_owned(),
+                    actor: event.node_id.clone(),
+                    operation_id: None,
+                    details: json!({
+                        "checkpoint_id": event.checkpoint_id,
+                        "remote_state": event.remote_state,
+                    }),
+                });
+            }
+            Ok(Some(updated))
         })
     }
 
@@ -9527,6 +9744,8 @@ impl<S: ControlStore> ControlPlane<S> {
                     created_unix_ms: report.at_unix_ms,
                     deleted_unix_ms: None,
                     error: None,
+                    remote_state: CheckpointRemoteState::Durable,
+                    durable_unix_ms: None,
                 });
             }
             state.next_sequence = state.next_sequence.saturating_add(1);
@@ -13621,5 +13840,245 @@ mod tests {
         assert_eq!(parked_plans[0].migration.sandbox, "sb-solo");
         assert_eq!(parked_plans[0].reason, RebalanceReason::Preempting);
         assert_eq!(parked_plans[0].action, RebalanceAction::ParkInObjectStore);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn checkpoint_uploading_hard_affinity_durability_transition_and_lost_owner_fail_closed() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let owner = NodeId::new("node-owner").expect("node");
+        let peer = NodeId::new("node-peer").expect("node");
+        for node in [&owner, &peer] {
+            plane
+                .heartbeat_with_metrics(
+                    node.clone(),
+                    NodeHeartbeatMetrics {
+                        capacity_cpu: 4,
+                        capacity_memory_mib: 4_096,
+                        physical_cpu: 4,
+                        physical_memory_mib: 4_096,
+                        ..NodeHeartbeatMetrics::default()
+                    },
+                    1_000,
+                )
+                .expect("hb");
+        }
+
+        let key = SandboxKey::new("t1", SandboxId::new("sb-async").expect("sb")).expect("key");
+        let created = plane
+            .create(CreateRequest {
+                key: key.clone(),
+                spec: SandboxSpec {
+                    image_ref: "/rootfs.ext4".to_owned(),
+                    vcpu_count: 2,
+                    memory_mib: 1_024,
+                    hard_ttl: Some(Duration::from_secs(3600)),
+                    lease_ttl: Some(Duration::from_secs(600)),
+                    renewal_window: Duration::from_secs(60),
+                },
+                idempotency_key: IdempotencyKey::new("c1").expect("k"),
+                now_unix_ms: 1_000,
+            })
+            .expect("create");
+        let cmd = plane
+            .assign_node(
+                &key,
+                &owner,
+                created.sandbox.revision,
+                IdempotencyKey::new("a1").expect("k"),
+            )
+            .expect("assign");
+        let running = plane
+            .apply_node_event_at(
+                &key,
+                NodeEvent {
+                    operation_id: cmd.operation_id,
+                    sandbox: "sb-async".to_owned(),
+                    generation: cmd.generation,
+                    fence_token: cmd.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                1_050,
+            )
+            .expect("running");
+        let snap_cmd = plane
+            .request_node_command(
+                &key,
+                running.revision,
+                IdempotencyKey::new("p1").expect("k"),
+                OperationKind::Snapshot,
+                DesiredState::Paused,
+                NodeCommandKind::Snapshot {
+                    checkpoint_id: "cp-async".to_owned(),
+                },
+            )
+            .expect("pause");
+        let _paused = plane
+            .apply_node_event_at(
+                &key,
+                NodeEvent {
+                    operation_id: snap_cmd.operation.id.clone(),
+                    sandbox: "sb-async".to_owned(),
+                    generation: snap_cmd.operation.generation,
+                    fence_token: snap_cmd.operation.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "sb-async".to_owned(),
+                        checkpoint_id: "cp-async".to_owned(),
+                    }),
+                    error: None,
+                },
+                1_080,
+            )
+            .expect("paused");
+
+        // Mark checkpoint Uploading on node-owner.
+        let uploading = plane
+            .apply_checkpoint_durability_event(&CheckpointDurabilityEvent {
+                tenant: "t1".to_owned(),
+                source_sandbox: "sb-async".to_owned(),
+                checkpoint_id: "cp-async".to_owned(),
+                node_id: "node-owner".to_owned(),
+                remote_state: CheckpointRemoteState::Uploading {
+                    owner_node_id: "node-owner".to_owned(),
+                },
+                at_unix_ms: 1_100,
+            })
+            .expect("uploading")
+            .expect("record");
+        assert_eq!(uploading.remote_state.uploading_owner(), Some("node-owner"));
+
+        // 1) While Uploading and node-owner has headroom, scheduler MUST select node-owner
+        // even when node-peer is completely empty.
+        let snapshot_state = plane.state().expect("state");
+        let sb = snapshot_state
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-async")
+            .expect("sb");
+        let picked = snapshot_state
+            .select_node_for_sandbox_with_checkpoint_durability(
+                sb,
+                None,
+                1_200,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                &[],
+            )
+            .expect("select")
+            .expect("owner node");
+        assert_eq!(picked.id, "node-owner");
+
+        // 2) If node-owner is full/unavailable while still Uploading, scheduler MUST NOT
+        // send a broken cross-node 404 to node-peer; it returns awaiting_checkpoint_durability.
+        plane
+            .heartbeat_with_metrics(
+                owner,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 0,
+                    capacity_memory_mib: 0,
+                    physical_cpu: 4,
+                    physical_memory_mib: 4_096,
+                    preempting: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_220,
+            )
+            .expect("cordon owner");
+        let state_cordoned = plane.state().expect("state");
+        let sb_cordoned = state_cordoned
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-async")
+            .expect("sb");
+        let err = state_cordoned
+            .select_node_for_sandbox_with_checkpoint_durability(
+                sb_cordoned,
+                None,
+                1_250,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                &[],
+            )
+            .expect_err("must block cross-node placement while uploading");
+        assert!(err.contains("awaiting_checkpoint_durability"), "got: {err}");
+
+        // 3) Once background upload confirms Durable (even via crash-recovery WAL replay
+        // where tenant is empty and resolved by globally-unique sandbox+checkpoint),
+        // node-peer becomes immediately selectable and a stale out-of-order Uploading
+        // report CANNOT regress it back to Uploading!
+        let durable = plane
+            .apply_checkpoint_durability_event(&CheckpointDurabilityEvent {
+                tenant: String::new(),
+                source_sandbox: "sb-async".to_owned(),
+                checkpoint_id: "cp-async".to_owned(),
+                node_id: "node-owner".to_owned(),
+                remote_state: CheckpointRemoteState::Durable,
+                at_unix_ms: 1_300,
+            })
+            .expect("durable")
+            .expect("rec");
+        assert_eq!(durable.tenant, "t1");
+        assert!(durable.remote_state.is_durable());
+        assert_eq!(durable.durable_unix_ms, Some(1_300));
+
+        let out_of_order = plane
+            .apply_checkpoint_durability_event(&CheckpointDurabilityEvent {
+                tenant: "t1".to_owned(),
+                source_sandbox: "sb-async".to_owned(),
+                checkpoint_id: "cp-async".to_owned(),
+                node_id: "node-owner".to_owned(),
+                remote_state: CheckpointRemoteState::Uploading {
+                    owner_node_id: "node-owner".to_owned(),
+                },
+                at_unix_ms: 1_350,
+            })
+            .expect("out of order")
+            .expect("rec");
+        assert!(out_of_order.remote_state.is_durable());
+
+        let state_durable = plane.state().expect("state");
+        let sb_durable = state_durable
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-async")
+            .expect("sb");
+        let picked_peer = state_durable
+            .select_node_for_sandbox_with_checkpoint_durability(
+                sb_durable,
+                None,
+                1_400,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                &[],
+            )
+            .expect("peer placement")
+            .expect("peer");
+        assert_eq!(picked_peer.id, "node-peer");
+
+        // 4) Lost owner node fails closed orphaned Uploading checkpoints.
+        let mut lost_state = state_cordoned;
+        assert_eq!(
+            lost_state.fail_uploading_checkpoints_for_lost_node("node-owner", "host disk lost"),
+            1
+        );
+        let sb_lost = lost_state
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-async")
+            .expect("sb");
+        let failed_err = lost_state
+            .select_node_for_sandbox_with_checkpoint_durability(
+                sb_lost,
+                None,
+                1_500,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                &[],
+            )
+            .expect_err("failed checkpoint must fail closed");
+        assert!(failed_err.contains("host disk lost"), "got: {failed_err}");
     }
 }

@@ -32,10 +32,10 @@ use mabox_proxy::{
     ProxyServerHandle, ProxyStatsSnapshot,
 };
 use mabox_storage::{
-    ArtifactBackend, BlobRef, CheckpointManifest, DEFAULT_MAX_MEMORY_LAYERS,
-    DEFAULT_REMOTE_EAGER_PREFETCH_MIB, DEFAULT_REMOTE_PREFETCH_CHUNKS, Digest, LayerStore,
-    LayerStoreConfig, LazyMemoryStatsSnapshot, MemoryReadKind, MemorySnapshotView, StorageError,
-    disk_delta_stats, format_cas_ref, parse_cas_ref,
+    ArtifactBackend, BlobRef, CheckpointManifest, CheckpointUploadConfig, CheckpointUploadManager,
+    DEFAULT_MAX_MEMORY_LAYERS, DEFAULT_REMOTE_EAGER_PREFETCH_MIB, DEFAULT_REMOTE_PREFETCH_CHUNKS,
+    Digest, LayerStore, LayerStoreConfig, LazyMemoryStatsSnapshot, MemoryReadKind,
+    MemorySnapshotView, StorageError, disk_delta_stats, format_cas_ref, parse_cas_ref,
 };
 use mabox_uffd::{
     DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer, UffdServerConfig,
@@ -108,6 +108,11 @@ pub use mabox_proxy::{
     ProxyAuditEvent as RuntimeProxyAuditEvent, ProxyDecision as RuntimeProxyDecision,
     ProxyError as RuntimeProxyError, ProxySecretBinding as RuntimeProxySecretBinding,
     ProxyStatsSnapshot as RuntimeProxyStatsSnapshot, install_default_crypto_provider,
+};
+pub use mabox_storage::{
+    CheckpointUploadConfig as SnapshotUploadConfig,
+    CheckpointUploadManager as SnapshotUploadManager,
+    CheckpointUploadOutcome as SnapshotUploadOutcome, DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY,
 };
 pub use mabox_uffd::{
     UffdServerConfig as LazyUffdServerConfig, UffdStatsSnapshot as LazyUffdStatsSnapshot,
@@ -1299,6 +1304,17 @@ pub struct FirecrackerRuntimeConfig {
     /// under `MABOX_HOST_PRESET=ci-dedicated`). Individual profiles can override
     /// this via `RuntimeProfile::huge_pages`.
     pub default_huge_pages: Option<HugePagesConfig>,
+    /// Enables unified two-phase asynchronous remote snapshot publication
+    /// (ADR-013 PR C): `pause` / `snapshot` commits local immutable CAS objects,
+    /// eviction pins, and a durable WAL synchronously, while a bounded background
+    /// worker pool publishes to S3/GCS asynchronously. Defaults to `true`.
+    pub async_checkpoint_upload: bool,
+    /// Bounded worker concurrency for background remote snapshot uploads
+    /// (`1..=32`, default `4`).
+    pub snapshot_upload_concurrency: usize,
+    /// Disk-admission backpressure watermark (in bytes) for queued + in-flight
+    /// background remote snapshot uploads (`0` disables backpressure).
+    pub snapshot_upload_max_pending_bytes: u64,
 }
 
 /// Semantic host preset (`MABOX_HOST_PRESET`) selecting genuine Pareto frontier
@@ -1466,6 +1482,20 @@ pub fn auto_layer_store_config(available_bytes: Option<u64>) -> LayerStoreConfig
     }
 }
 
+/// Computes the default disk-admission backpressure budget for background
+/// remote snapshot uploads as `25%` of available filesystem capacity on
+/// `state_dir` (clamped to `512 MiB..=64 GiB`), falling back to
+/// [`CheckpointUploadConfig::default`]'s `max_pending_bytes` when unavailable.
+#[must_use]
+pub fn default_snapshot_upload_max_pending_bytes(state_dir: &Path) -> u64 {
+    const MIN_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+    if let Some(avail_bytes) = available_disk_bytes(state_dir).filter(|&b| b > 0) {
+        return (avail_bytes / 4).clamp(MIN_BUDGET_BYTES, MAX_BUDGET_BYTES);
+    }
+    CheckpointUploadConfig::default().max_pending_bytes
+}
+
 /// Resolves [`LayerStoreConfig`] from optional `MABOX_HOT_CACHE_MIB` and
 /// `MABOX_WARM_CACHE_MIB` environment variables (falling back to
 /// [`LayerStoreConfig::default`] when unset or invalid).
@@ -1563,6 +1593,15 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("async_volume_sync", &self.async_volume_sync)
             .field("pin_physical_cores", &self.pin_physical_cores)
             .field("default_huge_pages", &self.default_huge_pages)
+            .field("async_checkpoint_upload", &self.async_checkpoint_upload)
+            .field(
+                "snapshot_upload_concurrency",
+                &self.snapshot_upload_concurrency,
+            )
+            .field(
+                "snapshot_upload_max_pending_bytes",
+                &self.snapshot_upload_max_pending_bytes,
+            )
             .finish()
     }
 }
@@ -1607,6 +1646,9 @@ impl FirecrackerRuntimeConfig {
             async_volume_sync: false,
             pin_physical_cores: false,
             default_huge_pages: None,
+            async_checkpoint_upload: true,
+            snapshot_upload_concurrency: DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY,
+            snapshot_upload_max_pending_bytes: CheckpointUploadConfig::default().max_pending_bytes,
         }
     }
 }
@@ -1935,9 +1977,11 @@ impl RootfsFingerprint {
 pub struct FirecrackerRuntime {
     config: FirecrackerRuntimeConfig,
     storage: LayerStore,
+    upload_manager: Option<CheckpointUploadManager>,
     sandboxes: HashMap<SandboxId, FirecrackerRecord>,
     evicted_paused: HashMap<SandboxId, EvictedPausedRecord>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
+    last_checkpoint_upload_pending: HashMap<SandboxId, bool>,
     last_volume_syncs: HashMap<SandboxId, Vec<(String, String)>>,
     completed_async_volume_syncs: Arc<Mutex<Vec<(String, String, String)>>>,
     pending_volume_sync_threads: Vec<thread::JoinHandle<()>>,
@@ -1952,6 +1996,24 @@ impl FirecrackerRuntime {
     fn build_tap_pool(config: &FirecrackerRuntimeConfig) -> Option<TapSlotPool> {
         if config.tap_network.enabled && config.tap_network.pool.enabled {
             TapSlotPool::new(config.tap_network.clone()).ok()
+        } else {
+            None
+        }
+    }
+
+    fn build_upload_manager(
+        config: &FirecrackerRuntimeConfig,
+        storage: &LayerStore,
+    ) -> Option<CheckpointUploadManager> {
+        if config.async_checkpoint_upload && storage.has_remote() {
+            Some(CheckpointUploadManager::new(
+                storage.clone(),
+                CheckpointUploadConfig {
+                    max_inflight: config.snapshot_upload_concurrency,
+                    max_pending_bytes: config.snapshot_upload_max_pending_bytes,
+                    ..CheckpointUploadConfig::default()
+                },
+            ))
         } else {
             None
         }
@@ -1974,10 +2036,12 @@ impl FirecrackerRuntime {
         let tap_pool = Self::build_tap_pool(&config);
         Self {
             storage,
+            upload_manager: None,
             config,
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
+            last_checkpoint_upload_pending: HashMap::new(),
             last_volume_syncs: HashMap::new(),
             completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
             pending_volume_sync_threads: Vec::new(),
@@ -2005,15 +2069,18 @@ impl FirecrackerRuntime {
                 .with_remote_prefetch_chunks(config.remote_prefetch_chunks)
                 .with_remote_eager_prefetch_mib(config.remote_eager_prefetch_mib);
         storage_mounts::cleanup_stale_volume_staging_files(&storage);
+        let upload_manager = Self::build_upload_manager(&config, &storage);
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         let tap_pool = Self::build_tap_pool(&config);
         Self {
             storage,
+            upload_manager,
             config,
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
+            last_checkpoint_upload_pending: HashMap::new(),
             last_volume_syncs: HashMap::new(),
             completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
             pending_volume_sync_threads: Vec::new(),
@@ -2030,8 +2097,9 @@ impl FirecrackerRuntime {
     /// set, one `verified_cache`, and one `lazy_memory_cache`).
     #[must_use]
     pub fn new_with_shared_storage(config: FirecrackerRuntimeConfig, storage: LayerStore) -> Self {
+        let upload_manager = Self::build_upload_manager(&config, &storage);
         let tap_pool = Self::build_tap_pool(&config);
-        Self::new_with_shared_storage_and_tap_pool(config, storage, tap_pool)
+        Self::new_with_shared_resources(config, storage, upload_manager, tap_pool)
     }
 
     /// Creates a Firecracker runtime sharing both an initialized [`LayerStore`]
@@ -2042,14 +2110,43 @@ impl FirecrackerRuntime {
         storage: LayerStore,
         tap_pool: Option<TapSlotPool>,
     ) -> Self {
+        let upload_manager = Self::build_upload_manager(&config, &storage);
+        Self::new_with_shared_resources(config, storage, upload_manager, tap_pool)
+    }
+
+    /// Creates a Firecracker runtime sharing both an initialized [`LayerStore`]
+    /// and a node-wide bounded [`CheckpointUploadManager`] so all worker shards
+    /// share a single remote upload pool and backpressure budget.
+    #[must_use]
+    pub fn new_with_shared_storage_and_uploader(
+        config: FirecrackerRuntimeConfig,
+        storage: LayerStore,
+        upload_manager: Option<CheckpointUploadManager>,
+    ) -> Self {
+        let tap_pool = Self::build_tap_pool(&config);
+        Self::new_with_shared_resources(config, storage, upload_manager, tap_pool)
+    }
+
+    /// Creates a Firecracker runtime sharing an initialized [`LayerStore`], a
+    /// node-wide bounded [`CheckpointUploadManager`], and a node-wide
+    /// pre-allocated [`TapSlotPool`] across all worker shards.
+    #[must_use]
+    pub fn new_with_shared_resources(
+        config: FirecrackerRuntimeConfig,
+        storage: LayerStore,
+        upload_manager: Option<CheckpointUploadManager>,
+        tap_pool: Option<TapSlotPool>,
+    ) -> Self {
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         Self {
             storage,
+            upload_manager,
             config,
             sandboxes: HashMap::new(),
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
+            last_checkpoint_upload_pending: HashMap::new(),
             last_volume_syncs: HashMap::new(),
             completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
             pending_volume_sync_threads: Vec::new(),
@@ -2187,6 +2284,75 @@ impl FirecrackerRuntime {
         self.last_telemetry.remove(id)
     }
 
+    /// Returns a cloned handle to the shared background checkpoint uploader
+    /// when asynchronous remote snapshot publication is enabled.
+    #[must_use]
+    pub fn shared_upload_manager(&self) -> Option<CheckpointUploadManager> {
+        self.upload_manager.clone()
+    }
+
+    /// Takes and clears whether the most recent `snapshot` for `id` queued an
+    /// asynchronous background remote upload (`true` => control plane should
+    /// record `CheckpointRemoteState::Uploading`).
+    pub fn take_last_checkpoint_upload_pending(&mut self, id: &SandboxId) -> bool {
+        self.last_checkpoint_upload_pending
+            .remove(id)
+            .unwrap_or(false)
+    }
+
+    /// Startup crash-recovery scan: replays all durable pending-upload WAL
+    /// entries from `<storage_root>/pending_remote_uploads/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Storage`] if scanning the WAL fails.
+    pub fn recover_pending_uploads(&self) -> Result<usize, FirecrackerRuntimeError> {
+        match self.upload_manager.as_ref() {
+            Some(uploader) => uploader
+                .recover_pending_uploads()
+                .map_err(FirecrackerRuntimeError::Storage),
+            None => Ok(0),
+        }
+    }
+
+    /// Blocks until `(sandbox_id, checkpoint_id)` completes background remote
+    /// object-store upload (no-op when async upload is disabled or local-only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Storage`] if upload fails or times out.
+    pub fn wait_for_checkpoint_durable(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        timeout: Duration,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        match self.upload_manager.as_ref() {
+            Some(uploader) => uploader
+                .wait_for_checkpoint(sandbox_id, checkpoint_id, timeout)
+                .map_err(FirecrackerRuntimeError::Storage),
+            None => Ok(()),
+        }
+    }
+
+    /// Blocks until all queued and in-flight background remote snapshot uploads
+    /// finish (used during graceful shutdown, deploy, and Spot preemption drain).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Storage`] if `timeout` elapses first.
+    pub fn wait_for_pending_uploads(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        match self.upload_manager.as_ref() {
+            Some(uploader) => uploader
+                .wait_for_all_drained(timeout)
+                .map_err(FirecrackerRuntimeError::Storage),
+            None => Ok(()),
+        }
+    }
+
     /// Cold-boots a baseline Firecracker microVM, waits for `guest-agent`
     /// readiness (and optional warm-up command), commits a durable read-only
     /// Golden Snapshot to local CAS and remote object storage, destroys the
@@ -2295,6 +2461,14 @@ impl FirecrackerRuntime {
                 let pause_started = Instant::now();
                 self.pause(&sandbox_id)?;
                 self.snapshot(&sandbox_id, &checkpoint_ref)?;
+                // Golden snapshots are fleet-wide templates: always wait for remote
+                // durability (and background `memory_chunk_index` publication) before
+                // returning the baked profile.
+                self.wait_for_checkpoint_durable(
+                    &request.sandbox_id,
+                    &request.checkpoint_id,
+                    Duration::from_secs(120),
+                )?;
                 let pause_commit_ms = pause_started.elapsed().as_secs_f64() * 1000.0;
                 let manifest = self
                     .storage
@@ -4564,13 +4738,25 @@ impl RuntimeControl for FirecrackerRuntime {
     #[allow(clippy::too_many_lines)]
     fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
         validate_path_component(checkpoint.id.as_str())?;
-        let settings = {
+        let (settings, estimated_upload_bytes) = {
             let record = self
                 .sandboxes
                 .get(id)
                 .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
-            self.resolve_vm_settings(&record.policy)
+            let mem_mib = record
+                .spec
+                .as_ref()
+                .map_or(256_u64, |spec| u64::from(spec.memory_mib));
+            (
+                self.resolve_vm_settings(&record.policy),
+                mem_mib.saturating_mul(1024 * 1024),
+            )
         };
+        if let Some(uploader) = self.upload_manager.as_ref() {
+            uploader
+                .admit_or_wait(estimated_upload_bytes, Duration::from_secs(60))
+                .map_err(FirecrackerRuntimeError::Storage)?;
+        }
         let staging_dir = self.sandbox_dir(id).join("staging");
         fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
         let snapshot_path = staging_dir.join(format!("{}.snapshot.tmp", checkpoint.id));
@@ -4621,35 +4807,76 @@ impl RuntimeControl for FirecrackerRuntime {
             elapsed,
         );
         let commit_started_at = Instant::now();
-        let commit_result = if incremental {
+        let commit_result = if let Some(uploader) = self.upload_manager.as_ref() {
+            let local_res = if incremental {
+                let Some(parent) = parent_checkpoint else {
+                    return Err(FirecrackerRuntimeError::Storage(StorageError::Backend(
+                        "incremental snapshot has no parent checkpoint".into(),
+                    )));
+                };
+                let parent_sandbox = parent.source_sandbox.as_deref().unwrap_or(id.as_str());
+                self.storage.commit_incremental_checkpoint_local(
+                    id.as_str(),
+                    checkpoint.id.as_str(),
+                    parent_sandbox,
+                    parent.id.as_str(),
+                    &base_layer,
+                    &writable_rootfs,
+                    &snapshot_path,
+                    &mem_file_path,
+                )
+            } else {
+                self.storage.commit_checkpoint_local(
+                    id.as_str(),
+                    checkpoint.id.as_str(),
+                    &base_layer,
+                    &writable_rootfs,
+                    &snapshot_path,
+                    &mem_file_path,
+                )
+            };
+            local_res.map(|local_commit| {
+                let pending = if let Some(upload) = local_commit.pending_upload {
+                    uploader.enqueue(upload);
+                    true
+                } else {
+                    false
+                };
+                (local_commit.manifest, pending)
+            })
+        } else if incremental {
             let Some(parent) = parent_checkpoint else {
                 return Err(FirecrackerRuntimeError::Storage(StorageError::Backend(
                     "incremental snapshot has no parent checkpoint".into(),
                 )));
             };
             let parent_sandbox = parent.source_sandbox.as_deref().unwrap_or(id.as_str());
-            self.storage.commit_incremental_checkpoint(
-                id.as_str(),
-                checkpoint.id.as_str(),
-                parent_sandbox,
-                parent.id.as_str(),
-                &base_layer,
-                &writable_rootfs,
-                &snapshot_path,
-                &mem_file_path,
-            )
+            self.storage
+                .commit_incremental_checkpoint(
+                    id.as_str(),
+                    checkpoint.id.as_str(),
+                    parent_sandbox,
+                    parent.id.as_str(),
+                    &base_layer,
+                    &writable_rootfs,
+                    &snapshot_path,
+                    &mem_file_path,
+                )
+                .map(|manifest| (manifest, false))
         } else {
-            self.storage.commit_checkpoint(
-                id.as_str(),
-                checkpoint.id.as_str(),
-                &base_layer,
-                &writable_rootfs,
-                &snapshot_path,
-                &mem_file_path,
-            )
+            self.storage
+                .commit_checkpoint(
+                    id.as_str(),
+                    checkpoint.id.as_str(),
+                    &base_layer,
+                    &writable_rootfs,
+                    &snapshot_path,
+                    &mem_file_path,
+                )
+                .map(|manifest| (manifest, false))
         };
         let snapshot_result = commit_result
-            .map(|manifest| {
+            .map(|(manifest, upload_pending)| {
                 emit_checkpoint_timing(
                     id.as_str(),
                     checkpoint.id.as_str(),
@@ -4673,6 +4900,8 @@ impl RuntimeControl for FirecrackerRuntime {
                         paused_storage_bytes: Some(paused_storage_bytes),
                     },
                 );
+                self.last_checkpoint_upload_pending
+                    .insert(id.clone(), upload_pending);
                 if let Some(record) = self.sandboxes.get_mut(id) {
                     record.last_checkpoint = Some(checkpoint.clone());
                 }

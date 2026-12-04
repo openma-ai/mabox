@@ -4,9 +4,46 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CheckpointRef, ControlError, ControlState, NodeCommandKind, OperationPhase, SandboxStateWire,
-    TemplateStatus, default_pool_id, is_default_pool_id,
+    CheckpointRef, ControlError, ControlState, NodeCommandKind, OperationPhase, PersistedSandbox,
+    SandboxStateWire, TemplateStatus, default_pool_id, is_default_pool_id,
 };
+
+/// Remote durability state of a locally committed checkpoint (ADR-013 PR C).
+///
+/// Defaults to [`Self::Durable`] so legacy persisted records without this field
+/// remain 100% compatible across Memory, SQLite, LSM, and PostgreSQL stores.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CheckpointRemoteState {
+    /// Committed locally in immutable CAS on `owner_node_id` and queued for
+    /// background remote S3/GCS publication. Same-node restore/fork is ready
+    /// immediately; cross-node placement must wait for [`Self::Durable`].
+    Uploading { owner_node_id: String },
+    /// Durably published to remote object storage (or local-only single-node mode)
+    /// and restorable from any compatible node in the pool.
+    #[default]
+    Durable,
+    /// Background remote publication failed after exhausting retries (or the
+    /// owner node was permanently lost before upload finished).
+    Failed { reason: String },
+}
+
+impl CheckpointRemoteState {
+    /// Returns `true` when this checkpoint is durably available across nodes.
+    #[must_use]
+    pub const fn is_durable(&self) -> bool {
+        matches!(self, Self::Durable)
+    }
+
+    /// Returns the owning node ID while remote upload is still in progress.
+    #[must_use]
+    pub fn uploading_owner(&self) -> Option<&str> {
+        match self {
+            Self::Uploading { owner_node_id } => Some(owner_node_id.as_str()),
+            Self::Durable | Self::Failed { .. } => None,
+        }
+    }
+}
 
 /// Lifecycle state of a tracked sandbox checkpoint.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -70,6 +107,13 @@ pub struct CheckpointRecord {
     pub deleted_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "CheckpointRemoteState::is_durable")]
+    pub remote_state: CheckpointRemoteState,
+    /// Timestamp when the worker confirmed remote object-store durability.
+    /// Prevents out-of-order `Uploading` reports from regressing a confirmed
+    /// `Durable` checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_unix_ms: Option<u64>,
 }
 
 /// Checkpoint deletion work dispatched to a worker node on `/v1/node/poll`.
@@ -99,6 +143,55 @@ pub struct CheckpointDeleteEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub at_unix_ms: u64,
+}
+
+/// Worker callback event posted to `POST /v1/checkpoints/durability` when a
+/// locally committed checkpoint starts or finishes background remote upload.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointDurabilityEvent {
+    pub tenant: String,
+    pub source_sandbox: String,
+    pub checkpoint_id: String,
+    pub node_id: String,
+    pub remote_state: CheckpointRemoteState,
+    pub at_unix_ms: u64,
+}
+
+/// Resolves the tracked [`CheckpointRemoteState`] for the checkpoint that
+/// `sandbox` will restore/fork from, when a matching [`CheckpointRecord`] exists.
+#[must_use]
+pub fn resolve_checkpoint_remote_state(
+    state: &ControlState,
+    sandbox: &PersistedSandbox,
+    override_checkpoint_id: Option<&str>,
+) -> Option<(CheckpointRef, CheckpointRemoteState)> {
+    let target = if let Some(req_id) = override_checkpoint_id {
+        if let Some(rec) = state.checkpoints.iter().find(|cp| {
+            cp.tenant == sandbox.tenant
+                && cp.sandbox == sandbox.sandbox
+                && cp.checkpoint_id == req_id
+        }) {
+            return Some((
+                CheckpointRef {
+                    source_sandbox: rec.sandbox.clone(),
+                    checkpoint_id: rec.checkpoint_id.clone(),
+                },
+                rec.remote_state.clone(),
+            ));
+        }
+        sandbox
+            .checkpoint
+            .as_ref()
+            .filter(|cp| cp.checkpoint_id == req_id)
+            .cloned()
+    } else {
+        sandbox.checkpoint.clone()
+    }?;
+
+    let rec = state.checkpoints.iter().find(|cp| {
+        cp.sandbox == target.source_sandbox && cp.checkpoint_id == target.checkpoint_id
+    })?;
+    Some((target, rec.remote_state.clone()))
 }
 
 /// Validates a checkpoint identifier so it is safe for URLs, SQL keys, and

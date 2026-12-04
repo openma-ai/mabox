@@ -33,27 +33,27 @@ use crate::sqlite_store::{
     make_put_exec_result_op, make_put_node_op, make_put_operation_op, make_put_sandbox_op,
 };
 use crate::{
-    ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointRecord, CheckpointRef,
-    CheckpointStatus, ControlError, ControlState, ControlStore, CreateRequest,
-    DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig, DefragExecutionReport, DesiredState,
-    ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord,
-    METERING_STATE_TRANSITION_ACTION, NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand,
-    NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult,
-    NodeHeartbeatMetrics, NodeId, NodeRestartReconcileReport, NodeSpec, NodeTemplateBuildDispatch,
-    NodeVolumeDeleteDispatch, OperationKind, OperationListFilter, OperationListPage,
-    OperationPhase, OperationRef, PREEMPTION_PARKED_ACTION, PersistedExecRequest,
-    PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
-    PersistedSpec, PruneStats, RebalanceAction, RebalanceConfig, RebalanceExecutionReport,
-    STATE_VERSION, SandboxKey, SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord,
-    SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord,
-    TemplateStatus, VolumeAttachment, VolumeRecord, VolumeStatus, VolumeSyncEvent,
-    apply_template_build_event, check_volume_attachment_allowed, command_is_valid_for_state,
-    decode_operation_cursor, decode_sandbox_cursor, encode_operation_cursor, encode_sandbox_cursor,
-    is_default_pool_id, metering_state_transition_details, normalize_pool_id,
-    operation_matches_filter, requested_audit_action, sandbox_matches_filter,
-    transitioned_audit_action, unix_now_ms, validate_api_key_id, validate_api_key_record,
-    validate_checkpoint_id, validate_disk_size_mib, validate_pool_name, validate_template_id,
-    validate_volume_id,
+    ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointRecord,
+    CheckpointRef, CheckpointRemoteState, CheckpointStatus, ControlError, ControlState,
+    ControlStore, CreateRequest, DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig,
+    DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey,
+    LeaseRecord, METERING_STATE_TRANSITION_ACTION, NodeApplyRequest, NodeCheckpointDeleteDispatch,
+    NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
+    NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeRestartReconcileReport, NodeSpec,
+    NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, OperationKind, OperationListFilter,
+    OperationListPage, OperationPhase, OperationRef, PREEMPTION_PARKED_ACTION,
+    PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
+    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceAction,
+    RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxListFilter,
+    SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
+    TemplateBuildEvent, TemplateRecord, TemplateStatus, VolumeAttachment, VolumeRecord,
+    VolumeStatus, VolumeSyncEvent, apply_template_build_event, check_volume_attachment_allowed,
+    command_is_valid_for_state, decode_operation_cursor, decode_sandbox_cursor, default_pool_id,
+    encode_operation_cursor, encode_sandbox_cursor, is_default_pool_id,
+    metering_state_transition_details, normalize_pool_id, operation_matches_filter,
+    requested_audit_action, sandbox_matches_filter, transitioned_audit_action, unix_now_ms,
+    validate_api_key_id, validate_api_key_record, validate_checkpoint_id, validate_disk_size_mib,
+    validate_pool_name, validate_template_id, validate_volume_id,
 };
 
 const IDEM_PENDING: u8 = 0;
@@ -2320,6 +2320,8 @@ impl LsmStore {
             created_unix_ms: report.at_unix_ms,
             deleted_unix_ms: None,
             error: None,
+            remote_state: CheckpointRemoteState::Durable,
+            durable_unix_ms: None,
         });
         let audit_seq = self.inner.alloc_seq();
         let audit_order = self.inner.alloc_order();
@@ -3283,6 +3285,8 @@ impl LsmStore {
                             created_unix_ms: at_unix_ms,
                             deleted_unix_ms: None,
                             error: None,
+                            remote_state: CheckpointRemoteState::Durable,
+                            durable_unix_ms: None,
                         },
                         |prev| prev.as_ref().clone(),
                     );
@@ -6273,6 +6277,131 @@ impl LsmStore {
                 _ => Ok(None),
             }
         }
+    }
+
+    /// Updates (or records) the [`CheckpointRemoteState`] of a checkpoint
+    /// (`Uploading` -> `Durable` or `Failed`), preventing out-of-order
+    /// `Uploading` reports from regressing a confirmed `Durable` checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on persistence failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_checkpoint_durability_event(
+        &self,
+        event: &CheckpointDurabilityEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        let cp_g = self.inner.checkpoints.pin();
+        let resolved_tenant = if event.tenant.is_empty() {
+            let Some((tenant, _, _)) = cp_g.iter().find_map(|(k, _)| {
+                (k.1 == event.source_sandbox && k.2 == event.checkpoint_id).then_some(k)
+            }) else {
+                return Ok(None);
+            };
+            tenant.clone()
+        } else {
+            event.tenant.clone()
+        };
+        let key = (
+            resolved_tenant.clone(),
+            event.source_sandbox.clone(),
+            event.checkpoint_id.clone(),
+        );
+        let fallback_pool = mabox_core::SandboxId::new(event.source_sandbox.clone())
+            .ok()
+            .and_then(|sb_id| SandboxKey::new(&resolved_tenant, sb_id).ok())
+            .and_then(|sb_key| {
+                self.inner
+                    .sandboxes
+                    .pin()
+                    .get(&sb_key)
+                    .map(|sb| sb.item.pool_id().to_owned())
+            })
+            .unwrap_or_else(default_pool_id);
+        let mut regressed = false;
+        let updated = match cp_g.get(&key).cloned() {
+            Some(existing) => {
+                let mut next = existing.as_ref().clone();
+                if next.durable_unix_ms.is_some()
+                    && matches!(event.remote_state, CheckpointRemoteState::Uploading { .. })
+                {
+                    regressed = true;
+                    next
+                } else {
+                    next.remote_state = event.remote_state.clone();
+                    match &event.remote_state {
+                        CheckpointRemoteState::Durable => {
+                            next.durable_unix_ms = Some(event.at_unix_ms);
+                            next.error = None;
+                        }
+                        CheckpointRemoteState::Failed { reason } => {
+                            next.error = Some(reason.clone());
+                        }
+                        CheckpointRemoteState::Uploading { owner_node_id } => {
+                            if next.node_id.is_none() {
+                                next.node_id = Some(owner_node_id.clone());
+                            }
+                        }
+                    }
+                    next
+                }
+            }
+            None => CheckpointRecord {
+                tenant: resolved_tenant,
+                sandbox: event.source_sandbox.clone(),
+                checkpoint_id: event.checkpoint_id.clone(),
+                status: CheckpointStatus::Active,
+                pool: fallback_pool,
+                node_id: Some(event.node_id.clone()),
+                storage_bytes: None,
+                compat_class_id: None,
+                created_unix_ms: event.at_unix_ms,
+                deleted_unix_ms: None,
+                error: match &event.remote_state {
+                    CheckpointRemoteState::Failed { reason } => Some(reason.clone()),
+                    _ => None,
+                },
+                durable_unix_ms: event.remote_state.is_durable().then_some(event.at_unix_ms),
+                remote_state: event.remote_state.clone(),
+            },
+        };
+        if regressed {
+            return Ok(Some(updated));
+        }
+        let mut batch = self.inner.new_batch();
+        batch.put_checkpoint(&updated)?;
+        let maybe_audit = if matches!(event.remote_state, CheckpointRemoteState::Uploading { .. }) {
+            None
+        } else {
+            let audit_seq = self.inner.alloc_seq();
+            let order = self.inner.alloc_order();
+            let action = if event.remote_state.is_durable() {
+                "checkpoint.durable"
+            } else {
+                "checkpoint.upload_failed"
+            };
+            let audit = AuditEvent {
+                event_id: format!("audit-{audit_seq}"),
+                at_unix_ms: event.at_unix_ms,
+                tenant: updated.tenant.clone(),
+                sandbox: event.source_sandbox.clone(),
+                action: action.to_owned(),
+                actor: event.node_id.clone(),
+                operation_id: None,
+                details: json!({
+                    "checkpoint_id": event.checkpoint_id,
+                    "remote_state": event.remote_state,
+                }),
+            };
+            batch.put_audit_event(order, &audit)?;
+            Some((order, audit))
+        };
+        self.inner.commit_batch_with_meta(batch)?;
+        cp_g.insert(key, Arc::new(updated.clone()));
+        if let Some((order, audit)) = maybe_audit {
+            self.inner.cache_audit_event(order, audit);
+        }
+        Ok(Some(updated))
     }
 
     /// Creates a new durable persistent volume in LSM/SQLite.

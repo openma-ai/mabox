@@ -1905,6 +1905,8 @@ impl NormalizedPostgresStore {
             created_unix_ms: report.at_unix_ms,
             deleted_unix_ms: None,
             error: None,
+            remote_state: crate::CheckpointRemoteState::Durable,
+            durable_unix_ms: None,
         };
         let cp_payload = Json(&cp_rec);
         let _ = client
@@ -3399,6 +3401,110 @@ impl NormalizedPostgresStore {
             rec.error.clone_from(&event.error);
             Ok(Some(self.upsert_checkpoint_async(&rec).await?))
         }
+    }
+
+    /// Commits a worker [`crate::CheckpointDurabilityEvent`] onto `mabox_checkpoints`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Store`] on PostgreSQL error.
+    pub async fn apply_checkpoint_durability_event_async(
+        &self,
+        event: &crate::CheckpointDurabilityEvent,
+    ) -> Result<Option<CheckpointRecord>, ControlError> {
+        let existing = if event.tenant.is_empty() {
+            let client = self.get_client().await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT payload FROM mabox_checkpoints \
+                     WHERE sandbox_id = $1 AND checkpoint_id = $2 LIMIT 1",
+                )
+                .await
+                .map_err(backend_err)?;
+            let row = client
+                .query_opt(&stmt, &[&event.source_sandbox, &event.checkpoint_id])
+                .await
+                .map_err(backend_err)?;
+            match row {
+                Some(row) => Some(
+                    row.try_get::<_, Json<CheckpointRecord>>(0)
+                        .map_err(backend_err)?
+                        .0,
+                ),
+                None => return Ok(None),
+            }
+        } else {
+            self.get_checkpoint_async(&event.tenant, &event.source_sandbox, &event.checkpoint_id)
+                .await?
+        };
+        let mut rec = match existing {
+            Some(existing) => existing,
+            None => CheckpointRecord {
+                tenant: event.tenant.clone(),
+                sandbox: event.source_sandbox.clone(),
+                checkpoint_id: event.checkpoint_id.clone(),
+                status: CheckpointStatus::Active,
+                pool: crate::default_pool_id(),
+                node_id: Some(event.node_id.clone()),
+                storage_bytes: None,
+                compat_class_id: None,
+                created_unix_ms: event.at_unix_ms,
+                deleted_unix_ms: None,
+                error: None,
+                remote_state: event.remote_state.clone(),
+                durable_unix_ms: event.remote_state.is_durable().then_some(event.at_unix_ms),
+            },
+        };
+        if rec.durable_unix_ms.is_some()
+            && matches!(
+                event.remote_state,
+                crate::CheckpointRemoteState::Uploading { .. }
+            )
+        {
+            return Ok(Some(rec));
+        }
+        rec.remote_state = event.remote_state.clone();
+        match &event.remote_state {
+            crate::CheckpointRemoteState::Durable => {
+                rec.durable_unix_ms = Some(event.at_unix_ms);
+                rec.error = None;
+            }
+            crate::CheckpointRemoteState::Failed { reason } => {
+                rec.error = Some(reason.clone());
+            }
+            crate::CheckpointRemoteState::Uploading { owner_node_id } => {
+                if rec.node_id.is_none() {
+                    rec.node_id = Some(owner_node_id.clone());
+                }
+            }
+        }
+        let saved = self.upsert_checkpoint_async(&rec).await?;
+        if !matches!(
+            event.remote_state,
+            crate::CheckpointRemoteState::Uploading { .. }
+        ) {
+            let action = if event.remote_state.is_durable() {
+                "checkpoint.durable"
+            } else {
+                "checkpoint.upload_failed"
+            };
+            let details = json!({
+                "checkpoint_id": event.checkpoint_id,
+                "remote_state": event.remote_state,
+            });
+            let _ = self
+                .record_audit_async(
+                    &saved.tenant,
+                    &event.source_sandbox,
+                    action,
+                    &event.node_id,
+                    event.at_unix_ms,
+                    None,
+                    &details,
+                )
+                .await?;
+        }
+        Ok(Some(saved))
     }
 
     /// Creates a new durable persistent volume in `mabox_volumes`.

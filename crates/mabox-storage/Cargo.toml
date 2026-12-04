@@ -26,6 +26,9 @@ sha2 = { version = "0.10", features = ["asm"] }
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["fs"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+fiemap = "0.2.1"
+
 [lints]
 workspace = true
 

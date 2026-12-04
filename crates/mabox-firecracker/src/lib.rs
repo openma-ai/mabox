@@ -1046,6 +1046,15 @@ pub struct VsockOverride {
     pub uds_path: String,
 }
 
+/// Network device override supplied to `PUT /snapshot/load` so restored or
+/// forked microVMs bind to a freshly provisioned host TAP device instead of
+/// colliding with the source snapshot's original TAP interface.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct NetworkOverride {
+    pub iface_id: String,
+    pub host_dev_name: String,
+}
+
 /// Supported Firecracker snapshot memory backend.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum MemoryBackendType {
@@ -1066,6 +1075,8 @@ pub struct SnapshotLoad {
     pub resume_vm: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vsock_override: Option<VsockOverride>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub network_overrides: Vec<NetworkOverride>,
 }
 
 #[derive(Serialize)]
@@ -1543,8 +1554,8 @@ mod tests {
 
     use super::{
         BalloonConfig, BalloonUpdate, Drive, DriveCacheType, DriveIoEngine, FirecrackerError,
-        HugePagesConfig, MachineConfig, MemoryBackend, MemoryBackendType, RateLimiter,
-        SnapshotLoad, VsockOverride, parse_response, render_json_request,
+        HugePagesConfig, MachineConfig, MemoryBackend, MemoryBackendType, NetworkOverride,
+        RateLimiter, SnapshotLoad, VsockOverride, parse_response, render_json_request,
     };
     #[cfg(unix)]
     use super::{BootSource, FirecrackerClient, NetworkInterface, TokenBucket, Vsock};
@@ -1987,6 +1998,7 @@ mod tests {
             vsock_override: Some(VsockOverride {
                 uds_path: "/run/mabox/vm-1.vsock".to_owned(),
             }),
+            network_overrides: Vec::new(),
         };
 
         let encoded = serde_json::to_string(&request).expect("uffd snapshot load should serialize");
@@ -2022,6 +2034,7 @@ mod tests {
             track_dirty_pages: None,
             resume_vm: None,
             vsock_override: None,
+            network_overrides: Vec::new(),
         };
         let minimal_val = serde_json::to_value(&minimal).expect("minimal snapshot load JSON");
         assert_eq!(
@@ -2037,6 +2050,7 @@ mod tests {
         assert!(minimal_val.get("track_dirty_pages").is_none());
         assert!(minimal_val.get("resume_vm").is_none());
         assert!(minimal_val.get("vsock_override").is_none());
+        assert!(minimal_val.get("network_overrides").is_none());
     }
 
     #[cfg(unix)]
@@ -2069,6 +2083,10 @@ mod tests {
             vsock_override: Some(VsockOverride {
                 uds_path: "/run/mabox/sandbox-42.vsock".to_owned(),
             }),
+            network_overrides: vec![NetworkOverride {
+                iface_id: "eth0".to_owned(),
+                host_dev_name: "mbxtap7".to_owned(),
+            }],
         };
 
         let client = FirecrackerClient::new(&socket_path).with_timeout(Duration::from_secs(2));
@@ -2096,7 +2114,13 @@ mod tests {
                 "resume_vm": true,
                 "vsock_override": {
                     "uds_path": "/run/mabox/sandbox-42.vsock"
-                }
+                },
+                "network_overrides": [
+                    {
+                        "iface_id": "eth0",
+                        "host_dev_name": "mbxtap7"
+                    }
+                ]
             })
         );
     }

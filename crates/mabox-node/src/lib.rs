@@ -22,8 +22,8 @@ use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_firecracker::{
     BootSource, CpuTemplate, Drive, DriveCacheType, DriveIoEngine, FirecrackerClient,
     FirecrackerError, FirecrackerSession, HugePagesConfig, MachineConfig, MemoryBackend,
-    MemoryBackendType, NetworkInterface, RateLimiter, SnapshotCreate, SnapshotLoad, SnapshotType,
-    Vsock, VsockOverride,
+    MemoryBackendType, NetworkInterface, NetworkOverride, RateLimiter, SnapshotCreate,
+    SnapshotLoad, SnapshotType, Vsock, VsockOverride,
 };
 use mabox_protocol::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
 use mabox_proxy::{
@@ -4850,6 +4850,12 @@ impl RuntimeControl for FirecrackerRuntime {
         let abs_memory_backend_path =
             absolutize_path(&memory_backend_path).map_err(FirecrackerRuntimeError::Io)?;
         let abs_vsock_path = absolutize_path(&vsock_path).map_err(FirecrackerRuntimeError::Io)?;
+        let network_overrides = tap_attachment.as_ref().map_or_default(|att| {
+            vec![NetworkOverride {
+                iface_id: "eth0".to_owned(),
+                host_dev_name: att.tap_name.clone(),
+            }]
+        });
         let restore_started_at = Instant::now();
         let restore_result = self.wait_for_session(&socket_path).and_then(|mut session| {
             session
@@ -4864,6 +4870,7 @@ impl RuntimeControl for FirecrackerRuntime {
                     vsock_override: Some(VsockOverride {
                         uds_path: abs_vsock_path.display().to_string(),
                     }),
+                    network_overrides,
                 })
                 .map_err(FirecrackerRuntimeError::Api)?;
             session.resume().map_err(FirecrackerRuntimeError::Api)?;
@@ -4923,6 +4930,18 @@ impl RuntimeControl for FirecrackerRuntime {
         // On cold cross-node lazy remote restores, run this asynchronously so
         // `restore_with_policy` returns immediately while parallel background
         // prefetchers and guest-agent warm-up overlap.
+        let tap_rebind_script = tap_attachment
+            .as_ref()
+            .filter(|_| self.config.tap_network.backend != TapBackendKind::DryRun)
+            .map(|att| {
+                format!(
+                    "ip addr flush dev eth0 2>/dev/null || true; \
+                     ip addr add {}/{} dev eth0 && \
+                     ip link set dev eth0 mtu {} up && \
+                     ip route replace default via {} dev eth0",
+                    att.guest_ip, att.prefix_len, att.mtu, att.host_ip
+                )
+            });
         let is_lazy_remote = lazy_memory_view
             .as_ref()
             .is_some_and(MemorySnapshotView::is_lazy_remote);
@@ -4932,9 +4951,35 @@ impl RuntimeControl for FirecrackerRuntime {
                 .name("mabox-sync-clock".to_owned())
                 .spawn(move || {
                     let _ = sync_client.sync_clock(unix_now_ms());
+                    if let Some(script) = tap_rebind_script {
+                        let mut noop = |_: OutputStream, _: &[u8]| {};
+                        let _ = sync_client.exec_streaming(
+                            0,
+                            "/bin/sh".to_owned(),
+                            vec!["-c".to_owned(), script],
+                            None,
+                            BTreeMap::new(),
+                            Some(5_000),
+                            None,
+                            &mut noop,
+                        );
+                    }
                 });
         } else {
             let _ = guest_agent.sync_clock(unix_now_ms());
+            if let Some(script) = tap_rebind_script {
+                let mut noop = |_: OutputStream, _: &[u8]| {};
+                let _ = guest_agent.exec_streaming(
+                    0,
+                    "/bin/sh".to_owned(),
+                    vec!["-c".to_owned(), script],
+                    None,
+                    BTreeMap::new(),
+                    Some(5_000),
+                    None,
+                    &mut noop,
+                );
+            }
         }
         let (balloon_enabled, balloon_mib) = settings.balloon.as_ref().map_or((false, 0), |b| {
             let enabled = b.amount_mib > 0 || b.free_page_reporting == Some(true);

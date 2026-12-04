@@ -6,6 +6,9 @@
  *
  * Environment variables:
  *   MABOX_CONTROL_URL          e.g. https://172.31.0.198:8443
+ *   MABOX_EDGE_URL             Optional zero-DB edge data-plane URL (e.g. http://127.0.0.1:8080)
+ *                              When set, runCommand and filesystem use /_mabox/agent/<id>/* directly
+ *                              over MaboxMux -> vsock with zero PG writes!
  *   MABOX_CONTROL_API_TOKEN    Bearer API token
  *   MABOX_TLS_CA_FILE          CA certificate PEM path
  *   MABOX_TLS_CLIENT_CERT_FILE Client certificate PEM path (mTLS)
@@ -24,6 +27,7 @@ import crypto from 'node:crypto';
 
 export interface MaboxProviderOptions {
   controlUrl?: string;
+  edgeUrl?: string;
   apiToken?: string;
   caFile?: string;
   clientCertFile?: string;
@@ -37,8 +41,10 @@ export interface MaboxProviderOptions {
 
 class MaboxHttpClient {
   private readonly baseUrl: URL;
+  private readonly edgeBaseUrl?: URL;
   private readonly apiToken?: string;
   private readonly agent: http.Agent | https.Agent;
+  private readonly edgeAgent?: http.Agent | https.Agent;
   readonly tenant: string;
   readonly imageRef: string;
   readonly nodeIds: string[];
@@ -52,6 +58,7 @@ class MaboxHttpClient {
       throw new Error('MABOX_CONTROL_URL is required');
     }
     this.baseUrl = new URL(rawUrl);
+    const rawEdgeUrl = (opts.edgeUrl ?? process.env.MABOX_EDGE_URL ?? '').trim().replace(/\/+$/, '');
     this.apiToken = opts.apiToken ?? process.env.MABOX_CONTROL_API_TOKEN;
     this.tenant = opts.tenant ?? process.env.MABOX_TENANT ?? 'computesdk-bench';
     this.imageRef = opts.imageRef ?? process.env.MABOX_IMAGE_REF ?? '/rootfs.ext4';
@@ -66,18 +73,31 @@ class MaboxHttpClient {
     const caFile = opts.caFile ?? process.env.MABOX_TLS_CA_FILE;
     const certFile = opts.clientCertFile ?? process.env.MABOX_TLS_CLIENT_CERT_FILE;
     const keyFile = opts.clientKeyFile ?? process.env.MABOX_TLS_CLIENT_KEY_FILE;
+    const tlsOpts = {
+      keepAlive: true,
+      maxSockets: 64,
+      ca: caFile ? fs.readFileSync(caFile) : undefined,
+      cert: certFile ? fs.readFileSync(certFile) : undefined,
+      key: keyFile ? fs.readFileSync(keyFile) : undefined,
+    };
 
     if (this.baseUrl.protocol === 'https:') {
-      this.agent = new https.Agent({
-        keepAlive: true,
-        maxSockets: 64,
-        ca: caFile ? fs.readFileSync(caFile) : undefined,
-        cert: certFile ? fs.readFileSync(certFile) : undefined,
-        key: keyFile ? fs.readFileSync(keyFile) : undefined,
-      });
+      this.agent = new https.Agent(tlsOpts);
     } else {
       this.agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
     }
+
+    if (rawEdgeUrl) {
+      this.edgeBaseUrl = new URL(rawEdgeUrl);
+      this.edgeAgent =
+        this.edgeBaseUrl.protocol === 'https:'
+          ? new https.Agent(tlsOpts)
+          : new http.Agent({ keepAlive: true, maxSockets: 128 });
+    }
+  }
+
+  get hasEdgeDataPlane(): boolean {
+    return this.edgeBaseUrl !== undefined;
   }
 
   pickNodeId(): string | undefined {
@@ -88,6 +108,24 @@ class MaboxHttpClient {
   }
 
   req<T = any>(method: string, reqPath: string, body?: unknown, timeoutMs = 180_000): Promise<T> {
+    return this.requestOn(this.baseUrl, this.agent, method, reqPath, body, timeoutMs);
+  }
+
+  edgeReq<T = any>(method: string, reqPath: string, body?: unknown, timeoutMs = 180_000): Promise<T> {
+    if (!this.edgeBaseUrl || !this.edgeAgent) {
+      throw new Error('MABOX_EDGE_URL is not configured');
+    }
+    return this.requestOn(this.edgeBaseUrl, this.edgeAgent, method, reqPath, body, timeoutMs);
+  }
+
+  private requestOn<T = any>(
+    targetBase: URL,
+    targetAgent: http.Agent | https.Agent,
+    method: string,
+    reqPath: string,
+    body?: unknown,
+    timeoutMs = 180_000,
+  ): Promise<T> {
     return new Promise((resolve, reject) => {
       const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : undefined;
       const headers: Record<string, string | number> = { Accept: 'application/json' };
@@ -98,16 +136,16 @@ class MaboxHttpClient {
       if (this.apiToken) {
         headers['Authorization'] = `Bearer ${this.apiToken}`;
       }
-      const isHttps = this.baseUrl.protocol === 'https:';
+      const isHttps = targetBase.protocol === 'https:';
       const mod = isHttps ? https : http;
       const request = mod.request(
         {
-          hostname: this.baseUrl.hostname,
-          port: this.baseUrl.port || (isHttps ? 443 : 80),
+          hostname: targetBase.hostname,
+          port: targetBase.port || (isHttps ? 443 : 80),
           path: reqPath,
           method,
           headers,
-          agent: this.agent,
+          agent: targetAgent,
           timeout: timeoutMs,
         },
         (res) => {
@@ -187,6 +225,56 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
     const startMs = Date.now();
     const timeoutMs = opts?.timeout ?? 300_000;
     const deadline = startMs + timeoutMs;
+
+    // Fast path: zero-DB Edge Data Plane (`/_mabox/agent/{sandbox}/exec`)
+    if (client.hasEdgeDataPlane) {
+      while (Date.now() < deadline) {
+        const reqId = execSeq++;
+        try {
+          const r = await client.edgeReq<any>(
+            'POST',
+            `/_mabox/agent/${encodeURIComponent(sbId)}/exec`,
+            {
+              program: '/bin/sh',
+              args: ['-c', fullCommand],
+              timeout_ms: timeoutMs,
+              request_id: reqId,
+            },
+            timeoutMs + 10_000,
+          );
+          if (r.error && String(r.error).length > 0 && Number(r.exit_code ?? -1) === -1) {
+            throw new Error(`edge exec ${sbId} error: ${r.error}`);
+          }
+          const stdout =
+            typeof r.stdout_text === 'string'
+              ? r.stdout_text
+              : Buffer.from(r.stdout ?? []).toString('utf8');
+          const stderr =
+            typeof r.stderr_text === 'string'
+              ? r.stderr_text
+              : Buffer.from(r.stderr ?? []).toString('utf8');
+          return { exitCode: Number(r.exit_code ?? 0), stdout, stderr };
+        } catch (err: any) {
+          const msg = String(err?.message ?? err);
+          const transient =
+            msg.includes('HTTP 502') ||
+            msg.includes('HTTP 503') ||
+            msg.includes('HTTP 504') ||
+            msg.includes('vsock') ||
+            msg.includes('Broken pipe') ||
+            msg.includes('Connection reset') ||
+            msg.includes('ECONNRESET') ||
+            msg.includes('socket hang up');
+          if (transient && Date.now() - startMs < 20_000) {
+            await new Promise((r) => setTimeout(r, 40));
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw new Error(`edge exec ${sbId} timed out after ${timeoutMs}ms`);
+    }
+
     let attempt = 0;
 
     while (Date.now() < deadline) {
@@ -278,6 +366,26 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
 
   const filesystem = {
     async writeFile(filePath: string, content: string): Promise<void> {
+      if (client.hasEdgeDataPlane) {
+        const startMs = Date.now();
+        while (true) {
+          try {
+            await client.edgeReq('POST', `/_mabox/agent/${encodeURIComponent(sbId)}/fs/write`, {
+              path: filePath,
+              content,
+              create_parents: true,
+            });
+            return;
+          } catch (err: any) {
+            const msg = String(err?.message ?? err);
+            if ((msg.includes('HTTP 502') || msg.includes('HTTP 503')) && Date.now() - startMs < 20_000) {
+              await new Promise((r) => setTimeout(r, 40));
+              continue;
+            }
+            throw err;
+          }
+        }
+      }
       const b64 = Buffer.from(content, 'utf8').toString('base64');
       const res = await runCommand(
         `mkdir -p "$(dirname ${JSON.stringify(filePath)})" && printf '%s' '${b64}' | base64 -d > ${JSON.stringify(filePath)}`,
@@ -285,6 +393,14 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
       if (res.exitCode !== 0) throw new Error(`writeFile ${filePath} failed: ${res.stderr}`);
     },
     async readFile(filePath: string): Promise<string> {
+      if (client.hasEdgeDataPlane) {
+        const res = await client.edgeReq<any>(
+          'POST',
+          `/_mabox/agent/${encodeURIComponent(sbId)}/fs/read`,
+          { path: filePath },
+        );
+        return typeof res.text === 'string' ? res.text : Buffer.from(res.data ?? []).toString('utf8');
+      }
       const res = await runCommand(`cat ${JSON.stringify(filePath)}`);
       if (res.exitCode !== 0) throw new Error(`readFile ${filePath} failed: ${res.stderr}`);
       return res.stdout;
@@ -294,6 +410,14 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
       if (res.exitCode !== 0) throw new Error(`mkdir ${dirPath} failed: ${res.stderr}`);
     },
     async exists(targetPath: string): Promise<boolean> {
+      if (client.hasEdgeDataPlane) {
+        const res = await client.edgeReq<any>(
+          'POST',
+          `/_mabox/agent/${encodeURIComponent(sbId)}/fs/stat`,
+          { path: targetPath },
+        );
+        return Boolean(res.exists);
+      }
       const res = await runCommand(`[ -e ${JSON.stringify(targetPath)} ] && echo 1 || echo 0`);
       return res.stdout.trim() === '1';
     },

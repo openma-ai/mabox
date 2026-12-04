@@ -106,6 +106,7 @@ pub use volumes::{
 pub const METERING_STATE_TRANSITION_ACTION: &str = "metering.state_transition";
 pub const METERING_TELEMETRY_ACTION: &str = "metering.telemetry";
 pub const DEFRAG_MIGRATION_PLANNED_ACTION: &str = "defrag.migration.planned";
+pub const PREEMPTION_PARKED_ACTION: &str = "preemption.sandbox.parked";
 
 const STATE_VERSION: u32 = 1;
 
@@ -473,6 +474,14 @@ pub struct SandboxPolicy {
         skip_serializing_if = "is_default_pool_id"
     )]
     pub pool: String,
+    /// Optional ordered spillover worker pools permitted when the primary
+    /// [`Self::pool`] has no healthy headroom (e.g. a fast-boot VM pool
+    /// absorbing `0 -> N` bursts or Spot preemption surges while bare-metal
+    /// hosts provision). Scheduling always prefers [`Self::pool`] first, and
+    /// [`HybridTierPolicy`] smoothly drains spilled sandboxes back once
+    /// [`Self::pool`] becomes healthy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_pools: Vec<String>,
     #[serde(default)]
     pub autopause: AutopausePolicy,
     #[serde(default)]
@@ -634,6 +643,7 @@ impl Default for SandboxPolicy {
         Self {
             profile: None,
             pool: default_pool_id(),
+            fallback_pools: Vec::new(),
             autopause: AutopausePolicy::default(),
             network: NetworkPolicy::default(),
             vaults: Vec::new(),
@@ -774,6 +784,20 @@ fn deterministic_secret_placeholder(env_name: &str, secret_ref: &str) -> String 
 }
 
 impl SandboxPolicy {
+    /// Returns `true` if a node belonging to `node_pool` is permitted to host
+    /// this sandbox — matching either its primary [`Self::pool`] or any
+    /// configured [`Self::fallback_pools`] spillover pool.
+    #[must_use]
+    pub fn allows_pool(&self, node_pool: &str) -> bool {
+        let normalized_target = normalize_pool_id(node_pool);
+        if normalize_pool_id(&self.pool) == normalized_target {
+            return true;
+        }
+        self.fallback_pools
+            .iter()
+            .any(|fallback| normalize_pool_id(fallback) == normalized_target)
+    }
+
     /// Fills any empty [`SecretBinding::placeholder`] fields with deterministic,
     /// non-secret tokens so guests never receive empty placeholders or raw secrets.
     pub fn ensure_secret_placeholders(&mut self) {
@@ -828,6 +852,11 @@ impl SandboxPolicy {
         }
         if !self.pool.trim().is_empty() {
             validate_pool_name(&self.pool)?;
+        }
+        for fallback in &self.fallback_pools {
+            if !fallback.trim().is_empty() {
+                validate_pool_name(fallback)?;
+            }
         }
         if let Some(disk_size_mib) = self.disk_size_mib {
             validate_disk_size_mib(disk_size_mib)?;
@@ -3947,6 +3976,13 @@ impl PersistedSandbox {
     pub fn pool_id(&self) -> &str {
         normalize_pool_id(&self.policy.pool)
     }
+
+    /// Returns `true` when `node_pool` matches this sandbox's primary pool or
+    /// any configured fallback spillover pool.
+    #[must_use]
+    pub fn allows_pool(&self, node_pool: &str) -> bool {
+        self.policy.allows_pool(node_pool)
+    }
 }
 
 impl SandboxRecord {
@@ -3954,6 +3990,13 @@ impl SandboxRecord {
     #[must_use]
     pub fn pool_id(&self) -> &str {
         normalize_pool_id(&self.policy.pool)
+    }
+
+    /// Returns `true` when `node_pool` matches this sandbox's primary pool or
+    /// any configured fallback spillover pool.
+    #[must_use]
+    pub fn allows_pool(&self, node_pool: &str) -> bool {
+        self.policy.allows_pool(node_pool)
     }
 }
 
@@ -4716,7 +4759,12 @@ impl ControlState {
                         <= config.max_heartbeat_age_ms
             })
             .collect();
-        if fresh_nodes.len() < 2 {
+        if fresh_nodes.is_empty() {
+            return Vec::new();
+        }
+        let has_preempting_parkable =
+            config.park_idle_on_preempting && fresh_nodes.iter().any(|node| node.preempting);
+        if fresh_nodes.len() < 2 && !has_preempting_parkable {
             return Vec::new();
         }
 
@@ -4824,21 +4872,43 @@ impl ControlState {
                 })
                 .collect();
 
-            // Idle sandboxes strictly first (is_busy = false < true), then oldest activity first.
-            candidates.sort_by(|left, right| {
-                left.0
-                    .cmp(&right.0)
-                    .then_with(|| {
-                        left.1
-                            .last_activity_unix_ms
-                            .cmp(&right.1.last_activity_unix_ms)
-                    })
-                    .then_with(|| left.1.tenant.cmp(&right.1.tenant))
-                    .then_with(|| left.1.sandbox.cmp(&right.1.sandbox))
-            });
+            // When `park_idle_on_preempting` is enabled on a preempting host:
+            //   1. Actively executing sandboxes (`is_busy = true`) get first claim
+            //      on scarce healthy peer capacity (most recently active first).
+            //   2. Idle sandboxes park directly as `Paused` in remote object storage
+            //      ($0 compute; `mabox-edge-proxy` auto-resumes them on demand).
+            // Otherwise preserve the default smooth idle-first ordering.
+            if reason == RebalanceReason::Preempting && config.park_idle_on_preempting {
+                candidates.sort_by(|left, right| {
+                    right
+                        .0
+                        .cmp(&left.0)
+                        .then_with(|| {
+                            right
+                                .1
+                                .last_activity_unix_ms
+                                .cmp(&left.1.last_activity_unix_ms)
+                        })
+                        .then_with(|| left.1.tenant.cmp(&right.1.tenant))
+                        .then_with(|| left.1.sandbox.cmp(&right.1.sandbox))
+                });
+            } else {
+                // Idle sandboxes strictly first (is_busy = false < true), then oldest activity first.
+                candidates.sort_by(|left, right| {
+                    left.0
+                        .cmp(&right.0)
+                        .then_with(|| {
+                            left.1
+                                .last_activity_unix_ms
+                                .cmp(&right.1.last_activity_unix_ms)
+                        })
+                        .then_with(|| left.1.tenant.cmp(&right.1.tenant))
+                        .then_with(|| left.1.sandbox.cmp(&right.1.sandbox))
+                });
+            }
 
             let mut shed_on_source = 0_usize;
-            for (_, sandbox) in candidates {
+            for (is_busy, sandbox) in candidates {
                 if plans.len() >= config.max_migrations {
                     break;
                 }
@@ -4869,17 +4939,55 @@ impl ControlState {
                 let need_mem = u64::from(sandbox.spec.memory_mib);
                 let req_compat = sandbox.policy.required_compat_class.as_deref();
 
+                // Park idle sandboxes directly in remote object storage during
+                // preemption when `park_idle_on_preempting` is enabled.
+                if reason == RebalanceReason::Preempting
+                    && config.park_idle_on_preempting
+                    && !is_busy
+                {
+                    if let Some(src) = sim_nodes.get_mut(&source_id) {
+                        src.allocated_cpu = src.allocated_cpu.saturating_sub(need_cpu);
+                        src.allocated_memory_mib =
+                            src.allocated_memory_mib.saturating_sub(need_mem);
+                        src.available_cpu = src.capacity_cpu.saturating_sub(src.allocated_cpu);
+                        src.available_memory_mib = src
+                            .capacity_memory_mib
+                            .saturating_sub(src.allocated_memory_mib);
+                        src.active_sandboxes = src.active_sandboxes.saturating_sub(1);
+                    }
+                    shed_on_source += 1;
+                    plans.push(RebalanceMigrationPlan {
+                        migration: DefragMigrationPlan {
+                            tenant: sandbox.tenant.clone(),
+                            sandbox: sandbox.sandbox.clone(),
+                            source_node: source_id.clone(),
+                            target_node: String::new(),
+                            vcpu_count: sandbox.spec.vcpu_count,
+                            memory_mib: sandbox.spec.memory_mib,
+                            current_revision: sandbox.revision,
+                            current_generation: sandbox.runtime_generation,
+                            current_fence_token: sandbox.fence_token,
+                        },
+                        reason,
+                        action: RebalanceAction::ParkInObjectStore,
+                    });
+                    continue;
+                }
+
+                let allow_sponge_rescue =
+                    reason == RebalanceReason::Preempting && config.park_idle_on_preempting;
                 let best_target_id = sim_nodes
                     .values()
                     .filter(|candidate| {
-                        let fits_policy_bound = if config.evacuate_overcommitted {
-                            candidate.allocated_cpu.saturating_add(need_cpu)
-                                <= candidate.physical_cpu
-                                && candidate.allocated_memory_mib.saturating_add(need_mem)
-                                    <= candidate.physical_memory_mib
-                        } else {
-                            true
-                        };
+                        let fits_policy_bound =
+                            if config.evacuate_overcommitted && !allow_sponge_rescue {
+                                candidate.allocated_cpu.saturating_add(need_cpu)
+                                    <= candidate.physical_cpu
+                                    && candidate.allocated_memory_mib.saturating_add(need_mem)
+                                        <= candidate.physical_memory_mib
+                            } else {
+                                true
+                            };
                         candidate.id != source_id
                             && candidate.pool == source_pool
                             && !source_ids.contains(&candidate.id)
@@ -4900,7 +5008,7 @@ impl ControlState {
                             right_headroom_mem,
                             left_headroom_cpu,
                             right_headroom_cpu,
-                        ) = if config.evacuate_overcommitted {
+                        ) = if config.evacuate_overcommitted && !allow_sponge_rescue {
                             (
                                 left.physical_memory_mib
                                     .saturating_sub(left.allocated_memory_mib),
@@ -4963,11 +5071,182 @@ impl ControlState {
                             current_fence_token: sandbox.fence_token,
                         },
                         reason,
+                        action: RebalanceAction::Migrate,
+                    });
+                } else if reason == RebalanceReason::Preempting && config.park_idle_on_preempting {
+                    // No healthy peer has headroom yet (e.g., single-node Spot host or
+                    // saturated pool while replacement nodes boot): park cleanly in
+                    // remote object storage so live state is never lost.
+                    if let Some(src) = sim_nodes.get_mut(&source_id) {
+                        src.allocated_cpu = src.allocated_cpu.saturating_sub(need_cpu);
+                        src.allocated_memory_mib =
+                            src.allocated_memory_mib.saturating_sub(need_mem);
+                        src.available_cpu = src.capacity_cpu.saturating_sub(src.allocated_cpu);
+                        src.available_memory_mib = src
+                            .capacity_memory_mib
+                            .saturating_sub(src.allocated_memory_mib);
+                        src.active_sandboxes = src.active_sandboxes.saturating_sub(1);
+                    }
+                    shed_on_source += 1;
+                    plans.push(RebalanceMigrationPlan {
+                        migration: DefragMigrationPlan {
+                            tenant: sandbox.tenant.clone(),
+                            sandbox: sandbox.sandbox.clone(),
+                            source_node: source_id.clone(),
+                            target_node: String::new(),
+                            vcpu_count: sandbox.spec.vcpu_count,
+                            memory_mib: sandbox.spec.memory_mib,
+                            current_revision: sandbox.revision,
+                            current_generation: sandbox.runtime_generation,
+                            current_fence_token: sandbox.fence_token,
+                        },
+                        reason,
+                        action: RebalanceAction::ParkInObjectStore,
                     });
                 }
             }
         }
 
+        plans
+    }
+
+    /// Plans smooth cross-pool drain-back migrations from a temporary fast-boot
+    /// spillover pool (`source_pool`) back onto healthy nodes in a primary
+    /// bare-metal/high-density pool (`target_pool`) once the primary pool is
+    /// ready with spare headroom.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn plan_cross_pool_drain_back(
+        &self,
+        source_pool: &str,
+        target_pool: &str,
+        config: &RebalanceConfig,
+    ) -> Vec<RebalanceMigrationPlan> {
+        let src_pool = normalize_pool_id(source_pool);
+        let dst_pool = normalize_pool_id(target_pool);
+        if config.max_migrations == 0 || src_pool == dst_pool {
+            return Vec::new();
+        }
+        let fresh_nodes: Vec<NodeCapacityView> = self
+            .node_capacities()
+            .into_iter()
+            .filter(|node| {
+                config.max_heartbeat_age_ms == 0
+                    || config
+                        .now_unix_ms
+                        .saturating_sub(node.last_heartbeat_unix_ms)
+                        <= config.max_heartbeat_age_ms
+            })
+            .collect();
+        let mut sim_targets: BTreeMap<String, NodeCapacityView> = fresh_nodes
+            .iter()
+            .filter(|node| {
+                node.pool == dst_pool
+                    && node.schedulable
+                    && !node.preempting
+                    && (config.max_host_memory_used_pct == 0
+                        || node.host_memory_used_pct < config.max_host_memory_used_pct)
+                    && (config.max_host_cpu_used_pct == 0
+                        || node.host_cpu_used_pct < config.max_host_cpu_used_pct)
+            })
+            .map(|node| (node.id.clone(), node.clone()))
+            .collect();
+        if sim_targets.is_empty() {
+            return Vec::new();
+        }
+        let source_node_ids: HashSet<&str> = fresh_nodes
+            .iter()
+            .filter(|node| node.pool == src_pool && node.active_sandboxes > 0)
+            .map(|node| node.id.as_str())
+            .collect();
+        if source_node_ids.is_empty() {
+            return Vec::new();
+        }
+
+        let busy_sandboxes = self.busy_sandbox_keys();
+        let mut candidates: Vec<&PersistedSandbox> = self
+            .sandboxes
+            .iter()
+            .filter(|sandbox| {
+                sandbox
+                    .assigned_node
+                    .as_deref()
+                    .is_some_and(|node_id| source_node_ids.contains(node_id))
+                    && sandbox.observed == SandboxStateWire::Running
+                    && sandbox.desired == DesiredState::Running
+                    && sandbox.allows_pool(dst_pool)
+                    && !(config.protect_busy_sandboxes
+                        && busy_sandboxes
+                            .contains(&(sandbox.tenant.as_str(), sandbox.sandbox.as_str())))
+            })
+            .collect();
+        candidates.sort_by(|left, right| {
+            left.last_activity_unix_ms
+                .cmp(&right.last_activity_unix_ms)
+                .then_with(|| left.tenant.cmp(&right.tenant))
+                .then_with(|| left.sandbox.cmp(&right.sandbox))
+        });
+
+        let mut plans = Vec::new();
+        for sandbox in candidates {
+            if plans.len() >= config.max_migrations {
+                break;
+            }
+            let Some(source_node) = sandbox.assigned_node.as_deref() else {
+                continue;
+            };
+            let need_cpu = u32::from(sandbox.spec.vcpu_count);
+            let need_mem = u64::from(sandbox.spec.memory_mib);
+            let req_compat = sandbox.policy.required_compat_class.as_deref();
+            let best_target = sim_targets
+                .values()
+                .filter(|candidate| {
+                    candidate.supports_compat(req_compat)
+                        && candidate.available_cpu >= need_cpu
+                        && candidate.available_memory_mib >= need_mem
+                        && (!config.evacuate_overcommitted
+                            || (candidate.allocated_cpu.saturating_add(need_cpu)
+                                <= candidate.physical_cpu
+                                && candidate.allocated_memory_mib.saturating_add(need_mem)
+                                    <= candidate.physical_memory_mib))
+                })
+                .max_by(|left, right| {
+                    right
+                        .host_memory_used_pct
+                        .cmp(&left.host_memory_used_pct)
+                        .then_with(|| left.available_memory_mib.cmp(&right.available_memory_mib))
+                        .then_with(|| left.available_cpu.cmp(&right.available_cpu))
+                        .then_with(|| right.id.cmp(&left.id))
+                })
+                .map(|node| node.id.clone());
+
+            if let Some(target_id) = best_target {
+                if let Some(dst) = sim_targets.get_mut(&target_id) {
+                    dst.allocated_cpu = dst.allocated_cpu.saturating_add(need_cpu);
+                    dst.allocated_memory_mib = dst.allocated_memory_mib.saturating_add(need_mem);
+                    dst.available_cpu = dst.capacity_cpu.saturating_sub(dst.allocated_cpu);
+                    dst.available_memory_mib = dst
+                        .capacity_memory_mib
+                        .saturating_sub(dst.allocated_memory_mib);
+                    dst.active_sandboxes = dst.active_sandboxes.saturating_add(1);
+                }
+                plans.push(RebalanceMigrationPlan {
+                    migration: DefragMigrationPlan {
+                        tenant: sandbox.tenant.clone(),
+                        sandbox: sandbox.sandbox.clone(),
+                        source_node: source_node.to_owned(),
+                        target_node: target_id,
+                        vcpu_count: sandbox.spec.vcpu_count,
+                        memory_mib: sandbox.spec.memory_mib,
+                        current_revision: sandbox.revision,
+                        current_generation: sandbox.runtime_generation,
+                        current_fence_token: sandbox.fence_token,
+                    },
+                    reason: RebalanceReason::Draining,
+                    action: RebalanceAction::Migrate,
+                });
+            }
+        }
         plans
     }
 
@@ -5042,7 +5321,7 @@ impl ControlState {
             {
                 continue;
             }
-            if normalized_pool.is_some_and(|p| sandbox.pool_id() != p) {
+            if normalized_pool.is_some_and(|p| !sandbox.allows_pool(p)) {
                 continue;
             }
             let Some(plan_event) =
@@ -5511,6 +5790,7 @@ const fn default_max_host_cpu_used_pct() -> u8 {
 
 /// Configuration for smooth idle-first overflow evacuation and preemption draining.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct RebalanceConfig {
     /// Host physical memory watermark (`0..=100`, `0` disables pressure-triggered shedding).
     pub max_host_memory_used_pct: u8,
@@ -5534,6 +5814,15 @@ pub struct RebalanceConfig {
     /// only evacuate nodes on real host physical RAM/CPU pressure or Spot preemption.
     #[serde(default = "default_true")]
     pub evacuate_overcommitted: bool,
+    /// When `true` and a Spot host is preempting:
+    /// - Actively executing sandboxes claim scarce healthy peer capacity first
+    ///   (including sponge headroom under host memory guardrails) for immediate
+    ///   live rescheduling.
+    /// - Idle / LLM-waiting sandboxes (and any sandbox with no peer headroom yet)
+    ///   park cleanly as `Paused` in remote object storage (`$0` compute;
+    ///   `mabox-edge-proxy` transparently auto-resumes them on next request).
+    #[serde(default)]
+    pub park_idle_on_preempting: bool,
 }
 
 impl Default for RebalanceConfig {
@@ -5547,8 +5836,21 @@ impl Default for RebalanceConfig {
             protect_busy_sandboxes: true,
             allow_busy_on_preempting: true,
             evacuate_overcommitted: true,
+            park_idle_on_preempting: false,
         }
     }
+}
+
+/// Evacuation action chosen for a planned rebalance entry.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebalanceAction {
+    /// Checkpoint on `source_node` and automatically restore onto `target_node`.
+    #[default]
+    Migrate,
+    /// Checkpoint and park as `Paused` in remote object storage (`$0` compute;
+    /// no automatic restore — woken transparently on demand via `mabox-edge-proxy`).
+    ParkInObjectStore,
 }
 
 /// One planned fenced migration of a running sandbox from an underutilized source
@@ -5572,6 +5874,8 @@ pub struct RebalanceMigrationPlan {
     #[serde(flatten)]
     pub migration: DefragMigrationPlan,
     pub reason: RebalanceReason,
+    #[serde(default)]
+    pub action: RebalanceAction,
 }
 
 /// Summary returned by one defragmentation planning/execution step.
@@ -5588,6 +5892,8 @@ pub struct DefragExecutionReport {
 pub struct RebalanceExecutionReport {
     pub planned: Vec<RebalanceMigrationPlan>,
     pub paused_operations: Vec<String>,
+    #[serde(default)]
+    pub parked_operations: Vec<String>,
     pub restored_operations: Vec<String>,
     pub overcommitted_nodes: Vec<String>,
     pub preempting_nodes: Vec<String>,
@@ -7056,7 +7362,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 })
                 .ok_or_else(|| ControlError::NotFound(key.clone()))?;
             let sandbox_pool = state.sandboxes[sandbox_index].pool_id();
-            if target_pool != sandbox_pool {
+            if !state.sandboxes[sandbox_index].allows_pool(&target_pool) {
                 return Err(ControlError::InvalidNodeState(format!(
                     "cross-pool assignment rejected: sandbox {} requires pool {sandbox_pool}, node {} belongs to pool {target_pool}",
                     key.sandbox, node.0
@@ -7229,7 +7535,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 })
                 .ok_or_else(|| ControlError::NotFound(key.clone()))?;
             let sandbox_pool = state.sandboxes[sandbox_index].pool_id();
-            if target_pool != sandbox_pool {
+            if !state.sandboxes[sandbox_index].allows_pool(&target_pool) {
                 return Err(ControlError::InvalidNodeState(format!(
                     "cross-pool restore rejected: sandbox {} requires pool {sandbox_pool}, node {} belongs to pool {target_pool}",
                     key.sandbox, node.0
@@ -8923,6 +9229,7 @@ impl<S: ControlStore> ControlPlane<S> {
     ) -> Result<RebalanceExecutionReport, ControlError> {
         let mut restored_operations = Vec::new();
         let mut paused_operations = Vec::new();
+        let mut parked_operations = Vec::new();
         let audit_at = if config.now_unix_ms > 0 {
             config.now_unix_ms
         } else {
@@ -8979,20 +9286,30 @@ impl<S: ControlStore> ControlPlane<S> {
                     "rebalance-pause-{}-g{}-r{}",
                     plan.sandbox, plan.current_generation, plan.current_revision
                 ))?;
-                let checkpoint_id = format!(
-                    "rebalance-{}-g{}-{}",
-                    entry.reason.as_str(),
-                    plan.current_generation,
-                    plan.target_node
-                );
+                let checkpoint_id = match entry.action {
+                    RebalanceAction::Migrate => format!(
+                        "rebalance-{}-g{}-{}",
+                        entry.reason.as_str(),
+                        plan.current_generation,
+                        plan.target_node
+                    ),
+                    RebalanceAction::ParkInObjectStore => format!(
+                        "preempt-park-g{}-r{}",
+                        plan.current_generation, plan.current_revision
+                    ),
+                };
                 match self.pause(&key, plan.current_revision, idem, checkpoint_id.clone()) {
                     Ok(op) => {
                         let op_id = op.operation_id.clone();
                         if !op.replayed {
+                            let audit_action = match entry.action {
+                                RebalanceAction::Migrate => DEFRAG_MIGRATION_PLANNED_ACTION,
+                                RebalanceAction::ParkInObjectStore => PREEMPTION_PARKED_ACTION,
+                            };
                             self.record_audit(
                                 plan.tenant.clone(),
                                 plan.sandbox.clone(),
-                                DEFRAG_MIGRATION_PLANNED_ACTION,
+                                audit_action,
                                 "control-plane",
                                 audit_at,
                                 Some(op_id.clone()),
@@ -9003,10 +9320,14 @@ impl<S: ControlStore> ControlPlane<S> {
                                     "fence_token": plan.current_fence_token,
                                     "checkpoint_id": checkpoint_id,
                                     "reason": entry.reason.as_str(),
+                                    "action": entry.action,
                                 }),
                             )?;
                         }
-                        paused_operations.push(op_id);
+                        match entry.action {
+                            RebalanceAction::Migrate => paused_operations.push(op_id),
+                            RebalanceAction::ParkInObjectStore => parked_operations.push(op_id),
+                        }
                     }
                     Err(
                         ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_),
@@ -9045,6 +9366,7 @@ impl<S: ControlStore> ControlPlane<S> {
         Ok(RebalanceExecutionReport {
             planned,
             paused_operations,
+            parked_operations,
             restored_operations,
             overcommitted_nodes,
             preempting_nodes,
@@ -12976,5 +13298,328 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn preemption_active_first_migrates_busy_and_parks_idle_in_object_store() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let spot_node = NodeId::new("spot-1").expect("spot node");
+        let peer_node = NodeId::new("peer-2").expect("peer node");
+
+        // `spot-1` runs 3 sandboxes (2 vCPU / 2 GiB each); `peer-2` has headroom for ONLY 1.
+        plane
+            .heartbeat_with_metrics(
+                spot_node.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 8_192,
+                    physical_cpu: 8,
+                    physical_memory_mib: 8_192,
+                    host_memory_used_pct: 60,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb spot");
+        plane
+            .heartbeat_with_metrics(
+                peer_node.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 2,
+                    capacity_memory_mib: 2_048,
+                    physical_cpu: 2,
+                    physical_memory_mib: 2_048,
+                    host_memory_used_pct: 30,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb peer");
+
+        let make_running = |plane: &mut ControlPlane<MemoryStore>, name: &str, ts: u64| {
+            let key = SandboxKey::new("t-preempt", SandboxId::new(name).unwrap()).unwrap();
+            let created = plane
+                .create(CreateRequest {
+                    key: key.clone(),
+                    spec: SandboxSpec {
+                        image_ref: "/rootfs.ext4".to_owned(),
+                        vcpu_count: 2,
+                        memory_mib: 2_048,
+                        hard_ttl: Some(Duration::from_secs(3600)),
+                        lease_ttl: Some(Duration::from_secs(600)),
+                        renewal_window: Duration::from_secs(60),
+                    },
+                    idempotency_key: IdempotencyKey::new(format!("c-{name}")).unwrap(),
+                    now_unix_ms: ts,
+                })
+                .expect("create");
+            let cmd = plane
+                .assign_node(
+                    &key,
+                    &spot_node,
+                    created.sandbox.revision,
+                    IdempotencyKey::new(format!("a-{name}")).unwrap(),
+                )
+                .expect("assign");
+            plane
+                .apply_node_event_at(
+                    &key,
+                    NodeEvent {
+                        operation_id: cmd.operation_id,
+                        sandbox: name.to_owned(),
+                        observed: SandboxStateWire::Running,
+                        generation: cmd.generation,
+                        fence_token: cmd.fence_token,
+                        checkpoint: None,
+                        error: None,
+                    },
+                    ts + 10,
+                )
+                .expect("running");
+            key
+        };
+
+        let _idle1 = make_running(&mut plane, "sb-idle-1", 1_100);
+        let _idle2 = make_running(&mut plane, "sb-idle-2", 1_200);
+        let active_key = make_running(&mut plane, "sb-active", 1_300);
+
+        // Give `sb-active` an in-flight Exec so the control plane marks it busy/active.
+        let active_rev = plane
+            .state()
+            .unwrap()
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-active")
+            .unwrap()
+            .revision;
+        plane
+            .exec(
+                &active_key,
+                active_rev,
+                IdempotencyKey::new("exec-active").unwrap(),
+                ExecRequest {
+                    request_id: 1,
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "sleep 30".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(30_000),
+                },
+            )
+            .expect("queue exec");
+
+        // Spot preemption hits `spot-1`.
+        plane
+            .heartbeat_with_metrics(
+                spot_node.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 0,
+                    capacity_memory_mib: 0,
+                    physical_cpu: 8,
+                    physical_memory_mib: 8_192,
+                    host_memory_used_pct: 60,
+                    preempting: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                2_000,
+            )
+            .expect("hb spot preempting");
+
+        let cfg = RebalanceConfig {
+            now_unix_ms: 2_100,
+            park_idle_on_preempting: true,
+            ..RebalanceConfig::default()
+        };
+        let step1 = plane
+            .execute_rebalance_step(&cfg, false)
+            .expect("execute active-first preemption step");
+        assert_eq!(step1.planned.len(), 3);
+        // Active sandbox MUST claim the sole healthy peer slot first (`Migrate`)!
+        assert_eq!(step1.planned[0].migration.sandbox, "sb-active");
+        assert_eq!(step1.planned[0].action, RebalanceAction::Migrate);
+        assert_eq!(step1.planned[0].migration.target_node, "peer-2");
+        assert_eq!(step1.paused_operations.len(), 1);
+        // Both idle sandboxes MUST park in object storage (`$0` compute, no peer wasted).
+        assert_eq!(step1.planned[1].action, RebalanceAction::ParkInObjectStore);
+        assert_eq!(step1.planned[2].action, RebalanceAction::ParkInObjectStore);
+        assert_eq!(step1.planned[1].migration.target_node, "");
+        assert_eq!(step1.parked_operations.len(), 2);
+
+        // Complete all 3 pause commands on `spot-1` (simulating parallel preemption drain).
+        let dispatches = plane
+            .pending_node_commands(&spot_node)
+            .expect("poll spot-1");
+        assert_eq!(dispatches.len(), 3);
+        for d in dispatches {
+            let cp = match d.request.command.kind {
+                NodeCommandKind::Snapshot { checkpoint_id } => checkpoint_id,
+                other => panic!("expected Snapshot pause command, got {other:?}"),
+            };
+            let sb_key = SandboxKey::new(
+                d.tenant.clone(),
+                SandboxId::new(d.request.command.sandbox.clone()).unwrap(),
+            )
+            .unwrap();
+            plane
+                .apply_node_event_at(
+                    &sb_key,
+                    NodeEvent {
+                        operation_id: d.request.command.operation_id,
+                        sandbox: d.request.command.sandbox.clone(),
+                        observed: SandboxStateWire::Paused,
+                        generation: d.request.command.generation,
+                        fence_token: d.request.command.fence_token,
+                        checkpoint: Some(CheckpointRef {
+                            source_sandbox: d.request.command.sandbox,
+                            checkpoint_id: cp,
+                        }),
+                        error: None,
+                    },
+                    2_500,
+                )
+                .expect("paused");
+        }
+
+        // Next rebalance step MUST auto-restore ONLY `sb-active` onto `peer-2`,
+        // leaving `sb-idle-1` and `sb-idle-2` parked as `Paused` in object storage!
+        let step2 = plane
+            .execute_rebalance_step(
+                &RebalanceConfig {
+                    now_unix_ms: 2_600,
+                    park_idle_on_preempting: true,
+                    ..RebalanceConfig::default()
+                },
+                false,
+            )
+            .expect("execute step 2");
+        assert_eq!(step2.restored_operations.len(), 1);
+        let peer_cmds = plane
+            .pending_node_commands(&peer_node)
+            .expect("poll peer-2");
+        assert_eq!(peer_cmds.len(), 1);
+        assert_eq!(peer_cmds[0].request.command.sandbox, "sb-active");
+
+        let final_state = plane.state().expect("final state");
+        for idle_name in ["sb-idle-1", "sb-idle-2"] {
+            let sb = final_state
+                .sandboxes
+                .iter()
+                .find(|s| s.sandbox == idle_name)
+                .expect("idle sandbox");
+            assert_eq!(sb.observed, SandboxStateWire::Paused);
+            assert_eq!(sb.desired, DesiredState::Paused);
+            assert!(
+                sb.checkpoint.is_some(),
+                "parked idle sandbox must retain durable object-store checkpoint"
+            );
+        }
+    }
+
+    #[test]
+    fn preemption_single_node_parks_all_sandboxes_in_object_store_when_no_peer_exists() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let sole = NodeId::new("spot-sole").expect("sole node");
+        plane
+            .heartbeat_with_metrics(
+                sole.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 4_096,
+                    physical_cpu: 4,
+                    physical_memory_mib: 4_096,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb");
+        let key = SandboxKey::new("t1", SandboxId::new("sb-solo").unwrap()).unwrap();
+        let created = plane
+            .create(CreateRequest {
+                key: key.clone(),
+                spec: SandboxSpec {
+                    image_ref: "/rootfs.ext4".to_owned(),
+                    vcpu_count: 2,
+                    memory_mib: 2_048,
+                    hard_ttl: Some(Duration::from_secs(3600)),
+                    lease_ttl: Some(Duration::from_secs(600)),
+                    renewal_window: Duration::from_secs(60),
+                },
+                idempotency_key: IdempotencyKey::new("c-solo").unwrap(),
+                now_unix_ms: 1_100,
+            })
+            .expect("create");
+        let cmd = plane
+            .assign_node(
+                &key,
+                &sole,
+                created.sandbox.revision,
+                IdempotencyKey::new("a-solo").unwrap(),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event_at(
+                &key,
+                NodeEvent {
+                    operation_id: cmd.operation_id,
+                    sandbox: "sb-solo".to_owned(),
+                    observed: SandboxStateWire::Running,
+                    generation: cmd.generation,
+                    fence_token: cmd.fence_token,
+                    checkpoint: None,
+                    error: None,
+                },
+                1_200,
+            )
+            .expect("running");
+        let solo_rev = plane
+            .state()
+            .unwrap()
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-solo")
+            .unwrap()
+            .revision;
+        plane
+            .exec(
+                &key,
+                solo_rev,
+                IdempotencyKey::new("exec-solo").unwrap(),
+                ExecRequest {
+                    request_id: 1,
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "echo live".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(10_000),
+                },
+            )
+            .expect("exec");
+
+        // Mark sole node preempting with ZERO peers in the cluster.
+        plane
+            .heartbeat_with_metrics(
+                sole,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 0,
+                    capacity_memory_mib: 0,
+                    physical_cpu: 4,
+                    physical_memory_mib: 4_096,
+                    preempting: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                2_000,
+            )
+            .expect("hb preempt");
+
+        let parked_plans = plane.state().unwrap().plan_rebalance(&RebalanceConfig {
+            now_unix_ms: 2_100,
+            park_idle_on_preempting: true,
+            ..RebalanceConfig::default()
+        });
+        assert_eq!(parked_plans.len(), 1);
+        assert_eq!(parked_plans[0].migration.sandbox, "sb-solo");
+        assert_eq!(parked_plans[0].reason, RebalanceReason::Preempting);
+        assert_eq!(parked_plans[0].action, RebalanceAction::ParkInObjectStore);
     }
 }

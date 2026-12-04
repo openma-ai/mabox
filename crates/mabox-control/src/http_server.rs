@@ -868,6 +868,8 @@ struct RebalanceRequest {
     allow_busy_on_preempting: Option<bool>,
     #[serde(default)]
     evacuate_overcommitted: Option<bool>,
+    #[serde(default)]
+    park_idle_on_preempting: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -5593,7 +5595,9 @@ impl ControlServer {
     ) -> Result<RebalanceExecutionReport, ControlError> {
         let report = self.repo.execute_rebalance_step(config, dry_run).await?;
         if !dry_run
-            && (!report.paused_operations.is_empty() || !report.restored_operations.is_empty())
+            && (!report.paused_operations.is_empty()
+                || !report.restored_operations.is_empty()
+                || !report.parked_operations.is_empty())
             && let Ok(state) = self.repo.load_state().await
         {
             notify_rebalance_nodes(&self.runtime, &report, &state);
@@ -6044,6 +6048,9 @@ fn parse_rebalance_request(body: &[u8]) -> Result<(RebalanceConfig, bool), Strin
         evacuate_overcommitted: req
             .evacuate_overcommitted
             .unwrap_or(defaults.evacuate_overcommitted),
+        park_idle_on_preempting: req
+            .park_idle_on_preempting
+            .unwrap_or(defaults.park_idle_on_preempting),
     };
     Ok((cfg, req.dry_run))
 }
@@ -6283,10 +6290,11 @@ fn resolve_auto_node(
     };
     let preferred_artifacts =
         crate::sandbox_preferred_artifacts(sandbox, override_checkpoint_id, Some(profiles));
+    let now_ms = unix_now_ms();
     if let Some(node) = state.select_node_for_spec_with_affinity_in_pool_and_compat(
         u32::from(sandbox.spec.vcpu_count),
         u64::from(sandbox.spec.memory_mib),
-        unix_now_ms(),
+        now_ms,
         60_000,
         strategy,
         Some(sandbox.pool_id()),
@@ -6294,6 +6302,24 @@ fn resolve_auto_node(
         sandbox.policy.required_compat_class.as_deref(),
     ) {
         return NodeId::new(node.id).map(Some).map_err(error_response);
+    }
+    for fallback_pool in &sandbox.policy.fallback_pools {
+        let fb = crate::normalize_pool_id(fallback_pool);
+        if fb == sandbox.pool_id() {
+            continue;
+        }
+        if let Some(node) = state.select_node_for_spec_with_affinity_in_pool_and_compat(
+            u32::from(sandbox.spec.vcpu_count),
+            u64::from(sandbox.spec.memory_mib),
+            now_ms,
+            60_000,
+            strategy,
+            Some(fb),
+            &preferred_artifacts,
+            sandbox.policy.required_compat_class.as_deref(),
+        ) {
+            return NodeId::new(node.id).map(Some).map_err(error_response);
+        }
     }
     if state
         .idempotency
@@ -6423,7 +6449,9 @@ fn notify_rebalance_nodes(
 ) {
     for plan in &report.planned {
         runtime.notify_node(&plan.migration.source_node);
-        runtime.notify_node(&plan.migration.target_node);
+        if !plan.migration.target_node.is_empty() {
+            runtime.notify_node(&plan.migration.target_node);
+        }
     }
     notify_restored_ops(runtime, &report.restored_operations, state);
 }
@@ -6777,7 +6805,8 @@ async fn dispatch_repository_async(
                     Ok(report) => {
                         if !dry_run
                             && (!report.paused_operations.is_empty()
-                                || !report.restored_operations.is_empty())
+                                || !report.restored_operations.is_empty()
+                                || !report.parked_operations.is_empty())
                             && let Ok(state) = repo.load_state().await
                         {
                             notify_rebalance_nodes(runtime, &report, &state);
@@ -6924,7 +6953,8 @@ async fn dispatch_repository_async(
                 Ok(report) => {
                     if !req.dry_run
                         && (!report.paused_operations.is_empty()
-                            || !report.restored_operations.is_empty())
+                            || !report.restored_operations.is_empty()
+                            || !report.parked_operations.is_empty())
                         && let Ok(state) = repo.load_state().await
                     {
                         notify_rebalance_nodes(runtime, &report, &state);

@@ -327,8 +327,16 @@ pub struct AutoscalerDecision {
     #[serde(default)]
     pub scale_up_roles: Vec<ScaleUpRole>,
     pub scale_down_nodes: Vec<String>,
+    /// Trigger smooth rebalance evacuation (`/v1/nodes/rebalance`) whenever
+    /// any node is overcommitted, pressured, preempting, or draining back from
+    /// a hybrid fast-boot spillover tier.
     #[serde(default)]
     pub trigger_rebalance: bool,
+    /// Optional cross-pool rebalance destination when draining a temporary
+    /// fast-boot spillover pool back onto its primary bare-metal/high-density
+    /// pool via [`HybridTierPolicy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebalance_target_pool: Option<String>,
     pub trigger_defrag: bool,
     /// Active target release identifier when scaling up for a progressive rollout (ADR-012).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -962,6 +970,7 @@ impl AutoscalerState {
             scale_up_roles,
             scale_down_nodes,
             trigger_rebalance,
+            rebalance_target_pool: None,
             trigger_defrag,
             target_release_id,
             reason,
@@ -3128,6 +3137,54 @@ impl CloudWorkerDriver for StaticPoolDriver {
     }
 }
 
+const fn default_one_usize() -> usize {
+    1
+}
+
+const fn default_hybrid_max_spillover_nodes() -> usize {
+    4
+}
+
+/// Cloud-agnostic hybrid fast-boot spillover binding between a slower primary
+/// pool (e.g., high-core bare-metal hosts taking 3–5 minutes to physically
+/// boot) and a fast-boot VM spillover pool (15–30 s ready) backed by any
+/// [`CloudWorkerDriver`] (`GceWorkerDriver`, `HttpWorkerDriver`, etc.).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HybridTierPolicy {
+    /// Primary high-density / bare-metal pool (e.g., `"baremetal-au"`).
+    pub primary_pool: String,
+    /// Fast-boot VM spillover pool (e.g., `"fastboot-au"`).
+    pub spillover_pool: String,
+    /// Minimum unserved sandboxes on `primary_pool` (pending or on preempting
+    /// nodes without healthy primary headroom) required to trigger fast-boot
+    /// spillover (default `1`).
+    #[serde(default = "default_one_usize")]
+    pub min_trigger_sandboxes: usize,
+    /// Maximum concurrent spillover instances launched while primary hosts
+    /// provision or recover from preemption (default `4`).
+    #[serde(default = "default_hybrid_max_spillover_nodes")]
+    pub max_spillover_nodes: usize,
+    /// Whether to trigger cross-pool drain-back from `spillover_pool` onto
+    /// `primary_pool` once primary nodes are healthy with spare headroom.
+    #[serde(default = "default_true")]
+    pub drain_back_to_primary: bool,
+}
+
+impl HybridTierPolicy {
+    /// Creates a hybrid tier binding with standard defaults (`min_trigger_sandboxes = 1`,
+    /// `max_spillover_nodes = 4`, `drain_back_to_primary = true`).
+    #[must_use]
+    pub fn new(primary_pool: impl Into<String>, spillover_pool: impl Into<String>) -> Self {
+        Self {
+            primary_pool: crate::normalize_pool_id(&primary_pool.into()).to_owned(),
+            spillover_pool: crate::normalize_pool_id(&spillover_pool.into()).to_owned(),
+            min_trigger_sandboxes: 1,
+            max_spillover_nodes: 4,
+            drain_back_to_primary: true,
+        }
+    }
+}
+
 /// Entry registered inside [`MultiPoolAutoscaler`] for one co-located cloud/region pool.
 pub struct PoolAutoscalerEntry {
     pub policy: AutoscalerPolicy,
@@ -3136,10 +3193,12 @@ pub struct PoolAutoscalerEntry {
 }
 
 /// Multi-cloud / multi-pool autoscaler coordinator routing each worker pool
-/// (`gcp-us-central1`, `hetzner-eu`, etc.) to its own policy and [`CloudWorkerDriver`].
+/// (`gcp-us-central1`, `hetzner-eu`, etc.) to its own policy and [`CloudWorkerDriver`],
+/// with optional cloud-agnostic [`HybridTierPolicy`] fast-boot spillover bindings.
 #[derive(Default)]
 pub struct MultiPoolAutoscaler {
     pools: BTreeMap<String, PoolAutoscalerEntry>,
+    hybrid_tiers: Vec<HybridTierPolicy>,
 }
 
 impl MultiPoolAutoscaler {
@@ -3168,6 +3227,18 @@ impl MultiPoolAutoscaler {
         );
     }
 
+    /// Registers a cloud-agnostic hybrid fast-boot spillover binding between a
+    /// primary (e.g., bare-metal) pool and a fast-boot VM spillover pool.
+    pub fn register_hybrid_tier(&mut self, mut tier: HybridTierPolicy) {
+        let primary = crate::normalize_pool_id(&tier.primary_pool).to_owned();
+        let spillover = crate::normalize_pool_id(&tier.spillover_pool).to_owned();
+        tier.primary_pool = primary;
+        tier.spillover_pool = spillover;
+        if tier.primary_pool != tier.spillover_pool {
+            self.hybrid_tiers.push(tier);
+        }
+    }
+
     /// Evaluates one registered pool against `control_state`.
     ///
     /// # Errors
@@ -3190,7 +3261,8 @@ impl MultiPoolAutoscaler {
             .reconcile(&entry.policy, control_state, &instances, now_unix_ms))
     }
 
-    /// Evaluates every registered pool independently and returns per-pool decisions.
+    /// Evaluates every registered pool and applies any registered
+    /// [`HybridTierPolicy`] fast-boot spillover and bare-metal drain-back rules.
     ///
     /// # Errors
     ///
@@ -3201,15 +3273,223 @@ impl MultiPoolAutoscaler {
         now_unix_ms: u64,
     ) -> Result<BTreeMap<String, AutoscalerDecision>, String> {
         let mut out = BTreeMap::new();
+        let mut pool_instances: BTreeMap<String, Vec<CloudWorkerInstance>> = BTreeMap::new();
         for (pool_id, entry) in &mut self.pools {
             let instances = entry.driver.list_instances()?;
             let decision =
                 entry
                     .state
                     .reconcile(&entry.policy, control_state, &instances, now_unix_ms);
+            pool_instances.insert(pool_id.clone(), instances);
             out.insert(pool_id.clone(), decision);
         }
+        self.apply_hybrid_tiers(control_state, &pool_instances, now_unix_ms, &mut out);
         Ok(out)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply_hybrid_tiers(
+        &self,
+        control_state: &ControlState,
+        pool_instances: &BTreeMap<String, Vec<CloudWorkerInstance>>,
+        now_unix_ms: u64,
+        decisions: &mut BTreeMap<String, AutoscalerDecision>,
+    ) {
+        let capacities = control_state.node_capacities();
+        for tier in &self.hybrid_tiers {
+            let (Some(primary_entry), Some(spillover_entry)) = (
+                self.pools.get(&tier.primary_pool),
+                self.pools.get(&tier.spillover_pool),
+            ) else {
+                continue;
+            };
+            let primary_insts = pool_instances
+                .get(&tier.primary_pool)
+                .map_or(&[][..], Vec::as_slice);
+            let spillover_insts = pool_instances
+                .get(&tier.spillover_pool)
+                .map_or(&[][..], Vec::as_slice);
+
+            let primary_inst_names: std::collections::HashSet<&str> =
+                primary_insts.iter().map(|i| i.name.as_str()).collect();
+            let spillover_inst_names: std::collections::HashSet<&str> =
+                spillover_insts.iter().map(|i| i.name.as_str()).collect();
+
+            let mut primary_healthy_spare_cpu = 0_u64;
+            let mut primary_healthy_spare_mem = 0_u64;
+            let mut primary_healthy_nodes = 0_usize;
+            let mut primary_preempting_nodes: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            let mut primary_live_node_names: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            for node in &capacities {
+                if node.pool != tier.primary_pool || !primary_inst_names.contains(node.id.as_str())
+                {
+                    continue;
+                }
+                primary_live_node_names.insert(node.id.as_str());
+                if node.preempting {
+                    primary_preempting_nodes.insert(node.id.as_str());
+                } else if node.schedulable
+                    && (primary_entry.policy.max_host_memory_used_pct == 0
+                        || node.host_memory_used_pct
+                            < primary_entry.policy.max_host_memory_used_pct)
+                    && (primary_entry.policy.max_host_cpu_used_pct == 0
+                        || node.host_cpu_used_pct < primary_entry.policy.max_host_cpu_used_pct)
+                {
+                    primary_healthy_nodes += 1;
+                    primary_healthy_spare_cpu =
+                        primary_healthy_spare_cpu.saturating_add(u64::from(node.available_cpu));
+                    primary_healthy_spare_mem =
+                        primary_healthy_spare_mem.saturating_add(node.available_memory_mib);
+                }
+            }
+
+            let primary_booting = primary_insts
+                .iter()
+                .filter(|inst| !primary_live_node_names.contains(inst.name.as_str()))
+                .count()
+                .saturating_add(
+                    decisions
+                        .get(&tier.primary_pool)
+                        .map_or(0, |d| d.scale_up_count),
+                );
+
+            // Tally primary-pool demand (pending + running on preempting primary
+            // nodes) that currently healthy live primary nodes cannot serve.
+            let mut remaining_primary_cpu = primary_healthy_spare_cpu;
+            let mut remaining_primary_mem = primary_healthy_spare_mem;
+            let mut unserved_sandboxes = 0_usize;
+            let mut unserved_cpu = 0_u64;
+            let mut unserved_mem = 0_u64;
+            for sandbox in &control_state.sandboxes {
+                let is_pending_for_primary = sandbox.observed == crate::SandboxStateWire::Creating
+                    && sandbox.desired == crate::DesiredState::Running
+                    && sandbox.assigned_node.is_none()
+                    && sandbox.pool_id() == tier.primary_pool;
+                let is_on_preempting_primary = sandbox.observed == crate::SandboxStateWire::Running
+                    && sandbox.desired == crate::DesiredState::Running
+                    && sandbox
+                        .assigned_node
+                        .as_deref()
+                        .is_some_and(|node_id| primary_preempting_nodes.contains(node_id));
+                if !is_pending_for_primary && !is_on_preempting_primary {
+                    continue;
+                }
+                let need_cpu = u64::from(sandbox.spec.vcpu_count);
+                let need_mem = u64::from(sandbox.spec.memory_mib);
+                if remaining_primary_cpu >= need_cpu && remaining_primary_mem >= need_mem {
+                    remaining_primary_cpu -= need_cpu;
+                    remaining_primary_mem -= need_mem;
+                } else {
+                    unserved_sandboxes += 1;
+                    unserved_cpu = unserved_cpu.saturating_add(need_cpu);
+                    unserved_mem = unserved_mem.saturating_add(need_mem);
+                }
+            }
+
+            let Some(spill_decision) = decisions.get_mut(&tier.spillover_pool) else {
+                continue;
+            };
+
+            if unserved_sandboxes >= tier.min_trigger_sandboxes.max(1) {
+                let mut spill_live_names: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
+                let mut spill_spare_cpu = 0_u64;
+                let mut spill_spare_mem = 0_u64;
+                for node in &capacities {
+                    if node.pool != tier.spillover_pool
+                        || !spillover_inst_names.contains(node.id.as_str())
+                    {
+                        continue;
+                    }
+                    spill_live_names.insert(node.id.as_str());
+                    if node.schedulable && !node.preempting {
+                        spill_spare_cpu =
+                            spill_spare_cpu.saturating_add(u64::from(node.available_cpu));
+                        spill_spare_mem = spill_spare_mem.saturating_add(node.available_memory_mib);
+                    }
+                }
+                let spill_booting = spillover_insts
+                    .iter()
+                    .filter(|inst| !spill_live_names.contains(inst.name.as_str()))
+                    .count();
+                let inflight_spill = spill_booting.saturating_add(spill_decision.scale_up_count);
+                let unit_cpu = u64::from(spillover_entry.policy.node_vcpu.max(1));
+                let unit_mem = spillover_entry.policy.node_memory_mib.max(1);
+                let total_spill_spare_cpu = spill_spare_cpu.saturating_add(
+                    u64::try_from(inflight_spill)
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(unit_cpu),
+                );
+                let total_spill_spare_mem = spill_spare_mem.saturating_add(
+                    u64::try_from(inflight_spill)
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(unit_mem),
+                );
+                let deficit_cpu = unserved_cpu.saturating_sub(total_spill_spare_cpu);
+                let deficit_mem = unserved_mem.saturating_sub(total_spill_spare_mem);
+
+                let current_plus_planned = spillover_insts
+                    .len()
+                    .saturating_add(spill_decision.scale_up_count);
+                let ceiling = tier
+                    .max_spillover_nodes
+                    .min(spillover_entry.policy.max_nodes);
+                let extra_nodes = if deficit_cpu > 0 || deficit_mem > 0 {
+                    let by_cpu = usize::try_from(deficit_cpu.div_ceil(unit_cpu)).unwrap_or(1);
+                    let by_mem = usize::try_from(deficit_mem.div_ceil(unit_mem)).unwrap_or(1);
+                    by_cpu
+                        .max(by_mem)
+                        .min(ceiling.saturating_sub(current_plus_planned))
+                } else {
+                    0
+                };
+
+                if extra_nodes > 0 {
+                    spill_decision.scale_up_count =
+                        spill_decision.scale_up_count.saturating_add(extra_nodes);
+                    spill_decision
+                        .scale_up_roles
+                        .extend(std::iter::repeat_n(ScaleUpRole::Burst, extra_nodes));
+                    spill_decision.reason = format!(
+                        "hybrid spillover: scale_up={} fast-boot VM(s) for primary pool '{}' (unserved={}, primary_booting={}, primary_preempting={})",
+                        spill_decision.scale_up_count,
+                        tier.primary_pool,
+                        unserved_sandboxes,
+                        primary_booting,
+                        primary_preempting_nodes.len(),
+                    );
+                }
+                // Never scale down fast-boot capacity while primary is still booting/preempting.
+                spill_decision.scale_down_nodes.clear();
+            } else if tier.drain_back_to_primary && primary_healthy_nodes > 0 {
+                let drain_cfg = RebalanceConfig {
+                    max_host_memory_used_pct: primary_entry.policy.max_host_memory_used_pct,
+                    max_host_cpu_used_pct: primary_entry.policy.max_host_cpu_used_pct,
+                    max_heartbeat_age_ms: 0,
+                    now_unix_ms,
+                    evacuate_overcommitted: primary_entry.policy.should_evacuate_overcommitted(),
+                    ..RebalanceConfig::default()
+                };
+                if !control_state
+                    .plan_cross_pool_drain_back(
+                        &tier.spillover_pool,
+                        &tier.primary_pool,
+                        &drain_cfg,
+                    )
+                    .is_empty()
+                {
+                    spill_decision.trigger_rebalance = true;
+                    spill_decision.rebalance_target_pool = Some(tier.primary_pool.clone());
+                    spill_decision.scale_down_nodes.clear();
+                    spill_decision.reason = format!(
+                        "hybrid drain-back: primary pool '{}' healthy with headroom; rebalance spillover sandboxes back to primary",
+                        tier.primary_pool
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -4341,5 +4621,302 @@ mod tests {
         let d2 = scaler.reconcile(&policy, &state2, &inst2, 2_700);
         assert_eq!(d2.scale_up_count, 0);
         assert_eq!(d2.scale_down_nodes, vec!["worker-seed-v1".to_owned()]);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn hybrid_tier_fast_boot_spillover_and_bare_metal_drain_back() {
+        use std::sync::{Arc, Mutex};
+
+        struct MutablePoolDriver {
+            instances: Arc<Mutex<Vec<CloudWorkerInstance>>>,
+        }
+
+        impl CloudWorkerDriver for MutablePoolDriver {
+            fn list_instances(&self) -> Result<Vec<CloudWorkerInstance>, String> {
+                Ok(self.instances.lock().expect("lock instances").clone())
+            }
+
+            fn create_instance(&self, name: &str) -> Result<CloudWorkerInstance, String> {
+                Ok(make_instance(name, 0))
+            }
+
+            fn delete_instance(&self, _name: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let bm_instances = Arc::new(Mutex::new(Vec::<CloudWorkerInstance>::new()));
+        let fb_instances = Arc::new(Mutex::new(Vec::<CloudWorkerInstance>::new()));
+
+        let mut scaler = MultiPoolAutoscaler::new();
+        scaler.register_pool(
+            "baremetal-au",
+            AutoscalerPolicy {
+                min_nodes: 0,
+                max_nodes: 4,
+                node_vcpu: 96,
+                node_memory_mib: 768 * 1024,
+                idle_cooldown_ms: 300_000,
+                ..AutoscalerPolicy::default()
+            },
+            Box::new(MutablePoolDriver {
+                instances: Arc::clone(&bm_instances),
+            }),
+        );
+        scaler.register_pool(
+            "fastboot-au",
+            AutoscalerPolicy {
+                min_nodes: 0,
+                max_nodes: 8,
+                node_vcpu: 8,
+                node_memory_mib: 16_384,
+                idle_cooldown_ms: 60_000,
+                ..AutoscalerPolicy::default()
+            },
+            Box::new(MutablePoolDriver {
+                instances: Arc::clone(&fb_instances),
+            }),
+        );
+        scaler.register_hybrid_tier(HybridTierPolicy::new("baremetal-au", "fastboot-au"));
+
+        // Phase 1 (0 -> N cold burst): 4 x (2 vCPU, 4 GiB) sandboxes target baremetal-au.
+        // Both baremetal-au (1 slow bare-metal host) AND fastboot-au (1 fast-boot VM spillover)
+        // must scale up immediately!
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        for idx in 0..4 {
+            let req = CreateRequest {
+                key: test_key("t1", &format!("sb-{idx}")),
+                spec: test_spec(2, 4_096),
+                idempotency_key: IdempotencyKey::new(format!("c-hb-{idx}")).expect("idem"),
+                now_unix_ms: 1_000 + idx,
+            };
+            let policy = crate::SandboxPolicy {
+                pool: "baremetal-au".to_owned(),
+                fallback_pools: vec!["fastboot-au".to_owned()],
+                ..crate::SandboxPolicy::default()
+            };
+            plane.create_with_policy(req, policy).expect("create");
+        }
+        let s1 = plane.state().expect("state 1");
+        let d1 = scaler.reconcile_all(&s1, 2_000).expect("reconcile 1");
+        assert_eq!(d1["baremetal-au"].scale_up_count, 1);
+        assert_eq!(
+            d1["fastboot-au"].scale_up_count, 1,
+            "fast-boot spillover pool must immediately absorb 0->N burst while bare-metal boots"
+        );
+        assert!(d1["fastboot-au"].reason.contains("hybrid spillover"));
+
+        // Phase 2 (20 s later): fast-boot VM is live & running 2 sandboxes while bare-metal
+        // is still booting (present in driver list, no heartbeat yet). Fast-boot MUST NOT scale down!
+        bm_instances
+            .lock()
+            .unwrap()
+            .push(make_instance("bm-metal-1", 2_000));
+        fb_instances
+            .lock()
+            .unwrap()
+            .push(make_instance("fb-vm-1", 2_000));
+        let fb_node = NodeId::new("fb-vm-1").expect("fb node");
+        plane
+            .heartbeat_with_metrics(
+                fb_node.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    pool: "fastboot-au".to_owned(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                22_000,
+            )
+            .expect("hb fb");
+        // Verify fail-closed isolation still rejects unpermitted third pools.
+        let forbidden_node = NodeId::new("eu-other-1").expect("other node");
+        plane
+            .heartbeat_with_metrics(
+                forbidden_node.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    pool: "other-eu".to_owned(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                22_000,
+            )
+            .expect("hb other");
+        let sb0_key = test_key("t1", "sb-0");
+        let sb0_rev = plane
+            .state()
+            .unwrap()
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-0")
+            .unwrap()
+            .revision;
+        assert!(
+            plane
+                .assign_node(
+                    &sb0_key,
+                    &forbidden_node,
+                    sb0_rev,
+                    IdempotencyKey::new("a-forbidden-0").unwrap(),
+                )
+                .is_err(),
+            "cross-pool assignment to an unlisted pool must still fail closed"
+        );
+        for idx in 0..2 {
+            let key = test_key("t1", &format!("sb-{idx}"));
+            let rev = plane
+                .state()
+                .unwrap()
+                .sandboxes
+                .iter()
+                .find(|s| s.sandbox == format!("sb-{idx}"))
+                .unwrap()
+                .revision;
+            let cmd = plane
+                .assign_node(
+                    &key,
+                    &fb_node,
+                    rev,
+                    IdempotencyKey::new(format!("a-fb-{idx}")).unwrap(),
+                )
+                .expect("assign fb");
+            plane
+                .apply_node_event_at(
+                    &key,
+                    NodeEvent {
+                        operation_id: cmd.operation_id,
+                        sandbox: format!("sb-{idx}"),
+                        observed: crate::SandboxStateWire::Running,
+                        generation: cmd.generation,
+                        fence_token: cmd.fence_token,
+                        checkpoint: None,
+                        error: None,
+                    },
+                    22_500,
+                )
+                .expect("running on fb");
+        }
+        let s2 = plane.state().expect("state 2");
+        let d2 = scaler.reconcile_all(&s2, 23_000).expect("reconcile 2");
+        assert_eq!(d2["fastboot-au"].scale_down_nodes, Vec::<String>::new());
+        assert_eq!(d2["fastboot-au"].rebalance_target_pool, None);
+
+        // Phase 3 (4 min later): bare-metal host joins healthy with 96 vCPU headroom
+        // while fast-boot VM continues heartbeating! Remaining pending sandboxes fit
+        // on baremetal-au, AND fastboot-au MUST trigger hybrid drain-back onto `baremetal-au`.
+        plane
+            .heartbeat_with_metrics(
+                fb_node,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    pool: "fastboot-au".to_owned(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                240_000,
+            )
+            .expect("hb fb fresh");
+        let bm_node = NodeId::new("bm-metal-1").expect("bm node");
+        plane
+            .heartbeat_with_metrics(
+                bm_node.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 96,
+                    capacity_memory_mib: 768 * 1024,
+                    physical_cpu: 96,
+                    physical_memory_mib: 768 * 1024,
+                    host_memory_used_pct: 5,
+                    pool: "baremetal-au".to_owned(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                240_000,
+            )
+            .expect("hb bm");
+        let s3 = plane.state().expect("state 3");
+        let d3 = scaler.reconcile_all(&s3, 241_000).expect("reconcile 3");
+        assert!(d3["fastboot-au"].trigger_rebalance);
+        assert_eq!(
+            d3["fastboot-au"].rebalance_target_pool.as_deref(),
+            Some("baremetal-au")
+        );
+        let drain_back = s3.plan_cross_pool_drain_back(
+            "fastboot-au",
+            "baremetal-au",
+            &RebalanceConfig {
+                now_unix_ms: 241_000,
+                ..RebalanceConfig::default()
+            },
+        );
+        assert_eq!(drain_back.len(), 2);
+        assert!(
+            drain_back
+                .iter()
+                .all(|p| p.migration.target_node == "bm-metal-1")
+        );
+
+        // Phase 4 (Spot preemption surge on baremetal-au): move sb-2 onto bm-metal-1,
+        // mark bm-metal-1 preempting -> fastboot-au MUST absorb spillover immediately!
+        let key2 = test_key("t1", "sb-2");
+        let rev2 = s3
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-2")
+            .unwrap()
+            .revision;
+        let cmd2 = plane
+            .assign_node(
+                &key2,
+                &bm_node,
+                rev2,
+                IdempotencyKey::new("a-bm-2").unwrap(),
+            )
+            .expect("assign bm");
+        plane
+            .apply_node_event_at(
+                &key2,
+                NodeEvent {
+                    operation_id: cmd2.operation_id,
+                    sandbox: "sb-2".to_owned(),
+                    observed: crate::SandboxStateWire::Running,
+                    generation: cmd2.generation,
+                    fence_token: cmd2.fence_token,
+                    checkpoint: None,
+                    error: None,
+                },
+                242_000,
+            )
+            .expect("running on bm");
+        plane
+            .heartbeat_with_metrics(
+                bm_node,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 0,
+                    capacity_memory_mib: 0,
+                    physical_cpu: 96,
+                    physical_memory_mib: 768 * 1024,
+                    pool: "baremetal-au".to_owned(),
+                    preempting: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                250_000,
+            )
+            .expect("hb bm preempting");
+        // Empty fastboot-au so it must scale up fresh emergency capacity for the preempting surge.
+        fb_instances.lock().unwrap().clear();
+        let s4 = plane.state().expect("state 4");
+        let d4 = scaler.reconcile_all(&s4, 251_000).expect("reconcile 4");
+        assert!(d4["baremetal-au"].scale_up_count >= 1);
+        assert!(
+            d4["fastboot-au"].scale_up_count >= 1,
+            "fast-boot pool must spin up emergency capacity when primary bare-metal node preempts"
+        );
     }
 }

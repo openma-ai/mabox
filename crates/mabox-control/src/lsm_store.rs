@@ -41,18 +41,19 @@ use crate::{
     NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest, NodeExecResult,
     NodeHeartbeatMetrics, NodeId, NodeRestartReconcileReport, NodeSpec, NodeTemplateBuildDispatch,
     NodeVolumeDeleteDispatch, OperationKind, OperationListFilter, OperationListPage,
-    OperationPhase, OperationRef, PersistedExecRequest, PersistedExecResult, PersistedIdempotency,
-    PersistedNode, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats,
-    RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxListFilter,
-    SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
-    TemplateBuildEvent, TemplateRecord, TemplateStatus, VolumeAttachment, VolumeRecord,
-    VolumeStatus, VolumeSyncEvent, apply_template_build_event, check_volume_attachment_allowed,
-    command_is_valid_for_state, decode_operation_cursor, decode_sandbox_cursor,
-    encode_operation_cursor, encode_sandbox_cursor, is_default_pool_id,
-    metering_state_transition_details, normalize_pool_id, operation_matches_filter,
-    requested_audit_action, sandbox_matches_filter, transitioned_audit_action, unix_now_ms,
-    validate_api_key_id, validate_api_key_record, validate_checkpoint_id, validate_disk_size_mib,
-    validate_pool_name, validate_template_id, validate_volume_id,
+    OperationPhase, OperationRef, PREEMPTION_PARKED_ACTION, PersistedExecRequest,
+    PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
+    PersistedSpec, PruneStats, RebalanceAction, RebalanceConfig, RebalanceExecutionReport,
+    STATE_VERSION, SandboxKey, SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord,
+    SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord,
+    TemplateStatus, VolumeAttachment, VolumeRecord, VolumeStatus, VolumeSyncEvent,
+    apply_template_build_event, check_volume_attachment_allowed, command_is_valid_for_state,
+    decode_operation_cursor, decode_sandbox_cursor, encode_operation_cursor, encode_sandbox_cursor,
+    is_default_pool_id, metering_state_transition_details, normalize_pool_id,
+    operation_matches_filter, requested_audit_action, sandbox_matches_filter,
+    transitioned_audit_action, unix_now_ms, validate_api_key_id, validate_api_key_record,
+    validate_checkpoint_id, validate_disk_size_mib, validate_pool_name, validate_template_id,
+    validate_volume_id,
 };
 
 const IDEM_PENDING: u8 = 0;
@@ -2676,7 +2677,7 @@ impl LsmStore {
             let compute = sb_g.compute(key.clone(), |entry| match entry {
                 None => Operation::Abort(ControlError::NotFound(key.clone())),
                 Some((_, current)) => {
-                    if current.item.pool_id() != target_pool {
+                    if !current.item.allows_pool(&target_pool) {
                         return Operation::Abort(ControlError::InvalidNodeState(format!(
                             "cross-pool assignment rejected: sandbox {} requires pool {}, node {} belongs to pool {target_pool}",
                             key.sandbox,
@@ -4623,6 +4624,7 @@ impl LsmStore {
     ) -> Result<RebalanceExecutionReport, ControlError> {
         let mut restored_operations = Vec::new();
         let mut paused_operations = Vec::new();
+        let mut parked_operations = Vec::new();
         let audit_at = if config.now_unix_ms > 0 {
             config.now_unix_ms
         } else {
@@ -4679,12 +4681,18 @@ impl LsmStore {
                     "rebalance-pause-{}-g{}-r{}",
                     plan.sandbox, plan.current_generation, plan.current_revision
                 ))?;
-                let checkpoint_id = format!(
-                    "rebalance-{}-g{}-{}",
-                    entry.reason.as_str(),
-                    plan.current_generation,
-                    plan.target_node
-                );
+                let checkpoint_id = match entry.action {
+                    RebalanceAction::Migrate => format!(
+                        "rebalance-{}-g{}-{}",
+                        entry.reason.as_str(),
+                        plan.current_generation,
+                        plan.target_node
+                    ),
+                    RebalanceAction::ParkInObjectStore => format!(
+                        "preempt-park-g{}-r{}",
+                        plan.current_generation, plan.current_revision
+                    ),
+                };
                 match self.request_node_command(
                     &key,
                     plan.current_revision,
@@ -4698,10 +4706,14 @@ impl LsmStore {
                     Ok(op) => {
                         let op_id = op.operation_id.clone();
                         if !op.replayed {
+                            let audit_action = match entry.action {
+                                RebalanceAction::Migrate => DEFRAG_MIGRATION_PLANNED_ACTION,
+                                RebalanceAction::ParkInObjectStore => PREEMPTION_PARKED_ACTION,
+                            };
                             self.record_audit(
                                 &plan.tenant,
                                 &plan.sandbox,
-                                DEFRAG_MIGRATION_PLANNED_ACTION,
+                                audit_action,
                                 "control-plane",
                                 audit_at,
                                 Some(op_id.as_str()),
@@ -4712,10 +4724,14 @@ impl LsmStore {
                                     "fence_token": plan.current_fence_token,
                                     "checkpoint_id": checkpoint_id,
                                     "reason": entry.reason.as_str(),
+                                    "action": entry.action,
                                 }),
                             )?;
                         }
-                        paused_operations.push(op_id);
+                        match entry.action {
+                            RebalanceAction::Migrate => paused_operations.push(op_id),
+                            RebalanceAction::ParkInObjectStore => parked_operations.push(op_id),
+                        }
                     }
                     Err(
                         ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_),
@@ -4754,6 +4770,7 @@ impl LsmStore {
         Ok(RebalanceExecutionReport {
             planned,
             paused_operations,
+            parked_operations,
             restored_operations,
             overcommitted_nodes,
             preempting_nodes,

@@ -23,8 +23,9 @@ use flate2::read::GzDecoder;
 use mabox_node::RuntimeBackendKind;
 #[cfg(unix)]
 use mabox_protocol::{
-    GUEST_INGRESS_VSOCK_PORT, GUEST_PTY_VSOCK_PORT, PtyFrame, PtyOpenRequest, read_pty_frame_opt,
-    write_pty_frame,
+    GUEST_INGRESS_VSOCK_PORT, GUEST_PIPE_VSOCK_PORT, GUEST_PTY_VSOCK_PORT, PipeFrame,
+    PipeOpenRequest, PtyFrame, PtyOpenRequest, read_pipe_frame_opt, read_pty_frame_opt,
+    write_pipe_frame, write_pty_frame,
 };
 use sha2::{Digest, Sha256};
 use tar::Archive;
@@ -476,6 +477,163 @@ pub async fn attach_vsock_pty(
     _cwd: Option<String>,
 ) -> Result<ExitCode, String> {
     Err("VSOCK PTY attach requires a Unix host (macOS or Linux)".to_owned())
+}
+
+/// Bridges clean 3-pipe `stdin`/`stdout`/`stderr` + signals directly to a
+/// guest process inside a running microVM over Virtio-VSOCK port [`GUEST_PIPE_VSOCK_PORT`].
+///
+/// Unlike [`attach_vsock_pty`], this allocates no PTY, keeps `stdout` and `stderr`
+/// strictly separated, preserves exact binary/UTF-8 bytes (no `\n` -> `\r\n`), and
+/// closes guest stdin on host EOF without killing the child — ideal for JSON-RPC / ACP agents.
+///
+/// # Errors
+///
+/// Returns an error if the VSOCK connection fails or the guest reports a spawn error.
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+pub async fn attach_vsock_pipe(
+    vsock_socket: &Path,
+    program: &str,
+    args: &[String],
+    cwd: Option<String>,
+    env_map: BTreeMap<String, String>,
+) -> Result<ExitCode, String> {
+    let mut stream = connect_vsock_sync(vsock_socket, GUEST_PIPE_VSOCK_PORT)?;
+    let open = PipeOpenRequest {
+        program: program.to_owned(),
+        args: args.to_vec(),
+        cwd,
+        env: env_map,
+    };
+    let open_json = serde_json::to_string(&open).map_err(|e| format!("encode pipe open: {e}"))?;
+    stream
+        .write_all(open_json.as_bytes())
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("send pipe open failed: {e}"))?;
+
+    let writer_stream = stream
+        .try_clone()
+        .map_err(|e| format!("clone vsock pipe stream failed: {e}"))?;
+    let vsock_writer = Arc::new(Mutex::new(writer_stream));
+    let (done_tx, mut done_rx) = watch::channel(false);
+
+    // Forward SIGTERM / SIGINT to the guest process group cleanly.
+    let sig_writer = Arc::clone(&vsock_writer);
+    let signal_task = tokio::spawn(async move {
+        let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        else {
+            return;
+        };
+        let Ok(mut sigint) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                _ = done_rx.changed() => break,
+                res = sigterm.recv() => {
+                    if res.is_none() {
+                        break;
+                    }
+                    if let Ok(mut w) = sig_writer.lock() {
+                        let _ = write_pipe_frame(&mut *w, &PipeFrame::Signal(15));
+                    }
+                }
+                res = sigint.recv() => {
+                    if res.is_none() {
+                        break;
+                    }
+                    if let Ok(mut w) = sig_writer.lock() {
+                        let _ = write_pipe_frame(&mut *w, &PipeFrame::Signal(2));
+                    }
+                }
+            }
+        }
+    });
+
+    // Forward host stdin bytes to guest process stdin.
+    let stdin_writer = Arc::clone(&vsock_writer);
+    let _stdin_thread = std::thread::spawn(move || {
+        let mut stdin = io::stdin();
+        let mut buf = [0_u8; 16_384];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    if let Ok(mut w) = stdin_writer.lock() {
+                        let _ = write_pipe_frame(&mut *w, &PipeFrame::Eof);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    let Ok(mut w) = stdin_writer.lock() else {
+                        break;
+                    };
+                    if write_pipe_frame(&mut *w, &PipeFrame::Stdin(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Read guest stdout/stderr frames and write them to host stdout/stderr until Exit/EOF.
+    let exit_result = tokio::task::spawn_blocking(move || -> Result<i32, String> {
+        let mut reader = io::BufReader::new(stream);
+        let mut stdout = io::stdout();
+        let mut stderr = io::stderr();
+        let mut final_code = 0_i32;
+        while let Some(frame) =
+            read_pipe_frame_opt(&mut reader).map_err(|e| format!("pipe stream read error: {e}"))?
+        {
+            match frame {
+                PipeFrame::Stdout(bytes) => {
+                    stdout
+                        .write_all(&bytes)
+                        .and_then(|()| stdout.flush())
+                        .map_err(|e| format!("stdout write error: {e}"))?;
+                }
+                PipeFrame::Stderr(bytes) => {
+                    stderr
+                        .write_all(&bytes)
+                        .and_then(|()| stderr.flush())
+                        .map_err(|e| format!("stderr write error: {e}"))?;
+                }
+                PipeFrame::Exit(code) => {
+                    final_code = code;
+                    break;
+                }
+                PipeFrame::Error(msg) => {
+                    return Err(format!("guest pipe error: {msg}"));
+                }
+                PipeFrame::Stdin(_) | PipeFrame::Eof | PipeFrame::Signal(_) => {}
+            }
+        }
+        Ok(final_code)
+    })
+    .await
+    .map_err(|e| format!("pipe reader task failed: {e}"))?;
+
+    let _ = done_tx.send(true);
+    let _ = signal_task.await;
+
+    let code = exit_result?;
+    let clamped = u8::try_from(code.clamp(0, 255)).unwrap_or(1);
+    Ok(ExitCode::from(clamped))
+}
+
+#[cfg(not(unix))]
+pub async fn attach_vsock_pipe(
+    _vsock_socket: &Path,
+    _program: &str,
+    _args: &[String],
+    _cwd: Option<String>,
+    _env_map: std::collections::BTreeMap<String, String>,
+) -> Result<ExitCode, String> {
+    Err("VSOCK pipe attach requires a Unix host (macOS or Linux)".to_owned())
 }
 
 #[cfg(unix)]

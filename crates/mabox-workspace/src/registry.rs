@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::client::WorkspaceMountSpec;
+
 use crate::WorkspaceError;
 use crate::config::repo_id;
 
@@ -173,6 +175,8 @@ pub struct WorktreeRecord {
     pub stage_dir: Option<PathBuf>,
     #[serde(default)]
     pub hide_paths: Vec<String>,
+    #[serde(default)]
+    pub extra_mounts: Vec<WorkspaceMountSpec>,
     #[serde(default)]
     pub allow_hosts: Vec<String>,
     #[serde(default)]

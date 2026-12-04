@@ -3312,6 +3312,7 @@ impl FirecrackerRuntime {
         !policy.secrets.is_empty()
             || !policy.network.allowed_hosts.is_empty()
             || !policy.network.blocked_hosts.is_empty()
+            || policy.network.allow_private_ips
     }
 
     fn resolve_secret_ref(&self, secret_ref: &str) -> Result<String, FirecrackerRuntimeError> {

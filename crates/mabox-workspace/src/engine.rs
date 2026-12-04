@@ -95,6 +95,8 @@ pub struct ForkOptions {
     pub from_worktree: Option<String>,
     pub template: Option<String>,
     pub allow_hosts: Vec<String>,
+    pub allow_private_ips: Option<bool>,
+    pub extra_mounts: Vec<WorkspaceMountSpec>,
     pub secrets: BTreeMap<String, SecretSpec>,
     pub extra_hide: Vec<String>,
     pub include_default_hides: bool,
@@ -117,6 +119,8 @@ impl ForkOptions {
             from_worktree: None,
             template: None,
             allow_hosts: Vec::new(),
+            allow_private_ips: None,
+            extra_mounts: Vec::new(),
             secrets: BTreeMap::new(),
             extra_hide: Vec::new(),
             include_default_hides: true,
@@ -485,8 +489,15 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     pending_checkout_commit: parent.pending_checkout_commit.clone(),
                     stage_dir: Some(child_stage),
                     hide_paths: effective_hide,
+                    extra_mounts: if opts.extra_mounts.is_empty() {
+                        parent.extra_mounts.clone()
+                    } else {
+                        opts.extra_mounts.clone()
+                    },
                     allow_hosts,
-                    allow_private_ips: config.network.allow_private_ips,
+                    allow_private_ips: opts
+                        .allow_private_ips
+                        .unwrap_or(parent.allow_private_ips || config.network.allow_private_ips),
                     steps: parent.steps.clone(),
                     last_checkpoint_id: None,
                     last_activity_unix_ms: now,
@@ -559,8 +570,15 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     pending_checkout_commit: None,
                     stage_dir: None,
                     hide_paths: effective_hide,
+                    extra_mounts: if opts.extra_mounts.is_empty() {
+                        parent.extra_mounts.clone()
+                    } else {
+                        opts.extra_mounts.clone()
+                    },
                     allow_hosts,
-                    allow_private_ips: config.network.allow_private_ips,
+                    allow_private_ips: opts
+                        .allow_private_ips
+                        .unwrap_or(parent.allow_private_ips || config.network.allow_private_ips),
                     steps: parent.steps.clone(),
                     last_checkpoint_id: None,
                     last_activity_unix_ms: now,
@@ -728,8 +746,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     pending_checkout_commit,
                     stage_dir: Some(stage_dir),
                     hide_paths: effective_hide,
+                    extra_mounts: opts.extra_mounts.clone(),
                     allow_hosts,
-                    allow_private_ips: config.network.allow_private_ips,
+                    allow_private_ips: opts
+                        .allow_private_ips
+                        .unwrap_or(config.network.allow_private_ips),
                     steps: Vec::new(),
                     last_checkpoint_id: None,
                     last_activity_unix_ms: now,
@@ -771,8 +792,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     pending_checkout_commit: None,
                     stage_dir: Some(stage_dir),
                     hide_paths: effective_hide,
+                    extra_mounts: opts.extra_mounts.clone(),
                     allow_hosts,
-                    allow_private_ips: config.network.allow_private_ips,
+                    allow_private_ips: opts
+                        .allow_private_ips
+                        .unwrap_or(config.network.allow_private_ips),
                     steps: Vec::new(),
                     last_checkpoint_id: None,
                     last_activity_unix_ms: now,
@@ -845,9 +869,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 image_ref: "/rootfs.ext4".to_owned(),
                 vcpu_count: effective_vcpu,
                 memory_mib: effective_mem,
-                mounts: Vec::new(),
+                mounts: opts.extra_mounts.clone(),
                 allowed_hosts: allow_hosts.clone(),
-                allow_private_ips: config.network.allow_private_ips,
+                allow_private_ips: opts
+                    .allow_private_ips
+                    .unwrap_or(config.network.allow_private_ips),
                 secrets: secret_bindings,
                 idle_evict_secs: config.runtime.idle_evict_secs,
             })
@@ -929,8 +955,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             pending_checkout_commit: None,
             stage_dir: None,
             hide_paths: effective_hide,
+            extra_mounts: opts.extra_mounts.clone(),
             allow_hosts,
-            allow_private_ips: config.network.allow_private_ips,
+            allow_private_ips: opts
+                .allow_private_ips
+                .unwrap_or(config.network.allow_private_ips),
             steps: Vec::new(),
             last_checkpoint_id: None,
             last_activity_unix_ms: now,
@@ -2736,6 +2765,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             }
         };
 
+        let mut mounts = vec![mount];
+        mounts.extend(record.extra_mounts.clone());
         let _ = self
             .client
             .create_and_start_sandbox(CreateSandboxRequest {
@@ -2745,7 +2776,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 image_ref: "/rootfs.ext4".to_owned(),
                 vcpu_count,
                 memory_mib,
-                mounts: vec![mount],
+                mounts,
                 allowed_hosts: record.allow_hosts.clone(),
                 allow_private_ips: record.allow_private_ips,
                 secrets: to_secret_bindings(secrets),

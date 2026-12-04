@@ -1349,6 +1349,7 @@ impl AppleVzRuntime {
             || !policy.network.allowed_hosts.is_empty()
             || !policy.network.blocked_hosts.is_empty()
             || policy.network.default_egress == NetworkAction::Deny
+            || policy.network.allow_private_ips
     }
 
     fn resolve_secret_value(
@@ -1417,8 +1418,10 @@ impl AppleVzRuntime {
         proxy_env.insert("HTTPS_PROXY".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
         proxy_env.insert("http_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
         proxy_env.insert("https_proxy".to_owned(), GUEST_PROXY_ENV_URL.to_owned());
-        proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
-        proxy_env.insert("no_proxy".to_owned(), "127.0.0.1,localhost".to_owned());
+        if !normalized.network.allow_private_ips {
+            proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
+            proxy_env.insert("no_proxy".to_owned(), "127.0.0.1,localhost".to_owned());
+        }
         proxy_env.insert("SSL_CERT_FILE".to_owned(), GUEST_PROXY_CA_PATH.to_owned());
         proxy_env.insert(
             "NODE_EXTRA_CA_CERTS".to_owned(),

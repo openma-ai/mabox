@@ -5,9 +5,11 @@ use std::io;
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 #[cfg(target_os = "linux")]
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::sync::{Arc, Mutex};
@@ -20,8 +22,9 @@ use std::time::Duration;
 use mabox_guest_agent::GuestAgent;
 #[cfg(unix)]
 use mabox_protocol::{
-    GUEST_AGENT_VSOCK_PORT, GUEST_INGRESS_VSOCK_PORT, GUEST_PTY_VSOCK_PORT, HOST_PROXY_VSOCK_PORT,
-    PtyFrame, PtyOpenRequest, read_pty_frame_opt, write_pty_frame,
+    GUEST_AGENT_VSOCK_PORT, GUEST_INGRESS_VSOCK_PORT, GUEST_PIPE_VSOCK_PORT, GUEST_PTY_VSOCK_PORT,
+    HOST_PROXY_VSOCK_PORT, PipeFrame, PipeOpenRequest, PtyFrame, PtyOpenRequest,
+    read_pipe_frame_opt, read_pty_frame_opt, write_pipe_frame, write_pty_frame,
 };
 #[cfg(unix)]
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -757,12 +760,197 @@ fn spawn_pty_listener() {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn handle_pipe_connection(stream: VsockStream) {
+    let Ok(writer_stream) = stream.try_clone() else {
+        return;
+    };
+    let writer = Arc::new(Mutex::new(writer_stream));
+    let mut reader = BufReader::new(stream);
+
+    let mut open_line = String::new();
+    match reader.read_line(&mut open_line) {
+        Ok(0) | Err(_) => return,
+        Ok(_) => {}
+    }
+    let req: PipeOpenRequest = match serde_json::from_str(open_line.trim()) {
+        Ok(req) => req,
+        Err(err) => {
+            if let Ok(mut w) = writer.lock() {
+                let _ = write_pipe_frame(
+                    &mut *w,
+                    &PipeFrame::Error(format!("invalid pipe open request: {err}")),
+                );
+            }
+            return;
+        }
+    };
+    if req.program.trim().is_empty() {
+        if let Ok(mut w) = writer.lock() {
+            let _ = write_pipe_frame(
+                &mut *w,
+                &PipeFrame::Error("pipe program cannot be empty".to_owned()),
+            );
+        }
+        return;
+    }
+
+    let mut cmd = Command::new(&req.program);
+    cmd.args(&req.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    if let Some(cwd) = req.cwd.as_deref()
+        && !cwd.trim().is_empty()
+    {
+        cmd.current_dir(cwd);
+    }
+    for (k, v) in &req.env {
+        cmd.env(k, v);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            if let Ok(mut w) = writer.lock() {
+                let _ = write_pipe_frame(
+                    &mut *w,
+                    &PipeFrame::Error(format!("spawn '{}' failed: {err}", req.program)),
+                );
+            }
+            return;
+        }
+    };
+
+    let child_pid = child.id();
+    let Some(child_stdin) = child.stdin.take() else {
+        return;
+    };
+    let Some(mut child_stdout) = child.stdout.take() else {
+        return;
+    };
+    let Some(mut child_stderr) = child.stderr.take() else {
+        return;
+    };
+
+    let out_writer = Arc::clone(&writer);
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = [0_u8; 16_384];
+        loop {
+            match child_stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let Ok(mut w) = out_writer.lock() else {
+                        break;
+                    };
+                    if write_pipe_frame(&mut *w, &PipeFrame::Stdout(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let err_writer = Arc::clone(&writer);
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = [0_u8; 16_384];
+        loop {
+            match child_stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let Ok(mut w) = err_writer.lock() else {
+                        break;
+                    };
+                    if write_pipe_frame(&mut *w, &PipeFrame::Stderr(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let send_signal = move |raw_sig: i32| {
+        use nix::sys::signal::{Signal, kill, killpg};
+        use nix::unistd::Pid;
+        let Ok(pid_raw) = i32::try_from(child_pid) else {
+            return;
+        };
+        let sig = Signal::try_from(raw_sig).unwrap_or(Signal::SIGTERM);
+        let pid = Pid::from_raw(pid_raw);
+        if killpg(pid, sig).is_err() {
+            let _ = kill(pid, sig);
+        }
+    };
+
+    let input_thread = thread::spawn(move || {
+        let mut stdin_opt = Some(child_stdin);
+        let peer_closed = loop {
+            match read_pipe_frame_opt(&mut reader) {
+                Ok(Some(PipeFrame::Stdin(bytes))) => {
+                    if let Some(stdin) = stdin_opt.as_mut()
+                        && (stdin.write_all(&bytes).is_err() || stdin.flush().is_err())
+                    {
+                        stdin_opt = None;
+                    }
+                }
+                Ok(Some(PipeFrame::Eof)) => {
+                    // Close child stdin cleanly without killing the child process.
+                    stdin_opt = None;
+                }
+                Ok(Some(PipeFrame::Signal(sig))) => {
+                    send_signal(sig);
+                }
+                Ok(Some(PipeFrame::Stdout(_) | PipeFrame::Stderr(_) | PipeFrame::Exit(_) | PipeFrame::Error(_))) => {}
+                Ok(None) | Err(_) => break true,
+            }
+        };
+        drop(stdin_opt);
+        if peer_closed {
+            send_signal(15);
+        }
+    });
+
+    let exit_code = match child.wait() {
+        Ok(status) => status
+            .code()
+            .unwrap_or_else(|| status.signal().map_or(1, |sig| 128 + sig)),
+        Err(_) => 1,
+    };
+    let _ = stdout_thread.join();
+    let _ = stderr_thread.join();
+    if let Ok(mut w) = writer.lock() {
+        let _ = write_pipe_frame(&mut *w, &PipeFrame::Exit(exit_code));
+        let _ = w.shutdown(Shutdown::Both);
+    }
+    drop(input_thread);
+}
+
+#[cfg(unix)]
+fn spawn_pipe_listener() {
+    thread::spawn(move || {
+        let Ok(listener) =
+            VsockListener::bind(&VsockAddr::new(VMADDR_CID_ANY, GUEST_PIPE_VSOCK_PORT))
+        else {
+            return;
+        };
+        for incoming in listener.incoming() {
+            let Ok(vsock_stream) = incoming else {
+                continue;
+            };
+            thread::spawn(move || handle_pipe_connection(vsock_stream));
+        }
+    });
+}
+
+#[cfg(unix)]
 fn main() -> io::Result<()> {
     let is_pid1 = bootstrap_pid1_if_needed();
     let listener = VsockListener::bind(&VsockAddr::new(VMADDR_CID_ANY, GUEST_AGENT_VSOCK_PORT))?;
     spawn_proxy_forwarder();
     spawn_ingress_listener();
     spawn_pty_listener();
+    spawn_pipe_listener();
 
     let agent = GuestAgent::default();
     if is_pid1 {

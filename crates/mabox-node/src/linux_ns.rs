@@ -423,6 +423,7 @@ impl LinuxNamespaceRuntime {
         !policy.secrets.is_empty()
             || !policy.network.allowed_hosts.is_empty()
             || !policy.network.blocked_hosts.is_empty()
+            || policy.network.allow_private_ips
     }
 
     fn is_airgapped(policy: &SandboxPolicy) -> bool {

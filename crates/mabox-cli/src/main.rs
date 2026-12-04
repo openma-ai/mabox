@@ -316,6 +316,7 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "shell" => cmd_shell(&mut globals, args).await,
+        "pipe" => cmd_pipe(&mut globals, args).await,
         "port-forward" | "pf" => {
             cmd_port_forward(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -4244,6 +4245,88 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
         RuntimeBackendKind::InMemory => {
             Err("interactive PTY shell is not available on the `in-memory` test runtime".to_owned())
         }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_pipe(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode, String> {
+    let mut sandbox_id: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut state_dir = default_local_state_dir();
+    let mut env_vars = BTreeMap::new();
+    let mut command: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mabox pipe <sandbox> [--cwd DIR] [--env K=V]... [--state-dir PATH] -- <CMD...>\n\nBridges clean 3-pipe stdio (stdin/stdout/stderr) to a process inside a running local sandbox."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--cwd" | "-w" => cwd = Some(take_value(args, &mut i, "--cwd")?),
+            "--state-dir" => state_dir = PathBuf::from(take_value(args, &mut i, "--state-dir")?),
+            "--env" | "-e" => {
+                let raw = take_value(args, &mut i, "--env")?;
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --env `{raw}`; expected KEY=VALUE"))?;
+                env_vars.insert(k.to_owned(), v.to_owned());
+            }
+            "--" => {
+                command.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            other if !other.starts_with('-') && sandbox_id.is_none() => {
+                sandbox_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for `mabox pipe`: {other}")),
+        }
+    }
+    let sandbox_id = sandbox_id
+        .ok_or_else(|| "usage: mabox pipe <sandbox> [--cwd DIR] [--env K=V]... -- <CMD...>".to_owned())?;
+    let Some((program, prog_args)) = command.split_first() else {
+        return Err("missing command after `--` for `mabox pipe`".to_owned());
+    };
+
+    let client = globals.client()?;
+    let record = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
+    if record["observed"].as_str() != Some("Running") {
+        return Err(format!(
+            "sandbox {sandbox_id} is not Running (observed={})",
+            record["observed"].as_str().unwrap_or("unknown")
+        ));
+    }
+
+    let Some(meta) = read_local_node_metadata(&state_dir) else {
+        return Err(format!(
+            "`mabox pipe` could not find local node metadata under {}",
+            state_dir.display()
+        ));
+    };
+    if record["assigned_node"].as_str() != Some(meta.node_id.as_str()) {
+        return Err("`mabox pipe` targets sandboxes on the local `mabox dev` node".to_owned());
+    }
+
+    match meta.runtime {
+        RuntimeBackendKind::AppleVz | RuntimeBackendKind::Firecracker => {
+            let vsock_socket =
+                local_attach::resolve_local_vsock_socket(&state_dir, meta.runtime, &sandbox_id)
+                    .ok_or_else(|| {
+                        format!(
+                            "could not locate VSOCK socket for sandbox {sandbox_id} under {}",
+                            state_dir.display()
+                        )
+                    })?;
+            local_attach::attach_vsock_pipe(&vsock_socket, program, prog_args, cwd, env_vars).await
+        }
+        other => Err(format!(
+            "`mabox pipe` is currently supported on apple-vz and firecracker runtimes (got {other:?})"
+        )),
     }
 }
 

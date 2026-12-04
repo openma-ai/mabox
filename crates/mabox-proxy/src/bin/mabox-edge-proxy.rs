@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_proxy::edge_proxy::{
-    EdgeProxyConfig, EdgeProxyHandle, EdgeRegistrationConfig, HttpControlRouteResolver,
+    EdgeControlTlsOptions, EdgeProxyConfig, EdgeProxyHandle, EdgeRegistrationConfig,
+    HttpControlRouteResolver,
 };
 use mabox_proxy::preview_token::DEFAULT_POOL_ID;
 use tracing::field::{Field, Visit};
@@ -191,14 +192,25 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| "http://127.0.0.1:8080".to_owned());
     let control_api_token = env_non_empty("MABOX_CONTROL_API_TOKEN");
 
-    let resolver =
-        match HttpControlRouteResolver::parse(&control_endpoint, control_api_token.clone()) {
-            Ok(r) => Arc::new(r),
-            Err(err) => {
-                tracing::error!(error = %err, "invalid MABOX_CONTROL_ENDPOINT");
-                return ExitCode::FAILURE;
-            }
-        };
+    let control_tls_opts = match EdgeControlTlsOptions::from_env() {
+        Ok(opts) => opts,
+        Err(err) => {
+            tracing::error!(error = %err, "invalid MABOX_TLS_* client configuration");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let resolver = match HttpControlRouteResolver::parse_with_tls(
+        &control_endpoint,
+        control_api_token.clone(),
+        &control_tls_opts,
+    ) {
+        Ok(r) => Arc::new(r),
+        Err(err) => {
+            tracing::error!(error = %err, "invalid MABOX_CONTROL_ENDPOINT or TLS config");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let config = EdgeProxyConfig {
         pool: env_non_empty("MABOX_EDGE_POOL").unwrap_or_else(|| DEFAULT_POOL_ID.to_owned()),

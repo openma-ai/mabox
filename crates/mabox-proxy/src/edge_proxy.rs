@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
+use mabox_core::cache::ShardedAdmissionCache;
 use papaya::HashMap as ConcurrentHashMap;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject;
@@ -35,6 +36,8 @@ use crate::preview_token::{DEFAULT_POOL_ID, PreviewTokenError, verify_preview_to
 const MAX_INGRESS_HEADER_BYTES: usize = 64 * 1024;
 const MAX_INGRESS_HEADERS: usize = 128;
 const DEFAULT_ROUTE_CACHE_TTL: Duration = Duration::from_secs(2);
+const DEFAULT_ROUTE_CACHE_CAPACITY: usize = 16_384;
+const DEFAULT_ROUTE_CACHE_SHARDS: usize = 16;
 const DEFAULT_AUTO_RESUME_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTO_RESUME_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -660,6 +663,8 @@ pub struct EdgeProxyConfig {
     pub auto_resume_timeout: Duration,
     /// Route cache TTL before re-checking control plane.
     pub route_cache_ttl: Duration,
+    /// Maximum number of sandbox route entries retained in the W-TinyLFU route cache.
+    pub route_cache_capacity: usize,
     /// Optional dynamic service discovery self-registration settings.
     pub registration: Option<EdgeRegistrationConfig>,
 }
@@ -680,6 +685,7 @@ impl Default for EdgeProxyConfig {
             auto_resume: true,
             auto_resume_timeout: DEFAULT_AUTO_RESUME_TIMEOUT,
             route_cache_ttl: DEFAULT_ROUTE_CACHE_TTL,
+            route_cache_capacity: DEFAULT_ROUTE_CACHE_CAPACITY,
             registration: None,
         }
     }
@@ -879,7 +885,7 @@ pub(crate) struct EdgeProxyState {
     pub(crate) config: EdgeProxyConfig,
     pub(crate) tunnels: Arc<EdgeTunnelRegistry>,
     resolver: Arc<dyn EdgeRouteResolver>,
-    route_cache: ConcurrentHashMap<String, CachedRoute>,
+    route_cache: ShardedAdmissionCache<String, CachedRoute>,
     resuming: ConcurrentHashMap<String, Arc<ResumingEntry>>,
     pub(crate) stats: EdgeProxyStats,
     release_id: String,
@@ -1037,11 +1043,15 @@ impl EdgeProxyHandle {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
+        let route_cache_capacity = config.route_cache_capacity.max(1);
         let state = Arc::new(EdgeProxyState {
             config,
             tunnels: Arc::new(EdgeTunnelRegistry::new()),
             resolver,
-            route_cache: ConcurrentHashMap::new(),
+            route_cache: ShardedAdmissionCache::new(
+                route_cache_capacity,
+                DEFAULT_ROUTE_CACHE_SHARDS,
+            ),
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id,
@@ -1762,7 +1772,7 @@ pub(crate) async fn open_agent_stream_with_reroute(
         {
             Ok(stream) => return Ok(stream),
             Err(err) if attempt == 0 => {
-                state.route_cache.pin().remove(sandbox_id);
+                state.route_cache.remove(sandbox_id);
                 state.stats.reroute_retries.fetch_add(1, Ordering::Relaxed);
                 let _ = err;
             }
@@ -1810,7 +1820,7 @@ async fn open_sandbox_stream_with_reroute(
             Ok(stream) => return Ok(stream),
             Err(err) if attempt == 0 => {
                 // Route may be stale right after a Wave 7 hot migration; evict cache and retry once.
-                state.route_cache.pin().remove(&target.sandbox_id);
+                state.route_cache.remove(&target.sandbox_id);
                 state.stats.reroute_retries.fetch_add(1, Ordering::Relaxed);
                 let _ = err;
             }
@@ -1829,7 +1839,7 @@ async fn resolve_active_route(
 ) -> Result<SandboxRouteInfo, (u16, &'static str, String)> {
     let now = Instant::now();
     if !force_refresh
-        && let Some(cached) = state.route_cache.pin().get(sandbox_id).cloned()
+        && let Some(cached) = state.route_cache.get_cloned(sandbox_id)
         && now.duration_since(cached.cached_at) <= state.config.route_cache_ttl
         && cached.info.is_accepting_ingress()
     {
@@ -1856,7 +1866,7 @@ async fn resolve_active_route(
         })?;
 
     if route.is_accepting_ingress() {
-        state.route_cache.pin().insert(
+        state.route_cache.insert(
             sandbox_id.to_owned(),
             CachedRoute {
                 info: route.clone(),
@@ -1867,7 +1877,7 @@ async fn resolve_active_route(
     }
 
     // Evict any expired/stale cached entry whenever the live route is no longer accepting ingress.
-    state.route_cache.pin().remove(sandbox_id);
+    state.route_cache.remove(sandbox_id);
 
     if (route.observed.eq_ignore_ascii_case("paused")
         || route.is_pausing()
@@ -1888,7 +1898,7 @@ async fn resolve_active_route(
 }
 
 fn cache_active_route(state: &EdgeProxyState, sandbox_id: &str, route: &SandboxRouteInfo) {
-    state.route_cache.pin().insert(
+    state.route_cache.insert(
         sandbox_id.to_owned(),
         CachedRoute {
             info: route.clone(),
@@ -2049,7 +2059,7 @@ async fn coalesce_auto_resume(
             if !existing.done.load(Ordering::Acquire) {
                 let _ = timeout(state.config.auto_resume_timeout, notified).await;
             }
-            if let Some(cached) = state.route_cache.pin().get(&sandbox_id).cloned()
+            if let Some(cached) = state.route_cache.get_cloned(&sandbox_id)
                 && Instant::now().duration_since(cached.cached_at) <= state.config.route_cache_ttl
                 && cached.info.is_accepting_ingress()
             {
@@ -2538,7 +2548,7 @@ mod tests {
             },
             tunnels: Arc::new(EdgeTunnelRegistry::new()),
             resolver: resolver.clone(),
-            route_cache: ConcurrentHashMap::new(),
+            route_cache: ShardedAdmissionCache::new(64, 4),
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
@@ -2860,5 +2870,109 @@ mod tests {
         assert!(resolver.tls_config.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn route_cache_is_bounded_and_preserves_hot_sandboxes_under_scan_traffic() {
+        struct CountingResolver {
+            lookups: AtomicU64,
+        }
+
+        impl EdgeRouteResolver for CountingResolver {
+            fn lookup_route<'a>(
+                &'a self,
+                sandbox_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>
+            {
+                let id = sandbox_id.to_owned();
+                Box::pin(async move {
+                    self.lookups.fetch_add(1, Ordering::AcqRel);
+                    Ok(Some(SandboxRouteInfo {
+                        tenant: "t1".to_owned(),
+                        sandbox: id,
+                        pool: "default".to_owned(),
+                        desired: Some("running".to_owned()),
+                        observed: "running".to_owned(),
+                        assigned_node: Some("worker-1".to_owned()),
+                        revision: 1,
+                        runtime_generation: 1,
+                        fence_token: 1,
+                    }))
+                })
+            }
+
+            fn trigger_resume<'a>(
+                &'a self,
+                _route: &'a SandboxRouteInfo,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let resolver = Arc::new(CountingResolver {
+            lookups: AtomicU64::new(0),
+        });
+        let state = Arc::new(EdgeProxyState {
+            config: EdgeProxyConfig {
+                route_cache_ttl: Duration::from_secs(30),
+                route_cache_capacity: 64,
+                ..EdgeProxyConfig::default()
+            },
+            tunnels: Arc::new(EdgeTunnelRegistry::new()),
+            resolver: resolver.clone(),
+            route_cache: ShardedAdmissionCache::new(64, 4),
+            resuming: ConcurrentHashMap::new(),
+            stats: EdgeProxyStats::default(),
+            release_id: String::new(),
+            draining: AtomicBool::new(false),
+            active_streams: AtomicU64::new(0),
+            drain_notify: Notify::new(),
+        });
+
+        // Seed 4 hot sandboxes + padding entries so hot keys leave the admission
+        // window and enter Probation, then hit them repeatedly to promote to Protected.
+        for idx in 0..4 {
+            let id = format!("sb-hot-{idx}");
+            let route = resolve_active_route(&state, &id, false)
+                .await
+                .expect("seed hot");
+            assert_eq!(route.sandbox, id);
+        }
+        for idx in 0..16 {
+            let id = format!("sb-pad-{idx}");
+            let _ = resolve_active_route(&state, &id, false)
+                .await
+                .expect("seed pad");
+        }
+        for _ in 0..6 {
+            for idx in 0..4 {
+                let id = format!("sb-hot-{idx}");
+                let route = resolve_active_route(&state, &id, false)
+                    .await
+                    .expect("resolve hot");
+                assert_eq!(route.sandbox, id);
+            }
+        }
+        assert_eq!(resolver.lookups.load(Ordering::Acquire), 20);
+
+        // Flood with 200 one-shot ephemeral sandbox lookups (scan traffic).
+        for idx in 0..200 {
+            let id = format!("sb-scan-{idx}");
+            let _ = resolve_active_route(&state, &id, false)
+                .await
+                .expect("resolve scan");
+        }
+        assert!(state.route_cache.len() <= 64);
+
+        // Hot sandboxes must remain cached without triggering extra control-plane lookups.
+        let before = resolver.lookups.load(Ordering::Acquire);
+        for idx in 0..4 {
+            let id = format!("sb-hot-{idx}");
+            let route = resolve_active_route(&state, &id, false)
+                .await
+                .expect("resolve hot after scan");
+            assert_eq!(route.sandbox, id);
+        }
+        assert_eq!(resolver.lookups.load(Ordering::Acquire), before);
     }
 }

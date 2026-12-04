@@ -6,8 +6,9 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
+use mabox_core::cache::AdmissionCache;
 use mabox_storage::{MemoryReadKind, MemorySnapshotView};
 
 use crate::UblkError;
@@ -100,9 +101,18 @@ enum CachedChunk {
 }
 
 struct ChunkLruState {
-    entries: HashMap<u64, (CachedChunk, u64)>,
+    entries: AdmissionCache<u64, CachedChunk>,
     bytes_used: usize,
-    tick: u64,
+}
+
+struct ChunkLoad {
+    state: Mutex<ChunkLoadState>,
+    ready: Condvar,
+}
+
+struct ChunkLoadState {
+    complete: bool,
+    value: Option<CachedChunk>,
 }
 
 /// Thread-safe bounded page-cache over a [`MemorySnapshotView`] shared by all
@@ -110,8 +120,8 @@ struct ChunkLruState {
 pub struct SharedPageCache {
     view: Arc<MemorySnapshotView>,
     stats: Arc<UblkProviderStats>,
-    max_bytes: usize,
     state: Mutex<ChunkLruState>,
+    in_flight: Mutex<HashMap<u64, Arc<ChunkLoad>>>,
     last_remote_fetches: AtomicU64,
 }
 
@@ -127,12 +137,13 @@ impl SharedPageCache {
         Self {
             view,
             stats,
-            max_bytes: max_bytes.max(SHARED_CACHE_CHUNK_BYTES),
             state: Mutex::new(ChunkLruState {
-                entries: HashMap::new(),
+                entries: AdmissionCache::new(
+                    max_bytes.max(SHARED_CACHE_CHUNK_BYTES) / SHARED_CACHE_CHUNK_BYTES,
+                ),
                 bytes_used: 0,
-                tick: 0,
             }),
+            in_flight: Mutex::new(HashMap::new()),
             last_remote_fetches: AtomicU64::new(initial_remote),
         }
     }
@@ -219,15 +230,71 @@ impl SharedPageCache {
         chunk_start: u64,
         chunk_len: usize,
     ) -> Result<CachedChunk, UblkError> {
-        if let Ok(mut guard) = self.state.lock() {
-            let next_tick = guard.tick.wrapping_add(1);
-            if let Some((chunk, last_tick)) = guard.entries.get_mut(&chunk_idx) {
-                let cloned = chunk.clone();
-                *last_tick = next_tick;
-                guard.tick = next_tick;
-                self.stats.inc_cache_hit();
-                return Ok(cloned);
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(chunk) = guard.entries.get(&chunk_idx).cloned()
+        {
+            self.stats.inc_cache_hit();
+            return Ok(chunk);
+        }
+
+        let (flight, leader) = {
+            let mut flights = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(flight) = flights.get(&chunk_idx) {
+                (Arc::clone(flight), false)
+            } else {
+                let flight = Arc::new(ChunkLoad {
+                    state: Mutex::new(ChunkLoadState {
+                        complete: false,
+                        value: None,
+                    }),
+                    ready: Condvar::new(),
+                });
+                flights.insert(chunk_idx, Arc::clone(&flight));
+                (flight, true)
             }
+        };
+
+        if !leader {
+            let mut state = flight
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !state.complete {
+                state = flight
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if let Some(chunk) = state.value.clone() {
+                self.stats.inc_cache_hit();
+                return Ok(chunk);
+            }
+            // The leader failed. One waiter will become the next leader, while
+            // the rest wait on that attempt. This preserves the original typed
+            // storage error for the leader without cloning StorageError.
+            return self.get_or_load_chunk(chunk_idx, chunk_start, chunk_len);
+        }
+
+        // Guard guarantees waiters are always woken and `in_flight` is always
+        // cleaned up even if reading from storage fails or unwinds.
+        let mut flight_guard = ChunkLoadGuard {
+            cache: self,
+            chunk_idx,
+            flight,
+            result: None,
+        };
+
+        // A prior leader may have completed between our first cache lookup and
+        // publication of this flight. Peek without double-counting frequency.
+        if let Ok(guard) = self.state.lock()
+            && let Some(chunk) = guard.entries.peek(&chunk_idx).cloned()
+        {
+            flight_guard.result = Some(chunk.clone());
+            self.stats.inc_cache_hit();
+            return Ok(chunk);
         }
 
         self.stats.inc_cache_miss();
@@ -246,35 +313,73 @@ impl SharedPageCache {
             MemoryReadKind::Zero => CachedChunk::Zero,
             MemoryReadKind::Data => CachedChunk::Data(Arc::from(raw.into_boxed_slice())),
         };
-        let entry_bytes = match &entry {
-            CachedChunk::Zero => 0,
-            CachedChunk::Data(data) => data.len(),
-        };
+        let entry_bytes = cached_chunk_bytes(&entry);
 
         if let Ok(mut guard) = self.state.lock()
             && !guard.entries.contains_key(&chunk_idx)
         {
-            while guard.bytes_used.saturating_add(entry_bytes) > self.max_bytes
-                && !guard.entries.is_empty()
-            {
-                let Some((&oldest_key, _)) =
-                    guard.entries.iter().min_by_key(|(_, (_, tick))| *tick)
-                else {
-                    break;
-                };
-                if let Some((evicted, _)) = guard.entries.remove(&oldest_key)
-                    && let CachedChunk::Data(buf) = evicted
-                {
-                    guard.bytes_used = guard.bytes_used.saturating_sub(buf.len());
-                }
+            if let Some((_, evicted)) = guard.entries.insert(chunk_idx, entry.clone()) {
+                guard.bytes_used = guard
+                    .bytes_used
+                    .saturating_sub(cached_chunk_bytes(&evicted));
             }
-            guard.tick = guard.tick.wrapping_add(1);
-            let t = guard.tick;
-            guard.bytes_used = guard.bytes_used.saturating_add(entry_bytes);
-            guard.entries.insert(chunk_idx, (entry.clone(), t));
+            if guard.entries.contains_key(&chunk_idx) {
+                guard.bytes_used = guard.bytes_used.saturating_add(entry_bytes);
+            }
         }
 
+        flight_guard.result = Some(entry.clone());
         Ok(entry)
+    }
+
+    fn finish_chunk_load(
+        &self,
+        chunk_idx: u64,
+        flight: &Arc<ChunkLoad>,
+        value: Option<CachedChunk>,
+    ) {
+        {
+            let mut state = flight
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.value = value;
+            state.complete = true;
+        }
+        let mut flights = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if flights
+            .get(&chunk_idx)
+            .is_some_and(|current| Arc::ptr_eq(current, flight))
+        {
+            flights.remove(&chunk_idx);
+        }
+        drop(flights);
+        flight.ready.notify_all();
+    }
+}
+
+struct ChunkLoadGuard<'a> {
+    cache: &'a SharedPageCache,
+    chunk_idx: u64,
+    flight: Arc<ChunkLoad>,
+    result: Option<CachedChunk>,
+}
+
+impl Drop for ChunkLoadGuard<'_> {
+    fn drop(&mut self) {
+        let value = self.result.take();
+        self.cache
+            .finish_chunk_load(self.chunk_idx, &self.flight, value);
+    }
+}
+
+fn cached_chunk_bytes(chunk: &CachedChunk) -> usize {
+    match chunk {
+        CachedChunk::Zero => 0,
+        CachedChunk::Data(bytes) => bytes.len(),
     }
 }
 

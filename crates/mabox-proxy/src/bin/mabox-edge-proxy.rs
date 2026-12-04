@@ -237,6 +237,10 @@ fn main() -> ExitCode {
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(2_000),
         ),
+        route_cache_capacity: env_non_empty("MABOX_EDGE_ROUTE_CACHE_CAPACITY")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(EdgeProxyConfig::default().route_cache_capacity),
         registration: env_non_empty("MABOX_EDGE_ADVERTISE_TUNNEL_ADDR").map(
             |advertise_tunnel_addr| EdgeRegistrationConfig {
                 edge_id: env_non_empty("MABOX_EDGE_ID")

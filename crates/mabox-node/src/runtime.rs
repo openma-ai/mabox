@@ -1406,10 +1406,10 @@ impl ManagedRuntime {
                 .cleanup_orphaned_processes()
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(runtime) => runtime
-                .cleanup_orphaned_sandboxes()
+                .cleanup_orphaned_sandboxes_skipping(skip_sandboxes)
                 .map_err(ManagedRuntimeError::GVisor),
             Self::Crun(runtime) => runtime
-                .cleanup_orphaned_sandboxes()
+                .cleanup_orphaned_sandboxes_skipping(skip_sandboxes)
                 .map_err(ManagedRuntimeError::Crun),
             Self::Isolate(runtime) => runtime
                 .cleanup_orphaned_isolates()
@@ -1453,9 +1453,13 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .reattach_sandboxes_matching(predicate)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::GVisor(runtime) => runtime
+                .reattach_sandboxes_matching(predicate)
+                .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .reattach_sandboxes_matching(predicate)
+                .map_err(ManagedRuntimeError::Crun),
             Self::AppleVz(_)
-            | Self::GVisor(_)
-            | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
@@ -1465,13 +1469,13 @@ impl ManagedRuntime {
     }
 
     /// Prepares live sandboxes for a rolling worker restart, detaching
-    /// reattachable microVMs without killing them when supported.
+    /// reattachable microVMs or containers without killing them when supported.
     pub fn prepare_for_upgrade(&mut self) -> UpgradeDrainReport {
         match self {
             Self::Firecracker(runtime) => runtime.prepare_for_upgrade(),
+            Self::GVisor(runtime) => runtime.prepare_for_upgrade(),
+            Self::Crun(runtime) => runtime.prepare_for_upgrade(),
             Self::AppleVz(_)
-            | Self::GVisor(_)
-            | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
@@ -1498,8 +1502,8 @@ impl ManagedRuntime {
     pub fn take_last_checkpoint_upload_pending(&mut self, id: &SandboxId) -> bool {
         match self {
             Self::Firecracker(runtime) => runtime.take_last_checkpoint_upload_pending(id),
+            Self::GVisor(runtime) => runtime.take_last_checkpoint_upload_pending(id),
             Self::AppleVz(_)
-            | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)

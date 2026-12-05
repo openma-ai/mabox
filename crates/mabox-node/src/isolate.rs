@@ -32,7 +32,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{NetworkAction, SandboxPolicy, TemplateOciMetadata, TemplateSpec};
-use mabox_core::{IsolationClass, RuntimeCapability, SandboxId, SandboxSpec};
+use mabox_core::{
+    IsolationClass, RuntimeCapability, SandboxId, SandboxSpec, effective_cpu_millicores,
+};
 use mabox_oci::{
     Ext4PackOptions, OciBuildRequest, OciPlatform, OciSource, RegistryAuth, build_rootfs_from_oci,
 };
@@ -43,6 +45,10 @@ use mabox_proxy::{
 };
 use mabox_storage::{Digest, LayerStore, StorageError, parse_cas_ref};
 use serde::{Deserialize, Serialize};
+
+use crate::cpu_pinning::apply_process_cpu_affinity;
+use crate::engine_kit::{EnginePlatform, EnginePlatformConfig, PinnedEngineCpus};
+use crate::{HostPreset, RuntimeBackendKind};
 
 use crate::template_builder::{self, TemplateBuildOutcome};
 use crate::{CheckpointRef, ExecRequest, GuestExecResult, RuntimeControl};
@@ -182,6 +188,10 @@ pub struct IsolateRuntimeConfig {
     pub proxy_extra_upstream_ca_pem: Option<String>,
     /// Optional DNS overrides for `mabox-proxy`.
     pub proxy_dns_overrides: BTreeMap<String, IpAddr>,
+    /// Semantic host preset (`Balanced`, `AgentDensity`, `CiDedicated`).
+    pub host_preset: HostPreset,
+    /// Optional override for SMT/NUMA physical core pinning (`None` inherits `host_preset`).
+    pub pin_physical_cores: Option<bool>,
     pub storage: LayerStore,
 }
 
@@ -212,6 +222,8 @@ impl IsolateRuntimeConfig {
             secret_overrides: BTreeMap::new(),
             proxy_extra_upstream_ca_pem: None,
             proxy_dns_overrides: BTreeMap::new(),
+            host_preset: HostPreset::Balanced,
+            pin_physical_cores: None,
             storage,
         }
     }
@@ -280,6 +292,20 @@ impl IsolateRuntimeConfig {
     ) -> Self {
         self.secret_overrides
             .insert(secret_ref.into(), value.into());
+        self
+    }
+
+    /// Sets the semantic [`HostPreset`] (`Balanced`, `AgentDensity`, `CiDedicated`).
+    #[must_use]
+    pub const fn with_host_preset(mut self, preset: HostPreset) -> Self {
+        self.host_preset = preset;
+        self
+    }
+
+    /// Enables or disables SMT/NUMA physical core pinning for isolate child processes.
+    #[must_use]
+    pub const fn with_pin_physical_cores(mut self, enabled: bool) -> Self {
+        self.pin_physical_cores = Some(enabled);
         self
     }
 }
@@ -568,6 +594,7 @@ struct IsolateEntry {
     work_dir: PathBuf,
     child: Child,
     proxy_handle: Option<ProxyServerHandle>,
+    pinned_cpus: Option<PinnedEngineCpus>,
     started_unix_ms: u64,
     request_count: Arc<AtomicU64>,
     active_cpu_ms: Arc<AtomicU64>,
@@ -577,6 +604,7 @@ struct IsolateEntry {
 /// and per-tenant isolated `workerd` workers.
 pub struct IsolateRuntime {
     config: IsolateRuntimeConfig,
+    platform: EnginePlatform,
     sandboxes: Arc<Mutex<HashMap<String, IsolateEntry>>>,
 }
 
@@ -603,10 +631,26 @@ impl IsolateRuntime {
     pub fn new(config: IsolateRuntimeConfig) -> Result<Self, IsolateRuntimeError> {
         fs::create_dir_all(&config.work_dir)?;
         fs::create_dir_all(&config.precompile_cache_dir)?;
+        let mut platform_cfg = EnginePlatformConfig::new(
+            "isolate",
+            RuntimeBackendKind::Isolate,
+            &config.work_dir,
+            config.storage.clone(),
+        );
+        platform_cfg.host_preset = config.host_preset;
+        platform_cfg.pin_physical_cores = config.pin_physical_cores;
+        let platform = EnginePlatform::new(platform_cfg);
         Ok(Self {
             config,
+            platform,
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Returns the shared [`EnginePlatform`] powering this runtime.
+    #[must_use]
+    pub const fn platform(&self) -> &EnginePlatform {
+        &self.platform
     }
 
     /// Returns the abstract ADR-014 isolation tier (`IsolationClass::Isolate`).
@@ -1306,6 +1350,12 @@ impl RuntimeControl for IsolateRuntime {
             return Err(err);
         }
 
+        let cpu_millicores = effective_cpu_millicores(spec.vcpu_count, policy.cpu_millicores);
+        let pinned_cpus = self.platform.pin_cpus(cpu_millicores);
+        if let Some(pinned) = &pinned_cpus {
+            let _ = apply_process_cpu_affinity(child.id(), pinned.logical_cpus());
+        }
+
         let started_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -1323,6 +1373,7 @@ impl RuntimeControl for IsolateRuntime {
                     work_dir: isolate_dir,
                     child,
                     proxy_handle,
+                    pinned_cpus,
                     started_unix_ms,
                     request_count: Arc::new(AtomicU64::new(0)),
                     active_cpu_ms: Arc::new(AtomicU64::new(0)),
@@ -1381,6 +1432,7 @@ impl RuntimeControl for IsolateRuntime {
         if let Some(mut handle) = entry.proxy_handle.take() {
             handle.shutdown();
         }
+        drop(entry.pinned_cpus.take());
         let _ = fs::remove_dir_all(&entry.work_dir);
         Ok(())
     }

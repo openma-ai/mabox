@@ -49,7 +49,9 @@ use mabox_control::{
     MountKind, MountWriteMode, NetworkAction, NetworkDirection, NetworkPolicy, ProfileCatalog,
     SandboxPolicy, TemplateOciMetadata, TemplateSpec, validate_network_rule,
 };
-use mabox_core::{RuntimeCapability, SandboxId, SandboxSpec, effective_cpu_millicores};
+use mabox_core::{
+    RuntimeCapability, SandboxId, SandboxSpec, SandboxState, effective_cpu_millicores,
+};
 use mabox_oci::{
     Ext4PackOptions, OciBuildRequest, OciPlatform, OciSource, RegistryAuth, build_rootfs_from_oci,
 };
@@ -58,14 +60,20 @@ use mabox_proxy::{
     AuditCallback, EgressProxyPolicy, EgressProxyServer, ProxyAuditEvent, ProxyDecision,
     ProxyError, ProxySecretBinding, ProxyServerHandle,
 };
-use mabox_storage::{LayerStore, StorageError, clone_file_cow, parse_cas_ref};
+use mabox_storage::{Digest, LayerStore, StorageError, parse_cas_ref};
 use mabox_vfs::{PreparedHostVfsBind, SandboxVfsManager, VfsError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::crun::{
     discover_pause_bin, load_oci_metadata_from_rootfs, resolve_oci_user_uid_gid,
-    sanitize_id_fragment, unmount_overlay_if_mounted,
+    sanitize_id_fragment,
+};
+use crate::engine_kit::{
+    DetachedSandboxRecord, EngineHostPresetConfig, EnginePlatform, EnginePlatformConfig,
+    PinnedEngineCpus, VethPoolBackend, VethPoolConfig, VethSlotAttachment, VethSlotPoolStats,
+    attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides,
+    materialize_overlay_or_cow, trigger_cgroup_v2_memory_reclaim, unmount_overlay_if_mounted,
 };
 use crate::storage_mounts;
 use crate::template_builder::{self, TemplateBuildOutcome};
@@ -73,7 +81,8 @@ use crate::template_builder::{self, TemplateBuildOutcome};
 use super::{
     ActiveExecProcess, CheckpointRef, ExecRequest, ExecSignal, GuestArchiveStats, GuestDirEntry,
     GuestExecResult, GuestExecSignalResult, GuestFileData, GuestOutputStream, GuestPathStat,
-    RuntimeControl, SandboxTelemetrySnapshot,
+    HostPreset, ReattachReport, ReattachedSandboxInfo, RuntimeBackendKind, RuntimeControl,
+    SandboxTelemetrySnapshot, UpgradeDrainReport,
 };
 
 const DEFAULT_PIDS_LIMIT: i64 = 512;
@@ -222,6 +231,24 @@ pub struct GVisorNetworkAttachment {
     pub imds_blocked: bool,
     pub nft_table: String,
     pub ruleset_path: PathBuf,
+}
+
+impl From<&VethSlotAttachment> for GVisorNetworkAttachment {
+    fn from(att: &VethSlotAttachment) -> Self {
+        Self {
+            slot: att.slot,
+            netns_name: att.netns_name.clone(),
+            netns_path: att.netns_path.clone(),
+            host_veth: att.host_veth.clone(),
+            container_veth: att.container_veth.clone(),
+            host_ip: att.host_ip,
+            container_ip: att.container_ip,
+            proxy_port: att.proxy_port,
+            imds_blocked: att.imds_blocked,
+            nft_table: att.nft_table.clone(),
+            ruleset_path: att.ruleset_path.clone(),
+        }
+    }
 }
 
 /// Computes the deterministic `/30` point-to-point IPv4 pair `(host_ip, container_ip)`
@@ -460,6 +487,20 @@ pub struct GVisorRuntimeConfig {
     pub proxy_extra_upstream_ca_pem: Option<String>,
     /// Optional DNS overrides for `mabox-proxy` (deterministic loopback tests).
     pub proxy_dns_overrides: BTreeMap<String, IpAddr>,
+    /// Semantic host preset controlling overcommit, `cgroup v2` `memory.high`,
+    /// physical core pinning, and network slot pre-warming (`Balanced` by default).
+    pub host_preset: HostPreset,
+    /// Optional override for pre-warmed `(netns, veth)` slot pool size
+    /// (`None` uses the semantic `host_preset` default on `LinuxSystem`).
+    pub net_prewarm_slots: Option<usize>,
+    /// Optional override for SMT/NUMA physical core pinning (`None` inherits `host_preset`).
+    pub pin_physical_cores: Option<bool>,
+    /// Optional override for `cgroup v2` soft `memory.high` percentage (`0` disables;
+    /// `None` inherits `host_preset`).
+    pub cgroup_memory_high_pct: Option<u8>,
+    /// When `true` and `vfs_manager` is attached, attempts lazy `mabox-vfs`
+    /// `MountKind::OciImage` host-FUSE `lowerdir` before eager `mabox-oci` unpack.
+    pub prefer_lazy_oci_vfs: bool,
     /// Optional shared CAS [`LayerStore`] (e.g., GCS/S3-backed in `mabox-node-agent`).
     pub storage: Option<LayerStore>,
 }
@@ -502,6 +543,11 @@ impl GVisorRuntimeConfig {
             secret_overrides: BTreeMap::new(),
             proxy_extra_upstream_ca_pem: None,
             proxy_dns_overrides: BTreeMap::new(),
+            host_preset: HostPreset::Balanced,
+            net_prewarm_slots: None,
+            pin_physical_cores: None,
+            cgroup_memory_high_pct: None,
+            prefer_lazy_oci_vfs: false,
             storage: None,
         }
     }
@@ -613,6 +659,42 @@ impl GVisorRuntimeConfig {
         self
     }
 
+    /// Sets the semantic [`HostPreset`] (`Balanced`, `AgentDensity`, `CiDedicated`).
+    #[must_use]
+    pub const fn with_host_preset(mut self, preset: HostPreset) -> Self {
+        self.host_preset = preset;
+        self
+    }
+
+    /// Overrides the pre-warmed `(netns, veth)` slot pool size.
+    #[must_use]
+    pub const fn with_net_prewarm_slots(mut self, slots: usize) -> Self {
+        self.net_prewarm_slots = Some(slots);
+        self
+    }
+
+    /// Enables or disables SMT/NUMA physical core pinning (`cpuset.cpus` / `cpuset.mems`).
+    #[must_use]
+    pub const fn with_pin_physical_cores(mut self, enabled: bool) -> Self {
+        self.pin_physical_cores = Some(enabled);
+        self
+    }
+
+    /// Overrides the `cgroup v2` soft `memory.high` watermark percentage (`0` disables).
+    #[must_use]
+    pub const fn with_cgroup_memory_high_pct(mut self, pct: u8) -> Self {
+        self.cgroup_memory_high_pct = Some(pct);
+        self
+    }
+
+    /// Enables lazy `mabox-vfs` `MountKind::OciImage` `lowerdir` mounting when
+    /// `vfs_manager` is configured (falls back transparently to eager `mabox-oci`).
+    #[must_use]
+    pub const fn with_prefer_lazy_oci_vfs(mut self, enabled: bool) -> Self {
+        self.prefer_lazy_oci_vfs = enabled;
+        self
+    }
+
     /// Returns the effective CPU capacity in millicores (`None` when unlimited).
     #[must_use]
     pub fn effective_capacity_cpu_millicores(&self) -> Option<u64> {
@@ -655,8 +737,9 @@ struct GVisorRecord {
     overlay_mounted: bool,
     nvproxy_enabled: bool,
     effective_network_mode: GVisorNetworkMode,
-    network: Option<GVisorNetworkAttachment>,
+    network: Option<VethSlotAttachment>,
     proxy_handle: Option<ProxyServerHandle>,
+    pinned_cpus: Option<PinnedEngineCpus>,
     active_execs: Arc<Mutex<HashMap<String, GVisorActiveExec>>>,
     writable_volumes: Vec<(String, PathBuf)>,
 }
@@ -670,6 +753,10 @@ struct GVisorCheckpointMeta {
     gpu_count: u32,
     has_runsc_image: bool,
     has_rootfs_archive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runsc_image_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rootfs_archive_digest: Option<String>,
 }
 
 /// Errors returned by [`GVisorRuntime`].
@@ -816,6 +903,12 @@ pub struct GVisorSpecOverrides {
     pub read_only_rootfs: bool,
     /// Host-managed VFS bind mounts served via `gofer` (ADR-015 §5).
     pub extra_vfs_binds: Vec<PreparedHostVfsBind>,
+    /// Optional SMT/NUMA pinned logical CPU list (`linux.resources.cpu.cpus`).
+    pub cpuset_cpus: Option<String>,
+    /// Optional NUMA memory node list (`linux.resources.cpu.mems`).
+    pub cpuset_mems: Option<String>,
+    /// Optional `cgroup v2` soft memory high watermark (`linux.resources.unified["memory.high"]`).
+    pub memory_high_bytes: Option<u64>,
 }
 
 /// Generates a hardened OCI Runtime Spec v1.0.2 `config.json` document enforcing
@@ -1010,19 +1103,33 @@ pub fn build_gvisor_oci_spec_json_with_options(
         }));
     }
 
-    let mut linux = json!({
-        "resources": {
-            "cpu": {
-                "quota": cpu_quota_us,
-                "period": CFS_PERIOD_US
-            },
-            "memory": {
-                "limit": memory_limit_bytes
-            },
-            "pids": {
-                "limit": pids_limit.max(16)
-            }
+    let mut cpu_resources = json!({
+        "quota": cpu_quota_us,
+        "period": CFS_PERIOD_US
+    });
+    if let Some(cpus) = &overrides.cpuset_cpus {
+        cpu_resources["cpus"] = json!(cpus);
+    }
+    if let Some(mems) = &overrides.cpuset_mems {
+        cpu_resources["mems"] = json!(mems);
+    }
+    let mut resources = json!({
+        "cpu": cpu_resources,
+        "memory": {
+            "limit": memory_limit_bytes
         },
+        "pids": {
+            "limit": pids_limit.max(16)
+        }
+    });
+    if let Some(high_bytes) = overrides.memory_high_bytes {
+        resources["unified"] = json!({
+            "memory.high": high_bytes.to_string()
+        });
+    }
+
+    let mut linux = json!({
+        "resources": resources,
         "namespaces": namespaces,
         "maskedPaths": [
             "/proc/acpi",
@@ -1821,34 +1928,6 @@ fn append_dir_to_tar<W: io::Write>(
     Ok(count)
 }
 
-fn clone_tree_cow(src: &Path, dst: &Path) -> Result<(), GVisorRuntimeError> {
-    fs::create_dir_all(dst)?;
-    let src_dir_meta = fs::symlink_metadata(src)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        let meta = fs::symlink_metadata(&src_path)?;
-        let ft = meta.file_type();
-        if ft.is_dir() {
-            clone_tree_cow(&src_path, &dst_path)?;
-        } else if ft.is_file() {
-            clone_file_cow(&src_path, &dst_path)?;
-            // `clone_file_cow` normalizes single-disk images to `0o600`; restore the
-            // original rootfs file mode so executables (`/bin/busybox`, shared libs) stay runnable.
-            let _ = fs::set_permissions(&dst_path, meta.permissions());
-        } else if ft.is_symlink() {
-            #[cfg(unix)]
-            {
-                let target = fs::read_link(&src_path)?;
-                std::os::unix::fs::symlink(target, &dst_path)?;
-            }
-        }
-    }
-    let _ = fs::set_permissions(dst, src_dir_meta.permissions());
-    Ok(())
-}
-
 type PreparedGVisorMounts = (Vec<Value>, Vec<(String, PathBuf)>);
 
 struct ResolvedGVisorImage {
@@ -1865,7 +1944,7 @@ struct StartedGVisorProxy {
 
 #[derive(Default)]
 struct PreparedGVisorNetwork {
-    network: Option<GVisorNetworkAttachment>,
+    network: Option<VethSlotAttachment>,
     proxy_handle: Option<ProxyServerHandle>,
     proxy_env: BTreeMap<String, String>,
 }
@@ -1876,47 +1955,129 @@ struct PreparedGVisorBundle {
     owns_bundle: bool,
     overlay_mounted: bool,
     effective_network_mode: GVisorNetworkMode,
-    network: Option<GVisorNetworkAttachment>,
+    network: Option<VethSlotAttachment>,
     proxy_handle: Option<ProxyServerHandle>,
+    pinned_cpus: Option<PinnedEngineCpus>,
     writable_volumes: Vec<(String, PathBuf)>,
 }
 
 /// Production [`RuntimeControl`] implementation backed by gVisor `runsc`
 /// (`IsolationClass::UserKernel`, supporting arbitrary OCI images, `overlayfs`,
-/// `veth`+`nftables` IMDS-blocked networking, built-in `mabox-proxy`, HTTP/GPU
-/// Serverless `DirectTcp` ingress, sub-core millicores, and `--nvproxy` GPU).
+/// pooled `veth`+single-table `nftables` IMDS-blocked networking, built-in
+/// `mabox-proxy`, HTTP/GPU Serverless `DirectTcp` ingress, sub-core millicores,
+/// SMT/NUMA CPU pinning, Track A reattach, async CAS checkpoints, and `--nvproxy` GPU).
 #[derive(Debug)]
 pub struct GVisorRuntime {
     config: GVisorRuntimeConfig,
     storage: LayerStore,
+    platform: EnginePlatform,
     sandboxes: HashMap<SandboxId, GVisorRecord>,
     used_cpu_millicores: u64,
     used_memory_mib: u64,
     allocated_gpu_devices: BTreeSet<String>,
-    allocated_net_slots: BTreeSet<u32>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     last_volume_syncs: HashMap<String, Vec<(String, String)>>,
+    last_checkpoint_upload_pending: HashMap<SandboxId, bool>,
 }
 
 impl GVisorRuntime {
-    /// Creates an empty gVisor runtime.
+    /// Creates an empty gVisor runtime initialized with its shared [`EnginePlatform`].
     #[must_use]
     pub fn new(mut config: GVisorRuntimeConfig) -> Self {
         let storage = config
             .storage
             .take()
             .unwrap_or_else(|| LayerStore::open_local_fs(config.state_dir.join("storage")));
+
+        let mut platform_cfg = EnginePlatformConfig::new(
+            "gvisor",
+            RuntimeBackendKind::GVisor,
+            &config.state_dir,
+            storage.clone(),
+        );
+        platform_cfg.host_preset = config.host_preset;
+        platform_cfg.pin_physical_cores = config.pin_physical_cores;
+        platform_cfg.cgroup_memory_high_pct = config.cgroup_memory_high_pct;
+        let pool_backend = match config.network_backend {
+            GVisorNetworkBackend::LinuxSystem => VethPoolBackend::LinuxSystem,
+            GVisorNetworkBackend::DryRun => VethPoolBackend::DryRun,
+        };
+        let preset_resolved =
+            EngineHostPresetConfig::resolve(RuntimeBackendKind::GVisor, config.host_preset);
+        let prewarm_target = config.net_prewarm_slots.unwrap_or_else(|| {
+            if config.network_mode == GVisorNetworkMode::Sandbox
+                && config.network_backend == GVisorNetworkBackend::LinuxSystem
+            {
+                preset_resolved.net_prewarm_slots
+            } else {
+                0
+            }
+        });
+        platform_cfg.net_pool = Some(VethPoolConfig::for_gvisor(pool_backend, prewarm_target));
+        let platform = EnginePlatform::new(platform_cfg);
+
         Self {
             config,
             storage,
+            platform,
             sandboxes: HashMap::new(),
             used_cpu_millicores: 0,
             used_memory_mib: 0,
             allocated_gpu_devices: BTreeSet::new(),
-            allocated_net_slots: BTreeSet::new(),
             last_telemetry: HashMap::new(),
             last_volume_syncs: HashMap::new(),
+            last_checkpoint_upload_pending: HashMap::new(),
         }
+    }
+
+    /// Returns the shared [`EnginePlatform`] powering this runtime.
+    #[must_use]
+    pub const fn platform(&self) -> &EnginePlatform {
+        &self.platform
+    }
+
+    /// Returns live [`VethSlotPoolStats`] for this runtime's pre-warmed network pool.
+    #[must_use]
+    pub fn net_pool_stats(&self) -> Option<VethSlotPoolStats> {
+        self.platform.net_pool().map(|p| p.stats())
+    }
+
+    /// Waits for all queued background async CAS uploads (volumes & `runsc`
+    /// checkpoints) to finish replicating to remote object storage.
+    pub fn flush_async_uploads(&self, timeout: Duration) -> bool {
+        self.platform.flush_async_uploads(timeout)
+    }
+
+    /// Takes and clears whether the most recent snapshot for `id` queued an
+    /// asynchronous remote CAS upload.
+    pub fn take_last_checkpoint_upload_pending(&mut self, id: &SandboxId) -> bool {
+        self.last_checkpoint_upload_pending
+            .remove(id)
+            .unwrap_or(false)
+    }
+
+    /// Triggers proactive Linux 6.1+ `cgroup v2` `memory.reclaim` for `id` if
+    /// its container cgroup path is resolvable.
+    pub fn reclaim_memory(&self, id: &SandboxId, reclaim_bytes: u64) -> bool {
+        let Some((_, pid)) = self.query_runsc_state(id.as_str()) else {
+            return false;
+        };
+        if pid == 0 {
+            return false;
+        }
+        let Ok(cgroup_raw) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+            return false;
+        };
+        let Some(rel) = cgroup_raw
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .map(|p| p.trim().trim_start_matches('/'))
+            .filter(|p| !p.is_empty())
+        else {
+            return false;
+        };
+        let cgroup_dir = Path::new("/sys/fs/cgroup").join(rel);
+        trigger_cgroup_v2_memory_reclaim(&cgroup_dir, reclaim_bytes)
     }
 
     /// Takes any `(volume_id, storage_digest_hex)` CAS sync results published
@@ -1975,7 +2136,7 @@ impl GVisorRuntime {
     pub fn network_attachment(&self, id: &SandboxId) -> Option<GVisorNetworkAttachment> {
         self.sandboxes
             .get(id)
-            .and_then(|record| record.network.clone())
+            .and_then(|record| record.network.as_ref().map(GVisorNetworkAttachment::from))
     }
 
     /// Builds a reusable OCI template directly on a KVM-free gVisor node:
@@ -2175,6 +2336,19 @@ impl GVisorRuntime {
     ///
     /// Returns [`GVisorRuntimeError::Io`] on directory scan failure.
     pub fn cleanup_orphaned_sandboxes(&self) -> Result<usize, GVisorRuntimeError> {
+        self.cleanup_orphaned_sandboxes_skipping(&HashSet::new())
+    }
+
+    /// Cleans up orphaned bundle directories while sparing active sandboxes and
+    /// any IDs listed in `skip_sandboxes` (e.g., Track A reattached sandboxes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GVisorRuntimeError::Io`] on directory scan failure.
+    pub fn cleanup_orphaned_sandboxes_skipping(
+        &self,
+        skip_sandboxes: &HashSet<String>,
+    ) -> Result<usize, GVisorRuntimeError> {
         let bundles_root = self.config.state_dir.join("bundles");
         if !bundles_root.is_dir() {
             return Ok(0);
@@ -2184,7 +2358,7 @@ impl GVisorRuntime {
         for entry in fs::read_dir(&bundles_root)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if active.contains(name.as_str()) {
+            if active.contains(name.as_str()) || skip_sandboxes.contains(&name) {
                 continue;
             }
             let mut del = self.command_for(self.config.network_mode, self.config.nvproxy);
@@ -2192,15 +2366,185 @@ impl GVisorRuntime {
             let _ = del.output();
             let bundle_path = entry.path();
             if let Ok(raw) = fs::read(bundle_path.join("gvisor-network.json"))
-                && let Ok(att) = serde_json::from_slice::<GVisorNetworkAttachment>(&raw)
+                && let Ok(att) = serde_json::from_slice::<VethSlotAttachment>(&raw)
             {
-                teardown_gvisor_veth_network(&att, self.config.network_backend);
+                self.platform.release_network(&att);
             }
+            self.platform.remove_detached(&name);
             unmount_overlay_if_mounted(&bundle_path.join("rootfs"));
             let _ = fs::remove_dir_all(&bundle_path);
             cleaned += 1;
         }
         Ok(cleaned)
+    }
+
+    /// Scans the Track A detached ledger and reattaches live `runsc` containers
+    /// whose IDs satisfy `predicate` with **0 ms container interruption**.
+    ///
+    /// Probes `runsc state <id>` for `"running"` / `"paused"`, restores CPU /
+    /// memory / GPU device reservations, reserves any active `VethSlotPool`
+    /// slot, and cleans up stale ledger entries for exited containers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GVisorRuntimeError::Io`] if scanning the reattach ledger fails.
+    pub fn reattach_sandboxes_matching<F>(
+        &mut self,
+        predicate: F,
+    ) -> Result<ReattachReport, GVisorRuntimeError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut report = ReattachReport::default();
+        let scan = self.platform.reattach_ledger().scan(predicate, |rec| {
+            rec.engine == "gvisor"
+                && rec.proxy_port.is_none()
+                && self.query_runsc_state(&rec.sandbox_id).is_some()
+        })?;
+
+        for stale in scan.stale {
+            self.platform.remove_detached(&stale.sandbox_id);
+        }
+
+        for rec in scan.live {
+            let Ok(sb_id) = SandboxId::new(rec.sandbox_id.clone()) else {
+                report.failed.push((
+                    rec.sandbox_id.clone(),
+                    "invalid sandbox_id in reattach record".to_owned(),
+                ));
+                continue;
+            };
+            let Some((state, pid)) = self.query_runsc_state(&rec.sandbox_id) else {
+                self.platform.remove_detached(&rec.sandbox_id);
+                continue;
+            };
+
+            let network = if let (
+                Some(slot),
+                Some(host_ip),
+                Some(container_ip),
+                Some(netns_name),
+                Some(host_veth),
+                Some(container_veth),
+                Some(nft_table),
+            ) = (
+                rec.net_slot,
+                rec.host_ip,
+                rec.container_ip,
+                rec.netns_name.clone(),
+                rec.host_veth.clone(),
+                rec.container_veth.clone(),
+                rec.nft_table.clone(),
+            ) {
+                self.platform.reserve_reattached_slot(slot);
+                Some(VethSlotAttachment {
+                    slot,
+                    netns_name: netns_name.clone(),
+                    netns_path: PathBuf::from(format!("/var/run/netns/{netns_name}")),
+                    host_veth,
+                    container_veth,
+                    host_ip,
+                    container_ip,
+                    proxy_port: rec.proxy_port,
+                    imds_blocked: true,
+                    nft_table,
+                    ruleset_path: rec.bundle_dir.join("nftables.conf"),
+                    from_prewarm_pool: false,
+                })
+            } else {
+                None
+            };
+
+            let effective_network_mode = if network.is_some() {
+                GVisorNetworkMode::Sandbox
+            } else if rec.share_host_network {
+                GVisorNetworkMode::Host
+            } else {
+                GVisorNetworkMode::None
+            };
+
+            let cpu_mc = u64::from(rec.cpu_millicores);
+            self.used_cpu_millicores = self.used_cpu_millicores.saturating_add(cpu_mc);
+            self.used_memory_mib = self.used_memory_mib.saturating_add(rec.memory_mib);
+            for dev in &rec.allocated_gpus {
+                self.allocated_gpu_devices.insert(dev.clone());
+            }
+
+            self.sandboxes.insert(
+                sb_id.clone(),
+                GVisorRecord {
+                    cpu_millicores: cpu_mc,
+                    memory_mib: rec.memory_mib,
+                    allocated_gpus: rec.allocated_gpus.clone(),
+                    bundle_dir: rec.bundle_dir.clone(),
+                    rootfs_dir: rec.rootfs_dir.clone(),
+                    owns_bundle: true,
+                    overlay_mounted: rec.overlay_mounted,
+                    nvproxy_enabled: rec.nvproxy_enabled,
+                    effective_network_mode,
+                    network,
+                    proxy_handle: None,
+                    pinned_cpus: None,
+                    active_execs: Arc::new(Mutex::new(HashMap::new())),
+                    writable_volumes: rec.writable_volumes.clone(),
+                },
+            );
+
+            report.reattached.push(ReattachedSandboxInfo {
+                sandbox_id: sb_id,
+                pid,
+                state,
+                vsock_path: rec.bundle_dir.clone(),
+                last_checkpoint: None,
+            });
+        }
+        Ok(report)
+    }
+
+    /// Prepares live gVisor containers for a rolling `mabox-node-agent` hot
+    /// upgrade (`KillMode=process`): drains pending async CAS uploads, keeps
+    /// proxy-less containers alive for Track A 0 ms reattach, marks containers
+    /// with an in-process `mabox-proxy` fail-closed, and stops idle pre-warmed
+    /// network slots without touching live container `veth`s.
+    pub fn prepare_for_upgrade(&mut self) -> UpgradeDrainReport {
+        let _ = self.platform.flush_async_uploads(Duration::from_secs(10));
+        let mut report = UpgradeDrainReport::default();
+        for (id, record) in &self.sandboxes {
+            if record.proxy_handle.is_none() {
+                report.detached_for_reattach.push(id.as_str().to_owned());
+            } else {
+                self.platform.remove_detached(id.as_str());
+                report.marked_fail_closed.push(id.as_str().to_owned());
+            }
+        }
+        self.platform.shutdown();
+        report
+    }
+
+    fn query_runsc_state(&self, sandbox_id: &str) -> Option<(SandboxState, u32)> {
+        let mut cmd = self.command_for(self.config.network_mode, self.config.nvproxy);
+        cmd.arg("state").arg(sandbox_id);
+        let out = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let parsed: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let status = parsed.get("status").and_then(Value::as_str)?;
+        let pid = parsed
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        match status {
+            "running" | "created" => Some((SandboxState::Running, pid)),
+            "paused" => Some((SandboxState::Paused, pid)),
+            _ => None,
+        }
     }
 
     /// Removes one local checkpoint directory under `<state_dir>/checkpoints/`.
@@ -2226,22 +2570,6 @@ impl GVisorRuntime {
             .join("checkpoints")
             .join(source_sandbox)
             .join(checkpoint_id)
-    }
-
-    fn allocate_net_slot(&mut self) -> Result<u32, GVisorRuntimeError> {
-        for slot in 1..=MAX_GVISOR_NET_SLOTS {
-            if !self.allocated_net_slots.contains(&slot) {
-                self.allocated_net_slots.insert(slot);
-                return Ok(slot);
-            }
-        }
-        Err(GVisorRuntimeError::InvalidBundle(
-            "exhausted gVisor veth network slots (16,382 active)".to_owned(),
-        ))
-    }
-
-    fn release_net_slot(&mut self, slot: u32) {
-        self.allocated_net_slots.remove(&slot);
     }
 
     fn resolve_secret_value(
@@ -2576,7 +2904,7 @@ impl GVisorRuntime {
                     let dst = bundle_dir
                         .join("shadows")
                         .join(sanitize_id_fragment(&mount.name));
-                    copy_gvisor_tree_cow_with_hides(&src, &dst, &mount.hide_paths)?;
+                    copy_tree_cow_with_hides(&src, &dst, &mount.hide_paths)?;
                     extra_mounts.push(json!({
                         "destination": mount.mount_path,
                         "type": "bind",
@@ -2617,12 +2945,7 @@ impl GVisorRuntime {
         }
         let mut synced = Vec::new();
         for (vol_id, vol_dir) in volumes {
-            if let Ok(digest_hex) = storage_mounts::publish_local_volume_dir_to_cas(
-                &self.storage,
-                &self.config.state_dir,
-                vol_id,
-                vol_dir,
-            ) {
+            if let Ok(digest_hex) = self.platform.publish_volume_dir_async(vol_id, vol_dir) {
                 synced.push((vol_id.clone(), digest_hex));
             }
         }
@@ -2650,51 +2973,42 @@ impl GVisorRuntime {
         effective_net_mode: GVisorNetworkMode,
     ) -> Result<PreparedGVisorNetwork, GVisorRuntimeError> {
         if effective_net_mode == GVisorNetworkMode::Sandbox {
-            let slot = self.allocate_net_slot()?;
-            let (host_ip, container_ip) =
-                allocate_gvisor_slot_ips(slot).map_err(GVisorRuntimeError::InvalidBundle)?;
-            let (bind_ip, advertise_ip) = match self.config.network_backend {
-                GVisorNetworkBackend::LinuxSystem => {
-                    (IpAddr::V4(Ipv4Addr::UNSPECIFIED), IpAddr::V4(host_ip))
-                }
-                GVisorNetworkBackend::DryRun => {
-                    (IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4(host_ip))
-                }
+            let bind_ip = match self.config.network_backend {
+                GVisorNetworkBackend::LinuxSystem => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                GVisorNetworkBackend::DryRun => IpAddr::V4(Ipv4Addr::LOCALHOST),
             };
             let StartedGVisorProxy {
                 handle: mut proxy_handle,
-                env: proxy_env,
+                env: mut proxy_env,
                 port: proxy_port,
-            } = match self.start_egress_proxy_if_needed(
+            } = self.start_egress_proxy_if_needed(
                 id,
                 policy,
                 rootfs_dir,
                 bind_ip,
-                advertise_ip,
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    self.release_net_slot(slot);
-                    return Err(err);
-                }
-            };
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )?;
 
-            match setup_gvisor_veth_network(
-                slot,
-                host_ip,
-                container_ip,
-                proxy_port,
-                &policy.network,
-                bundle_dir,
-                self.config.network_backend,
-            ) {
+            match self
+                .platform
+                .acquire_network(&policy.network, proxy_port, bundle_dir)
+            {
                 Ok(att) => {
+                    if let Some(port) = proxy_port {
+                        let proxy_url = format!("http://{}:{port}", att.host_ip);
+                        proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
+                        proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
+                        proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
+                        proxy_env.insert("https_proxy".to_owned(), proxy_url);
+                    }
+                    if let Ok(meta_bytes) = serde_json::to_vec_pretty(&att) {
+                        let _ = fs::write(bundle_dir.join("gvisor-network.json"), meta_bytes);
+                    }
                     if let Err(err) = write_gvisor_resolv_conf(rootfs_dir) {
                         if let Some(mut h) = proxy_handle.take() {
                             h.shutdown();
                         }
-                        teardown_gvisor_veth_network(&att, self.config.network_backend);
-                        self.release_net_slot(slot);
+                        self.platform.release_network(&att);
                         return Err(err);
                     }
                     return Ok(PreparedGVisorNetwork {
@@ -2707,7 +3021,6 @@ impl GVisorRuntime {
                     if let Some(mut h) = proxy_handle.take() {
                         h.shutdown();
                     }
-                    self.release_net_slot(slot);
                     return Err(GVisorRuntimeError::InvalidBundle(err));
                 }
             }
@@ -2762,13 +3075,10 @@ impl GVisorRuntime {
                 effective_network_mode,
                 network: None,
                 proxy_handle: None,
+                pinned_cpus: None,
                 writable_volumes: Vec::new(),
             });
         }
-
-        // 2) Resolve arbitrary OCI image (`oci-layout://`, remote registry, `cas://`, local dir,
-        //    or `default_rootfs_dir` fallback).
-        let resolved_img = self.resolve_and_materialize_oci_source(&spec.image_ref, policy)?;
 
         let bundle_dir = self.config.state_dir.join("bundles").join(id.as_str());
         let rootfs_dir = bundle_dir.join("rootfs");
@@ -2778,11 +3088,60 @@ impl GVisorRuntime {
         }
         fs::create_dir_all(&rootfs_dir)?;
 
-        let overlay_mounted = materialize_gvisor_rootfs_layer(
+        // 2) Optional lazy `mabox-vfs` OCI `lowerdir` (PR #66 integration).
+        let mut lazy_oci_lower: Option<PathBuf> = None;
+        if self.config.prefer_lazy_oci_vfs
+            && self.config.use_overlayfs
+            && let Some(vfs_mgr) = &self.config.vfs_manager
+            && !spec.image_ref.trim().is_empty()
+            && !Path::new(spec.image_ref.trim()).is_dir()
+            && !spec.image_ref.trim().starts_with("cas://")
+            && !spec.image_ref.trim().starts_with("oci-layout://")
+        {
+            let tenant_id = policy
+                .labels
+                .get("mabox.tenant")
+                .map_or("default", String::as_str);
+            let reg_auth = policy
+                .labels
+                .get("mabox.registry_auth_ref")
+                .map(String::as_str);
+            let secrets_map: HashMap<String, String> = self
+                .config
+                .secret_overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if let Ok(Some(bind)) = attach_lazy_oci_vfs_lowerdir(
+                vfs_mgr,
+                id.as_str(),
+                tenant_id,
+                spec.image_ref.trim(),
+                reg_auth,
+                None,
+                &secrets_map,
+            ) {
+                lazy_oci_lower = Some(bind.host_dir);
+            }
+        }
+
+        // 3) Resolve arbitrary OCI image (`oci-layout://`, remote registry, `cas://`, local dir,
+        //    or `default_rootfs_dir` fallback).
+        let resolved_img = if let Some(lower_dir) = lazy_oci_lower {
+            ResolvedGVisorImage {
+                rootfs_dir: lower_dir,
+                oci_metadata: TemplateOciMetadata::default(),
+            }
+        } else {
+            self.resolve_and_materialize_oci_source(&spec.image_ref, policy)?
+        };
+
+        let overlay_mounted = materialize_overlay_or_cow(
             &resolved_img.rootfs_dir,
             &bundle_dir,
             &rootfs_dir,
             self.config.use_overlayfs,
+            None,
         )?;
 
         let mut extra_vfs_binds = Vec::new();
@@ -2883,6 +3242,11 @@ impl GVisorRuntime {
             }
         }
 
+        let cpu_millicores = effective_cpu_millicores(spec.vcpu_count, policy.cpu_millicores);
+        let mem_bytes = u64::from(spec.memory_mib).saturating_mul(1024 * 1024);
+        let pinned_cpus = self.platform.pin_cpus(cpu_millicores);
+        let memory_high_bytes = self.platform.cgroup_memory_high_bytes(mem_bytes);
+
         let overrides = GVisorSpecOverrides {
             oci_metadata: resolved_img.oci_metadata,
             rootfs_dir: Some(rootfs_dir.clone()),
@@ -2893,6 +3257,11 @@ impl GVisorRuntime {
             pause_bin: self.config.pause_bin.clone(),
             read_only_rootfs: self.config.read_only_rootfs,
             extra_vfs_binds,
+            cpuset_cpus: pinned_cpus.as_ref().map(|p| p.cpuset_cpus().to_owned()),
+            cpuset_mems: pinned_cpus
+                .as_ref()
+                .and_then(|p| p.cpuset_mems().map(str::to_owned)),
+            memory_high_bytes,
         };
 
         let spec_json = build_gvisor_oci_spec_json_with_options(
@@ -2911,8 +3280,7 @@ impl GVisorRuntime {
                     h.shutdown();
                 }
                 if let Some(att) = &network {
-                    teardown_gvisor_veth_network(att, self.config.network_backend);
-                    self.release_net_slot(att.slot);
+                    self.platform.release_network(att);
                 }
                 if overlay_mounted {
                     unmount_overlay_if_mounted(&rootfs_dir);
@@ -2928,8 +3296,7 @@ impl GVisorRuntime {
                 h.shutdown();
             }
             if let Some(att) = &network {
-                teardown_gvisor_veth_network(att, self.config.network_backend);
-                self.release_net_slot(att.slot);
+                self.platform.release_network(att);
             }
             if overlay_mounted {
                 unmount_overlay_if_mounted(&rootfs_dir);
@@ -2946,6 +3313,7 @@ impl GVisorRuntime {
             effective_network_mode,
             network,
             proxy_handle,
+            pinned_cpus,
             writable_volumes,
         })
     }
@@ -3131,8 +3499,10 @@ impl RuntimeControl for GVisorRuntime {
                 handle.shutdown();
             }
             if let Some(att) = prepared.network.take() {
-                teardown_gvisor_veth_network(&att, self.config.network_backend);
-                self.release_net_slot(att.slot);
+                self.platform.release_network(&att);
+            }
+            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                vfs_mgr.teardown_sandbox(id.as_str(), None);
             }
             if prepared.overlay_mounted {
                 unmount_overlay_if_mounted(&prepared.rootfs_dir);
@@ -3142,6 +3512,45 @@ impl RuntimeControl for GVisorRuntime {
             }
             return Err(error);
         }
+
+        let started_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        let detached_rec = DetachedSandboxRecord {
+            sandbox_id: id.as_str().to_owned(),
+            engine: "gvisor".to_owned(),
+            tenant: policy.labels.get("mabox.tenant").cloned(),
+            bundle_dir: prepared.bundle_dir.clone(),
+            rootfs_dir: prepared.rootfs_dir.clone(),
+            overlay_mounted: prepared.overlay_mounted,
+            net_slot: prepared.network.as_ref().map(|a| a.slot),
+            host_ip: prepared.network.as_ref().map(|a| a.host_ip),
+            container_ip: prepared.network.as_ref().map(|a| a.container_ip),
+            netns_name: prepared.network.as_ref().map(|a| a.netns_name.clone()),
+            host_veth: prepared.network.as_ref().map(|a| a.host_veth.clone()),
+            container_veth: prepared.network.as_ref().map(|a| a.container_veth.clone()),
+            nft_table: prepared.network.as_ref().map(|a| a.nft_table.clone()),
+            proxy_port: prepared.network.as_ref().and_then(|a| a.proxy_port),
+            share_host_network: prepared.effective_network_mode == GVisorNetworkMode::Host,
+            pinned_cpus: prepared
+                .pinned_cpus
+                .as_ref()
+                .map_or_default(|p| p.logical_cpus().to_vec()),
+            cpu_millicores: u32::try_from(cpu_millicores).unwrap_or(u32::MAX),
+            memory_mib,
+            allocated_gpus: allocated_gpus.clone(),
+            writable_volumes: prepared.writable_volumes.clone(),
+            service_port: policy
+                .labels
+                .get("mabox.service_port")
+                .and_then(|p| p.parse::<u16>().ok()),
+            nvproxy_enabled,
+            started_unix_ms,
+        };
+        let _ = self.platform.record_detached(&detached_rec);
+
         self.sandboxes.insert(
             id.clone(),
             GVisorRecord {
@@ -3156,6 +3565,7 @@ impl RuntimeControl for GVisorRuntime {
                 effective_network_mode: prepared.effective_network_mode,
                 network: prepared.network,
                 proxy_handle: prepared.proxy_handle,
+                pinned_cpus: prepared.pinned_cpus,
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
                 writable_volumes: prepared.writable_volumes,
             },
@@ -3234,6 +3644,7 @@ impl RuntimeControl for GVisorRuntime {
 
         let mut has_rootfs_archive = false;
         let mut archive_bytes = 0_u64;
+        let mut rootfs_archive_digest = None;
         if rootfs_dir.is_dir() {
             let tar_path = cp_dir.join("rootfs.tar");
             let file = fs::File::create(&tar_path)?;
@@ -3242,7 +3653,31 @@ impl RuntimeControl for GVisorRuntime {
             builder.finish()?;
             archive_bytes = fs::metadata(&tar_path).map_or(0, |m| m.len());
             has_rootfs_archive = true;
+            if !checkpoint.local_only {
+                let label = format!("gv-cp-rootfs-{source_sandbox}-{}", checkpoint.id);
+                if let Ok(digest) = self
+                    .platform
+                    .async_cas()
+                    .commit_file_async(&label, &tar_path)
+                {
+                    rootfs_archive_digest = Some(digest.as_str().to_owned());
+                }
+            }
         }
+        let runsc_image_digest = if checkpoint.local_only {
+            None
+        } else {
+            let label = format!("gv-cp-img-{source_sandbox}-{}", checkpoint.id);
+            self.platform
+                .publish_dir_async(&label, &image_dir)
+                .ok()
+                .map(|d| d.as_str().to_owned())
+        };
+        let upload_pending =
+            !checkpoint.local_only && self.platform.async_cas().pending_count() > 0;
+        self.last_checkpoint_upload_pending
+            .insert(id.clone(), upload_pending);
+
         let meta = GVisorCheckpointMeta {
             source_sandbox,
             checkpoint_id: checkpoint.id.clone(),
@@ -3251,6 +3686,8 @@ impl RuntimeControl for GVisorRuntime {
             gpu_count,
             has_runsc_image: true,
             has_rootfs_archive,
+            runsc_image_digest,
+            rootfs_archive_digest,
         };
         let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|err| {
             GVisorRuntimeError::InvalidBundle(format!("failed to encode checkpoint meta: {err}"))
@@ -3323,12 +3760,48 @@ impl RuntimeControl for GVisorRuntime {
         fs::create_dir_all(&rootfs_dir)?;
 
         if meta.has_rootfs_archive {
-            let tar_file = fs::File::open(cp_dir.join("rootfs.tar"))?;
+            let local_tar = cp_dir.join("rootfs.tar");
+            let tar_path = if local_tar.is_file() {
+                local_tar
+            } else if let Some(raw_digest) = meta.rootfs_archive_digest.as_deref() {
+                let parsed = Digest::parse(raw_digest).map_err(|err| {
+                    GVisorRuntimeError::InvalidBundle(format!(
+                        "invalid checkpoint rootfs digest {raw_digest:?}: {err}"
+                    ))
+                })?;
+                let (_ref, blob_path) = self.storage.ensure_blob_local(&parsed)?;
+                blob_path
+            } else {
+                local_tar
+            };
+            let tar_file = fs::File::open(&tar_path)?;
             let mut archive = tar::Archive::new(tar_file);
             if let Err(err) = archive.unpack(&rootfs_dir) {
                 self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
                 let _ = fs::remove_dir_all(&bundle_dir);
                 return Err(GVisorRuntimeError::Io(err));
+            }
+        }
+
+        // Hydrate `runsc-image` from local/remote CAS when restoring on a cold peer node.
+        let runsc_image_dir = cp_dir.join("runsc-image");
+        if meta.has_runsc_image
+            && (!runsc_image_dir.is_dir()
+                || fs::read_dir(&runsc_image_dir).map_or(true, |mut it| it.next().is_none()))
+            && let Some(raw_digest) = meta.runsc_image_digest.as_deref()
+        {
+            let parsed = Digest::parse(raw_digest).map_err(|err| {
+                GVisorRuntimeError::InvalidBundle(format!(
+                    "invalid checkpoint runsc_image digest {raw_digest:?}: {err}"
+                ))
+            })?;
+            if let Err(err) = self
+                .platform
+                .hydrate_dir_from_cas(&parsed, &runsc_image_dir)
+            {
+                self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                let _ = fs::remove_dir_all(&bundle_dir);
+                return Err(GVisorRuntimeError::InvalidBundle(err));
             }
         }
 
@@ -3361,6 +3834,12 @@ impl RuntimeControl for GVisorRuntime {
             }
         };
 
+        let pinned_cpus = self
+            .platform
+            .pin_cpus(u32::try_from(cpu_millicores).unwrap_or(1000));
+        let memory_high_bytes = self
+            .platform
+            .cgroup_memory_high_bytes(reserved_mem.saturating_mul(1024 * 1024));
         let oci_metadata = load_oci_metadata_from_rootfs(&rootfs_dir).unwrap_or_default();
         let overrides = GVisorSpecOverrides {
             oci_metadata,
@@ -3372,6 +3851,11 @@ impl RuntimeControl for GVisorRuntime {
             pause_bin: self.config.pause_bin.clone(),
             read_only_rootfs: self.config.read_only_rootfs,
             extra_vfs_binds: Vec::new(),
+            cpuset_cpus: pinned_cpus.as_ref().map(|p| p.cpuset_cpus().to_owned()),
+            cpuset_mems: pinned_cpus
+                .as_ref()
+                .and_then(|p| p.cpuset_mems().map(str::to_owned)),
+            memory_high_bytes,
         };
         let spec_json = build_gvisor_oci_spec_json_with_options(
             id.as_str(),
@@ -3389,8 +3873,7 @@ impl RuntimeControl for GVisorRuntime {
                     h.shutdown();
                 }
                 if let Some(att) = &network {
-                    teardown_gvisor_veth_network(att, self.config.network_backend);
-                    self.release_net_slot(att.slot);
+                    self.platform.release_network(att);
                 }
                 self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
                 let _ = fs::remove_dir_all(&bundle_dir);
@@ -3408,7 +3891,7 @@ impl RuntimeControl for GVisorRuntime {
                 .arg("restore")
                 .arg("--detach")
                 .arg("--image-path")
-                .arg(cp_dir.join("runsc-image").as_os_str())
+                .arg(runsc_image_dir.as_os_str())
                 .arg("--bundle")
                 .arg(bundle_dir.as_os_str())
                 .arg(id.as_str());
@@ -3426,13 +3909,49 @@ impl RuntimeControl for GVisorRuntime {
                 h.shutdown();
             }
             if let Some(att) = &network {
-                teardown_gvisor_veth_network(att, self.config.network_backend);
-                self.release_net_slot(att.slot);
+                self.platform.release_network(att);
             }
             self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
             let _ = fs::remove_dir_all(&bundle_dir);
             return Err(err);
         }
+
+        let started_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        let detached_rec = DetachedSandboxRecord {
+            sandbox_id: id.as_str().to_owned(),
+            engine: "gvisor".to_owned(),
+            tenant: effective_policy.labels.get("mabox.tenant").cloned(),
+            bundle_dir: bundle_dir.clone(),
+            rootfs_dir: rootfs_dir.clone(),
+            overlay_mounted: false,
+            net_slot: network.as_ref().map(|a| a.slot),
+            host_ip: network.as_ref().map(|a| a.host_ip),
+            container_ip: network.as_ref().map(|a| a.container_ip),
+            netns_name: network.as_ref().map(|a| a.netns_name.clone()),
+            host_veth: network.as_ref().map(|a| a.host_veth.clone()),
+            container_veth: network.as_ref().map(|a| a.container_veth.clone()),
+            nft_table: network.as_ref().map(|a| a.nft_table.clone()),
+            proxy_port: network.as_ref().and_then(|a| a.proxy_port),
+            share_host_network: effective_network_mode == GVisorNetworkMode::Host,
+            pinned_cpus: pinned_cpus
+                .as_ref()
+                .map_or_default(|p| p.logical_cpus().to_vec()),
+            cpu_millicores: u32::try_from(cpu_millicores).unwrap_or(u32::MAX),
+            memory_mib: reserved_mem,
+            allocated_gpus: allocated_gpus.clone(),
+            writable_volumes: writable_volumes.clone(),
+            service_port: effective_policy
+                .labels
+                .get("mabox.service_port")
+                .and_then(|p| p.parse::<u16>().ok()),
+            nvproxy_enabled,
+            started_unix_ms,
+        };
+        let _ = self.platform.record_detached(&detached_rec);
 
         self.sandboxes.insert(
             id.clone(),
@@ -3448,6 +3967,7 @@ impl RuntimeControl for GVisorRuntime {
                 effective_network_mode,
                 network,
                 proxy_handle,
+                pinned_cpus,
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
                 writable_volumes,
             },
@@ -3488,9 +4008,10 @@ impl RuntimeControl for GVisorRuntime {
                 handle.shutdown();
             }
             if let Some(att) = record.network.take() {
-                teardown_gvisor_veth_network(&att, self.config.network_backend);
-                self.release_net_slot(att.slot);
+                self.platform.release_network(&att);
             }
+            self.platform.remove_detached(id.as_str());
+            drop(record.pinned_cpus.take());
             self.release_resources(
                 record.cpu_millicores,
                 record.memory_mib,
@@ -3505,236 +4026,6 @@ impl RuntimeControl for GVisorRuntime {
         }
         Ok(())
     }
-}
-
-fn materialize_gvisor_rootfs_layer(
-    lower_dir: &Path,
-    bundle_dir: &Path,
-    merged_dir: &Path,
-    prefer_overlayfs: bool,
-) -> Result<bool, GVisorRuntimeError> {
-    #[cfg(target_os = "linux")]
-    if prefer_overlayfs {
-        let upper_dir = bundle_dir.join("upper");
-        let work_dir = bundle_dir.join("work");
-        fs::create_dir_all(&upper_dir)?;
-        fs::create_dir_all(&work_dir)?;
-        let opts = format!(
-            "lowerdir={},upperdir={},workdir={}",
-            lower_dir.display(),
-            upper_dir.display(),
-            work_dir.display()
-        );
-        let status = Command::new("mount")
-            .args(["-t", "overlay", "overlay", "-o", &opts])
-            .arg(merged_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if status.is_ok_and(|s| s.success()) {
-            return Ok(true);
-        }
-        let _ = fs::remove_dir_all(&upper_dir);
-        let _ = fs::remove_dir_all(&work_dir);
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (bundle_dir, prefer_overlayfs);
-
-    clone_tree_cow(lower_dir, merged_dir)?;
-    Ok(false)
-}
-
-fn setup_gvisor_veth_network(
-    slot: u32,
-    host_ip: Ipv4Addr,
-    container_ip: Ipv4Addr,
-    proxy_port: Option<u16>,
-    policy: &NetworkPolicy,
-    bundle_dir: &Path,
-    backend: GVisorNetworkBackend,
-) -> Result<GVisorNetworkAttachment, String> {
-    let netns_name = format!("mbx_gv_{slot}");
-    let netns_path = PathBuf::from(format!("/var/run/netns/{netns_name}"));
-    let host_veth = format!("mbxg{slot}h");
-    let container_veth = format!("mbxg{slot}c");
-    let nft_table = format!("mbx_gv_fw_{slot}");
-    let ruleset_path = bundle_dir.join("nftables.conf");
-
-    let att = GVisorNetworkAttachment {
-        slot,
-        netns_name,
-        netns_path,
-        host_veth,
-        container_veth,
-        host_ip,
-        container_ip,
-        proxy_port,
-        imds_blocked: true,
-        nft_table,
-        ruleset_path: ruleset_path.clone(),
-    };
-
-    let ruleset = render_gvisor_nftables_ruleset(&att, policy)?;
-    fs::write(&ruleset_path, &ruleset)
-        .map_err(|err| format!("write gVisor nftables ruleset: {err}"))?;
-    let meta_bytes = serde_json::to_vec_pretty(&att)
-        .map_err(|err| format!("encode gVisor network metadata: {err}"))?;
-    fs::write(bundle_dir.join("gvisor-network.json"), meta_bytes)
-        .map_err(|err| format!("write gVisor network metadata: {err}"))?;
-
-    if backend == GVisorNetworkBackend::LinuxSystem {
-        apply_linux_gvisor_veth_and_nft(&att, &ruleset)?;
-    }
-
-    Ok(att)
-}
-
-#[cfg(target_os = "linux")]
-fn apply_linux_gvisor_veth_and_nft(
-    att: &GVisorNetworkAttachment,
-    ruleset: &str,
-) -> Result<(), String> {
-    use std::io::Write as _;
-
-    let run_ip = |args: &[&str]| -> Result<(), String> {
-        let out = Command::new("ip")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|err| format!("ip {args:?} spawn failed: {err}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "ip {args:?} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(())
-    };
-
-    let host_cidr = format!("{}/30", att.host_ip);
-    let container_cidr = format!("{}/30", att.container_ip);
-    let gw = att.host_ip.to_string();
-
-    let setup_res: Result<(), String> = (|| {
-        // Defensively clear any leftover netns/veth from a previous host crash
-        // before creating this slot cleanly.
-        let _ = run_ip(&["link", "del", &att.host_veth]);
-        let _ = run_ip(&["netns", "delete", &att.netns_name]);
-        run_ip(&["netns", "add", &att.netns_name])?;
-        run_ip(&[
-            "link",
-            "add",
-            &att.host_veth,
-            "type",
-            "veth",
-            "peer",
-            "name",
-            &att.container_veth,
-        ])?;
-        run_ip(&["link", "set", &att.container_veth, "netns", &att.netns_name])?;
-        run_ip(&["addr", "add", &host_cidr, "dev", &att.host_veth])?;
-        run_ip(&["link", "set", &att.host_veth, "up"])?;
-        run_ip(&["-n", &att.netns_name, "link", "set", "lo", "up"])?;
-        run_ip(&[
-            "-n",
-            &att.netns_name,
-            "link",
-            "set",
-            &att.container_veth,
-            "name",
-            "eth0",
-        ])?;
-        run_ip(&[
-            "-n",
-            &att.netns_name,
-            "addr",
-            "add",
-            &container_cidr,
-            "dev",
-            "eth0",
-        ])?;
-        run_ip(&["-n", &att.netns_name, "link", "set", "eth0", "up"])?;
-        run_ip(&[
-            "-n",
-            &att.netns_name,
-            "route",
-            "add",
-            "default",
-            "via",
-            &gw,
-            "dev",
-            "eth0",
-        ])?;
-
-        let mut nft = Command::new("nft")
-            .args(["-f", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| format!("spawn nft: {err}"))?;
-        if let Some(mut stdin) = nft.stdin.take() {
-            stdin
-                .write_all(ruleset.as_bytes())
-                .map_err(|err| format!("write nft stdin: {err}"))?;
-        }
-        let out = nft
-            .wait_with_output()
-            .map_err(|err| format!("wait nft: {err}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "nft apply failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(())
-    })();
-
-    if let Err(err) = setup_res {
-        teardown_gvisor_veth_network(att, GVisorNetworkBackend::LinuxSystem);
-        return Err(err);
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn apply_linux_gvisor_veth_and_nft(
-    _att: &GVisorNetworkAttachment,
-    _ruleset: &str,
-) -> Result<(), String> {
-    Err(
-        "GVisorNetworkBackend::LinuxSystem requires Linux; use GVisorNetworkBackend::DryRun on non-Linux hosts"
-            .to_owned(),
-    )
-}
-
-fn teardown_gvisor_veth_network(att: &GVisorNetworkAttachment, backend: GVisorNetworkBackend) {
-    #[cfg(target_os = "linux")]
-    if backend == GVisorNetworkBackend::LinuxSystem {
-        let _ = Command::new("nft")
-            .args(["delete", "table", "inet", &att.nft_table])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = Command::new("ip")
-            .args(["link", "del", &att.host_veth])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = Command::new("ip")
-            .args(["netns", "delete", &att.netns_name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (att, backend);
 }
 
 fn write_gvisor_resolv_conf(rootfs_dir: &Path) -> Result<(), GVisorRuntimeError> {
@@ -3803,62 +4094,6 @@ fn unpack_gvisor_tar_safely(tar_path: &Path, dest_dir: &Path) -> Result<(), GVis
                 }
                 let _ = fs::remove_file(&target);
                 let _ = std::os::unix::fs::symlink(link_target.as_ref(), &target);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn copy_gvisor_tree_cow_with_hides(
-    src: &Path,
-    dst: &Path,
-    hide_paths: &[String],
-) -> Result<(), GVisorRuntimeError> {
-    let hides: Vec<String> = hide_paths
-        .iter()
-        .map(|h| {
-            h.trim()
-                .trim_start_matches("./")
-                .trim_matches('/')
-                .to_owned()
-        })
-        .filter(|h| !h.is_empty())
-        .collect();
-    copy_gvisor_tree_cow_with_hides_inner(src, dst, Path::new(""), &hides)
-}
-
-fn copy_gvisor_tree_cow_with_hides_inner(
-    src: &Path,
-    dst: &Path,
-    rel_prefix: &Path,
-    hides: &[String],
-) -> Result<(), GVisorRuntimeError> {
-    fs::create_dir_all(dst)?;
-    for item in fs::read_dir(src)? {
-        let item = item?;
-        let name = item.file_name();
-        let rel = rel_prefix.join(&name);
-        let rel_slash = rel.to_string_lossy().replace('\\', "/");
-        if hides
-            .iter()
-            .any(|h| rel_slash == *h || rel_slash.starts_with(&format!("{h}/")))
-        {
-            continue;
-        }
-        let src_path = item.path();
-        let dst_path = dst.join(&name);
-        let meta = fs::symlink_metadata(&src_path)?;
-        let ft = meta.file_type();
-        if ft.is_dir() {
-            copy_gvisor_tree_cow_with_hides_inner(&src_path, &dst_path, &rel, hides)?;
-        } else if ft.is_file() {
-            clone_file_cow(&src_path, &dst_path)?;
-            let _ = fs::set_permissions(&dst_path, meta.permissions());
-        } else if ft.is_symlink() {
-            #[cfg(unix)]
-            {
-                let target = fs::read_link(&src_path)?;
-                std::os::unix::fs::symlink(target, &dst_path)?;
             }
         }
     }
@@ -4644,6 +4879,247 @@ mod tests {
         assert_eq!(hydrated, b"tensor-v1");
 
         rt_b.destroy(&sb_b).expect("destroy node-b");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn gvisor_engine_kit_pooled_net_cpu_pinning_track_a_reattach_and_cross_node_async_checkpoint() {
+        use mabox_storage::{
+            ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
+        };
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = temp_dir("gvisor-engine-kit");
+        let base_rootfs = root.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("app")).expect("mkdir app");
+        fs::write(base_rootfs.join("app/hello.txt"), b"from-base").expect("write hello");
+
+        // Mock `runsc` supporting `run`, `state`, `checkpoint`, `restore`, `kill`, `delete`.
+        let mock_runsc = root.join("mock-runsc.sh");
+        fs::write(
+            &mock_runsc,
+            r#"#!/bin/sh
+set -eu
+ROOT=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --root) ROOT="$2"; shift 2 ;;
+    --root=*) ROOT="${1#--root=}"; shift ;;
+    --platform=*|--network=*|--nvproxy|--nvproxy-docker=*) shift ;;
+    *) break ;;
+  esac
+done
+CMD="${1:-}"; shift || true
+case "$CMD" in
+  run)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    mkdir -p "$ROOT/mock-state/$ID"
+    echo "running" > "$ROOT/mock-state/$ID/status"
+    ;;
+  state)
+    ID="$1"
+    if [ -f "$ROOT/mock-state/$ID/status" ]; then
+      ST="$(cat "$ROOT/mock-state/$ID/status")"
+      printf '{"id":"%s","status":"%s","pid":5353}\n' "$ID" "$ST"
+    else
+      exit 1
+    fi
+    ;;
+  checkpoint)
+    IMG=""
+    ID=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --image-path) IMG="$2"; shift 2 ;;
+        --leave-running) shift ;;
+        *) ID="$1"; shift ;;
+      esac
+    done
+    mkdir -p "$IMG"
+    echo "gvisor-memory-pages-for-$ID" > "$IMG/pages.img"
+    ;;
+  restore)
+    IMG=""
+    ID=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --image-path) IMG="$2"; shift 2 ;;
+        --bundle) shift 2 ;;
+        --detach) shift ;;
+        *) ID="$1"; shift ;;
+      esac
+    done
+    test -f "$IMG/pages.img"
+    mkdir -p "$ROOT/mock-state/$ID"
+    echo "running" > "$ROOT/mock-state/$ID/status"
+    ;;
+  delete)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    rm -rf "$ROOT/mock-state/$ID"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+        )
+        .expect("write mock runsc");
+        fs::set_permissions(&mock_runsc, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(root.join("remote-cas")),
+        ));
+        let store_a = LayerStore::with_backend(
+            root.join("node-a-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+        let store_b = LayerStore::with_backend(
+            root.join("node-b-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+
+        let make_cfg_a = || {
+            let mut cfg = GVisorRuntimeConfig::new(&mock_runsc, &root, root.join("node-a"))
+                .with_capacity(4, 4096)
+                .with_gpus(2, vec!["gpu0".to_owned(), "gpu1".to_owned()])
+                .with_overlayfs(false)
+                .with_network_mode(GVisorNetworkMode::Sandbox)
+                .with_network_backend(GVisorNetworkBackend::DryRun)
+                .with_net_prewarm_slots(2)
+                .with_host_preset(HostPreset::AgentDensity)
+                .with_pin_physical_cores(true)
+                .with_storage(store_a.clone());
+            cfg.default_rootfs_dir = Some(base_rootfs.clone());
+            cfg
+        };
+
+        let mut rt_a = GVisorRuntime::new(make_cfg_a());
+        let spec = SandboxSpec {
+            image_ref: "python:3.12".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let policy = SandboxPolicy {
+            gpu_count: 1,
+            ..SandboxPolicy::default()
+        };
+
+        let sb1 = SandboxId::new("sb-gv-kit-1").expect("sb1");
+        rt_a.launch_with_policy(&sb1, &spec, &policy)
+            .expect("launch sb1");
+
+        // 1. Pooled single-table mbx_gv_fw + CPU pinning + cgroup v2 memory.high in OCI config.json!
+        let att1 = rt_a.network_attachment(&sb1).expect("net att1");
+        assert_eq!(att1.nft_table, "mbx_gv_fw");
+        assert_eq!(rt_a.available_gpus(), 1);
+        let cfg_json: Value = serde_json::from_slice(
+            &fs::read(root.join("node-a/bundles/sb-gv-kit-1/config.json")).expect("read oci cfg"),
+        )
+        .expect("parse oci cfg");
+        assert!(
+            cfg_json["linux"]["resources"]["cpu"]["cpus"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "gVisor cpuset.cpus must be set when physical core pinning is enabled"
+        );
+        assert_eq!(
+            cfg_json["linux"]["resources"]["unified"]["memory.high"].as_str(),
+            Some("429496729"),
+            "AgentDensity preset must set memory.high to 80% of 512 MiB"
+        );
+
+        // 2. Async CAS `runsc checkpoint` replicates both `runsc-image` and `rootfs.tar` to remote CAS!
+        fs::write(
+            root.join("node-a/bundles/sb-gv-kit-1/rootfs/app/checkpointed.txt"),
+            b"live-state-v1",
+        )
+        .expect("write live state");
+        let cp = CheckpointRef {
+            id: "cp-gv-1".to_owned(),
+            source_sandbox: None,
+            local_only: false,
+            eager_handoff: false,
+        };
+        rt_a.snapshot(&sb1, &cp).expect("gvisor snapshot");
+        assert!(rt_a.flush_async_uploads(Duration::from_secs(5)));
+
+        // 3. Track A 0ms hot-upgrade reattach: preserves live container, GPU reservation & net slot!
+        let drain = rt_a.prepare_for_upgrade();
+        assert_eq!(drain.detached_for_reattach, vec!["sb-gv-kit-1".to_owned()]);
+        drop(rt_a);
+
+        let mut rt_restarted = GVisorRuntime::new(make_cfg_a());
+        let reattach = rt_restarted
+            .reattach_sandboxes_matching(|_| true)
+            .expect("reattach live gvisor");
+        assert_eq!(reattach.reattached.len(), 1);
+        assert_eq!(reattach.reattached[0].sandbox_id.as_str(), "sb-gv-kit-1");
+        assert_eq!(reattach.reattached[0].pid, 5353);
+        assert_eq!(
+            rt_restarted.available_gpus(),
+            1,
+            "reattached GPU lease must stay reserved"
+        );
+        assert_eq!(
+            rt_restarted
+                .cleanup_orphaned_sandboxes_skipping(&reattach.reattached_ids())
+                .expect("cleanup orphans"),
+            0
+        );
+
+        let sb2 = SandboxId::new("sb-gv-kit-2").expect("sb2");
+        rt_restarted
+            .launch_with_policy(&sb2, &spec, &policy)
+            .expect("launch sb2 on second GPU & net slot");
+        let att2 = rt_restarted.network_attachment(&sb2).expect("att2");
+        assert_ne!(att1.slot, att2.slot);
+        assert_eq!(rt_restarted.available_gpus(), 0);
+        rt_restarted.destroy(&sb2).expect("destroy sb2");
+        rt_restarted.destroy(&sb1).expect("destroy sb1");
+
+        // 4. Cold peer Node B restores gVisor checkpoint from remote CAS (with ONLY metadata.json,
+        //    no local runsc-image or rootfs.tar!).
+        let src_meta = root.join("node-a/checkpoints/sb-gv-kit-1/cp-gv-1/metadata.json");
+        let dst_meta = root.join("node-b/checkpoints/sb-gv-kit-1/cp-gv-1/metadata.json");
+        fs::create_dir_all(dst_meta.parent().expect("parent")).expect("mkdir");
+        fs::copy(&src_meta, &dst_meta).expect("copy checkpoint metadata");
+
+        let mut cfg_b = GVisorRuntimeConfig::new(&mock_runsc, &root, root.join("node-b"))
+            .with_capacity(4, 4096)
+            .with_gpus(1, vec!["gpu0".to_owned()])
+            .with_overlayfs(false)
+            .with_network_mode(GVisorNetworkMode::Sandbox)
+            .with_network_backend(GVisorNetworkBackend::DryRun)
+            .with_storage(store_b);
+        cfg_b.default_rootfs_dir = Some(base_rootfs);
+        let mut rt_b = GVisorRuntime::new(cfg_b);
+        let sb_peer = SandboxId::new("sb-gv-peer-restored").expect("sb peer");
+        rt_b.restore(
+            &sb_peer,
+            &CheckpointRef {
+                id: "cp-gv-1".to_owned(),
+                source_sandbox: Some("sb-gv-kit-1".to_owned()),
+                local_only: false,
+                eager_handoff: false,
+            },
+        )
+        .expect("cold peer node hydrates runsc-image & rootfs from remote CAS");
+        assert_eq!(
+            fs::read(root.join("node-b/bundles/sb-gv-peer-restored/rootfs/app/checkpointed.txt"))
+                .expect("read restored file"),
+            b"live-state-v1"
+        );
+        rt_b.destroy(&sb_peer).expect("destroy peer");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

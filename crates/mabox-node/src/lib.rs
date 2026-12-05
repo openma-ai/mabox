@@ -55,6 +55,7 @@ mod container;
 pub mod cpu_pinning;
 pub mod crun;
 pub mod dormant_fs;
+pub mod engine_kit;
 mod gvisor;
 pub mod isolate;
 mod linux_ns;

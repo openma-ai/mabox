@@ -21,6 +21,7 @@ use mabox_control::{
 #[cfg(test)]
 use mabox_core::SandboxState;
 use mabox_core::{IsolationClass, RuntimeCapability, SandboxSpec};
+use mabox_node::engine_kit::EngineHostPresetConfig;
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
     CloudRuntimePolicy, ContainerRuntime, ContainerRuntimeConfig, ControlTransport, CrunRuntime,
@@ -47,6 +48,7 @@ use mabox_storage::{
     S3ObjectStore,
 };
 use mabox_uffd::{DEFAULT_PREFETCH_PAGES, is_supported as uffd_is_supported};
+use mabox_vfs::{OutboundEndpointPolicy, SandboxVfsManager};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -896,6 +898,7 @@ fn build_control_backend_runtime(
                     "1" | "true" | "yes"
                 )
             });
+            let host_settings = resolve_engine_host_settings(RuntimeBackendKind::GVisor)?;
             let mut cfg =
                 GVisorRuntimeConfig::new(runsc_bin, bundle_root, state_dir.join("gvisor"))
                     .with_capacity(initial_cpu, detected_mem)
@@ -904,7 +907,23 @@ fn build_control_backend_runtime(
                     .with_read_only_rootfs(read_only_rootfs)
                     .with_overlayfs(use_overlayfs)
                     .with_pull_remote_oci_images(pull_remote_oci)
-                    .with_run_oci_entrypoint(run_oci_entrypoint);
+                    .with_run_oci_entrypoint(run_oci_entrypoint)
+                    .with_host_preset(host_settings.host_preset)
+                    .with_prefer_lazy_oci_vfs(host_settings.prefer_lazy_oci_vfs);
+            if let Some(slots) = host_settings.net_prewarm_slots {
+                cfg = cfg.with_net_prewarm_slots(slots);
+            }
+            if let Some(pin) = host_settings.pin_physical_cores {
+                cfg = cfg.with_pin_physical_cores(pin);
+            }
+            if let Some(pct) = host_settings.cgroup_memory_high_pct {
+                cfg = cfg.with_cgroup_memory_high_pct(pct);
+            }
+            if let Ok(vfs_mgr) =
+                SandboxVfsManager::new(state_dir.join("vfs"), OutboundEndpointPolicy::from_env())
+            {
+                cfg = cfg.with_vfs_manager(Arc::new(vfs_mgr));
+            }
             cfg.platform = platform;
             cfg.capacity_cpu_millicores = capacity_cpu_millicores;
             cfg.local_dev = !cloud_only;
@@ -923,7 +942,8 @@ fn build_control_backend_runtime(
             cfg.profiles = profiles.clone();
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=gvisor platform={} network={} overlayfs={} pull_oci={} ro_rootfs={} nvproxy={} gpus={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
+                    "mabox-node-agent control transport ready runtime=gvisor preset={} platform={} network={} overlayfs={} pull_oci={} ro_rootfs={} nvproxy={} gpus={} cpu_ratio={} mem_ratio={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
+                    host_settings.host_preset.as_str(),
                     platform.as_str(),
                     network_mode.as_str(),
                     cfg.use_overlayfs,
@@ -931,12 +951,14 @@ fn build_control_backend_runtime(
                     cfg.read_only_rootfs,
                     cfg.nvproxy,
                     capacity_gpus,
+                    host_settings.overcommit.cpu_ratio,
+                    host_settings.overcommit.memory_ratio,
                 );
             }
             Ok((
                 ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(cfg))),
                 profiles,
-                OvercommitConfig::default(),
+                host_settings.overcommit,
                 Some(detected_mem),
             ))
         }
@@ -1014,13 +1036,30 @@ fn build_control_backend_runtime(
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
                 _ => default_net_mode,
             };
+            let host_settings = resolve_engine_host_settings(RuntimeBackendKind::Crun)?;
             cfg = cfg
                 .with_read_only_rootfs(read_only_rootfs)
                 .with_overlayfs(use_overlayfs)
                 .with_allow_tmp_exec(allow_tmp_exec)
                 .with_pull_remote_oci_images(pull_remote_oci)
                 .with_run_oci_entrypoint(run_oci_entrypoint)
-                .with_network_mode(network_mode);
+                .with_network_mode(network_mode)
+                .with_host_preset(host_settings.host_preset)
+                .with_prefer_lazy_oci_vfs(host_settings.prefer_lazy_oci_vfs);
+            if let Some(slots) = host_settings.net_prewarm_slots {
+                cfg = cfg.with_net_prewarm_slots(slots);
+            }
+            if let Some(pin) = host_settings.pin_physical_cores {
+                cfg = cfg.with_pin_physical_cores(pin);
+            }
+            if let Some(pct) = host_settings.cgroup_memory_high_pct {
+                cfg = cfg.with_cgroup_memory_high_pct(pct);
+            }
+            if let Ok(vfs_mgr) =
+                SandboxVfsManager::new(state_dir.join("vfs"), OutboundEndpointPolicy::from_env())
+            {
+                cfg = cfg.with_vfs_manager(Arc::new(vfs_mgr));
+            }
             if let Some(pause_bin) = env::var_os("MABOX_PAUSE_BIN").filter(|v| !v.is_empty()) {
                 cfg = cfg.with_pause_bin(PathBuf::from(pause_bin));
             }
@@ -1029,12 +1068,15 @@ fn build_control_backend_runtime(
             }
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=crun seccomp={} ro_rootfs={} overlayfs={} net={} pull_oci={} trusted_tenant_scope={:?} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    "mabox-node-agent control transport ready runtime=crun preset={} seccomp={} ro_rootfs={} overlayfs={} net={} pull_oci={} cpu_ratio={} mem_ratio={} trusted_tenant_scope={:?} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    host_settings.host_preset.as_str(),
                     cfg.enable_seccomp,
                     cfg.read_only_rootfs,
                     cfg.use_overlayfs,
                     cfg.network_mode.as_str(),
                     cfg.pull_remote_oci_images,
+                    host_settings.overcommit.cpu_ratio,
+                    host_settings.overcommit.memory_ratio,
                     cfg.trusted_tenant_scope,
                 );
             }
@@ -1042,7 +1084,7 @@ fn build_control_backend_runtime(
             Ok((
                 ManagedRuntime::Crun(Box::new(runtime)),
                 profiles,
-                OvercommitConfig::default(),
+                host_settings.overcommit,
                 Some(detected_mem),
             ))
         }
@@ -1090,11 +1132,16 @@ fn build_control_backend_runtime(
             let isolate_group_id = env::var("MABOX_ISOLATE_RUN_AS_GID")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok());
+            let host_settings = resolve_engine_host_settings(RuntimeBackendKind::Isolate)?;
             let mut cfg = IsolateRuntimeConfig::new(state_dir.join("isolate"), engine)
                 .with_precompile_wasm(precompile_wasm)
                 .with_pull_remote_oci_images(pull_remote_oci)
                 .with_readiness_timeout(readiness_timeout)
-                .with_run_as_uid_gid(isolate_user_id, isolate_group_id);
+                .with_run_as_uid_gid(isolate_user_id, isolate_group_id)
+                .with_host_preset(host_settings.host_preset);
+            if let Some(pin) = host_settings.pin_physical_cores {
+                cfg = cfg.with_pin_physical_cores(pin);
+            }
             if let Some(bin) = env::var_os("MABOX_WASMTIME_BIN") {
                 cfg = cfg.with_wasmtime_bin(PathBuf::from(bin));
             }
@@ -1106,11 +1153,14 @@ fn build_control_backend_runtime(
             }
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=isolate engine={} precompile={} pull_oci={} readiness_ms={} run_as_uid={:?} run_as_gid={:?} per_tenant_process={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    "mabox-node-agent control transport ready runtime=isolate preset={} engine={} precompile={} pull_oci={} readiness_ms={} cpu_ratio={} mem_ratio={} run_as_uid={:?} run_as_gid={:?} per_tenant_process={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    host_settings.host_preset.as_str(),
                     engine.as_str(),
                     cfg.precompile_wasm,
                     cfg.pull_remote_oci_images,
                     readiness_ms,
+                    host_settings.overcommit.cpu_ratio,
+                    host_settings.overcommit.memory_ratio,
                     cfg.run_as_uid,
                     cfg.run_as_gid,
                     cfg.require_per_tenant_process_isolation,
@@ -1120,7 +1170,7 @@ fn build_control_backend_runtime(
             Ok((
                 ManagedRuntime::Isolate(Box::new(runtime)),
                 profiles,
-                OvercommitConfig::default(),
+                host_settings.overcommit,
                 Some(detected_mem),
             ))
         }
@@ -3079,6 +3129,98 @@ fn parse_huge_pages_env(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ResolvedEngineHostSettings {
+    host_preset: HostPreset,
+    overcommit: OvercommitConfig,
+    pin_physical_cores: Option<bool>,
+    net_prewarm_slots: Option<usize>,
+    cgroup_memory_high_pct: Option<u8>,
+    prefer_lazy_oci_vfs: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_engine_host_settings_from_values(
+    backend: RuntimeBackendKind,
+    host_preset: HostPreset,
+    cpu_ratio: Option<&str>,
+    memory_ratio: Option<&str>,
+    reserve_mib: Option<&str>,
+    max_util_pct: Option<&str>,
+    max_cpu_util_pct: Option<&str>,
+    pin_physical_cores: Option<&str>,
+    net_prewarm_slots: Option<&str>,
+    cgroup_memory_high_pct: Option<&str>,
+    lazy_oci_vfs: Option<&str>,
+) -> ResolvedEngineHostSettings {
+    let base = EngineHostPresetConfig::resolve(backend, host_preset);
+    let mut overcommit = base.overcommit;
+    if cpu_ratio.is_some() {
+        overcommit.cpu_ratio = parse_overcommit_ratio(cpu_ratio, overcommit.cpu_ratio);
+    }
+    if memory_ratio.is_some() {
+        overcommit.memory_ratio = parse_overcommit_ratio(memory_ratio, overcommit.memory_ratio);
+    }
+    if let Some(reserve) = reserve_mib.and_then(|v| v.trim().parse::<u64>().ok()) {
+        overcommit.host_memory_reserve_mib = reserve;
+    }
+    if let Some(pct) = max_util_pct.and_then(|v| v.trim().parse::<u8>().ok()) {
+        overcommit.max_host_memory_utilization_pct = pct.min(99);
+    }
+    if let Some(pct) = max_cpu_util_pct.and_then(|v| v.trim().parse::<u8>().ok()) {
+        overcommit.max_host_cpu_utilization_pct = pct.min(99);
+    }
+    let pin_override = pin_physical_cores.and_then(|raw| {
+        let lower = raw.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    });
+    let prewarm_override = net_prewarm_slots.and_then(|v| v.trim().parse::<usize>().ok());
+    let mem_high_override =
+        cgroup_memory_high_pct.and_then(|v| v.trim().parse::<u8>().ok().map(|p| p.min(99)));
+    let prefer_lazy_oci_vfs = lazy_oci_vfs.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    });
+    ResolvedEngineHostSettings {
+        host_preset,
+        overcommit,
+        pin_physical_cores: pin_override,
+        net_prewarm_slots: prewarm_override,
+        cgroup_memory_high_pct: mem_high_override,
+        prefer_lazy_oci_vfs,
+    }
+}
+
+fn resolve_engine_host_settings(
+    backend: RuntimeBackendKind,
+) -> Result<ResolvedEngineHostSettings, Box<dyn std::error::Error>> {
+    let host_preset =
+        HostPreset::from_env().map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    Ok(resolve_engine_host_settings_from_values(
+        backend,
+        host_preset,
+        env::var("MABOX_CPU_OVERCOMMIT_RATIO").ok().as_deref(),
+        env::var("MABOX_MEMORY_OVERCOMMIT_RATIO").ok().as_deref(),
+        env::var("MABOX_HOST_MEMORY_RESERVE_MIB").ok().as_deref(),
+        env::var("MABOX_MAX_HOST_MEMORY_UTILIZATION_PCT")
+            .ok()
+            .as_deref(),
+        env::var("MABOX_MAX_HOST_CPU_UTILIZATION_PCT")
+            .ok()
+            .as_deref(),
+        env::var("MABOX_PIN_PHYSICAL_CORES").ok().as_deref(),
+        env::var("MABOX_NET_PREWARM_SLOTS").ok().as_deref(),
+        env::var("MABOX_CGROUP_MEMORY_HIGH_PCT").ok().as_deref(),
+        env::var("MABOX_LAZY_OCI_VFS").ok().as_deref(),
+    ))
+}
+
 fn parse_overcommit_config(
     preset: HostPreset,
     cpu_ratio: Option<&str>,
@@ -4718,5 +4860,49 @@ MemAvailable:   12000000 kB
         assert_eq!(encoded["active_ingress_sandboxes"][0], "sb-vnc");
         assert_eq!(encoded["recent_activity_sandboxes"][0], "sb-exec");
         assert_eq!(encoded["cached_artifacts"][0], "cp:tmpl-py-v1/golden-v1");
+    }
+
+    #[test]
+    fn engine_host_settings_inherit_semantic_presets_and_honor_explicit_overrides() {
+        let gv_density = super::resolve_engine_host_settings_from_values(
+            super::RuntimeBackendKind::GVisor,
+            HostPreset::AgentDensity,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!((gv_density.overcommit.cpu_ratio - 3.0).abs() < f64::EPSILON);
+        assert!((gv_density.overcommit.memory_ratio - 2.0).abs() < f64::EPSILON);
+        assert!(gv_density.pin_physical_cores.is_none());
+        assert!(!gv_density.prefer_lazy_oci_vfs);
+
+        let crun_override = super::resolve_engine_host_settings_from_values(
+            super::RuntimeBackendKind::Crun,
+            HostPreset::Balanced,
+            Some("4.0"),
+            Some("1.75"),
+            Some("1024"),
+            Some("88"),
+            Some("92"),
+            Some("true"),
+            Some("12"),
+            Some("78"),
+            Some("true"),
+        );
+        assert!((crun_override.overcommit.cpu_ratio - 4.0).abs() < f64::EPSILON);
+        assert!((crun_override.overcommit.memory_ratio - 1.75).abs() < f64::EPSILON);
+        assert_eq!(crun_override.overcommit.host_memory_reserve_mib, 1024);
+        assert_eq!(crun_override.overcommit.max_host_memory_utilization_pct, 88);
+        assert_eq!(crun_override.overcommit.max_host_cpu_utilization_pct, 92);
+        assert_eq!(crun_override.pin_physical_cores, Some(true));
+        assert_eq!(crun_override.net_prewarm_slots, Some(12));
+        assert_eq!(crun_override.cgroup_memory_high_pct, Some(78));
+        assert!(crun_override.prefer_lazy_oci_vfs);
     }
 }

@@ -1,0 +1,643 @@
+//! Non-blocking local-first CAS writeback with durable WAL and bounded
+//! background remote replication (migrating ADR-013 PR C to `crun`, `gVisor`,
+//! and every future sandbox engine).
+//!
+//! ## Why local-first + async WAL?
+//! Synchronous `tar -> put_file -> S3/GCS upload` stalls `pause()`, `snapshot()`,
+//! and `destroy()` for hundreds of milliseconds to seconds on cloud object
+//! storage. [`AsyncCasWriteback`] splits durability cleanly:
+//! 1. **Hot path (<10 ms)**: packs the directory or file, commits locally into
+//!    `LayerStore` CAS (`put_file_local_only`), pins the digest against GC,
+//!    atomically persists a WAL entry under `<storage_root>/pending_engine_uploads/`,
+//!    and returns the content-addressed [`Digest`] immediately.
+//! 2. **Background worker**: drains queued digests via
+//!    `LayerStore::publish_local_blob_remote` with bounded retries and
+//!    exponential backoff, removes the WAL entry, and unpins the digest once
+//!    remote replication succeeds.
+//! 3. **Crash recovery**: on startup (`AsyncCasWriteback::new`), any WAL entries
+//!    left behind by a crash are immediately pinned and re-enqueued so zero
+//!    local commits are lost before reaching object storage.
+
+use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use mabox_control::validate_volume_id;
+use mabox_storage::{Digest, LayerStore};
+use serde::{Deserialize, Serialize};
+use tracing::{debug, warn};
+
+use crate::storage_mounts;
+
+static ASYNC_TAR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Default maximum retry attempts per pending upload before leaving the WAL on
+/// disk for restart recovery.
+const DEFAULT_MAX_RETRIES: u32 = 5;
+const BASE_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Durable WAL record persisted under `<storage_root>/pending_engine_uploads/`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingEngineUpload {
+    pub digest: String,
+    pub label: String,
+    pub enqueued_unix_ms: u64,
+}
+
+/// Snapshot of asynchronous CAS writeback metrics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AsyncCasStats {
+    pub committed_local: u64,
+    pub uploaded_remote: u64,
+    pub upload_failures: u64,
+    pub pending: usize,
+}
+
+#[derive(Default)]
+struct WritebackQueue {
+    queue: VecDeque<PendingEngineUpload>,
+    in_flight: HashSet<String>,
+    active_uploads: usize,
+    committed_local: u64,
+    uploaded_remote: u64,
+    upload_failures: u64,
+    shutdown: bool,
+}
+
+struct WritebackInner {
+    storage: LayerStore,
+    wal_dir: PathBuf,
+    max_retries: u32,
+    state: Mutex<WritebackQueue>,
+    cv: Condvar,
+}
+
+/// Shared, thread-safe local-first CAS commit + asynchronous remote writeback
+/// coordinator.
+pub struct AsyncCasWriteback {
+    inner: Arc<WritebackInner>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for AsyncCasWriteback {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let stats = self.stats();
+        formatter
+            .debug_struct("AsyncCasWriteback")
+            .field("wal_dir", &self.inner.wal_dir)
+            .field("stats", &stats)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncCasWriteback {
+    /// Creates an [`AsyncCasWriteback`] coordinator backed by `storage`,
+    /// replaying any crash-surviving WAL entries immediately on a background
+    /// worker thread.
+    #[must_use]
+    pub fn new(storage: LayerStore) -> Self {
+        Self::with_max_retries(storage, DEFAULT_MAX_RETRIES)
+    }
+
+    /// Creates an [`AsyncCasWriteback`] coordinator with an explicit per-blob
+    /// retry cap (primarily used in tests).
+    #[must_use]
+    pub fn with_max_retries(storage: LayerStore, max_retries: u32) -> Self {
+        let wal_dir = storage.root().join("pending_engine_uploads");
+        let inner = Arc::new(WritebackInner {
+            storage,
+            wal_dir,
+            max_retries: max_retries.max(1),
+            state: Mutex::new(WritebackQueue::default()),
+            cv: Condvar::new(),
+        });
+
+        let replayed = Self::scan_wal_dir(&inner.wal_dir);
+        if !replayed.is_empty() {
+            let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+            for entry in replayed {
+                if let Ok(digest) = Digest::parse(&entry.digest) {
+                    if guard.in_flight.insert(entry.digest.clone()) {
+                        inner.storage.pin_upload_digests(&[digest]);
+                        guard.queue.push_back(entry);
+                    }
+                } else {
+                    Self::remove_wal_file(&inner.wal_dir, &entry.digest);
+                }
+            }
+        }
+
+        let worker_inner = Arc::clone(&inner);
+        let handle = thread::Builder::new()
+            .name("mabox-engine-cas-wb".to_owned())
+            .spawn(move || Self::worker_loop(&worker_inner))
+            .ok();
+
+        Self {
+            inner,
+            worker: Mutex::new(handle),
+        }
+    }
+
+    /// Returns the underlying [`LayerStore`].
+    #[must_use]
+    pub fn storage(&self) -> &LayerStore {
+        &self.inner.storage
+    }
+
+    /// Returns the WAL directory path (`<storage_root>/pending_engine_uploads`).
+    #[must_use]
+    pub fn wal_dir(&self) -> &Path {
+        &self.inner.wal_dir
+    }
+
+    /// Returns current queue & upload statistics.
+    #[must_use]
+    pub fn stats(&self) -> AsyncCasStats {
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        AsyncCasStats {
+            committed_local: guard.committed_local,
+            uploaded_remote: guard.uploaded_remote,
+            upload_failures: guard.upload_failures,
+            pending: guard.in_flight.len(),
+        }
+    }
+
+    /// Returns the number of blobs currently queued or actively uploading to
+    /// remote object storage.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_flight
+            .len()
+    }
+
+    /// Commits a regular file locally into CAS immediately and schedules remote
+    /// replication asynchronously via the durable WAL when a remote backend is
+    /// configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string when local CAS commit or WAL write
+    /// fails.
+    pub fn commit_file_async(&self, label: &str, source_path: &Path) -> Result<Digest, String> {
+        let blob_ref = self
+            .inner
+            .storage
+            .put_file_local_only(source_path)
+            .map_err(|err| format!("local CAS commit for {label:?} failed: {err}"))?;
+        let digest = blob_ref.digest;
+
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.committed_local = guard.committed_local.saturating_add(1);
+
+        if self.inner.storage.has_remote() {
+            let digest_hex = digest.as_str().to_owned();
+            if guard.in_flight.insert(digest_hex.clone()) {
+                let entry = PendingEngineUpload {
+                    digest: digest_hex,
+                    label: label.to_owned(),
+                    enqueued_unix_ms: unix_now_ms(),
+                };
+                if let Err(err) = Self::write_wal_file(&self.inner.wal_dir, &entry) {
+                    guard.in_flight.remove(&entry.digest);
+                    return Err(err);
+                }
+                self.inner
+                    .storage
+                    .pin_upload_digests(std::slice::from_ref(&digest));
+                guard.queue.push_back(entry);
+                self.inner.cv.notify_one();
+            }
+        }
+        Ok(digest)
+    }
+
+    /// Deterministically archives `src_dir` into a temporary tarball under
+    /// `staging_root`, commits it locally into CAS, and enqueues asynchronous
+    /// remote replication.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if packing or local CAS commit fails.
+    pub fn publish_dir_async(
+        &self,
+        label: &str,
+        src_dir: &Path,
+        staging_root: &Path,
+    ) -> Result<Digest, String> {
+        fs::create_dir_all(staging_root).map_err(|err| {
+            format!(
+                "create staging dir {} for {label:?}: {err}",
+                staging_root.display()
+            )
+        })?;
+        let safe_label = sanitize_fragment(label);
+        let seq = ASYNC_TAR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_tar = staging_root.join(format!(
+            ".async-cas-{safe_label}-{}-{seq}.tar",
+            std::process::id()
+        ));
+        if let Err(err) = storage_mounts::pack_directory_to_tar(src_dir, &tmp_tar) {
+            let _ = fs::remove_file(&tmp_tar);
+            return Err(err);
+        }
+        let res = self.commit_file_async(label, &tmp_tar);
+        let _ = fs::remove_file(&tmp_tar);
+        res
+    }
+
+    /// Commits a directory-backed writable volume locally into CAS, updates its
+    /// local `.digest` marker, and replicates the blob remotely asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on invalid `volume_id`, tar packing,
+    /// or local CAS commit failure.
+    pub fn publish_volume_dir_async(
+        &self,
+        state_dir: &Path,
+        volume_id: &str,
+        vol_dir: &Path,
+    ) -> Result<String, String> {
+        validate_volume_id(volume_id).map_err(|err| err.to_string())?;
+        let volumes_root = state_dir.join("volumes");
+        let digest = self.publish_dir_async(volume_id, vol_dir, &volumes_root)?;
+        let digest_hex = digest.as_str().to_owned();
+        let marker = volumes_root.join(format!(".{volume_id}.digest"));
+        let _ = fs::write(&marker, digest_hex.as_bytes());
+        Ok(digest_hex)
+    }
+
+    /// Hydrates a directory from CAS (fetching from remote object storage on
+    /// demand if not present locally) with strict zip-slip protection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string when CAS fetch or tar extraction fails.
+    pub fn hydrate_dir_from_cas(&self, digest: &Digest, dest_dir: &Path) -> Result<(), String> {
+        let (_blob_ref, blob_path) = self
+            .inner
+            .storage
+            .ensure_blob_local(digest)
+            .map_err(|err| format!("fetch CAS blob {digest} failed: {err}"))?;
+        storage_mounts::unpack_directory_from_tar(&blob_path, dest_dir)
+    }
+
+    /// Blocks until all currently queued remote uploads finish or `timeout`
+    /// expires. Returns `true` when the queue drained completely.
+    pub fn flush_all(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while !guard.in_flight.is_empty() || guard.active_uploads > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_guard, wait_res) = self
+                .inner
+                .cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next_guard;
+            if wait_res.timed_out() && (!guard.in_flight.is_empty() || guard.active_uploads > 0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Signals the background worker to stop and waits for it to exit cleanly.
+    pub fn shutdown(&self) {
+        {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.shutdown = true;
+            self.inner.cv.notify_all();
+        }
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    fn worker_loop(inner: &Arc<WritebackInner>) {
+        loop {
+            let next_entry = {
+                let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+                while guard.queue.is_empty() && !guard.shutdown {
+                    guard = inner.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                }
+                if guard.shutdown && guard.queue.is_empty() {
+                    return;
+                }
+                let entry = guard.queue.pop_front();
+                if entry.is_some() {
+                    guard.active_uploads = guard.active_uploads.saturating_add(1);
+                }
+                entry
+            };
+
+            let Some(entry) = next_entry else {
+                continue;
+            };
+
+            let uploaded_ok = Self::process_one(inner, &entry);
+
+            let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.active_uploads = guard.active_uploads.saturating_sub(1);
+            guard.in_flight.remove(&entry.digest);
+            if uploaded_ok {
+                guard.uploaded_remote = guard.uploaded_remote.saturating_add(1);
+            } else {
+                guard.upload_failures = guard.upload_failures.saturating_add(1);
+            }
+            if guard.in_flight.is_empty() && guard.active_uploads == 0 {
+                inner.cv.notify_all();
+            }
+        }
+    }
+
+    fn process_one(inner: &Arc<WritebackInner>, entry: &PendingEngineUpload) -> bool {
+        let Ok(digest) = Digest::parse(&entry.digest) else {
+            Self::remove_wal_file(&inner.wal_dir, &entry.digest);
+            return false;
+        };
+
+        let mut backoff = BASE_RETRY_BACKOFF;
+        for attempt in 1..=inner.max_retries {
+            match inner.storage.publish_local_blob_remote(&digest) {
+                Ok(published) => {
+                    Self::remove_wal_file(&inner.wal_dir, &entry.digest);
+                    inner.storage.unpin_upload_digests(&[digest]);
+                    debug!(
+                        label = %entry.label,
+                        digest = %entry.digest,
+                        published,
+                        "async engine CAS writeback completed"
+                    );
+                    return true;
+                }
+                Err(err) => {
+                    warn!(
+                        label = %entry.label,
+                        digest = %entry.digest,
+                        attempt,
+                        max_retries = inner.max_retries,
+                        error = %err,
+                        "async engine CAS remote upload failed"
+                    );
+                    if attempt < inner.max_retries {
+                        let shutdown_now = {
+                            let guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            if guard.shutdown {
+                                true
+                            } else {
+                                let (g, _) = inner
+                                    .cv
+                                    .wait_timeout(guard, backoff)
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                g.shutdown
+                            }
+                        };
+                        if shutdown_now {
+                            // Keep WAL file on disk for next startup replay; unpin in-memory.
+                            inner.storage.unpin_upload_digests(&[digest]);
+                            return false;
+                        }
+                        backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                    }
+                }
+            }
+        }
+
+        // Exhausted retries: leave WAL on disk so restart replays it, release memory pin.
+        inner.storage.unpin_upload_digests(&[digest]);
+        false
+    }
+
+    fn wal_path(wal_dir: &Path, digest: &str) -> PathBuf {
+        let safe = sanitize_fragment(digest);
+        wal_dir.join(format!("{safe}.json"))
+    }
+
+    fn write_wal_file(wal_dir: &Path, entry: &PendingEngineUpload) -> Result<(), String> {
+        fs::create_dir_all(wal_dir)
+            .map_err(|err| format!("create async CAS WAL dir {}: {err}", wal_dir.display()))?;
+        let final_path = Self::wal_path(wal_dir, &entry.digest);
+        let tmp_path = wal_dir.join(format!(
+            ".{}-{}.tmp",
+            sanitize_fragment(&entry.digest),
+            std::process::id()
+        ));
+        let encoded = serde_json::to_vec_pretty(entry)
+            .map_err(|err| format!("encode async CAS WAL entry: {err}"))?;
+        fs::write(&tmp_path, encoded)
+            .map_err(|err| format!("write async CAS WAL temp {}: {err}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &final_path)
+            .map_err(|err| format!("commit async CAS WAL {}: {err}", final_path.display()))?;
+        Ok(())
+    }
+
+    fn remove_wal_file(wal_dir: &Path, digest: &str) {
+        let _ = fs::remove_file(Self::wal_path(wal_dir, digest));
+    }
+
+    fn scan_wal_dir(wal_dir: &Path) -> Vec<PendingEngineUpload> {
+        let Ok(entries) = fs::read_dir(wal_dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read(&path)
+                && let Ok(rec) = serde_json::from_slice::<PendingEngineUpload>(&raw)
+            {
+                out.push(rec);
+            }
+        }
+        out.sort_by_key(|r| r.enqueued_unix_ms);
+        out
+    }
+}
+
+impl Drop for AsyncCasWriteback {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn sanitize_fragment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mabox_storage::{
+        ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
+    };
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-async-cas-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn async_cas_commits_locally_and_replicates_to_remote_peer_with_wal_cleanup() {
+        let dir = temp_dir("remote-replicate");
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(dir.join("remote")),
+        ));
+        let store1 = LayerStore::with_backend(
+            dir.join("node1"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+        let store2 = LayerStore::with_backend(
+            dir.join("node2"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+
+        let src_dir = dir.join("vol-data");
+        fs::create_dir_all(src_dir.join("nested")).expect("mkdir");
+        fs::write(src_dir.join("nested/state.txt"), b"persisted-across-nodes").expect("write");
+
+        let wb1 = AsyncCasWriteback::new(store1);
+        let digest = wb1
+            .publish_dir_async("vol-a", &src_dir, &dir.join("staging"))
+            .expect("local commit + async enqueue");
+        assert!(
+            wb1.flush_all(Duration::from_secs(5)),
+            "background worker should drain upload queue"
+        );
+        let stats = wb1.stats();
+        assert_eq!(stats.committed_local, 1);
+        assert_eq!(stats.uploaded_remote, 1);
+        assert_eq!(stats.pending, 0);
+        assert!(
+            !AsyncCasWriteback::wal_path(wb1.wal_dir(), digest.as_str()).exists(),
+            "WAL file must be deleted once remote upload completes"
+        );
+
+        // Peer node2 hydrates the directory seamlessly from remote CAS.
+        let wb2 = AsyncCasWriteback::new(store2);
+        let restored_dir = dir.join("restored");
+        wb2.hydrate_dir_from_cas(&digest, &restored_dir)
+            .expect("peer hydrate");
+        assert_eq!(
+            fs::read(restored_dir.join("nested/state.txt")).expect("read restored"),
+            b"persisted-across-nodes"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_cas_replays_persisted_wal_entries_after_crash_restart() {
+        let dir = temp_dir("wal-replay");
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(dir.join("remote")),
+        ));
+        let store1 = LayerStore::with_backend(
+            dir.join("node1"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+        let store2 = LayerStore::with_backend(
+            dir.join("node2"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+
+        // Simulate a process crash right after local CAS commit + WAL write,
+        // before remote upload ever ran.
+        let payload = dir.join("checkpoint.tar");
+        fs::write(&payload, b"crash-surviving-checkpoint-blob").expect("write payload");
+        let local_blob = store1.put_file_local_only(&payload).expect("local put");
+        assert!(store2.ensure_blob_local(&local_blob.digest).is_err());
+
+        let wal_dir = store1.root().join("pending_engine_uploads");
+        AsyncCasWriteback::write_wal_file(
+            &wal_dir,
+            &PendingEngineUpload {
+                digest: local_blob.digest.as_str().to_owned(),
+                label: "recovered-cp".to_owned(),
+                enqueued_unix_ms: unix_now_ms(),
+            },
+        )
+        .expect("write simulated crash WAL");
+
+        // Starting a fresh AsyncCasWriteback replays the WAL and publishes to remote!
+        let recovered = AsyncCasWriteback::new(store1);
+        assert!(recovered.flush_all(Duration::from_secs(5)));
+        assert_eq!(recovered.stats().uploaded_remote, 1);
+        assert!(!AsyncCasWriteback::wal_path(&wal_dir, local_blob.digest.as_str()).exists());
+
+        let (_ref, peer_path) = store2
+            .ensure_blob_local(&local_blob.digest)
+            .expect("peer fetches replayed blob");
+        assert_eq!(
+            fs::read(peer_path).expect("read replayed"),
+            b"crash-surviving-checkpoint-blob"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

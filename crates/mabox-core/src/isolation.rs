@@ -1,0 +1,534 @@
+//! First-class isolation tiers, orthogonal runtime capabilities, and fail-closed
+//! auto-upgrade matching rules (ADR-014).
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Minimum valid sub-core CPU request in millicores (`0.05` vCPU).
+pub const MIN_CPU_MILLICORES: u32 = 50;
+/// Maximum valid CPU request in millicores (`256` vCPU).
+pub const MAX_CPU_MILLICORES: u32 = 256_000;
+
+/// Ordered isolation tiers supported by the `mabox` compute fabric.
+///
+/// Ordering reflects security boundary strength (`Isolate < Container <
+/// UserKernel < MicroVm < DedicatedVm`). Schedulers strictly enforce fail-closed
+/// placement: a workload requiring `min_class` can NEVER be silently downgraded
+/// onto a weaker isolation tier.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationClass {
+    /// L0: Language/bytecode software sandbox (`wasmtime` WASI-HTTP or
+    /// tenant-isolated `workerd`). Sub-5ms cold start, no arbitrary POSIX ABI.
+    Isolate = 10,
+    /// L1: Daemonless Linux native container (`crun` / `LinuxNamespaceRuntime`
+    /// with cgroup v2 + seccomp + overlayfs/reflink). Shares host kernel;
+    /// strictly gated to single-tenant or trusted internal clusters.
+    Container = 20,
+    /// L2: User-space kernel sandbox (`gVisor` `runsc`, optional `--nvproxy`
+    /// NVIDIA GPU passthrough). Multi-tenant isolation without `/dev/kvm`.
+    UserKernel = 30,
+    /// L3: Hardware-virtualized microVM (`Firecracker` / `AppleVz`). Default
+    /// production isolation tier with independent guest kernel and snapshot fork.
+    #[default]
+    MicroVm = 40,
+    /// L4: Reserved for dedicated physical-core / bare-metal or VFIO VMs.
+    DedicatedVm = 50,
+}
+
+impl IsolationClass {
+    /// Canonical lowercase `snake_case` wire identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Isolate => "isolate",
+            Self::Container => "container",
+            Self::UserKernel => "user_kernel",
+            Self::MicroVm => "micro_vm",
+            Self::DedicatedVm => "dedicated_vm",
+        }
+    }
+
+    /// Parses a string selector (accepting common hyphenated aliases).
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable error string when the selector is unrecognized.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "isolate" | "wasm" | "l0" => Ok(Self::Isolate),
+            "container" | "linux_ns" | "linux-ns" | "crun" | "l1" => Ok(Self::Container),
+            "user_kernel" | "user-kernel" | "gvisor" | "runsc" | "l2" => Ok(Self::UserKernel),
+            "micro_vm" | "micro-vm" | "microvm" | "firecracker" | "vm" | "l3" => Ok(Self::MicroVm),
+            "dedicated_vm" | "dedicated-vm" | "dedicated" | "l4" => Ok(Self::DedicatedVm),
+            other => Err(format!(
+                "unsupported isolation class {other:?}; use isolate, container, user_kernel, micro_vm, or dedicated_vm"
+            )),
+        }
+    }
+
+    /// Returns `true` for the Linux OCI isolation track (`Container`,
+    /// `UserKernel`, `MicroVm`, `DedicatedVm`) that shares a compatible Linux
+    /// POSIX ABI and supports seamless upward auto-upgrade.
+    #[must_use]
+    pub const fn is_oci_linux_track(self) -> bool {
+        matches!(
+            self,
+            Self::Container | Self::UserKernel | Self::MicroVm | Self::DedicatedVm
+        )
+    }
+}
+
+impl fmt::Display for IsolationClass {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Parses `MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES` (comma-separated list).
+///
+/// Defaults to `[IsolationClass::MicroVm]` when unset or empty to preserve
+/// strict backward compatibility with existing cloud deployments.
+///
+/// # Errors
+///
+/// Returns an error if any token is not a recognized [`IsolationClass`].
+pub fn parse_allowed_cloud_isolation_classes(
+    raw: Option<&str>,
+) -> Result<Vec<IsolationClass>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(vec![IsolationClass::MicroVm]);
+    };
+    let mut set = BTreeSet::new();
+    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        set.insert(IsolationClass::parse(token)?);
+    }
+    if set.is_empty() {
+        return Ok(vec![IsolationClass::MicroVm]);
+    }
+    Ok(set.into_iter().collect())
+}
+
+/// Normalizes, sorts, and deduplicates a list of isolation classes.
+///
+/// When `classes` is empty (e.g. a legacy v2 worker node heartbeat), defaults
+/// to `[IsolationClass::MicroVm]` for zero-regression rolling upgrades.
+#[must_use]
+pub fn normalize_isolation_classes(classes: Vec<IsolationClass>) -> Vec<IsolationClass> {
+    if classes.is_empty() {
+        return vec![IsolationClass::MicroVm];
+    }
+    let set: BTreeSet<IsolationClass> = classes.into_iter().collect();
+    set.into_iter().collect()
+}
+
+/// Policy governing whether the scheduler may transparently place a workload
+/// on a stronger [`IsolationClass`] than `min_class`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationUpgradePolicy {
+    /// Default: permits transparent upward selection within `[min_class, max_class]`
+    /// based on capability requirements, tenant security gates, and pool headroom.
+    #[default]
+    AutoUpgrade,
+    /// Strictly pins placement to `min_class` and rejects stronger tiers.
+    PinExact,
+}
+
+impl IsolationUpgradePolicy {
+    /// Canonical lowercase `snake_case` wire identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoUpgrade => "auto_upgrade",
+            Self::PinExact => "pin_exact",
+        }
+    }
+
+    /// Parses a policy selector.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when the selector is unrecognized.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto_upgrade" | "auto-upgrade" | "auto" => Ok(Self::AutoUpgrade),
+            "pin_exact" | "pin-exact" | "exact" | "pin" => Ok(Self::PinExact),
+            other => Err(format!(
+                "unsupported isolation upgrade policy {other:?}; use auto_upgrade or pin_exact"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for IsolationUpgradePolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Orthogonal runtime capabilities advertised by worker nodes and required by
+/// workloads independently of [`IsolationClass`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeCapability {
+    /// HTTP/1.1, HTTP/2, WebSocket, and streaming ingress forwarding.
+    InvokeHttp,
+    /// Full Linux POSIX command execution (`exec` / shell).
+    PosixExec,
+    /// Native binary filesystem RPCs (`ReadFile` / `WriteFile` / `Stat` / `ListDir`).
+    FilesystemRpc,
+    /// Interactive pseudoterminal (PTY) sessions.
+    Pty,
+    /// Freezing live memory into a durable checkpoint or Golden Snapshot.
+    MemoryCheckpoint,
+    /// Zero-copy 1->N cross-sandbox fork from a shared checkpoint.
+    CrossSandboxFork,
+    /// Fractional CPU allocation (`< 1000` millicores).
+    SubCoreCpu,
+    /// NVIDIA GPU device passthrough (e.g. gVisor `--nvproxy` or container CDI).
+    GpuNvidia,
+    /// Dedicated guest L3 TAP network interface (`eth0` + host `nftables`).
+    TapNetworking,
+}
+
+impl RuntimeCapability {
+    /// Canonical lowercase `snake_case` wire identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvokeHttp => "invoke_http",
+            Self::PosixExec => "posix_exec",
+            Self::FilesystemRpc => "filesystem_rpc",
+            Self::Pty => "pty",
+            Self::MemoryCheckpoint => "memory_checkpoint",
+            Self::CrossSandboxFork => "cross_sandbox_fork",
+            Self::SubCoreCpu => "sub_core_cpu",
+            Self::GpuNvidia => "gpu_nvidia",
+            Self::TapNetworking => "tap_networking",
+        }
+    }
+
+    /// Parses a capability selector.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when the selector is unrecognized.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "invoke_http" | "invoke-http" | "http" => Ok(Self::InvokeHttp),
+            "posix_exec" | "posix-exec" | "exec" => Ok(Self::PosixExec),
+            "filesystem_rpc" | "filesystem-rpc" | "fs" => Ok(Self::FilesystemRpc),
+            "pty" => Ok(Self::Pty),
+            "memory_checkpoint" | "memory-checkpoint" | "checkpoint" => Ok(Self::MemoryCheckpoint),
+            "cross_sandbox_fork" | "cross-sandbox-fork" | "fork" => Ok(Self::CrossSandboxFork),
+            "sub_core_cpu" | "sub-core-cpu" | "subcore" => Ok(Self::SubCoreCpu),
+            "gpu_nvidia" | "gpu-nvidia" | "nvidia" | "gpu" => Ok(Self::GpuNvidia),
+            "tap_networking" | "tap-networking" | "tap" => Ok(Self::TapNetworking),
+            other => Err(format!("unsupported runtime capability {other:?}")),
+        }
+    }
+}
+
+impl fmt::Display for RuntimeCapability {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Default capability set assumed for legacy v2 Firecracker/MicroVM worker
+/// nodes that do not yet advertise explicit `capabilities` in heartbeats.
+#[must_use]
+pub fn default_micro_vm_capabilities() -> Vec<RuntimeCapability> {
+    vec![
+        RuntimeCapability::InvokeHttp,
+        RuntimeCapability::PosixExec,
+        RuntimeCapability::FilesystemRpc,
+        RuntimeCapability::Pty,
+        RuntimeCapability::MemoryCheckpoint,
+        RuntimeCapability::CrossSandboxFork,
+        RuntimeCapability::TapNetworking,
+    ]
+}
+
+/// Normalizes, sorts, and deduplicates a capability list.
+///
+/// When `capabilities` is empty (e.g. a legacy v2 worker node heartbeat),
+/// defaults to [`default_micro_vm_capabilities`].
+#[must_use]
+pub fn normalize_runtime_capabilities(
+    capabilities: Vec<RuntimeCapability>,
+) -> Vec<RuntimeCapability> {
+    if capabilities.is_empty() {
+        return default_micro_vm_capabilities();
+    }
+    let set: BTreeSet<RuntimeCapability> = capabilities.into_iter().collect();
+    set.into_iter().collect()
+}
+
+/// Declarative isolation and capability requirement attached to a workload.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IsolationRequirement {
+    /// Minimum required security tier (default [`IsolationClass::MicroVm`]).
+    #[serde(default)]
+    pub min_class: IsolationClass,
+    /// Optional upper bound preventing unbounded cost/tier auto-upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_class: Option<IsolationClass>,
+    /// Whether placement may transparently select a stronger tier in `[min_class, max_class]`.
+    #[serde(default)]
+    pub upgrade_policy: IsolationUpgradePolicy,
+    /// Required orthogonal runtime capabilities that the target node MUST advertise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_capabilities: Vec<RuntimeCapability>,
+}
+
+impl IsolationRequirement {
+    /// Returns `true` when every field matches the backward-compatible default
+    /// (`MicroVm`, no `max_class`, `AutoUpgrade`, no extra required capabilities).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.min_class == IsolationClass::MicroVm
+            && self.max_class.is_none()
+            && self.upgrade_policy == IsolationUpgradePolicy::AutoUpgrade
+            && self.required_capabilities.is_empty()
+    }
+
+    /// Validates internal consistency of the requirement.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error if `max_class < min_class` or if `PinExact`
+    /// conflicts with `max_class`.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(max_class) = self.max_class {
+            if max_class < self.min_class {
+                return Err(format!(
+                    "isolation max_class ({max_class}) cannot be lower than min_class ({})",
+                    self.min_class
+                ));
+            }
+            if self.upgrade_policy == IsolationUpgradePolicy::PinExact
+                && max_class != self.min_class
+            {
+                return Err(format!(
+                    "isolation upgrade_policy=pin_exact requires max_class ({max_class}) to equal min_class ({})",
+                    self.min_class
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves the lowest-cost [`IsolationClass`] offered by a node that
+    /// satisfies this requirement (including all `required_capabilities`) while
+    /// strictly enforcing fail-closed security boundaries.
+    ///
+    /// Per ADR-014 Section 1.4:
+    /// - Workloads on the Linux OCI track (`Container`, `UserKernel`, `MicroVm`,
+    ///   `DedicatedVm`) never downgrade to `Isolate`.
+    /// - Workloads starting on `Isolate` only match `Isolate` (or hosted
+    ///   nested `MicroVm`/`UserKernel` if explicitly permitted by `max_class`
+    ///   and the node does not reject the artifact contract), and NEVER drop
+    ///   required capabilities.
+    #[must_use]
+    pub fn resolve_matching_class(
+        &self,
+        node_classes: &[IsolationClass],
+        node_capabilities: &[RuntimeCapability],
+    ) -> Option<IsolationClass> {
+        if self.validate().is_err() {
+            return None;
+        }
+        for required in &self.required_capabilities {
+            if !node_capabilities.contains(required) {
+                return None;
+            }
+        }
+        let mut eligible: Vec<IsolationClass> = node_classes
+            .iter()
+            .copied()
+            .filter(|&candidate| match self.upgrade_policy {
+                IsolationUpgradePolicy::PinExact => candidate == self.min_class,
+                IsolationUpgradePolicy::AutoUpgrade => {
+                    candidate >= self.min_class && self.max_class.is_none_or(|max| candidate <= max)
+                }
+            })
+            .collect();
+        eligible.sort();
+        eligible.into_iter().next()
+    }
+}
+
+/// Computes effective CPU budget in millicores from `(vcpu_count, cpu_millicores)`.
+#[must_use]
+pub fn effective_cpu_millicores(vcpu_count: u8, cpu_millicores: Option<u32>) -> u32 {
+    cpu_millicores.unwrap_or_else(|| u32::from(vcpu_count).saturating_mul(1_000))
+}
+
+/// Compares dotted numeric driver versions (e.g. `"550.54.15"` >= `"535.129"`).
+#[must_use]
+pub fn driver_version_satisfies(actual: &str, minimum: &str) -> bool {
+    let parse_parts = |raw: &str| -> Option<Vec<u64>> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        trimmed
+            .split('.')
+            .map(|seg| seg.parse::<u64>().ok())
+            .collect()
+    };
+    let (Some(a), Some(m)) = (parse_parts(actual), parse_parts(minimum)) else {
+        return false;
+    };
+    let len = a.len().max(m.len());
+    for idx in 0..len {
+        let av = a.get(idx).copied().unwrap_or(0);
+        let mv = m.get(idx).copied().unwrap_or(0);
+        if av != mv {
+            return av > mv;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolation_class_ordering_and_parsing_roundtrip() {
+        assert!(IsolationClass::Isolate < IsolationClass::Container);
+        assert!(IsolationClass::Container < IsolationClass::UserKernel);
+        assert!(IsolationClass::UserKernel < IsolationClass::MicroVm);
+        assert!(IsolationClass::MicroVm < IsolationClass::DedicatedVm);
+
+        for cls in [
+            IsolationClass::Isolate,
+            IsolationClass::Container,
+            IsolationClass::UserKernel,
+            IsolationClass::MicroVm,
+            IsolationClass::DedicatedVm,
+        ] {
+            assert_eq!(IsolationClass::parse(cls.as_str()).unwrap(), cls);
+        }
+        assert_eq!(
+            IsolationClass::parse("gvisor").unwrap(),
+            IsolationClass::UserKernel
+        );
+        assert_eq!(
+            IsolationClass::parse("firecracker").unwrap(),
+            IsolationClass::MicroVm
+        );
+        assert!(IsolationClass::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn allowed_cloud_isolation_classes_defaults_to_micro_vm() {
+        assert_eq!(
+            parse_allowed_cloud_isolation_classes(None).unwrap(),
+            vec![IsolationClass::MicroVm]
+        );
+        assert_eq!(
+            parse_allowed_cloud_isolation_classes(Some("  ")).unwrap(),
+            vec![IsolationClass::MicroVm]
+        );
+        assert_eq!(
+            parse_allowed_cloud_isolation_classes(Some("micro_vm, gvisor, container, micro_vm"))
+                .unwrap(),
+            vec![
+                IsolationClass::Container,
+                IsolationClass::UserKernel,
+                IsolationClass::MicroVm
+            ]
+        );
+        assert!(parse_allowed_cloud_isolation_classes(Some("micro_vm,unknown")).is_err());
+    }
+
+    #[test]
+    fn requirement_enforces_fail_closed_floor_ceiling_and_capabilities() {
+        let req = IsolationRequirement {
+            min_class: IsolationClass::Container,
+            max_class: Some(IsolationClass::MicroVm),
+            upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+            required_capabilities: vec![RuntimeCapability::PosixExec, RuntimeCapability::GpuNvidia],
+        };
+        assert!(req.validate().is_ok());
+
+        // Firecracker node without GPU must fail closed even though MicroVm >= Container.
+        assert_eq!(
+            req.resolve_matching_class(
+                &[IsolationClass::MicroVm],
+                &default_micro_vm_capabilities()
+            ),
+            None
+        );
+
+        // gVisor node with GPU matches at UserKernel (auto-upgraded from Container).
+        let gvisor_gpu_caps = vec![
+            RuntimeCapability::InvokeHttp,
+            RuntimeCapability::PosixExec,
+            RuntimeCapability::GpuNvidia,
+        ];
+        assert_eq!(
+            req.resolve_matching_class(&[IsolationClass::UserKernel], &gvisor_gpu_caps),
+            Some(IsolationClass::UserKernel)
+        );
+
+        // PinExact rejects auto-upgrade to UserKernel.
+        let pinned = IsolationRequirement {
+            min_class: IsolationClass::Container,
+            max_class: None,
+            upgrade_policy: IsolationUpgradePolicy::PinExact,
+            required_capabilities: vec![RuntimeCapability::PosixExec],
+        };
+        assert_eq!(
+            pinned.resolve_matching_class(&[IsolationClass::UserKernel], &gvisor_gpu_caps),
+            None
+        );
+        assert_eq!(
+            pinned.resolve_matching_class(&[IsolationClass::Container], &gvisor_gpu_caps),
+            Some(IsolationClass::Container)
+        );
+
+        // MicroVm requirement never downgrades to UserKernel.
+        let strict = IsolationRequirement::default();
+        assert_eq!(
+            strict.resolve_matching_class(&[IsolationClass::UserKernel], &gvisor_gpu_caps),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_requirement_bounds_are_rejected() {
+        let inverted = IsolationRequirement {
+            min_class: IsolationClass::MicroVm,
+            max_class: Some(IsolationClass::Container),
+            upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+            required_capabilities: Vec::new(),
+        };
+        assert!(inverted.validate().is_err());
+
+        let conflicting_pin = IsolationRequirement {
+            min_class: IsolationClass::Container,
+            max_class: Some(IsolationClass::MicroVm),
+            upgrade_policy: IsolationUpgradePolicy::PinExact,
+            required_capabilities: Vec::new(),
+        };
+        assert!(conflicting_pin.validate().is_err());
+    }
+
+    #[test]
+    fn driver_version_comparison_handles_dotted_tuples() {
+        assert!(driver_version_satisfies("550.54.15", "535.129"));
+        assert!(driver_version_satisfies("550.54", "550.54.0"));
+        assert!(!driver_version_satisfies("535.129.03", "550.0"));
+        assert!(!driver_version_satisfies("", "535.0"));
+        assert!(!driver_version_satisfies("invalid", "535.0"));
+    }
+}

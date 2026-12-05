@@ -119,10 +119,10 @@ pub use mabox_uffd::{
     UffdServerConfig as LazyUffdServerConfig, UffdStatsSnapshot as LazyUffdStatsSnapshot,
 };
 pub use runtime::{
-    ConcurrentExecHandle, FirecrackerHostReport, HostRuntimeReport, LazyMemoryReport,
-    ManagedRuntime, ManagedRuntimeError, RuntimeBackendKind, RuntimeSelection,
-    detect_local_host_memory_info, detect_local_host_memory_mib, parse_macos_vm_stat,
-    probe_host_runtime_report,
+    CloudRuntimePolicy, ConcurrentExecHandle, FirecrackerHostReport, GVisorCapabilities,
+    HostRuntimeReport, LazyMemoryReport, ManagedRuntime, ManagedRuntimeError, RuntimeBackendKind,
+    RuntimeSelection, detect_local_host_memory_info, detect_local_host_memory_mib,
+    parse_macos_vm_stat, probe_gvisor_capabilities, probe_host_runtime_report,
 };
 pub use vz::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeConfig,

@@ -2055,6 +2055,8 @@ impl LsmStore {
             prev_release,
             prev_agent_ver,
             prev_compat,
+            prev_isolation,
+            prev_caps,
             lifecycle_state,
             drain_reason,
             drain_deadline_unix_ms,
@@ -2063,6 +2065,8 @@ impl LsmStore {
                 (
                     String::new(),
                     String::new(),
+                    Vec::new(),
+                    Vec::new(),
                     Vec::new(),
                     crate::NodeLifecycleState::Active,
                     None,
@@ -2074,6 +2078,8 @@ impl LsmStore {
                     e.item.release_id.clone(),
                     e.item.agent_version.clone(),
                     e.item.supported_compat_classes.clone(),
+                    e.item.isolation_classes.clone(),
+                    e.item.capabilities.clone(),
                     e.item.lifecycle_state,
                     e.item.drain_reason.clone(),
                     e.item.drain_deadline_unix_ms,
@@ -2114,6 +2120,22 @@ impl LsmStore {
                 drain_reason,
                 drain_deadline_unix_ms,
                 reattach_capable: metrics.reattach_capable,
+                isolation_classes: if metrics.isolation_classes.is_empty() {
+                    prev_isolation
+                } else {
+                    crate::normalize_isolation_classes(metrics.isolation_classes)
+                },
+                capabilities: if metrics.capabilities.is_empty() {
+                    prev_caps
+                } else {
+                    crate::normalize_runtime_capabilities(metrics.capabilities)
+                },
+                capacity_cpu_millicores: metrics.capacity_cpu_millicores,
+                capacity_gpus: metrics.capacity_gpus,
+                gpu_model: metrics.gpu_model,
+                gpu_vram_mib: metrics.gpu_vram_mib,
+                cuda_driver_version: metrics.cuda_driver_version,
+                trusted_tenant_scope: metrics.trusted_tenant_scope,
             },
         });
         let _ = self.inner.bump_store_revision();

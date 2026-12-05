@@ -31,7 +31,7 @@ use mabox_control::{
     OutputStream, ProfileCatalog, ReattachedSandbox, SandboxDataRpcKind, SandboxStateWire,
     TemplateBuildEvent, TemplateStatus, VolumeSyncEvent, normalize_pool_id,
 };
-use mabox_core::{SandboxId, SandboxSpec, SandboxState};
+use mabox_core::{IsolationClass, RuntimeCapability, SandboxId, SandboxSpec, SandboxState};
 use mabox_proxy::ingress_tunnel::{SandboxIngressTarget, WorkerIngressRegistry};
 use mabox_storage::{CheckpointUploadManager, CheckpointUploadOutcome};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
@@ -103,6 +103,14 @@ pub struct WorkerPollRequest {
     pub reattached_sandboxes: Vec<ReattachedSandbox>,
     pub preserved_sandboxes: Vec<String>,
     pub supports_direct_exec: bool,
+    pub isolation_classes: Vec<IsolationClass>,
+    pub capabilities: Vec<RuntimeCapability>,
+    pub capacity_cpu_millicores: u64,
+    pub capacity_gpus: u32,
+    pub gpu_model: Option<String>,
+    pub gpu_vram_mib: u32,
+    pub cuda_driver_version: Option<String>,
+    pub trusted_tenant_scope: Option<String>,
 }
 
 /// Typed poll response returned by a [`ControlTransport`].
@@ -330,6 +338,22 @@ pub struct ShardedWorkerConfig {
     pub preserve_on_shutdown: bool,
     /// Optional lock-free Prometheus metrics collector shared with the node `/metrics` endpoint.
     pub metrics: Option<Arc<NodeMetrics>>,
+    /// Ordered isolation tiers offered by this worker (ADR-014).
+    pub isolation_classes: Vec<IsolationClass>,
+    /// Orthogonal runtime capabilities offered by this worker (ADR-014).
+    pub capabilities: Vec<RuntimeCapability>,
+    /// Effective schedulable CPU capacity in millicores (`0` = derive from `capacity_cpu * 1000`).
+    pub capacity_cpu_millicores: u64,
+    /// Schedulable NVIDIA GPU slots on this worker (`0` = CPU-only).
+    pub capacity_gpus: u32,
+    /// GPU model advertised by this worker (e.g. `"nvidia-l4"`).
+    pub gpu_model: Option<String>,
+    /// Per-GPU VRAM in MiB (`0` = unreported).
+    pub gpu_vram_mib: u32,
+    /// Host NVIDIA driver version (e.g. `"550.54.15"`).
+    pub cuda_driver_version: Option<String>,
+    /// Single-tenant ownership lock enabling `IsolationClass::Container` (ADR-014).
+    pub trusted_tenant_scope: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -906,6 +930,11 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             last_active_at.map(|ts| ts.elapsed()),
         );
         let sent_recent_activity = recent_activity_sandboxes.clone();
+        let capacity_cpu_millicores = if config.capacity_cpu_millicores > 0 {
+            config.capacity_cpu_millicores
+        } else {
+            u64::from(poll_cpu).saturating_mul(1_000)
+        };
         let poll_req = WorkerPollRequest {
             node_id: config.node_id.clone(),
             pool: node_pool.clone(),
@@ -942,6 +971,14 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 Vec::new()
             },
             supports_direct_exec: true,
+            isolation_classes: config.isolation_classes.clone(),
+            capabilities: config.capabilities.clone(),
+            capacity_cpu_millicores,
+            capacity_gpus: config.capacity_gpus,
+            gpu_model: config.gpu_model.clone(),
+            gpu_vram_mib: config.gpu_vram_mib,
+            cuda_driver_version: config.cuda_driver_version.clone(),
+            trusted_tenant_scope: config.trusted_tenant_scope.clone(),
         };
 
         let poll_result = if let Some(notify) = &node_notify {
@@ -3256,6 +3293,14 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3426,6 +3471,14 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3500,6 +3553,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn unified_sharded_worker_executes_checkpoint_delete_and_reports_completion() {
         let transport = MockTransport::default();
         let shards: Arc<Vec<NodeShard>> = Arc::new(
@@ -3548,6 +3602,14 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3653,6 +3715,14 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3785,6 +3855,14 @@ mod tests {
             handover_flag: Some(Arc::clone(&handover_flag)),
             preserve_on_shutdown: false,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4020,6 +4098,14 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4224,6 +4310,14 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: true,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

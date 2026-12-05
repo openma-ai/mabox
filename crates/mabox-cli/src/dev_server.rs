@@ -30,8 +30,9 @@ use std::time::Duration;
 
 use mabox_control::http_server::{ControlServer, TypedNodePoll, serve_on_listener_with_shutdown};
 use mabox_control::{
-    CheckpointDeleteEvent, DataRpcResultPayload, ExecSignalEvent, NodeEvent, NodeExecResult,
-    OutputStream, ProfileCatalog, TemplateBuildEvent, VolumeSyncEvent,
+    CheckpointDeleteEvent, DataRpcResultPayload, ExecSignalEvent, IsolationClass, NodeEvent,
+    NodeExecResult, OutputStream, ProfileCatalog, RuntimeCapability, TemplateBuildEvent,
+    VolumeSyncEvent, default_micro_vm_capabilities, normalize_runtime_capabilities,
 };
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
@@ -246,6 +247,14 @@ impl ControlTransport for DirectControlTransport {
                 reattached_sandboxes: request.reattached_sandboxes,
                 preserved_sandboxes: request.preserved_sandboxes,
                 supports_direct_exec: request.supports_direct_exec,
+                isolation_classes: request.isolation_classes,
+                capabilities: request.capabilities,
+                capacity_cpu_millicores: request.capacity_cpu_millicores,
+                capacity_gpus: request.capacity_gpus,
+                gpu_model: request.gpu_model,
+                gpu_vram_mib: request.gpu_vram_mib,
+                cuda_driver_version: request.cuda_driver_version,
+                trusted_tenant_scope: request.trusted_tenant_scope,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -560,6 +569,33 @@ pub async fn start_dev_server(
     };
 
     let profiles = ProfileCatalog::from_env()?;
+    let local_isolation_classes = match backend_kind {
+        RuntimeBackendKind::InMemory => vec![
+            IsolationClass::Container,
+            IsolationClass::UserKernel,
+            IsolationClass::MicroVm,
+        ],
+        RuntimeBackendKind::LinuxNamespace | RuntimeBackendKind::Container => {
+            vec![backend_kind.isolation_class(), IsolationClass::MicroVm]
+        }
+        RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::AppleVz
+        | RuntimeBackendKind::Wsl
+        | RuntimeBackendKind::GVisor => vec![backend_kind.isolation_class()],
+    };
+    let local_capabilities = match backend_kind {
+        RuntimeBackendKind::InMemory
+        | RuntimeBackendKind::LinuxNamespace
+        | RuntimeBackendKind::Container => {
+            let mut caps = default_micro_vm_capabilities();
+            caps.push(RuntimeCapability::SubCoreCpu);
+            normalize_runtime_capabilities(caps)
+        }
+        RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::AppleVz
+        | RuntimeBackendKind::Wsl
+        | RuntimeBackendKind::GVisor => backend_kind.default_capabilities(false),
+    };
     let mut worker_config = ShardedWorkerConfig {
         node_id: options.node_id.clone(),
         pool: mabox_control::DEFAULT_POOL_ID.to_owned(),
@@ -595,6 +631,14 @@ pub async fn start_dev_server(
         handover_flag: None,
         preserve_on_shutdown: false,
         metrics: None,
+        isolation_classes: local_isolation_classes,
+        capabilities: local_capabilities,
+        capacity_cpu_millicores: 0,
+        capacity_gpus: 0,
+        gpu_model: None,
+        gpu_vram_mib: 0,
+        cuda_driver_version: None,
+        trusted_tenant_scope: None,
     };
     let (advertised_cpu, advertised_memory_mib) =
         compute_worker_advertised_capacity(&worker_config, detect_local_host_memory_info());
@@ -800,6 +844,7 @@ pub async fn wait_for_auto_exit_idle(server: Arc<ControlServer>, idle_duration: 
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_managed_runtime(
     backend_kind: RuntimeBackendKind,
     host_report: &mabox_node::HostRuntimeReport,
@@ -862,6 +907,11 @@ fn build_managed_runtime(
                 None,
             ))
         }
+        RuntimeBackendKind::GVisor => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "gVisor (runsc) execution adapter is scheduled for ADR-014 Phase 2; node runtime policy and scheduler plumbing are active in Phase 1",
+        )
+        .into()),
         RuntimeBackendKind::LinuxNamespace => {
             let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {
                 io::Error::new(

@@ -476,6 +476,8 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         },
         resolved_oci_digest: None,
         rootfs_digest: None,
+        canonical_rootfs_digest: None,
+        artifacts_by_format: BTreeMap::new(),
         golden_snapshot: None,
         golden_snapshots_by_compat: BTreeMap::new(),
         golden_vcpu_count: None,
@@ -1297,6 +1299,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             agent_version: "0.1.0-v1".to_owned(),
             supported_compat_classes: vec![compat_v1.clone()],
             reattach_capable: true,
+            ..NodeHeartbeatMetrics::default()
         },
         10_000,
     )
@@ -1321,6 +1324,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             agent_version: "0.1.0-v2".to_owned(),
             supported_compat_classes: vec![compat_v1.clone(), compat_v2.clone()],
             reattach_capable: true,
+            ..NodeHeartbeatMetrics::default()
         },
         10_000,
     )
@@ -1863,6 +1867,8 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         },
         resolved_oci_digest: Some("sha256:ro".to_owned()),
         rootfs_digest: Some(sha_a.clone()),
+        canonical_rootfs_digest: None,
+        artifacts_by_format: BTreeMap::new(),
         golden_snapshot: Some(GoldenSnapshotRef {
             source_sandbox: "tpl-ro-build".to_owned(),
             checkpoint_id: "golden-v1".to_owned(),

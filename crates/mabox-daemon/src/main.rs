@@ -482,6 +482,13 @@ impl Daemon {
                 );
                 ManagedRuntime::AppleVz(Box::new(AppleVzRuntime::new(cfg)))
             }
+            RuntimeBackendKind::GVisor => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "gVisor (runsc) execution adapter is scheduled for ADR-014 Phase 2; node runtime policy and scheduler plumbing are active in Phase 1",
+                )
+                .into());
+            }
             RuntimeBackendKind::LinuxNamespace => {
                 let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {
                     io::Error::new(

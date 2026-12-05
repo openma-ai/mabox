@@ -2824,15 +2824,18 @@ impl NormalizedPostgresStore {
         let stmt = client
             .prepare_cached(
                 "INSERT INTO mabox_templates \
-                 (tenant_id, template_id, alias, pool, status, version, payload, updated_unix_ms) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                 (tenant_id, template_id, alias, pool, status, version, payload, updated_unix_ms, \
+                  canonical_rootfs_digest, artifacts_by_format_json) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
                  ON CONFLICT (tenant_id, template_id) DO UPDATE SET \
                    alias = EXCLUDED.alias, \
                    pool = EXCLUDED.pool, \
                    status = EXCLUDED.status, \
                    version = EXCLUDED.version, \
                    payload = EXCLUDED.payload, \
-                   updated_unix_ms = EXCLUDED.updated_unix_ms",
+                   updated_unix_ms = EXCLUDED.updated_unix_ms, \
+                   canonical_rootfs_digest = EXCLUDED.canonical_rootfs_digest, \
+                   artifacts_by_format_json = EXCLUDED.artifacts_by_format_json",
             )
             .await
             .map_err(backend_err)?;
@@ -2848,6 +2851,8 @@ impl NormalizedPostgresStore {
                     &version,
                     &Json(record),
                     &updated,
+                    &record.canonical_rootfs_digest,
+                    &Json(&record.artifacts_by_format),
                 ],
             )
             .await
@@ -4867,7 +4872,9 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
                 physical_cpu, physical_memory_mib, host_memory_used_pct, host_cpu_used_pct, \
                 preempting, pool, active_ingress_sandboxes, cached_artifacts, release_id, \
                 agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
-                drain_deadline_unix_ms, reattach_capable \
+                drain_deadline_unix_ms, reattach_capable, isolation_classes, capabilities, \
+                capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
+                cuda_driver_version, trusted_tenant_scope \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -5355,6 +5362,7 @@ async fn apply_idempotency_delta(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn apply_node_delta(
     tx: &Transaction<'_>,
     deletes: &[&str],
@@ -5386,6 +5394,22 @@ async fn apply_node_delta(
             .map(|v| u64_to_i64(v, "node.drain_deadline_unix_ms"))
             .transpose()?;
         let reattach_capable = node.reattach_capable;
+        let normalized_isolation = if node.isolation_classes.is_empty() {
+            Vec::new()
+        } else {
+            crate::normalize_isolation_classes(node.isolation_classes.clone())
+        };
+        let normalized_caps = if node.capabilities.is_empty() {
+            Vec::new()
+        } else {
+            crate::normalize_runtime_capabilities(node.capabilities.clone())
+        };
+        let isolation_classes = Json(&normalized_isolation);
+        let capabilities = Json(&normalized_caps);
+        let capacity_cpu_millicores =
+            u64_to_i64(node.capacity_cpu_millicores, "node.capacity_cpu_millicores")?;
+        let capacity_gpus = i32::try_from(node.capacity_gpus).unwrap_or(i32::MAX);
+        let gpu_vram_mib = i32::try_from(node.gpu_vram_mib).unwrap_or(i32::MAX);
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
             .prepare_cached(
@@ -5394,8 +5418,10 @@ async fn apply_node_delta(
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
                      host_memory_used_pct, host_cpu_used_pct, preempting, pool, active_ingress_sandboxes, \
                      cached_artifacts, release_id, agent_version, supported_compat_classes, lifecycle_state, \
-                     drain_reason, drain_deadline_unix_ms, reattach_capable, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
+                     drain_reason, drain_deadline_unix_ms, reattach_capable, \
+                     isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
+                     gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -5415,6 +5441,14 @@ async fn apply_node_delta(
                      drain_reason = EXCLUDED.drain_reason, \
                      drain_deadline_unix_ms = EXCLUDED.drain_deadline_unix_ms, \
                      reattach_capable = EXCLUDED.reattach_capable, \
+                     isolation_classes = EXCLUDED.isolation_classes, \
+                     capabilities = EXCLUDED.capabilities, \
+                     capacity_cpu_millicores = EXCLUDED.capacity_cpu_millicores, \
+                     capacity_gpus = EXCLUDED.capacity_gpus, \
+                     gpu_model = EXCLUDED.gpu_model, \
+                     gpu_vram_mib = EXCLUDED.gpu_vram_mib, \
+                     cuda_driver_version = EXCLUDED.cuda_driver_version, \
+                     trusted_tenant_scope = EXCLUDED.trusted_tenant_scope, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -5441,6 +5475,14 @@ async fn apply_node_delta(
                 &node.drain_reason,
                 &drain_deadline,
                 &reattach_capable,
+                &isolation_classes,
+                &capabilities,
+                &capacity_cpu_millicores,
+                &capacity_gpus,
+                &node.gpu_model,
+                &gpu_vram_mib,
+                &node.cuda_driver_version,
+                &node.trusted_tenant_scope,
                 &insert_order,
             ],
         )
@@ -5757,6 +5799,25 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             .map(|v| i64_to_u64(v, "node.drain_deadline_unix_ms"))
             .transpose()?,
         reattach_capable: row.try_get(18).map_err(backend_err)?,
+        isolation_classes: row
+            .try_get::<_, Json<Vec<crate::IsolationClass>>>(19)
+            .map_err(backend_err)?
+            .0,
+        capabilities: row
+            .try_get::<_, Json<Vec<crate::RuntimeCapability>>>(20)
+            .map_err(backend_err)?
+            .0,
+        capacity_cpu_millicores: i64_to_u64(
+            row.try_get::<_, i64>(21).map_err(backend_err)?,
+            "node.capacity_cpu_millicores",
+        )?,
+        capacity_gpus: u32::try_from(row.try_get::<_, i32>(22).map_err(backend_err)?.max(0))
+            .unwrap_or(0),
+        gpu_model: row.try_get(23).map_err(backend_err)?,
+        gpu_vram_mib: u32::try_from(row.try_get::<_, i32>(24).map_err(backend_err)?.max(0))
+            .unwrap_or(0),
+        cuda_driver_version: row.try_get(25).map_err(backend_err)?,
+        trusted_tenant_scope: row.try_get(26).map_err(backend_err)?,
     })
 }
 

@@ -201,6 +201,7 @@ pub(crate) async fn op_record_audit(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn op_heartbeat(
     client: &Client,
     node: &NodeId,
@@ -223,6 +224,24 @@ pub(crate) async fn op_heartbeat(
     let agent_version = metrics.agent_version.as_str();
     let supported_compat = Json(&metrics.supported_compat_classes);
     let reattach_capable = metrics.reattach_capable;
+    let normalized_isolation = if metrics.isolation_classes.is_empty() {
+        Vec::new()
+    } else {
+        crate::normalize_isolation_classes(metrics.isolation_classes)
+    };
+    let normalized_caps = if metrics.capabilities.is_empty() {
+        Vec::new()
+    } else {
+        crate::normalize_runtime_capabilities(metrics.capabilities)
+    };
+    let isolation_classes = Json(&normalized_isolation);
+    let capabilities = Json(&normalized_caps);
+    let capacity_cpu_millicores = u64_to_i64(
+        metrics.capacity_cpu_millicores,
+        "node.capacity_cpu_millicores",
+    )?;
+    let capacity_gpus = i32::try_from(metrics.capacity_gpus).unwrap_or(i32::MAX);
+    let gpu_vram_mib = i32::try_from(metrics.gpu_vram_mib).unwrap_or(i32::MAX);
     let node_id = node.0.as_str();
     let stmt = client
         .prepare_cached(
@@ -231,8 +250,10 @@ pub(crate) async fn op_heartbeat(
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
                      host_memory_used_pct, host_cpu_used_pct, preempting, pool, active_ingress_sandboxes, \
-                     cached_artifacts, release_id, agent_version, supported_compat_classes, reattach_capable, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, nextval('mabox_order_seq')) \
+                     cached_artifacts, release_id, agent_version, supported_compat_classes, reattach_capable, \
+                     isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
+                     gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -248,7 +269,15 @@ pub(crate) async fn op_heartbeat(
                      release_id = CASE WHEN EXCLUDED.release_id <> '' THEN EXCLUDED.release_id ELSE mabox_nodes.release_id END, \
                      agent_version = CASE WHEN EXCLUDED.agent_version <> '' THEN EXCLUDED.agent_version ELSE mabox_nodes.agent_version END, \
                      supported_compat_classes = CASE WHEN jsonb_array_length(EXCLUDED.supported_compat_classes) > 0 THEN EXCLUDED.supported_compat_classes ELSE mabox_nodes.supported_compat_classes END, \
-                     reattach_capable = EXCLUDED.reattach_capable \
+                     reattach_capable = EXCLUDED.reattach_capable, \
+                     isolation_classes = CASE WHEN jsonb_array_length(EXCLUDED.isolation_classes) > 0 THEN EXCLUDED.isolation_classes ELSE mabox_nodes.isolation_classes END, \
+                     capabilities = CASE WHEN jsonb_array_length(EXCLUDED.capabilities) > 0 THEN EXCLUDED.capabilities ELSE mabox_nodes.capabilities END, \
+                     capacity_cpu_millicores = EXCLUDED.capacity_cpu_millicores, \
+                     capacity_gpus = EXCLUDED.capacity_gpus, \
+                     gpu_model = EXCLUDED.gpu_model, \
+                     gpu_vram_mib = EXCLUDED.gpu_vram_mib, \
+                     cuda_driver_version = EXCLUDED.cuda_driver_version, \
+                     trusted_tenant_scope = EXCLUDED.trusted_tenant_scope \
                  RETURNING 1\
              ) \
              SELECT nextval('mabox_revision_seq') FROM upserted",
@@ -275,6 +304,14 @@ pub(crate) async fn op_heartbeat(
                 &agent_version,
                 &supported_compat,
                 &reattach_capable,
+                &isolation_classes,
+                &capabilities,
+                &capacity_cpu_millicores,
+                &capacity_gpus,
+                &metrics.gpu_model,
+                &gpu_vram_mib,
+                &metrics.cuda_driver_version,
+                &metrics.trusted_tenant_scope,
             ],
         )
         .await

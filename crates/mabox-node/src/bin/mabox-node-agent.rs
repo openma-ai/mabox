@@ -18,19 +18,19 @@ use mabox_control::{
     NodeApplyRequest, NodeEvent, NodeExecResult, NodeWireMessage, ProfileCatalog, SandboxPolicy,
     normalize_pool_id, read_node_frame, write_node_frame,
 };
-use mabox_core::SandboxSpec;
 #[cfg(test)]
 use mabox_core::SandboxState;
+use mabox_core::{IsolationClass, RuntimeCapability, SandboxSpec};
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
-    ContainerRuntime, ContainerRuntimeConfig, ControlTransport, DEFAULT_DRAIN_CONCURRENCY,
-    FirecrackerRuntime, FirecrackerRuntimeConfig, GoldenBakeRequest, HostMemoryInfo, HostPreset,
-    HugePagesConfig, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
-    LinuxNamespaceRuntime, LoopbackNode, MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator,
-    ManagedRuntime, NodeShard, OvercommitConfig, PreemptionProbeChain, PreemptionSeverity,
-    RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
-    WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig, auto_worker_concurrency,
-    auto_worker_shards, detect_host_memory, detect_local_host_memory_mib,
+    CloudRuntimePolicy, ContainerRuntime, ContainerRuntimeConfig, ControlTransport,
+    DEFAULT_DRAIN_CONCURRENCY, FirecrackerRuntime, FirecrackerRuntimeConfig, GoldenBakeRequest,
+    HostMemoryInfo, HostPreset, HugePagesConfig, InMemoryRuntime, InMemoryRuntimeConfig,
+    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, MAX_DRAIN_CONCURRENCY,
+    MacosVmSlotCoordinator, ManagedRuntime, NodeShard, OvercommitConfig, PreemptionProbeChain,
+    PreemptionSeverity, RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot,
+    ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
+    auto_worker_concurrency, auto_worker_shards, detect_host_memory, detect_local_host_memory_mib,
     probe_host_runtime_report, probe_lazy_memory_capabilities, reattach_sharded_sandboxes,
     require_firecracker_host, run_sharded_worker,
 };
@@ -386,6 +386,14 @@ impl ControlTransport for HttpControlTransport {
             reattached_sandboxes: request.reattached_sandboxes,
             preserved_sandboxes: request.preserved_sandboxes,
             supports_direct_exec: request.supports_direct_exec,
+            isolation_classes: request.isolation_classes,
+            capabilities: request.capabilities,
+            capacity_cpu_millicores: request.capacity_cpu_millicores,
+            capacity_gpus: request.capacity_gpus,
+            gpu_model: request.gpu_model,
+            gpu_vram_mib: request.gpu_vram_mib,
+            cuda_driver_version: request.cuda_driver_version,
+            trusted_tenant_scope: request.trusted_tenant_scope,
         };
         let mut guard = self.poll_client.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -722,6 +730,11 @@ fn build_control_backend_runtime(
                 Some(detected_mem),
             ))
         }
+        RuntimeBackendKind::GVisor => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "gVisor (runsc) execution adapter is scheduled for ADR-014 Phase 2; node runtime policy and scheduler plumbing are active in Phase 1",
+        )
+        .into()),
         RuntimeBackendKind::LinuxNamespace => {
             let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "linux-ns rootfs dir missing")
@@ -839,9 +852,11 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                 "1" | "true" | "yes"
             )
         });
+    let cloud_runtime_policy = CloudRuntimePolicy::from_env(allow_cloud_apple_vz)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let host_report = probe_host_runtime_report();
     let backend_kind = requested_runtime
-        .resolve_for_node(&host_report, cloud_only, allow_cloud_apple_vz)
+        .resolve_for_node_with_policy(&host_report, cloud_only, &cloud_runtime_policy)
         .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
     let control_endpoint = env::var("MABOX_CONTROL_ENDPOINT")?;
     let mut control = ControlClient::parse(&control_endpoint)?;
@@ -1180,6 +1195,29 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         .map_or(DEFAULT_DRAIN_CONCURRENCY, |v| {
             v.clamp(1, MAX_DRAIN_CONCURRENCY)
         });
+    let capacity_cpu_millicores = env::var("MABOX_CAPACITY_CPU_MILLICORES")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let capacity_gpus = env::var("MABOX_CAPACITY_GPUS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let gpu_model = env::var("MABOX_GPU_MODEL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let gpu_vram_mib = env::var("MABOX_GPU_VRAM_MIB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let cuda_driver_version = env::var("MABOX_CUDA_DRIVER_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let isolation_classes = vec![backend_kind.isolation_class()];
+    let capabilities = backend_kind.default_capabilities(capacity_gpus > 0);
+    let trusted_tenant_scope = cloud_runtime_policy.trusted_tenant_scope;
     let worker_config = ShardedWorkerConfig {
         node_id,
         pool: node_pool,
@@ -1215,6 +1253,14 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         handover_flag: Some(Arc::clone(&handover_flag)),
         preserve_on_shutdown: reattach_enabled,
         metrics: Some(node_metrics),
+        isolation_classes,
+        capabilities,
+        capacity_cpu_millicores,
+        capacity_gpus,
+        gpu_model,
+        gpu_vram_mib,
+        cuda_driver_version,
+        trusted_tenant_scope,
     };
 
     install_shutdown_signal_handler();
@@ -1597,6 +1643,22 @@ struct NodePollRequest {
     preserved_sandboxes: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     supports_direct_exec: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    isolation_classes: Vec<IsolationClass>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    capabilities: Vec<RuntimeCapability>,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    capacity_cpu_millicores: u64,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    capacity_gpus: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_model: Option<String>,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    gpu_vram_mib: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cuda_driver_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trusted_tenant_scope: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -3653,6 +3715,14 @@ MemAvailable:   12000000 kB
             reattached_sandboxes: Vec::new(),
             preserved_sandboxes: Vec::new(),
             supports_direct_exec: false,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
@@ -3972,6 +4042,17 @@ MemAvailable:   12000000 kB
             reattached_sandboxes: Vec::new(),
             preserved_sandboxes: Vec::new(),
             supports_direct_exec: true,
+            isolation_classes: vec![super::IsolationClass::MicroVm],
+            capabilities: vec![
+                super::RuntimeCapability::InvokeHttp,
+                super::RuntimeCapability::PosixExec,
+            ],
+            capacity_cpu_millicores: 6_000,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
         };
         let encoded = serde_json::to_value(&req).expect("serialize poll");
         assert_eq!(encoded["supports_direct_exec"], true);

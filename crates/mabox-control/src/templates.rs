@@ -298,6 +298,14 @@ pub struct TemplateRecord {
     /// Content-addressed SHA-256 hex digest of the built `rootfs.ext4` in CAS (`cas://<hex>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs_digest: Option<String>,
+    /// Canonical tier-agnostic rootfs digest in CAS (`cas://<hex>`) used to
+    /// materialize per-isolation-tier artifacts without re-running build steps (ADR-014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_rootfs_digest: Option<String>,
+    /// Per-artifact-format CAS digest map (e.g. `"ext4"`, `"oci_bundle"`, `"wasm_component"`)
+    /// supporting cross-tier `AutoUpgrade` placement (ADR-014).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artifacts_by_format: BTreeMap<String, String>,
     /// Optional Golden Snapshot reference for sub-50ms clone launches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub golden_snapshot: Option<GoldenSnapshotRef>,
@@ -647,6 +655,8 @@ mod tests {
             },
             resolved_oci_digest: None,
             rootfs_digest: Some("a".repeat(64)),
+            canonical_rootfs_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: Some(l0_ref.clone()),
             golden_snapshots_by_compat: by_compat,
             golden_vcpu_count: Some(2),
@@ -686,6 +696,31 @@ mod tests {
         assert_eq!(
             record.golden_snapshot_for_launch(2, 2048, Some("fc-x86_64-unknown"), true),
             None
+        );
+
+        // ADR-014 multi-format rootfs projection fields omit when empty and round-trip cleanly.
+        let legacy_json = serde_json::to_value(&record).expect("serialize legacy template");
+        assert!(legacy_json.get("canonical_rootfs_digest").is_none());
+        assert!(legacy_json.get("artifacts_by_format").is_none());
+
+        let mut multi_format = record;
+        multi_format.canonical_rootfs_digest = Some("b".repeat(64));
+        multi_format
+            .artifacts_by_format
+            .insert("ext4".to_owned(), "a".repeat(64));
+        multi_format
+            .artifacts_by_format
+            .insert("erofs".to_owned(), "c".repeat(64));
+        let encoded = serde_json::to_string(&multi_format).expect("serialize multi-format");
+        let decoded: TemplateRecord = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.canonical_rootfs_digest, Some("b".repeat(64)));
+        assert_eq!(
+            decoded.artifacts_by_format.get("ext4").map(String::as_str),
+            Some("a".repeat(64).as_str())
+        );
+        assert_eq!(
+            decoded.artifacts_by_format.get("erofs").map(String::as_str),
+            Some("c".repeat(64).as_str())
         );
     }
 }

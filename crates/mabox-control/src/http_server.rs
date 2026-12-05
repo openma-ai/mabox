@@ -790,6 +790,18 @@ struct ScheduleRequest {
     vcpu_count: u32,
     memory_mib: u64,
     #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    cpu_millicores: Option<u32>,
+    #[serde(default)]
+    gpu_count: u32,
+    #[serde(default)]
+    gpu_model: Option<String>,
+    #[serde(default)]
+    min_cuda_driver: Option<String>,
+    #[serde(default)]
+    isolation: crate::IsolationRequirement,
+    #[serde(default)]
     strategy: Option<String>,
     #[serde(default)]
     pool: Option<String>,
@@ -977,6 +989,22 @@ struct NodePollRequest {
     #[serde(default)]
     reattach_capable: bool,
     #[serde(default)]
+    isolation_classes: Vec<crate::IsolationClass>,
+    #[serde(default)]
+    capabilities: Vec<crate::RuntimeCapability>,
+    #[serde(default)]
+    capacity_cpu_millicores: u64,
+    #[serde(default)]
+    capacity_gpus: u32,
+    #[serde(default)]
+    gpu_model: Option<String>,
+    #[serde(default)]
+    gpu_vram_mib: u32,
+    #[serde(default)]
+    cuda_driver_version: Option<String>,
+    #[serde(default)]
+    trusted_tenant_scope: Option<String>,
+    #[serde(default)]
     reattach_mode: Option<String>,
     #[serde(default)]
     reattached_sandboxes: Vec<ReattachedSandboxWire>,
@@ -1004,6 +1032,14 @@ impl NodePollRequest {
             agent_version: self.agent_version.clone(),
             supported_compat_classes: self.supported_compat_classes.clone(),
             reattach_capable: self.reattach_capable,
+            isolation_classes: self.isolation_classes.clone(),
+            capabilities: self.capabilities.clone(),
+            capacity_cpu_millicores: self.capacity_cpu_millicores,
+            capacity_gpus: self.capacity_gpus,
+            gpu_model: self.gpu_model.clone(),
+            gpu_vram_mib: self.gpu_vram_mib,
+            cuda_driver_version: self.cuda_driver_version.clone(),
+            trusted_tenant_scope: self.trusted_tenant_scope.clone(),
         }
     }
 }
@@ -1863,6 +1899,7 @@ struct ServerConfig {
     direct_exec_enabled: bool,
     route_cache_ttl_ms: u64,
     node_db_poll_interval_ms: u64,
+    cloud_isolation_policy: Option<crate::CloudIsolationPolicy>,
 }
 
 #[derive(Serialize)]
@@ -1974,11 +2011,18 @@ impl ServerConfig {
                 .unwrap_or(DEFAULT_ROUTE_CACHE_TTL_MS),
             node_db_poll_interval_ms: env_u64("MABOX_NODE_DB_POLL_INTERVAL_MS")
                 .unwrap_or(DEFAULT_NODE_DB_POLL_INTERVAL_MS),
+            cloud_isolation_policy: cloud_only.then(crate::CloudIsolationPolicy::default),
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn apply_env_cost_controls(&mut self) -> Result<(), ControlError> {
+        if self.cloud_only
+            || env::var("MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES").is_ok_and(|v| !v.trim().is_empty())
+        {
+            self.cloud_isolation_policy =
+                Some(crate::CloudIsolationPolicy::from_env().map_err(ControlError::InvalidSpec)?);
+        }
         self.max_vcpu = env_u8("MABOX_MAX_VCPU").filter(|&v| v > 0);
         self.max_memory_mib = env_u32("MABOX_MAX_MEMORY_MIB").filter(|&v| v > 0);
         self.max_disk_size_mib = env_u32("MABOX_MAX_DISK_SIZE_MIB").filter(|&v| v > 0);
@@ -2388,6 +2432,14 @@ pub struct TypedNodePoll {
     pub agent_version: String,
     pub supported_compat_classes: Vec<String>,
     pub reattach_capable: bool,
+    pub isolation_classes: Vec<crate::IsolationClass>,
+    pub capabilities: Vec<crate::RuntimeCapability>,
+    pub capacity_cpu_millicores: u64,
+    pub capacity_gpus: u32,
+    pub gpu_model: Option<String>,
+    pub gpu_vram_mib: u32,
+    pub cuda_driver_version: Option<String>,
+    pub trusted_tenant_scope: Option<String>,
     pub reattach_mode: Option<String>,
     pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
     pub preserved_sandboxes: Vec<String>,
@@ -2704,6 +2756,14 @@ impl ControlServer {
             agent_version: req.agent_version,
             supported_compat_classes: req.supported_compat_classes,
             reattach_capable: req.reattach_capable,
+            isolation_classes: req.isolation_classes,
+            capabilities: req.capabilities,
+            capacity_cpu_millicores: req.capacity_cpu_millicores,
+            capacity_gpus: req.capacity_gpus,
+            gpu_model: req.gpu_model,
+            gpu_vram_mib: req.gpu_vram_mib,
+            cuda_driver_version: req.cuda_driver_version,
+            trusted_tenant_scope: req.trusted_tenant_scope,
             reattach_mode: req.reattach_mode,
             reattached_sandboxes: req
                 .reattached_sandboxes
@@ -5580,6 +5640,8 @@ impl ControlServer {
             spec: req.spec,
             resolved_oci_digest: req.resolved_oci_digest,
             rootfs_digest: req.rootfs_digest,
+            canonical_rootfs_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: req.golden_snapshot,
             golden_snapshots_by_compat: BTreeMap::new(),
             golden_vcpu_count: req.golden_vcpu_count,
@@ -7144,15 +7206,53 @@ fn handle_schedule_on_state(
     runtime
         .in_flight_affinity
         .merge_into_state(&mut effective_state, now);
-    let node = effective_state.select_node_for_spec_with_affinity_in_pool_and_compat(
-        req.vcpu_count,
-        req.memory_mib,
+    if let Err(err) = req.isolation.validate() {
+        return HttpResponse::error(400, err);
+    }
+    let mut isolation = req.isolation.clone();
+    if req.gpu_count > 0
+        && !isolation
+            .required_capabilities
+            .contains(&crate::RuntimeCapability::GpuNvidia)
+    {
+        isolation
+            .required_capabilities
+            .push(crate::RuntimeCapability::GpuNvidia);
+    }
+    if req.cpu_millicores.is_some_and(|m| m < 1_000)
+        && !isolation
+            .required_capabilities
+            .contains(&crate::RuntimeCapability::SubCoreCpu)
+    {
+        isolation
+            .required_capabilities
+            .push(crate::RuntimeCapability::SubCoreCpu);
+    }
+    let sched_req = crate::SchedulingRequirements {
+        tenant: req
+            .tenant
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::DEFAULT_TENANT),
+        cpu_millicores: req
+            .cpu_millicores
+            .unwrap_or_else(|| req.vcpu_count.saturating_mul(1_000)),
+        memory_mib: req.memory_mib,
+        gpu_count: req.gpu_count,
+        gpu_model: req.gpu_model.as_deref(),
+        min_cuda_driver: req.min_cuda_driver.as_deref(),
+        isolation,
+        required_compat_class: req.required_compat_class.as_deref(),
+        cloud_policy: config.cloud_isolation_policy.as_ref(),
+    };
+    let node = effective_state.select_node_for_requirements(
+        &sched_req,
         now,
         max_age,
         strategy,
         req.pool.as_deref(),
         &req.preferred_artifacts,
-        req.required_compat_class.as_deref(),
     );
     HttpResponse::json(200, ScheduleResponse { strategy, node })
 }
@@ -7351,6 +7451,7 @@ fn resolve_auto_node(
     queue_if_unavailable: bool,
     override_checkpoint_id: Option<&str>,
     profiles: &ProfileCatalog,
+    cloud_policy: Option<&crate::CloudIsolationPolicy>,
 ) -> Result<Option<NodeId>, HttpResponse> {
     let mut effective_state = state.clone();
     let now_ms = unix_now_ms();
@@ -7366,13 +7467,14 @@ fn resolve_auto_node(
     };
     let preferred_artifacts =
         crate::sandbox_preferred_artifacts(sandbox, override_checkpoint_id, Some(profiles));
-    match effective_state.select_node_for_sandbox_with_checkpoint_durability(
+    match effective_state.select_node_for_sandbox_with_policy(
         sandbox,
         override_checkpoint_id,
         now_ms,
         60_000,
         strategy,
         &preferred_artifacts,
+        cloud_policy,
     ) {
         Ok(Some(node)) => {
             runtime
@@ -8948,6 +9050,7 @@ async fn command_repository_async(
                     queue_if_unavailable,
                     None,
                     &config.profiles,
+                    config.cloud_isolation_policy.as_ref(),
                 ) {
                     Ok(Some(node)) => node,
                     Ok(None) => {
@@ -8987,6 +9090,20 @@ async fn command_repository_async(
                             node: explicit_node.as_str().to_owned(),
                             required_compat_class: req_compat.to_owned(),
                         });
+                    }
+                    let eff_isolation = sb.policy.effective_isolation_requirement();
+                    if target_cap
+                        .supports_isolation_and_capabilities(
+                            &sb.tenant,
+                            &eff_isolation,
+                            config.cloud_isolation_policy.as_ref(),
+                        )
+                        .is_none()
+                    {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "node {} does not satisfy isolation/capability requirements (min_class={}, policy={})",
+                            explicit_node, eff_isolation.min_class, eff_isolation.upgrade_policy
+                        )));
                     }
                 }
                 explicit_node
@@ -9063,6 +9180,7 @@ async fn command_repository_async(
                     false,
                     checkpoint_id.as_deref(),
                     &config.profiles,
+                    config.cloud_isolation_policy.as_ref(),
                 ) {
                     Ok(Some(node)) => node,
                     Ok(None) => return Ok(HttpResponse::error(409, "no schedulable node")),
@@ -9118,6 +9236,20 @@ async fn command_repository_async(
                             node: explicit_node.as_str().to_owned(),
                             required_compat_class: req_compat.to_owned(),
                         });
+                    }
+                    let eff_isolation = sb.policy.effective_isolation_requirement();
+                    if target_cap
+                        .supports_isolation_and_capabilities(
+                            &sb.tenant,
+                            &eff_isolation,
+                            config.cloud_isolation_policy.as_ref(),
+                        )
+                        .is_none()
+                    {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "node {} does not satisfy isolation/capability requirements (min_class={}, policy={})",
+                            explicit_node, eff_isolation.min_class, eff_isolation.upgrade_policy
+                        )));
                     }
                 }
                 explicit_node
@@ -9426,6 +9558,14 @@ async fn record_builder_template_affinity_async(
         agent_version: existing.agent_version.clone(),
         supported_compat_classes: existing.supported_compat_classes.clone(),
         reattach_capable: existing.reattach_capable,
+        isolation_classes: existing.isolation_classes.clone(),
+        capabilities: existing.capabilities.clone(),
+        capacity_cpu_millicores: existing.capacity_cpu_millicores,
+        capacity_gpus: existing.capacity_gpus,
+        gpu_model: existing.gpu_model.clone(),
+        gpu_vram_mib: existing.gpu_vram_mib,
+        cuda_driver_version: existing.cuda_driver_version.clone(),
+        trusted_tenant_scope: existing.trusted_tenant_scope.clone(),
     };
     let ts = existing
         .last_heartbeat_unix_ms
@@ -15181,6 +15321,7 @@ mod tests {
                 reattached_sandboxes: Vec::new(),
                 preserved_sandboxes: Vec::new(),
                 supports_direct_exec: false,
+                ..super::TypedNodePoll::default()
             })
             .await
             .expect("register node");
@@ -15370,6 +15511,7 @@ mod tests {
                         reattached_sandboxes: Vec::new(),
                         preserved_sandboxes: Vec::new(),
                         supports_direct_exec: false,
+                        ..super::TypedNodePoll::default()
                     })
                     .await
                     .expect("worker poll");
@@ -15434,6 +15576,7 @@ mod tests {
                         reattached_sandboxes: Vec::new(),
                         preserved_sandboxes: Vec::new(),
                         supports_direct_exec: false,
+                        ..super::TypedNodePoll::default()
                     })
                     .await
                     .expect("fs poll");
@@ -17692,6 +17835,238 @@ mod tests {
             chosen_nodes[0], chosen_nodes[1],
             "concurrent cold launches must converge on the same CHBL Home node via optimistic in-flight affinity"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cloud_http_schedule_and_explicit_assign_enforce_isolation_policy_and_container_gate() {
+        use super::unix_now_ms;
+        use crate::{
+            CloudIsolationPolicy, IsolationClass, RuntimeCapability, default_micro_vm_capabilities,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-isolation-http-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let mut server =
+            ControlServer::open_local_sqlite(dir.join("control.db")).expect("control sqlite");
+        server.config.cloud_isolation_policy = Some(CloudIsolationPolicy {
+            allowed_classes: vec![
+                IsolationClass::Container,
+                IsolationClass::UserKernel,
+                IsolationClass::MicroVm,
+            ],
+            trusted_internal_cluster: false,
+        });
+        let now = unix_now_ms();
+
+        // Register a container node locked to tenant "acme" and a MicroVM KVM node.
+        server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "w-container".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 8_192,
+                now_unix_ms: now,
+                restarted: true,
+                wait_ms: Some(0),
+                physical_cpu: 8,
+                physical_memory_mib: 8_192,
+                pool: "default".to_owned(),
+                isolation_classes: vec![IsolationClass::Container],
+                capabilities: vec![
+                    RuntimeCapability::InvokeHttp,
+                    RuntimeCapability::PosixExec,
+                    RuntimeCapability::FilesystemRpc,
+                    RuntimeCapability::SubCoreCpu,
+                ],
+                capacity_cpu_millicores: 8_000,
+                trusted_tenant_scope: Some("acme".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("register container worker");
+        server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "w-kvm".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 8_192,
+                now_unix_ms: now,
+                restarted: true,
+                wait_ms: Some(0),
+                physical_cpu: 8,
+                physical_memory_mib: 8_192,
+                pool: "default".to_owned(),
+                isolation_classes: vec![IsolationClass::MicroVm],
+                capabilities: default_micro_vm_capabilities(),
+                capacity_cpu_millicores: 8_000,
+                ..Default::default()
+            })
+            .await
+            .expect("register kvm worker");
+
+        // 1) MicroVM sandbox explicitly assigned to w-container fails closed (400).
+        let create_micro = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-micro-http",
+            "spec": {
+                "image_ref": "alpine:3.20",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "iso-micro-create",
+            "now_unix_ms": now
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &create_micro)
+                .await
+                .status,
+            200
+        );
+        let assign_bad_node = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-micro-http",
+            "node_id": "w-container",
+            "expected_revision": 1,
+            "idempotency_key": "iso-micro-assign-bad"
+        }))
+        .expect("json");
+        let bad_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign_bad_node)
+            .await;
+        assert_eq!(
+            bad_resp.status,
+            400,
+            "explicit assign of MicroVM sandbox onto Container node must fail closed: {}",
+            String::from_utf8_lossy(&bad_resp.body)
+        );
+
+        // Auto assign lands on w-kvm.
+        let assign_auto = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-micro-http",
+            "node_id": "auto",
+            "expected_revision": 1,
+            "idempotency_key": "iso-micro-assign-auto"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &assign_auto)
+                .await
+                .status,
+            200
+        );
+        let state = server.repo.load_state().await.expect("state");
+        assert_eq!(
+            state
+                .sandboxes
+                .iter()
+                .find(|s| s.sandbox == "sb-micro-http")
+                .and_then(|s| s.assigned_node.as_deref()),
+            Some("w-kvm")
+        );
+
+        // 2) Unauthorized tenant "mallory" requesting PinExact(Container) fails closed on BOTH
+        //    auto-schedule AND explicit assign to w-container.
+        let create_mallory = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "mallory",
+            "sandbox": "sb-mallory-container",
+            "spec": {
+                "image_ref": "alpine:3.20",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "policy": {
+                "isolation": {
+                    "min_class": "container",
+                    "upgrade_policy": "pin_exact",
+                    "required_capabilities": ["invoke_http"]
+                }
+            },
+            "idempotency_key": "iso-mallory-create",
+            "now_unix_ms": now
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &create_mallory)
+                .await
+                .status,
+            200
+        );
+        let assign_mallory_explicit = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "mallory",
+            "sandbox": "sb-mallory-container",
+            "node_id": "w-container",
+            "expected_revision": 1,
+            "idempotency_key": "iso-mallory-explicit"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &assign_mallory_explicit)
+                .await
+                .status,
+            400
+        );
+
+        let sched_mallory = serde_json::to_vec(&serde_json::json!({
+            "tenant": "mallory",
+            "vcpu_count": 1,
+            "memory_mib": 256,
+            "now_unix_ms": now,
+            "isolation": {
+                "min_class": "container",
+                "upgrade_policy": "pin_exact",
+                "required_capabilities": ["invoke_http"]
+            }
+        }))
+        .expect("json");
+        let sched_mallory_resp = server
+            .dispatch_async("POST", "/v1/schedule", None, &sched_mallory)
+            .await;
+        assert_eq!(sched_mallory_resp.status, 200);
+        let mallory_json: serde_json::Value =
+            serde_json::from_slice(&sched_mallory_resp.body).expect("json");
+        assert!(mallory_json["node"].is_null());
+
+        // 3) Trusted tenant "acme" scheduling PinExact(Container) selects w-container.
+        let sched_acme = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "vcpu_count": 1,
+            "cpu_millicores": 250,
+            "memory_mib": 256,
+            "now_unix_ms": now,
+            "isolation": {
+                "min_class": "container",
+                "upgrade_policy": "pin_exact",
+                "required_capabilities": ["invoke_http"]
+            }
+        }))
+        .expect("json");
+        let sched_acme_resp = server
+            .dispatch_async("POST", "/v1/schedule", None, &sched_acme)
+            .await;
+        assert_eq!(sched_acme_resp.status, 200);
+        let acme_json: serde_json::Value =
+            serde_json::from_slice(&sched_acme_resp.body).expect("json");
+        assert_eq!(acme_json["node"]["id"], "w-container");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

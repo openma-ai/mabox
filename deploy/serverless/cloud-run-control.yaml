@@ -74,6 +74,10 @@ spec:
               value: "cloud"
             - name: MABOX_CLOUD_ONLY
               value: "true"
+            # ADR-014 fail-closed cloud isolation tiers (default: micro_vm; add
+            # `user_kernel` for gVisor/GPU pools or `container` for trusted scopes).
+            - name: MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES
+              value: "micro_vm"
             - name: MABOX_REQUIRE_DATABASE
               value: "true"
             - name: MABOX_DATABASE_SCHEMA

@@ -26,7 +26,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use mabox_control::{SandboxPolicy, TemplateSpec};
-use mabox_core::{SandboxId, SandboxSpec};
+use mabox_core::{
+    IsolationClass, RuntimeCapability, SandboxId, SandboxSpec, normalize_isolation_classes,
+    normalize_runtime_capabilities, parse_allowed_cloud_isolation_classes,
+};
 use mabox_storage::GcReport;
 use mabox_uffd::is_supported as uffd_is_supported;
 use serde::{Deserialize, Serialize};
@@ -57,10 +60,72 @@ fn next_handle_rpc_id() -> u64 {
 pub enum RuntimeBackendKind {
     Firecracker,
     AppleVz,
+    #[serde(rename = "gvisor")]
+    GVisor,
     LinuxNamespace,
     Wsl,
     Container,
     InMemory,
+}
+
+impl RuntimeBackendKind {
+    /// Maps this concrete execution backend to its ADR-014 abstract isolation tier.
+    #[must_use]
+    pub const fn isolation_class(self) -> IsolationClass {
+        match self {
+            Self::Firecracker | Self::AppleVz | Self::Wsl => IsolationClass::MicroVm,
+            Self::GVisor => IsolationClass::UserKernel,
+            Self::LinuxNamespace | Self::Container | Self::InMemory => IsolationClass::Container,
+        }
+    }
+
+    /// Returns the default orthogonal runtime capabilities advertised by this
+    /// backend (ADR-014).
+    #[must_use]
+    pub fn default_capabilities(self, has_gpu: bool) -> Vec<RuntimeCapability> {
+        let mut caps = match self {
+            Self::Firecracker | Self::AppleVz => vec![
+                RuntimeCapability::InvokeHttp,
+                RuntimeCapability::PosixExec,
+                RuntimeCapability::FilesystemRpc,
+                RuntimeCapability::Pty,
+                RuntimeCapability::MemoryCheckpoint,
+                RuntimeCapability::CrossSandboxFork,
+                RuntimeCapability::TapNetworking,
+            ],
+            Self::Wsl => vec![
+                RuntimeCapability::InvokeHttp,
+                RuntimeCapability::PosixExec,
+                RuntimeCapability::FilesystemRpc,
+                RuntimeCapability::Pty,
+            ],
+            Self::GVisor => vec![
+                RuntimeCapability::InvokeHttp,
+                RuntimeCapability::PosixExec,
+                RuntimeCapability::FilesystemRpc,
+                RuntimeCapability::Pty,
+                RuntimeCapability::SubCoreCpu,
+                RuntimeCapability::TapNetworking,
+            ],
+            Self::LinuxNamespace | Self::Container => vec![
+                RuntimeCapability::InvokeHttp,
+                RuntimeCapability::PosixExec,
+                RuntimeCapability::FilesystemRpc,
+                RuntimeCapability::Pty,
+                RuntimeCapability::SubCoreCpu,
+            ],
+            Self::InMemory => vec![
+                RuntimeCapability::InvokeHttp,
+                RuntimeCapability::PosixExec,
+                RuntimeCapability::FilesystemRpc,
+                RuntimeCapability::SubCoreCpu,
+            ],
+        };
+        if has_gpu && matches!(self, Self::GVisor | Self::LinuxNamespace | Self::Container) {
+            caps.push(RuntimeCapability::GpuNvidia);
+        }
+        normalize_runtime_capabilities(caps)
+    }
 }
 
 impl fmt::Display for RuntimeBackendKind {
@@ -68,11 +133,88 @@ impl fmt::Display for RuntimeBackendKind {
         match self {
             Self::Firecracker => formatter.write_str("firecracker"),
             Self::AppleVz => formatter.write_str("apple-vz"),
+            Self::GVisor => formatter.write_str("gvisor"),
             Self::LinuxNamespace => formatter.write_str("linux-ns"),
             Self::Wsl => formatter.write_str("wsl"),
             Self::Container => formatter.write_str("container"),
             Self::InMemory => formatter.write_str("in-memory"),
         }
+    }
+}
+
+/// Cloud-mode worker admission policy governing which execution backends
+/// [`RuntimeSelection::resolve_for_node_with_policy`] permits (ADR-014).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CloudRuntimePolicy {
+    /// Isolation tiers allowed in cloud mode (`MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES`;
+    /// defaults to `[IsolationClass::MicroVm]`).
+    pub allowed_classes: Vec<IsolationClass>,
+    /// Permits hardware-virtualized bare-metal macOS (`AppleVz`) in cloud mode.
+    pub allow_cloud_apple_vz: bool,
+    /// Cluster-wide internal trust gate (`MABOX_TRUSTED_INTERNAL_CLUSTER=true`)
+    /// permitting daemonless `LinuxNamespace` (`IsolationClass::Container`).
+    pub trusted_internal_cluster: bool,
+    /// Single-tenant ownership lock (`MABOX_TRUSTED_TENANT_SCOPE=<tenant>`)
+    /// permitting daemonless `LinuxNamespace` (`IsolationClass::Container`) for
+    /// that tenant only.
+    pub trusted_tenant_scope: Option<String>,
+}
+
+impl Default for CloudRuntimePolicy {
+    fn default() -> Self {
+        Self {
+            allowed_classes: vec![IsolationClass::MicroVm],
+            allow_cloud_apple_vz: false,
+            trusted_internal_cluster: false,
+            trusted_tenant_scope: None,
+        }
+    }
+}
+
+impl CloudRuntimePolicy {
+    /// Parses cloud worker runtime admission settings from process environment variables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES` contains an
+    /// unknown isolation class.
+    pub fn from_env(allow_cloud_apple_vz: bool) -> Result<Self, String> {
+        let allowed_classes = parse_allowed_cloud_isolation_classes(
+            env::var("MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES")
+                .ok()
+                .as_deref(),
+        )?;
+        let trusted_internal_cluster =
+            env::var("MABOX_TRUSTED_INTERNAL_CLUSTER").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+        let trusted_tenant_scope = env::var("MABOX_TRUSTED_TENANT_SCOPE")
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|trimmed| !trimmed.is_empty());
+        Ok(Self {
+            allowed_classes,
+            allow_cloud_apple_vz,
+            trusted_internal_cluster,
+            trusted_tenant_scope,
+        })
+    }
+
+    #[must_use]
+    fn normalized_allowed(&self) -> Vec<IsolationClass> {
+        normalize_isolation_classes(self.allowed_classes.clone())
+    }
+
+    #[must_use]
+    fn container_gate_satisfied(&self) -> bool {
+        self.trusted_internal_cluster
+            || self
+                .trusted_tenant_scope
+                .as_deref()
+                .is_some_and(|scope| !scope.trim().is_empty())
     }
 }
 
@@ -83,6 +225,7 @@ pub enum RuntimeSelection {
     Auto,
     Firecracker,
     AppleVz,
+    GVisor,
     LinuxNamespace,
     Wsl,
     Container,
@@ -91,7 +234,7 @@ pub enum RuntimeSelection {
 
 impl RuntimeSelection {
     /// Parses a `MABOX_RUNTIME` or `--runtime` string (`auto`, `firecracker`,
-    /// `apple-vz`, `linux-ns`, `wsl`, `container`, `in-memory`).
+    /// `apple-vz`, `gvisor`, `linux-ns`, `wsl`, `container`, `in-memory`).
     ///
     /// # Errors
     ///
@@ -104,12 +247,13 @@ impl RuntimeSelection {
             "auto" => Ok(Self::Auto),
             "firecracker" | "kvm" => Ok(Self::Firecracker),
             "apple-vz" | "apple_vz" | "vz" | "virtualization" => Ok(Self::AppleVz),
+            "gvisor" | "runsc" => Ok(Self::GVisor),
             "linux-ns" | "linux_ns" | "namespace" | "ns" => Ok(Self::LinuxNamespace),
             "wsl" | "wsl2" | "hyperv" | "hyper-v" => Ok(Self::Wsl),
             "container" | "docker" | "podman" => Ok(Self::Container),
             "in-memory" | "in_memory" | "memory" => Ok(Self::InMemory),
             other => Err(format!(
-                "unsupported runtime {other:?}; use auto, firecracker, apple-vz, linux-ns, wsl, container, or in-memory"
+                "unsupported runtime {other:?}; use auto, firecracker, apple-vz, gvisor, linux-ns, wsl, container, or in-memory"
             )),
         }
     }
@@ -139,35 +283,84 @@ impl RuntimeSelection {
     ///
     /// Returns an actionable error when cloud mode requests an unpermitted
     /// backend or when no usable isolated runtime is available on the host.
-    #[allow(clippy::too_many_lines)]
     pub fn resolve_for_node(
         self,
         report: &HostRuntimeReport,
         cloud_only: bool,
         allow_cloud_apple_vz: bool,
     ) -> Result<RuntimeBackendKind, String> {
+        let policy = CloudRuntimePolicy {
+            allow_cloud_apple_vz,
+            ..CloudRuntimePolicy::default()
+        };
+        self.resolve_for_node_with_policy(report, cloud_only, &policy)
+    }
+
+    /// Resolves the concrete backend kind for a node agent under an explicit
+    /// ADR-014 [`CloudRuntimePolicy`].
+    ///
+    /// Cloud invariants enforced fail-closed:
+    /// - Docker/Podman (`Container`), `Wsl`, and `InMemory` are unconditionally
+    ///   forbidden in cloud mode regardless of `allowed_classes`.
+    /// - `Firecracker` / `AppleVz` require `IsolationClass::MicroVm` in `allowed_classes`.
+    /// - `GVisor` requires `IsolationClass::UserKernel` in `allowed_classes` and `runsc` ready.
+    /// - Daemonless `LinuxNamespace` requires `IsolationClass::Container` in `allowed_classes`
+    ///   AND either `trusted_internal_cluster == true` or a non-empty `trusted_tenant_scope`.
+    /// - `Auto` in cloud mode always prefers the strongest allowed and available backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable error when cloud policy forbids the requested
+    /// runtime or when no permitted runtime is available on the host.
+    #[allow(clippy::too_many_lines)]
+    pub fn resolve_for_node_with_policy(
+        self,
+        report: &HostRuntimeReport,
+        cloud_only: bool,
+        policy: &CloudRuntimePolicy,
+    ) -> Result<RuntimeBackendKind, String> {
         if cloud_only {
+            let allowed = policy.normalized_allowed();
+            let allows_micro_vm = allowed.contains(&IsolationClass::MicroVm);
+            let allows_user_kernel = allowed.contains(&IsolationClass::UserKernel);
+            let allows_container = allowed.contains(&IsolationClass::Container);
+            let container_gate = policy.container_gate_satisfied();
+
             return match self {
                 Self::Auto => {
-                    if report.firecracker.kvm {
+                    if allows_micro_vm && report.firecracker.kvm {
                         Ok(RuntimeBackendKind::Firecracker)
-                    } else if allow_cloud_apple_vz
+                    } else if allows_micro_vm
+                        && policy.allow_cloud_apple_vz
                         && report.os == "macos"
                         && report.apple_vz.available
                     {
                         Ok(RuntimeBackendKind::AppleVz)
+                    } else if allows_user_kernel && report.gvisor.available {
+                        Ok(RuntimeBackendKind::GVisor)
+                    } else if allows_container && container_gate && report.linux_ns.available {
+                        Ok(RuntimeBackendKind::LinuxNamespace)
                     } else {
-                        Err("cloud mode requires Linux KVM (/dev/kvm) and Firecracker; weaker fallbacks are forbidden".to_owned())
+                        Err(
+                            "cloud mode requires an allowed isolated runtime (default: Linux KVM /dev/kvm + Firecracker); weaker or unauthorized fallbacks are forbidden"
+                                .to_owned(),
+                        )
                     }
                 }
                 Self::Firecracker => {
+                    if !allows_micro_vm {
+                        return Err(
+                            "cloud mode forbids firecracker (micro_vm) because MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES excludes micro_vm"
+                                .to_owned(),
+                        );
+                    }
                     if report.firecracker.kvm {
                         Ok(RuntimeBackendKind::Firecracker)
                     } else {
                         Err("cloud mode requires Linux KVM (/dev/kvm) and Firecracker; weaker fallbacks are forbidden".to_owned())
                     }
                 }
-                Self::AppleVz if allow_cloud_apple_vz => {
+                Self::AppleVz if allows_micro_vm && policy.allow_cloud_apple_vz => {
                     if report.os == "macos" && report.apple_vz.available {
                         Ok(RuntimeBackendKind::AppleVz)
                     } else {
@@ -181,12 +374,58 @@ impl RuntimeSelection {
                         ))
                     }
                 }
-                Self::AppleVz
-                | Self::LinuxNamespace
-                | Self::Wsl
-                | Self::Container
-                | Self::InMemory => Err(format!(
-                    "cloud mode forbids non-Firecracker runtime {self:?}; unset MABOX_CLOUD_ONLY / MABOX_PROFILE=cloud for local development"
+                Self::GVisor => {
+                    if !allows_user_kernel {
+                        return Err(
+                            "cloud mode forbids gvisor (user_kernel) unless MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES includes user_kernel"
+                                .to_owned(),
+                        );
+                    }
+                    if report.gvisor.available {
+                        Ok(RuntimeBackendKind::GVisor)
+                    } else {
+                        let detail = report
+                            .gvisor
+                            .detail
+                            .as_deref()
+                            .unwrap_or("gVisor runsc binary is unavailable");
+                        Err(format!(
+                            "cloud gvisor runtime requested but unavailable ({detail})"
+                        ))
+                    }
+                }
+                Self::LinuxNamespace => {
+                    if !allows_container {
+                        return Err(
+                            "cloud mode forbids linux-ns (container) unless MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES includes container"
+                                .to_owned(),
+                        );
+                    }
+                    if !container_gate {
+                        return Err(
+                            "cloud mode forbids linux-ns (container) without MABOX_TRUSTED_INTERNAL_CLUSTER=true or MABOX_TRUSTED_TENANT_SCOPE=<tenant>"
+                                .to_owned(),
+                        );
+                    }
+                    if report.linux_ns.available {
+                        Ok(RuntimeBackendKind::LinuxNamespace)
+                    } else {
+                        let detail = report
+                            .linux_ns
+                            .detail
+                            .as_deref()
+                            .unwrap_or("Linux namespaces are unavailable");
+                        Err(format!(
+                            "cloud linux-ns runtime requested but unavailable ({detail})"
+                        ))
+                    }
+                }
+                Self::Container => Err(
+                    "cloud mode unconditionally forbids Docker/Podman container daemon runtime; use Firecracker, gVisor, or trusted daemonless linux-ns"
+                        .to_owned(),
+                ),
+                Self::AppleVz | Self::Wsl | Self::InMemory => Err(format!(
+                    "cloud mode forbids runtime {self:?}; unset MABOX_CLOUD_ONLY / MABOX_PROFILE=cloud for local development"
                 )),
             };
         }
@@ -218,6 +457,20 @@ impl RuntimeSelection {
                         .unwrap_or("Apple Virtualization.framework is unavailable");
                     Err(format!(
                         "apple-vz runtime requested but unavailable ({detail})"
+                    ))
+                }
+            }
+            Self::GVisor => {
+                if report.gvisor.available {
+                    Ok(RuntimeBackendKind::GVisor)
+                } else {
+                    let detail = report
+                        .gvisor
+                        .detail
+                        .as_deref()
+                        .unwrap_or("gVisor runsc binary is unavailable");
+                    Err(format!(
+                        "gvisor runtime requested but unavailable ({detail})"
                     ))
                 }
             }
@@ -269,6 +522,8 @@ impl RuntimeSelection {
                     Ok(RuntimeBackendKind::AppleVz)
                 } else if report.linux_ns.available {
                     Ok(RuntimeBackendKind::LinuxNamespace)
+                } else if report.gvisor.available {
+                    Ok(RuntimeBackendKind::GVisor)
                 } else if report.wsl.available {
                     Ok(RuntimeBackendKind::Wsl)
                 } else if report.container.available {
@@ -299,8 +554,89 @@ impl RuntimeSelection {
     }
 }
 
+/// Host probe summary for gVisor (`runsc`) user-space kernel isolation (ADR-014).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GVisorCapabilities {
+    pub supported: bool,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub nvproxy_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Probes whether gVisor (`runsc`) is installed on this Linux host and whether
+/// NVIDIA host devices (`/dev/nvidiactl`) are visible for `nvproxy`.
+#[must_use]
+pub fn probe_gvisor_capabilities() -> GVisorCapabilities {
+    if !cfg!(target_os = "linux") {
+        return GVisorCapabilities {
+            supported: false,
+            available: false,
+            binary: None,
+            version: None,
+            nvproxy_available: false,
+            detail: Some("gVisor (runsc) requires a Linux host".to_owned()),
+        };
+    }
+
+    let binary = env::var_os("MABOX_RUNSC_BIN")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| find_binary_on_path("runsc"));
+    let nvproxy_available = std::path::Path::new("/dev/nvidiactl").exists();
+
+    let Some(bin_path) = binary else {
+        return GVisorCapabilities {
+            supported: true,
+            available: false,
+            binary: None,
+            version: None,
+            nvproxy_available,
+            detail: Some("`runsc` binary not found in MABOX_RUNSC_BIN or PATH".to_owned()),
+        };
+    };
+
+    let version = Command::new(&bin_path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            String::from_utf8(output.stdout)
+                .ok()
+                .and_then(|raw| raw.lines().next().map(|line| line.trim().to_owned()))
+                .filter(|line| !line.is_empty())
+        });
+
+    GVisorCapabilities {
+        supported: true,
+        available: true,
+        binary: Some(bin_path),
+        version,
+        nvproxy_available,
+        detail: None,
+    }
+}
+
+fn find_binary_on_path(binary_name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(binary_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Complete observational host capability report across Firecracker/KVM,
-/// OS-native virtualization/namespaces, and optional container engines.
+/// OS-native virtualization/namespaces, gVisor, and optional container engines.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HostRuntimeReport {
     pub os: String,
@@ -310,6 +646,8 @@ pub struct HostRuntimeReport {
     pub uffd_supported: bool,
     pub lazy_memory: LazyMemoryReport,
     pub apple_vz: AppleVzCapabilities,
+    #[serde(default)]
+    pub gvisor: GVisorCapabilities,
     pub linux_ns: LinuxNamespaceCapabilities,
     pub wsl: WslCapabilities,
     pub container: ContainerCapabilities,
@@ -364,6 +702,7 @@ pub fn probe_host_runtime_report() -> HostRuntimeReport {
     let host = probe_host_capabilities();
     let lazy = probe_lazy_memory_capabilities();
     let apple_vz = probe_apple_vz_capabilities();
+    let gvisor = probe_gvisor_capabilities();
     let linux_ns = probe_linux_namespace_capabilities();
     let wsl = probe_wsl_capabilities();
     let container = probe_container_capabilities();
@@ -381,6 +720,8 @@ pub fn probe_host_runtime_report() -> HostRuntimeReport {
         Some(RuntimeBackendKind::AppleVz)
     } else if linux_ns.available {
         Some(RuntimeBackendKind::LinuxNamespace)
+    } else if gvisor.available {
+        Some(RuntimeBackendKind::GVisor)
     } else if wsl.available {
         Some(RuntimeBackendKind::Wsl)
     } else if container.available {
@@ -397,6 +738,7 @@ pub fn probe_host_runtime_report() -> HostRuntimeReport {
         uffd_supported: uffd_is_supported(),
         lazy_memory: lazy.into(),
         apple_vz,
+        gvisor,
         linux_ns,
         wsl,
         container,
@@ -1675,6 +2017,7 @@ mod tests {
                 xcode_versions: Vec::new(),
                 detail: None,
             },
+            gvisor: GVisorCapabilities::default(),
             linux_ns: LinuxNamespaceCapabilities {
                 supported: linux_ns,
                 rootfs_ready: linux_ns,
@@ -1869,5 +2212,162 @@ Pages purgeable:                                9368.
         // (8200 + 286846 + 395 + 9368) * 16384 / (1024 * 1024) = 4762 MiB
         assert_eq!(info.available_mib, 4_762);
         assert!(info.used_pct() >= 70 && info.used_pct() <= 72);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cloud_runtime_policy_enforces_fail_closed_tiers_gvisor_and_container_gate() {
+        assert_eq!(
+            RuntimeSelection::parse(Some("gvisor")).expect("gvisor"),
+            RuntimeSelection::GVisor
+        );
+        assert_eq!(
+            RuntimeSelection::parse(Some("runsc")).expect("runsc alias"),
+            RuntimeSelection::GVisor
+        );
+        assert_eq!(
+            RuntimeBackendKind::Firecracker.isolation_class(),
+            IsolationClass::MicroVm
+        );
+        assert_eq!(
+            RuntimeBackendKind::GVisor.isolation_class(),
+            IsolationClass::UserKernel
+        );
+        assert_eq!(
+            RuntimeBackendKind::LinuxNamespace.isolation_class(),
+            IsolationClass::Container
+        );
+        assert!(
+            RuntimeBackendKind::GVisor
+                .default_capabilities(true)
+                .contains(&RuntimeCapability::GpuNvidia)
+        );
+        assert!(
+            !RuntimeBackendKind::Firecracker
+                .default_capabilities(true)
+                .contains(&RuntimeCapability::GpuNvidia)
+        );
+
+        let mut report = sample_report(false, false, false, true, false, true);
+        report.gvisor = GVisorCapabilities {
+            supported: true,
+            available: true,
+            binary: Some(PathBuf::from("/usr/bin/runsc")),
+            version: Some("runsc version 2025".to_owned()),
+            nvproxy_available: true,
+            detail: None,
+        };
+
+        // 1) Default cloud policy ([MicroVm]): forbids gVisor and LinuxNamespace even when installed.
+        let default_policy = CloudRuntimePolicy::default();
+        assert!(
+            RuntimeSelection::GVisor
+                .resolve_for_node_with_policy(&report, true, &default_policy)
+                .is_err()
+        );
+        assert!(
+            RuntimeSelection::LinuxNamespace
+                .resolve_for_node_with_policy(&report, true, &default_policy)
+                .is_err()
+        );
+        assert!(
+            RuntimeSelection::Auto
+                .resolve_for_node_with_policy(&report, true, &default_policy)
+                .is_err()
+        );
+
+        // 2) UserKernel cloud policy permits gVisor when runsc is present and excludes Firecracker.
+        let user_kernel_policy = CloudRuntimePolicy {
+            allowed_classes: vec![IsolationClass::UserKernel],
+            ..CloudRuntimePolicy::default()
+        };
+        assert_eq!(
+            RuntimeSelection::GVisor
+                .resolve_for_node_with_policy(&report, true, &user_kernel_policy)
+                .expect("gVisor permitted under UserKernel policy"),
+            RuntimeBackendKind::GVisor
+        );
+        assert_eq!(
+            RuntimeSelection::Auto
+                .resolve_for_node_with_policy(&report, true, &user_kernel_policy)
+                .expect("auto selects gVisor"),
+            RuntimeBackendKind::GVisor
+        );
+        assert!(
+            RuntimeSelection::Firecracker
+                .resolve_for_node_with_policy(&report, true, &user_kernel_policy)
+                .is_err()
+        );
+
+        // When both UserKernel and MicroVm are allowed, Auto prefers stronger Firecracker when KVM exists.
+        let mut kvm_and_gvisor = report.clone();
+        kvm_and_gvisor.firecracker.kvm = true;
+        let mixed_policy = CloudRuntimePolicy {
+            allowed_classes: vec![IsolationClass::UserKernel, IsolationClass::MicroVm],
+            ..CloudRuntimePolicy::default()
+        };
+        assert_eq!(
+            RuntimeSelection::Auto
+                .resolve_for_node_with_policy(&kvm_and_gvisor, true, &mixed_policy)
+                .expect("auto prefers Firecracker over gVisor when KVM exists"),
+            RuntimeBackendKind::Firecracker
+        );
+        assert_eq!(
+            RuntimeSelection::Auto
+                .resolve_for_node_with_policy(&report, true, &mixed_policy)
+                .expect("auto selects gVisor when KVM is absent"),
+            RuntimeBackendKind::GVisor
+        );
+
+        // 3) Container cloud policy fails closed without internal cluster OR single-tenant scope.
+        let ungated_container = CloudRuntimePolicy {
+            allowed_classes: vec![IsolationClass::Container],
+            trusted_internal_cluster: false,
+            trusted_tenant_scope: None,
+            allow_cloud_apple_vz: false,
+        };
+        assert!(
+            RuntimeSelection::LinuxNamespace
+                .resolve_for_node_with_policy(&report, true, &ungated_container)
+                .is_err()
+        );
+        assert!(
+            RuntimeSelection::Auto
+                .resolve_for_node_with_policy(&report, true, &ungated_container)
+                .is_err()
+        );
+
+        // With single-tenant scope or internal cluster gate, daemonless linux-ns is allowed,
+        // while Docker/Podman Container daemon and InMemory remain unconditionally forbidden!
+        let gated_container = CloudRuntimePolicy {
+            allowed_classes: vec![IsolationClass::Container],
+            trusted_internal_cluster: false,
+            trusted_tenant_scope: Some("acme".to_owned()),
+            allow_cloud_apple_vz: false,
+        };
+        assert_eq!(
+            RuntimeSelection::LinuxNamespace
+                .resolve_for_node_with_policy(&report, true, &gated_container)
+                .expect("scoped tenant allows daemonless linux-ns"),
+            RuntimeBackendKind::LinuxNamespace
+        );
+        assert_eq!(
+            RuntimeSelection::Auto
+                .resolve_for_node_with_policy(&report, true, &gated_container)
+                .expect("auto selects daemonless linux-ns when gated"),
+            RuntimeBackendKind::LinuxNamespace
+        );
+        assert!(
+            RuntimeSelection::Container
+                .resolve_for_node_with_policy(&report, true, &gated_container)
+                .is_err(),
+            "Docker/Podman daemon must remain forbidden in cloud mode"
+        );
+        assert!(
+            RuntimeSelection::InMemory
+                .resolve_for_node_with_policy(&report, true, &gated_container)
+                .is_err(),
+            "InMemory must remain forbidden in cloud mode"
+        );
     }
 }

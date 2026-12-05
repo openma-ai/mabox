@@ -1,6 +1,14 @@
 //! Stable domain types shared by the mabox control plane and node agent.
 
 pub mod cache;
+pub mod isolation;
+
+pub use isolation::{
+    IsolationClass, IsolationRequirement, IsolationUpgradePolicy, MAX_CPU_MILLICORES,
+    MIN_CPU_MILLICORES, RuntimeCapability, default_micro_vm_capabilities, driver_version_satisfies,
+    effective_cpu_millicores, normalize_isolation_classes, normalize_runtime_capabilities,
+    parse_allowed_cloud_isolation_classes,
+};
 
 use std::fmt;
 use std::time::Duration;

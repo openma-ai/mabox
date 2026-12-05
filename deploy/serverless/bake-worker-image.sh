@@ -2,10 +2,11 @@
 #
 # Pre-bake a custom GCE worker image for mabox (K8s-free deployment).
 #
-# Supports two profiles via WORKER_PROFILE:
-#   - `kvm` (default): Intel nested-KVM Firecracker worker (`IsolationClass::MicroVm`)
-#   - `gvisor-gpu`: gVisor (`runsc` + `--nvproxy` GPU) worker (`IsolationClass::UserKernel`,
-#     zero `/dev/kvm` required; compatible with L4/T4/A100/H100 GPU VMs)
+# Supports four K8s-free worker profiles via WORKER_PROFILE:
+#   - `kvm` (default): Intel nested-KVM Firecracker worker (`IsolationClass::MicroVm`, L3)
+#   - `gvisor-gpu`: gVisor (`runsc` + `--nvproxy` GPU) worker (`IsolationClass::UserKernel`, L2)
+#   - `crun`: daemonless hardened `crun` + cgroup v2 worker (`IsolationClass::Container`, L1)
+#   - `isolate`: `wasmtime` WASI-HTTP + optional `workerd` L0 worker (`IsolationClass::Isolate`, L0)
 #
 # Usage:
 #   PROJECT_ID=my-proj ZONE=us-central1-a \
@@ -19,13 +20,24 @@ PROJECT_ID="${PROJECT_ID:?PROJECT_ID is required}"
 ZONE="${ZONE:-us-central1-a}"
 WORKER_PROFILE="${WORKER_PROFILE:-kvm}"
 ARTIFACTS_GCS_PREFIX="${ARTIFACTS_GCS_PREFIX:?ARTIFACTS_GCS_PREFIX (gs://bucket/prefix) is required}"
-if [[ "$WORKER_PROFILE" == "gvisor-gpu" ]]; then
-    IMAGE_NAME="${IMAGE_NAME:-mabox-gvisor-gpu-worker-$(date -u +%Y%m%d%H%M)}"
-    IMAGE_FAMILY="${IMAGE_FAMILY:-mabox-gvisor-gpu-worker}"
-else
-    IMAGE_NAME="${IMAGE_NAME:-mabox-kvm-worker-$(date -u +%Y%m%d%H%M)}"
-    IMAGE_FAMILY="${IMAGE_FAMILY:-mabox-kvm-worker}"
-fi
+case "$WORKER_PROFILE" in
+    gvisor-gpu)
+        IMAGE_NAME="${IMAGE_NAME:-mabox-gvisor-gpu-worker-$(date -u +%Y%m%d%H%M)}"
+        IMAGE_FAMILY="${IMAGE_FAMILY:-mabox-gvisor-gpu-worker}"
+        ;;
+    crun)
+        IMAGE_NAME="${IMAGE_NAME:-mabox-crun-worker-$(date -u +%Y%m%d%H%M)}"
+        IMAGE_FAMILY="${IMAGE_FAMILY:-mabox-crun-worker}"
+        ;;
+    isolate)
+        IMAGE_NAME="${IMAGE_NAME:-mabox-isolate-worker-$(date -u +%Y%m%d%H%M)}"
+        IMAGE_FAMILY="${IMAGE_FAMILY:-mabox-isolate-worker}"
+        ;;
+    *)
+        IMAGE_NAME="${IMAGE_NAME:-mabox-kvm-worker-$(date -u +%Y%m%d%H%M)}"
+        IMAGE_FAMILY="${IMAGE_FAMILY:-mabox-kvm-worker}"
+        ;;
+esac
 RUNSC_URL="${RUNSC_URL:-https://storage.googleapis.com/gvisor/releases/release/latest/x86_64/runsc}"
 BUILDER_VM="${BUILDER_VM:-mabox-image-builder-$(date -u +%s)}"
 BUILDER_MACHINE_TYPE="${BUILDER_MACHINE_TYPE:-n4-highcpu-4}"
@@ -90,6 +102,15 @@ MABOX_GVISOR_NETWORK=none
 MABOX_GVISOR_NVPROXY=true
 MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES=user_kernel
 MABOX_RUNSC_BIN=/usr/local/bin/runsc
+EOF
+elif [[ \"${WORKER_PROFILE}\" == \"crun\" ]]; then
+    apt-get install -y -qq --no-install-recommends crun
+    cat >/etc/mabox/crun-worker.env <<EOF
+MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES=container
+EOF
+elif [[ \"${WORKER_PROFILE}\" == \"isolate\" ]]; then
+    cat >/etc/mabox/isolate-worker.env <<EOF
+MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES=isolate
 EOF
 else
     gcloud storage cp \"${PREFIX}/firecracker\" /opt/mabox/artifacts/firecracker

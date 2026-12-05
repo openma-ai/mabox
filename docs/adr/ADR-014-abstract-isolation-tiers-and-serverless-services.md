@@ -1,6 +1,6 @@
 # ADR-014 抽象隔离等级与任意语言 Serverless 服务分层架构
 
-- 状态：Accepted（Phase 1 隔离调度骨架 + Phase 2 Serverless Service/Edge 路由/Guest 进程监督与 `PostRestoreHandshake` + `GVisorRuntime` + `Dormant` 零算力整盘引擎均已实施）
+- 状态：Implemented（Phases 1–6 核心全部落地：L0 `Isolate` (`wasmtime`/`workerd`)、L1 `Container` (`crun` + `cgroup v2` + `seccomp-bpf`)、L2 `UserKernel` (`gVisor` + `--nvproxy` GPU)、L3 `MicroVm` (`Firecracker`/`AppleVz`)、Serverless `Service`/`Revision`/`Replica` 与 Edge 路由 + `mabox service` CLI、`Dormant` 整盘零算力引擎）
 - 日期：2026-12-04
 - 负责人：mabox
 - 关联文档：[ADR-001](ADR-001-sandbox-runtime-architecture.md)、[ADR-008](ADR-008-shared-template-lazy-memory-fast-path.md)、[ADR-010](ADR-010-local-dev-parity.md)、[ADR-011](ADR-011-oci-template-builder.md)、[ADR-012](ADR-012-native-release-and-sla-architecture.md)、[ADR-013](ADR-013-production-fast-path-snapshot-network-and-defaults.md)

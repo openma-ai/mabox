@@ -53,8 +53,10 @@ use serde::{Deserialize, Serialize};
 
 mod container;
 pub mod cpu_pinning;
+pub mod crun;
 pub mod dormant_fs;
 mod gvisor;
+pub mod isolate;
 mod linux_ns;
 mod local;
 pub mod metrics;
@@ -68,6 +70,10 @@ mod worker;
 mod wsl;
 
 pub use cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCore, PhysicalCoreAllocator};
+pub use crun::{
+    CrunCapabilities, CrunExecHandle, CrunRuntime, CrunRuntimeConfig, CrunRuntimeError,
+    DEFAULT_DENIED_SYSCALLS, build_hardened_crun_oci_spec_json, probe_crun_capabilities,
+};
 pub use dormant_fs::{
     DormantFsHandler, DormantHandlerError, DormantLocalState, DormantSandboxSnapshot,
     DormantWakePlan, WakeStrategy,
@@ -94,6 +100,11 @@ pub use gvisor::{
     GVisorExecHandle, GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig,
     GVisorRuntimeError, build_oci_runtime_spec_json, build_runsc_base_args,
     resolve_confined_rootfs_path,
+};
+pub use isolate::{
+    IsolateCapabilities, IsolateEndpoint, IsolateEngineKind, IsolateMeteringSnapshot,
+    IsolateRuntime, IsolateRuntimeConfig, IsolateRuntimeError, build_wasmtime_serve_args,
+    build_workerd_capnp_config, probe_isolate_capabilities,
 };
 pub use linux_ns::{
     LinuxNamespaceCapabilities, LinuxNamespaceConfig, LinuxNamespaceError, LinuxNamespaceRuntime,

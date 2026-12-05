@@ -36,15 +36,16 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ActiveExecProcess, AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeError, CheckpointRef,
-    ContainerCapabilities, ContainerRuntime, ContainerRuntimeError, ExecRequest, ExecSignal,
-    FirecrackerExecHandle, FirecrackerRuntime, FirecrackerRuntimeError, GVisorExecHandle,
-    GVisorRuntime, GVisorRuntimeError, GuestArchiveStats, GuestDirEntry, GuestExecResult,
-    GuestExecSignalResult, GuestFileData, GuestOutputStream, GuestPathStat, HostCapabilities,
-    HostMemoryInfo, InMemoryExecHandle, InMemoryRuntime, InMemoryRuntimeError,
-    LazyMemoryCapabilities, LinuxNamespaceCapabilities, LinuxNamespaceError, LinuxNamespaceRuntime,
-    ReattachReport, RuntimeControl, SandboxTelemetrySnapshot, TemplateBuildOutcome,
-    UpgradeDrainReport, VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError,
-    probe_apple_vz_capabilities, probe_container_capabilities, probe_host_capabilities,
+    ContainerCapabilities, ContainerRuntime, ContainerRuntimeError, CrunCapabilities, ExecRequest,
+    ExecSignal, FirecrackerExecHandle, FirecrackerRuntime, FirecrackerRuntimeError,
+    GVisorExecHandle, GVisorRuntime, GVisorRuntimeError, GuestArchiveStats, GuestDirEntry,
+    GuestExecResult, GuestExecSignalResult, GuestFileData, GuestOutputStream, GuestPathStat,
+    HostCapabilities, HostMemoryInfo, InMemoryExecHandle, InMemoryRuntime, InMemoryRuntimeError,
+    IsolateCapabilities, LazyMemoryCapabilities, LinuxNamespaceCapabilities, LinuxNamespaceError,
+    LinuxNamespaceRuntime, ReattachReport, RuntimeControl, SandboxTelemetrySnapshot,
+    TemplateBuildOutcome, UpgradeDrainReport, VzExecHandle, WslCapabilities, WslRuntime,
+    WslRuntimeError, probe_apple_vz_capabilities, probe_container_capabilities,
+    probe_crun_capabilities, probe_host_capabilities, probe_isolate_capabilities,
     probe_lazy_memory_capabilities, probe_linux_namespace_capabilities, probe_wsl_capabilities,
 };
 
@@ -648,6 +649,10 @@ pub struct HostRuntimeReport {
     pub apple_vz: AppleVzCapabilities,
     #[serde(default)]
     pub gvisor: GVisorCapabilities,
+    #[serde(default)]
+    pub crun: CrunCapabilities,
+    #[serde(default)]
+    pub isolate: IsolateCapabilities,
     pub linux_ns: LinuxNamespaceCapabilities,
     pub wsl: WslCapabilities,
     pub container: ContainerCapabilities,
@@ -703,6 +708,8 @@ pub fn probe_host_runtime_report() -> HostRuntimeReport {
     let lazy = probe_lazy_memory_capabilities();
     let apple_vz = probe_apple_vz_capabilities();
     let gvisor = probe_gvisor_capabilities();
+    let crun = probe_crun_capabilities();
+    let isolate = probe_isolate_capabilities();
     let linux_ns = probe_linux_namespace_capabilities();
     let wsl = probe_wsl_capabilities();
     let container = probe_container_capabilities();
@@ -739,6 +746,8 @@ pub fn probe_host_runtime_report() -> HostRuntimeReport {
         lazy_memory: lazy.into(),
         apple_vz,
         gvisor,
+        crun,
+        isolate,
         linux_ns,
         wsl,
         container,
@@ -2116,6 +2125,8 @@ mod tests {
                 detail: None,
             },
             gvisor: GVisorCapabilities::default(),
+            crun: CrunCapabilities::default(),
+            isolate: IsolateCapabilities::default(),
             linux_ns: LinuxNamespaceCapabilities {
                 supported: linux_ns,
                 rootfs_ready: linux_ns,

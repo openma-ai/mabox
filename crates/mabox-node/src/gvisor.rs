@@ -1426,6 +1426,33 @@ impl GVisorRuntime {
             })
         }
     }
+
+    /// Runs a detached `runsc` command (`run --detach` / `restore --detach`) with
+    /// file-backed stdio instead of pipes so the detached container process cannot
+    /// inherit an open pipe FD and stall the parent forever.
+    fn run_detached_command(
+        operation: &'static str,
+        mut command: Command,
+        log_path: &Path,
+    ) -> Result<(), GVisorRuntimeError> {
+        let log_out = fs::File::create(log_path)?;
+        let log_err = log_out.try_clone()?;
+        let status = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_out))
+            .stderr(Stdio::from(log_err))
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            let stderr = fs::read_to_string(log_path).unwrap_or_default();
+            Err(GVisorRuntimeError::CommandFailed {
+                operation,
+                status: status.code(),
+                stderr: stderr.trim().to_owned(),
+            })
+        }
+    }
 }
 
 impl RuntimeControl for GVisorRuntime {
@@ -1463,7 +1490,8 @@ impl RuntimeControl for GVisorRuntime {
             .arg("--bundle")
             .arg(bundle_dir.as_os_str())
             .arg(id.as_str());
-        if let Err(error) = Self::run_command("launch", command) {
+        let log_path = bundle_dir.join("runtime.log");
+        if let Err(error) = Self::run_detached_command("launch", command, &log_path) {
             self.release_resources(cpu_millicores, memory_mib, &allocated_gpus);
             if owns_bundle {
                 let _ = fs::remove_dir_all(&bundle_dir);
@@ -1567,6 +1595,7 @@ impl RuntimeControl for GVisorRuntime {
         self.restore_with_policy(id, checkpoint, &SandboxPolicy::default())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn restore_with_policy(
         &mut self,
         id: &SandboxId,
@@ -1658,7 +1687,8 @@ impl RuntimeControl for GVisorRuntime {
                 .arg(bundle_dir.as_os_str())
                 .arg(id.as_str());
         }
-        if let Err(err) = Self::run_command("restore", command) {
+        let log_path = bundle_dir.join("runtime.log");
+        if let Err(err) = Self::run_detached_command("restore", command, &log_path) {
             self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
             let _ = fs::remove_dir_all(&bundle_dir);
             return Err(err);

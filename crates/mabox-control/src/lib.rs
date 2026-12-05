@@ -12530,7 +12530,12 @@ fn command_is_valid_for_state(command: &NodeCommandKind, observed: SandboxStateW
         NodeCommandKind::Pause | NodeCommandKind::Snapshot { .. } => {
             observed == SandboxStateWire::Running
         }
-        NodeCommandKind::Resume => observed == SandboxStateWire::Paused,
+        NodeCommandKind::Resume => {
+            matches!(
+                observed,
+                SandboxStateWire::Paused | SandboxStateWire::Dormant
+            )
+        }
         NodeCommandKind::Destroy => {
             matches!(
                 observed,

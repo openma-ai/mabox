@@ -879,6 +879,34 @@ impl CrunRuntime {
             .map(|entry| entry.started_unix_ms)
     }
 
+    fn run_crun_detached(
+        &self,
+        subcommand: &str,
+        args: &[String],
+        log_path: &Path,
+    ) -> Result<(), CrunRuntimeError> {
+        let log_out = fs::File::create(log_path)?;
+        let log_err = log_out.try_clone()?;
+        let status = Command::new(&self.config.crun_bin)
+            .arg("--root")
+            .arg(&self.state_root)
+            .arg(subcommand)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_out))
+            .stderr(Stdio::from(log_err))
+            .status()?;
+        if !status.success() {
+            let stderr = fs::read_to_string(log_path).unwrap_or_default();
+            return Err(CrunRuntimeError::CommandFailed {
+                subcommand: subcommand.to_owned(),
+                exit_code: status.code(),
+                stderr: stderr.trim().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     fn run_crun(&self, subcommand: &str, args: &[String]) -> Result<Output, CrunRuntimeError> {
         let out = Command::new(&self.config.crun_bin)
             .arg("--root")
@@ -957,7 +985,7 @@ impl RuntimeControl for CrunRuntime {
                 .map_err(|err| CrunRuntimeError::Config(err.to_string()))?,
         )?;
 
-        self.run_crun(
+        self.run_crun_detached(
             "run",
             &[
                 "-d".to_owned(),
@@ -965,6 +993,7 @@ impl RuntimeControl for CrunRuntime {
                 bundle_dir.display().to_string(),
                 id_str.clone(),
             ],
+            &bundle_dir.join("runtime.log"),
         )?;
 
         let started_unix_ms = SystemTime::now()

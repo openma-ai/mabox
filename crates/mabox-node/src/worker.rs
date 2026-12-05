@@ -2958,8 +2958,17 @@ async fn execute_command_dispatch<T: ControlTransport>(
                             .labels
                             .insert("mabox.tenant".to_owned(), dispatch.tenant.clone());
                     }
+                    // When promoting a zero-compute `Dormant` sandbox via `Resume`,
+                    // the underlying runtime has not booted a guest/container yet, so
+                    // execute `Start` to launch compute cleanly.
+                    let mut effective_request = dispatch.request.clone();
+                    if currently_dormant
+                        && matches!(effective_request.command.kind, NodeCommandKind::Resume)
+                    {
+                        effective_request.command.kind = NodeCommandKind::Start;
+                    }
                     match node.apply_request_with_policy(
-                        &dispatch.request,
+                        &effective_request,
                         &spec,
                         &effective_policy,
                     ) {

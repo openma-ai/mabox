@@ -38,7 +38,7 @@ case "$WORKER_PROFILE" in
         IMAGE_FAMILY="${IMAGE_FAMILY:-mabox-kvm-worker}"
         ;;
 esac
-RUNSC_URL="${RUNSC_URL:-https://storage.googleapis.com/gvisor/releases/release/latest/x86_64/runsc}"
+RUNSC_URL="${RUNSC_URL:-}"
 WASMTIME_VERSION="${WASMTIME_VERSION:-v29.0.1}"
 WORKERD_URL="${WORKERD_URL:-}"
 BUILDER_VM="${BUILDER_VM:-mabox-image-builder-$(date -u +%s)}"
@@ -108,11 +108,11 @@ if gcloud storage cp \"${PREFIX}/mabox-pause\" /opt/mabox/artifacts/mabox-pause 
 fi
 if [[ \"${WORKER_PROFILE}\" == \"gvisor-gpu\" ]]; then
     apt-get install -y -qq --no-install-recommends iproute2 nftables
-    if curl -fsSL \"${RUNSC_URL}\" -o /usr/local/bin/runsc 2>/dev/null; then
+    if [[ -n \"${RUNSC_URL}\" ]] && curl -fsSL \"${RUNSC_URL}\" -o /usr/local/bin/runsc 2>/dev/null; then
         chmod 0755 /usr/local/bin/runsc
     else
         apt-get install -y -qq --no-install-recommends gnupg
-        curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+        curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor --yes -o /usr/share/keyrings/gvisor-archive-keyring.gpg
         echo \"deb [arch=amd64 signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main\" >/etc/apt/sources.list.d/gvisor.list
         apt-get update -qq
         apt-get install -y -qq --no-install-recommends runsc

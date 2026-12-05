@@ -1130,9 +1130,12 @@ fn resolve_gvisor_process_args(
     }
 
     // 3. Sandbox / CI keepalive: prefer a static pause binary when configured so
-    //    `scratch` / `distroless` images without `/bin/sh` launch cleanly.
+    //    `scratch` / `distroless` / `alpine` images without `/bin/sh` launch cleanly.
+    //    Skip dynamically-linked host Linux ELF binaries (`PT_INTERP` present)
+    //    that would fail with `ENOENT` inside musl/scratch containers.
     if let Some(pause_bin) = overrides.pause_bin.as_deref()
         && pause_bin.is_file()
+        && !crate::crun::is_dynamically_linked_linux_elf(pause_bin)
     {
         let mount = json!({
             "destination": GVISOR_PAUSE_GUEST_PATH,
@@ -2600,6 +2603,9 @@ impl GVisorRuntime {
                         "block mount requires a microVM runtime",
                     ));
                 }
+                MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs => {
+                    // Handled by host-managed `SandboxVfsManager` (ADR-015).
+                }
             }
         }
         Ok((extra_mounts, writable_volumes))
@@ -3365,6 +3371,7 @@ impl RuntimeControl for GVisorRuntime {
             run_oci_entrypoint: self.config.run_oci_entrypoint,
             pause_bin: self.config.pause_bin.clone(),
             read_only_rootfs: self.config.read_only_rootfs,
+            extra_vfs_binds: Vec::new(),
         };
         let spec_json = build_gvisor_oci_spec_json_with_options(
             id.as_str(),
@@ -3612,6 +3619,10 @@ fn apply_linux_gvisor_veth_and_nft(
     let gw = att.host_ip.to_string();
 
     let setup_res: Result<(), String> = (|| {
+        // Defensively clear any leftover netns/veth from a previous host crash
+        // before creating this slot cleanly.
+        let _ = run_ip(&["link", "del", &att.host_veth]);
+        let _ = run_ip(&["netns", "delete", &att.netns_name]);
         run_ip(&["netns", "add", &att.netns_name])?;
         run_ip(&[
             "link",
@@ -4325,6 +4336,9 @@ mod tests {
             hide_paths: Vec::new(),
             volume_digest: None,
             volume_size_mib: None,
+            object_store: None,
+            oci_image: None,
+            virtual_fs: None,
         });
         svc_policy.mounts.push(MountSpec {
             name: "shm-scratch".to_owned(),
@@ -4336,6 +4350,9 @@ mod tests {
             hide_paths: Vec::new(),
             volume_digest: None,
             volume_size_mib: None,
+            object_store: None,
+            oci_image: None,
+            virtual_fs: None,
         });
 
         let spec = SandboxSpec {
@@ -4583,6 +4600,9 @@ mod tests {
             hide_paths: Vec::new(),
             volume_digest: None,
             volume_size_mib: None,
+            object_store: None,
+            oci_image: None,
+            virtual_fs: None,
         });
         let spec = SandboxSpec {
             image_ref: "python:3.12".to_owned(),

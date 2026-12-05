@@ -24,17 +24,17 @@ use mabox_core::{IsolationClass, RuntimeCapability, SandboxSpec};
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
     CloudRuntimePolicy, ContainerRuntime, ContainerRuntimeConfig, ControlTransport, CrunRuntime,
-    CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY, FirecrackerRuntime, FirecrackerRuntimeConfig,
-    GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, GoldenBakeRequest,
-    HostMemoryInfo, HostPreset, HugePagesConfig, InMemoryRuntime, InMemoryRuntimeConfig,
-    IsolateEngineKind, IsolateRuntime, IsolateRuntimeConfig, LinuxNamespaceConfig,
-    LinuxNamespaceRuntime, LoopbackNode, MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator,
-    ManagedRuntime, NodeShard, OvercommitConfig, PreemptionProbeChain, PreemptionSeverity,
-    RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
-    WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig, auto_worker_concurrency,
-    auto_worker_shards, detect_host_memory, detect_local_host_memory_mib,
-    probe_host_runtime_report, probe_lazy_memory_capabilities, reattach_sharded_sandboxes,
-    require_firecracker_host, run_sharded_worker,
+    CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY, DormantFsHandler, FirecrackerRuntime,
+    FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
+    GVisorRuntimeConfig, GoldenBakeRequest, HostMemoryInfo, HostPreset, HugePagesConfig,
+    InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
+    IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
+    MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator, ManagedRuntime, NodeShard, OvercommitConfig,
+    PreemptionProbeChain, PreemptionSeverity, RuntimeBackendKind, RuntimeSelection,
+    SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse,
+    WslRuntime, WslRuntimeConfig, auto_worker_concurrency, auto_worker_shards, detect_host_memory,
+    detect_local_host_memory_mib, probe_host_runtime_report, probe_lazy_memory_capabilities,
+    reattach_sharded_sandboxes, require_firecracker_host, run_sharded_worker,
 };
 #[cfg(test)]
 use mabox_node::{CheckpointRef, RuntimeControl};
@@ -1094,6 +1094,8 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let cloud_artifact_rootfs =
         env::var("MABOX_ARTIFACT_ROOTFS").unwrap_or_else(|_| "/rootfs.ext4".to_owned());
     let ingress_registry = Arc::new(WorkerIngressRegistry::new());
+    let dormant_handler = Arc::new(DormantFsHandler::new());
+    ingress_registry.set_dormant_agent_connector(dormant_handler.mux_connector());
     let tunnel_pool = Arc::new(StdMutex::new(WorkerTunnelPoolHandle::spawn(
         static_edge_tunnel_addrs.clone(),
         node_id.clone(),
@@ -1422,6 +1424,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         gpu_vram_mib,
         cuda_driver_version,
         trusted_tenant_scope,
+        dormant_handler: Some(dormant_handler),
     };
 
     install_shutdown_signal_handler();

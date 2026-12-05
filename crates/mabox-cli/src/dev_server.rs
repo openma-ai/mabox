@@ -37,12 +37,12 @@ use mabox_control::{
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
     ControlTransport, CrunRuntime, CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY,
-    DEFAULT_WORKER_SHARDS, FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode,
-    GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig,
-    IsolateEngineKind, IsolateRuntime, IsolateRuntimeConfig, LinuxNamespaceConfig,
-    LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent, NodeShard, OvercommitConfig,
-    RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
-    WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
+    DEFAULT_WORKER_SHARDS, DormantFsHandler, FirecrackerRuntime, FirecrackerRuntimeConfig,
+    GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, InMemoryRuntime,
+    InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime, IsolateRuntimeConfig,
+    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent,
+    NodeShard, OvercommitConfig, RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot,
+    ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
     compute_worker_advertised_capacity, detect_local_host_memory_info, probe_host_runtime_report,
     run_sharded_worker,
 };
@@ -645,6 +645,7 @@ pub async fn start_dev_server(
         gpu_vram_mib: 0,
         cuda_driver_version: None,
         trusted_tenant_scope: None,
+        dormant_handler: Some(Arc::new(DormantFsHandler::new())),
     };
     let (advertised_cpu, advertised_memory_mib) =
         compute_worker_advertised_capacity(&worker_config, detect_local_host_memory_info());

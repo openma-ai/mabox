@@ -33,13 +33,15 @@ use mabox_control::{
 };
 use mabox_core::{IsolationClass, RuntimeCapability, SandboxId, SandboxSpec, SandboxState};
 use mabox_proxy::ingress_tunnel::{SandboxIngressTarget, WorkerIngressRegistry};
-use mabox_storage::{CheckpointUploadManager, CheckpointUploadOutcome};
+use mabox_storage::{
+    CheckpointUploadManager, CheckpointUploadOutcome, DormantRootfsBacking, DormantRootfsStore,
+};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 
 use super::{
-    CheckpointRef, HostMemoryInfo, LoopbackNode, ManagedRuntime, NodeMetrics, OvercommitConfig,
-    PreparedLoopbackExec, ReattachReport, RuntimeControl, SandboxTelemetrySnapshot,
-    UpgradeDrainReport, detect_local_host_memory_info,
+    CheckpointRef, DormantFsHandler, DormantLocalState, HostMemoryInfo, LoopbackNode,
+    ManagedRuntime, NodeMetrics, OvercommitConfig, PreparedLoopbackExec, ReattachReport,
+    RuntimeControl, SandboxTelemetrySnapshot, UpgradeDrainReport, detect_local_host_memory_info,
 };
 
 /// Default consistent-hash shard count for OS-backed runtimes (`Firecracker`,
@@ -354,6 +356,9 @@ pub struct ShardedWorkerConfig {
     pub cuda_driver_version: Option<String>,
     /// Single-tenant ownership lock enabling `IsolationClass::Container` (ADR-014).
     pub trusted_tenant_scope: Option<String>,
+    /// Optional node-wide zero-compute `Dormant` rootfs handler wired into
+    /// `WorkerIngressRegistry` `MaboxMux (port 0)` and lifecycle transitions (ADR-014 §4).
+    pub dormant_handler: Option<Arc<DormantFsHandler>>,
 }
 
 #[derive(Clone, Debug)]
@@ -405,6 +410,7 @@ struct WorkerShared<T> {
     on_edge_tunnel_addrs: Option<Arc<dyn Fn(Vec<String>) + Send + Sync>>,
     active_fences: Arc<StdMutex<HashMap<String, ActiveSandboxFence>>>,
     metrics: Option<Arc<NodeMetrics>>,
+    dormant_handler: Option<Arc<DormantFsHandler>>,
 }
 
 impl<T: Clone> Clone for WorkerShared<T> {
@@ -430,6 +436,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
             on_edge_tunnel_addrs: self.on_edge_tunnel_addrs.clone(),
             active_fences: Arc::clone(&self.active_fences),
             metrics: self.metrics.clone(),
+            dormant_handler: self.dormant_handler.clone(),
         }
     }
 }
@@ -643,6 +650,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             initial
         })),
         metrics: config.metrics.clone(),
+        dormant_handler: config.dormant_handler.clone(),
     };
 
     let node_pool = normalize_pool_id(&config.pool).to_owned();
@@ -1251,6 +1259,19 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             }
         }
         uploader.clear_callback();
+    }
+    if let (Some(handler), Some(store)) = (&shared.dormant_handler, &shared.layer_store) {
+        let flushed = handler.flush_all_uppers_to_cas(store);
+        for (sandbox_id, outcome) in flushed {
+            if let Err(err) = outcome {
+                tracing::warn!(
+                    component = config.log_prefix,
+                    sandbox_id = %sandbox_id,
+                    error = %err,
+                    "failed to flush dormant_upper to CAS during worker drain"
+                );
+            }
+        }
     }
     if let Some(handle) = upload_reporter_handle {
         let _ = handle.await;
@@ -2481,10 +2502,115 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let cloud_only = ctx.cloud_only;
     let cloud_rootfs = ctx.cloud_artifact_rootfs.clone();
     let ingress_registry = ctx.ingress_registry.clone();
+    let dormant_handler = ctx.dormant_handler.clone();
+    let tenant_for_dormant = tenant.clone();
 
     let (event, telemetry, volume_syncs, checkpoint_upload_pending) =
         tokio::task::spawn_blocking(move || {
             let mut node = owned_guard;
+            let sandbox_key = dispatch.request.command.sandbox.clone();
+            let fence_token = dispatch.request.command.fence_token;
+
+            // ADR-014 §4: Lazy-compute `Start` materializes zero-compute `Dormant`
+            // rootfs storage without booting a VM/container and registers
+            // `DormantLocal` on `MaboxMux (port 0)`.
+            let currently_dormant = dormant_handler
+                .as_ref()
+                .and_then(|h| h.status(&sandbox_key).ok())
+                .is_some_and(|snap| snap.state == DormantLocalState::Dormant);
+            if matches!(dispatch.request.command.kind, NodeCommandKind::Start)
+                && dispatch.request.spec.policy.lazy_compute
+                && !currently_dormant
+                && let Some(handler) = &dormant_handler
+            {
+                let event = match validate_apply_spec(
+                    &dispatch.request,
+                    &profiles,
+                    cloud_only,
+                    &cloud_rootfs,
+                ) {
+                    Ok(spec) => {
+                        let base_dir = node
+                            .agent()
+                            .runtime()
+                            .storage_root()
+                            .unwrap_or_else(std::env::temp_dir)
+                            .join("dormant")
+                            .join(&sandbox_key);
+                        let upper_dir = base_dir.join("upper");
+                        let image_path = PathBuf::from(&spec.image_ref);
+                        let backing = if image_path.is_file() {
+                            DormantRootfsBacking::Ext4Image(image_path)
+                        } else if image_path.is_dir() {
+                            DormantRootfsBacking::Directory(image_path)
+                        } else {
+                            let lower_dir = base_dir.join("lower");
+                            let _ = fs::create_dir_all(&lower_dir);
+                            DormantRootfsBacking::Directory(lower_dir)
+                        };
+                        match DormantRootfsStore::open(backing, upper_dir).and_then(|store| {
+                            handler
+                                .register_dormant(
+                                    sandbox_key.clone(),
+                                    tenant_for_dormant.clone(),
+                                    fence_token,
+                                    store,
+                                )
+                                .map_err(|err| {
+                                    mabox_storage::DormantFsError::Io(io::Error::other(
+                                        err.to_string(),
+                                    ))
+                                })
+                        }) {
+                            Ok(()) => {
+                                if let Some(registry) = &ingress_registry {
+                                    registry.register(
+                                        sandbox_key.clone(),
+                                        SandboxIngressTarget::DormantLocal { fence_token },
+                                    );
+                                }
+                                NodeEvent {
+                                    operation_id: dispatch.request.command.operation_id.clone(),
+                                    sandbox: sandbox_key,
+                                    observed: SandboxStateWire::Dormant,
+                                    generation: dispatch.request.command.generation,
+                                    fence_token,
+                                    checkpoint: None,
+                                    error: None,
+                                }
+                            }
+                            Err(err) => failed_event(
+                                &dispatch.request.command,
+                                format!("dormant rootfs setup failed: {err}"),
+                            ),
+                        }
+                    }
+                    Err(error) => failed_event(&dispatch.request.command, error),
+                };
+                return (
+                    event,
+                    SandboxTelemetrySnapshot::default(),
+                    Vec::new(),
+                    false,
+                );
+            }
+
+            // ADR-014 §4: Acquire exclusive `Waking` barrier when promoting a
+            // `Dormant` sandbox to `Running` so concurrent dormant FS writes
+            // cannot race against runtime launch.
+            let mut waking_acquired = false;
+            if currently_dormant
+                && matches!(
+                    dispatch.request.command.kind,
+                    NodeCommandKind::Start | NodeCommandKind::Resume
+                )
+                && let Some(handler) = &dormant_handler
+                && let Ok(snap) = handler.status(&sandbox_key)
+                && handler.begin_wake(&sandbox_key, snap.fence_token).is_ok()
+            {
+                waking_acquired = true;
+            }
+
             let event = match validate_apply_spec(
                 &dispatch.request,
                 &profiles,
@@ -2516,6 +2642,18 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 },
                 Err(error) => failed_event(&dispatch.request.command, error),
             };
+            if waking_acquired && let Some(handler) = &dormant_handler {
+                if event.observed == SandboxStateWire::Running {
+                    let _ = handler.finish_wake(&sandbox_key, fence_token);
+                } else {
+                    let _ = handler.abort_wake(&sandbox_key);
+                }
+            }
+            if matches!(dispatch.request.command.kind, NodeCommandKind::Destroy)
+                && let Some(handler) = &dormant_handler
+            {
+                handler.unregister(&sandbox_key);
+            }
             if let Some(registry) = &ingress_registry
                 && let Ok(sandbox_id) = SandboxId::new(dispatch.request.command.sandbox.clone())
             {
@@ -2524,7 +2662,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
                     {
                         registry.register(dispatch.request.command.sandbox.clone(), target);
                     }
-                } else {
+                } else if event.observed != SandboxStateWire::Dormant {
                     registry.unregister(&dispatch.request.command.sandbox);
                 }
             }
@@ -3298,6 +3436,7 @@ mod tests {
             gpu_vram_mib: 0,
             cuda_driver_version: None,
             trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3476,6 +3615,7 @@ mod tests {
             gpu_vram_mib: 0,
             cuda_driver_version: None,
             trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3607,6 +3747,7 @@ mod tests {
             gpu_vram_mib: 0,
             cuda_driver_version: None,
             trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3720,6 +3861,7 @@ mod tests {
             gpu_vram_mib: 0,
             cuda_driver_version: None,
             trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3860,6 +4002,7 @@ mod tests {
             gpu_vram_mib: 0,
             cuda_driver_version: None,
             trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4103,6 +4246,7 @@ mod tests {
             gpu_vram_mib: 0,
             cuda_driver_version: None,
             trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4315,6 +4459,7 @@ mod tests {
             gpu_vram_mib: 0,
             cuda_driver_version: None,
             trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

@@ -30,14 +30,18 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use mabox_protocol::{DirEntry, Frame, MAX_FRAME_BYTES, Payload};
+use mabox_proxy::ingress_tunnel::DormantAgentConnector;
 use mabox_storage::{
     Digest, DormantFlushStats, DormantFsError, DormantRootfsBacking, DormantRootfsStore,
     LayerStore, StorageError,
 };
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 use crate::{GuestDirEntry, GuestFileData, GuestPathStat};
 
@@ -719,10 +723,227 @@ impl DormantFsHandler {
             .map(|entry| entry.state)
     }
 
+    /// Lists all sandboxes currently tracked in `DormantLocalState::Dormant`.
+    #[must_use]
+    pub fn dormant_sandbox_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .lock_entries()
+            .iter()
+            .filter(|(_, entry)| entry.state == DormantLocalState::Dormant)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Flushes every tracked dormant sandbox's pending `dormant_upper/` diff
+    /// into `layer_store` CAS (used on graceful drain and Spot 60s preemption).
+    #[must_use]
+    pub fn flush_all_uppers_to_cas(
+        &self,
+        layer_store: &LayerStore,
+    ) -> Vec<(String, Result<Option<Digest>, DormantHandlerError>)> {
+        let ids = self.dormant_sandbox_ids();
+        ids.into_iter()
+            .map(|id| {
+                let res = self.flush_upper_to_cas(&id, layer_store);
+                (id, res)
+            })
+            .collect()
+    }
+
+    /// Dispatches one `mabox-protocol` [`Frame`] against a `Dormant` sandbox
+    /// without booting any VM/container (`~1ms`, 0 vCPU/RAM).
+    #[must_use]
+    pub fn handle_protocol_frame(&self, sandbox_id: &str, fence_token: u64, frame: Frame) -> Frame {
+        let req_id = frame.request_id;
+        match frame.payload {
+            Payload::Status => match self.status(sandbox_id) {
+                Ok(snap) => {
+                    let state = match snap.state {
+                        DormantLocalState::Dormant => "dormant",
+                        DormantLocalState::Waking => "waking",
+                        DormantLocalState::Running => "running",
+                        DormantLocalState::Paused => "paused",
+                        DormantLocalState::Stopped => "stopped",
+                    };
+                    Frame::new(
+                        req_id,
+                        Payload::StatusReport {
+                            state: state.to_owned(),
+                        },
+                    )
+                }
+                Err(err) => protocol_error_frame(req_id, &err),
+            },
+            Payload::ReadFile { path, max_bytes } => {
+                match self.read_file(sandbox_id, fence_token, &path, max_bytes) {
+                    Ok(file) => Frame::new(
+                        req_id,
+                        Payload::FileData {
+                            data: file.data,
+                            truncated: file.truncated,
+                        },
+                    ),
+                    Err(err) => protocol_error_frame(req_id, &err),
+                }
+            }
+            Payload::WriteFile {
+                path,
+                data,
+                mode,
+                create_parents,
+            } => match self.write_file(sandbox_id, fence_token, &path, &data, mode, create_parents)
+            {
+                Ok(bytes) => Frame::new(req_id, Payload::FileWritten { bytes }),
+                Err(err) => protocol_error_frame(req_id, &err),
+            },
+            Payload::StatPath { path } => match self.stat_path(sandbox_id, fence_token, &path) {
+                Ok(st) => Frame::new(
+                    req_id,
+                    Payload::PathStat {
+                        exists: st.exists,
+                        is_dir: st.is_dir,
+                        is_file: st.is_file,
+                        size_bytes: st.size_bytes,
+                        mode: st.mode,
+                    },
+                ),
+                Err(err) => protocol_error_frame(req_id, &err),
+            },
+            Payload::ListDir { path } => match self.list_dir(sandbox_id, fence_token, &path) {
+                Ok(entries) => Frame::new(
+                    req_id,
+                    Payload::DirEntries {
+                        entries: entries
+                            .into_iter()
+                            .map(|e| DirEntry {
+                                name: e.name,
+                                is_dir: e.is_dir,
+                                is_file: e.is_file,
+                                size_bytes: e.size_bytes,
+                                mode: e.mode,
+                            })
+                            .collect(),
+                    },
+                ),
+                Err(err) => protocol_error_frame(req_id, &err),
+            },
+            Payload::Exec { .. }
+            | Payload::InteractiveStart { .. }
+            | Payload::StartServiceProcess { .. }
+            | Payload::GetServiceProcessStatus { .. }
+            | Payload::StopServiceProcess { .. } => Frame::new(
+                req_id,
+                Payload::Error {
+                    code: "wake_required".to_owned(),
+                    message: format!(
+                        "sandbox {sandbox_id:?} is dormant; compute wake is required for live process execution"
+                    ),
+                },
+            ),
+            _ => Frame::new(
+                req_id,
+                Payload::Error {
+                    code: "dormant_unsupported".to_owned(),
+                    message: format!(
+                        "RPC is not supported while sandbox {sandbox_id:?} is in Dormant state"
+                    ),
+                },
+            ),
+        }
+    }
+
+    /// Builds a zero-socket in-process [`DormantAgentConnector`] for
+    /// [`mabox_proxy::ingress_tunnel::WorkerIngressRegistry::set_dormant_agent_connector`].
+    #[must_use]
+    pub fn mux_connector(self: &Arc<Self>) -> DormantAgentConnector {
+        let handler = Arc::clone(self);
+        Arc::new(move |sandbox_id: String, fence_token: u64| {
+            // Fast pre-flight fence & state validation before accepting stream.
+            let snap = handler.status(&sandbox_id).map_err(|err| err.to_string())?;
+            if snap.state == DormantLocalState::Waking {
+                return Err(format!("WAKING: sandbox {sandbox_id} is waking"));
+            }
+            if snap.state != DormantLocalState::Dormant {
+                return Err(format!(
+                    "WAKE_REQUIRED: sandbox {sandbox_id} is in state {:?}",
+                    snap.state
+                ));
+            }
+            if snap.fence_token != fence_token {
+                return Err(format!(
+                    "E_STALE_FENCE: expected fence_token={}, got {fence_token}",
+                    snap.fence_token
+                ));
+            }
+            let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let _ =
+                    serve_dormant_protocol_duplex(h, sandbox_id, fence_token, server_side).await;
+            });
+            Ok(client_side)
+        })
+    }
+
     fn lock_entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, DormantEntry>> {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn protocol_error_frame(request_id: u64, err: &DormantHandlerError) -> Frame {
+    let code = match err {
+        DormantHandlerError::StaleFence { .. } => "E_STALE_FENCE",
+        DormantHandlerError::WakingInProgress(_) => "waking_in_progress",
+        DormantHandlerError::WakeRequired { .. } => "wake_required",
+        DormantHandlerError::NotDormant { .. } => "not_dormant",
+        DormantHandlerError::NotFound(_) => "not_found",
+        _ => "dormant_fs_error",
+    };
+    Frame::new(
+        request_id,
+        Payload::Error {
+            code: code.to_owned(),
+            message: err.to_string(),
+        },
+    )
+}
+
+async fn serve_dormant_protocol_duplex(
+    handler: Arc<DormantFsHandler>,
+    sandbox_id: String,
+    fence_token: u64,
+    mut stream: DuplexStream,
+) -> io::Result<()> {
+    loop {
+        let mut len_buf = [0_u8; 4];
+        match stream.read_exact(&mut len_buf).await {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        let len = u32::from_be_bytes(len_buf);
+        if len > MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dormant protocol frame exceeds MAX_FRAME_BYTES",
+            ));
+        }
+        let mut payload = vec![0_u8; len as usize];
+        stream.read_exact(&mut payload).await?;
+        let frame: Frame = serde_json::from_slice(&payload)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let response = handler.handle_protocol_frame(&sandbox_id, fence_token, frame);
+        let encoded = serde_json::to_vec(&response)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let out_len = u32::try_from(encoded.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "response too large"))?;
+        stream.write_all(&out_len.to_be_bytes()).await?;
+        stream.write_all(&encoded).await?;
+        stream.flush().await?;
     }
 }
 
@@ -1025,6 +1246,223 @@ mod tests {
         let names: Vec<&str> = listing.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["base.txt", "new.rs"]);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn dormant_mux_port_zero_serves_fs_frames_enforces_fence_and_rejects_live_ports() {
+        use mabox_proxy::ingress_tunnel::{
+            EdgeTunnelRegistry, MUX_OPEN_ERR_STALE_FENCE_PREFIX, MUX_OPEN_ERR_WAKE_REQUIRED_PREFIX,
+            SandboxIngressTarget, WorkerIngressRegistry, WorkerTunnelPoolHandle,
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn rpc(stream: &mut mabox_proxy::ingress_tunnel::MuxStream, frame: &Frame) -> Frame {
+            let encoded = serde_json::to_vec(frame).expect("encode frame");
+            let len = u32::try_from(encoded.len()).expect("len u32");
+            stream
+                .write_all(&len.to_be_bytes())
+                .await
+                .expect("write len");
+            stream.write_all(&encoded).await.expect("write payload");
+            stream.flush().await.expect("flush");
+            let mut hdr = [0_u8; 4];
+            stream.read_exact(&mut hdr).await.expect("read resp len");
+            let rlen = u32::from_be_bytes(hdr) as usize;
+            let mut rbuf = vec![0_u8; rlen];
+            stream
+                .read_exact(&mut rbuf)
+                .await
+                .expect("read resp payload");
+            serde_json::from_slice(&rbuf).expect("decode resp frame")
+        }
+
+        let tmp = unique_temp_dir("mux");
+        let lower = tmp.join("lower");
+        fs::create_dir_all(lower.join("app")).expect("mkdir lower");
+        fs::write(lower.join("app/hello.txt"), b"from-lower").expect("write lower");
+
+        let handler = Arc::new(DormantFsHandler::new());
+        let store =
+            DormantRootfsStore::open(DormantRootfsBacking::Directory(lower), tmp.join("upper"))
+                .expect("open dormant store");
+        handler
+            .register_dormant("sb-dormant-mux", "tenant-a", 7, store)
+            .expect("register dormant");
+
+        let worker_registry = Arc::new(WorkerIngressRegistry::new());
+        worker_registry.set_dormant_agent_connector(handler.mux_connector());
+        worker_registry.register(
+            "sb-dormant-mux".to_owned(),
+            SandboxIngressTarget::DormantLocal { fence_token: 7 },
+        );
+
+        let edge_registry = Arc::new(EdgeTunnelRegistry::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind edge mux");
+        let addr = listener.local_addr().expect("edge addr");
+        let edge_clone = Arc::clone(&edge_registry);
+        let accept_task = tokio::spawn(async move {
+            if let Ok((sock, _)) = listener.accept().await {
+                let _ = edge_clone
+                    .accept_worker_stream(sock, Some("tok"), Some("default"))
+                    .await;
+            }
+        });
+
+        let pool = WorkerTunnelPoolHandle::spawn(
+            vec![addr.to_string()],
+            "node-dormant-1".to_owned(),
+            "default".to_owned(),
+            "tok".to_owned(),
+            std::time::Duration::from_millis(50),
+            Arc::clone(&worker_registry),
+        )
+        .expect("spawn worker tunnel");
+
+        for _ in 0..50 {
+            if edge_registry.get("node-dormant-1").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(edge_registry.get("node-dormant-1").is_some());
+
+        // 1. Business port 8080 must fail pre-first-byte with WAKE_REQUIRED:
+        let err_port = edge_registry
+            .get("node-dormant-1")
+            .expect("worker session")
+            .open_stream("sb-dormant-mux", 8080)
+            .await
+            .expect_err("port 8080 must require wake");
+        assert!(
+            err_port
+                .to_string()
+                .contains(MUX_OPEN_ERR_WAKE_REQUIRED_PREFIX),
+            "unexpected err: {err_port}"
+        );
+
+        // 2. Stale fence_token must fail pre-first-byte with E_STALE_FENCE:
+        let err_fence = edge_registry
+            .open_agent_stream_with_fence("node-dormant-1", "sb-dormant-mux", Some(6))
+            .await
+            .expect_err("stale fence must be rejected");
+        assert!(
+            err_fence
+                .to_string()
+                .contains(MUX_OPEN_ERR_STALE_FENCE_PREFIX),
+            "unexpected err: {err_fence}"
+        );
+
+        // 3. Matching fence_token opens port 0 and serves zero-compute FS frames!
+        let mut mux = edge_registry
+            .open_agent_stream_with_fence("node-dormant-1", "sb-dormant-mux", Some(7))
+            .await
+            .expect("open dormant port 0");
+
+        let status = rpc(&mut mux, &Frame::new(1, Payload::Status)).await;
+        assert_eq!(
+            status.payload,
+            Payload::StatusReport {
+                state: "dormant".to_owned()
+            }
+        );
+
+        let read_lower = rpc(
+            &mut mux,
+            &Frame::new(
+                2,
+                Payload::ReadFile {
+                    path: "/app/hello.txt".to_owned(),
+                    max_bytes: None,
+                },
+            ),
+        )
+        .await;
+        assert_eq!(
+            read_lower.payload,
+            Payload::FileData {
+                data: b"from-lower".to_vec(),
+                truncated: false
+            }
+        );
+
+        let written = rpc(
+            &mut mux,
+            &Frame::new(
+                3,
+                Payload::WriteFile {
+                    path: "/app/created.txt".to_owned(),
+                    data: b"zero-compute-write".to_vec(),
+                    mode: Some(0o644),
+                    create_parents: true,
+                },
+            ),
+        )
+        .await;
+        assert_eq!(written.payload, Payload::FileWritten { bytes: 18 });
+
+        let read_upper = rpc(
+            &mut mux,
+            &Frame::new(
+                4,
+                Payload::ReadFile {
+                    path: "/app/created.txt".to_owned(),
+                    max_bytes: None,
+                },
+            ),
+        )
+        .await;
+        assert_eq!(
+            read_upper.payload,
+            Payload::FileData {
+                data: b"zero-compute-write".to_vec(),
+                truncated: false
+            }
+        );
+
+        // 4. Kernel pseudo-path & Exec both emit structured wake_required errors.
+        let proc_err = rpc(
+            &mut mux,
+            &Frame::new(
+                5,
+                Payload::ReadFile {
+                    path: "/proc/cpuinfo".to_owned(),
+                    max_bytes: None,
+                },
+            ),
+        )
+        .await;
+        assert!(matches!(
+            proc_err.payload,
+            Payload::Error { ref code, .. } if code == "wake_required"
+        ));
+
+        let exec_err = rpc(
+            &mut mux,
+            &Frame::new(
+                6,
+                Payload::Exec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "echo hi".to_owned()],
+                    cwd: None,
+                    env: std::collections::BTreeMap::new(),
+                    timeout_ms: None,
+                    exec_id: None,
+                },
+            ),
+        )
+        .await;
+        assert!(matches!(
+            exec_err.payload,
+            Payload::Error { ref code, .. } if code == "wake_required"
+        ));
+
+        drop(mux);
+        drop(pool);
+        accept_task.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

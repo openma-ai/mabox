@@ -28,10 +28,11 @@ use mabox_control::{
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig, ExecRequest,
-    FirecrackerRuntime, FirecrackerRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig,
-    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent,
-    RuntimeBackendKind, RuntimeSelection, TapNetworkConfig, WslRuntime, WslRuntimeConfig,
-    probe_host_runtime_report, require_firecracker_host,
+    FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
+    GVisorRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
+    LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent, RuntimeBackendKind,
+    RuntimeSelection, TapNetworkConfig, WslRuntime, WslRuntimeConfig, probe_host_runtime_report,
+    require_firecracker_host,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -483,11 +484,32 @@ impl Daemon {
                 ManagedRuntime::AppleVz(Box::new(AppleVzRuntime::new(cfg)))
             }
             RuntimeBackendKind::GVisor => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "gVisor (runsc) execution adapter is scheduled for ADR-014 Phase 2; node runtime policy and scheduler plumbing are active in Phase 1",
-                )
-                .into());
+                let runsc_bin = host_report
+                    .gvisor
+                    .binary
+                    .clone()
+                    .or_else(|| env::var_os("MABOX_RUNSC_BIN").map(PathBuf::from))
+                    .unwrap_or_else(|| PathBuf::from("runsc"));
+                let mut cfg = GVisorRuntimeConfig::new(
+                    runsc_bin,
+                    state_dir.join("gvisor/bundles"),
+                    state_dir.join("gvisor"),
+                );
+                cfg.platform =
+                    GVisorPlatform::parse(env::var("MABOX_GVISOR_PLATFORM").ok().as_deref())
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                cfg.network_mode =
+                    GVisorNetworkMode::parse(env::var("MABOX_GVISOR_NETWORK").ok().as_deref())
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                cfg.default_rootfs_dir
+                    .clone_from(&host_report.linux_ns.rootfs_dir);
+                cfg.profiles = profiles;
+                tracing::info!(
+                    runtime = "gvisor",
+                    platform = cfg.platform.as_str(),
+                    "mabox-daemon ready"
+                );
+                ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(cfg)))
             }
             RuntimeBackendKind::LinuxNamespace => {
                 let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {

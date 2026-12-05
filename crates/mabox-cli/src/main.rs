@@ -4508,9 +4508,23 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
             let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
             Ok(ExitCode::from(code))
         }
-        RuntimeBackendKind::GVisor => Err(
-            "interactive PTY shell for gVisor (runsc) is scheduled for ADR-014 Phase 2".to_owned(),
-        ),
+        RuntimeBackendKind::GVisor => {
+            let runsc = env::var("MABOX_RUNSC_BIN").unwrap_or_else(|_| "runsc".to_owned());
+            let mut cmd = Command::new(&runsc);
+            cmd.arg("--root")
+                .arg(state_dir.join("gvisor"))
+                .arg("exec")
+                .arg("-t");
+            if let Some(dir) = &cwd {
+                cmd.arg("--cwd").arg(dir);
+            }
+            cmd.arg(&sandbox_id).arg(&shell_bin).args(&shell_args);
+            let status = cmd
+                .status()
+                .map_err(|e| format!("failed to attach gVisor shell via {runsc}: {e}"))?;
+            let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
+            Ok(ExitCode::from(code))
+        }
         RuntimeBackendKind::InMemory => {
             Err("interactive PTY shell is not available on the `in-memory` test runtime".to_owned())
         }

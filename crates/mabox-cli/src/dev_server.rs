@@ -37,7 +37,8 @@ use mabox_control::{
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
     ControlTransport, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_WORKER_SHARDS, FirecrackerRuntime,
-    FirecrackerRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
+    FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
+    GVisorRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
     LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent, NodeShard, OvercommitConfig,
     RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
     WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
@@ -907,11 +908,31 @@ fn build_managed_runtime(
                 None,
             ))
         }
-        RuntimeBackendKind::GVisor => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "gVisor (runsc) execution adapter is scheduled for ADR-014 Phase 2; node runtime policy and scheduler plumbing are active in Phase 1",
-        )
-        .into()),
+        RuntimeBackendKind::GVisor => {
+            let runsc_bin = host_report
+                .gvisor
+                .binary
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("runsc"));
+            let mut cfg = GVisorRuntimeConfig::new(
+                runsc_bin,
+                options.state_dir.join("gvisor/bundles"),
+                options.state_dir.join("gvisor"),
+            )
+            .with_capacity(capacity_cpu, capacity_memory_mib);
+            cfg.platform = GVisorPlatform::parse(env::var("MABOX_GVISOR_PLATFORM").ok().as_deref())
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            cfg.network_mode =
+                GVisorNetworkMode::parse(env::var("MABOX_GVISOR_NETWORK").ok().as_deref())
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            cfg.default_rootfs_dir
+                .clone_from(&host_report.linux_ns.rootfs_dir);
+            cfg.profiles = profiles;
+            Ok((
+                ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(cfg))),
+                None,
+            ))
+        }
         RuntimeBackendKind::LinuxNamespace => {
             let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {
                 io::Error::new(

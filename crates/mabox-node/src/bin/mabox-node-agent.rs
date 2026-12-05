@@ -24,13 +24,14 @@ use mabox_core::{IsolationClass, RuntimeCapability, SandboxSpec};
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
     CloudRuntimePolicy, ContainerRuntime, ContainerRuntimeConfig, ControlTransport,
-    DEFAULT_DRAIN_CONCURRENCY, FirecrackerRuntime, FirecrackerRuntimeConfig, GoldenBakeRequest,
-    HostMemoryInfo, HostPreset, HugePagesConfig, InMemoryRuntime, InMemoryRuntimeConfig,
-    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, MAX_DRAIN_CONCURRENCY,
-    MacosVmSlotCoordinator, ManagedRuntime, NodeShard, OvercommitConfig, PreemptionProbeChain,
-    PreemptionSeverity, RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot,
-    ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
-    auto_worker_concurrency, auto_worker_shards, detect_host_memory, detect_local_host_memory_mib,
+    DEFAULT_DRAIN_CONCURRENCY, FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode,
+    GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, GoldenBakeRequest, HostMemoryInfo,
+    HostPreset, HugePagesConfig, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
+    LinuxNamespaceRuntime, LoopbackNode, MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator,
+    ManagedRuntime, NodeShard, OvercommitConfig, PreemptionProbeChain, PreemptionSeverity,
+    RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
+    WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig, auto_worker_concurrency,
+    auto_worker_shards, detect_host_memory, detect_local_host_memory_mib,
     probe_host_runtime_report, probe_lazy_memory_capabilities, reattach_sharded_sandboxes,
     require_firecracker_host, run_sharded_worker,
 };
@@ -730,11 +731,77 @@ fn build_control_backend_runtime(
                 Some(detected_mem),
             ))
         }
-        RuntimeBackendKind::GVisor => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "gVisor (runsc) execution adapter is scheduled for ADR-014 Phase 2; node runtime policy and scheduler plumbing are active in Phase 1",
-        )
-        .into()),
+        RuntimeBackendKind::GVisor => {
+            let runsc_bin = host_report
+                .gvisor
+                .binary
+                .clone()
+                .or_else(|| env::var_os("MABOX_RUNSC_BIN").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("runsc"));
+            let bundle_root = env::var_os("MABOX_BUNDLE_ROOT")
+                .map_or_else(|| state_dir.join("bundles"), PathBuf::from);
+            let profiles = ProfileCatalog::from_env()?;
+            let detected_mem = explicit_capacity_memory_mib
+                .or_else(detect_local_host_memory_mib)
+                .unwrap_or(4096);
+            let initial_cpu = explicit_capacity_cpu.unwrap_or(physical_cpu);
+            let platform = GVisorPlatform::parse(env::var("MABOX_GVISOR_PLATFORM").ok().as_deref())
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            let network_mode =
+                GVisorNetworkMode::parse(env::var("MABOX_GVISOR_NETWORK").ok().as_deref())
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            let capacity_gpus = env::var("MABOX_CAPACITY_GPUS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let gpu_devices: Vec<String> =
+                env::var("MABOX_GPU_DEVICES").ok().map_or_default(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                });
+            let capacity_cpu_millicores = env::var("MABOX_CAPACITY_CPU_MILLICORES")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let nvproxy_env = env::var("MABOX_GVISOR_NVPROXY").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let mut cfg =
+                GVisorRuntimeConfig::new(runsc_bin, bundle_root, state_dir.join("gvisor"))
+                    .with_capacity(initial_cpu, detected_mem)
+                    .with_gpus(capacity_gpus, gpu_devices);
+            cfg.platform = platform;
+            cfg.network_mode = network_mode;
+            cfg.capacity_cpu_millicores = capacity_cpu_millicores;
+            if nvproxy_env {
+                cfg.nvproxy = true;
+            }
+            cfg.default_rootfs_dir = env::var_os("MABOX_ROOTFS_DIR")
+                .map(PathBuf::from)
+                .or_else(|| host_report.linux_ns.rootfs_dir.clone());
+            cfg.profiles = profiles.clone();
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=gvisor platform={} network={} nvproxy={} gpus={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
+                    platform.as_str(),
+                    network_mode.as_str(),
+                    cfg.nvproxy,
+                    capacity_gpus,
+                );
+            }
+            Ok((
+                ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(cfg))),
+                profiles,
+                OvercommitConfig::default(),
+                Some(detected_mem),
+            ))
+        }
         RuntimeBackendKind::LinuxNamespace => {
             let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "linux-ns rootfs dir missing")

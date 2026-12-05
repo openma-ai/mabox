@@ -37,15 +37,15 @@ use serde::{Deserialize, Serialize};
 use super::{
     ActiveExecProcess, AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeError, CheckpointRef,
     ContainerCapabilities, ContainerRuntime, ContainerRuntimeError, ExecRequest, ExecSignal,
-    FirecrackerExecHandle, FirecrackerRuntime, FirecrackerRuntimeError, GuestArchiveStats,
-    GuestDirEntry, GuestExecResult, GuestExecSignalResult, GuestFileData, GuestOutputStream,
-    GuestPathStat, HostCapabilities, HostMemoryInfo, InMemoryExecHandle, InMemoryRuntime,
-    InMemoryRuntimeError, LazyMemoryCapabilities, LinuxNamespaceCapabilities, LinuxNamespaceError,
-    LinuxNamespaceRuntime, ReattachReport, RuntimeControl, SandboxTelemetrySnapshot,
-    TemplateBuildOutcome, UpgradeDrainReport, VzExecHandle, WslCapabilities, WslRuntime,
-    WslRuntimeError, probe_apple_vz_capabilities, probe_container_capabilities,
-    probe_host_capabilities, probe_lazy_memory_capabilities, probe_linux_namespace_capabilities,
-    probe_wsl_capabilities,
+    FirecrackerExecHandle, FirecrackerRuntime, FirecrackerRuntimeError, GVisorExecHandle,
+    GVisorRuntime, GVisorRuntimeError, GuestArchiveStats, GuestDirEntry, GuestExecResult,
+    GuestExecSignalResult, GuestFileData, GuestOutputStream, GuestPathStat, HostCapabilities,
+    HostMemoryInfo, InMemoryExecHandle, InMemoryRuntime, InMemoryRuntimeError,
+    LazyMemoryCapabilities, LinuxNamespaceCapabilities, LinuxNamespaceError, LinuxNamespaceRuntime,
+    ReattachReport, RuntimeControl, SandboxTelemetrySnapshot, TemplateBuildOutcome,
+    UpgradeDrainReport, VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError,
+    probe_apple_vz_capabilities, probe_container_capabilities, probe_host_capabilities,
+    probe_lazy_memory_capabilities, probe_linux_namespace_capabilities, probe_wsl_capabilities,
 };
 
 static NEXT_HANDLE_RPC_ID: AtomicU64 = AtomicU64::new(1_000_000);
@@ -871,6 +871,7 @@ pub fn detect_local_host_memory_mib() -> Option<u64> {
 pub enum ManagedRuntimeError {
     Firecracker(FirecrackerRuntimeError),
     AppleVz(AppleVzRuntimeError),
+    GVisor(GVisorRuntimeError),
     LinuxNamespace(LinuxNamespaceError),
     Wsl(WslRuntimeError),
     Container(ContainerRuntimeError),
@@ -882,6 +883,7 @@ impl fmt::Display for ManagedRuntimeError {
         match self {
             Self::Firecracker(error) => error.fmt(formatter),
             Self::AppleVz(error) => error.fmt(formatter),
+            Self::GVisor(error) => error.fmt(formatter),
             Self::LinuxNamespace(error) => error.fmt(formatter),
             Self::Wsl(error) => error.fmt(formatter),
             Self::Container(error) => error.fmt(formatter),
@@ -892,13 +894,14 @@ impl fmt::Display for ManagedRuntimeError {
 
 impl std::error::Error for ManagedRuntimeError {}
 
-/// Runtime dispatcher unifying cloud Firecracker, OS-native local runtimes
-/// (`AppleVz`, `LinuxNamespace`, `Wsl`), optional `Container`, and `InMemory`
-/// behind the exact same [`RuntimeControl`] contract.
+/// Runtime dispatcher unifying cloud Firecracker, gVisor (`runsc`), OS-native
+/// local runtimes (`AppleVz`, `LinuxNamespace`, `Wsl`), optional `Container`,
+/// and `InMemory` behind the exact same [`RuntimeControl`] contract.
 #[derive(Debug)]
 pub enum ManagedRuntime {
     Firecracker(Box<FirecrackerRuntime>),
     AppleVz(Box<AppleVzRuntime>),
+    GVisor(Box<GVisorRuntime>),
     LinuxNamespace(Box<LinuxNamespaceRuntime>),
     Wsl(Box<WslRuntime>),
     Container(Box<ContainerRuntime>),
@@ -912,6 +915,7 @@ pub enum ManagedRuntime {
 pub enum ConcurrentExecHandle {
     Firecracker(FirecrackerExecHandle),
     AppleVz(VzExecHandle),
+    GVisor(GVisorExecHandle),
     InMemory(InMemoryExecHandle),
 }
 
@@ -945,6 +949,9 @@ impl ConcurrentExecHandle {
             Self::AppleVz(handle) => handle
                 .exec_streaming(request, exec_id, on_chunk)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(handle) => handle
+                .exec_streaming(request, exec_id, on_chunk)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::InMemory(handle) => handle
                 .exec_streaming(request, exec_id, on_chunk)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -970,6 +977,9 @@ impl ConcurrentExecHandle {
             Self::AppleVz(handle) => handle
                 .signal_exec(rpc_id, target_request_id, exec_id, signal)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(handle) => handle
+                .signal_exec(target_request_id, exec_id, signal)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::InMemory(handle) => handle
                 .signal_exec(target_request_id, exec_id, signal)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -990,6 +1000,7 @@ impl ConcurrentExecHandle {
             Self::AppleVz(handle) => handle
                 .list_processes(rpc_id)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(handle) => handle.list_processes().map_err(ManagedRuntimeError::GVisor),
             Self::InMemory(handle) => handle
                 .list_processes()
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1014,6 +1025,9 @@ impl ConcurrentExecHandle {
             Self::AppleVz(handle) => handle
                 .read_file(rpc_id, path, max_bytes)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(handle) => handle
+                .read_file(path, max_bytes)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::InMemory(handle) => handle
                 .read_file(path, max_bytes)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1040,6 +1054,9 @@ impl ConcurrentExecHandle {
             Self::AppleVz(handle) => handle
                 .write_file(rpc_id, path, data, mode, create_parents)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(handle) => handle
+                .write_file(path, data, mode, create_parents)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::InMemory(handle) => handle
                 .write_file(path, data, mode, create_parents)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1060,6 +1077,7 @@ impl ConcurrentExecHandle {
             Self::AppleVz(handle) => handle
                 .stat_path(rpc_id, path)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(handle) => handle.stat_path(path).map_err(ManagedRuntimeError::GVisor),
             Self::InMemory(handle) => handle
                 .stat_path(path)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1080,6 +1098,7 @@ impl ConcurrentExecHandle {
             Self::AppleVz(handle) => handle
                 .list_dir(rpc_id, path)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(handle) => handle.list_dir(path).map_err(ManagedRuntimeError::GVisor),
             Self::InMemory(handle) => handle.list_dir(path).map_err(ManagedRuntimeError::InMemory),
         }
     }
@@ -1103,6 +1122,9 @@ impl ConcurrentExecHandle {
             Self::AppleVz(handle) => handle
                 .archive_download(rpc_id, path, max_bytes, on_chunk)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(handle) => handle
+                .archive_download(path, max_bytes, on_chunk)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::InMemory(handle) => handle
                 .archive_download(path, max_bytes, on_chunk)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1129,6 +1151,9 @@ impl ConcurrentExecHandle {
             Self::AppleVz(handle) => handle
                 .archive_upload(rpc_id, dest_dir, create_parents, max_bytes, reader)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(handle) => handle
+                .archive_upload(dest_dir, create_parents, max_bytes, reader)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::InMemory(handle) => handle
                 .archive_upload(dest_dir, create_parents, max_bytes, reader)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1143,6 +1168,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(_) => RuntimeBackendKind::Firecracker,
             Self::AppleVz(_) => RuntimeBackendKind::AppleVz,
+            Self::GVisor(_) => RuntimeBackendKind::GVisor,
             Self::LinuxNamespace(_) => RuntimeBackendKind::LinuxNamespace,
             Self::Wsl(_) => RuntimeBackendKind::Wsl,
             Self::Container(_) => RuntimeBackendKind::Container,
@@ -1179,6 +1205,9 @@ impl ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .cleanup_orphaned_processes()
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .cleanup_orphaned_sandboxes()
+                .map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .cleanup_orphaned_processes()
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1219,6 +1248,7 @@ impl ManagedRuntime {
                 .reattach_sandboxes_matching(predicate)
                 .map_err(ManagedRuntimeError::Firecracker),
             Self::AppleVz(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1232,6 +1262,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.prepare_for_upgrade(),
             Self::AppleVz(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1244,6 +1275,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.take_last_telemetry(id),
             Self::AppleVz(runtime) => runtime.take_last_telemetry(id),
+            Self::GVisor(runtime) => runtime.take_last_telemetry(id),
             Self::LinuxNamespace(runtime) => runtime.take_last_telemetry(id),
             Self::Wsl(runtime) => runtime.take_last_telemetry(id),
             Self::Container(runtime) => runtime.take_last_telemetry(id),
@@ -1257,6 +1289,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.take_last_checkpoint_upload_pending(id),
             Self::AppleVz(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1271,6 +1304,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.shared_upload_manager(),
             Self::AppleVz(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1284,6 +1318,7 @@ impl ManagedRuntime {
     pub fn shared_layer_store(&self) -> Option<mabox_storage::LayerStore> {
         match self {
             Self::Firecracker(runtime) => Some(runtime.storage().clone()),
+            Self::GVisor(runtime) => Some(runtime.storage().clone()),
             Self::AppleVz(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
@@ -1307,6 +1342,7 @@ impl ManagedRuntime {
                 .wait_for_pending_uploads(timeout)
                 .map_err(ManagedRuntimeError::Firecracker),
             Self::AppleVz(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1319,7 +1355,11 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.reclaim_memory_under_pressure(),
             Self::AppleVz(runtime) => runtime.reclaim_memory_under_pressure(),
-            Self::LinuxNamespace(_) | Self::Wsl(_) | Self::Container(_) | Self::InMemory(_) => 0,
+            Self::GVisor(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => 0,
         }
     }
 
@@ -1337,6 +1377,7 @@ impl ManagedRuntime {
                 .ensure_slot_resident(id)
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::Firecracker(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1364,6 +1405,10 @@ impl ManagedRuntime {
                 .exec_handle(id)
                 .map(|handle| Some(ConcurrentExecHandle::AppleVz(handle)))
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .exec_handle(id)
+                .map(|handle| Some(ConcurrentExecHandle::GVisor(handle)))
+                .map_err(ManagedRuntimeError::GVisor),
             Self::InMemory(runtime) => runtime
                 .exec_handle(id)
                 .map(|handle| Some(ConcurrentExecHandle::InMemory(handle)))
@@ -1388,6 +1433,7 @@ impl ManagedRuntime {
                 .prewarm_golden(vcpu_count, memory_mib)
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::Firecracker(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1403,6 +1449,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => Some(runtime.host_runtime_compat().compat_class_id),
             Self::AppleVz(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1418,6 +1465,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => Some(runtime.storage().clone()),
             Self::AppleVz(runtime) => Some(runtime.storage().clone()),
+            Self::GVisor(runtime) => Some(runtime.storage().clone()),
             Self::LinuxNamespace(runtime) => Some(runtime.storage().clone()),
             Self::Wsl(runtime) => Some(runtime.storage().clone()),
             Self::Container(_) | Self::InMemory(_) => None,
@@ -1431,6 +1479,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.shared_tap_pool(),
             Self::AppleVz(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1445,6 +1494,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::AppleVz(runtime) => Some(runtime.storage().root().to_path_buf()),
+            Self::GVisor(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::LinuxNamespace(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::Wsl(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::Container(_) | Self::InMemory(_) => None,
@@ -1461,6 +1511,7 @@ impl ManagedRuntime {
                 .parent()
                 .map(|work_dir| work_dir.join("checkpoints")),
             Self::Firecracker(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1481,6 +1532,11 @@ impl ManagedRuntime {
             Self::AppleVz(runtime) => {
                 runtime.storage().gc(now).map(Some).map_err(|error| {
                     ManagedRuntimeError::AppleVz(AppleVzRuntimeError::Storage(error))
+                })
+            }
+            Self::GVisor(runtime) => {
+                runtime.storage().gc(now).map(Some).map_err(|error| {
+                    ManagedRuntimeError::GVisor(GVisorRuntimeError::Storage(error))
                 })
             }
             Self::LinuxNamespace(runtime) => runtime.storage().gc(now).map(Some).map_err(|error| {
@@ -1509,6 +1565,10 @@ impl ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .remove_checkpoint(source_sandbox, checkpoint_id)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .remove_checkpoint(source_sandbox, checkpoint_id)
+                .map(|()| None)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .remove_checkpoint(source_sandbox, checkpoint_id)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1544,6 +1604,7 @@ impl ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .remove_volume(volume_id)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(_) => Ok(None),
             Self::LinuxNamespace(runtime) => runtime
                 .remove_volume(volume_id)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1568,6 +1629,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.take_last_volume_syncs(id),
             Self::AppleVz(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1582,6 +1644,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.drain_completed_async_volume_syncs(),
             Self::AppleVz(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1604,6 +1667,7 @@ impl ManagedRuntime {
             Self::Container(runtime) => Some(runtime.container_name(id)),
             Self::Firecracker(_)
             | Self::AppleVz(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::InMemory(_) => None,
@@ -1666,6 +1730,9 @@ impl ManagedRuntime {
                     ..TemplateBuildOutcome::default()
                 })
             }
+            Self::GVisor(_) => Err(ManagedRuntimeError::GVisor(
+                GVisorRuntimeError::Unsupported("build_template"),
+            )),
             Self::Wsl(_) => Err(ManagedRuntimeError::Wsl(WslRuntimeError::CommandFailed(
                 "template builds on Windows require WSL2 Firecracker or --runtime container"
                     .to_owned(),
@@ -1680,6 +1747,7 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => runtime.sandbox_vsock_path(id),
             Self::AppleVz(_)
+            | Self::GVisor(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1699,6 +1767,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .launch(id, spec)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .launch(id, spec)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .launch(id, spec)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1725,6 +1796,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .launch_with_policy(id, spec, policy)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .launch_with_policy(id, spec, policy)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .launch_with_policy(id, spec, policy)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1752,6 +1826,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .exec(id, request)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .exec(id, request)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .exec(id, request)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1771,6 +1848,7 @@ impl RuntimeControl for ManagedRuntime {
                 runtime.pause(id).map_err(ManagedRuntimeError::Firecracker)
             }
             Self::AppleVz(runtime) => runtime.pause(id).map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime.pause(id).map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .pause(id)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1788,6 +1866,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .snapshot(id, checkpoint)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .snapshot(id, checkpoint)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .snapshot(id, checkpoint)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1811,6 +1892,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .restore(id, checkpoint)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .restore(id, checkpoint)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .restore(id, checkpoint)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1839,6 +1923,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .restore_with_policy(id, checkpoint, policy)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .restore_with_policy(id, checkpoint, policy)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .restore_with_policy(id, checkpoint, policy)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1867,6 +1954,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .restore_from(id, source_sandbox, checkpoint)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .restore_from(id, source_sandbox, checkpoint)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .restore_from(id, source_sandbox, checkpoint)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1896,6 +1986,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .restore_from_with_policy(id, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .restore_from_with_policy(id, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .restore_from_with_policy(id, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1926,6 +2019,9 @@ impl RuntimeControl for ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1947,6 +2043,7 @@ impl RuntimeControl for ManagedRuntime {
                 runtime.resume(id).map_err(ManagedRuntimeError::Firecracker)
             }
             Self::AppleVz(runtime) => runtime.resume(id).map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime.resume(id).map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .resume(id)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1962,6 +2059,7 @@ impl RuntimeControl for ManagedRuntime {
                 .destroy(id)
                 .map_err(ManagedRuntimeError::Firecracker),
             Self::AppleVz(runtime) => runtime.destroy(id).map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime.destroy(id).map_err(ManagedRuntimeError::GVisor),
             Self::LinuxNamespace(runtime) => runtime
                 .destroy(id)
                 .map_err(ManagedRuntimeError::LinuxNamespace),

@@ -85,7 +85,11 @@ pub use container::{
     ContainerCapabilities, ContainerEngineKind, ContainerRuntime, ContainerRuntimeConfig,
     ContainerRuntimeError, DEFAULT_LOCAL_CONTAINER_IMAGE, probe_container_capabilities,
 };
-pub use gvisor::{GVisorRuntime, GVisorRuntimeConfig, GVisorRuntimeError};
+pub use gvisor::{
+    GVisorExecHandle, GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig,
+    GVisorRuntimeError, build_oci_runtime_spec_json, build_runsc_base_args,
+    resolve_confined_rootfs_path,
+};
 pub use linux_ns::{
     LinuxNamespaceCapabilities, LinuxNamespaceConfig, LinuxNamespaceError, LinuxNamespaceRuntime,
     discover_local_rootfs_dir, probe_linux_namespace_capabilities,

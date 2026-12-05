@@ -258,6 +258,7 @@ impl ControlTransport for DirectControlTransport {
             volume_deletes: out.volume_deletes,
             exec_signals: out.exec_signals,
             data_rpcs: out.data_rpcs,
+            artifact_prewarms: out.artifact_prewarms,
         })
     }
 

@@ -241,8 +241,47 @@ async function startMockControlServer() {
     }
 
     if (pathname.startsWith("/v1/templates/")) {
-      const templateId = decodeURIComponent(pathname.slice("/v1/templates/".length));
+      const rest = pathname.slice("/v1/templates/".length);
       const tenant = urlObj.searchParams.get("tenant") ?? "default";
+      if (rest.endsWith("/prewarm")) {
+        const templateId = decodeURIComponent(rest.slice(0, -"/prewarm".length));
+        const key = `${tenant}/${templateId}`;
+        const found =
+          templates.get(key) ??
+          [...templates.values()].find((t) => t.tenant === tenant && t.alias === templateId);
+        if (!found) {
+          sendJson(res, 404, { error: "template not found" });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        if (method === "POST") {
+          body = await readJson(req);
+          recordedRequests.push({ method, url: req.url ?? pathname, body });
+        } else {
+          recordedRequests.push({ method, url: req.url ?? pathname, body: {} });
+        }
+        const targetNodes =
+          body.all_nodes === true ? 2 : Number(body.target_nodes ?? 2);
+        const warmNodes = targetNodes >= 2 ? ["node-1", "node-2"] : ["node-1"];
+        sendJson(res, 200, {
+          tenant,
+          template_id: String(found.template_id),
+          pool: String(body.pool ?? "default"),
+          primary_affinity_key: `golden:tmpl-build-${String(found.template_id)}:tmpl-${String(found.template_id)}-v1`,
+          target_nodes: targetNodes,
+          desired_auto_replicas: 2,
+          heat_launches_15m: 5,
+          total_pool_nodes: 2,
+          chbl_home_order: ["node-1", "node-2"],
+          already_warm_nodes: method === "GET" ? warmNodes : [],
+          dispatched_nodes: method === "POST" ? warmNodes : [],
+          warm_nodes: warmNodes,
+          pending_nodes: [],
+          ready: true,
+        });
+        return;
+      }
+      const templateId = decodeURIComponent(rest);
       const key = `${tenant}/${templateId}`;
       const found =
         templates.get(key) ??
@@ -2313,5 +2352,49 @@ test("Issue #11 sandbox labels and paginated listSandboxes / listOperations", as
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+  }
+});
+
+test("Template.autoPrewarm, prewarm, and prewarmStatus wire CHBL pre-warm API", async () => {
+  const mock = await startMockControlServer();
+  try {
+    const builder = Template.fromImage("python:3.12-slim")
+      .runCmd("pip install numpy")
+      .autoPrewarm(true, 3);
+    const spec = builder.toSpec();
+    assert.equal(spec.auto_prewarm, true);
+    assert.equal(spec.prewarm_replicas, 3);
+
+    await builder.build("py-prewarm", {
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+
+    const prewarmed = await Template.prewarm("py-prewarm", {
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+      targetNodes: 2,
+      waitMs: 5000,
+    });
+    assert.equal(prewarmed.ready, true);
+    assert.deepEqual(prewarmed.chbl_home_order, ["node-1", "node-2"]);
+    assert.deepEqual(prewarmed.warm_nodes, ["node-1", "node-2"]);
+
+    const status = await Template.prewarmStatus("py-prewarm", {
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+    assert.equal(status.heat_launches_15m, 5);
+    assert.equal(status.desired_auto_replicas, 2);
+    assert.ok(
+      mock.recordedRequests.some(
+        (r) => r.method === "POST" && r.url.includes("/v1/templates/py-prewarm/prewarm") && r.url.includes("wait_ms=5000"),
+      ),
+    );
+  } finally {
+    await mock.close();
   }
 });

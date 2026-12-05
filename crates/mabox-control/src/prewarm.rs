@@ -1,0 +1,652 @@
+//! CHBL optimistic in-flight affinity, sliding-window template heat tracking,
+//! automatic hot-template multi-replica pre-warming, and targeted Home-node
+//! artifact pre-warm dispatch (zero warm VM RAM overhead).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ControlState, NodeArtifactPrewarmDispatch, NodeCapacityView, TemplateRecord,
+    normalize_cached_artifacts, normalize_pool_id, rank_nodes_for_artifact_chbl,
+};
+
+/// Default TTL (45 seconds) for optimistic in-flight cache affinity between
+/// sandbox assignment / pre-warm dispatch and the worker's next real heartbeat.
+pub const DEFAULT_IN_FLIGHT_AFFINITY_TTL_MS: u64 = 45_000;
+
+/// Sliding window (15 minutes) used to measure per-template launch heat.
+pub const TEMPLATE_HEAT_WINDOW_MS: u64 = 15 * 60 * 1_000;
+
+/// Maximum per-template timestamps retained in the sliding heat window.
+const MAX_HEAT_SAMPLES_PER_TEMPLATE: usize = 512;
+
+/// Cooldown (30 seconds) preventing duplicate background auto-prewarm dispatches
+/// to the same node while a download is already in flight.
+const AUTO_PREWARM_COOLDOWN_MS: u64 = 30_000;
+
+/// Maximum automatic hot-template replicas provisioned by launch heat without
+/// an explicit `prewarm_replicas` override.
+pub const MAX_AUTO_HEAT_REPLICAS: usize = 4;
+
+/// Tracks optimistic in-flight cache affinity (`node_id -> { artifact_key -> expires_at }`)
+/// so concurrent cold bursts immediately see the home node chosen by the first
+/// assignment without waiting for a worker heartbeat round-trip.
+#[derive(Default)]
+pub struct InFlightAffinityHub {
+    entries: Mutex<HashMap<String, HashMap<String, u64>>>,
+}
+
+impl InFlightAffinityHub {
+    /// Records optimistic affinity keys on `node_id` for [`DEFAULT_IN_FLIGHT_AFFINITY_TTL_MS`].
+    pub fn record(&self, node_id: &str, keys: &[String], now_unix_ms: u64) {
+        if node_id.is_empty() || keys.is_empty() {
+            return;
+        }
+        let expires_at = now_unix_ms.saturating_add(DEFAULT_IN_FLIGHT_AFFINITY_TTL_MS);
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let node_map = guard.entry(node_id.to_owned()).or_default();
+        node_map.retain(|_, exp| *exp > now_unix_ms);
+        for key in keys {
+            if !key.is_empty() {
+                node_map
+                    .entry(key.clone())
+                    .and_modify(|exp| *exp = (*exp).max(expires_at))
+                    .or_insert(expires_at);
+            }
+        }
+    }
+
+    /// Merges live (unexpired) in-flight affinity keys into `state.nodes` before
+    /// CHBL scheduling runs.
+    pub fn merge_into_state(&self, state: &mut ControlState, now_unix_ms: u64) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, keys| {
+            keys.retain(|_, exp| *exp > now_unix_ms);
+            !keys.is_empty()
+        });
+        if guard.is_empty() {
+            return;
+        }
+        for node in &mut state.nodes {
+            if let Some(in_flight) = guard.get(&node.id) {
+                let mut merged = node.cached_artifacts.clone();
+                let mut changed = false;
+                for key in in_flight.keys() {
+                    if !merged.iter().any(|existing| existing == key) {
+                        merged.push(key.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    node.cached_artifacts = normalize_cached_artifacts(merged);
+                }
+            }
+        }
+    }
+
+    /// Returns whether `node_id` currently has an unexpired in-flight affinity
+    /// lease for `key`.
+    #[must_use]
+    pub fn has_key(&self, node_id: &str, key: &str, now_unix_ms: u64) -> bool {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(node_id)
+            .and_then(|map| map.get(key))
+            .is_some_and(|exp| *exp > now_unix_ms)
+    }
+}
+
+/// Sliding-window per-template launch heat tracker driving automatic CHBL
+/// multi-replica artifact pre-warming without warm VM RAM overhead.
+#[derive(Default)]
+pub struct TemplateHeatTracker {
+    launches: Mutex<HashMap<(String, String), VecDeque<u64>>>,
+}
+
+impl TemplateHeatTracker {
+    /// Records one sandbox launch against `(tenant, template_id)` and returns
+    /// the live 15-minute launch count.
+    pub fn record_launch(&self, tenant: &str, template_id: &str, now_unix_ms: u64) -> usize {
+        let cutoff = now_unix_ms.saturating_sub(TEMPLATE_HEAT_WINDOW_MS);
+        let mut guard = self
+            .launches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let q = guard
+            .entry((tenant.to_owned(), template_id.to_owned()))
+            .or_default();
+        while q.front().is_some_and(|ts| *ts < cutoff) {
+            q.pop_front();
+        }
+        if q.len() >= MAX_HEAT_SAMPLES_PER_TEMPLATE {
+            q.pop_front();
+        }
+        q.push_back(now_unix_ms);
+        q.len()
+    }
+
+    /// Returns the live 15-minute launch count for `(tenant, template_id)`.
+    #[must_use]
+    pub fn heat(&self, tenant: &str, template_id: &str, now_unix_ms: u64) -> usize {
+        let cutoff = now_unix_ms.saturating_sub(TEMPLATE_HEAT_WINDOW_MS);
+        let mut guard = self
+            .launches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(q) = guard.get_mut(&(tenant.to_owned(), template_id.to_owned())) else {
+            return 0;
+        };
+        while q.front().is_some_and(|ts| *ts < cutoff) {
+            q.pop_front();
+        }
+        q.len()
+    }
+}
+
+/// Computes the desired number of CHBL Home replicas for `template` given its
+/// 15-minute launch heat, Home #1's live peak utilization (`max(cpu%, mem%)`),
+/// and the healthy node count in the target pool.
+#[must_use]
+pub fn desired_auto_prewarm_replicas(
+    template: &TemplateRecord,
+    heat_launches_15m: usize,
+    home1_pressure_pct: u8,
+    pool_node_count: usize,
+) -> usize {
+    if pool_node_count == 0 {
+        return 0;
+    }
+    if let Some(explicit) = template.spec.prewarm_replicas {
+        return (explicit as usize).clamp(1, pool_node_count);
+    }
+    let mut desired = if template.spec.auto_prewarm { 2 } else { 1 };
+    if heat_launches_15m >= 4 || (heat_launches_15m >= 1 && home1_pressure_pct >= 60) {
+        desired = desired.max(2);
+    }
+    if heat_launches_15m >= 16 || (heat_launches_15m >= 4 && home1_pressure_pct >= 75) {
+        desired = desired.max(3);
+    }
+    if heat_launches_15m >= 48 {
+        desired = desired.max(MAX_AUTO_HEAT_REPLICAS);
+    }
+    desired.min(pool_node_count)
+}
+
+/// Per-node deduplicated in-memory dispatch hub for background artifact
+/// pre-warming (delivered via `/v1/node/poll` with zero DB overhead).
+#[derive(Default)]
+pub struct ArtifactPrewarmHub {
+    state: Mutex<ArtifactPrewarmHubState>,
+}
+
+#[derive(Default)]
+struct ArtifactPrewarmHubState {
+    queued: HashMap<String, Vec<NodeArtifactPrewarmDispatch>>,
+    cooldowns: HashMap<(String, String), u64>,
+}
+
+fn dispatch_dedup_key(dispatch: &NodeArtifactPrewarmDispatch) -> String {
+    let golden = dispatch
+        .golden_snapshot
+        .as_ref()
+        .map_or_else(String::new, |g| {
+            format!("{}/{}", g.source_sandbox, g.checkpoint_id)
+        });
+    format!(
+        "{}:{}:{}:{}:{}",
+        dispatch.tenant,
+        dispatch.template_id,
+        dispatch.rootfs_digest.as_deref().unwrap_or(""),
+        golden,
+        dispatch.include_memory
+    )
+}
+
+impl ArtifactPrewarmHub {
+    /// Enqueues a pre-warm dispatch for `node_id`. Returns `true` when newly
+    /// queued (and the caller should wake `node_id`). When `force` is `false`,
+    /// suppresses duplicate background dispatches within [`AUTO_PREWARM_COOLDOWN_MS`].
+    pub fn enqueue(
+        &self,
+        node_id: &str,
+        dispatch: NodeArtifactPrewarmDispatch,
+        now_unix_ms: u64,
+        force: bool,
+    ) -> bool {
+        let key = dispatch_dedup_key(&dispatch);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.cooldowns.retain(|_, ts| {
+            now_unix_ms.saturating_sub(*ts) < AUTO_PREWARM_COOLDOWN_MS.saturating_mul(2)
+        });
+        let cd_key = (node_id.to_owned(), key.clone());
+        if !force
+            && let Some(&last_ts) = guard.cooldowns.get(&cd_key)
+            && now_unix_ms.saturating_sub(last_ts) < AUTO_PREWARM_COOLDOWN_MS
+        {
+            return false;
+        }
+        let q = guard.queued.entry(node_id.to_owned()).or_default();
+        if q.iter().any(|existing| dispatch_dedup_key(existing) == key) {
+            return false;
+        }
+        q.push(dispatch);
+        guard.cooldowns.insert(cd_key, now_unix_ms);
+        true
+    }
+
+    /// Drains all queued pre-warm dispatches for `node_id`.
+    #[must_use]
+    pub fn drain_for_node(&self, node_id: &str) -> Vec<NodeArtifactPrewarmDispatch> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.queued.remove(node_id).unwrap_or_default()
+    }
+}
+
+/// Optional request body for `POST /v1/templates/{id}/prewarm`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct TemplatePrewarmRequest {
+    #[serde(default)]
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub pool: Option<String>,
+    /// Number of CHBL Home nodes to pre-warm (defaults to `min(2, pool_nodes)`
+    /// or `template.spec.prewarm_replicas` when set).
+    #[serde(default)]
+    pub target_nodes: Option<usize>,
+    /// When `true`, pre-warm every healthy schedulable node in the target pool.
+    #[serde(default)]
+    pub all_nodes: bool,
+    /// When `true` (default), materialize Golden Snapshot memory from compact
+    /// seekable chunks into local Hot cache for zero-copy `file_map_private`.
+    #[serde(default)]
+    pub include_memory: Option<bool>,
+}
+
+/// Live pre-warm coverage & CHBL Home-ring report returned by
+/// `POST /v1/templates/{id}/prewarm` and `GET /v1/templates/{id}/prewarm`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TemplatePrewarmResponse {
+    pub tenant: String,
+    pub template_id: String,
+    pub pool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_affinity_key: Option<String>,
+    pub target_nodes: usize,
+    pub desired_auto_replicas: usize,
+    pub heat_launches_15m: usize,
+    pub total_pool_nodes: usize,
+    pub chbl_home_order: Vec<String>,
+    pub already_warm_nodes: Vec<String>,
+    pub dispatched_nodes: Vec<String>,
+    pub warm_nodes: Vec<String>,
+    pub pending_nodes: Vec<String>,
+    pub ready: bool,
+}
+
+/// Computed CHBL pre-warm placement plan over healthy pool nodes.
+#[derive(Clone, Debug)]
+pub struct TemplatePrewarmPlan {
+    pub pool: String,
+    pub primary_affinity_key: Option<String>,
+    pub target_nodes: usize,
+    pub desired_auto_replicas: usize,
+    pub chbl_home_order: Vec<String>,
+    pub already_warm_nodes: Vec<String>,
+    pub cold_target_nodes: Vec<String>,
+    pub all_warm_nodes: Vec<String>,
+}
+
+/// Computes the deterministic CHBL Home-ring pre-warm plan for `template` over
+/// healthy, schedulable nodes in `pool`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_template_prewarm(
+    template: &TemplateRecord,
+    pool_override: Option<&str>,
+    all_nodes: &[NodeCapacityView],
+    now_unix_ms: u64,
+    max_heartbeat_age_ms: u64,
+    heat_launches_15m: usize,
+    explicit_target_nodes: Option<usize>,
+    warm_all_nodes: bool,
+) -> TemplatePrewarmPlan {
+    let pool = normalize_pool_id(pool_override.unwrap_or_else(|| template.pool())).to_owned();
+    let primary_key = template.primary_affinity_key(None);
+
+    let eligible: Vec<NodeCapacityView> = all_nodes
+        .iter()
+        .filter(|node| {
+            node.schedulable
+                && node.pool == pool
+                && (max_heartbeat_age_ms == 0
+                    || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                        <= max_heartbeat_age_ms)
+        })
+        .cloned()
+        .collect();
+
+    let chbl_home_order = if let Some(key) = primary_key.as_deref() {
+        rank_nodes_for_artifact_chbl(&eligible, key)
+    } else {
+        let mut ids: Vec<String> = eligible.iter().map(|n| n.id.clone()).collect();
+        ids.sort();
+        ids
+    };
+
+    let home1_pressure_pct = chbl_home_order
+        .first()
+        .and_then(|home1| eligible.iter().find(|n| &n.id == home1))
+        .map_or(0, |n| n.host_cpu_used_pct.max(n.host_memory_used_pct));
+
+    let desired_auto_replicas = desired_auto_prewarm_replicas(
+        template,
+        heat_launches_15m,
+        home1_pressure_pct,
+        chbl_home_order.len(),
+    );
+
+    let target_nodes = if warm_all_nodes {
+        chbl_home_order.len()
+    } else if let Some(explicit) = explicit_target_nodes {
+        explicit.min(chbl_home_order.len())
+    } else {
+        desired_auto_replicas.min(chbl_home_order.len())
+    };
+
+    let is_warm = |node_id: &str| -> bool {
+        let Some(key) = primary_key.as_deref() else {
+            return false;
+        };
+        eligible
+            .iter()
+            .find(|n| n.id == node_id)
+            .is_some_and(|n| n.cached_artifacts.iter().any(|c| c == key))
+    };
+
+    let all_warm_nodes: Vec<String> = chbl_home_order
+        .iter()
+        .filter(|id| is_warm(id))
+        .cloned()
+        .collect();
+
+    let mut already_warm_nodes = Vec::new();
+    let mut cold_target_nodes = Vec::new();
+    for node_id in chbl_home_order.iter().take(target_nodes) {
+        if is_warm(node_id) {
+            already_warm_nodes.push(node_id.clone());
+        } else {
+            cold_target_nodes.push(node_id.clone());
+        }
+    }
+
+    TemplatePrewarmPlan {
+        pool,
+        primary_affinity_key: primary_key,
+        target_nodes,
+        desired_auto_replicas,
+        chbl_home_order,
+        already_warm_nodes,
+        cold_target_nodes,
+        all_warm_nodes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GoldenSnapshotRef, TemplateOciMetadata, TemplateSpec, TemplateStatus};
+
+    fn make_ready_template(auto_prewarm: bool, prewarm_replicas: Option<u32>) -> TemplateRecord {
+        TemplateRecord {
+            tenant: "acme".to_owned(),
+            template_id: "dev-std".to_owned(),
+            alias: None,
+            version: 1,
+            status: TemplateStatus::Ready,
+            spec: TemplateSpec {
+                base_image: "/dev-rootfs.ext4".to_owned(),
+                steps: Vec::new(),
+                vcpu_count: 2,
+                memory_mib: 2048,
+                disk_size_mib: None,
+                arch: "amd64".to_owned(),
+                pool: "default".to_owned(),
+                build_network_allowed_hosts: Vec::new(),
+                registry_auth_ref: None,
+                bake_snapshot: true,
+                profile: None,
+                auto_prewarm,
+                prewarm_replicas,
+            },
+            resolved_oci_digest: None,
+            rootfs_digest: Some("a".repeat(64)),
+            golden_snapshot: Some(GoldenSnapshotRef {
+                source_sandbox: "tmpl-dev-std-v1".to_owned(),
+                checkpoint_id: "golden-v1".to_owned(),
+            }),
+            golden_snapshots_by_compat: std::collections::BTreeMap::new(),
+            golden_vcpu_count: Some(2),
+            golden_memory_mib: Some(2048),
+            golden_tap_enabled: Some(true),
+            init_path: None,
+            oci_metadata: TemplateOciMetadata::default(),
+            cache_key: None,
+            assigned_builder_node: Some("node-1".to_owned()),
+            build_logs: Vec::new(),
+            error: None,
+            created_unix_ms: 1_000,
+            updated_unix_ms: 2_000,
+        }
+    }
+
+    fn make_node(id: &str, cached: Vec<String>, cpu_pct: u8) -> NodeCapacityView {
+        NodeCapacityView {
+            id: id.to_owned(),
+            pool: "default".to_owned(),
+            capacity_cpu: 16,
+            capacity_memory_mib: 32_768,
+            allocated_cpu: 0,
+            allocated_memory_mib: 0,
+            available_cpu: 16,
+            available_memory_mib: 32_768,
+            active_sandboxes: 0,
+            active_ingress_count: 0,
+            last_heartbeat_unix_ms: 10_000,
+            schedulable: true,
+            physical_cpu: 16,
+            physical_memory_mib: 32_768,
+            overcommitted: false,
+            host_memory_used_pct: 10,
+            host_cpu_used_pct: cpu_pct,
+            preempting: false,
+            cached_artifacts: cached,
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            lifecycle_state: crate::NodeLifecycleState::Active,
+            drain_deadline_unix_ms: None,
+            drain_reason: None,
+        }
+    }
+
+    #[test]
+    fn chbl_converges_cold_requests_disperses_templates_and_spills_on_bound() {
+        let mut control = crate::ControlPlane::new(crate::MemoryStore::default());
+        for i in 1..=6 {
+            control
+                .heartbeat_with_metrics(
+                    crate::NodeId::new(format!("node-{i}")).expect("id"),
+                    crate::NodeHeartbeatMetrics {
+                        capacity_cpu: 12,
+                        capacity_memory_mib: 24_576,
+                        physical_cpu: 8,
+                        physical_memory_mib: 16_384,
+                        host_memory_used_pct: u8::try_from(10 + i * 2).unwrap_or(10),
+                        host_cpu_used_pct: 10,
+                        pool: "default".to_owned(),
+                        ..crate::NodeHeartbeatMetrics::default()
+                    },
+                    1_000,
+                )
+                .expect("hb");
+        }
+        let state = control.state().expect("state");
+        let nodes = state.node_capacities();
+        let key_a = "cp:tmpl-dev-std-v1/golden-v1".to_owned();
+        let ring_a = rank_nodes_for_artifact_chbl(&nodes, &key_a);
+
+        // Under ALL three strategies, a cold template deterministically picks CHBL Home #1
+        // instead of scattering (LeastLoaded) or cramming all templates onto node-1 (MostLoaded).
+        for strategy in [
+            crate::SchedulerStrategy::LeastLoaded,
+            crate::SchedulerStrategy::MostLoaded,
+            crate::SchedulerStrategy::DensePack,
+        ] {
+            let picked = state
+                .select_node_for_spec_with_affinity_in_pool(
+                    2,
+                    2_048,
+                    1_500,
+                    60_000,
+                    strategy,
+                    Some("default"),
+                    std::slice::from_ref(&key_a),
+                )
+                .expect("picked");
+            assert_eq!(
+                picked.id, ring_a[0],
+                "cold template must converge onto CHBL Home #1 under {strategy:?}"
+            );
+        }
+
+        // Distinct templates disperse across distinct Home #1 nodes (preventing cache thrashing).
+        let mut homes = std::collections::BTreeSet::new();
+        for idx in 0..24 {
+            let key = format!("cp:tmpl-service-{idx}-v1/golden-v1");
+            let picked = state
+                .select_node_for_spec_with_affinity_in_pool(
+                    2,
+                    2_048,
+                    1_500,
+                    60_000,
+                    crate::SchedulerStrategy::MostLoaded,
+                    Some("default"),
+                    &[key],
+                )
+                .expect("picked");
+            homes.insert(picked.id);
+        }
+        assert!(
+            homes.len() >= 4,
+            "24 distinct templates should disperse across >=4 of 6 nodes, got {homes:?}"
+        );
+
+        // Push Home #1 above 75% host pressure (outside bounded load) -> spills cleanly to Home #2!
+        control
+            .heartbeat_with_metrics(
+                crate::NodeId::new(ring_a[0].clone()).expect("id"),
+                crate::NodeHeartbeatMetrics {
+                    capacity_cpu: 12,
+                    capacity_memory_mib: 24_576,
+                    physical_cpu: 8,
+                    physical_memory_mib: 16_384,
+                    host_memory_used_pct: 82,
+                    host_cpu_used_pct: 80,
+                    pool: "default".to_owned(),
+                    ..crate::NodeHeartbeatMetrics::default()
+                },
+                1_600,
+            )
+            .expect("hb hot");
+        let hot_state = control.state().expect("hot state");
+        let spilled = hot_state
+            .select_node_for_spec_with_affinity_in_pool(
+                2,
+                2_048,
+                1_700,
+                60_000,
+                crate::SchedulerStrategy::LeastLoaded,
+                Some("default"),
+                std::slice::from_ref(&key_a),
+            )
+            .expect("spilled");
+        assert_eq!(
+            spilled.id, ring_a[1],
+            "overheated Home #1 must spill cleanly to CHBL Home #2"
+        );
+    }
+
+    #[test]
+    fn heat_tracker_scales_chbl_replicas_automatically_and_deduplicates_prewarms() {
+        let tmpl = make_ready_template(false, None);
+        let tracker = TemplateHeatTracker::default();
+        assert_eq!(desired_auto_prewarm_replicas(&tmpl, 0, 10, 4), 1);
+        assert_eq!(desired_auto_prewarm_replicas(&tmpl, 1, 65, 4), 2);
+        for i in 0..4_u64 {
+            tracker.record_launch("acme", "dev-std", 10_000 + i * 1_000);
+        }
+        let heat = tracker.heat("acme", "dev-std", 15_000);
+        assert_eq!(heat, 4);
+        assert_eq!(desired_auto_prewarm_replicas(&tmpl, heat, 10, 4), 2);
+        assert_eq!(desired_auto_prewarm_replicas(&tmpl, 16, 10, 4), 3);
+
+        // Plan targets ONLY the top `desired_auto_replicas` along the CHBL Home ring.
+        let key = tmpl.primary_affinity_key(None).expect("primary key");
+        let base_nodes = vec![
+            make_node("node-1", Vec::new(), 10),
+            make_node("node-2", Vec::new(), 10),
+            make_node("node-3", Vec::new(), 10),
+            make_node("node-4", Vec::new(), 10),
+        ];
+        let ring = rank_nodes_for_artifact_chbl(&base_nodes, &key);
+        assert_eq!(ring.len(), 4);
+        // Mark Home #1 warm, leave Home #2..#4 cold.
+        let nodes: Vec<NodeCapacityView> = base_nodes
+            .into_iter()
+            .map(|mut n| {
+                if n.id == ring[0] {
+                    n.cached_artifacts.push(key.clone());
+                }
+                n
+            })
+            .collect();
+        let plan = plan_template_prewarm(&tmpl, None, &nodes, 15_000, 60_000, heat, None, false);
+        assert_eq!(plan.desired_auto_replicas, 2);
+        assert_eq!(plan.already_warm_nodes, vec![ring[0].clone()]);
+        assert_eq!(plan.cold_target_nodes, vec![ring[1].clone()]);
+
+        // Hub deduplicates within cooldown unless force=true.
+        let hub = ArtifactPrewarmHub::default();
+        let dispatch = NodeArtifactPrewarmDispatch {
+            tenant: "acme".to_owned(),
+            template_id: "dev-std".to_owned(),
+            rootfs_digest: tmpl.rootfs_digest.clone(),
+            golden_snapshot: tmpl.golden_snapshot.clone(),
+            include_memory: true,
+            reason: "auto_hot_heat".to_owned(),
+        };
+        assert!(hub.enqueue(&ring[1], dispatch.clone(), 15_000, false));
+        assert!(!hub.enqueue(&ring[1], dispatch.clone(), 15_500, false));
+        assert_eq!(hub.drain_for_node(&ring[1]).len(), 1);
+        assert!(!hub.enqueue(&ring[1], dispatch.clone(), 20_000, false));
+        assert!(hub.enqueue(&ring[1], dispatch, 20_000, true));
+    }
+}

@@ -32,6 +32,7 @@ pub mod migrations;
 mod normalized_ops;
 mod normalized_postgres;
 pub mod observability;
+pub mod prewarm;
 pub mod quotas;
 pub mod releases;
 pub mod repository;
@@ -69,6 +70,11 @@ pub use migrations::{
     check_sqlite_migrations, migration_catalog, validate_migration_catalog,
 };
 pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
+pub use prewarm::{
+    ArtifactPrewarmHub, InFlightAffinityHub, TemplateHeatTracker, TemplatePrewarmPlan,
+    TemplatePrewarmRequest, TemplatePrewarmResponse, desired_auto_prewarm_replicas,
+    plan_template_prewarm,
+};
 pub use quotas::{
     DEFAULT_EGRESS_QUOTA_WINDOW_MS, RateLimitExceeded, TenantQuotaLimits, TenantQuotaUsage,
     TenantQuotaView, TenantRateLimiter, compute_tenant_quota_usage,
@@ -86,8 +92,9 @@ pub use repository::{
 };
 pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{
-    NodeTemplateBuildDispatch, TemplateBuildEvent, TemplateBuildStep, TemplateOciMetadata,
-    TemplateRecord, TemplateSpec, TemplateStatus, apply_template_build_event, validate_template_id,
+    NodeArtifactPrewarmDispatch, NodeTemplateBuildDispatch, TemplateBuildEvent, TemplateBuildStep,
+    TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus, apply_template_build_event,
+    validate_template_id,
 };
 pub use tenant_store::{
     ControlRepoTenantAdapter, DisabledTenantStore, PostgresTenantStore, SqliteTenantStore,
@@ -3761,6 +3768,51 @@ pub fn normalize_cached_artifacts(keys: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Computes a deterministic 64-bit Rendezvous (HRW — Highest Random Weight)
+/// affinity score for `(artifact_key, node_id)`.
+///
+/// Used by Consistent Hashing with Bounded Loads (CHBL) scheduling and
+/// targeted Home-node template pre-warming so all requests for a cold or hot
+/// template deterministically converge onto the same ordered Home ring
+/// `[Home #1, Home #2, ...]` without cross-replica shared state and with
+/// minimal key disruption (`1/N`) on cluster scale-out.
+#[must_use]
+pub fn hrw_affinity_score(artifact_key: &str, node_id: &str) -> u64 {
+    // 64-bit FNV-1a over `(artifact_key, 0x00, node_id)` followed by SplitMix64
+    // avalanche mixing so adjacent node names (`node-1`, `node-2`) disperse uniformly.
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    for byte in artifact_key.as_bytes() {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h ^= 0xff_u64;
+    h = h.wrapping_mul(FNV_PRIME);
+    for byte in node_id.as_bytes() {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    // SplitMix64 finalizer
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Returns the deterministic CHBL Home-ring node order (`[Home #1, Home #2, ...]`)
+/// for `artifact_key` over `nodes`, sorted by descending [`hrw_affinity_score`].
+#[must_use]
+pub fn rank_nodes_for_artifact_chbl(nodes: &[NodeCapacityView], artifact_key: &str) -> Vec<String> {
+    let mut scored: Vec<(u64, &str)> = nodes
+        .iter()
+        .map(|node| (hrw_affinity_score(artifact_key, &node.id), node.id.as_str()))
+        .collect();
+    scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)));
+    scored.into_iter().map(|(_, id)| id.to_owned()).collect()
+}
+
 /// Derives priority-ordered cache-affinity keys for placing `sandbox`.
 ///
 /// Earlier keys carry higher preference:
@@ -4378,18 +4430,44 @@ impl ControlState {
             }
             0
         };
+        // Consistent Hashing with Bounded Loads (CHBL) Home score keyed by the
+        // primary artifact (`cp:<src>/<ckpt>` or `cas:<sha256>`). When a
+        // template/checkpoint is cold (`affinity_rank == 0`) or multiple nodes
+        // tie on `affinity_rank`, CHBL converges requests onto `[Home #1, Home #2, ...]`
+        // while the node remains inside its bounded-load zone (preventing
+        // N-way cold stampedes under LeastLoaded and multi-template cache
+        // thrashing under MostLoaded/DensePack).
+        let primary_artifact = preferred_artifacts.first().map(String::as_str);
+        let chbl_score = |node: &NodeCapacityView| -> u64 {
+            primary_artifact.map_or(0, |key| hrw_affinity_score(key, &node.id))
+        };
+        let is_cool = |node: &NodeCapacityView| -> bool {
+            node.host_memory_used_pct < 75 && node.host_cpu_used_pct < 75
+        };
         match strategy {
             SchedulerStrategy::LeastLoaded => candidates.max_by(|left, right| {
                 let left_comfort = fits_comfort(left);
                 let right_comfort = fits_comfort(right);
                 let left_affinity = affinity_rank(left);
                 let right_affinity = affinity_rank(right);
+                let left_chbl_bound = left_comfort && is_cool(left);
+                let right_chbl_bound = right_comfort && is_cool(right);
+                let left_hrw = chbl_score(left);
+                let right_hrw = chbl_score(right);
                 left_comfort
                     .cmp(&right_comfort)
                     .then_with(|| {
                         if left_comfort {
                             left_affinity
                                 .cmp(&right_affinity)
+                                .then_with(|| left_chbl_bound.cmp(&right_chbl_bound))
+                                .then_with(|| {
+                                    if left_chbl_bound && primary_artifact.is_some() {
+                                        left_hrw.cmp(&right_hrw)
+                                    } else {
+                                        std::cmp::Ordering::Equal
+                                    }
+                                })
                                 .then_with(|| {
                                     right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
                                 })
@@ -4400,6 +4478,7 @@ impl ControlState {
                                 .cmp(&left.host_memory_used_pct)
                                 .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
                                 .then_with(|| left_affinity.cmp(&right_affinity))
+                                .then_with(|| left_hrw.cmp(&right_hrw))
                         }
                     })
                     .then_with(|| left.available_memory_mib.cmp(&right.available_memory_mib))
@@ -4411,16 +4490,30 @@ impl ControlState {
                 let right_comfort = fits_comfort(right);
                 let left_affinity = affinity_rank(left);
                 let right_affinity = affinity_rank(right);
+                let left_chbl_bound = left_comfort && is_cool(left);
+                let right_chbl_bound = right_comfort && is_cool(right);
+                let left_hrw = chbl_score(left);
+                let right_hrw = chbl_score(right);
                 let left_active = left.active_sandboxes > 0;
                 let right_active = right.active_sandboxes > 0;
                 left_comfort
                     .cmp(&right_comfort)
                     .then_with(|| {
                         if left_comfort {
-                            // Inside 1:1 comfort zone: prefer warm cache hits first, then
-                            // bin-pack onto active nodes with tightest physical headroom.
+                            // Inside 1:1 comfort zone: prefer warm cache hits first,
+                            // then CHBL Home node (dispersing distinct cold templates
+                            // across nodes instead of thrashing a single node's cache),
+                            // then bin-pack onto active nodes with tightest headroom.
                             left_affinity
                                 .cmp(&right_affinity)
+                                .then_with(|| left_chbl_bound.cmp(&right_chbl_bound))
+                                .then_with(|| {
+                                    if left_chbl_bound && primary_artifact.is_some() {
+                                        left_hrw.cmp(&right_hrw)
+                                    } else {
+                                        std::cmp::Ordering::Equal
+                                    }
+                                })
                                 .then_with(|| left_active.cmp(&right_active))
                                 .then_with(|| {
                                     right.available_memory_mib.cmp(&left.available_memory_mib)
@@ -4434,6 +4527,7 @@ impl ControlState {
                                 .cmp(&left.host_memory_used_pct)
                                 .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
                                 .then_with(|| left_affinity.cmp(&right_affinity))
+                                .then_with(|| left_hrw.cmp(&right_hrw))
                                 .then_with(|| {
                                     left.available_memory_mib.cmp(&right.available_memory_mib)
                                 })
@@ -4448,10 +4542,12 @@ impl ControlState {
                 // and CPU stay below 75%, immediately steering new placements onto cooler peers
                 // whenever either physical resource heats up. When all candidates are hot,
                 // prefer lower physical pressure before tightest memory fit.
-                let left_cool = left.host_memory_used_pct < 75 && left.host_cpu_used_pct < 75;
-                let right_cool = right.host_memory_used_pct < 75 && right.host_cpu_used_pct < 75;
+                let left_cool = is_cool(left);
+                let right_cool = is_cool(right);
                 let left_affinity = affinity_rank(left);
                 let right_affinity = affinity_rank(right);
+                let left_hrw = chbl_score(left);
+                let right_hrw = chbl_score(right);
                 let left_active = left.active_sandboxes > 0;
                 let right_active = right.active_sandboxes > 0;
                 left_cool
@@ -4460,6 +4556,13 @@ impl ControlState {
                         if left_cool {
                             left_affinity
                                 .cmp(&right_affinity)
+                                .then_with(|| {
+                                    if primary_artifact.is_some() {
+                                        left_hrw.cmp(&right_hrw)
+                                    } else {
+                                        std::cmp::Ordering::Equal
+                                    }
+                                })
                                 .then_with(|| left_active.cmp(&right_active))
                                 .then_with(|| {
                                     right.available_memory_mib.cmp(&left.available_memory_mib)
@@ -4480,6 +4583,7 @@ impl ControlState {
                                     right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
                                 })
                                 .then_with(|| left_affinity.cmp(&right_affinity))
+                                .then_with(|| left_hrw.cmp(&right_hrw))
                                 .then_with(|| {
                                     left.available_memory_mib.cmp(&right.available_memory_mib)
                                 })

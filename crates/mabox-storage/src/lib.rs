@@ -4141,7 +4141,29 @@ pub struct LayerStore {
     /// queued for asynchronous remote checkpoint publication from cache
     /// eviction or local GC until remote upload completes.
     upload_pinned_digests: Arc<Mutex<BTreeMap<Digest, usize>>>,
+    /// Persistent set of digests belonging to shared Template base images and
+    /// Golden Snapshots. Retains a dedicated cache eviction class above
+    /// ordinary one-shot sandbox blobs (surviving worker restarts even when
+    /// the in-memory `FrequencySketch` is cold).
+    template_protected_digests: Arc<Mutex<BTreeSet<Digest>>>,
     default_runtime_compat: Option<RuntimeCompatFingerprint>,
+}
+
+/// Summary of a node-local template artifact pre-warm operation.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PrewarmTemplateReport {
+    /// `true` when every requested artifact was already locally cached and verified.
+    pub already_warm: bool,
+    /// Number of distinct blobs fetched or reconstructed during this pre-warm.
+    pub blobs_fetched: usize,
+    /// Logical bytes fetched or materialized during this pre-warm.
+    pub bytes_fetched: u64,
+    /// `true` when Golden Snapshot guest memory is locally materialized for
+    /// zero-copy `file_map_private` restores.
+    pub memory_warmed: bool,
+    /// Canonical cache-affinity keys (`cp:<src>/<ckpt>`, `cas:<sha256>`) now
+    /// locally ready on this node.
+    pub warmed_affinity_keys: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -4199,6 +4221,7 @@ impl LayerStore {
     pub fn with_config(root: impl Into<PathBuf>, config: LayerStoreConfig) -> Self {
         let root = root.into();
         let (verified_cache, source_import_cache) = Self::load_verified_index(&root);
+        let template_protected = Self::load_template_protected(&root);
         Self {
             root,
             config,
@@ -4220,6 +4243,7 @@ impl LayerStore {
             cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(4096))),
             lazy_cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(1024))),
             upload_pinned_digests: Arc::new(Mutex::new(BTreeMap::new())),
+            template_protected_digests: Arc::new(Mutex::new(template_protected)),
             default_runtime_compat: None,
         }
     }
@@ -4259,6 +4283,7 @@ impl LayerStore {
     ) -> Self {
         let root = root.into();
         let (verified_cache, source_import_cache) = Self::load_verified_index(&root);
+        let template_protected = Self::load_template_protected(&root);
         Self {
             root,
             config,
@@ -4280,6 +4305,7 @@ impl LayerStore {
             cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(4096))),
             lazy_cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(1024))),
             upload_pinned_digests: Arc::new(Mutex::new(BTreeMap::new())),
+            template_protected_digests: Arc::new(Mutex::new(template_protected)),
             default_runtime_compat: None,
         }
     }
@@ -5365,6 +5391,199 @@ impl LayerStore {
     /// SHA-256 integrity verification.
     pub fn ensure_blob_local(&self, digest: &Digest) -> Result<(BlobRef, PathBuf), StorageError> {
         self.verify_and_resolve_unlocked(digest)
+    }
+
+    fn template_protected_path(root: &Path) -> PathBuf {
+        root.join("cache").join("template-protected.json")
+    }
+
+    fn load_template_protected(root: &Path) -> BTreeSet<Digest> {
+        let path = Self::template_protected_path(root);
+        let Ok(bytes) = fs::read(&path) else {
+            return BTreeSet::new();
+        };
+        serde_json::from_slice::<BTreeSet<Digest>>(&bytes).unwrap_or_default()
+    }
+
+    fn persist_template_protected(&self, set: &BTreeSet<Digest>) {
+        let path = Self::template_protected_path(&self.root);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(encoded) = serde_json::to_vec(set) {
+            let _ = write_atomic(&path, &encoded);
+        }
+    }
+
+    /// Marks `digests` as shared Template / Golden Snapshot blobs so cache
+    /// eviction preserves them ahead of one-shot sandbox blobs across restarts.
+    pub fn mark_template_protected(&self, digests: &[Digest]) {
+        if digests.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .template_protected_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changed = false;
+        for digest in digests {
+            if guard.insert(digest.clone()) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_template_protected(&guard);
+        }
+    }
+
+    /// Removes `digests` from the persistent Template protection set (e.g., on
+    /// template deletion).
+    pub fn unmark_template_protected(&self, digests: &[Digest]) {
+        if digests.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .template_protected_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changed = false;
+        for digest in digests {
+            if guard.remove(digest) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_template_protected(&guard);
+        }
+    }
+
+    /// Returns whether `digest` currently carries persistent Template cache
+    /// retention protection.
+    #[must_use]
+    pub fn is_template_protected(&self, digest: &Digest) -> bool {
+        let guard = self
+            .template_protected_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.contains(digest)
+    }
+
+    /// Idempotently pre-warms a Template's base rootfs and optional Golden
+    /// Snapshot into the node-local Hot cache so the very first sandbox launch
+    /// on this node hits zero-copy `file_map_private` + `reflink` without any
+    /// warm VM RAM overhead.
+    ///
+    /// When `include_memory` is `true` and the Golden Snapshot carries a
+    /// seekable `memory_chunk_index`, downloads only the compact compressed
+    /// `chunked_blob` and reconstructs the local raw memory file in-place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if any requested blob or manifest is missing or
+    /// fails SHA-256 verification.
+    #[allow(clippy::too_many_lines)]
+    pub fn prewarm_template_artifacts(
+        &self,
+        rootfs_digest: Option<&Digest>,
+        golden: Option<(&str, &str)>,
+        include_memory: bool,
+    ) -> Result<PrewarmTemplateReport, StorageError> {
+        self.ensure_layout()?;
+        let mut report = PrewarmTemplateReport {
+            already_warm: true,
+            blobs_fetched: 0,
+            bytes_fetched: 0,
+            memory_warmed: false,
+            warmed_affinity_keys: Vec::new(),
+        };
+        let mut template_digests: Vec<Digest> = Vec::new();
+        let ensure_one =
+            |digest: &Digest, rep: &mut PrewarmTemplateReport| -> Result<(), StorageError> {
+                let was_local = self.has_local_blob(digest);
+                let (blob, _) = self.verify_and_resolve_unlocked(digest)?;
+                self.promote_hot_with_protected(digest, &[digest])?;
+                if !was_local {
+                    rep.already_warm = false;
+                    rep.blobs_fetched = rep.blobs_fetched.saturating_add(1);
+                    rep.bytes_fetched = rep.bytes_fetched.saturating_add(blob.bytes);
+                }
+                Ok(())
+            };
+
+        if let Some(digest) = rootfs_digest {
+            ensure_one(digest, &mut report)?;
+            template_digests.push(digest.clone());
+            report
+                .warmed_affinity_keys
+                .push(format!("cas:{}", digest.as_str()));
+        }
+
+        if let Some((source_sandbox, checkpoint_id)) = golden {
+            let manifest_was_local = self.manifest_path(source_sandbox, checkpoint_id).is_file();
+            let manifest = self.load_checkpoint(source_sandbox, checkpoint_id)?;
+            if !manifest_was_local {
+                report.already_warm = false;
+            }
+            ensure_one(&manifest.base_layer.digest, &mut report)?;
+            template_digests.push(manifest.base_layer.digest.clone());
+            let cas_key = format!("cas:{}", manifest.base_layer.digest.as_str());
+            if !report.warmed_affinity_keys.contains(&cas_key) {
+                report.warmed_affinity_keys.push(cas_key);
+            }
+            ensure_one(&manifest.vm_state.digest, &mut report)?;
+            template_digests.push(manifest.vm_state.digest.clone());
+            if let Some(delta) = &manifest.writable_delta {
+                if let Some(packed) = &delta.packed_blob {
+                    ensure_one(&packed.digest, &mut report)?;
+                    template_digests.push(packed.digest.clone());
+                }
+            } else if manifest.writable_layer.digest != manifest.base_layer.digest {
+                ensure_one(&manifest.writable_layer.digest, &mut report)?;
+                template_digests.push(manifest.writable_layer.digest.clone());
+            }
+            for layer in &manifest.memory_layers {
+                if let Some(packed) = &layer.packed_blob {
+                    ensure_one(&packed.digest, &mut report)?;
+                    template_digests.push(packed.digest.clone());
+                } else {
+                    for chunk in &layer.chunks {
+                        ensure_one(&chunk.blob.digest, &mut report)?;
+                        template_digests.push(chunk.blob.digest.clone());
+                    }
+                }
+            }
+            if include_memory {
+                let mem_was_local = self.has_local_blob(&manifest.memory.digest);
+                let verified = self.ensure_manifest_memory_local_unlocked(&manifest)?;
+                self.promote_hot_with_protected(
+                    &manifest.memory.digest,
+                    &[&manifest.memory.digest, &manifest.base_layer.digest],
+                )?;
+                template_digests.push(manifest.memory.digest.clone());
+                if let Some(chunk_idx) = &manifest.memory_chunk_index {
+                    template_digests.push(chunk_idx.chunked_blob.digest.clone());
+                }
+                if !mem_was_local {
+                    report.already_warm = false;
+                    report.blobs_fetched = report.blobs_fetched.saturating_add(1);
+                    let wire_bytes = manifest
+                        .memory_chunk_index
+                        .as_ref()
+                        .map_or(verified.bytes, |idx| idx.chunked_blob.bytes);
+                    report.bytes_fetched = report.bytes_fetched.saturating_add(wire_bytes);
+                }
+                report.memory_warmed = true;
+            }
+            let cp_key = format!("cp:{source_sandbox}/{checkpoint_id}");
+            if !report.warmed_affinity_keys.contains(&cp_key) {
+                report.warmed_affinity_keys.push(cp_key);
+            }
+        }
+
+        self.mark_template_protected(&template_digests);
+        report.warmed_affinity_keys.sort();
+        report.warmed_affinity_keys.dedup();
+        Ok(report)
     }
 
     /// Verifies that a blob still matches its content address.
@@ -8492,18 +8711,32 @@ impl LayerStore {
         let mut total = entries.iter().map(|entry| entry.bytes).sum::<u64>();
         if total > capacity {
             let pinned = self.load_pinned_digests()?;
+            let template_protected = self
+                .template_protected_digests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             let in_flight_cutoff = SystemTime::now()
                 .checked_sub(Duration::from_secs(5))
                 .unwrap_or(UNIX_EPOCH);
             let is_protected = |digest: &Digest| protected.contains(&digest);
             // Evict the least useful bytes first. Protected and pinned blobs
-            // retain absolute priority. Among the remaining objects, GDSF's
-            // frequency-per-physical-byte score keeps small, hot snapshots
-            // ahead of large one-shot checkpoint images. Creation time only
-            // breaks exact score ties.
+            // retain absolute priority, followed by persistent Template /
+            // Golden Snapshot blobs so one-shot sandbox images never thrash
+            // hot templates even right after a worker restart. Within each
+            // class, GDSF's frequency-per-physical-byte score keeps hot objects
+            // ahead of cold ones. Creation time only breaks exact score ties.
             entries.sort_by(|left, right| {
-                let left_class = (is_protected(&left.digest), pinned.contains(&left.digest));
-                let right_class = (is_protected(&right.digest), pinned.contains(&right.digest));
+                let left_class = (
+                    is_protected(&left.digest),
+                    pinned.contains(&left.digest),
+                    template_protected.contains(&left.digest),
+                );
+                let right_class = (
+                    is_protected(&right.digest),
+                    pinned.contains(&right.digest),
+                    template_protected.contains(&right.digest),
+                );
                 let class_order = left_class.cmp(&right_class);
                 if class_order != std::cmp::Ordering::Equal {
                     return class_order;
@@ -16415,5 +16648,139 @@ mod tests {
         assert_eq!(child_compat.vcpu_count, Some(2));
         assert_eq!(child_compat.memory_mib, Some(2048));
         assert_eq!(child_compat.tap_enabled, Some(true));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn prewarm_template_artifacts_reconstructs_chunked_memory_and_persists_template_protection() {
+        let dir = TestDirectory::new("prewarm-template");
+        let remote_root = dir.path.join("remote");
+        let compressed =
+            CompressedObjectStore::with_defaults(FilesystemObjectStore::new(&remote_root));
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(compressed));
+
+        // Node 1 builds & publishes a chunked Golden Snapshot to remote CAS.
+        let node1 = LayerStore::with_backend(
+            dir.path.join("node-1"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_memory(true);
+        let rootfs_src = dir.path.join("dev-rootfs.ext4");
+        fs::write(&rootfs_src, vec![0x55_u8; 64 * 1024]).expect("write rootfs");
+        let base = node1.put_file(&rootfs_src).expect("put rootfs");
+        let writable = node1
+            .create_writable_layer("tmpl-dev-v1", &base.digest)
+            .expect("writable");
+        let snap = dir.path.join("golden.snap");
+        let mem = dir.path.join("golden.mem");
+        fs::write(&snap, b"golden-vm-state-v1").expect("write snap");
+        let mut mem_payload = vec![0_u8; 512 * 1024];
+        mem_payload[0..4096].fill(0xAA);
+        mem_payload[262_144..266_240].fill(0xBB);
+        fs::write(&mem, &mem_payload).expect("write mem");
+        let manifest = node1
+            .commit_checkpoint(
+                "tmpl-dev-v1",
+                "golden-v1",
+                &base.digest,
+                &writable.path,
+                &snap,
+                &mem,
+            )
+            .expect("commit golden");
+        assert!(manifest.memory_chunk_index.is_some());
+
+        // Cold Node 2 (empty local cache, tight 1 MiB hot / 2 MiB warm budget) pre-warms template.
+        let node2_root = dir.path.join("node-2");
+        let node2_cfg = LayerStoreConfig {
+            hot_cache_capacity_bytes: 1024 * 1024,
+            warm_cache_capacity_bytes: 2 * 1024 * 1024,
+            ..LayerStoreConfig::default()
+        };
+        let node2 = LayerStore::with_backend(&node2_root, node2_cfg.clone(), Arc::clone(&backend));
+        let first = node2
+            .prewarm_template_artifacts(
+                Some(&base.digest),
+                Some(("tmpl-dev-v1", "golden-v1")),
+                true,
+            )
+            .expect("first prewarm");
+        assert!(!first.already_warm);
+        assert!(first.memory_warmed);
+        assert!(first.blobs_fetched >= 3);
+        assert!(
+            first
+                .warmed_affinity_keys
+                .contains(&"cp:tmpl-dev-v1/golden-v1".to_owned())
+        );
+        assert!(
+            first
+                .warmed_affinity_keys
+                .contains(&format!("cas:{}", base.digest.as_str()))
+        );
+        assert!(node2.has_local_blob(&manifest.memory.digest));
+        assert!(node2.is_template_protected(&base.digest));
+        assert!(node2.is_template_protected(&manifest.memory.digest));
+
+        // Heartbeat affinity scanner immediately advertises both cp: and cas:.
+        let affinity = scan_cached_affinity_keys(&node2_root, 32);
+        assert!(affinity.contains(&"cp:tmpl-dev-v1/golden-v1".to_owned()));
+        assert!(affinity.contains(&format!("cas:{}", base.digest.as_str())));
+
+        // Second pre-warm is a pure idempotent no-op.
+        let second = node2
+            .prewarm_template_artifacts(
+                Some(&base.digest),
+                Some(("tmpl-dev-v1", "golden-v1")),
+                true,
+            )
+            .expect("second prewarm");
+        assert!(second.already_warm);
+        assert_eq!(second.blobs_fetched, 0);
+        assert!(second.memory_warmed);
+
+        // Simulate worker restart (fresh cold FrequencySketch) and flood cache with one-shot blobs:
+        // persistent template-protected blobs MUST survive eviction ahead of one-shot blobs!
+        drop(node2);
+        let node2_restarted =
+            LayerStore::with_backend(&node2_root, node2_cfg, Arc::clone(&backend));
+        assert!(node2_restarted.is_template_protected(&base.digest));
+        assert!(node2_restarted.is_template_protected(&manifest.memory.digest));
+
+        let mut oneshot_digests = Vec::new();
+        for idx in 0..4_u8 {
+            let p = dir.path.join(format!("oneshot-{idx}.bin"));
+            fs::write(&p, vec![idx.wrapping_add(1); 300 * 1024]).expect("write oneshot");
+            let blob = node2_restarted.put_file(&p).expect("put oneshot");
+            oneshot_digests.push(blob.digest);
+        }
+        // Template base + memory MUST still be retained in hot/warm cache while one-shot blobs took the eviction hit.
+        assert!(
+            node2_restarted
+                .cache_path(CacheTier::Hot, &base.digest)
+                .is_file()
+                || node2_restarted
+                    .cache_path(CacheTier::Warm, &base.digest)
+                    .is_file(),
+            "template base rootfs must survive one-shot cache pressure after restart"
+        );
+        assert!(
+            node2_restarted
+                .cache_path(CacheTier::Hot, &manifest.memory.digest)
+                .is_file()
+                || node2_restarted
+                    .cache_path(CacheTier::Warm, &manifest.memory.digest)
+                    .is_file(),
+            "template golden memory must survive one-shot cache pressure after restart"
+        );
+        let evicted_oneshots = oneshot_digests
+            .iter()
+            .filter(|d| !node2_restarted.cache_path(CacheTier::Hot, d).is_file())
+            .count();
+        assert!(
+            evicted_oneshots > 0,
+            "one-shot blobs should be evicted from hot tier before template-protected blobs"
+        );
     }
 }

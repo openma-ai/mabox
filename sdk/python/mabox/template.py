@@ -28,6 +28,8 @@ class Template:
         registry_auth_ref: Optional[str] = None,
         bake_snapshot: bool = True,
         profile: Optional[str] = None,
+        auto_prewarm: bool = False,
+        prewarm_replicas: Optional[int] = None,
     ) -> None:
         self._base_image = base_image
         self._steps = list(steps)
@@ -40,6 +42,8 @@ class Template:
         self._registry_auth_ref = registry_auth_ref
         self._bake_snapshot = bake_snapshot
         self._profile = profile
+        self._auto_prewarm = auto_prewarm
+        self._prewarm_replicas = prewarm_replicas
 
     @classmethod
     def from_image(cls, image: str) -> Template:
@@ -65,6 +69,10 @@ class Template:
             else self._registry_auth_ref,
             bake_snapshot=overrides.get("bake_snapshot", self._bake_snapshot),
             profile=overrides["profile"] if "profile" in overrides else self._profile,
+            auto_prewarm=overrides.get("auto_prewarm", self._auto_prewarm),
+            prewarm_replicas=overrides["prewarm_replicas"]
+            if "prewarm_replicas" in overrides
+            else self._prewarm_replicas,
         )
 
     def run_cmd(
@@ -152,6 +160,14 @@ class Template:
     def no_snapshot(self) -> Template:
         return self._clone(bake_snapshot=False)
 
+    def auto_prewarm(
+        self, enabled: bool = True, *, replicas: Optional[int] = None
+    ) -> Template:
+        updates: Dict[str, Any] = {"auto_prewarm": enabled}
+        if replicas is not None:
+            updates["prewarm_replicas"] = replicas
+        return self._clone(**updates)
+
     def to_spec(self) -> Dict[str, Any]:
         spec: Dict[str, Any] = {
             "base_image": self._base_image,
@@ -173,6 +189,10 @@ class Template:
             spec["registry_auth_ref"] = self._registry_auth_ref
         if self._profile:
             spec["profile"] = self._profile
+        if self._auto_prewarm:
+            spec["auto_prewarm"] = True
+        if self._prewarm_replicas is not None:
+            spec["prewarm_replicas"] = self._prewarm_replicas
         return spec
 
     def build(
@@ -371,4 +391,108 @@ class Template:
         return await client.request(
             "DELETE",
             f"/v1/templates/{quote(template_id, safe='')}?tenant={quote(client.tenant, safe='')}",
+        )
+
+    @staticmethod
+    def prewarm(
+        template_id: str,
+        *,
+        endpoint: Optional[str] = None,
+        token: Optional[str] = None,
+        tenant: Optional[str] = None,
+        pool: Optional[str] = None,
+        target_nodes: Optional[int] = None,
+        all_nodes: bool = False,
+        include_memory: bool = True,
+        wait_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Pre-warms a template onto its top CHBL Home nodes (zero warm VM RAM)."""
+        from .sandbox import MaboxClient
+
+        client = MaboxClient(endpoint=endpoint, token=token, tenant=tenant)
+        wq = f"&wait_ms={wait_ms}" if wait_ms else ""
+        payload: Dict[str, Any] = {
+            "tenant": client.tenant,
+            "include_memory": include_memory,
+        }
+        if pool:
+            payload["pool"] = pool
+        if target_nodes is not None:
+            payload["target_nodes"] = target_nodes
+        if all_nodes:
+            payload["all_nodes"] = True
+        return client.request(
+            "POST",
+            f"/v1/templates/{quote(template_id, safe='')}/prewarm?tenant={quote(client.tenant, safe='')}{wq}",
+            payload,
+        )
+
+    @staticmethod
+    async def aprewarm(
+        template_id: str,
+        *,
+        endpoint: Optional[str] = None,
+        token: Optional[str] = None,
+        tenant: Optional[str] = None,
+        pool: Optional[str] = None,
+        target_nodes: Optional[int] = None,
+        all_nodes: bool = False,
+        include_memory: bool = True,
+        wait_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Asynchronously pre-warms a template onto its top CHBL Home nodes."""
+        from .sandbox import AsyncMaboxClient
+
+        client = AsyncMaboxClient(endpoint=endpoint, token=token, tenant=tenant)
+        wq = f"&wait_ms={wait_ms}" if wait_ms else ""
+        payload: Dict[str, Any] = {
+            "tenant": client.tenant,
+            "include_memory": include_memory,
+        }
+        if pool:
+            payload["pool"] = pool
+        if target_nodes is not None:
+            payload["target_nodes"] = target_nodes
+        if all_nodes:
+            payload["all_nodes"] = True
+        return await client.request(
+            "POST",
+            f"/v1/templates/{quote(template_id, safe='')}/prewarm?tenant={quote(client.tenant, safe='')}{wq}",
+            payload,
+        )
+
+    @staticmethod
+    def prewarm_status(
+        template_id: str,
+        *,
+        endpoint: Optional[str] = None,
+        token: Optional[str] = None,
+        tenant: Optional[str] = None,
+        pool: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from .sandbox import MaboxClient
+
+        client = MaboxClient(endpoint=endpoint, token=token, tenant=tenant)
+        pq = f"&pool={quote(pool, safe='')}" if pool else ""
+        return client.request(
+            "GET",
+            f"/v1/templates/{quote(template_id, safe='')}/prewarm?tenant={quote(client.tenant, safe='')}{pq}",
+        )
+
+    @staticmethod
+    async def aprewarm_status(
+        template_id: str,
+        *,
+        endpoint: Optional[str] = None,
+        token: Optional[str] = None,
+        tenant: Optional[str] = None,
+        pool: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from .sandbox import AsyncMaboxClient
+
+        client = AsyncMaboxClient(endpoint=endpoint, token=token, tenant=tenant)
+        pq = f"&pool={quote(pool, safe='')}" if pool else ""
+        return await client.request(
+            "GET",
+            f"/v1/templates/{quote(template_id, safe='')}/prewarm?tenant={quote(client.tenant, safe='')}{pq}",
         )

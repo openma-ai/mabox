@@ -161,6 +161,16 @@ pub struct TemplateSpec {
     /// Optional named `RuntimeProfile` used for default VMM flags when launching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// When `true`, the control plane automatically replicates this template's
+    /// base rootfs and Golden Snapshot to its top CHBL Home nodes upon build
+    /// completion and on pool scale-out (zero warm VM RAM overhead).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_prewarm: bool,
+    /// Optional explicit CHBL Home replica count (`1..=64`) for automatic
+    /// artifact cache pre-warming. When omitted, cold templates stay on Home #1
+    /// and hot templates scale dynamically up to 3 Home nodes by launch heat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prewarm_replicas: Option<u32>,
 }
 
 impl TemplateSpec {
@@ -260,6 +270,13 @@ impl TemplateSpec {
                 }
             }
         }
+        if let Some(replicas) = self.prewarm_replicas
+            && (replicas == 0 || replicas > 64)
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "template prewarm_replicas must be in 1..=64 (got {replicas})"
+            )));
+        }
         Ok(())
     }
 }
@@ -333,6 +350,43 @@ impl TemplateRecord {
             .as_deref()
             .filter(|d| !d.is_empty())
             .map(|d| format!("cas://{d}"))
+    }
+
+    /// Returns the primary canonical cache-affinity key used for CHBL Home-ring
+    /// hashing and cache-hit checks (`cp:<src>/<ckpt>` when a Golden Snapshot
+    /// exists, otherwise `cas:<sha256>`).
+    #[must_use]
+    pub fn primary_affinity_key(&self, compat_class_id: Option<&str>) -> Option<String> {
+        if let Some(golden) = self.golden_snapshot_for_compat(compat_class_id) {
+            return Some(crate::format_checkpoint_affinity_key(
+                &golden.source_sandbox,
+                &golden.checkpoint_id,
+            ));
+        }
+        self.rootfs_digest
+            .as_deref()
+            .and_then(crate::format_cas_affinity_key)
+    }
+
+    /// Returns all canonical cache-affinity keys (`cp:...`, `cas:...`) owned by
+    /// this template in priority order.
+    #[must_use]
+    pub fn affinity_keys(&self, compat_class_id: Option<&str>) -> Vec<String> {
+        let mut keys = Vec::new();
+        if let Some(golden) = self.golden_snapshot_for_compat(compat_class_id) {
+            keys.push(crate::format_checkpoint_affinity_key(
+                &golden.source_sandbox,
+                &golden.checkpoint_id,
+            ));
+        }
+        if let Some(cas) = self
+            .rootfs_digest
+            .as_deref()
+            .and_then(crate::format_cas_affinity_key)
+        {
+            keys.push(cas);
+        }
+        keys
     }
 
     /// Resolves the best Golden Snapshot matching `compat_class_id`, falling
@@ -416,6 +470,26 @@ pub struct NodeTemplateBuildDispatch {
     pub template_id: String,
     pub version: u64,
     pub spec: TemplateSpec,
+}
+
+/// Background artifact cache pre-warm instruction delivered to a worker node
+/// on `/v1/node/poll` (targets CHBL Home nodes without spawning warm VMs).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeArtifactPrewarmDispatch {
+    pub tenant: String,
+    pub template_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_snapshot: Option<GoldenSnapshotRef>,
+    /// When `true`, materialize Golden Snapshot guest memory from compact
+    /// seekable chunks into local Hot cache for zero-copy `file_map_private`.
+    #[serde(default = "default_template_true")]
+    pub include_memory: bool,
+    /// Human-readable trigger reason (`"explicit_api"`, `"auto_hot_heat"`,
+    /// `"auto_prewarm"`, `"node_scale_out"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
 }
 
 /// Build progress or completion event reported by a worker to `POST /v1/templates/event`.
@@ -568,6 +642,8 @@ mod tests {
                 registry_auth_ref: None,
                 bake_snapshot: true,
                 profile: None,
+                auto_prewarm: false,
+                prewarm_replicas: None,
             },
             resolved_oci_digest: None,
             rootfs_digest: Some("a".repeat(64)),

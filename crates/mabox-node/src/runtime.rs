@@ -936,6 +936,20 @@ impl ManagedRuntime {
         }
     }
 
+    /// Returns a cloned lock-free handle to the node-wide CAS [`mabox_storage::LayerStore`]
+    /// for low-priority background template pre-warming without acquiring shard locks.
+    #[must_use]
+    pub fn shared_layer_store(&self) -> Option<mabox_storage::LayerStore> {
+        match self {
+            Self::Firecracker(runtime) => Some(runtime.storage().clone()),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
     /// Blocks until all queued and in-flight background remote snapshot uploads
     /// complete (used during graceful shutdown and Spot preemption drain).
     ///

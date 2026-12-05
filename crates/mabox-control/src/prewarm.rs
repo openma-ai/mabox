@@ -477,6 +477,7 @@ mod tests {
             host_cpu_used_pct: cpu_pct,
             preempting: false,
             cached_artifacts: cached,
+            peer_advertise_addr: None,
             release_id: String::new(),
             agent_version: String::new(),
             supported_compat_classes: Vec::new(),

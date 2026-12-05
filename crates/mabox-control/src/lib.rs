@@ -2019,6 +2019,11 @@ impl ProfileCatalog {
 pub struct NodeApplyRequest {
     pub command: NodeCommand,
     pub spec: NodeSpec,
+    /// Healthy same-pool peer artifact server base URLs (`http(s)://host:port`)
+    /// holding required `cp:` / `cas:` artifacts for peer-assisted cold start,
+    /// restore, or fork (`Local NVMe -> Peer -> Remote`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_hints: Vec<String>,
 }
 
 /// Transport-neutral node wire message.
@@ -2854,6 +2859,7 @@ pub trait ControlStore {
             && metrics.active_ingress_sandboxes.is_empty()
             && metrics.recent_activity_sandboxes.is_empty()
             && metrics.cached_artifacts.is_empty()
+            && metrics.peer_advertise_addr.is_none()
         {
             return self.try_heartbeat(
                 node,
@@ -3657,6 +3663,7 @@ impl ControlStore for MemoryStore {
         self.ensure_indexes();
         let pool = normalize_pool_id(&metrics.pool).to_owned();
         let cached_artifacts = normalize_cached_artifacts(metrics.cached_artifacts);
+        let peer_advertise_addr = normalize_peer_advertise_addr(metrics.peer_advertise_addr);
         if let Some(&index) = self.indexes.node_by_id.get(&node.0) {
             let existing = &mut self.state.nodes[index];
             existing.last_heartbeat_unix_ms = now_unix_ms;
@@ -3670,6 +3677,9 @@ impl ControlStore for MemoryStore {
             existing.pool = pool;
             existing.active_ingress_sandboxes = metrics.active_ingress_sandboxes;
             existing.cached_artifacts = cached_artifacts;
+            if let Some(addr) = peer_advertise_addr {
+                existing.peer_advertise_addr = Some(addr);
+            }
             if !metrics.release_id.is_empty() {
                 existing.release_id = metrics.release_id;
             }
@@ -3695,6 +3705,7 @@ impl ControlStore for MemoryStore {
                 pool,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
                 cached_artifacts,
+                peer_advertise_addr,
                 release_id: metrics.release_id,
                 agent_version: metrics.agent_version,
                 supported_compat_classes: metrics.supported_compat_classes,
@@ -3964,6 +3975,39 @@ pub fn normalize_cached_artifacts(keys: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Maximum number of intra-cluster peer artifact server URLs attached per
+/// dispatched node command.
+pub const MAX_PEER_HINTS: usize = 4;
+
+/// Validates and normalizes an intra-cluster peer artifact server advertise URL
+/// (`http://host:port` or `https://host:port`). Rejects malformed URLs, embedded
+/// credentials, paths, query strings, fragments, and control characters.
+#[must_use]
+pub fn normalize_peer_advertise_addr(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    if rest.is_empty()
+        || rest.contains('@')
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Computes a deterministic 64-bit Rendezvous (HRW — Highest Random Weight)
 /// affinity score for `(artifact_key, node_id)`.
 ///
@@ -4137,6 +4181,10 @@ pub struct NodeHeartbeatMetrics {
     /// ready on this host for zero-download template launches and checkpoint restores.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_artifacts: Vec<String>,
+    /// Reachable intra-cluster HTTP/HTTPS base URL (`http(s)://host:port`) of this
+    /// worker's read-only Peer CAS server, used to populate `peer_hints` for sibling nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_advertise_addr: Option<String>,
     /// Immutable release identifier currently running on this worker (ADR-012).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub release_id: String,
@@ -4165,6 +4213,7 @@ impl Default for NodeHeartbeatMetrics {
             active_ingress_sandboxes: Vec::new(),
             recent_activity_sandboxes: Vec::new(),
             cached_artifacts: Vec::new(),
+            peer_advertise_addr: None,
             release_id: String::new(),
             agent_version: String::new(),
             supported_compat_classes: Vec::new(),
@@ -4195,6 +4244,8 @@ pub struct PersistedNode {
     pub active_ingress_sandboxes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_advertise_addr: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub release_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -4300,6 +4351,9 @@ pub struct NodeCapacityView {
     /// Locally cached template/checkpoint artifact keys reported by this node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_artifacts: Vec<String>,
+    /// Intra-cluster peer artifact server base URL advertised by this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_advertise_addr: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub release_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -4493,6 +4547,7 @@ impl ControlState {
                         && !node.preempting
                         && node.lifecycle_state.is_schedulable(),
                     cached_artifacts: node.cached_artifacts.clone(),
+                    peer_advertise_addr: node.peer_advertise_addr.clone(),
                     release_id: node.release_id.clone(),
                     agent_version: node.agent_version.clone(),
                     supported_compat_classes: node.supported_compat_classes.clone(),
@@ -4814,16 +4869,240 @@ impl ControlState {
         updated
     }
 
+    /// Returns healthy same-pool peer artifact server URLs (`http(s)://host:port`)
+    /// that hold the requested checkpoint (either as its pinned `LocalOnly` /
+    /// `Uploading` owner or via `cached_artifacts`).
+    #[must_use]
+    pub fn healthy_peer_addrs_for_checkpoint(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+        pool: &str,
+        exclude_node_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Vec<String> {
+        let target_pool = normalize_pool_id(pool);
+        let cp_key = format_checkpoint_affinity_key(source_sandbox, checkpoint_id);
+        let pinned_owner = self
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|cp| cp.sandbox == source_sandbox && cp.checkpoint_id == checkpoint_id)
+            .and_then(|cp| cp.remote_state.pinned_owner());
+
+        let mut candidates: Vec<(bool, bool, u64, &str, &str)> = self
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                if exclude_node_id == Some(node.id.as_str()) {
+                    return None;
+                }
+                if node.pool_id() != target_pool {
+                    return None;
+                }
+                if matches!(
+                    node.lifecycle_state,
+                    NodeLifecycleState::Drained | NodeLifecycleState::Retired
+                ) {
+                    return None;
+                }
+                if max_heartbeat_age_ms > 0
+                    && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                        > max_heartbeat_age_ms
+                {
+                    return None;
+                }
+                let addr = node.peer_advertise_addr.as_deref()?;
+                let is_owner = pinned_owner == Some(node.id.as_str());
+                let has_cached = node.cached_artifacts.iter().any(|k| k == &cp_key);
+                if !is_owner && !has_cached {
+                    return None;
+                }
+                Some((
+                    is_owner,
+                    !node.preempting && node.lifecycle_state == NodeLifecycleState::Active,
+                    node.capacity_memory_mib,
+                    node.id.as_str(),
+                    addr,
+                ))
+            })
+            .collect();
+
+        candidates.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.cmp(&left.1))
+                .then_with(|| right.2.cmp(&left.2))
+                .then_with(|| left.3.cmp(right.3))
+        });
+
+        let mut out = Vec::new();
+        for (_, _, _, _, addr) in candidates {
+            if !out.iter().any(|existing: &String| existing == addr) {
+                out.push(addr.to_owned());
+                if out.len() >= MAX_PEER_HINTS {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolves ordered intra-cluster peer artifact server URLs (`peer_hints`)
+    /// for a dispatched `Start` or `Restore` command targeting `target_node_id`.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn resolve_peer_hints_for_dispatch(
+        &self,
+        target_node_id: &str,
+        dispatch: &NodeDispatch,
+        profiles: Option<&ProfileCatalog>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let push_unique = |list: &mut Vec<String>, addr: String| {
+            if list.len() < MAX_PEER_HINTS && !list.iter().any(|existing| existing == &addr) {
+                list.push(addr);
+            }
+        };
+
+        let target_pool = self
+            .nodes
+            .iter()
+            .find(|node| node.id == target_node_id)
+            .map_or_else(
+                || normalize_pool_id(&dispatch.request.spec.policy.pool),
+                PersistedNode::pool_id,
+            );
+
+        let mut desired_keys = Vec::new();
+        let mut push_key = |key: String| {
+            if !desired_keys.contains(&key) {
+                desired_keys.push(key);
+            }
+        };
+
+        match &dispatch.request.command.kind {
+            NodeCommandKind::Restore { checkpoint } => {
+                for addr in self.healthy_peer_addrs_for_checkpoint(
+                    &checkpoint.source_sandbox,
+                    &checkpoint.checkpoint_id,
+                    target_pool,
+                    Some(target_node_id),
+                    now_unix_ms,
+                    max_heartbeat_age_ms,
+                ) {
+                    push_unique(&mut out, addr);
+                }
+                push_key(format_checkpoint_affinity_key(
+                    &checkpoint.source_sandbox,
+                    &checkpoint.checkpoint_id,
+                ));
+            }
+            NodeCommandKind::Start => {}
+            NodeCommandKind::Pause
+            | NodeCommandKind::Resume
+            | NodeCommandKind::Snapshot { .. }
+            | NodeCommandKind::Destroy => return Vec::new(),
+        }
+
+        if let Some(sandbox) = self.sandboxes.iter().find(|sb| {
+            sb.tenant == dispatch.tenant && sb.sandbox == dispatch.request.command.sandbox
+        }) {
+            for key in sandbox_preferred_artifacts(sandbox, None, profiles) {
+                push_key(key);
+            }
+        } else {
+            if let Some(golden) = &dispatch.request.spec.policy.template_snapshot {
+                push_key(format_checkpoint_affinity_key(
+                    &golden.source_sandbox,
+                    &golden.checkpoint_id,
+                ));
+            }
+            if let Some(cas_key) = format_cas_affinity_key(&dispatch.request.spec.image_ref) {
+                push_key(cas_key);
+            }
+            for mount in &dispatch.request.spec.policy.mounts {
+                if mount.kind == MountKind::Volume
+                    && let Some(digest) = mount.volume_digest.as_deref()
+                    && let Some(cas_key) = format_cas_affinity_key(digest)
+                {
+                    push_key(cas_key);
+                }
+            }
+        }
+
+        if desired_keys.is_empty() || out.len() >= MAX_PEER_HINTS {
+            return out;
+        }
+
+        let mut ranked: Vec<(usize, bool, u64, &str, &str)> = self
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                if node.id == target_node_id || node.pool_id() != target_pool {
+                    return None;
+                }
+                if matches!(
+                    node.lifecycle_state,
+                    NodeLifecycleState::Drained | NodeLifecycleState::Retired
+                ) {
+                    return None;
+                }
+                if max_heartbeat_age_ms > 0
+                    && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                        > max_heartbeat_age_ms
+                {
+                    return None;
+                }
+                let addr = node.peer_advertise_addr.as_deref()?;
+                let matches = desired_keys
+                    .iter()
+                    .filter(|key| node.cached_artifacts.iter().any(|cached| cached == *key))
+                    .count();
+                if matches == 0 {
+                    return None;
+                }
+                Some((
+                    matches,
+                    !node.preempting && node.lifecycle_state == NodeLifecycleState::Active,
+                    node.capacity_memory_mib,
+                    node.id.as_str(),
+                    addr,
+                ))
+            })
+            .collect();
+
+        ranked.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.cmp(&left.1))
+                .then_with(|| right.2.cmp(&left.2))
+                .then_with(|| left.3.cmp(right.3))
+        });
+
+        for (_, _, _, _, addr) in ranked {
+            push_unique(&mut out, addr.to_owned());
+        }
+        out
+    }
+
     /// Selects a node for restoring/forking `sandbox` while honoring
     /// [`CheckpointRemoteState::Uploading`] and [`CheckpointRemoteState::LocalOnly`]
-    /// hard affinity to `owner_node_id`:
+    /// affinity:
     /// - If the target checkpoint is `Uploading { owner_node_id }`, ONLY
     ///   `owner_node_id` is eligible until remote upload completes (avoiding a
     ///   guaranteed cross-node 404). Returns `Err(reason)` if `owner_node_id`
     ///   currently lacks capacity or is unschedulable.
-    /// - If the target checkpoint is `LocalOnly { owner_node_id }`, ONLY
-    ///   `owner_node_id` is eligible (hard node affinity; fails fast rather
-    ///   than spilling onto a cold node without the artifact).
+    /// - If the target checkpoint is `LocalOnly { owner_node_id }`, `owner_node_id`
+    ///   is preferred first; if unavailable or full, another compatible node in
+    ///   the same pool is eligible ONLY when at least one healthy same-pool peer
+    ///   advertises `peer_advertise_addr` for intra-cluster peer transfer.
+    ///   Otherwise hard node affinity fails fast.
     /// - If the target checkpoint is `Failed { reason }`, fails closed.
     /// - If `Durable` (or no checkpoint record), falls back to standard
     ///   soft-affinity placement across primary and fallback pools.
@@ -4831,9 +5110,9 @@ impl ControlState {
     /// # Errors
     ///
     /// Returns a descriptive reason string when placement must wait for remote
-    /// durability, when a local-only owner node is unavailable/full, or when
-    /// the checkpoint failed permanently.
-    #[allow(clippy::too_many_arguments)]
+    /// durability, when a local-only owner node is unavailable/full and no
+    /// peer-transfer source is reachable, or when the checkpoint failed permanently.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn select_node_for_sandbox_with_checkpoint_durability(
         &self,
         sandbox: &PersistedSandbox,
@@ -4887,13 +5166,52 @@ impl ControlState {
                             && node.available_cpu >= vcpu_count
                             && node.available_memory_mib >= memory_mib
                     });
-                    return match owner {
-                        Some(node) => Ok(Some(node)),
-                        None => Err(format!(
-                            "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be scheduled on another node (owner unavailable or lacks capacity)",
-                            cp_ref.source_sandbox, cp_ref.checkpoint_id
-                        )),
-                    };
+                    if let Some(node) = owner {
+                        return Ok(Some(node));
+                    }
+                    let cp_key = format_checkpoint_affinity_key(
+                        &cp_ref.source_sandbox,
+                        &cp_ref.checkpoint_id,
+                    );
+                    if !self
+                        .healthy_peer_addrs_for_checkpoint(
+                            &cp_ref.source_sandbox,
+                            &cp_ref.checkpoint_id,
+                            sandbox.pool_id(),
+                            None,
+                            now_unix_ms,
+                            max_heartbeat_age_ms,
+                        )
+                        .is_empty()
+                        && let Some(peer_target) = self
+                            .select_node_for_spec_with_affinity_in_pool_and_compat(
+                                vcpu_count,
+                                memory_mib,
+                                now_unix_ms,
+                                max_heartbeat_age_ms,
+                                strategy,
+                                Some(sandbox.pool_id()),
+                                preferred_artifacts,
+                                required_compat,
+                            )
+                        && (peer_target.cached_artifacts.iter().any(|k| k == &cp_key)
+                            || !self
+                                .healthy_peer_addrs_for_checkpoint(
+                                    &cp_ref.source_sandbox,
+                                    &cp_ref.checkpoint_id,
+                                    sandbox.pool_id(),
+                                    Some(peer_target.id.as_str()),
+                                    now_unix_ms,
+                                    max_heartbeat_age_ms,
+                                )
+                                .is_empty())
+                    {
+                        return Ok(Some(peer_target));
+                    }
+                    return Err(format!(
+                        "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be scheduled on another node (owner unavailable or lacks capacity)",
+                        cp_ref.source_sandbox, cp_ref.checkpoint_id
+                    ));
                 }
                 CheckpointRemoteState::Durable => {}
             }
@@ -6930,6 +7248,7 @@ impl<S: ControlStore> ControlPlane<S> {
         }
         let pool = normalize_pool_id(&metrics.pool).to_owned();
         let cached_artifacts = normalize_cached_artifacts(metrics.cached_artifacts);
+        let peer_advertise_addr = normalize_peer_advertise_addr(metrics.peer_advertise_addr);
         self.mutate(|state| {
             if let Some(existing) = state.nodes.iter_mut().find(|entry| entry.id == node.0) {
                 existing.last_heartbeat_unix_ms = now_unix_ms;
@@ -6945,6 +7264,9 @@ impl<S: ControlStore> ControlPlane<S> {
                     .active_ingress_sandboxes
                     .clone_from(&metrics.active_ingress_sandboxes);
                 existing.cached_artifacts.clone_from(&cached_artifacts);
+                if let Some(addr) = &peer_advertise_addr {
+                    existing.peer_advertise_addr = Some(addr.clone());
+                }
                 if !metrics.release_id.is_empty() {
                     existing.release_id.clone_from(&metrics.release_id);
                 }
@@ -6971,6 +7293,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     pool: pool.clone(),
                     active_ingress_sandboxes: metrics.active_ingress_sandboxes.clone(),
                     cached_artifacts: cached_artifacts.clone(),
+                    peer_advertise_addr: peer_advertise_addr.clone(),
                     release_id: metrics.release_id.clone(),
                     agent_version: metrics.agent_version.clone(),
                     supported_compat_classes: metrics.supported_compat_classes.clone(),
@@ -7032,6 +7355,7 @@ impl<S: ControlStore> ControlPlane<S> {
                             &sandbox.spec.to_spec()?,
                             sandbox.policy,
                         ),
+                        peer_hints: Vec::new(),
                     },
                 })
             })
@@ -11698,6 +12022,7 @@ mod tests {
                 kind: NodeCommandKind::Start,
             },
             spec: NodeSpec::from_spec(&spec()),
+            peer_hints: Vec::new(),
         };
         let message = NodeWireMessage::Apply(request);
         let mut bytes = Vec::new();

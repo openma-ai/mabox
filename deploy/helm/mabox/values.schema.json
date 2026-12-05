@@ -123,6 +123,16 @@
             "hostPath": {"type": "string", "minLength": 1},
             "timeoutMs": {"type": "integer", "minimum": 1}
           }
+        },
+        "peerTransfer": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+            "advertiseAddr": {"type": "string"},
+            "maxConcurrency": {"type": "integer", "minimum": 1},
+            "maxBandwidthMibPerSec": {"type": "integer", "minimum": 0}
+          }
         }
       }
     },

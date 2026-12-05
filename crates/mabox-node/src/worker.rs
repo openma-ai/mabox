@@ -92,6 +92,7 @@ pub struct WorkerPollRequest {
     pub active_ingress_sandboxes: Vec<String>,
     pub recent_activity_sandboxes: Vec<String>,
     pub cached_artifacts: Vec<String>,
+    pub peer_advertise_addr: Option<String>,
     pub now_unix_ms: u64,
     pub restarted: bool,
     pub wait_ms: Option<u64>,
@@ -336,6 +337,12 @@ pub struct ShardedWorkerConfig {
     /// pools), shutdown skips emergency checkpointing and destroys sandboxes
     /// immediately without uploading to remote storage.
     pub checkpoint_on_shutdown: bool,
+    /// Reachable intra-cluster HTTP/HTTPS base URL (`http(s)://host:port`) of this
+    /// worker's read-only Peer CAS server, advertised on heartbeats.
+    pub peer_advertise_addr: Option<String>,
+    /// Shared per-artifact peer hint directory fed by control-plane `peer_hints`
+    /// on dispatched `Start` and `Restore` commands.
+    pub peer_hints: Option<mabox_storage::PeerHintDirectory>,
     /// Optional lock-free Prometheus metrics collector shared with the node `/metrics` endpoint.
     pub metrics: Option<Arc<NodeMetrics>>,
 }
@@ -390,6 +397,7 @@ struct WorkerShared<T> {
     ingress_registry: Option<Arc<WorkerIngressRegistry>>,
     on_edge_tunnel_addrs: Option<Arc<dyn Fn(Vec<String>) + Send + Sync>>,
     active_fences: Arc<StdMutex<HashMap<String, ActiveSandboxFence>>>,
+    peer_hints: Option<mabox_storage::PeerHintDirectory>,
     metrics: Option<Arc<NodeMetrics>>,
 }
 
@@ -416,6 +424,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
             ingress_registry: self.ingress_registry.clone(),
             on_edge_tunnel_addrs: self.on_edge_tunnel_addrs.clone(),
             active_fences: Arc::clone(&self.active_fences),
+            peer_hints: self.peer_hints.clone(),
             metrics: self.metrics.clone(),
         }
     }
@@ -631,6 +640,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             }
             initial
         })),
+        peer_hints: config.peer_hints.clone(),
         metrics: config.metrics.clone(),
     };
 
@@ -932,6 +942,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             active_ingress_sandboxes,
             recent_activity_sandboxes,
             cached_artifacts: cached_artifacts.clone(),
+            peer_advertise_addr: config.peer_advertise_addr.clone(),
             now_unix_ms: unix_now_ms(),
             restarted,
             wait_ms,
@@ -2433,6 +2444,64 @@ fn validate_apply_spec(
     ))
 }
 
+fn register_dispatch_peer_hints(
+    hints: &mabox_storage::PeerHintDirectory,
+    request: &NodeApplyRequest,
+    profiles: &ProfileCatalog,
+) {
+    if request.peer_hints.is_empty() {
+        return;
+    }
+    if let NodeCommandKind::Restore { checkpoint } = &request.command.kind {
+        hints.register_checkpoint_peers(
+            &checkpoint.source_sandbox,
+            &checkpoint.checkpoint_id,
+            &request.peer_hints,
+        );
+    }
+    if let Some(golden) = &request.spec.policy.template_snapshot {
+        hints.register_checkpoint_peers(
+            &golden.source_sandbox,
+            &golden.checkpoint_id,
+            &request.peer_hints,
+        );
+    } else if let Some(profile_name) = request.spec.policy.profile.as_deref() {
+        if let Some(golden) = profiles
+            .get(profile_name)
+            .and_then(|profile| profile.golden_snapshot.as_ref())
+        {
+            hints.register_checkpoint_peers(
+                &golden.source_sandbox,
+                &golden.checkpoint_id,
+                &request.peer_hints,
+            );
+        }
+    } else if request.spec.policy.template.is_none()
+        && let Some(default_profile) = profiles.get("default")
+        && let Some(golden) = &default_profile.golden_snapshot
+        && request.spec.vcpu_count == default_profile.default_vcpu_count
+        && request.spec.memory_mib == default_profile.default_memory_mib
+    {
+        hints.register_checkpoint_peers(
+            &golden.source_sandbox,
+            &golden.checkpoint_id,
+            &request.peer_hints,
+        );
+    }
+    if let Some(Ok(digest)) = mabox_storage::parse_cas_ref(&request.spec.image_ref) {
+        hints.register_blob_peers(&digest, &request.peer_hints);
+    }
+    for mount in &request.spec.policy.mounts {
+        if mount.kind == mabox_control::MountKind::Volume
+            && let Some(raw_digest) = mount.volume_digest.as_deref()
+            && let Ok(digest) = mabox_storage::parse_cas_ref(raw_digest)
+                .unwrap_or_else(|| mabox_storage::Digest::parse(raw_digest))
+        {
+            hints.register_blob_peers(&digest, &request.peer_hints);
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn execute_command_dispatch<T: ControlTransport>(
     ctx: WorkerShared<T>,
@@ -2440,6 +2509,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
     op_id: String,
 ) {
     let command = dispatch.request.command.clone();
+    if let Some(hints) = &ctx.peer_hints {
+        register_dispatch_peer_hints(hints, &dispatch.request, &ctx.profiles);
+    }
     let tenant = dispatch.tenant.clone();
     let sandbox_name = command.sandbox.clone();
     if let Ok(mut map) = ctx.sandbox_tenants.lock() {
@@ -3355,6 +3427,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
         };
 
@@ -3392,6 +3466,7 @@ mod tests {
                         renewal_window_ms: 30_000,
                         policy: SandboxPolicy::default(),
                     },
+                    peer_hints: Vec::new(),
                 },
             });
         }
@@ -3527,6 +3602,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
         };
 
@@ -3651,6 +3728,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
         };
 
@@ -3758,6 +3837,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
         };
 
@@ -3892,6 +3973,8 @@ mod tests {
             handover_flag: Some(Arc::clone(&handover_flag)),
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
         };
 
@@ -3929,6 +4012,7 @@ mod tests {
                         renewal_window_ms: 30_000,
                         policy: SandboxPolicy::default(),
                     },
+                    peer_hints: Vec::new(),
                 },
             });
         }
@@ -4129,6 +4213,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
         };
 
@@ -4173,6 +4259,7 @@ mod tests {
                         renewal_window_ms: 30_000,
                         policy: SandboxPolicy::default(),
                     },
+                    peer_hints: Vec::new(),
                 },
             });
         }
@@ -4335,6 +4422,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: true,
             checkpoint_on_shutdown: true,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
         };
 
@@ -4374,6 +4463,7 @@ mod tests {
                             renewal_window_ms: 30_000,
                             policy: SandboxPolicy::default(),
                         },
+                        peer_hints: Vec::new(),
                     },
                 });
             }
@@ -4538,6 +4628,7 @@ mod tests {
                                 ..SandboxPolicy::default()
                             },
                         },
+                        peer_hints: Vec::new(),
                     },
                 }
             };
@@ -4603,6 +4694,8 @@ mod tests {
                 handover_flag: None,
                 preserve_on_shutdown: false,
                 checkpoint_on_shutdown: false,
+                peer_advertise_addr: None,
+                peer_hints: None,
                 metrics: None,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4707,6 +4800,8 @@ mod tests {
                 handover_flag: None,
                 preserve_on_shutdown: false,
                 checkpoint_on_shutdown: true,
+                peer_advertise_addr: None,
+                peer_hints: None,
                 metrics: None,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4776,6 +4871,7 @@ mod tests {
                         renewal_window_ms: 5_000,
                         policy: rl_policy.clone(),
                     },
+                    peer_hints: Vec::new(),
                 },
             });
             pending.commands.push(NodeDispatch {
@@ -4798,6 +4894,7 @@ mod tests {
                         renewal_window_ms: 5_000,
                         policy: rl_policy.clone(),
                     },
+                    peer_hints: Vec::new(),
                 },
             });
         }
@@ -4848,6 +4945,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4900,6 +4999,7 @@ mod tests {
                         renewal_window_ms: 5_000,
                         policy: rl_policy,
                     },
+                    peer_hints: Vec::new(),
                 },
             });
         transport.notify.notify_waiters();
@@ -4943,5 +5043,121 @@ mod tests {
                 .is_empty(),
             "rl/ephemeral sandbox must skip emergency shutdown checkpointing"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn worker_advertises_peer_addr_and_registers_dispatch_peer_hints() {
+        let transport = MockTransport::default();
+        let digest = mabox_storage::Digest::parse("b".repeat(64)).expect("digest");
+        let peer_hints = mabox_storage::PeerHintDirectory::default();
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.commands.push(NodeDispatch {
+                tenant: "t-peer".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-peer-start".to_owned(),
+                        sandbox: "sb-peer-1".to_owned(),
+                        generation: 1,
+                        fence_token: 1,
+                        kind: NodeCommandKind::Start,
+                    },
+                    spec: NodeSpec {
+                        image_ref: format!("cas://{}", digest.as_str()),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        disk_size_mib: None,
+                        hard_ttl_ms: None,
+                        lease_ttl_ms: None,
+                        renewal_window_ms: 5_000,
+                        policy: SandboxPolicy::default(),
+                    },
+                    peer_hints: vec!["http://10.0.0.9:9201".to_owned()],
+                },
+            });
+        }
+        let shards: Arc<Vec<NodeShard>> = Arc::new(vec![Arc::new(AsyncMutex::new(
+            LoopbackNode::new(NodeAgent::new(ManagedRuntime::InMemory(Box::new(
+                InMemoryRuntime::new(InMemoryRuntimeConfig::default()),
+            )))),
+        ))]);
+        let config = ShardedWorkerConfig {
+            node_id: "node-peer-1".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(4),
+            explicit_memory_mib: Some(4096),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 4,
+            drain_concurrency: 2,
+            long_poll_ms: None,
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::from_secs(1),
+            idle_poll_initial: Duration::from_millis(10),
+            idle_poll_max: Duration::from_millis(50),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-peer-hints",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: "rel-1".to_owned(),
+            agent_version: "0.1.0".to_owned(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: false,
+            peer_advertise_addr: Some("http://10.0.0.5:9201".to_owned()),
+            peer_hints: Some(peer_hints.clone()),
+            metrics: None,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker ready");
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !transport.events.lock().expect("events").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("start event observed");
+
+        let polls = transport.polls.lock().expect("polls").clone();
+        assert!(
+            polls
+                .iter()
+                .any(|p| p.peer_advertise_addr.as_deref() == Some("http://10.0.0.5:9201")),
+            "worker poll must advertise peer_advertise_addr"
+        );
+        assert_eq!(
+            peer_hints.peers_for_blob(&digest),
+            vec!["http://10.0.0.9:9201".to_owned()],
+            "dispatch peer_hints must be registered into PeerHintDirectory before runtime execution"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
     }
 }

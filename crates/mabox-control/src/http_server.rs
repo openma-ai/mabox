@@ -650,6 +650,8 @@ enum CommandRequest {
         recent_activity_sandboxes: Vec<String>,
         #[serde(default)]
         cached_artifacts: Vec<String>,
+        #[serde(default)]
+        peer_advertise_addr: Option<String>,
     },
     Assign {
         #[serde(default)]
@@ -969,6 +971,8 @@ struct NodePollRequest {
     #[serde(default)]
     cached_artifacts: Vec<String>,
     #[serde(default)]
+    peer_advertise_addr: Option<String>,
+    #[serde(default)]
     release_id: String,
     #[serde(default)]
     agent_version: String,
@@ -1000,6 +1004,9 @@ impl NodePollRequest {
             active_ingress_sandboxes: self.active_ingress_sandboxes.clone(),
             recent_activity_sandboxes: self.recent_activity_sandboxes.clone(),
             cached_artifacts: crate::normalize_cached_artifacts(self.cached_artifacts.clone()),
+            peer_advertise_addr: crate::normalize_peer_advertise_addr(
+                self.peer_advertise_addr.clone(),
+            ),
             release_id: self.release_id.clone(),
             agent_version: self.agent_version.clone(),
             supported_compat_classes: self.supported_compat_classes.clone(),
@@ -2405,6 +2412,7 @@ pub struct TypedNodePoll {
     pub active_ingress_sandboxes: Vec<String>,
     pub recent_activity_sandboxes: Vec<String>,
     pub cached_artifacts: Vec<String>,
+    pub peer_advertise_addr: Option<String>,
     pub release_id: String,
     pub agent_version: String,
     pub supported_compat_classes: Vec<String>,
@@ -2721,6 +2729,7 @@ impl ControlServer {
             active_ingress_sandboxes: req.active_ingress_sandboxes,
             recent_activity_sandboxes: req.recent_activity_sandboxes,
             cached_artifacts: req.cached_artifacts,
+            peer_advertise_addr: req.peer_advertise_addr,
             release_id: req.release_id,
             agent_version: req.agent_version,
             supported_compat_classes: req.supported_compat_classes,
@@ -8969,6 +8978,7 @@ async fn command_repository_async(
             active_ingress_sandboxes,
             recent_activity_sandboxes,
             cached_artifacts,
+            peer_advertise_addr,
         } => {
             let has_artifacts = !cached_artifacts.is_empty();
             repo.heartbeat_with_metrics(
@@ -8985,6 +8995,7 @@ async fn command_repository_async(
                     active_ingress_sandboxes,
                     recent_activity_sandboxes,
                     cached_artifacts: crate::normalize_cached_artifacts(cached_artifacts),
+                    peer_advertise_addr: crate::normalize_peer_advertise_addr(peer_advertise_addr),
                     ..NodeHeartbeatMetrics::default()
                 },
                 now_unix_ms,
@@ -9072,10 +9083,38 @@ async fn command_repository_async(
                             CheckpointRemoteState::LocalOnly { owner_node_id }
                                 if owner_node_id != explicit_node.as_str() =>
                             {
-                                return Err(ControlError::InvalidNodeState(format!(
-                                    "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be assigned on {}",
-                                    cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
-                                )));
+                                let (now_ms, max_age_ms) = if state
+                                    .nodes
+                                    .iter()
+                                    .any(|n| n.last_heartbeat_unix_ms >= 1_000_000_000_000)
+                                {
+                                    (unix_now_ms(), 60_000)
+                                } else {
+                                    (0, 0)
+                                };
+                                let cp_key = crate::format_checkpoint_affinity_key(
+                                    &cp_ref.source_sandbox,
+                                    &cp_ref.checkpoint_id,
+                                );
+                                let same_pool = target_cap.pool == sb.pool_id();
+                                let peer_available = same_pool
+                                    && (target_cap.cached_artifacts.iter().any(|k| k == &cp_key)
+                                        || !state
+                                            .healthy_peer_addrs_for_checkpoint(
+                                                &cp_ref.source_sandbox,
+                                                &cp_ref.checkpoint_id,
+                                                sb.pool_id(),
+                                                Some(explicit_node.as_str()),
+                                                now_ms,
+                                                max_age_ms,
+                                            )
+                                            .is_empty());
+                                if !peer_available {
+                                    return Err(ControlError::InvalidNodeState(format!(
+                                        "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be assigned on {}",
+                                        cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
+                                    )));
+                                }
                             }
                             _ => {}
                         }
@@ -9211,10 +9250,38 @@ async fn command_repository_async(
                             CheckpointRemoteState::LocalOnly { owner_node_id }
                                 if owner_node_id != explicit_node.as_str() =>
                             {
-                                return Err(ControlError::InvalidNodeState(format!(
-                                    "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be restored on {}",
-                                    cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
-                                )));
+                                let (now_ms, max_age_ms) = if state
+                                    .nodes
+                                    .iter()
+                                    .any(|n| n.last_heartbeat_unix_ms >= 1_000_000_000_000)
+                                {
+                                    (unix_now_ms(), 60_000)
+                                } else {
+                                    (0, 0)
+                                };
+                                let cp_key = crate::format_checkpoint_affinity_key(
+                                    &cp_ref.source_sandbox,
+                                    &cp_ref.checkpoint_id,
+                                );
+                                let same_pool = target_cap.pool == sb.pool_id();
+                                let peer_available = same_pool
+                                    && (target_cap.cached_artifacts.iter().any(|k| k == &cp_key)
+                                        || !state
+                                            .healthy_peer_addrs_for_checkpoint(
+                                                &cp_ref.source_sandbox,
+                                                &cp_ref.checkpoint_id,
+                                                sb.pool_id(),
+                                                Some(explicit_node.as_str()),
+                                                now_ms,
+                                                max_age_ms,
+                                            )
+                                            .is_empty());
+                                if !peer_available {
+                                    return Err(ControlError::InvalidNodeState(format!(
+                                        "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be restored on {}",
+                                        cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
+                                    )));
+                                }
                             }
                             _ => {}
                         }
@@ -9530,6 +9597,7 @@ async fn record_builder_template_affinity_async(
         active_ingress_sandboxes: existing.active_ingress_sandboxes.clone(),
         recent_activity_sandboxes: Vec::new(),
         cached_artifacts: normalized,
+        peer_advertise_addr: existing.peer_advertise_addr.clone(),
         release_id: existing.release_id.clone(),
         agent_version: existing.agent_version.clone(),
         supported_compat_classes: existing.supported_compat_classes.clone(),
@@ -9681,6 +9749,43 @@ async fn maybe_auto_prewarm_for_joining_node_async(
 }
 
 #[allow(clippy::too_many_lines)]
+async fn attach_peer_hints_to_commands(
+    repo: &dyn ControlRepository,
+    config: &ServerConfig,
+    target_node_id: &str,
+    commands: &mut [crate::NodeDispatch],
+    now_unix_ms: u64,
+) {
+    let needs_hints = commands.iter().any(|dispatch| {
+        matches!(
+            dispatch.request.command.kind,
+            NodeCommandKind::Start | NodeCommandKind::Restore { .. }
+        )
+    });
+    if !needs_hints {
+        return;
+    }
+    let Ok(state) = repo.load_state().await else {
+        return;
+    };
+    let effective_now = if now_unix_ms > 0 {
+        now_unix_ms
+    } else {
+        unix_now_ms()
+    };
+    let max_age_ms = if effective_now > 0 { 60_000 } else { 0 };
+    for dispatch in commands.iter_mut() {
+        dispatch.request.peer_hints = state.resolve_peer_hints_for_dispatch(
+            target_node_id,
+            dispatch,
+            Some(&config.profiles),
+            effective_now,
+            max_age_ms,
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn poll_repository_async(
     repo: &dyn ControlRepository,
     config: &ServerConfig,
@@ -9802,7 +9907,9 @@ async fn poll_repository_async(
     };
     if wait_ms == 0 {
         let _ = runtime.take_db_work_dirty(node.as_str());
-        let (commands, execs) = repo.pending_dispatches(&node).await?;
+        let (mut commands, execs) = repo.pending_dispatches(&node).await?;
+        attach_peer_hints_to_commands(repo, config, node.as_str(), &mut commands, req.now_unix_ms)
+            .await;
         let template_builds = repo
             .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
             .await?;
@@ -9852,7 +9959,9 @@ async fn poll_repository_async(
     }
     if !skip_pre_sleep_db || runtime.has_db_work_dirty(node.as_str()) {
         let _ = runtime.take_db_work_dirty(node.as_str());
-        let (commands, execs) = repo.pending_dispatches(&node).await?;
+        let (mut commands, execs) = repo.pending_dispatches(&node).await?;
+        attach_peer_hints_to_commands(repo, config, node.as_str(), &mut commands, req.now_unix_ms)
+            .await;
         let template_builds = repo
             .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
             .await?;
@@ -9902,7 +10011,13 @@ async fn poll_repository_async(
         }
     }
     let _ = runtime.take_db_work_dirty(node.as_str());
-    let (commands, execs) = repo.pending_dispatches(&node).await?;
+    let (mut commands, execs) = repo.pending_dispatches(&node).await?;
+    let wake_now = if req.now_unix_ms >= 1_000_000_000_000 {
+        unix_now_ms()
+    } else {
+        req.now_unix_ms
+    };
+    attach_peer_hints_to_commands(repo, config, node.as_str(), &mut commands, wake_now).await;
     let template_builds = repo
         .claim_pending_template_builds(node.as_str(), &pool, 1, unix_now_ms())
         .await?;
@@ -15277,6 +15392,7 @@ mod tests {
                 active_ingress_sandboxes: Vec::new(),
                 recent_activity_sandboxes: Vec::new(),
                 cached_artifacts: Vec::new(),
+                peer_advertise_addr: None,
                 release_id: String::new(),
                 agent_version: String::new(),
                 supported_compat_classes: Vec::new(),
@@ -15466,6 +15582,7 @@ mod tests {
                         active_ingress_sandboxes: Vec::new(),
                         recent_activity_sandboxes: Vec::new(),
                         cached_artifacts: Vec::new(),
+                        peer_advertise_addr: None,
                         release_id: String::new(),
                         agent_version: String::new(),
                         supported_compat_classes: Vec::new(),
@@ -15530,6 +15647,7 @@ mod tests {
                         active_ingress_sandboxes: Vec::new(),
                         recent_activity_sandboxes: Vec::new(),
                         cached_artifacts: Vec::new(),
+                        peer_advertise_addr: None,
                         release_id: String::new(),
                         agent_version: String::new(),
                         supported_compat_classes: Vec::new(),
@@ -18387,5 +18505,333 @@ mod tests {
             "got: {}",
             String::from_utf8_lossy(&spill_resp.body)
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn peer_advertise_addr_peer_hints_and_local_only_cross_node_peer_scheduling() {
+        use crate::{ControlRepository, ControlStoreRepository};
+        use serde_json::Value;
+
+        let repo: Arc<dyn ControlRepository> = Arc::new(
+            ControlStoreRepository::spawn("memory", crate::MemoryStore::default()).expect("repo"),
+        );
+        let server = ControlServer::from_repository(repo).expect("server");
+        let now = crate::unix_now_ms();
+        let cas_digest = "a".repeat(64);
+        let cas_key = format!("cas:{cas_digest}");
+
+        // 1. Register 3 nodes: node-a & node-b in default pool, node-c in pool-b.
+        for (node_id, pool, peer_addr, cached) in [
+            (
+                "node-a",
+                "default",
+                "http://10.1.0.10:9201/",
+                vec![cas_key.clone(), "cp:sb-peer-origin/cp-peer-1".to_owned()],
+            ),
+            ("node-b", "default", "http://10.1.0.11:9201", Vec::new()),
+            (
+                "node-c",
+                "pool-b",
+                "http://10.2.0.12:9201",
+                vec![cas_key.clone()],
+            ),
+        ] {
+            let poll_body = serde_json::to_vec(&serde_json::json!({
+                "node_id": node_id,
+                "pool": pool,
+                "capacity_cpu": 8,
+                "capacity_memory_mib": 16384,
+                "now_unix_ms": now,
+                "cached_artifacts": cached,
+                "peer_advertise_addr": peer_addr,
+            }))
+            .expect("poll json");
+            let resp = server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_body)
+                .await;
+            assert_eq!(resp.status, 200);
+        }
+
+        // Verify normalized `peer_advertise_addr` persisted on nodes.
+        let state = server.repo.load_state().await.expect("load state");
+        let cap_a = state
+            .node_capacities()
+            .into_iter()
+            .find(|n| n.id == "node-a")
+            .expect("node-a");
+        assert_eq!(
+            cap_a.peer_advertise_addr.as_deref(),
+            Some("http://10.1.0.10:9201")
+        );
+
+        // 2. Launch sandbox on node-b using cas://<digest> -> /v1/node/poll attaches peer_hints = [node-a], NOT pool-b node-c.
+        let create_cas = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-peer",
+            "sandbox": "sb-cas-consumer",
+            "spec": {
+                "image_ref": format!("cas://{cas_digest}"),
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "hard_ttl_ms": 600_000,
+                "lease_ttl_ms": 300_000,
+                "renewal_window_ms": 30_000
+            },
+            "idempotency_key": "peer-cas-create",
+            "now_unix_ms": now + 1
+        }))
+        .expect("create cas");
+        let create_cas_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_cas)
+            .await;
+        assert_eq!(create_cas_resp.status, 200);
+        let create_cas_json: Value =
+            serde_json::from_slice(&create_cas_resp.body).expect("cas json");
+        let assign_cas = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-peer",
+            "sandbox": "sb-cas-consumer",
+            "node_id": "node-b",
+            "expected_revision": create_cas_json["sandbox"]["revision"],
+            "idempotency_key": "peer-cas-assign",
+        }))
+        .expect("assign cas");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &assign_cas)
+                .await
+                .status,
+            200
+        );
+
+        let poll_b = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-b",
+            "pool": "default",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 16384,
+            "now_unix_ms": now + 2,
+            "peer_advertise_addr": "http://10.1.0.11:9201",
+        }))
+        .expect("poll b");
+        let poll_b_resp = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_b)
+            .await;
+        assert_eq!(poll_b_resp.status, 200);
+        let poll_b_json: Value = serde_json::from_slice(&poll_b_resp.body).expect("poll b json");
+        let start_cmd = poll_b_json["commands"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .find(|c| c["request"]["command"]["sandbox"] == "sb-cas-consumer")
+            .expect("start cmd");
+        assert_eq!(
+            start_cmd["request"]["peer_hints"],
+            serde_json::json!(["http://10.1.0.10:9201"])
+        );
+
+        // 3. Create origin sandbox with `rl` (LocalOnly) profile on node-a, run & snapshot `cp-peer-1`.
+        let create_origin = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-peer",
+            "sandbox": "sb-peer-origin",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "hard_ttl_ms": 600_000,
+                "lease_ttl_ms": 300_000,
+                "renewal_window_ms": 30_000
+            },
+            "policy": { "profile": "rl" },
+            "idempotency_key": "peer-origin-create",
+            "now_unix_ms": now + 3
+        }))
+        .expect("create origin");
+        let origin_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &create_origin)
+                .await
+                .body,
+        )
+        .expect("origin json");
+        let assign_origin = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-peer",
+            "sandbox": "sb-peer-origin",
+            "node_id": "node-a",
+            "expected_revision": origin_json["sandbox"]["revision"],
+            "idempotency_key": "peer-origin-assign",
+        }))
+        .expect("assign origin");
+        let assign_origin_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &assign_origin)
+                .await
+                .body,
+        )
+        .expect("assign origin json");
+        let ev_run = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-peer",
+            "sandbox": "sb-peer-origin",
+            "event": {
+                "operation_id": assign_origin_json["operation_id"],
+                "sandbox": "sb-peer-origin",
+                "generation": assign_origin_json["generation"],
+                "fence_token": assign_origin_json["fence_token"],
+                "observed": "Running",
+                "checkpoint": null,
+                "error": null
+            }
+        }))
+        .expect("run ev");
+        let run_resp = server
+            .dispatch_async("POST", "/v1/event", None, &ev_run)
+            .await;
+        assert_eq!(run_resp.status, 200);
+        let run_json: Value = serde_json::from_slice(&run_resp.body).expect("run json");
+        let snap_req = serde_json::to_vec(&serde_json::json!({
+            "op": "snapshot",
+            "tenant": "t-peer",
+            "sandbox": "sb-peer-origin",
+            "checkpoint_id": "cp-peer-1",
+            "expected_revision": run_json["revision"],
+            "idempotency_key": "peer-origin-snap",
+        }))
+        .expect("snap req");
+        let snap_resp = server
+            .dispatch_async("POST", "/v1/command", None, &snap_req)
+            .await;
+        assert_eq!(snap_resp.status, 200);
+        let snap_json: Value = serde_json::from_slice(&snap_resp.body).expect("snap json");
+        let ev_snap = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-peer",
+            "sandbox": "sb-peer-origin",
+            "event": {
+                "operation_id": snap_json["operation_id"],
+                "sandbox": "sb-peer-origin",
+                "generation": snap_json["command"]["generation"],
+                "fence_token": snap_json["command"]["fence_token"],
+                "observed": "Paused",
+                "checkpoint": {
+                    "source_sandbox": "sb-peer-origin",
+                    "checkpoint_id": "cp-peer-1"
+                },
+                "error": null
+            },
+            "checkpoint_remote_state": {
+                "state": "local_only",
+                "owner_node_id": "node-a"
+            }
+        }))
+        .expect("ev snap");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &ev_snap)
+                .await
+                .status,
+            200
+        );
+
+        // 4. Mark node-a soft-cordoned (capacity 0) while STILL healthy & advertising peer_advertise_addr.
+        let hb_a_full = serde_json::to_vec(&serde_json::json!({
+            "op": "heartbeat",
+            "node_id": "node-a",
+            "pool": "default",
+            "capacity_cpu": 0,
+            "capacity_memory_mib": 0,
+            "now_unix_ms": now + 10,
+            "cached_artifacts": [cas_key, "cp:sb-peer-origin/cp-peer-1"],
+            "peer_advertise_addr": "http://10.1.0.10:9201",
+        }))
+        .expect("hb a full");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &hb_a_full)
+                .await
+                .status,
+            200
+        );
+
+        // 5. Fork LocalOnly checkpoint with node_id="auto": scheduler places onto same-pool node-b
+        // and node-b's poll attaches peer_hints = ["http://10.1.0.10:9201"]!
+        let fork_req = serde_json::to_vec(&serde_json::json!({
+            "op": "fork",
+            "source_tenant": "t-peer",
+            "source_sandbox": "sb-peer-origin",
+            "child_sandbox": "sb-peer-fork-1",
+            "checkpoint_id": "cp-peer-1",
+            "idempotency_key": "peer-fork-1",
+            "now_unix_ms": now + 11
+        }))
+        .expect("fork req");
+        let fork_resp = server
+            .dispatch_async("POST", "/v1/command", None, &fork_req)
+            .await;
+        assert_eq!(fork_resp.status, 200);
+        let fork_json: Value = serde_json::from_slice(&fork_resp.body).expect("fork json");
+        let assign_fork = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-peer",
+            "sandbox": "sb-peer-fork-1",
+            "node_id": "auto",
+            "expected_revision": fork_json["sandbox"]["revision"],
+            "idempotency_key": "peer-fork-1-assign",
+        }))
+        .expect("assign fork");
+        let assign_fork_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign_fork)
+            .await;
+        assert_eq!(
+            assign_fork_resp.status,
+            200,
+            "LocalOnly fork must schedule onto same-pool peer node-b when owner advertises peer_advertise_addr; got: {}",
+            String::from_utf8_lossy(&assign_fork_resp.body)
+        );
+        let fork_poll_resp = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_b)
+            .await;
+        let fork_poll_json: Value = serde_json::from_slice(&fork_poll_resp.body).expect("poll b2");
+        let restore_cmd = fork_poll_json["commands"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .find(|c| c["request"]["command"]["sandbox"] == "sb-peer-fork-1")
+            .expect("restore cmd on node-b");
+        assert_eq!(
+            restore_cmd["request"]["peer_hints"],
+            serde_json::json!(["http://10.1.0.10:9201"])
+        );
+
+        // 6. Explicit cross-pool assign onto node-c (`pool-b`) MUST still be rejected with 400!
+        let fork_cross = serde_json::to_vec(&serde_json::json!({
+            "op": "fork",
+            "source_tenant": "t-peer",
+            "source_sandbox": "sb-peer-origin",
+            "child_sandbox": "sb-peer-fork-cross",
+            "checkpoint_id": "cp-peer-1",
+            "idempotency_key": "peer-fork-cross",
+            "now_unix_ms": now + 12
+        }))
+        .expect("fork cross");
+        let fork_cross_resp = server
+            .dispatch_async("POST", "/v1/command", None, &fork_cross)
+            .await;
+        assert_eq!(fork_cross_resp.status, 200);
+        let fork_cross_json: Value =
+            serde_json::from_slice(&fork_cross_resp.body).expect("fork cross json");
+        let assign_cross = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-peer",
+            "sandbox": "sb-peer-fork-cross",
+            "node_id": "node-c",
+            "expected_revision": fork_cross_json["sandbox"]["revision"],
+            "idempotency_key": "peer-fork-cross-assign",
+        }))
+        .expect("assign cross");
+        let cross_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign_cross)
+            .await;
+        assert_eq!(cross_resp.status, 400);
     }
 }

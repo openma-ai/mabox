@@ -1,0 +1,1365 @@
+//! Intra-cluster peer artifact transfer client (`Local NVMe -> Peer -> Remote`).
+//!
+//! [`PeerFallbackBackend`] implements [`ArtifactBackend`] by attempting read-only
+//! HTTP/HTTPS peer fetches (`GET /v1/peer/blobs/{digest}` with `Range` support and
+//! `GET /v1/peer/manifests/{sandbox_id}/{checkpoint_id}`) from same-pool worker
+//! peers advertised by the control plane before falling back to an optional
+//! remote [`ArtifactBackend`] (OSS/S3/GCS or shared POSIX).
+//!
+//! Security & integrity invariants:
+//! - Every full blob fetched from a peer is streamed to a temporary sibling file
+//!   and SHA-256 verified against the requested [`Digest`] before entering local CAS.
+//! - Every byte-range fetch (`fetch_blob_range_verified`) runs the caller's
+//!   integrity validator (e.g., per-chunk SHA-256 verification in `LazyChunkedMemory`)
+//!   and automatically fails over to the next peer or remote backend on corruption,
+//!   HTTP `429 Too Many Requests`, timeouts, or transport errors.
+//! - Concurrent cold fetches for the same blob digest on one worker coalesce into
+//!   a single network download via an in-flight table.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::Duration;
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+
+use crate::{
+    ArtifactBackend, BlobRef, BlobUpload, CheckpointManifest, Digest, StorageError, blob_key,
+    file_blob_ref, manifest_digests, temp_sibling, validate_component, validate_manifest,
+};
+
+const DEFAULT_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_PEER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_HINT_ENTRIES: usize = 2048;
+const MAX_PEER_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
+const MAX_PEER_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Configuration for [`PeerFallbackBackend`] outbound HTTP/HTTPS peer reads.
+#[derive(Clone, Debug)]
+pub struct PeerClientConfig {
+    /// Optional Bearer token sent in `Authorization: Bearer <token>` on peer requests.
+    pub auth_token: Option<String>,
+    /// Optional `rustls` client configuration for `https://` / mTLS peer endpoints.
+    pub tls_client_config: Option<Arc<ClientConfig>>,
+    /// TCP connect timeout per peer attempt.
+    pub connect_timeout: Duration,
+    /// Socket read/write timeout per peer attempt.
+    pub read_timeout: Duration,
+    /// Maximum number of artifact-specific hint entries retained in [`PeerHintDirectory`].
+    pub max_hint_entries: usize,
+}
+
+impl Default for PeerClientConfig {
+    fn default() -> Self {
+        Self {
+            auth_token: None,
+            tls_client_config: None,
+            connect_timeout: DEFAULT_PEER_CONNECT_TIMEOUT,
+            read_timeout: DEFAULT_PEER_READ_TIMEOUT,
+            max_hint_entries: DEFAULT_MAX_HINT_ENTRIES,
+        }
+    }
+}
+
+/// Validates and normalizes a peer base URL (`http://host:port` or `https://host:port`).
+///
+/// Rejects embedded credentials (`@`), query strings, fragments, non-root paths,
+/// and control/whitespace characters so untrusted strings can never hijack URL
+/// routing or inject HTTP headers.
+#[must_use]
+pub fn normalize_peer_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("http://", rest)
+    } else {
+        let rest = trimmed.strip_prefix("https://")?;
+        ("https://", rest)
+    };
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(format!("{scheme}{rest}"))
+}
+
+#[derive(Debug, Default)]
+struct PeerHintState {
+    default_peers: Vec<String>,
+    artifact_peers: HashMap<String, Vec<String>>,
+    artifact_order: VecDeque<String>,
+}
+
+/// Thread-safe, bounded directory mapping artifact keys (`cas:<sha256>`,
+/// `cp:<sandbox>/<id>`) to candidate same-pool peer base URLs.
+#[derive(Clone, Debug)]
+pub struct PeerHintDirectory {
+    state: Arc<RwLock<PeerHintState>>,
+    max_entries: usize,
+}
+
+impl Default for PeerHintDirectory {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_HINT_ENTRIES)
+    }
+}
+
+impl PeerHintDirectory {
+    /// Creates an empty peer hint directory with bounded artifact entry count.
+    #[must_use]
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(PeerHintState::default())),
+            max_entries: max_entries.max(16),
+        }
+    }
+
+    /// Replaces the fallback list of default same-pool peer base URLs.
+    pub fn set_default_peers(&self, peers: &[String]) {
+        let normalized = dedup_normalized_peers(peers);
+        if let Ok(mut guard) = self.state.write() {
+            guard.default_peers = normalized;
+        }
+    }
+
+    /// Appends one default same-pool peer base URL if valid and not already present.
+    pub fn add_default_peer(&self, peer: &str) {
+        let Some(norm) = normalize_peer_url(peer) else {
+            return;
+        };
+        if let Ok(mut guard) = self.state.write()
+            && !guard.default_peers.iter().any(|existing| existing == &norm)
+        {
+            guard.default_peers.push(norm);
+        }
+    }
+
+    /// Records candidate peers for an arbitrary affinity key (`cas:<hex>` or `cp:<sb>/<id>`).
+    pub fn register_artifact_peers(&self, artifact_key: &str, peers: &[String]) {
+        let key = artifact_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        let normalized = dedup_normalized_peers(peers);
+        if normalized.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.state.write() else {
+            return;
+        };
+        if let Some(existing) = guard.artifact_peers.get_mut(key) {
+            // Put freshest hints at the front while keeping prior distinct peers as backups.
+            let mut merged = normalized;
+            for old in existing.iter() {
+                if !merged.iter().any(|p| p == old) {
+                    merged.push(old.clone());
+                }
+            }
+            merged.truncate(8);
+            *existing = merged;
+            return;
+        }
+        while guard.artifact_peers.len() >= self.max_entries {
+            if let Some(evicted) = guard.artifact_order.pop_front() {
+                guard.artifact_peers.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        guard.artifact_peers.insert(key.to_owned(), normalized);
+        guard.artifact_order.push_back(key.to_owned());
+    }
+
+    /// Records candidate peers holding CAS blob `digest`.
+    pub fn register_blob_peers(&self, digest: &Digest, peers: &[String]) {
+        self.register_artifact_peers(&format!("cas:{}", digest.as_str()), peers);
+    }
+
+    /// Records candidate peers holding checkpoint `(sandbox_id, checkpoint_id)`.
+    pub fn register_checkpoint_peers(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        peers: &[String],
+    ) {
+        self.register_artifact_peers(&format!("cp:{sandbox_id}/{checkpoint_id}"), peers);
+    }
+
+    /// Associates `peer_url` with every CAS blob digest referenced by `manifest`
+    /// so subsequent blob and lazy UFFD range fetches target the serving peer first.
+    pub fn record_manifest_blob_peers(&self, manifest: &CheckpointManifest, peer_url: &str) {
+        let Some(norm) = normalize_peer_url(peer_url) else {
+            return;
+        };
+        let peer_slice = [norm];
+        self.register_checkpoint_peers(&manifest.sandbox_id, &manifest.checkpoint_id, &peer_slice);
+        for digest in manifest_digests(manifest) {
+            self.register_blob_peers(&digest, &peer_slice);
+        }
+    }
+
+    /// Returns ordered, deduplicated peer URLs for fetching CAS blob `digest`.
+    #[must_use]
+    pub fn peers_for_blob(&self, digest: &Digest) -> Vec<String> {
+        self.peers_for_key(&format!("cas:{}", digest.as_str()))
+    }
+
+    /// Returns ordered, deduplicated peer URLs for fetching checkpoint `(sandbox_id, checkpoint_id)`.
+    #[must_use]
+    pub fn peers_for_checkpoint(&self, sandbox_id: &str, checkpoint_id: &str) -> Vec<String> {
+        self.peers_for_key(&format!("cp:{sandbox_id}/{checkpoint_id}"))
+    }
+
+    fn peers_for_key(&self, key: &str) -> Vec<String> {
+        let Ok(guard) = self.state.read() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(specific) = guard.artifact_peers.get(key) {
+            for peer in specific {
+                if !out.iter().any(|p| p == peer) {
+                    out.push(peer.clone());
+                }
+            }
+        }
+        for peer in &guard.default_peers {
+            if !out.iter().any(|p| p == peer) {
+                out.push(peer.clone());
+            }
+        }
+        out
+    }
+}
+
+fn dedup_normalized_peers(peers: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(peers.len());
+    for raw in peers {
+        if let Some(norm) = normalize_peer_url(raw)
+            && !out.iter().any(|existing| existing == &norm)
+        {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Lock-free telemetry snapshot for [`PeerFallbackBackend`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerTransferStatsSnapshot {
+    pub peer_blob_hits: u64,
+    pub peer_range_hits: u64,
+    pub peer_manifest_hits: u64,
+    pub peer_bytes_fetched: u64,
+    pub peer_error_failovers: u64,
+    pub peer_corrupt_failovers: u64,
+    pub peer_throttle_failovers: u64,
+    pub remote_fallback_hits: u64,
+    pub coalesced_blob_waits: u64,
+}
+
+#[derive(Debug, Default)]
+struct PeerTransferStats {
+    peer_blob_hits: AtomicU64,
+    peer_range_hits: AtomicU64,
+    peer_manifest_hits: AtomicU64,
+    peer_bytes_fetched: AtomicU64,
+    peer_error_failovers: AtomicU64,
+    peer_corrupt_failovers: AtomicU64,
+    peer_throttle_failovers: AtomicU64,
+    remote_fallback_hits: AtomicU64,
+    coalesced_blob_waits: AtomicU64,
+}
+
+impl PeerTransferStats {
+    fn snapshot(&self) -> PeerTransferStatsSnapshot {
+        PeerTransferStatsSnapshot {
+            peer_blob_hits: self.peer_blob_hits.load(Ordering::Relaxed),
+            peer_range_hits: self.peer_range_hits.load(Ordering::Relaxed),
+            peer_manifest_hits: self.peer_manifest_hits.load(Ordering::Relaxed),
+            peer_bytes_fetched: self.peer_bytes_fetched.load(Ordering::Relaxed),
+            peer_error_failovers: self.peer_error_failovers.load(Ordering::Relaxed),
+            peer_corrupt_failovers: self.peer_corrupt_failovers.load(Ordering::Relaxed),
+            peer_throttle_failovers: self.peer_throttle_failovers.load(Ordering::Relaxed),
+            remote_fallback_hits: self.remote_fallback_hits.load(Ordering::Relaxed),
+            coalesced_blob_waits: self.coalesced_blob_waits.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum InFlightBlobState {
+    Pending,
+    Ready { file: Arc<File>, blob: BlobRef },
+    Failed,
+}
+
+#[derive(Debug)]
+struct InFlightBlob {
+    state: Mutex<InFlightBlobState>,
+    cv: Condvar,
+}
+
+impl InFlightBlob {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InFlightBlobState::Pending),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+/// 3-tier [`ArtifactBackend`] wrapper (`Local NVMe -> Peer -> Optional Remote`).
+///
+/// When `remote` is `None` (OSS-free `local` storage mode), `supports_remote_writes()`
+/// returns `false` so [`crate::LayerStore`] performs zero remote uploads while still
+/// serving cross-node template launches, `fork`s, and chunked UFFD `Range` restores
+/// transparently over intra-cluster peers.
+#[derive(Clone, Debug)]
+pub struct PeerFallbackBackend {
+    remote: Option<Arc<dyn ArtifactBackend>>,
+    hints: PeerHintDirectory,
+    config: PeerClientConfig,
+    stats: Arc<PeerTransferStats>,
+    in_flight_blobs: Arc<Mutex<HashMap<Digest, Arc<InFlightBlob>>>>,
+}
+
+impl PeerFallbackBackend {
+    /// Creates a new peer-fallback backend wrapping an optional durable remote backend.
+    #[must_use]
+    pub fn new(
+        remote: Option<Arc<dyn ArtifactBackend>>,
+        hints: PeerHintDirectory,
+        config: PeerClientConfig,
+    ) -> Self {
+        Self {
+            remote,
+            hints,
+            config,
+            stats: Arc::new(PeerTransferStats::default()),
+            in_flight_blobs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Returns the shared [`PeerHintDirectory`] used to register peer hints from
+    /// control-plane dispatches.
+    #[must_use]
+    pub fn hints(&self) -> &PeerHintDirectory {
+        &self.hints
+    }
+
+    /// Returns a lock-free snapshot of peer hit, failover, coalescing, and remote
+    /// fallback counters.
+    #[must_use]
+    pub fn stats(&self) -> PeerTransferStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    fn fetch_blob_uncached(
+        &self,
+        digest: &Digest,
+        destination: &Path,
+    ) -> Result<BlobRef, StorageError> {
+        let peers = self.hints.peers_for_blob(digest);
+        let path = format!("/v1/peer/blobs/{}", digest.as_str());
+        let mut last_error: Option<StorageError> = None;
+
+        for peer in peers {
+            match self.http_get_to_verified_blob(&peer, &path, digest, destination) {
+                Ok(blob_ref) => {
+                    self.stats.peer_blob_hits.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .peer_bytes_fetched
+                        .fetch_add(blob_ref.bytes, Ordering::Relaxed);
+                    return Ok(blob_ref);
+                }
+                Err(PeerAttemptError::Corrupt(err)) => {
+                    self.stats
+                        .peer_corrupt_failovers
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_error = Some(err);
+                }
+                Err(PeerAttemptError::Throttled(err)) => {
+                    self.stats
+                        .peer_throttle_failovers
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_error = Some(err);
+                }
+                Err(PeerAttemptError::Other(err)) => {
+                    self.stats
+                        .peer_error_failovers
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_error = Some(err);
+                }
+            }
+        }
+
+        if let Some(remote) = &self.remote {
+            let blob = remote.fetch_blob(digest, destination)?;
+            self.stats
+                .remote_fallback_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(blob);
+        }
+
+        Err(last_error.unwrap_or_else(|| StorageError::ObjectNotFound(blob_key(digest))))
+    }
+
+    fn http_get_to_verified_blob(
+        &self,
+        peer_url: &str,
+        request_path: &str,
+        expected_digest: &Digest,
+        destination: &Path,
+    ) -> Result<BlobRef, PeerAttemptError> {
+        let mut stream = connect_peer_stream(peer_url, &self.config)?;
+        send_http_get(
+            &mut stream,
+            peer_url,
+            request_path,
+            self.config.auth_token.as_deref(),
+            None,
+        )?;
+        let mut reader = BufReader::new(stream);
+        let head = read_http_response_head(&mut reader)?;
+        match head.status {
+            200 => {}
+            429 => {
+                return Err(PeerAttemptError::Throttled(StorageError::Backend(format!(
+                    "peer {peer_url} throttled blob {} (HTTP 429)",
+                    expected_digest.as_str()
+                ))));
+            }
+            404 => {
+                return Err(PeerAttemptError::Other(StorageError::ObjectNotFound(
+                    blob_key(expected_digest),
+                )));
+            }
+            other => {
+                return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+                    "peer {peer_url} returned HTTP {other} for blob {}",
+                    expected_digest.as_str()
+                ))));
+            }
+        }
+
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+        }
+        let temp_path = temp_sibling(destination);
+        let write_result = (|| -> Result<BlobRef, PeerAttemptError> {
+            let mut out = File::create(&temp_path)
+                .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+            let written = copy_http_body(&mut reader, &head, &mut out, None)?;
+            if let Some(expected_len) = head.content_length
+                && written != expected_len
+            {
+                return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+                    "peer {peer_url} truncated blob {}: got {written} of {expected_len} bytes",
+                    expected_digest.as_str()
+                ))));
+            }
+            out.flush()
+                .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+            drop(out);
+
+            let actual = file_blob_ref(&temp_path).map_err(PeerAttemptError::Other)?;
+            if actual.digest != *expected_digest {
+                return Err(PeerAttemptError::Corrupt(StorageError::CorruptBlob {
+                    expected: expected_digest.clone(),
+                    actual: actual.digest,
+                }));
+            }
+            fs::rename(&temp_path, destination)
+                .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+            Ok(actual)
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        write_result
+    }
+
+    fn http_get_bytes(
+        &self,
+        peer_url: &str,
+        request_path: &str,
+        range_header: Option<&str>,
+        max_bytes: usize,
+        expected_statuses: &[u16],
+    ) -> Result<(u16, Vec<u8>), PeerAttemptError> {
+        let mut stream = connect_peer_stream(peer_url, &self.config)?;
+        send_http_get(
+            &mut stream,
+            peer_url,
+            request_path,
+            self.config.auth_token.as_deref(),
+            range_header,
+        )?;
+        let mut reader = BufReader::new(stream);
+        let head = read_http_response_head(&mut reader)?;
+        if head.status == 429 {
+            return Err(PeerAttemptError::Throttled(StorageError::Backend(format!(
+                "peer {peer_url} throttled {request_path} (HTTP 429)"
+            ))));
+        }
+        if head.status == 404 {
+            return Err(PeerAttemptError::Other(StorageError::ObjectNotFound(
+                request_path.to_owned(),
+            )));
+        }
+        if !expected_statuses.contains(&head.status) {
+            return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+                "peer {peer_url} returned HTTP {} for {request_path}",
+                head.status
+            ))));
+        }
+        let mut buf = Vec::new();
+        if let Some(len) = head.content_length {
+            let cap = usize::try_from(len).unwrap_or(max_bytes).min(max_bytes);
+            buf.reserve(cap);
+        }
+        let written = copy_http_body(&mut reader, &head, &mut buf, Some(max_bytes as u64))?;
+        if let Some(expected_len) = head.content_length
+            && written != expected_len
+        {
+            return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+                "peer {peer_url} truncated response for {request_path}: got {written} of {expected_len} bytes"
+            ))));
+        }
+        Ok((head.status, buf))
+    }
+}
+
+impl ArtifactBackend for PeerFallbackBackend {
+    fn supports_remote_writes(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|remote| remote.supports_remote_writes())
+    }
+
+    fn publish_blob(&self, digest: &Digest, source: &Path) -> Result<BlobRef, StorageError> {
+        let Some(remote) = &self.remote else {
+            return Err(StorageError::Backend(
+                "peer-only backend has no upstream remote store for publish_blob".into(),
+            ));
+        };
+        remote.publish_blob(digest, source)
+    }
+
+    fn publish_verified_blob(
+        &self,
+        digest: &Digest,
+        source: &Path,
+        expected_bytes: u64,
+    ) -> Result<BlobRef, StorageError> {
+        let Some(remote) = &self.remote else {
+            return Err(StorageError::Backend(
+                "peer-only backend has no upstream remote store for publish_verified_blob".into(),
+            ));
+        };
+        remote.publish_verified_blob(digest, source, expected_bytes)
+    }
+
+    fn fetch_blob(&self, digest: &Digest, destination: &Path) -> Result<BlobRef, StorageError> {
+        // Coalesce concurrent cold fetches for the same immutable CAS digest on
+        // this worker so only one peer/remote network GET executes.
+        let (entry, is_leader) = {
+            let mut map = self
+                .in_flight_blobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = map.get(digest) {
+                (Arc::clone(existing), false)
+            } else {
+                let created = Arc::new(InFlightBlob::new());
+                map.insert(digest.clone(), Arc::clone(&created));
+                (created, true)
+            }
+        };
+
+        if !is_leader {
+            let mut guard = entry
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while matches!(*guard, InFlightBlobState::Pending) {
+                guard = entry
+                    .cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if let InFlightBlobState::Ready { file, blob } = &*guard {
+                let file = Arc::clone(file);
+                let blob = blob.clone();
+                drop(guard);
+                copy_open_file_to_destination(&file, destination)?;
+                self.stats
+                    .coalesced_blob_waits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(blob);
+            }
+            drop(guard);
+            // Leader failed; retry independently.
+            return self.fetch_blob_uncached(digest, destination);
+        }
+
+        let result = self.fetch_blob_uncached(digest, destination);
+        let opened = match &result {
+            Ok(blob) => File::open(destination)
+                .ok()
+                .map(|file| (Arc::new(file), blob.clone())),
+            Err(_) => None,
+        };
+        {
+            let mut map = self
+                .in_flight_blobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(digest);
+        }
+        {
+            let mut guard = entry
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = match opened {
+                Some((file, blob)) => InFlightBlobState::Ready { file, blob },
+                None => InFlightBlobState::Failed,
+            };
+            entry.cv.notify_all();
+        }
+        result
+    }
+
+    fn supports_range_fetch(&self) -> bool {
+        true
+    }
+
+    fn fetch_blob_range(
+        &self,
+        digest: &Digest,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.fetch_blob_range_verified(digest, offset, length, &mut |_| Ok(()))
+    }
+
+    fn fetch_blob_range_verified(
+        &self,
+        digest: &Digest,
+        offset: u64,
+        length: u64,
+        verify: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
+    ) -> Result<Vec<u8>, StorageError> {
+        if length == 0 {
+            verify(&[])?;
+            return Ok(Vec::new());
+        }
+        let end_inclusive = offset
+            .checked_add(length - 1)
+            .ok_or_else(|| StorageError::Backend("peer range offset overflow".into()))?;
+        let max_bytes = usize::try_from(length)
+            .map_err(|_| StorageError::Backend("peer range length exceeds usize".into()))?;
+        let range_header = format!("bytes={offset}-{end_inclusive}");
+        let path = format!("/v1/peer/blobs/{}", digest.as_str());
+        let peers = self.hints.peers_for_blob(digest);
+        let mut last_error: Option<StorageError> = None;
+
+        for peer in peers {
+            match self.http_get_bytes(&peer, &path, Some(&range_header), max_bytes, &[206, 200]) {
+                Ok((status, bytes)) => {
+                    if status == 200 && offset != 0 {
+                        self.stats
+                            .peer_error_failovers
+                            .fetch_add(1, Ordering::Relaxed);
+                        last_error = Some(StorageError::Backend(format!(
+                            "peer {peer} ignored Range header and returned HTTP 200 for non-zero offset {offset}"
+                        )));
+                        continue;
+                    }
+                    if bytes.len() != max_bytes {
+                        self.stats
+                            .peer_corrupt_failovers
+                            .fetch_add(1, Ordering::Relaxed);
+                        last_error = Some(StorageError::Backend(format!(
+                            "peer {peer} returned {} range bytes, expected {max_bytes}",
+                            bytes.len()
+                        )));
+                        continue;
+                    }
+                    if let Err(err) = verify(&bytes) {
+                        self.stats
+                            .peer_corrupt_failovers
+                            .fetch_add(1, Ordering::Relaxed);
+                        last_error = Some(err);
+                        continue;
+                    }
+                    self.stats.peer_range_hits.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .peer_bytes_fetched
+                        .fetch_add(length, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
+                Err(PeerAttemptError::Corrupt(err)) => {
+                    self.stats
+                        .peer_corrupt_failovers
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_error = Some(err);
+                }
+                Err(PeerAttemptError::Throttled(err)) => {
+                    self.stats
+                        .peer_throttle_failovers
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_error = Some(err);
+                }
+                Err(PeerAttemptError::Other(err)) => {
+                    self.stats
+                        .peer_error_failovers
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_error = Some(err);
+                }
+            }
+        }
+
+        if let Some(remote) = &self.remote
+            && remote.supports_range_fetch()
+        {
+            let bytes = remote.fetch_blob_range_verified(digest, offset, length, verify)?;
+            self.stats
+                .remote_fallback_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(bytes);
+        }
+
+        Err(last_error.unwrap_or_else(|| StorageError::ObjectNotFound(blob_key(digest))))
+    }
+
+    fn publish_manifest(&self, manifest: &CheckpointManifest) -> Result<(), StorageError> {
+        let Some(remote) = &self.remote else {
+            return Err(StorageError::Backend(
+                "peer-only backend has no upstream remote store for publish_manifest".into(),
+            ));
+        };
+        remote.publish_manifest(manifest)
+    }
+
+    fn precompressed_minimum_bytes(&self) -> Option<u64> {
+        self.remote
+            .as_ref()
+            .and_then(|remote| remote.precompressed_minimum_bytes())
+    }
+
+    fn precompressed_level(&self) -> i32 {
+        self.remote
+            .as_ref()
+            .map_or(crate::DEFAULT_COMPRESSION_LEVEL, |remote| {
+                remote.precompressed_level()
+            })
+    }
+
+    fn precompressed_streaming(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|remote| remote.precompressed_streaming())
+    }
+
+    fn publish_checkpoint(
+        &self,
+        manifest: &CheckpointManifest,
+        blobs: &[BlobUpload],
+    ) -> Result<(), StorageError> {
+        let Some(remote) = &self.remote else {
+            return Err(StorageError::Backend(
+                "peer-only backend has no upstream remote store for publish_checkpoint".into(),
+            ));
+        };
+        remote.publish_checkpoint(manifest, blobs)
+    }
+
+    fn fetch_manifest(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<CheckpointManifest, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let peers = self.hints.peers_for_checkpoint(sandbox_id, checkpoint_id);
+        let path = format!("/v1/peer/manifests/{sandbox_id}/{checkpoint_id}");
+        let mut last_error: Option<StorageError> = None;
+
+        for peer in peers {
+            match self.http_get_bytes(&peer, &path, None, MAX_PEER_MANIFEST_BYTES, &[200]) {
+                Ok((_, bytes)) => {
+                    let parsed: CheckpointManifest = match serde_json::from_slice(&bytes) {
+                        Ok(manifest) => manifest,
+                        Err(err) => {
+                            self.stats
+                                .peer_corrupt_failovers
+                                .fetch_add(1, Ordering::Relaxed);
+                            last_error = Some(StorageError::Json(err));
+                            continue;
+                        }
+                    };
+                    if let Err(err) =
+                        validate_manifest(&parsed, sandbox_id, checkpoint_id, Path::new(&path))
+                    {
+                        self.stats
+                            .peer_corrupt_failovers
+                            .fetch_add(1, Ordering::Relaxed);
+                        last_error = Some(err);
+                        continue;
+                    }
+                    self.hints.record_manifest_blob_peers(&parsed, &peer);
+                    self.stats
+                        .peer_manifest_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .peer_bytes_fetched
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    return Ok(parsed);
+                }
+                Err(PeerAttemptError::Corrupt(err)) => {
+                    self.stats
+                        .peer_corrupt_failovers
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_error = Some(err);
+                }
+                Err(PeerAttemptError::Throttled(err)) => {
+                    self.stats
+                        .peer_throttle_failovers
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_error = Some(err);
+                }
+                Err(PeerAttemptError::Other(err)) => {
+                    self.stats
+                        .peer_error_failovers
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_error = Some(err);
+                }
+            }
+        }
+
+        if let Some(remote) = &self.remote {
+            let manifest = remote.fetch_manifest(sandbox_id, checkpoint_id)?;
+            self.stats
+                .remote_fallback_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(manifest);
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            StorageError::ObjectNotFound(format!("manifests/{sandbox_id}/{checkpoint_id}.json"))
+        }))
+    }
+
+    fn remove_manifest(&self, sandbox_id: &str, checkpoint_id: &str) -> Result<(), StorageError> {
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        remote.remove_manifest(sandbox_id, checkpoint_id)
+    }
+
+    fn remove_blob(&self, digest: &Digest) -> Result<(), StorageError> {
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        remote.remove_blob(digest)
+    }
+
+    fn list_blobs(&self) -> Result<Vec<BlobRef>, StorageError> {
+        match &self.remote {
+            Some(remote) => remote.list_blobs(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn list_pending_manifests(&self) -> Result<Vec<CheckpointManifest>, StorageError> {
+        match &self.remote {
+            Some(remote) => remote.list_pending_manifests(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn list_manifests(&self) -> Result<Vec<CheckpointManifest>, StorageError> {
+        match &self.remote {
+            Some(remote) => remote.list_manifests(),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+fn copy_open_file_to_destination(source: &File, destination: &Path) -> Result<(), StorageError> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(StorageError::Io)?;
+    }
+    let temp = temp_sibling(destination);
+    let res = (|| -> Result<(), StorageError> {
+        let mut out = File::create(&temp).map_err(StorageError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            let len = source.metadata().map_err(StorageError::Io)?.len();
+            let mut buf = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+            let mut offset = 0_u64;
+            while offset < len {
+                let to_read = usize::try_from((len - offset).min(buf.len() as u64)).unwrap_or(0);
+                source
+                    .read_exact_at(&mut buf[..to_read], offset)
+                    .map_err(StorageError::Io)?;
+                out.write_all(&buf[..to_read]).map_err(StorageError::Io)?;
+                offset += to_read as u64;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut cloned = source.try_clone().map_err(StorageError::Io)?;
+            use std::io::{Seek as _, SeekFrom};
+            cloned.seek(SeekFrom::Start(0)).map_err(StorageError::Io)?;
+            io::copy(&mut cloned, &mut out).map_err(StorageError::Io)?;
+        }
+        out.flush().map_err(StorageError::Io)?;
+        drop(out);
+        fs::rename(&temp, destination).map_err(StorageError::Io)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    res
+}
+
+enum PeerAttemptError {
+    Corrupt(StorageError),
+    Throttled(StorageError),
+    Other(StorageError),
+}
+
+enum PeerStream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Read for PeerStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for PeerStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+struct ParsedPeerEndpoint<'a> {
+    https: bool,
+    host_header: &'a str,
+    host_only: &'a str,
+    port: u16,
+}
+
+fn parse_peer_endpoint(peer_url: &str) -> Result<ParsedPeerEndpoint<'_>, PeerAttemptError> {
+    let (https, authority, default_port) = if let Some(rest) = peer_url.strip_prefix("https://") {
+        (true, rest, 443_u16)
+    } else if let Some(rest) = peer_url.strip_prefix("http://") {
+        (false, rest, 80_u16)
+    } else {
+        return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+            "unsupported peer URL scheme: {peer_url:?}"
+        ))));
+    };
+    let (host_only, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = stripped.split_once(']') else {
+            return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+                "invalid IPv6 peer URL {peer_url:?}"
+            ))));
+        };
+        let port = if let Some(port_str) = tail.strip_prefix(':') {
+            port_str.parse::<u16>().map_err(|_| {
+                PeerAttemptError::Other(StorageError::Backend(format!(
+                    "invalid port in peer URL {peer_url:?}"
+                )))
+            })?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+                "invalid trailing authority in peer URL {peer_url:?}"
+            ))));
+        };
+        (ipv6, port)
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        let port = port_str.parse::<u16>().map_err(|_| {
+            PeerAttemptError::Other(StorageError::Backend(format!(
+                "invalid port in peer URL {peer_url:?}"
+            )))
+        })?;
+        (host, port)
+    } else {
+        (authority, default_port)
+    };
+    Ok(ParsedPeerEndpoint {
+        https,
+        host_header: authority,
+        host_only,
+        port,
+    })
+}
+
+fn connect_peer_stream(
+    peer_url: &str,
+    config: &PeerClientConfig,
+) -> Result<PeerStream, PeerAttemptError> {
+    let parsed = parse_peer_endpoint(peer_url)?;
+    let addrs: Vec<SocketAddr> = (parsed.host_only, parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+            "peer host {peer_url} resolved to zero addresses"
+        ))));
+    }
+    let mut last_err = None;
+    let mut connected = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, config.connect_timeout) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let tcp = connected.ok_or_else(|| {
+        PeerAttemptError::Other(StorageError::Io(last_err.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "failed to connect to peer")
+        })))
+    })?;
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(config.read_timeout));
+    let _ = tcp.set_write_timeout(Some(config.read_timeout));
+
+    if !parsed.https {
+        return Ok(PeerStream::Plain(tcp));
+    }
+
+    let Some(tls_cfg) = &config.tls_client_config else {
+        return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+            "https peer URL {peer_url} requires PeerClientConfig::tls_client_config"
+        ))));
+    };
+    let server_name = ServerName::try_from(parsed.host_only.to_owned()).map_err(|_| {
+        PeerAttemptError::Other(StorageError::Backend(format!(
+            "invalid TLS server name in peer URL {peer_url}"
+        )))
+    })?;
+    let conn = ClientConnection::new(Arc::clone(tls_cfg), server_name)
+        .map_err(|e| PeerAttemptError::Other(StorageError::Backend(format!("TLS error: {e}"))))?;
+    Ok(PeerStream::Tls(Box::new(StreamOwned::new(conn, tcp))))
+}
+
+fn send_http_get(
+    stream: &mut PeerStream,
+    peer_url: &str,
+    request_path: &str,
+    auth_token: Option<&str>,
+    range_header: Option<&str>,
+) -> Result<(), PeerAttemptError> {
+    let parsed = parse_peer_endpoint(peer_url)?;
+    let mut req = format!(
+        "GET {request_path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        parsed.host_header
+    );
+    if let Some(token) = auth_token.map(str::trim).filter(|t| !t.is_empty()) {
+        req.push_str("Authorization: Bearer ");
+        req.push_str(token);
+        req.push_str("\r\n");
+    }
+    if let Some(range) = range_header {
+        req.push_str("Range: ");
+        req.push_str(range);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+    stream
+        .flush()
+        .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+    Ok(())
+}
+
+struct HttpResponseHead {
+    status: u16,
+    content_length: Option<u64>,
+    chunked: bool,
+}
+
+fn read_http_response_head(
+    reader: &mut BufReader<PeerStream>,
+) -> Result<HttpResponseHead, PeerAttemptError> {
+    let mut total_header_bytes = 0_usize;
+    let mut status_line = String::new();
+    let n = reader
+        .read_line(&mut status_line)
+        .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+    if n == 0 {
+        return Err(PeerAttemptError::Other(StorageError::Backend(
+            "peer closed connection before HTTP status line".into(),
+        )));
+    }
+    total_header_bytes += n;
+    let mut parts = status_line.split_whitespace();
+    let _http_ver = parts.next();
+    let status = parts
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            PeerAttemptError::Other(StorageError::Backend(format!(
+                "invalid HTTP status line from peer: {:?}",
+                status_line.trim()
+            )))
+        })?;
+
+    let mut content_length = None;
+    let mut chunked = false;
+    loop {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+        if read == 0 {
+            return Err(PeerAttemptError::Other(StorageError::Backend(
+                "peer closed connection inside HTTP headers".into(),
+            )));
+        }
+        total_header_bytes = total_header_bytes.saturating_add(read);
+        if total_header_bytes > MAX_PEER_RESPONSE_HEADER_BYTES {
+            return Err(PeerAttemptError::Other(StorageError::Backend(
+                "peer HTTP response headers exceed limit".into(),
+            )));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            let key = name.trim();
+            let val = value.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<u64>().ok();
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+            {
+                chunked = true;
+            }
+        }
+    }
+
+    Ok(HttpResponseHead {
+        status,
+        content_length,
+        chunked,
+    })
+}
+
+fn copy_http_body<W: Write>(
+    reader: &mut BufReader<PeerStream>,
+    head: &HttpResponseHead,
+    out: &mut W,
+    max_bytes: Option<u64>,
+) -> Result<u64, PeerAttemptError> {
+    if head.chunked {
+        return copy_chunked_body(reader, out, max_bytes);
+    }
+    let mut total = 0_u64;
+    let mut buf = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+    if let Some(expected) = head.content_length {
+        if let Some(limit) = max_bytes
+            && expected > limit
+        {
+            return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+                "peer response Content-Length {expected} exceeds max {limit}"
+            ))));
+        }
+        let mut remaining = expected;
+        while remaining > 0 {
+            let chunk_cap = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(0);
+            let n = reader
+                .read(&mut buf[..chunk_cap])
+                .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+            total += n as u64;
+            remaining -= n as u64;
+        }
+        return Ok(total);
+    }
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if let Some(limit) = max_bytes
+            && total > limit
+        {
+            return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+                "peer response body exceeds max {limit} bytes"
+            ))));
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+    }
+    Ok(total)
+}
+
+fn copy_chunked_body<W: Write>(
+    reader: &mut BufReader<PeerStream>,
+    out: &mut W,
+    max_bytes: Option<u64>,
+) -> Result<u64, PeerAttemptError> {
+    let mut total = 0_u64;
+    let mut buf = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+    loop {
+        let mut size_line = String::new();
+        let n = reader
+            .read_line(&mut size_line)
+            .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+        if n == 0 {
+            return Err(PeerAttemptError::Other(StorageError::Backend(
+                "unexpected EOF reading chunked peer body".into(),
+            )));
+        }
+        let hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_len = u64::from_str_radix(hex, 16).map_err(|_| {
+            PeerAttemptError::Other(StorageError::Backend(format!(
+                "invalid chunk size from peer: {hex:?}"
+            )))
+        })?;
+        if chunk_len == 0 {
+            break;
+        }
+        let mut remaining = chunk_len;
+        while remaining > 0 {
+            let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(0);
+            reader
+                .read_exact(&mut buf[..to_read])
+                .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+            total = total.saturating_add(to_read as u64);
+            if let Some(limit) = max_bytes
+                && total > limit
+            {
+                return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+                    "chunked peer response exceeds max {limit} bytes"
+                ))));
+            }
+            out.write_all(&buf[..to_read])
+                .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+            remaining -= to_read as u64;
+        }
+        let mut crlf = [0_u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+        if &crlf != b"\r\n" {
+            return Err(PeerAttemptError::Other(StorageError::Backend(
+                "missing CRLF after chunked peer payload".into(),
+            )));
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PeerHintDirectory, normalize_peer_url};
+    use crate::Digest;
+
+    #[test]
+    fn normalize_peer_url_validates_scheme_and_rejects_smuggling() {
+        assert_eq!(
+            normalize_peer_url("http://10.0.0.5:9201/").as_deref(),
+            Some("http://10.0.0.5:9201")
+        );
+        assert_eq!(
+            normalize_peer_url("https://worker-1.internal:9201///").as_deref(),
+            Some("https://worker-1.internal:9201")
+        );
+        assert_eq!(
+            normalize_peer_url("http://[::1]:9201").as_deref(),
+            Some("http://[::1]:9201")
+        );
+        assert!(normalize_peer_url("").is_none());
+        assert!(normalize_peer_url("ftp://10.0.0.5:9201").is_none());
+        assert!(normalize_peer_url("http://user:pass@10.0.0.5:9201").is_none());
+        assert!(normalize_peer_url("http://10.0.0.5:9201/extra").is_none());
+        assert!(normalize_peer_url("http://10.0.0.5:9201?q=1").is_none());
+        assert!(normalize_peer_url("http://10.0.0.5:9201\r\nX-Evil: 1").is_none());
+    }
+
+    #[test]
+    fn peer_hint_directory_deduplicates_orders_and_bounds_entries() {
+        let dir = PeerHintDirectory::new(2);
+        let d1 = Digest::parse("1".repeat(64)).expect("d1");
+        let d2 = Digest::parse("2".repeat(64)).expect("d2");
+        let d3 = Digest::parse("3".repeat(64)).expect("d3");
+
+        dir.register_blob_peers(
+            &d1,
+            &[
+                "http://10.0.0.1:9201/".to_owned(),
+                "http://10.0.0.1:9201".to_owned(),
+                "http://bad@host:9201".to_owned(),
+                "http://10.0.0.2:9201".to_owned(),
+            ],
+        );
+        assert_eq!(
+            dir.peers_for_blob(&d1),
+            vec![
+                "http://10.0.0.1:9201".to_owned(),
+                "http://10.0.0.2:9201".to_owned()
+            ]
+        );
+
+        dir.register_blob_peers(&d2, &["http://10.0.0.3:9201".to_owned()]);
+        dir.register_blob_peers(&d3, &["http://10.0.0.4:9201".to_owned()]);
+        // Bound max_entries = 2 keeps most recently inserted entries cleanly.
+        assert_eq!(
+            dir.peers_for_blob(&d3),
+            vec!["http://10.0.0.4:9201".to_owned()]
+        );
+    }
+}

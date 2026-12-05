@@ -238,6 +238,7 @@ impl ControlTransport for DirectControlTransport {
                 active_ingress_sandboxes: request.active_ingress_sandboxes,
                 recent_activity_sandboxes: request.recent_activity_sandboxes,
                 cached_artifacts: request.cached_artifacts,
+                peer_advertise_addr: request.peer_advertise_addr,
                 release_id: request.release_id,
                 agent_version: request.agent_version,
                 supported_compat_classes: request.supported_compat_classes,
@@ -596,6 +597,8 @@ pub async fn start_dev_server(
         handover_flag: None,
         preserve_on_shutdown: false,
         checkpoint_on_shutdown: true,
+        peer_advertise_addr: None,
+        peer_hints: None,
         metrics: None,
     };
     let (advertised_cpu, advertised_memory_mib) =

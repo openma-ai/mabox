@@ -80,6 +80,15 @@ The cloud profile supports three artifact storage modes depending on your cluste
 
 In addition to `artifacts.rootfsMountPath` (`/rootfs.ext4`), profile `rootfs_ref`, and `cas://<sha256>` templates, you can set `artifacts.allowedRootfsDirs` (rendered as `MABOX_ALLOWED_ROOTFS_DIRS=/mnt/shared/images,/artifacts/rootfs` on both control and node pods) to allow launching pre-built `.ext4` rootfs images directly from controlled local or shared POSIX directories without OCI rebuilds. Both the control plane and node agent reject relative paths, `..` traversal components, root `/`, and symlink escapes outside the canonical allowlisted directory tree.
 
+### Intra-Cluster Peer Artifact Transfer (`Local NVMe -> Peer -> Remote`)
+
+Enable `node.peerTransfer.enabled=true` in Helm (or configure `MABOX_PEER_LISTEN_ADDR` / `MABOX_PEER_ADVERTISE_ADDR` directly on `mabox-node-agent`) to expose an authenticated read-only Peer CAS HTTP/HTTPS endpoint on each worker (`GET /v1/peer/blobs/{digest}` with full HTTP `Range` support, and `GET /v1/peer/manifests/{sandbox_id}/{checkpoint_id}`):
+
+- **Authentication**: Enforces constant-time Bearer authentication via `MABOX_PEER_AUTH_TOKEN` (defaulting to `MABOX_NODE_REGISTRATION_TOKEN`) and/or native rustls mTLS (`MABOX_PEER_TLS_CERT_FILE`, `MABOX_PEER_TLS_KEY_FILE`, `MABOX_PEER_TLS_CLIENT_CA_FILE`). Unauthenticated requests are rejected with `401 Unauthorized`.
+- **Control-plane `peer_hints`**: Workers report `peer_advertise_addr` alongside `cached_artifacts` on heartbeats. `mabox-control` attaches same-pool `peer_hints` to dispatched `Start` and `Restore` commands and permits cross-node same-pool restores/forks of `LocalOnly` checkpoints when a healthy peer holds the artifact.
+- **3-tier fallback & integrity**: `PeerFallbackBackend` resolves blobs, manifests, and UFFD byte ranges in order: **Local NVMe CAS -> Intra-cluster Peer -> Optional Remote**. Every full blob and lazy memory chunk is SHA-256 verified before entering local CAS, single-flight coalescing deduplicates concurrent cold fetches on a host, and dead/corrupted/`429`-throttled peers fail over automatically to the next peer or remote store.
+- **Host protection**: `MABOX_PEER_MAX_CONCURRENCY` (default `16`, returning `429 Too Many Requests` when saturated) and optional `MABOX_PEER_MAX_BANDWIDTH_MIB_S` protect live Firecracker sandboxes on the serving worker.
+
 ## Transport boundary
 
 The cloud profile runs `serve-control`. The node-agent sends a heartbeat and

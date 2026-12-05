@@ -152,6 +152,17 @@ node:
       limits:
         cpu: 500m
         memory: 512Mi
+  # Optional intra-cluster read-only Peer CAS transfer (Local NVMe -> Peer -> Remote).
+  # Enables cross-node template launches, LocalOnly checkpoint forks, and UFFD
+  # Range fetches over east-west networking without remote object-store writes.
+  peerTransfer:
+    enabled: false
+    port: 9201
+    # Optional explicit advertise URL (e.g., "https://..."). When omitted and
+    # enabled=true, defaults to "http://$(MABOX_POD_IP):<port>".
+    advertiseAddr: ""
+    maxConcurrency: 16
+    maxBandwidthMibPerSec: 0
   privileged: true
   allowPrivilegeEscalation: true
   terminationGracePeriodSeconds: 120

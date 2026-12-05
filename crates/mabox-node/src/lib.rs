@@ -57,6 +57,7 @@ mod gvisor;
 mod linux_ns;
 mod local;
 pub mod metrics;
+pub mod peer_server;
 pub mod preemption;
 mod runtime;
 pub mod storage_mounts;
@@ -68,6 +69,10 @@ mod wsl;
 
 pub use cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCore, PhysicalCoreAllocator};
 pub use metrics::{NodeMetrics, NodeMetricsServerHandle, start_node_metrics_server};
+pub use peer_server::{
+    DEFAULT_PEER_MAX_CONCURRENCY, PeerArtifactServerHandle, PeerServerConfig, PeerServerMetrics,
+    PeerServerMetricsSnapshot, start_peer_artifact_server,
+};
 pub use preemption::{
     AwsImdsPreemptionProbe, AzureImdsPreemptionProbe, DEFAULT_CLOUD_METADATA_ADDR,
     DEFAULT_PREEMPTION_HTTP_TIMEOUT, DEFAULT_PREEMPTION_PROBE_INTERVAL, FilePreemptionProbe,
@@ -114,6 +119,7 @@ pub use mabox_storage::{
     CheckpointUploadConfig as SnapshotUploadConfig,
     CheckpointUploadManager as SnapshotUploadManager,
     CheckpointUploadOutcome as SnapshotUploadOutcome, DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY,
+    PeerClientConfig, PeerFallbackBackend, PeerHintDirectory, PeerTransferStatsSnapshot,
 };
 pub use mabox_uffd::{
     UffdServerConfig as LazyUffdServerConfig, UffdStatsSnapshot as LazyUffdStatsSnapshot,

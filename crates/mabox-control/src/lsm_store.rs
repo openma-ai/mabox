@@ -1935,6 +1935,7 @@ impl LsmStore {
                             &sandbox.spec.to_spec()?,
                             sandbox.policy,
                         ),
+                        peer_hints: Vec::new(),
                     },
                 })
             })
@@ -2051,7 +2052,9 @@ impl LsmStore {
         let pool = crate::normalize_pool_id(&metrics.pool).to_owned();
         let recent_activity = metrics.recent_activity_sandboxes;
         let cached_artifacts = crate::normalize_cached_artifacts(metrics.cached_artifacts);
+        let peer_advertise_addr = crate::normalize_peer_advertise_addr(metrics.peer_advertise_addr);
         let (
+            prev_peer_addr,
             prev_release,
             prev_agent_ver,
             prev_compat,
@@ -2061,6 +2064,7 @@ impl LsmStore {
         ) = existing_arc.as_ref().map_or_else(
             || {
                 (
+                    None,
                     String::new(),
                     String::new(),
                     Vec::new(),
@@ -2071,6 +2075,7 @@ impl LsmStore {
             },
             |e| {
                 (
+                    e.item.peer_advertise_addr.clone(),
                     e.item.release_id.clone(),
                     e.item.agent_version.clone(),
                     e.item.supported_compat_classes.clone(),
@@ -2095,6 +2100,7 @@ impl LsmStore {
                 pool,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
                 cached_artifacts,
+                peer_advertise_addr: peer_advertise_addr.or(prev_peer_addr),
                 release_id: if metrics.release_id.is_empty() {
                     prev_release
                 } else {

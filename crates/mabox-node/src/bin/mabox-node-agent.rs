@@ -2995,7 +2995,7 @@ fn validate_storage_config(
                 let trimmed = root.trim();
                 let path = std::path::Path::new(trimmed);
                 if trimmed.is_empty()
-                    || !path.is_absolute()
+                    || !(path.is_absolute() || trimmed.starts_with('/'))
                     || path
                         .components()
                         .any(|c| matches!(c, std::path::Component::ParentDir))

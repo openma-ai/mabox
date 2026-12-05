@@ -1667,7 +1667,7 @@ async fn execute_artifact_prewarm_dispatch<T: ControlTransport>(
         if let Some(path_str) = &rootfs_path {
             let p = std::path::Path::new(path_str);
             let has_traversal = path_str == "/"
-                || !p.is_absolute()
+                || !(p.is_absolute() || path_str.starts_with('/'))
                 || p.components()
                     .any(|c| matches!(c, std::path::Component::ParentDir));
             if has_traversal {

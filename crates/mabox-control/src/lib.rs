@@ -499,7 +499,7 @@ pub fn parse_allowed_rootfs_dirs(raw: Option<&str>) -> Result<Vec<PathBuf>, Cont
             )));
         }
         let path = Path::new(trimmed);
-        if !path.is_absolute() {
+        if !is_absolute_rootfs_path(trimmed, path) {
             return Err(ControlError::InvalidSpec(format!(
                 "invalid MABOX_ALLOWED_ROOTFS_DIRS entry {trimmed:?}: must be an absolute path"
             )));
@@ -516,11 +516,10 @@ pub fn parse_allowed_rootfs_dirs(raw: Option<&str>) -> Result<Vec<PathBuf>, Cont
                 other => normalized.push(other.as_os_str()),
             }
         }
-        if normalized.as_os_str() == "/" {
-            return Err(ControlError::InvalidSpec(
-                "invalid MABOX_ALLOWED_ROOTFS_DIRS entry \"/\": root directory cannot be allowlisted"
-                    .to_owned(),
-            ));
+        if normalized.parent().is_none() {
+            return Err(ControlError::InvalidSpec(format!(
+                "invalid MABOX_ALLOWED_ROOTFS_DIRS entry {trimmed:?}: root directory cannot be allowlisted"
+            )));
         }
         if !dirs.contains(&normalized) {
             dirs.push(normalized);
@@ -542,7 +541,7 @@ pub fn is_path_in_allowed_rootfs_dirs(image_ref: &str, allowed_dirs: &[PathBuf])
         return false;
     }
     let path = Path::new(image_ref);
-    if !path.is_absolute() {
+    if !is_absolute_rootfs_path(image_ref, path) {
         return false;
     }
     let mut normalized = PathBuf::new();
@@ -587,6 +586,11 @@ pub fn is_path_in_allowed_rootfs_dirs(image_ref: &str, allowed_dirs: &[PathBuf])
         }
     }
     false
+}
+
+#[inline]
+fn is_absolute_rootfs_path(raw: &str, path: &Path) -> bool {
+    path.is_absolute() || raw.starts_with('/')
 }
 
 /// Controller-owned semantic policy attached to a sandbox.
